@@ -20,6 +20,18 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.49.0 — 2026-11-28
+
+### Added
+
+- Chat transcripts show agent, task, workflow, and wait actions as named timeline rows. Click an *Agent started* row to open the child conversation, including on paired machines.
+- Each turn shows when it started.
+
+### Fixed
+
+- Commands that launch agents keep their original tool details, with the launch shown as a separate event.
+- Internal turn-start and turn-end markers no longer appear as agent replies.
+
 ## 1.48.2 — 2026-11-27
 
 ### Security
