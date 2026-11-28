@@ -10,6 +10,7 @@ import { appHref } from "../lib/app-api";
 import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources";
 import { useMarketplaceSource } from "../lib/marketplace-source";
 import { useSettingsSource } from "../lib/settings-source";
+import { useTasksSource } from "../lib/tasks-source";
 import { useIsMobile } from "../lib/use-is-mobile";
 
 const menuItemClass =
@@ -32,6 +33,17 @@ function useSelection(): NodeSelection {
   const { sources, toggleSource } = useChatSelection();
   const [marketplaceSource, setMarketplaceSource] = useMarketplaceSource();
   const [settingsSource, setSettingsSource] = useSettingsSource();
+  const [tasksSource, setTasksSource] = useTasksSource();
+  if (pathname === "/tasks" || pathname.startsWith("/tasks/")) {
+    return {
+      heading: "Tasks on",
+      label: "Tasks machine",
+      multiple: false,
+      chosen: [tasksSource],
+      isChosen: (source) => source === tasksSource,
+      choose: setTasksSource,
+    };
+  }
   if (pathname === "/settings" || pathname.startsWith("/settings/")) {
     return {
       heading: "Settings of",

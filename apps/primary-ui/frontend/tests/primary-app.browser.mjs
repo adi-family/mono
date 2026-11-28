@@ -312,6 +312,60 @@ try {
       assert(await evaluate(`document.querySelectorAll('[data-slot="trigger-form"] [data-preset]').length > 0`), "the machine's presets are offered");
     });
 
+    await check("Tasks sits between Chats and Marketplace in navigation and renders live tasks", async () => {
+      await navigate("/", grid);
+      const navLabels = await evaluate(`Array.from(document.querySelectorAll('[data-slot="global-navigation"] a[aria-label]'), a => a.getAttribute('aria-label'))`);
+      assert.deepEqual(navLabels.slice(0, 4), ["ADI home", "Chats", "Tasks", "Marketplace"], "left bar order is Home, Chats, Tasks, Marketplace");
+      await click('[data-slot="global-navigation"] a[aria-label="Tasks"]');
+      await until(() => evaluate(`location.pathname==='/tasks' && !!${q('main[aria-label="Tasks"]')}`), "Tasks page opens from global navigation");
+      assert.equal(await evaluate("document.title"), "Tasks — ADI");
+      assert.equal(await evaluate(`${q('[data-slot="app-topbar"] h1')}.textContent`), "Tasks");
+      assert.match(await evaluate(`${q('button[aria-label="Tasks machine"]')}?.textContent ?? ''`), /This machine/);
+      const settled = '[data-slot="task-row"], [data-slot="tasks-empty"]';
+      await until(() => evaluate(`!!${q(settled)}`), "live tasks settle");
+      // Default bar shows Project, Status, Assignee, and Add filter (optional filters start compacted).
+      assert.equal(await evaluate(`!!${q('[data-slot="filter-status"]')}`), true, "Status filter shown by default");
+      assert.equal(await evaluate(`!!${q('[data-slot="filter-assignee"]')}`), true, "Assignee filter shown by default");
+      assert.equal(await evaluate(`!!${q('[data-slot="filter-updated"]')}`), false, "Updated starts inside Add filter");
+      // Project picker shows subprojects nested under their parent.
+      await click('[data-slot="filter-project"] > button');
+      await until(() => evaluate(`!!${q('[data-slot="filter-project"] [role="menu"]')}`), "project popover opens");
+      assert.equal(await evaluate(`document.querySelectorAll('[data-slot="filter-project"] [data-depth="1"]').length > 0`), true, "subprojects render with depth > 0");
+      await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      // Add filter adds an optional filter into the row, and removing/resetting compacts it back.
+      await click('[data-slot="add-filter"] > button');
+      await until(() => evaluate(`!!${q('[data-slot="add-filter"] [data-add-filter="updated"]')}`), "Add filter menu lists optional filters");
+      await click('[data-slot="add-filter"] [data-add-filter="updated"]');
+      await until(() => evaluate(`!!${q('[data-slot="filter-updated"] [role="menu"]')}`), "added Updated filter opens immediately");
+      await click('[data-slot="filter-updated"] [role="menuitemradio"]:nth-child(2)');
+      assert.equal(await evaluate(`!!${q('[data-slot="filter-updated"]')}`), true, "active Updated filter stays in the row");
+      await click('[data-slot="filter-updated"] [data-slot="filter-remove"]');
+      assert.equal(await evaluate(`!!${q('[data-slot="filter-updated"]')}`), false, "resetting Updated compacts it back into Add filter");
+      // Status filter is a multi-select popover; clicking Open and Blocked selects both.
+      await click('[data-slot="filter-status"] > button');
+      await until(() => evaluate(`!!${q('[data-slot="filter-status"] [role="menu"]')}`), "status popover opens");
+      await click('[data-slot="filter-status"] [data-status="open"]');
+      await click('[data-slot="filter-status"] [data-status="blocked"]');
+      assert.equal(await evaluate(`${q('[data-slot="filter-status"] [data-status="open"]')}.getAttribute('aria-checked')`), "true");
+      assert.equal(await evaluate(`${q('[data-slot="filter-status"] [data-status="blocked"]')}.getAttribute('aria-checked')`), "true");
+      await click('[data-slot="filter-status"] [data-status="all"]');
+      await until(() => evaluate(`!${q('[data-slot="filter-status"] [role="menu"]')}`), "clicking All statuses clears and closes popover");
+      // Sorting lives in the column headers.
+      assert.equal(await evaluate(`${q('[data-slot="tasks-sort-column"][data-column="updated"]')}.getAttribute('aria-sort')`), "descending");
+      await click('[data-slot="tasks-sort-column"][data-column="task"]');
+      assert.equal(await evaluate(`${q('[data-slot="tasks-sort-column"][data-column="task"]')}.getAttribute('aria-sort')`), "ascending");
+      await click('[data-slot="tasks-sort-column"][data-column="updated"]');
+      assert.equal(await evaluate(`${q('[data-slot="tasks-sort-column"][data-column="updated"]')}.getAttribute('aria-sort')`), "descending");
+      assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Tasks"] [role="alert"]').length`), 0, "no request errors on Tasks");
+      for (const path of ["/tasks", "/tasks/"]) {
+        await evaluate("window.previousDocument=true");
+        await send("Page.navigate", { url: `${origin}${path}` });
+        await until(() => evaluate(`window.previousDocument===undefined && location.pathname==='/tasks' && !!${q(settled)}`), `direct load of ${path} keeps the React Tasks shell`);
+      }
+      await screenshot("tasks");
+    });
+
     await check("Secrets lists this machine's secrets by name and asks for no value", async () => {
       // Secrets are operator data: only how many there are is compared, nothing is revealed, and
       // no screenshot is kept — a picture of this page would carry every secret's name.

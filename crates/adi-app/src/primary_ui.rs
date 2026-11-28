@@ -85,6 +85,15 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
                         })
                 })
         });
+    let tasks = document == "/tasks"
+        || document.strip_prefix("/tasks/").is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.starts_with('.')
+                && rest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        });
     if path == "/"
         || matches!(
             document,
@@ -97,6 +106,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
         )
         || marketplace_package
         || settings
+        || tasks
         || path.starts_with("/chat/")
     {
         return Some("index.html");
@@ -190,6 +200,10 @@ mod tests {
             "/settings/triggers/",
             "/settings/triggers/deploy-hook",
             "/settings/triggers/deploy_hook.v2/log",
+            "/tasks",
+            "/tasks/",
+            "/tasks/T-214",
+            "/tasks/BUGBOUNTY-1195/",
         ] {
             let asset = ui.read(path).unwrap_or_else(|| panic!("missing {path}"));
             assert_eq!(asset.relative, "index.html", "{path}");
@@ -218,6 +232,9 @@ mod tests {
             "/settings/triggers/a/b/c",
             "/settings/with space",
             "/settings/%2e%2e",
+            "/tasksy",
+            "/tasks/a/b",
+            "/tasks/with space",
         ] {
             assert!(ui.read(path).is_none(), "must preserve fallback for {path}");
         }

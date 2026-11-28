@@ -1112,6 +1112,72 @@ pub struct NewTask {
     /// Where this task's work happens (`~` allowed). Omitted, a subtask inherits its parent's.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Optional assignee (agent or person name).
+    #[serde(default)]
+    pub assignee: Option<String>,
+}
+
+/// Request body editing a task's mutable fields — `POST /api/tasks/update`. Absent (`None`) fields
+/// are left unchanged; `Some("")` clears an optional field (or detaches `parent` to root). Returns
+/// a fresh [`TasksState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTask {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub details: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+/// `GET /api/tasks/conversations` — count of linked agent conversations per task id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConversationsState {
+    pub counts: std::collections::BTreeMap<String, usize>,
+}
+
+/// One conversation linked to a task, for `GET /api/tasks/detail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConversationDto {
+    pub agent: String,
+    pub run_id: String,
+    pub title: String,
+    pub preview: String,
+    pub turn_count: usize,
+    /// Unix milliseconds of the conversation's last activity (or start).
+    pub last_activity: u64,
+    pub running: bool,
+}
+
+/// One event in a task's activity timeline, for `GET /api/tasks/detail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskActivityDto {
+    /// One of `"created"`, `"subtask"`, `"message"`, `"status"`, `"updated"`.
+    pub kind: String,
+    pub what: String,
+    /// Unix seconds when the event occurred.
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// `GET /api/tasks/detail?id=<id>` — linked conversations and activity timeline for one task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDetailState {
+    pub id: String,
+    pub conversations: Vec<TaskConversationDto>,
+    pub activity: Vec<TaskActivityDto>,
 }
 
 /// Request body naming one task — `POST /api/tasks/archive` and `POST /api/tasks/reopen`. Both

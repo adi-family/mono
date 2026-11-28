@@ -28,6 +28,8 @@ const MarketplacePackage = lazy(() =>
   import("./pages/MarketplacePackage").then((module) => ({ default: module.MarketplacePackage })),
 );
 
+const Tasks = lazy(() => import("./pages/Tasks").then((module) => ({ default: module.Tasks })));
+
 const Settings = lazy(() =>
   import("./pages/Settings").then((module) => ({ default: module.Settings })),
 );
@@ -66,6 +68,8 @@ export default function App() {
           <Route path="/chat/*" element={<LegacyChatRedirect />} />
           <Route element={<ShowcaseLayout />}>
             <Route path="/" element={<HomeEntry />} />
+            <Route path="/tasks" element={<Tasks />} />
+            <Route path="/tasks/:taskId" element={<Tasks />} />
             <Route path="/marketplace" element={<Marketplace />} />
             <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />
             <Route path="/settings" element={<Settings />} />

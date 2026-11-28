@@ -585,6 +585,108 @@ mod tests {
     }
 
     #[test]
+    fn update_task_edits_fields_and_returns_fresh_tree() {
+        let store = temp_tasks();
+        let Response { status, body } = create_task(
+            &store,
+            br#"{"title":"ship it","assignee":"igor","tag":"v1"}"#,
+        );
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let id = v["tasks"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(v["tasks"][0]["assignee"], "igor");
+
+        let patch = format!(
+            r#"{{"id":"{id}","title":"ship it now","assignee":"solver","details":"notes"}}"#
+        );
+        let Response { status, body } = update_task(&store, patch.as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let row = &v["tasks"][0];
+        assert_eq!(row["title"], "ship it now");
+        assert_eq!(row["assignee"], "solver");
+        assert_eq!(row["details"], "notes");
+
+        assert_eq!(
+            update_task(&store, br#"{"id":"ghost","title":"x"}"#).status,
+            404
+        );
+        assert_eq!(update_task(&store, br#"{"id":""}"#).status, 400);
+    }
+
+    #[test]
+    fn task_conversations_and_detail_link_sessions_and_activity() {
+        let root = std::env::temp_dir().join(format!(
+            "adi-webapp-api-task-detail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = adi_config::Config::with_root(&root);
+        let store = Tasks::with_config(cfg.clone());
+        let agents_store = Agents::with_config(cfg.clone());
+        let events = adi_events::Events::with_config(cfg.clone());
+
+        let parent = store
+            .create(
+                "Migrate webhooks".into(),
+                None,
+                Some("billing".into()),
+                None,
+                None,
+                None,
+            )
+            .expect("parent");
+        let child = store
+            .create(
+                "Update handlers".into(),
+                None,
+                None,
+                None,
+                Some(parent.task.id.clone()),
+                None,
+            )
+            .expect("child");
+        let _ = store
+            .complete(&child.task.id, None)
+            .expect("complete child");
+        let _ = store.relay_pending_events();
+
+        let sessions = SessionStore::new(cfg.module("sessions").dir());
+        let sess = sessions
+            .create(
+                "solver",
+                Backend::from("process:claude"),
+                "/tmp",
+                &format!("Work task {}: migrate handlers", parent.task.id),
+            )
+            .expect("session");
+
+        let Response { status, body } = task_conversations(&store, &agents_store);
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["counts"][&parent.task.id], 1);
+
+        let Response { status, body } =
+            task_detail(&store, &agents_store, &events, &parent.task.id);
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(v["conversations"][0]["run_id"], sess.id);
+        let activity = v["activity"].as_array().unwrap();
+        assert!(activity.iter().any(|a| a["kind"] == "created"));
+        assert!(activity.iter().any(|a| a["kind"] == "subtask"));
+        assert!(activity.iter().any(|a| a["kind"] == "message"));
+
+        assert_eq!(task_detail(&store, &agents_store, &events, "").status, 400);
+        assert_eq!(
+            task_detail(&store, &agents_store, &events, "NOPE-999").status,
+            404
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn health_reports_ok_and_identity() {
         let Response { status, body } = health("adi-app", "1.2.3", Instant::now());
         assert_eq!(status, 200);

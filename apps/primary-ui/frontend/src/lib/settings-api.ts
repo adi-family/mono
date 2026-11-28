@@ -6,7 +6,12 @@ import { appApiBase } from "./app-api";
  * petname, or `undefined` for this machine.
  */
 
-export type SettingsProject = { id: string; name: string; archived_at?: number | null };
+export type SettingsProject = {
+  id: string;
+  name: string;
+  parent?: string | null;
+  archived_at?: number | null;
+};
 
 export const settingsProjectsKey = (source?: string) =>
   ["settings-projects", source ?? ""] as const;

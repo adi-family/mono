@@ -433,6 +433,37 @@ impl Pending {
     }
 }
 
+/// Summary of a conversation linked to a task, returned by [`Agents::task_conversations`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSessionSummary {
+    pub agent: String,
+    pub run_id: String,
+    pub title: String,
+    pub preview: String,
+    pub turn_count: usize,
+    pub started_at: u64,
+    pub last_activity: u64,
+    pub running: bool,
+}
+
+fn collect_task_id_mentions<'a>(
+    text: &str,
+    known: &std::collections::HashSet<&'a str>,
+    out: &mut std::collections::HashSet<&'a str>,
+) {
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        if !token.is_empty()
+            && let Some(&matched) = known.get(token)
+        {
+            out.insert(matched);
+        }
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 impl Agents {
     #[must_use]
     pub fn open() -> Self {
@@ -1145,6 +1176,124 @@ impl Agents {
             .ok()
             .flatten()
             .is_some_and(|row| !row.stuck_ask_id.is_empty())
+    }
+
+    /// Count distinct conversations linked to each known task id (via dispatch bookkeeping or
+    /// mentioning the task id in a session's title or opening message).
+    #[must_use]
+    pub fn task_conversation_counts(
+        &self,
+        task_ids: &[String],
+    ) -> std::collections::BTreeMap<String, usize> {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+
+        if task_ids.is_empty() {
+            return BTreeMap::new();
+        }
+        let known: HashSet<&str> = task_ids.iter().map(String::as_str).collect();
+        let store = self.sessions();
+        let mut linked: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+
+        for (task_id, agent, run_id) in store.all_dispatch_links() {
+            if known.contains(task_id.as_str()) {
+                linked.entry(task_id).or_default().insert((agent, run_id));
+            }
+        }
+        for (agent, run_id, title, message, _, _) in store.all_session_headers() {
+            let mut matched = HashSet::new();
+            if let Some(title) = title.as_deref() {
+                collect_task_id_mentions(title, &known, &mut matched);
+            }
+            collect_task_id_mentions(&message, &known, &mut matched);
+            for task_id in matched {
+                linked
+                    .entry(task_id.to_string())
+                    .or_default()
+                    .insert((agent.clone(), run_id.clone()));
+            }
+        }
+
+        linked
+            .into_iter()
+            .map(|(task_id, sessions)| (task_id, sessions.len()))
+            .collect()
+    }
+
+    /// Conversations linked to `task_id`, newest activity first.
+    #[must_use]
+    pub fn task_conversations(&self, task_id: &str) -> Vec<TaskSessionSummary> {
+        use std::collections::HashSet;
+
+        if task_id.trim().is_empty() {
+            return Vec::new();
+        }
+        let store = self.sessions();
+        let mut known = HashSet::new();
+        known.insert(task_id);
+
+        let mut dispatch_match = HashSet::new();
+        if let Ok(Some(row)) = store.dispatch_row(task_id)
+            && !row.run_id.is_empty()
+        {
+            dispatch_match.insert((row.agent, row.run_id));
+        }
+
+        let mut seen = HashSet::new();
+        let mut results = Vec::new();
+        for (agent, run_id, title, message, started_at, last_activity) in
+            store.all_session_headers()
+        {
+            let key = (agent.clone(), run_id.clone());
+            let mut matched = dispatch_match.contains(&key);
+            if !matched {
+                let mut found = HashSet::new();
+                if let Some(t) = title.as_deref() {
+                    collect_task_id_mentions(t, &known, &mut found);
+                }
+                if found.is_empty() {
+                    collect_task_id_mentions(&message, &known, &mut found);
+                }
+                matched = !found.is_empty();
+            }
+            if !matched || !seen.insert(key) {
+                continue;
+            }
+            let running = store
+                .get(&agent, &run_id)
+                .is_some_and(|record| Self::session_is_alive(&store, &record));
+            let clean_message = collapse_whitespace(&message);
+            let display_title = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let truncated: String = clean_message.chars().take(120).collect();
+                    if truncated.is_empty() {
+                        format!("{agent} conversation")
+                    } else {
+                        truncated
+                    }
+                });
+            let preview: String = clean_message.chars().take(200).collect();
+            let turn_count = store.turn_count(&agent, &run_id);
+            results.push(TaskSessionSummary {
+                agent,
+                run_id,
+                title: display_title,
+                preview,
+                turn_count,
+                started_at,
+                last_activity: if last_activity > 0 {
+                    last_activity
+                } else {
+                    started_at
+                },
+                running,
+            });
+        }
+        results.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+        results
     }
 
     /// The newest `limit` distinct prompts a person sent `agent` — start prompts and replies

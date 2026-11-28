@@ -76,6 +76,7 @@ pub(crate) fn tasks_view(state: State, form: TasksForm) -> AnyView {
                     tag: (!tg.is_empty()).then_some(tg),
                     parent: (!par.is_empty()).then_some(par),
                     cwd: (!dir.is_empty()).then_some(dir),
+                    assignee: None,
                 };
                 title.set(String::new());
                 details.set(String::new());

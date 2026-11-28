@@ -74,6 +74,7 @@ pub(crate) fn tasks_panel(state: State, route: RwSignal<Route>, form: TaskForm) 
                     tag: (!tg.is_empty()).then_some(tg),
                     parent: (!par.is_empty()).then_some(par),
                     cwd: (!dir.is_empty()).then_some(dir),
+                    assignee: None,
                 };
                 title.set(String::new());
                 parent.set(String::new());

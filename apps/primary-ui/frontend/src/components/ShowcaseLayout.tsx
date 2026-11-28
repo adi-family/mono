@@ -15,6 +15,7 @@ export function ShowcaseLayout() {
   const { pathname, search, hash, key } = useLocation();
   const { theme, setTheme } = useTheme();
   const isHome = pathname === "/";
+  const isTasks = pathname === "/tasks" || pathname.startsWith("/tasks/");
   const isMarketplace = pathname === "/marketplace" || pathname.startsWith("/marketplace/");
   const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
   const isInterface = pathname === "/interface";
@@ -23,15 +24,17 @@ export function ShowcaseLayout() {
     (new URLSearchParams(search).has("agent") || new URLSearchParams(search).has("run"));
   const title = isHome
     ? "Home"
-    : isMarketplace
-      ? "Marketplace"
-      : isSettings
-        ? "Settings"
-        : pathname === "/library/agents/layout-reviewer"
-          ? "Layout reviewer"
-          : pathname === "/library"
-            ? "Components"
-            : "Chats";
+    : isTasks
+      ? "Tasks"
+      : isMarketplace
+        ? "Marketplace"
+        : isSettings
+          ? "Settings"
+          : pathname === "/library/agents/layout-reviewer"
+            ? "Layout reviewer"
+            : pathname === "/library"
+              ? "Components"
+              : "Chats";
 
   useLayoutEffect(() => {
     if (!hash) window.scrollTo(0, 0);
@@ -39,12 +42,14 @@ export function ShowcaseLayout() {
 
   return (
     <AppLayout
-      data-mobile-screen={isInterface ? (chatDetail ? "conversation" : "chats") : "page"}
+      data-mobile-screen={
+        isInterface ? (chatDetail ? "conversation" : "chats") : isTasks ? "tasks" : "page"
+      }
       focusMode={focusMode}
       sidebarWidthStorageKey="adi.sidebar-width.v1"
       lang="en"
-      className={isInterface ? "overflow-hidden" : undefined}
-      surface={isInterface ? "joined" : "separate"}
+      className={isInterface || isTasks ? "overflow-hidden" : undefined}
+      surface={isInterface || isTasks ? "joined" : "separate"}
       surfaceProps={isInterface ? { className: "dark:bg-black" } : undefined}
       primaryNavigation={
         <>
@@ -81,12 +86,14 @@ export function ShowcaseLayout() {
       secondaryNavigationProps={
         isInterface ? { className: "bg-muted/50 dark:bg-background" } : undefined
       }
-      hideSecondaryNavigation={isHome || isMarketplace || isSettings}
+      hideSecondaryNavigation={isHome || isTasks || isMarketplace || isSettings}
       topbar={
         <>
           <div className="flex min-w-0 items-center gap-2">
             <span className="text-muted-foreground hidden text-sm sm:inline">
-              {isHome || isInterface || isMarketplace || isSettings ? "ADI" : "Design System"}
+              {isHome || isInterface || isTasks || isMarketplace || isSettings
+                ? "ADI"
+                : "Design System"}
             </span>
             <ChevronRight
               aria-hidden="true"
@@ -109,11 +116,12 @@ export function ShowcaseLayout() {
       contentProps={{
         id: "page-content",
         tabIndex: -1,
-        className: isInterface
-          ? "flex min-h-0 flex-col overflow-hidden p-0 sm:p-0"
-          : isHome
-            ? "flex"
-            : undefined,
+        className:
+          isInterface || isTasks
+            ? "flex min-h-0 flex-col overflow-hidden p-0 sm:p-0"
+            : isHome
+              ? "flex"
+              : undefined,
       }}
     >
       {/* A page chunk that is still loading leaves the navigation and header in place. */}

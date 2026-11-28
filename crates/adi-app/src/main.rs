@@ -638,6 +638,8 @@ const SHARED_GETS: &[&str] = &[
     "/api/settings/shared-assets",
     "/api/system",
     "/api/tasks",
+    "/api/tasks/conversations",
+    "/api/tasks/detail",
     "/api/tools",
     "/api/triggers",
     "/api/update",
@@ -968,7 +970,15 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             handlers::fleet_dismiss_nickname(projects.config(), &req.body)
         }
         ("GET", "/api/tasks") => handlers::tasks(tasks),
+        ("GET", "/api/tasks/conversations") => handlers::task_conversations(tasks, agents),
+        ("GET", "/api/tasks/detail") => handlers::task_detail(
+            tasks,
+            agents,
+            events,
+            req.query_param("id").unwrap_or_default(),
+        ),
         ("POST", "/api/tasks/create") => handlers::create_task(tasks, &req.body),
+        ("POST", "/api/tasks/update") => handlers::update_task(tasks, &req.body),
         ("POST", "/api/tasks/archive") => handlers::archive_task(tasks, &req.body),
         ("POST", "/api/tasks/reopen") => handlers::reopen_task(tasks, &req.body),
         ("POST", "/api/tasks/delete") => handlers::delete_task(tasks, &req.body),

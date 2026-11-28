@@ -1436,6 +1436,49 @@ impl SessionStore {
         dispatch::get(&conn, task_id)
     }
 
+    /// Every `(task_id, agent, run_id)` recorded by the dispatcher where a run was launched.
+    pub(crate) fn all_dispatch_links(&self) -> Vec<(String, String, String)> {
+        let Ok(conn) = self.conn() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn
+            .prepare_cached("SELECT task_id, agent, run_id FROM task_dispatch WHERE run_id != ''")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Lightweight `(agent, id, title, message, started_at, last_activity)` header for every
+    /// stored session, newest activity first, for cross-referencing tasks to conversations.
+    pub(crate) fn all_session_headers(
+        &self,
+    ) -> Vec<(String, String, Option<String>, String, u64, u64)> {
+        let Ok(conn) = self.conn() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT agent, id, title, message, started_at, last_activity \
+             FROM sessions ORDER BY last_activity DESC, started_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
     /// Write a task's dispatch row back whole.
     ///
     /// # Errors

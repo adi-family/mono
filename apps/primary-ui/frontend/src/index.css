@@ -270,6 +270,23 @@
     grid-row: 3;
   }
 
+  [data-slot="app-layout"][data-mobile-screen="tasks"] {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  [data-mobile-screen="tasks"] > [data-slot="app-layout-surface"] {
+    grid-column: 1;
+    grid-row: 2;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+    margin: 0;
+    border-radius: 0;
+  }
+
+  [data-mobile-screen="tasks"] > [data-slot="app-layout-surface"] > [data-slot="app-content"] {
+    grid-row: 1;
+  }
+
   /* The inbox and an open conversation are each one full-height screen with their own header. */
   [data-slot="app-layout"][data-mobile-screen="chats"],
   [data-slot="app-layout"][data-mobile-screen="conversation"] {

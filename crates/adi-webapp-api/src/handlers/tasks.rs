@@ -1,8 +1,11 @@
-use adi_tasks::Error as TaskStoreError;
-use adi_tasks::TaskView;
-use adi_tasks::Tasks;
+use adi_agents::Agents;
+use adi_events::Events;
+use adi_tasks::{Error as TaskStoreError, NewTask as StoreNewTask, TaskPatch, TaskView, Tasks};
 
-use crate::types::{CompleteTask, GiveUpTask, NewTask, TaskRef, TaskRow, TasksState};
+use crate::types::{
+    CompleteTask, GiveUpTask, NewTask, TaskActivityDto, TaskConversationDto,
+    TaskConversationsState, TaskDetailState, TaskRef, TaskRow, TasksState, UpdateTask,
+};
 
 use super::response::{FromBody, Response, error, mutate, ok_json};
 
@@ -28,17 +31,190 @@ pub fn create_task(store: &Tasks, body: &[u8]) -> Response {
     mutate(
         body,
         |req: NewTask| {
-            store.create(
-                req.title.trim().to_string(),
-                req.details,
-                req.project,
-                req.tag,
-                req.parent,
-                req.cwd,
+            store.create_full(StoreNewTask {
+                title: req.title.trim().to_string(),
+                details: req.details,
+                project: req.project,
+                tag: req.tag,
+                parent: req.parent,
+                cwd: req.cwd,
+                assignee: req.assignee,
+                ..StoreNewTask::default()
+            })
+        },
+        || tasks(store),
+    )
+}
+
+/// `POST /api/tasks/update` — edit mutable fields of a task, then report the fresh tree.
+#[must_use]
+pub fn update_task(store: &Tasks, body: &[u8]) -> Response {
+    mutate(
+        body,
+        |req: UpdateTask| {
+            store.update(
+                req.id.trim(),
+                TaskPatch {
+                    title: req.title,
+                    details: req.details,
+                    tag: req.tag,
+                    assignee: req.assignee,
+                    cwd: req.cwd,
+                    parent: req.parent,
+                },
             )
         },
         || tasks(store),
     )
+}
+
+/// `GET /api/tasks/conversations` — count of linked agent conversations per task id.
+#[must_use]
+pub fn task_conversations(store: &Tasks, agents: &Agents) -> Response {
+    let views = match store.list(None, None, None, None) {
+        Ok(views) => views,
+        Err(e) => return Response::from(&e),
+    };
+    let ids: Vec<String> = views.into_iter().map(|v| v.task.id).collect();
+    let counts = agents.task_conversation_counts(&ids);
+    ok_json(&TaskConversationsState { counts })
+}
+
+/// `GET /api/tasks/detail?id=<id>` — linked conversations and activity timeline for one task.
+#[must_use]
+pub fn task_detail(store: &Tasks, agents: &Agents, events: &Events, id: &str) -> Response {
+    let id = id.trim();
+    if id.is_empty() {
+        return error(400, "query parameter `id` is required");
+    }
+    let view = match store.get(id) {
+        Ok(view) => view,
+        Err(e) => return Response::from(&e),
+    };
+
+    let sessions = agents.task_conversations(id);
+    let conversations: Vec<TaskConversationDto> = sessions
+        .iter()
+        .map(|s| TaskConversationDto {
+            agent: s.agent.clone(),
+            run_id: s.run_id.clone(),
+            title: s.title.clone(),
+            preview: s.preview.clone(),
+            turn_count: s.turn_count,
+            last_activity: s.last_activity,
+            running: s.running,
+        })
+        .collect();
+
+    let mut activity = Vec::new();
+    let mut saw_created = false;
+    let id_needle = format!("\"{id}\"");
+    if let Ok(logged) = events.recent_matching("adi.tasks.", &id_needle, 100) {
+        for item in logged {
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&item.record.payload)
+            else {
+                continue;
+            };
+            let ev_id = payload.get("id").and_then(serde_json::Value::as_str);
+            let ev_parent = payload.get("parent").and_then(serde_json::Value::as_str);
+            let ev_title = payload
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if ev_id == Some(id) {
+                let (kind, what) = match item.record.name.as_str() {
+                    "adi.tasks.created" => {
+                        saw_created = true;
+                        ("created", "Task created".to_string())
+                    }
+                    "adi.tasks.completed" => ("status", "Marked done".to_string()),
+                    "adi.tasks.archived" => ("status", "Task archived".to_string()),
+                    "adi.tasks.reopened" => ("status", "Task reopened".to_string()),
+                    "adi.tasks.gave_up" => {
+                        let reason = payload
+                            .get("give_up_reason")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let what = if reason.is_empty() {
+                            "Agent gave up".to_string()
+                        } else {
+                            format!("Gave up: {reason}")
+                        };
+                        ("status", what)
+                    }
+                    "adi.tasks.updated" => ("updated", "Task updated".to_string()),
+                    _ => continue,
+                };
+                activity.push(TaskActivityDto {
+                    kind: kind.to_string(),
+                    what,
+                    at: item.record.emitted_at,
+                    related_task_id: None,
+                    agent: None,
+                    run_id: None,
+                });
+            } else if ev_parent == Some(id) {
+                let Some(child_id) = ev_id else {
+                    continue;
+                };
+                let label = if ev_title.is_empty() {
+                    child_id.to_string()
+                } else {
+                    ev_title.to_string()
+                };
+                let what = match item.record.name.as_str() {
+                    "adi.tasks.created" => format!("Subtask added: {label}"),
+                    "adi.tasks.completed" => format!("{label} marked done"),
+                    "adi.tasks.archived" => format!("{label} archived"),
+                    "adi.tasks.reopened" => format!("{label} reopened"),
+                    _ => continue,
+                };
+                activity.push(TaskActivityDto {
+                    kind: "subtask".to_string(),
+                    what,
+                    at: item.record.emitted_at,
+                    related_task_id: Some(child_id.to_string()),
+                    agent: None,
+                    run_id: None,
+                });
+            }
+        }
+    }
+
+    if !saw_created && view.task.created_at > 0 {
+        activity.push(TaskActivityDto {
+            kind: "created".to_string(),
+            what: "Task created".to_string(),
+            at: view.task.created_at,
+            related_task_id: None,
+            agent: None,
+            run_id: None,
+        });
+    }
+
+    for session in &sessions {
+        let at_secs = if session.last_activity > 10_000_000_000 {
+            session.last_activity / 1000
+        } else {
+            session.last_activity
+        };
+        activity.push(TaskActivityDto {
+            kind: "message".to_string(),
+            what: format!("Conversation with {}: {}", session.agent, session.title),
+            at: at_secs,
+            related_task_id: None,
+            agent: Some(session.agent.clone()),
+            run_id: Some(session.run_id.clone()),
+        });
+    }
+
+    activity.sort_by(|a, b| a.at.cmp(&b.at));
+
+    ok_json(&TaskDetailState {
+        id: id.to_string(),
+        conversations,
+        activity,
+    })
 }
 
 /// `POST /api/tasks/archive` — archive a task (stored status `archived`), then report the fresh
@@ -150,6 +326,15 @@ impl FromBody for NewTask {
 
     fn is_complete(&self) -> bool {
         !self.title.trim().is_empty()
+    }
+}
+
+impl FromBody for UpdateTask {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"id\": \"…\", ... } with a non-empty task id";
+
+    fn is_complete(&self) -> bool {
+        !self.id.trim().is_empty()
     }
 }
 

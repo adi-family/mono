@@ -73,6 +73,8 @@ fn watchable(method: &str, path: &str) -> Option<Duration> {
             | "/api/secrets"
             | "/api/settings/shared-assets"
             | "/api/tasks"
+            | "/api/tasks/conversations"
+            | "/api/tasks/detail"
             | "/api/tools"
             | "/api/triggers"
             | "/api/usage-events" => Some(SLOW),

@@ -481,6 +481,44 @@ impl Events {
         Ok(seq.map_or(0, seq_of))
     }
 
+    /// Up to `limit` most recent events whose `name` starts with `name_prefix` and whose raw
+    /// `payload` contains `payload_contains`, returned in chronological (`seq ASC`) order.
+    /// Pure read — never touches any subscriber cursor.
+    ///
+    /// # Errors
+    /// [`Error::Sqlite`] on a read failure.
+    pub fn recent_matching(
+        &self,
+        name_prefix: &str,
+        payload_contains: &str,
+        limit: usize,
+    ) -> Result<Vec<LoggedEvent>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT seq, name, payload, emitted_at FROM events \
+             WHERE substr(name, 1, length(?1)) = ?1 \
+               AND (?2 = '' OR instr(payload, ?2) > 0) \
+             ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let mut rows = stmt
+            .query_map(
+                params![name_prefix, payload_contains, seq_param(limit as u64)],
+                |row| {
+                    Ok(LoggedEvent {
+                        seq: seq_of(row.get(0)?),
+                        record: EventRecord {
+                            name: row.get(1)?,
+                            payload: row.get(2)?,
+                            emitted_at: seq_of(row.get(3)?),
+                        },
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// Drop every event older than `max_age` that **every** registered subscriber has already
     /// passed — a subscriber with no cursor row at all (never once caught up) blocks retention
     /// entirely, by design: "never before every cursor has passed" is only honored by refusing to
@@ -781,6 +819,28 @@ mod tests {
         assert_eq!(second_read.len(), 1);
         assert_eq!(first_read[0].seq, second_read[0].seq);
         assert_eq!(first_read[0].record, second_read[0].record);
+    }
+
+    #[test]
+    fn recent_matching_filters_by_prefix_and_payload_without_moving_cursors() {
+        let bus = scratch("recent-matching");
+        bus.emit("adi.tasks.created", r#"{"id":"T-1","title":"first"}"#)
+            .expect("emit 1");
+        bus.emit("adi.other.event", r#"{"id":"T-1"}"#)
+            .expect("emit 2");
+        bus.emit("adi.tasks.created", r#"{"id":"T-2","parent":"T-1"}"#)
+            .expect("emit 3");
+        bus.emit("adi.tasks.completed", r#"{"id":"T-9"}"#)
+            .expect("emit 4");
+
+        let matched = bus
+            .recent_matching("adi.tasks.", "\"T-1\"", 10)
+            .expect("match");
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].record.name, "adi.tasks.created");
+        assert!(matched[0].record.payload.contains("\"first\""));
+        assert!(matched[1].record.payload.contains("\"T-2\""));
+        assert_eq!(bus.cursor("sub").expect("cursor untouched"), 0);
     }
 
     /// Catch-up after downtime: nothing about replay depends on when the subscriber first looked —

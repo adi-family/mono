@@ -1,0 +1,302 @@
+/// <reference types="node" />
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  buildTaskIndex,
+  collectProjectOptions,
+  defaultTaskFilters,
+  defaultTaskSort,
+  filterTasks,
+  focusBreadcrumbs,
+  formatRelativeAge,
+  NO_PROJECT_VALUE,
+  toggleStatusFilter,
+  toggleTaskSort,
+  uiStatusOf,
+  UNASSIGNED_VALUE,
+  type TaskRow,
+} from "./tasks";
+
+function makeTask(overrides: Partial<TaskRow> & Pick<TaskRow, "id" | "title">): TaskRow {
+  return {
+    status: "open",
+    effective: "ready",
+    children_total: 0,
+    children_open: 0,
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_000,
+    ...overrides,
+  };
+}
+
+test("maps effective status into UI statuses", () => {
+  assert.equal(uiStatusOf({ status: "open", effective: "ready" }), "open");
+  assert.equal(uiStatusOf({ status: "open", effective: "blocked" }), "blocked");
+  assert.equal(uiStatusOf({ status: "done", effective: "done" }), "done");
+  assert.equal(uiStatusOf({ status: "archived", effective: "archived" }), "archived");
+});
+
+test("builds tree rollups, chat counts, and handles orphan parents", () => {
+  const tasks: TaskRow[] = [
+    makeTask({ id: "T-1", title: "Parent", effective: "blocked", updated_at: 500 }),
+    makeTask({ id: "T-2", title: "Sub 1", parent: "T-1", status: "done", effective: "done" }),
+    makeTask({ id: "T-3", title: "Sub 2", parent: "T-1", status: "open", effective: "ready" }),
+    makeTask({ id: "T-4", title: "Orphan", parent: "DELETED-9" }),
+  ];
+  const index = buildTaskIndex(tasks, { "T-1": 4, "T-3": 1 });
+
+  const parent = index.enrichedById.get("T-1")!;
+  assert.equal(parent.hasSubs, true);
+  assert.equal(parent.subsTotal, 2);
+  assert.equal(parent.subsDone, 1);
+  assert.equal(parent.subsOpen, 1);
+  assert.equal(parent.subsPct, 50);
+  assert.equal(parent.subsLabel, "1/2");
+  assert.equal(parent.chats, 4);
+
+  const roots = index.childrenByParent.get(null) ?? [];
+  assert.deepEqual(
+    roots.map((t) => t.id),
+    ["T-1", "T-4"],
+  );
+});
+
+test("builds focus breadcrumbs from root to focused task and guards cycles", () => {
+  const tasks: TaskRow[] = [
+    makeTask({ id: "T-1", title: "Root" }),
+    makeTask({ id: "T-2", title: "Mid", parent: "T-1" }),
+    makeTask({ id: "T-3", title: "Leaf", parent: "T-2" }),
+  ];
+  const index = buildTaskIndex(tasks);
+  assert.deepEqual(
+    focusBreadcrumbs("T-3", index.byId).map((t) => t.id),
+    ["T-1", "T-2", "T-3"],
+  );
+  assert.deepEqual(focusBreadcrumbs(null, index.byId), []);
+
+  const cyclic = new Map<string, TaskRow>([
+    ["A", makeTask({ id: "A", title: "A", parent: "B" })],
+    ["B", makeTask({ id: "B", title: "B", parent: "A" })],
+  ]);
+  assert.deepEqual(
+    focusBreadcrumbs("A", cyclic).map((t) => t.id),
+    ["B", "A"],
+  );
+});
+
+test("filters by project, status, focus, assignee, subtasks, conversations, and search", () => {
+  const now = 1_700_010_000;
+  const tasks: TaskRow[] = [
+    makeTask({
+      id: "BILL-1",
+      title: "Migrate billing webhooks",
+      project: "billing",
+      effective: "blocked",
+      assignee: "ihor",
+      updated_at: now - 120,
+    }),
+    makeTask({
+      id: "BILL-2",
+      title: "Write DB migration",
+      project: "billing",
+      parent: "BILL-1",
+      effective: "ready",
+      assignee: "ihor",
+      updated_at: now - 300,
+    }),
+    makeTask({
+      id: "DATA-1",
+      title: "Weekly churn report",
+      project: "data",
+      effective: "ready",
+      assignee: "viacheslav",
+      tag: "weekly",
+      updated_at: now - 4000,
+    }),
+    makeTask({
+      id: "t1",
+      title: "Projectless done task",
+      status: "done",
+      effective: "done",
+      updated_at: now - 90000,
+    }),
+  ];
+  const index = buildTaskIndex(tasks, { "BILL-1": 3, "BILL-2": 1 });
+
+  const top = filterTasks(index, null, defaultTaskFilters, now);
+  assert.deepEqual(
+    top.tasks.map((t) => t.row.id),
+    ["BILL-1", "DATA-1", "t1"],
+  );
+  assert.deepEqual(top.counts, { all: 3, open: 1, blocked: 1, done: 1, archived: 0 });
+
+  const focused = filterTasks(index, "BILL-1", defaultTaskFilters, now);
+  assert.deepEqual(
+    focused.tasks.map((t) => t.row.id),
+    ["BILL-2"],
+  );
+  assert.equal(focused.counts.open, 1);
+
+  const searched = filterTasks(index, null, { ...defaultTaskFilters, search: "db migration" }, now);
+  assert.equal(searched.searchingAllLevels, true);
+  assert.deepEqual(
+    searched.tasks.map((t) => t.row.id),
+    ["BILL-2"],
+  );
+
+  assert.deepEqual(
+    filterTasks(index, null, { ...defaultTaskFilters, project: NO_PROJECT_VALUE }, now).tasks.map(
+      (t) => t.row.id,
+    ),
+    ["t1"],
+  );
+  assert.deepEqual(
+    filterTasks(index, null, { ...defaultTaskFilters, assignee: UNASSIGNED_VALUE }, now).tasks.map(
+      (t) => t.row.id,
+    ),
+    ["t1"],
+  );
+  assert.deepEqual(
+    filterTasks(index, null, { ...defaultTaskFilters, updated: "1h" }, now).tasks.map(
+      (t) => t.row.id,
+    ),
+    ["BILL-1"],
+  );
+  assert.deepEqual(
+    filterTasks(index, null, { ...defaultTaskFilters, hasSubtasks: "yes" }, now).tasks.map(
+      (t) => t.row.id,
+    ),
+    ["BILL-1"],
+  );
+  assert.deepEqual(
+    filterTasks(index, null, { ...defaultTaskFilters, hasConversations: "yes" }, now).tasks.map(
+      (t) => t.row.id,
+    ),
+    ["BILL-1"],
+  );
+  assert.deepEqual(
+    filterTasks(index, null, { ...defaultTaskFilters, tag: "weekly" }, now).tasks.map(
+      (t) => t.row.id,
+    ),
+    ["DATA-1"],
+  );
+
+  // Multi-select statuses: combining open + blocked matches both while keeping all status counts intact.
+  const multi = filterTasks(
+    index,
+    null,
+    { ...defaultTaskFilters, statuses: ["open", "blocked"] },
+    now,
+  );
+  assert.deepEqual(
+    multi.tasks.map((t) => t.row.id),
+    ["BILL-1", "DATA-1"],
+  );
+  assert.deepEqual(multi.counts, { all: 3, open: 1, blocked: 1, done: 1, archived: 0 });
+
+  assert.deepEqual(toggleStatusFilter([], "open"), ["open"]);
+  assert.deepEqual(toggleStatusFilter(["open"], "blocked"), ["open", "blocked"]);
+  assert.deepEqual(toggleStatusFilter(["open", "blocked"], "open"), ["blocked"]);
+  assert.deepEqual(toggleStatusFilter(["blocked"], "blocked"), []);
+
+  // Column sorting
+  assert.deepEqual(toggleTaskSort(defaultTaskSort, "updated"), {
+    column: "updated",
+    direction: "asc",
+  });
+  assert.deepEqual(toggleTaskSort(defaultTaskSort, "task"), {
+    column: "task",
+    direction: "asc",
+  });
+  assert.deepEqual(toggleTaskSort(defaultTaskSort, "chats"), {
+    column: "chats",
+    direction: "desc",
+  });
+  assert.deepEqual(
+    filterTasks(index, null, defaultTaskFilters, now, {
+      column: "task",
+      direction: "asc",
+    }).tasks.map((t) => t.row.id),
+    ["BILL-1", "t1", "DATA-1"],
+  );
+  assert.deepEqual(
+    filterTasks(index, null, defaultTaskFilters, now, {
+      column: "updated",
+      direction: "asc",
+    }).tasks.map((t) => t.row.id),
+    ["t1", "DATA-1", "BILL-1"],
+  );
+  assert.deepEqual(
+    filterTasks(index, null, defaultTaskFilters, now, {
+      column: "subtasks",
+      direction: "desc",
+    }).tasks.map((t) => t.row.id),
+    ["BILL-1", "DATA-1", "t1"],
+  );
+});
+
+test("collects hierarchical project options, filters project subtrees, and formats relative ages", () => {
+  const projects = [
+    { id: "adi", name: "ADI", parent: null },
+    { id: "adi-design", name: "ADI Design", parent: "adi" },
+    { id: "adi-tokens", name: "Tokens", parent: "adi-design" },
+    { id: "growth", name: "Growth", parent: null },
+  ];
+  const tasks = [
+    makeTask({ id: "A-1", title: "Root ADI task", project: "adi" }),
+    makeTask({ id: "AD-1", title: "Subproject task", project: "adi-design" }),
+    makeTask({ id: "AT-1", title: "Grandchild task", project: "adi-tokens" }),
+    makeTask({ id: "G-1", title: "Growth task", project: "growth" }),
+    makeTask({ id: "t1", title: "No project task" }),
+  ];
+
+  const options = collectProjectOptions(tasks, projects);
+  assert.deepEqual(
+    options.map((o) => ({
+      value: o.value,
+      label: o.label,
+      pathLabel: o.pathLabel,
+      depth: o.depth,
+    })),
+    [
+      { value: "all", label: "All projects", pathLabel: "All projects", depth: 0 },
+      { value: "adi", label: "ADI", pathLabel: "ADI", depth: 0 },
+      { value: "adi-design", label: "ADI Design", pathLabel: "ADI / ADI Design", depth: 1 },
+      { value: "adi-tokens", label: "Tokens", pathLabel: "ADI / ADI Design / Tokens", depth: 2 },
+      { value: "growth", label: "Growth", pathLabel: "Growth", depth: 0 },
+      { value: NO_PROJECT_VALUE, label: "No project", pathLabel: "No project", depth: 0 },
+    ],
+  );
+
+  // Filtering by a parent project includes tasks in its subprojects too.
+  const idx = buildTaskIndex(tasks);
+  assert.deepEqual(
+    filterTasks(
+      idx,
+      null,
+      { ...defaultTaskFilters, project: "adi" },
+      1_700_000_000,
+      defaultTaskSort,
+      projects,
+    ).tasks.map((t) => t.row.id),
+    ["A-1", "AD-1", "AT-1"],
+  );
+  assert.deepEqual(
+    filterTasks(
+      idx,
+      null,
+      { ...defaultTaskFilters, project: "adi-design" },
+      1_700_000_000,
+      defaultTaskSort,
+      projects,
+    ).tasks.map((t) => t.row.id),
+    ["AD-1", "AT-1"],
+  );
+
+  const nowMs = 1_700_000_000_000;
+  assert.equal(formatRelativeAge(1_700_000_000 - 20, nowMs), "now");
+  assert.equal(formatRelativeAge(1_700_000_000 - 180, nowMs), "3m");
+  assert.equal(formatRelativeAge(1_700_000_000 - 7200, nowMs), "2h");
+  assert.equal(formatRelativeAge(1_700_000_000 - 172800, nowMs), "2d");
+});

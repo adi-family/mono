@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-177 structs · 53 enums · 5 type aliases across 67 files.
+178 structs · 53 enums · 5 type aliases across 67 files.
 
 ## Index
 
@@ -36,7 +36,7 @@
 - [`src/goals.rs`](#srcgoalsrs) — `Nudged`
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
-- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Agents`, `Pending`, `SimBlock`, `SimResult`, `SimTurn`
+- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Agents`, `Pending`, `TaskSessionSummary`, `SimBlock`, `SimResult`, `SimTurn`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
 - [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `LlmBackends`
 - [`src/llm/chain.rs`](#srcllmchainrs) — `AgentBackendEntry`, `StartAt`, `ResolvedBackend`, `ResolvedChain`, `PinnedChain`
@@ -1983,6 +1983,24 @@ struct Pending {
     awaiting: std::collections::HashSet<String>,
     queued: std::collections::HashSet<String>,
     asked: std::collections::HashSet<String>,
+}
+```
+
+### struct `TaskSessionSummary`
+
+Summary of a conversation linked to a task, returned by `Agents::task_conversations`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSessionSummary {
+    pub agent: String,
+    pub run_id: String,
+    pub title: String,
+    pub preview: String,
+    pub turn_count: usize,
+    pub started_at: u64,
+    pub last_activity: u64,
+    pub running: bool,
 }
 ```
 
