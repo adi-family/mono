@@ -20,6 +20,14 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.50.0 — 2026-11-28
+
+### Added
+
+- A Tasks page in the primary interface: browse projects and subtasks, filter and search tasks, create or edit them, change their status, and open linked conversations and activity history.
+- A Knowledge page in the primary interface: browse shared, project, and agent knowledge bases, create and edit notes, search by meaning or text, and re-embed stale notes.
+- Both pages can work with this machine or a selected paired machine, and have entries in the main navigation.
+
 ## 1.49.0 — 2026-11-28
 
 ### Added
