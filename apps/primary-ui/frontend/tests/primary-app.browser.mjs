@@ -21,7 +21,7 @@ const chrome = Bun.spawn([
   "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "about:blank",
 ], { stdout: "ignore", stderr: "ignore" });
 
-const readPosts = new Set(["/api/agents/run/peek", "/api/agents/run/steps", "/api/triggers/log", "/api/diagnostics/query"]);
+const readPosts = new Set(["/api/agents/run/peek", "/api/agents/run/steps", "/api/triggers/log", "/api/diagnostics/query", "/api/knowledge/notes", "/api/knowledge/note/get", "/api/knowledge/search"]);
 // The rail's event log files each event the page reports with `POST /api/diagnostics/report`,
 // which adds a row to the machine's stored log. A read-only smoke must not, so it is acknowledged
 // here without leaving Chrome. Listed in the summary like the stubbed requests.
@@ -315,7 +315,7 @@ try {
     await check("Tasks sits between Chats and Marketplace in navigation and renders live tasks", async () => {
       await navigate("/", grid);
       const navLabels = await evaluate(`Array.from(document.querySelectorAll('[data-slot="global-navigation"] a[aria-label]'), a => a.getAttribute('aria-label'))`);
-      assert.deepEqual(navLabels.slice(0, 4), ["ADI home", "Chats", "Tasks", "Marketplace"], "left bar order is Home, Chats, Tasks, Marketplace");
+      assert.deepEqual(navLabels.slice(0, 5), ["ADI home", "Chats", "Tasks", "Knowledge", "Marketplace"], "left bar order is Home, Chats, Tasks, Knowledge, Marketplace");
       await click('[data-slot="global-navigation"] a[aria-label="Tasks"]');
       await until(() => evaluate(`location.pathname==='/tasks' && !!${q('main[aria-label="Tasks"]')}`), "Tasks page opens from global navigation");
       assert.equal(await evaluate("document.title"), "Tasks — ADI");
@@ -364,6 +364,36 @@ try {
         await until(() => evaluate(`window.previousDocument===undefined && location.pathname==='/tasks' && !!${q(settled)}`), `direct load of ${path} keeps the React Tasks shell`);
       }
       await screenshot("tasks");
+    });
+
+    await check("Knowledge renders Global home, base notes, and survives direct reload", async () => {
+      await navigate("/", grid);
+      await click('[data-slot="global-navigation"] a[aria-label="Knowledge"]');
+      await until(() => evaluate(`location.pathname==='/knowledge' && !!${q('main[aria-label="Knowledge"]')}`), "Knowledge page opens from global navigation");
+      assert.equal(await evaluate("document.title"), "Knowledge — ADI");
+      assert.equal(await evaluate(`${q('[data-slot="app-topbar"] h1')}.textContent`), "Knowledge");
+      assert.match(await evaluate(`${q('button[aria-label="Knowledge machine"]')}?.textContent ?? ''`), /This machine/);
+      const settled = '[data-slot="knowledge-home-card"], [data-slot="knowledge-empty"]';
+      await until(() => evaluate(`!!${q(settled)}`), "live knowledge bases settle");
+      const liveBases = await evaluate(`fetch('/api/knowledge').then(r => r.json()).then(d => d.bases)`);
+      assert.equal(await evaluate(`document.querySelectorAll('[data-slot="knowledge-home-card"]').length`), liveBases.length, "every knowledge base renders on Knowledge home");
+      await screenshot("knowledge-home");
+      const withNotes = liveBases.find((base) => base.notes > 0);
+      if (withNotes) {
+        await click(`[data-slot="knowledge-home-card"][data-base-id=${JSON.stringify(withNotes.id)}]`);
+        await until(() => evaluate(`!!${q('[data-slot="knowledge-note-row"]')}`), "clicking a base opens its notes");
+        assert.equal(await evaluate(`!!${q('[data-region="knowledge-bases"] [data-region="global-search"]')}`), false, "sidebar hides Search all knowledge when viewing a base");
+        assert(await evaluate(`!!${q('article[data-region="note-view"] h2')}`), "first note renders in the reader pane");
+        await screenshot("knowledge-base");
+        await click('[data-slot="knowledge-global-nav"]');
+        await until(() => evaluate(`!!${q('[data-region="knowledge-home"]')}`), "Global returns to Knowledge home");
+      }
+      assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Knowledge"] [role="alert"]').length`), 0, "no request errors on Knowledge");
+      for (const path of ["/knowledge", "/knowledge/"]) {
+        await evaluate("window.previousDocument=true");
+        await send("Page.navigate", { url: `${origin}${path}` });
+        await until(() => evaluate(`window.previousDocument===undefined && location.pathname==='/knowledge' && !!${q(settled)}`), `direct load of ${path} keeps the React Knowledge shell`);
+      }
     });
 
     await check("Secrets lists this machine's secrets by name and asks for no value", async () => {

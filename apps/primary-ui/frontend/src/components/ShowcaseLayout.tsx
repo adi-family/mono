@@ -16,6 +16,7 @@ export function ShowcaseLayout() {
   const { theme, setTheme } = useTheme();
   const isHome = pathname === "/";
   const isTasks = pathname === "/tasks" || pathname.startsWith("/tasks/");
+  const isKnowledge = pathname === "/knowledge" || pathname.startsWith("/knowledge/");
   const isMarketplace = pathname === "/marketplace" || pathname.startsWith("/marketplace/");
   const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
   const isInterface = pathname === "/interface";
@@ -26,15 +27,17 @@ export function ShowcaseLayout() {
     ? "Home"
     : isTasks
       ? "Tasks"
-      : isMarketplace
-        ? "Marketplace"
-        : isSettings
-          ? "Settings"
-          : pathname === "/library/agents/layout-reviewer"
-            ? "Layout reviewer"
-            : pathname === "/library"
-              ? "Components"
-              : "Chats";
+      : isKnowledge
+        ? "Knowledge"
+        : isMarketplace
+          ? "Marketplace"
+          : isSettings
+            ? "Settings"
+            : pathname === "/library/agents/layout-reviewer"
+              ? "Layout reviewer"
+              : pathname === "/library"
+                ? "Components"
+                : "Chats";
 
   useLayoutEffect(() => {
     if (!hash) window.scrollTo(0, 0);
@@ -43,13 +46,21 @@ export function ShowcaseLayout() {
   return (
     <AppLayout
       data-mobile-screen={
-        isInterface ? (chatDetail ? "conversation" : "chats") : isTasks ? "tasks" : "page"
+        isInterface
+          ? chatDetail
+            ? "conversation"
+            : "chats"
+          : isTasks
+            ? "tasks"
+            : isKnowledge
+              ? "knowledge"
+              : "page"
       }
       focusMode={focusMode}
       sidebarWidthStorageKey="adi.sidebar-width.v1"
       lang="en"
-      className={isInterface || isTasks ? "overflow-hidden" : undefined}
-      surface={isInterface || isTasks ? "joined" : "separate"}
+      className={isInterface || isTasks || isKnowledge ? "overflow-hidden" : undefined}
+      surface={isInterface || isTasks || isKnowledge ? "joined" : "separate"}
       surfaceProps={isInterface ? { className: "dark:bg-black" } : undefined}
       primaryNavigation={
         <>
@@ -86,12 +97,12 @@ export function ShowcaseLayout() {
       secondaryNavigationProps={
         isInterface ? { className: "bg-muted/50 dark:bg-background" } : undefined
       }
-      hideSecondaryNavigation={isHome || isTasks || isMarketplace || isSettings}
+      hideSecondaryNavigation={isHome || isTasks || isKnowledge || isMarketplace || isSettings}
       topbar={
         <>
           <div className="flex min-w-0 items-center gap-2">
             <span className="text-muted-foreground hidden text-sm sm:inline">
-              {isHome || isInterface || isTasks || isMarketplace || isSettings
+              {isHome || isInterface || isTasks || isKnowledge || isMarketplace || isSettings
                 ? "ADI"
                 : "Design System"}
             </span>
@@ -117,7 +128,7 @@ export function ShowcaseLayout() {
         id: "page-content",
         tabIndex: -1,
         className:
-          isInterface || isTasks
+          isInterface || isTasks || isKnowledge
             ? "flex min-h-0 flex-col overflow-hidden p-0 sm:p-0"
             : isHome
               ? "flex"

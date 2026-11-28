@@ -8,6 +8,7 @@ import { Button, cn } from "@design-system/ui";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { appHref } from "../lib/app-api";
 import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources";
+import { useKnowledgeSource } from "../lib/knowledge-source";
 import { useMarketplaceSource } from "../lib/marketplace-source";
 import { useSettingsSource } from "../lib/settings-source";
 import { useTasksSource } from "../lib/tasks-source";
@@ -31,9 +32,20 @@ export type NodeSelection = {
 function useSelection(): NodeSelection {
   const { pathname } = useLocation();
   const { sources, toggleSource } = useChatSelection();
+  const [knowledgeSource, setKnowledgeSource] = useKnowledgeSource();
   const [marketplaceSource, setMarketplaceSource] = useMarketplaceSource();
   const [settingsSource, setSettingsSource] = useSettingsSource();
   const [tasksSource, setTasksSource] = useTasksSource();
+  if (pathname === "/knowledge" || pathname.startsWith("/knowledge/")) {
+    return {
+      heading: "Knowledge on",
+      label: "Knowledge machine",
+      multiple: false,
+      chosen: [knowledgeSource],
+      isChosen: (source) => source === knowledgeSource,
+      choose: setKnowledgeSource,
+    };
+  }
   if (pathname === "/tasks" || pathname.startsWith("/tasks/")) {
     return {
       heading: "Tasks on",

@@ -270,12 +270,14 @@
     grid-row: 3;
   }
 
-  [data-slot="app-layout"][data-mobile-screen="tasks"] {
+  [data-slot="app-layout"][data-mobile-screen="tasks"],
+  [data-slot="app-layout"][data-mobile-screen="knowledge"] {
     height: 100dvh;
     overflow: hidden;
   }
 
-  [data-mobile-screen="tasks"] > [data-slot="app-layout-surface"] {
+  [data-mobile-screen="tasks"] > [data-slot="app-layout-surface"],
+  [data-mobile-screen="knowledge"] > [data-slot="app-layout-surface"] {
     grid-column: 1;
     grid-row: 2;
     grid-template: minmax(0, 1fr) / minmax(0, 1fr);
@@ -283,7 +285,8 @@
     border-radius: 0;
   }
 
-  [data-mobile-screen="tasks"] > [data-slot="app-layout-surface"] > [data-slot="app-content"] {
+  [data-mobile-screen="tasks"] > [data-slot="app-layout-surface"] > [data-slot="app-content"],
+  [data-mobile-screen="knowledge"] > [data-slot="app-layout-surface"] > [data-slot="app-content"] {
     grid-row: 1;
   }
 

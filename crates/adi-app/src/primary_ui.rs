@@ -94,6 +94,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
         });
+    let knowledge = document == "/knowledge";
     if path == "/"
         || matches!(
             document,
@@ -107,6 +108,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
         || marketplace_package
         || settings
         || tasks
+        || knowledge
         || path.starts_with("/chat/")
     {
         return Some("index.html");
@@ -204,6 +206,8 @@ mod tests {
             "/tasks/",
             "/tasks/T-214",
             "/tasks/BUGBOUNTY-1195/",
+            "/knowledge",
+            "/knowledge/",
         ] {
             let asset = ui.read(path).unwrap_or_else(|| panic!("missing {path}"));
             assert_eq!(asset.relative, "index.html", "{path}");
@@ -235,6 +239,8 @@ mod tests {
             "/tasksy",
             "/tasks/a/b",
             "/tasks/with space",
+            "/knowledgey",
+            "/knowledge/a/b",
         ] {
             assert!(ui.read(path).is_none(), "must preserve fallback for {path}");
         }

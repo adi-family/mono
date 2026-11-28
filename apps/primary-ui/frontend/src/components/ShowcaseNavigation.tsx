@@ -1,4 +1,4 @@
-import { ListTree, MessageSquare, Settings, Store, type LucideIcon } from "lucide-react";
+import { BookOpen, ListTree, MessageSquare, Settings, Store, type LucideIcon } from "lucide-react";
 import { NavLink } from "react-router-dom";
 
 import { cn } from "@design-system/ui";
@@ -9,6 +9,7 @@ import { EventLogButton } from "./EventLog";
 const pages = [
   { to: "/interface", label: "Chats", icon: MessageSquare },
   { to: "/tasks", label: "Tasks", icon: ListTree },
+  { to: "/knowledge", label: "Knowledge", icon: BookOpen },
   { to: "/marketplace", label: "Marketplace", icon: Store },
 ];
 
@@ -69,7 +70,7 @@ export function ShowcaseNavigation() {
           <NavLink
             key={to}
             to={to}
-            end={to !== "/marketplace" && to !== "/tasks"}
+            end={to !== "/marketplace" && to !== "/tasks" && to !== "/knowledge"}
             aria-label={label}
             title={label}
             className={({ isActive }) => tabClass(isActive)}

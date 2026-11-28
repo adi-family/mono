@@ -18,6 +18,7 @@
     "test:marketplace": "bun test src/lib/marketplace.test.ts",
     "test:marketplace:browser": "bun tests/marketplace.browser.mjs",
     "test:tasks": "bun test src/lib/tasks.test.ts",
+    "test:knowledge": "bun test src/lib/knowledge.test.ts",
     "test:settings": "bun test src/lib/triggers.test.ts src/lib/secrets.test.ts",
     "test:settings:browser": "bun tests/settings.browser.mjs"
   },
