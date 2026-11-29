@@ -213,6 +213,33 @@ function thinkingCall(text: string): Call {
   return { name: "thinking", params: [["text", text]], state: "ok", result: null, anchor: null };
 }
 
+const DEFAULT_HIDDEN_EVENTS = new Set(["agent.stopped", "agent.updated"]);
+const VISIBLE_EVENT_PREFIXES = ["agent.", "task.", "knowledge.", "turn.started"];
+
+function eventVisibility(eventType: string): "visible" | "compacted" | "hidden" {
+  if (DEFAULT_HIDDEN_EVENTS.has(eventType)) return "hidden";
+  return VISIBLE_EVENT_PREFIXES.some((prefix) => eventType.startsWith(prefix))
+    ? "visible"
+    : "compacted";
+}
+
+function eventActionLabel(step: EventStep): string {
+  if (step.type === "await.registered") return "Waiting";
+  if (step.type === "turn.started") return "Turn started";
+  if (step.type.startsWith("workflow.")) return "Workflow";
+  return step.name.trim() || step.type || "Event";
+}
+
+function eventCall(step: EventStep): Call {
+  return {
+    name: eventActionLabel(step),
+    params: [["event", step.name]],
+    state: "ok",
+    result: null,
+    anchor: null,
+  };
+}
+
 function loadedRun(id: string, calls: Call[]): CallRun {
   const tools = [...new Set(calls.map((c) => c.name))];
   const head = calls.find((c) => c.state === "running") ?? calls[calls.length - 1];
@@ -351,6 +378,25 @@ function localPlatformEvent(step: EventStep): PlatformEvent {
         detail: metaStr(meta, "id"),
         action: null,
         href: step.type === "task.deleted" ? null : "/extended/tasks",
+      };
+    case "knowledge.created":
+    case "knowledge.updated":
+    case "knowledge.base_created":
+      return {
+        icon: "book-open",
+        name: step.name,
+        detail: metaStr(meta, "id") ?? metaStr(meta, "base"),
+        action: null,
+        href: null,
+      };
+    case "knowledge.deleted":
+    case "knowledge.base_deleted":
+      return {
+        icon: "trash-2",
+        name: step.name,
+        detail: metaStr(meta, "id") ?? metaStr(meta, "base"),
+        action: null,
+        href: null,
       };
     case "turn.started": {
       const unix = typeof meta?.unix === "number" ? meta.unix : null;
@@ -1076,10 +1122,18 @@ class AdiChat extends AdiElement {
           finishCalls();
           parts.push({ kind: "did", run: this.#foldedCallRun(turnIndex, step) });
           break;
-        case "event":
-          finishCalls();
-          parts.push({ kind: "event", event: platformEvent(step, this.#node !== null) });
+        case "event": {
+          const mode = eventVisibility(step.type);
+          if (mode === "hidden") break;
+          if (mode === "visible") {
+            finishCalls();
+            parts.push({ kind: "event", event: platformEvent(step, this.#node !== null) });
+          } else {
+            if (!calls.length) firstCallIndex = stepIndex;
+            calls.push(eventCall(step));
+          }
           break;
+        }
       }
     }
 
@@ -1098,6 +1152,8 @@ class AdiChat extends AdiElement {
         if (fetchedStep.kind === "tool")
           calls.push(toolCall(turnIndex, step.from + offset, fetchedStep));
         else if (fetchedStep.kind === "thinking") calls.push(thinkingCall(fetchedStep.text));
+        else if (fetchedStep.kind === "event" && eventVisibility(fetchedStep.type) !== "hidden")
+          calls.push(eventCall(fetchedStep));
       }
     }
 

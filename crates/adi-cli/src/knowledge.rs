@@ -231,7 +231,7 @@ pub(crate) fn run_knowledge(
                 }
             }
         }
-        KnowledgeCommand::Base { command } => return run_base(&store, command),
+        KnowledgeCommand::Base { command } => return run_base(&adi, &store, command),
         KnowledgeCommand::Providers { json } => {
             let providers = store.providers();
             if json {
@@ -279,6 +279,15 @@ pub(crate) fn run_knowledge(
                     },
                 )
                 .map_err(err)?;
+            adi.agents().push_event_for_caller(
+                format!("Knowledge {} added", saved.knowledge.title),
+                "knowledge.created",
+                serde_json::json!({
+                    "base": base_id.to_string(),
+                    "id": saved.knowledge.id,
+                    "title": saved.knowledge.title,
+                }),
+            );
             if json {
                 print_json(&saved);
             } else {
@@ -353,6 +362,15 @@ pub(crate) fn run_knowledge(
                 },
             };
             let saved = store.update(&base_id, &id, patch).map_err(err)?;
+            adi.agents().push_event_for_caller(
+                format!("Knowledge {} updated", saved.knowledge.title),
+                "knowledge.updated",
+                serde_json::json!({
+                    "base": base_id.to_string(),
+                    "id": saved.knowledge.id,
+                    "title": saved.knowledge.title,
+                }),
+            );
             if json {
                 print_json(&saved);
             } else {
@@ -365,6 +383,16 @@ pub(crate) fn run_knowledge(
         KnowledgeCommand::Rm { base, id, json } => {
             let base_id = parse_base(&base)?;
             let removed = store.remove(&base_id, &id).map_err(err)?;
+            if removed {
+                adi.agents().push_event_for_caller(
+                    format!("Knowledge {id} deleted"),
+                    "knowledge.deleted",
+                    serde_json::json!({
+                        "base": base_id.to_string(),
+                        "id": id,
+                    }),
+                );
+            }
             if json {
                 print_json(&serde_json::json!({ "id": id, "removed": removed }));
             } else if removed {
@@ -458,7 +486,7 @@ pub(crate) fn run_knowledge(
 }
 
 /// Dispatch a `knowledge base` subcommand.
-fn run_base(store: &KnowledgeStore, command: BaseCommand) -> Result<(), String> {
+fn run_base(adi: &Adi, store: &KnowledgeStore, command: BaseCommand) -> Result<(), String> {
     match command {
         BaseCommand::New {
             base,
@@ -476,6 +504,11 @@ fn run_base(store: &KnowledgeStore, command: BaseCommand) -> Result<(), String> 
                     parse_settings(settings)?,
                 )
                 .map_err(err)?;
+            adi.agents().push_event_for_caller(
+                format!("Knowledge base {} created", base.id),
+                "knowledge.base_created",
+                serde_json::json!({ "base": base.id.to_string() }),
+            );
             if json {
                 print_json(&base);
             } else {
@@ -490,6 +523,13 @@ fn run_base(store: &KnowledgeStore, command: BaseCommand) -> Result<(), String> 
         BaseCommand::Rm { base, json } => {
             let id = parse_base(&base)?;
             let removed = store.delete_base(&id).map_err(err)?;
+            if removed {
+                adi.agents().push_event_for_caller(
+                    format!("Knowledge base {id} deleted"),
+                    "knowledge.base_deleted",
+                    serde_json::json!({ "base": id.to_string() }),
+                );
+            }
             if json {
                 print_json(&serde_json::json!({ "base": id.to_string(), "removed": removed }));
             } else if removed {

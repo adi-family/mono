@@ -3,9 +3,14 @@ import {
   Activity as ActivityIcon,
   Archive,
   ArrowUpRight,
+  Bell,
+  BookOpen,
   Bot,
+  Check,
+  ChevronDown,
   CircleCheck,
   CircleX,
+  Flag,
   ListTree,
   Pencil,
   Play,
@@ -19,7 +24,6 @@ import {
   Button,
   ChatMessage,
   ChatMessageContent,
-  ChatMessageMeta,
   ChatToolCall,
   ChatToolCode,
   ChatToolOutput,
@@ -37,14 +41,21 @@ import {
 } from "../lib/app-chat";
 import {
   activityStatus,
+  platformNote,
   toolArguments,
   toolCode,
   toolDisplayName,
   toolSummary,
   transcriptParts,
   type EventStep,
+  type PlatformNote,
 } from "../lib/app-chat-transcript";
 import { groupErrorCount } from "../lib/app-chat-activity";
+import {
+  eventDisplayMode,
+  readChatPreferences,
+  type ChatPreferences,
+} from "../lib/chat-preferences";
 import { ChatMarkdown } from "./ChatMarkdown";
 
 export interface AppChatTranscriptProps {
@@ -56,12 +67,14 @@ export interface AppChatTranscriptProps {
   onEditMessage?: (turn: AgentTurn) => void;
   /** Set while a reset is in flight, when no other message can be edited. */
   editDisabledReason?: string;
+  /** Transcript compaction preferences; defaults to the browser's saved preferences. */
+  preferences?: ChatPreferences;
 }
 
 type ActivityProps = Pick<
   AppChatTranscriptProps,
   "conversation" | "conversations" | "onOpenConversation"
-> & { turn: number; stats?: AgentPeek["stats"] };
+> & { turn: number; stats?: AgentPeek["stats"]; preferences: ChatPreferences };
 type ToolStep = Extract<AgentStep, { kind: "tool" }>;
 type FoldedStep = Extract<AgentStep, { kind: "calls" }>;
 
@@ -182,27 +195,39 @@ function FoldedActivity({ step, ...props }: ActivityProps & { step: FoldedStep }
 
   // The calls of an earlier read stay up until the next one answers. Swapping them for a loading
   // line, or for a failure, would build every row again and close the ones the reader had opened.
-  const steps = loaded?.run === runKey ? loaded.steps : null;
+  const rawSteps = loaded?.run === runKey ? loaded.steps : null;
+  const steps = rawSteps
+    ? rawSteps.filter((item) => {
+        if (item.kind === "event")
+          return eventDisplayMode(props.preferences, item.type) !== "hidden";
+        if (item.kind === "tool")
+          return eventDisplayMode(props.preferences, "tool.call") !== "hidden";
+        if (item.kind === "thinking")
+          return eventDisplayMode(props.preferences, "thinking") !== "hidden";
+        return true;
+      })
+    : null;
   const tools = steps?.filter((item) => item.kind === "tool");
   const errorCount = tools
     ? tools.filter((item) => item.status === "error").length
     : groupErrorCount(props.stats, turn, from, to);
   const groupStatus = errorCount && status !== "running" ? "error" : activityStatus(status);
   const names = [...new Set(step.tools.map(toolDisplayName))].join(", ");
-  const countLabel = tools
-    ? `${tools.length} tool ${tools.length === 1 ? "call" : "calls"}`
-    : `${step.count} ${step.count === 1 ? "call" : "calls"}`;
+  const actionCount = steps ? steps.length : step.count;
+  const countLabel = `${actionCount} ${actionCount === 1 ? "action" : "actions"}`;
   const title = [countLabel, names].filter(Boolean).join(" · ");
   return (
     <ChatToolCall
       title={title}
+      kind="actions"
       status={groupStatus}
       group={{ errorCount }}
       statusLabels={{ cancelled: "No result returned" }}
       open={open}
       onOpenChange={setOpen}
+      className="border-border border-l-2 pl-3"
     >
-      <div className="px-3 py-2">
+      <div className="space-y-1 px-3 py-2">
         {/* Keyed by a call's place in the turn, so a refresh updates the rows already drawn. */}
         {steps?.map((item, index) => (
           <Activity key={from + index} {...props} step={item} />
@@ -249,10 +274,13 @@ function EventRow({
   step,
   conversation,
   onOpenConversation,
+  inline = false,
 }: {
   step: EventStep;
   conversation: ConversationRef;
   onOpenConversation: (ref: ConversationRef) => void;
+  /** True when rendered inside an expanded compacted actions group (matches tool call rows without a left rule). */
+  inline?: boolean;
 }) {
   const meta = step.metadata;
   const iconClass = "text-muted-foreground size-3.5 shrink-0";
@@ -325,6 +353,17 @@ function EventRow({
       detail = metaString(meta, "id");
       break;
     }
+    case "knowledge.created":
+    case "knowledge.updated":
+    case "knowledge.base_created":
+      icon = <BookOpen aria-hidden="true" className={iconClass} />;
+      detail = metaString(meta, "id") ?? metaString(meta, "base");
+      break;
+    case "knowledge.deleted":
+    case "knowledge.base_deleted":
+      icon = <Trash2 aria-hidden="true" className={iconClass} />;
+      detail = metaString(meta, "id") ?? metaString(meta, "base");
+      break;
   }
 
   const content = (
@@ -340,8 +379,9 @@ function EventRow({
     </>
   );
 
-  const baseClass =
-    "border-border text-muted-foreground flex w-full items-center gap-2 border-l-2 py-1 pl-3 pr-2 text-xs";
+  const baseClass = inline
+    ? "text-muted-foreground flex w-full min-w-0 items-center gap-1.5 py-1 text-xs leading-5"
+    : "border-border text-muted-foreground flex w-full items-center gap-2 border-l-2 py-1 pl-3 pr-2 text-xs";
 
   if (targetRef) {
     const ref = targetRef;
@@ -350,7 +390,7 @@ function EventRow({
         type="button"
         data-slot="app-chat-event"
         data-type={step.type}
-        className={`${baseClass} hover:bg-muted/50 hover:text-foreground focus-visible:ring-ring/50 rounded-r text-left transition-colors outline-none focus-visible:ring-2`}
+        className={`${baseClass} ${inline ? "hover:text-foreground rounded-sm" : "hover:bg-muted/50 hover:text-foreground rounded-r"} focus-visible:ring-ring/50 text-left transition-colors outline-none focus-visible:ring-2`}
         onClick={() => onOpenConversation(ref)}
       >
         {content}
@@ -374,6 +414,15 @@ function Activity({ step, ...props }: ActivityProps & { step: AgentStep }) {
         <ChatToolCall title="Thinking">
           <ChatToolOutput label="Thinking">{step.text}</ChatToolOutput>
         </ChatToolCall>
+      );
+    case "event":
+      return (
+        <EventRow
+          step={step}
+          conversation={props.conversation}
+          onOpenConversation={props.onOpenConversation}
+          inline
+        />
       );
     case "calls":
       return <FoldedActivity {...props} step={step} />;
@@ -411,13 +460,163 @@ export function AppChatAttachments({ turn, source }: { turn: AgentTurn; source?:
   );
 }
 
-function userNote(turn: AgentTurn): string | null {
-  for (const marker of turn.markers ?? []) {
-    if (marker.kind === "await-woken") return "Agent resumed";
-    if (marker.kind === "ask-answered") return "Question answered";
-    if (marker.kind === "goal-check") return "Goal check";
+function PlatformNoteRow({
+  note,
+  turn,
+  source,
+  compact = true,
+  onOpenConversation,
+}: {
+  note: PlatformNote;
+  turn: AgentTurn;
+  source?: string;
+  compact?: boolean;
+  onOpenConversation: (ref: ConversationRef) => void;
+}) {
+  const iconClass = "size-3.5 shrink-0";
+  const icon =
+    note.kind === "await-woken" ? (
+      <Bell aria-hidden="true" className={iconClass} />
+    ) : note.kind === "ask-answered" ? (
+      <Check aria-hidden="true" className={iconClass} />
+    ) : (
+      <Flag aria-hidden="true" className={iconClass} />
+    );
+
+  const wake = note.wake;
+  const formattedPayload = wake?.payloadJson
+    ? JSON.stringify(wake.payloadJson, null, 2)
+    : (wake?.payload ?? null);
+  const hasBody = Boolean(turn.text.trim()) || turn.images.length > 0;
+
+  const header = (
+    <>
+      {icon}
+      <span className="shrink-0 font-medium">{note.label}</span>
+      {note.code && (
+        <code className="text-foreground/80 min-w-0 shrink truncate font-mono text-[11px]">
+          {note.code}
+        </code>
+      )}
+      {note.qualifier && <span className="shrink-0">· {note.qualifier}</span>}
+      {note.preview && <span className="min-w-0 flex-1 truncate opacity-80">· {note.preview}</span>}
+      {note.id && (
+        <span
+          className={
+            note.preview
+              ? "shrink-0 pl-2 font-mono text-[11px]"
+              : "ml-auto shrink-0 pl-2 font-mono text-[11px]"
+          }
+        >
+          {note.id}
+        </span>
+      )}
+    </>
+  );
+
+  if (!hasBody) {
+    return (
+      <div
+        data-slot="app-chat-note"
+        data-kind={note.kind}
+        className="text-muted-foreground bg-foreground/5 flex w-full min-w-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs"
+      >
+        {header}
+      </div>
+    );
   }
-  return null;
+
+  return (
+    <details
+      data-slot="app-chat-note"
+      data-kind={note.kind}
+      open={!compact || undefined}
+      className="group/note bg-foreground/5 w-full min-w-0 rounded-md text-xs"
+    >
+      <summary className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/50 flex min-w-0 cursor-pointer list-none items-center gap-1.5 rounded-md px-3 py-1.5 outline-none focus-visible:ring-2 [&::-webkit-details-marker]:hidden">
+        {header}
+        <ChevronDown
+          aria-hidden="true"
+          className={`${!note.preview && !note.id ? "ml-auto " : ""}size-3 shrink-0 opacity-60 transition-transform group-open/note:rotate-180`}
+        />
+      </summary>
+      <div
+        data-slot="app-chat-note-body"
+        className="border-border/60 text-muted-foreground space-y-2.5 border-t px-3 py-2.5 text-xs"
+      >
+        {wake ? (
+          <>
+            {wake.explainHeadline && <p className="leading-relaxed">{wake.headline}</p>}
+            {(note.targetRef || note.runMeta) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {note.targetRef && (
+                  <button
+                    type="button"
+                    data-slot="app-chat-note-target"
+                    className="bg-muted/60 hover:bg-muted text-foreground focus-visible:ring-ring/50 inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] transition-colors outline-none focus-visible:ring-2"
+                    onClick={() => onOpenConversation(note.targetRef!)}
+                  >
+                    <Bot aria-hidden="true" className="size-3 shrink-0" />
+                    <span>{note.targetRef.agent}</span>
+                    <span className="text-muted-foreground">{note.targetRef.runId}</span>
+                    <ArrowUpRight aria-hidden="true" className="size-3 shrink-0" />
+                  </button>
+                )}
+                {note.runMeta && <span className="text-[11px]">{note.runMeta}</span>}
+              </div>
+            )}
+            {note.resultHead && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium">Result</div>
+                <div className="bg-muted/20 text-foreground/90 rounded-md border px-3 py-2">
+                  <ChatMarkdown>{note.resultHead}</ChatMarkdown>
+                </div>
+              </div>
+            )}
+            {wake.note && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium">Note</div>
+                <ChatMarkdown>{wake.note}</ChatMarkdown>
+              </div>
+            )}
+            {formattedPayload &&
+              (note.resultHead ? (
+                <details className="group/payload">
+                  <summary className="hover:text-foreground focus-visible:ring-ring/50 inline-flex cursor-pointer list-none items-center gap-1 rounded py-0.5 text-[11px] font-medium outline-none focus-visible:ring-2 [&::-webkit-details-marker]:hidden">
+                    <span>Event payload</span>
+                    <ChevronDown
+                      aria-hidden="true"
+                      className="size-3 opacity-60 transition-transform group-open/payload:rotate-180"
+                    />
+                  </summary>
+                  <div className="mt-1 overflow-hidden rounded-md border">
+                    <ChatToolOutput label="Event payload">{formattedPayload}</ChatToolOutput>
+                  </div>
+                </details>
+              ) : (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium">Event payload</div>
+                  <div className="overflow-hidden rounded-md border">
+                    <ChatToolOutput label="Event payload">{formattedPayload}</ChatToolOutput>
+                  </div>
+                </div>
+              ))}
+            {wake.checkOutput && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium">{wake.checkOutputLabel}</div>
+                <div className="overflow-hidden rounded-md border">
+                  <ChatToolOutput label={wake.checkOutputLabel}>{wake.checkOutput}</ChatToolOutput>
+                </div>
+              </div>
+            )}
+          </>
+        ) : (
+          turn.text && <ChatMarkdown>{turn.text}</ChatMarkdown>
+        )}
+        <AppChatAttachments turn={turn} source={source} />
+      </div>
+    </details>
+  );
 }
 
 /** Pass these entries directly to ChatThread to let it control message direction. */
@@ -428,7 +627,9 @@ export function appChatTranscriptEntries({
   onOpenConversation,
   onEditMessage,
   editDisabledReason,
+  preferences,
 }: AppChatTranscriptProps): ReactNode[] {
+  const prefs = preferences ?? readChatPreferences();
   const entries: ReactNode[] = [];
   // An answer in flight belongs to the newest message, so nothing can be cut out from under it.
   const editable =
@@ -440,15 +641,30 @@ export function appChatTranscriptEntries({
     if (turn.queued) return;
     const key = JSON.stringify([conversation.agent, conversation.runId, turn.seq]);
     if (turn.role === "user") {
-      const note = userNote(turn);
+      const note = platformNote(turn, conversation.source);
+      if (note) {
+        entries.push(
+          <ChatMessage
+            key={key}
+            from="system"
+            className="w-full justify-start self-start"
+            data-queued={turn.queued || undefined}
+          >
+            <PlatformNoteRow
+              key={`${key}:${prefs.compactPlatformNotes ? "compact" : "expanded"}`}
+              note={note}
+              turn={turn}
+              source={conversation.source}
+              compact={prefs.compactPlatformNotes}
+              onOpenConversation={onOpenConversation}
+            />
+          </ChatMessage>,
+        );
+        return;
+      }
       entries.push(
-        <ChatMessage
-          key={key}
-          from={note ? "system" : "user"}
-          data-queued={turn.queued || undefined}
-        >
+        <ChatMessage key={key} from="user" data-queued={turn.queued || undefined}>
           <div className="min-w-0">
-            {note && <ChatMessageMeta>{note}</ChatMessageMeta>}
             {turn.text && (
               <ChatMessageContent className="whitespace-normal">
                 <ChatMarkdown>{turn.text}</ChatMarkdown>
@@ -457,7 +673,7 @@ export function appChatTranscriptEntries({
             <AppChatAttachments turn={turn} source={conversation.source} />
           </div>
           {/* Messages sent as one batch reached the agent as one message: only the first can be cut back to. */}
-          {editable && !note && !sentWithPrevious(snapshot.turns, index) && (
+          {editable && !sentWithPrevious(snapshot.turns, index) && (
             <Button
               type="button"
               size="icon"
@@ -477,7 +693,7 @@ export function appChatTranscriptEntries({
       );
       return;
     }
-    const parts = transcriptParts(turn);
+    const parts = transcriptParts(turn, (eventType) => eventDisplayMode(prefs, eventType));
     if (!parts.length && !turn.pending && !turn.images.length) return;
     entries.push(
       <ChatMessage
@@ -509,6 +725,7 @@ export function appChatTranscriptEntries({
                     onOpenConversation={onOpenConversation}
                     turn={turn.seq}
                     stats={snapshot.stats}
+                    preferences={prefs}
                     step={step}
                   />
                 ))}

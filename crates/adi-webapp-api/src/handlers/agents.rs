@@ -616,8 +616,17 @@ fn transcript_view(
 ) -> (Vec<AgentTurn>, usize, Option<AgentChatStats>) {
     let fold = |mut turns: Vec<AgentTurn>| -> Vec<AgentTurn> {
         if req.fold {
+            let visible = req.visible_events.as_deref();
+            let hidden = req.hidden_events.as_deref();
             for turn in &mut turns {
-                turn.steps = crate::types::fold_steps(std::mem::take(&mut turn.steps));
+                let steps = std::mem::take(&mut turn.steps);
+                turn.steps = if visible.is_some() || hidden.is_some() {
+                    crate::types::fold_steps_with_step_visibility(steps, |step| {
+                        crate::types::resolve_step_visibility(step, visible, hidden)
+                    })
+                } else {
+                    crate::types::fold_steps(steps)
+                };
             }
         }
         turns

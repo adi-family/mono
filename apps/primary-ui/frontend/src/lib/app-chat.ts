@@ -1,4 +1,5 @@
 import { appApiBase } from "./app-api";
+import { foldEventRulesForRequest, readChatPreferences } from "./chat-preferences";
 import {
   readSaved,
   readSavedIn,
@@ -746,6 +747,10 @@ const savedThreadId = (ref: ConversationRef) =>
 const isLatestPage = (view: ThreadView) =>
   view.before === undefined && (view.limit ?? snapshotPageSize) === snapshotPageSize;
 
+function foldViewBody(): { fold: true; visible_events?: string[]; hidden_events?: string[] } {
+  return { fold: true, ...foldEventRulesForRequest(readChatPreferences()) };
+}
+
 export async function getConversation(
   ref: ConversationRef,
   signal?: AbortSignal,
@@ -758,7 +763,7 @@ export async function getConversation(
       {
         ...runBody(ref),
         limit: view.limit ?? snapshotPageSize,
-        fold: true,
+        ...foldViewBody(),
         ...(view.before === undefined ? {} : { before: view.before }),
       },
       ref.source,
@@ -842,7 +847,7 @@ export async function replyToConversation(
         attachments,
         mode,
         limit: snapshotPageSize,
-        fold: true,
+        ...foldViewBody(),
       },
       ref.source,
     ),
@@ -922,7 +927,7 @@ export async function cancelQueuedMessage(
         ...runBody(ref),
         index,
         limit: snapshotPageSize,
-        fold: true,
+        ...foldViewBody(),
       },
       ref.source,
     ),
@@ -946,7 +951,7 @@ export async function rewindConversation(
         ...runBody(ref),
         seq,
         limit: snapshotPageSize,
-        fold: true,
+        ...foldViewBody(),
       },
       ref.source,
     ),
@@ -978,7 +983,7 @@ export async function answerQuestion(
         ask,
         replies,
         limit: 20,
-        fold: true,
+        ...foldViewBody(),
       },
       ref.source,
     ),

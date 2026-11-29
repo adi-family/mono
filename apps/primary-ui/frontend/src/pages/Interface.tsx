@@ -23,6 +23,7 @@ import { useChatSelection } from "../lib/app-chat-selection";
 import { useChatThread } from "../lib/app-chat-thread";
 import { sameConversation } from "../lib/app-chat-sources";
 import { appConversationHref } from "../lib/app-chat-transcript";
+import { useChatPreferences } from "../lib/chat-preferences";
 
 type PendingQuestionValues = {
   answers: { selected: string[]; text: string }[];
@@ -203,6 +204,7 @@ export function Interface() {
     isRewinding,
   } = useChatThread();
   const { conversations, isLoading, renameChat, starChat } = useChatList();
+  const [preferences] = useChatPreferences();
   const {
     draft,
     setDraft,
@@ -383,6 +385,7 @@ export function Interface() {
             editDisabledReason: isRewinding
               ? "The chat is being reset to an earlier message."
               : undefined,
+            preferences,
           })}
           {ask && (
             <PendingQuestion key={`${selectionKey}:${ask.id}`} ask={ask} onAnswer={submitAnswer} />

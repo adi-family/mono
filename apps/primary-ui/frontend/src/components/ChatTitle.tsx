@@ -78,6 +78,11 @@ export function ChatTitle({
     }
   }, [editing]);
   const nameField = register("name");
+  function startRename() {
+    if (!conversation) return;
+    reset({ name: title });
+    setEditing(true);
+  }
   function close() {
     setEditing(false);
     setError("");
@@ -163,7 +168,11 @@ export function ChatTitle({
     </form>
   ) : (
     <div className="flex min-w-0 items-center gap-1">
-      <h1 className="truncate text-sm font-medium" title={title}>
+      <h1
+        className="truncate text-sm font-medium"
+        title={title}
+        onDoubleClick={conversation ? startRename : undefined}
+      >
         {title}
       </h1>
       {conversation && (
@@ -229,10 +238,7 @@ export function ChatTitle({
           variant="ghost"
           className="text-muted-foreground size-6 shrink-0"
           aria-label="Rename chat"
-          onClick={() => {
-            reset({ name: title });
-            setEditing(true);
-          }}
+          onClick={startRename}
         >
           <Pencil aria-hidden="true" className="size-3" />
         </Button>

@@ -3505,6 +3505,7 @@ pub(crate) fn chat_view(limit: usize) -> TranscriptView {
         limit: Some(limit),
         before: None,
         fold: true,
+        ..Default::default()
     }
 }
 

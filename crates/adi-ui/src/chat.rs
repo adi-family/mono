@@ -943,9 +943,9 @@ fn Did(
     on_toggle: Option<Callback<(String, bool)>>,
 ) -> impl IntoView {
     let count = if run.count == 1 {
-        "1 call".to_string()
+        "1 action".to_string()
     } else {
-        format!("{} calls", run.count)
+        format!("{} actions", run.count)
     };
     let tools = tools_line(&run.tools);
     // The one word the closed run says about its head call, when there is one worth saying.

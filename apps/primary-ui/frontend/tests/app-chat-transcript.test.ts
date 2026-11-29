@@ -5,6 +5,10 @@ import {
   activityStatus,
   agentLaunches,
   conversationHref,
+  eventActionLabel,
+  isVisibleEvent,
+  parseWakeMessage,
+  platformNote,
   startedAgents,
   toolArguments,
   toolCode,
@@ -311,5 +315,218 @@ describe("transcript ordering", () => {
     assert.equal(parts.length, 1);
     assert.equal(parts[0].key, "activity-2");
     assert.equal(parts[0].kind, "activity");
+  });
+
+  it("keeps agent, task, and knowledge events visible while compacting other events into actions", () => {
+    assert.equal(isVisibleEvent("agent.started"), true);
+    assert.equal(isVisibleEvent("agent.created"), true);
+    assert.equal(isVisibleEvent("task.created"), true);
+    assert.equal(isVisibleEvent("task.completed"), true);
+    assert.equal(isVisibleEvent("knowledge.created"), true);
+    assert.equal(isVisibleEvent("knowledge.deleted"), true);
+    assert.equal(isVisibleEvent("turn.started"), true);
+    assert.equal(isVisibleEvent("await.registered"), false);
+    assert.equal(isVisibleEvent("workflow.started"), false);
+
+    assert.equal(
+      eventActionLabel({ type: "await.registered", name: "Waiting on adi.agents.run.finished" }),
+      "Waiting",
+    );
+    assert.equal(eventActionLabel({ type: "turn.started", name: "Turn started" }), "Turn started");
+    assert.equal(toolDisplayName("Turn started"), "Turn started");
+    assert.equal(toolDisplayName("Waiting"), "Waiting");
+
+    const parts = transcriptParts(
+      turn({
+        steps: [
+          { kind: "tool", name: "mcp__adi__PyCode", input: "{}", output: "", status: "ok" },
+          { kind: "event", name: "Agent helper stopped", type: "agent.stopped" },
+          { kind: "event", name: "Agent helper updated", type: "agent.updated" },
+          { kind: "event", name: "Waiting on build", type: "await.registered" },
+          { kind: "event", name: "Agent reviewer started", type: "agent.started" },
+          { kind: "tool", name: "Bash", input: "{}", output: "", status: "ok" },
+          { kind: "event", name: "Task T-1 created", type: "task.created" },
+          { kind: "event", name: "Knowledge note added", type: "knowledge.created" },
+        ],
+      }),
+    );
+
+    assert.deepEqual(
+      parts.map((part) =>
+        part.kind === "activity"
+          ? ["activity", part.steps.map(({ step }) => step.kind)]
+          : [part.kind, part.kind === "event" ? part.step.type : part.text],
+      ),
+      [
+        ["activity", ["tool", "event"]],
+        ["event", "agent.started"],
+        ["activity", ["tool"]],
+        ["event", "task.created"],
+        ["event", "knowledge.created"],
+      ],
+    );
+
+    // Hidden tool calls are omitted from activity as well.
+    const noTools = transcriptParts(
+      turn({
+        steps: [
+          { kind: "tool", name: "Bash", input: "{}", output: "", status: "ok" },
+          { kind: "event", name: "Agent reviewer started", type: "agent.started" },
+        ],
+      }),
+      (type) => (type === "tool.call" ? "hidden" : "visible"),
+    );
+    assert.deepEqual(
+      noTools.map((part) => (part.kind === "event" ? part.step.type : part.kind)),
+      ["agent.started"],
+    );
+  });
+});
+
+describe("compact platform notes", () => {
+  it("parses an await-woken run.finished turn into a compact summary with structured details", () => {
+    const payload = {
+      agent: "bb-finding-assessor",
+      run_id: "1795883447776-0000",
+      terminal_reason: "completed",
+      is_error: false,
+      duration_ms: 2868656,
+      active_ms: 469107,
+      cost_micro_usd: 2084679,
+      result_head: "Assessment filed.\n\n## Verdict — PARK",
+    };
+    const text = [
+      "Woken by adi.agents.run.finished.",
+      "",
+      "What you asked to be told:",
+      "",
+      "Read its verdict and report back to the operator.",
+      "",
+      "The event's payload:",
+      "",
+      JSON.stringify(payload),
+      "",
+      "This await is spent. Register another one if you still need to be woken later.",
+    ].join("\n");
+
+    const note = platformNote(
+      turn({
+        role: "user",
+        text,
+        markers: [
+          {
+            kind: "await-woken",
+            id: "w-1795883447-0001",
+            cause: "event",
+            event: "adi.agents.run.finished",
+            check: false,
+          },
+        ],
+      }),
+      "node-a",
+    );
+
+    assert.ok(note);
+    assert.equal(note.kind, "await-woken");
+    assert.equal(note.label, "Woken by");
+    assert.equal(note.code, "adi.agents.run.finished");
+    assert.equal(note.qualifier, null);
+    assert.equal(note.preview, "bb-finding-assessor completed");
+    assert.equal(note.id, "w-1795883447-0001");
+    assert.deepEqual(note.targetRef, {
+      agent: "bb-finding-assessor",
+      runId: "1795883447776-0000",
+      source: "node-a",
+    });
+    assert.equal(note.runMeta, "completed · 47m 49s · $2.08");
+    assert.equal(note.resultHead, "Assessment filed.\n\n## Verdict — PARK");
+    assert.equal(note.wake?.note, "Read its verdict and report back to the operator.");
+    assert.equal(note.wake?.explainHeadline, false);
+    assert.equal(note.wake?.checkOutput, null);
+  });
+
+  it("summarizes timer, checked, expired, dead, and broken awaits", () => {
+    const checked = platformNote(
+      turn({
+        role: "user",
+        text: [
+          "Your check passed.",
+          "",
+          "What you asked to be told:",
+          "",
+          "Verify deployment health",
+          "",
+          "What your check printed:",
+          "",
+          "HTTP 200 OK",
+          "",
+          "This await is spent. Register another one if you still need to be woken later.",
+        ].join("\n"),
+        markers: [{ kind: "await-woken", id: "a1", cause: "timer", event: "", check: true }],
+      }),
+    );
+    assert.equal(checked?.label, "Woken by timer");
+    assert.equal(checked?.qualifier, "check passed");
+    assert.equal(checked?.preview, "Verify deployment health");
+    assert.equal(checked?.wake?.checkOutput, "HTTP 200 OK");
+    assert.equal(checked?.wake?.checkOutputLabel, "Check output");
+
+    const broken = platformNote(
+      turn({
+        role: "user",
+        text: [
+          "Your check could not be run, 3 times in a row.",
+          "",
+          "What went wrong:",
+          "",
+          "sh: adi-mono: not found",
+          "",
+          "This await is spent. Register another one if you still need to be woken later.",
+        ].join("\n"),
+        markers: [{ kind: "await-woken", id: "a2", cause: "broken", event: "", check: false }],
+      }),
+    );
+    assert.equal(broken?.label, "Await check failed");
+    assert.equal(broken?.wake?.explainHeadline, true);
+    assert.equal(broken?.wake?.checkOutputLabel, "What went wrong");
+    assert.equal(broken?.wake?.checkOutput, "sh: adi-mono: not found");
+  });
+
+  it("summarizes ask-answered and goal-check turns and ignores ordinary user turns", () => {
+    const answered = platformNote(
+      turn({
+        role: "user",
+        text: "\nWhich label?\n> Compact\n",
+        markers: [
+          { kind: "ask-answered", id: "ask-7", by: "person" },
+          { kind: "from", node: "laptop", user: "igor" },
+        ],
+      }),
+    );
+    assert.equal(answered?.kind, "ask-answered");
+    assert.equal(answered?.label, "Question answered");
+    assert.equal(answered?.qualifier, "laptop/igor");
+    assert.equal(answered?.preview, "Compact");
+    assert.equal(answered?.id, "ask-7");
+
+    const goal = platformNote(
+      turn({
+        role: "user",
+        text: "This conversation has fallen quiet with 2 open goals.",
+        markers: [{ kind: "goal-check", open: 2 }],
+      }),
+    );
+    assert.equal(goal?.kind, "goal-check");
+    assert.equal(goal?.label, "Goal check");
+    assert.equal(goal?.qualifier, "2 open");
+
+    assert.equal(platformNote(turn({ role: "user", text: "Hello" })), null);
+    assert.equal(
+      platformNote(
+        turn({ role: "user", text: "Hello", markers: [{ kind: "from", node: "a", user: "b" }] }),
+      ),
+      null,
+    );
+    assert.equal(parseWakeMessage("Just plain custom text"), null);
   });
 });

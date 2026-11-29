@@ -9,6 +9,7 @@ import {
   FileCode2,
   FilePenLine,
   GitBranch,
+  Layers,
   LoaderCircle,
   SquareCode,
   SquareTerminal,
@@ -24,7 +25,7 @@ import {
   type CodeLanguage,
 } from "../lib/highlight";
 
-type ChatToolCallKind = "terminal" | "code" | "git" | "edit" | "agent" | "tool";
+type ChatToolCallKind = "terminal" | "code" | "git" | "edit" | "agent" | "actions" | "tool";
 type ChatToolCallStatus = "pending" | "running" | "completed" | "error" | "cancelled";
 
 type ChatToolCallProps = React.ComponentProps<"div"> & {
@@ -50,6 +51,7 @@ const kindIcons = {
   git: GitBranch,
   edit: FilePenLine,
   agent: Bot,
+  actions: Layers,
   tool: Wrench,
 };
 const statusIcons = {

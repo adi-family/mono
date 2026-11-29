@@ -294,7 +294,7 @@ try {
     const old = await evaluate(`(() => {const a=${q('[data-slot="settings-old-ui"]')};return {tag:a.tagName,href:a.href,text:a.textContent.trim()};})()`);
     assert.deepEqual([old.tag, old.text], ["A", "Old UI settings"]);
     assert.equal(new URL(old.href).pathname, "/extended/settings", "the old settings stay one click away");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Secrets", null, "/settings/secrets"]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Secrets", null, "/settings/secrets"], ["Preferences", null, "/settings/preferences"]]);
     assert.deepEqual(await rowNames(), ["deploy-hook", "rewards-watch", "task-events"]);
     assert.equal((await text('[data-slot="triggers-count"]')).trim(), "3 triggers · 1 running");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-status"]'),badge=>[badge.dataset.status,badge.textContent])`), [["listening", "Listening"], ["running", "Running"], ["disabled", "Disabled"]]);
@@ -632,7 +632,7 @@ try {
   await check("Secrets lists names, scopes and sign-ins, and never a value", async () => {
     await navigate("/settings/secrets", secretRow("OPENAI_API_KEY"));
     assert.equal(await evaluate("document.title"), "Secrets — Settings — ADI");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Secrets", "page"]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Secrets", "page"], ["Preferences", null]]);
     // Global first, then project by project, each by name.
     assert.deepEqual(await secretRows(), ["global/API_KEY", "global/GMAIL_TOKEN", "global/OPENAI_API_KEY", "project-one/DEPLOY_KEY", "project-two/API_KEY"]);
     assert.equal((await text('[data-slot="secrets-count"]')).trim(), "5 secrets");
@@ -898,6 +898,44 @@ try {
     await until(() => evaluate(`!!${q(row("deploy-hook"))}`), "Triggers opens");
   });
 
+  await check("Preferences configures visible, compacted, and hidden transcript events and persists in the browser", async () => {
+    await navigate("/settings/preferences", '[data-slot="preferences-compaction"]');
+    assert.equal(await evaluate("document.title"), "Preferences — Settings — ADI");
+    const eventMode = (type) => evaluate(`${q(`[data-slot="preferences-event-mode"][data-event-type="${type}"]`)}.dataset.value`);
+    const pickEventMode = (type, mode) => click(`[data-slot="preferences-event-mode"][data-event-type="${type}"] [data-mode="${mode}"]`);
+    const pickCategoryMode = (cat, mode) => click(`[data-slot="preferences-category-mode"][data-category="${cat}"] [data-mode="${mode}"]`);
+    const checkedOf = (selector) => evaluate(`${q(selector)}.getAttribute("aria-checked") === "true"`);
+
+    assert.equal(await checkedOf('[data-slot="preferences-compact-notes-switch"]'), true, "compact platform notes defaults on");
+    assert.equal(await eventMode("turn.started"), "visible", "turn.started defaults visible");
+    assert.equal(await eventMode("tool.call"), "compacted", "tool.call defaults compacted");
+    assert.equal(await eventMode("agent.started"), "visible", "agent.started defaults visible");
+    assert.equal(await eventMode("agent.stopped"), "hidden", "agent.stopped defaults hidden");
+    assert.equal(await eventMode("agent.updated"), "hidden", "agent.updated defaults hidden");
+    assert.equal(await eventMode("task.created"), "visible", "task.created defaults visible");
+    assert.equal(await eventMode("knowledge.created"), "visible", "knowledge.created defaults visible");
+    assert.equal(await eventMode("await.registered"), "compacted", "await.registered defaults compacted");
+    assert.equal(await evaluate(`${q('[data-slot="preferences-reset"]')}.disabled`), true, "reset is disabled at defaults");
+
+    await pickEventMode("tool.call", "hidden");
+    await until(async () => (await eventMode("tool.call")) === "hidden", "tool.call switches to hidden");
+    await pickEventMode("await.registered", "visible");
+    await until(async () => (await eventMode("await.registered")) === "visible", "await.registered switches to visible");
+    await pickCategoryMode("tasks", "hidden");
+    await until(async () => (await eventMode("task.created")) === "hidden", "tasks category switches to hidden");
+    assert.equal(await evaluate(`${q('[data-slot="preferences-reset"]')}.disabled`), false, "reset enables after customization");
+
+    await send("Page.reload");
+    await until(() => evaluate(`!!${q('[data-slot="preferences-compaction"]')}`), "Preferences reloads");
+    assert.equal(await eventMode("tool.call"), "hidden", "hidden tool calls persist across reload");
+    assert.equal(await eventMode("await.registered"), "visible", "visible await.registered persists across reload");
+    assert.equal(await eventMode("task.created"), "hidden", "hidden tasks persist across reload");
+
+    await click('[data-slot="preferences-reset"]');
+    await until(async () => (await eventMode("tool.call")) === "compacted" && (await eventMode("await.registered")) === "compacted" && (await eventMode("task.created")) === "visible", "reset restores defaults");
+    assert.equal(await evaluate(`${q('[data-slot="preferences-reset"]')}.disabled`), true, "reset disables again at defaults");
+  });
+
   await check("phone width keeps the page, the form and the dialog inside the viewport", async () => {
     await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await navigate("/settings/triggers", row("deploy-hook"));
@@ -914,6 +952,8 @@ try {
     await screenshot("mobile-secrets");
     await navigate("/settings/secrets?new=1", '[data-slot="secret-form"] [name="value"]');
     assert(await fits(), "the new secret form does not overflow horizontally");
+    await navigate("/settings/preferences", '[data-slot="preferences-compaction"]');
+    assert(await fits(), "the preferences page does not overflow horizontally");
     await navigate("/settings/triggers?trigger=deploy-hook", field("code"));
     await click('[data-slot="trigger-delete"]');
     await until(() => evaluate(`!!${q('dialog[open]')}`), "the question opens");

@@ -1,5 +1,11 @@
 import type { CodeLanguage } from "@design-system/ui";
-import type { AgentStep, AgentToolStatus, AgentTurn, ConversationRef } from "./app-chat";
+import type {
+  AgentStep,
+  AgentToolStatus,
+  AgentTurn,
+  ConversationRef,
+  TurnMarker,
+} from "./app-chat";
 import { appHref, IS_PRIMARY_APP } from "./app-api";
 
 export interface ToolArgument {
@@ -48,6 +54,7 @@ export function activityStatus(
 }
 
 export function toolDisplayName(name: string): string {
+  if (/\s/.test(name)) return name;
   return (
     name
       .split(/__|[.:/]/)
@@ -135,19 +142,58 @@ export function appConversationHref(ref: ConversationRef): string {
   );
 }
 
-type ActivityStep = Exclude<
-  AgentStep,
-  { kind: "message" } | { kind: "event" } | { kind: "unknown" }
->;
 export type EventStep = Extract<AgentStep, { kind: "event" }>;
+type ActivityStep = Exclude<AgentStep, { kind: "message" } | { kind: "unknown" }>;
+
+export const DEFAULT_HIDDEN_EVENT_TYPES = ["agent.stopped", "agent.updated"] as const;
+
+/**
+ * Event type prefixes that remain visible outside compacted action groups by default (unless
+ * listed in `DEFAULT_HIDDEN_EVENT_TYPES`). Everything else compacts into actions.
+ */
+export const DEFAULT_VISIBLE_EVENT_PREFIXES = [
+  "agent.",
+  "task.",
+  "knowledge.",
+  "turn.started",
+] as const;
+
+export type EventVisibilityMode = "visible" | "compacted" | "hidden";
+
+export function defaultEventVisibility(eventType: string): EventVisibilityMode {
+  if ((DEFAULT_HIDDEN_EVENT_TYPES as readonly string[]).includes(eventType)) return "hidden";
+  return DEFAULT_VISIBLE_EVENT_PREFIXES.some((prefix) => eventType.startsWith(prefix))
+    ? "visible"
+    : "compacted";
+}
+
+export function isVisibleEvent(eventType: string, visibleRules?: readonly string[]): boolean {
+  if (!visibleRules) return defaultEventVisibility(eventType) === "visible";
+  return visibleRules.some((rule) =>
+    rule.endsWith(".") ? eventType.startsWith(rule) : eventType === rule,
+  );
+}
+
+export function eventActionLabel(step: Pick<EventStep, "type" | "name">): string {
+  if (step.type === "await.registered") return "Waiting";
+  if (step.type === "turn.started") return "Turn started";
+  if (step.type.startsWith("workflow.")) return "Workflow";
+  return step.name.trim() || step.type || "Event";
+}
 
 export type TranscriptPart =
   | { kind: "message"; text: string; key: string }
   | { kind: "event"; step: EventStep; key: string }
   | { kind: "activity"; steps: { step: ActivityStep; index: number }[]; key: string };
 
-/** Preserve text and platform events as dividers between runs of activity; final text lives outside steps. */
-export function transcriptParts(turn: AgentTurn): TranscriptPart[] {
+/**
+ * Preserve text and visible platform events as dividers between runs of actions; compacted events
+ * stay with surrounding actions, hidden events are omitted, and final text lives outside steps.
+ */
+export function transcriptParts(
+  turn: AgentTurn,
+  eventVisibility: (eventType: string) => EventVisibilityMode = defaultEventVisibility,
+): TranscriptPart[] {
   const parts: TranscriptPart[] = [];
   let activity: { step: ActivityStep; index: number }[] = [];
   const finishActivity = () => {
@@ -161,13 +207,287 @@ export function transcriptParts(turn: AgentTurn): TranscriptPart[] {
       if (step.text.trim())
         parts.push({ kind: "message", text: step.text, key: `message-${index}` });
     } else if (step.kind === "event") {
-      finishActivity();
-      parts.push({ kind: "event", step, key: `event-${index}` });
-    } else if (step.kind === "tool" || step.kind === "thinking" || step.kind === "calls") {
+      const mode = eventVisibility(step.type);
+      if (mode === "hidden") return;
+      if (mode === "visible") {
+        finishActivity();
+        parts.push({ kind: "event", step, key: `event-${index}` });
+      } else {
+        activity.push({ step, index });
+      }
+    } else if (step.kind === "tool") {
+      if (eventVisibility("tool.call") === "hidden") return;
+      activity.push({ step, index });
+    } else if (step.kind === "thinking") {
+      if (eventVisibility("thinking") === "hidden") return;
+      activity.push({ step, index });
+    } else if (step.kind === "calls") {
       activity.push({ step, index });
     }
   });
   finishActivity();
   if (turn.text.trim()) parts.push({ kind: "message", text: turn.text, key: "final" });
   return parts;
+}
+
+export interface WakeMessage {
+  headline: string;
+  /** Whether the headline carries explanation beyond the marker header (expired, dead, broken). */
+  explainHeadline: boolean;
+  note: string | null;
+  payload: string | null;
+  payloadJson: Record<string, unknown> | null;
+  checkOutput: string | null;
+  checkOutputLabel: string;
+}
+
+export interface PlatformNote {
+  kind: "await-woken" | "ask-answered" | "goal-check";
+  label: string;
+  code: string | null;
+  qualifier: string | null;
+  preview: string | null;
+  id: string | null;
+  wake: WakeMessage | null;
+  targetRef: ConversationRef | null;
+  runMeta: string | null;
+  resultHead: string | null;
+}
+
+const SPENT_AWAIT_LINE =
+  "This await is spent. Register another one if you still need to be woken later.";
+
+function oneLine(text: string): string | null {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim().replace(/\s+/g, " ");
+    if (trimmed) return trimmed;
+  }
+  return null;
+}
+
+function stringField(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key];
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return remMinutes ? `${hours}h ${remMinutes}m` : `${hours}h`;
+}
+
+function formatMicroUsd(micro: number): string {
+  if (!Number.isFinite(micro) || micro <= 0) return "";
+  const usd = micro / 1_000_000;
+  return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+}
+
+/**
+ * Splits a wake turn written by `adi_agents::awaits::wake_message` into its sections so the
+ * transcript can show a one-line summary and expand structured details without raw boilerplate.
+ */
+export function parseWakeMessage(text: string, cause = ""): WakeMessage | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  let body = trimmed;
+  let hasSpentFooter = false;
+  if (body.endsWith(SPENT_AWAIT_LINE)) {
+    hasSpentFooter = true;
+    body = body.slice(0, body.length - SPENT_AWAIT_LINE.length).trimEnd();
+  }
+
+  const lines = body.split(/\r?\n/);
+  type Section = "headline" | "note" | "payload" | "check";
+  let section: Section = "headline";
+  let checkOutputLabel = "Check output";
+  let matchedHeading = false;
+  const buckets: Record<Section, string[]> = { headline: [], note: [], payload: [], check: [] };
+
+  for (const line of lines) {
+    const heading = line.trim();
+    if (section === "headline" && heading === "What you asked to be told:") {
+      section = "note";
+      matchedHeading = true;
+      continue;
+    }
+    if ((section === "headline" || section === "note") && heading === "The event's payload:") {
+      section = "payload";
+      matchedHeading = true;
+      continue;
+    }
+    if (heading === "What your check printed:" || heading === "What went wrong:") {
+      section = "check";
+      checkOutputLabel = heading === "What went wrong:" ? "What went wrong" : "Check output";
+      matchedHeading = true;
+      continue;
+    }
+    buckets[section].push(line);
+  }
+
+  if (!matchedHeading && !hasSpentFooter) return null;
+
+  const headline = buckets.headline.join("\n").trim();
+  const note = buckets.note.join("\n").trim() || null;
+  const payload = buckets.payload.join("\n").trim() || null;
+  const checkOutput = buckets.check.join("\n").trim() || null;
+
+  let payloadJson: Record<string, unknown> | null = null;
+  if (payload) {
+    try {
+      const parsed: unknown = JSON.parse(payload);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payloadJson = parsed as Record<string, unknown>;
+      }
+    } catch {
+      payloadJson = null;
+    }
+  }
+
+  return {
+    headline,
+    explainHeadline:
+      Boolean(headline) && (cause === "expired" || cause === "dead" || cause === "broken"),
+    note,
+    payload,
+    payloadJson,
+    checkOutput,
+    checkOutputLabel,
+  };
+}
+
+function senderOf(markers: TurnMarker[] = []): string | null {
+  const from = markers.find((marker) => marker.kind === "from");
+  if (!from || from.kind !== "from") return null;
+  return from.user ? `${from.node}/${from.user}` : from.node || null;
+}
+
+function firstReplyLine(text: string): string | null {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith(">")) {
+      const answer = trimmed.slice(1).trim();
+      if (answer && answer !== "(no answer)") return answer;
+    }
+  }
+  return null;
+}
+
+/** Summarizes a platform-stamped user turn (await wake, settled ask, goal check) into a compact row. */
+export function platformNote(turn: AgentTurn, source?: string): PlatformNote | null {
+  const sender = senderOf(turn.markers);
+  for (const marker of turn.markers ?? []) {
+    if (marker.kind === "await-woken") {
+      let label: string;
+      let code: string | null = null;
+      if (marker.cause === "event" && marker.event) {
+        label = "Woken by";
+        code = marker.event;
+      } else if (marker.cause === "event") {
+        label = "Woken by an event";
+      } else if (marker.cause === "expired") {
+        label = "Expired without firing";
+      } else if (marker.cause === "dead") {
+        label = "Await retired";
+      } else if (marker.cause === "broken") {
+        label = "Await check failed";
+      } else {
+        label = "Woken by timer";
+      }
+
+      const wake = parseWakeMessage(turn.text, marker.cause);
+      const json = wake?.payloadJson ?? null;
+      let targetRef: ConversationRef | null = null;
+      let runMeta: string | null = null;
+      let resultHead: string | null = null;
+      let preview: string | null = null;
+
+      if (json) {
+        const agent = stringField(json, "agent");
+        const runId = stringField(json, "run_id");
+        const terminalReason = stringField(json, "terminal_reason");
+        const isError = json.is_error === true;
+        resultHead = stringField(json, "result_head");
+        if (agent && runId) {
+          targetRef = { agent, runId, ...(source ? { source } : {}) };
+        }
+        const status = isError ? "error" : terminalReason;
+        const metaParts: string[] = [];
+        if (status) metaParts.push(status);
+        if (typeof json.duration_ms === "number") {
+          const duration = formatDurationMs(json.duration_ms);
+          if (duration) metaParts.push(duration);
+        }
+        if (typeof json.cost_micro_usd === "number") {
+          const cost = formatMicroUsd(json.cost_micro_usd);
+          if (cost) metaParts.push(cost);
+        }
+        if (metaParts.length) runMeta = metaParts.join(" · ");
+
+        if (agent) {
+          preview = status ? `${agent} ${status}` : agent;
+        } else {
+          preview =
+            stringField(json, "title") ?? stringField(json, "name") ?? stringField(json, "id");
+        }
+      }
+
+      if (!preview && wake?.note) preview = oneLine(wake.note);
+      if (!preview && wake?.payload) preview = oneLine(wake.payload);
+      if (!preview && wake?.explainHeadline) preview = oneLine(wake.headline);
+
+      return {
+        kind: "await-woken",
+        label,
+        code,
+        qualifier: marker.check ? "check passed" : null,
+        preview,
+        id: marker.id || null,
+        wake,
+        targetRef,
+        runMeta,
+        resultHead,
+      };
+    }
+
+    if (marker.kind === "ask-answered") {
+      return {
+        kind: "ask-answered",
+        label: marker.by === "default" ? "Answered by default" : "Question answered",
+        code: null,
+        qualifier: sender,
+        preview: firstReplyLine(turn.text),
+        id: marker.id || null,
+        wake: null,
+        targetRef: null,
+        runMeta: null,
+        resultHead: null,
+      };
+    }
+
+    if (marker.kind === "goal-check") {
+      return {
+        kind: "goal-check",
+        label: "Goal check",
+        code: null,
+        qualifier: marker.open > 0 ? `${marker.open} open` : null,
+        preview: null,
+        id: null,
+        wake: null,
+        targetRef: null,
+        runMeta: null,
+        resultHead: null,
+      };
+    }
+  }
+  return null;
 }

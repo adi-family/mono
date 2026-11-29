@@ -447,6 +447,14 @@ try {
     await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
   }
+  async function doubleClick(selector) {
+    await evaluate(`${q(selector)}.scrollIntoView({block:'center'})`);
+    const point = await evaluate(`(() => { const r=${q(selector)}.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 2, ...point });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 2, ...point });
+  }
   async function key(key) {
     const code = { Enter: 13, Escape: 27, Backspace: 8 }[key];
     await send("Input.dispatchKeyEvent", { type: "keyDown", key, code: key, windowsVirtualKeyCode: code, ...(key === "Enter" ? { text: "\r" } : {}) });
@@ -965,7 +973,7 @@ try {
   await check("folded tool calls load only when opened and retain the original step coordinates", async () => {
     assert.equal(mutations("run/steps").length, 0);
     const folded = `${chat} [data-slot="chat-tool-call-trigger"]`;
-    assert.equal(await evaluate(`${q(`${chat} [data-slot="chat-tool-call-title"]`)}.textContent`), "1 call · exec_command", "collapsed activity shows only a short tool name, without a shell command or preview");
+    assert.equal(await evaluate(`${q(`${chat} [data-slot="chat-tool-call-title"]`)}.textContent`), "1 action · exec_command", "collapsed activity shows only a short action name, without a shell command or preview");
     await click(folded);
     await until(() => mutations("run/steps").length === 1, "folded tool detail request");
     assert.deepEqual(mutations("run/steps")[0].body, { name: main.agent, run_id: main.runId, turn: 1, from: 0, to: 1 });
@@ -1035,7 +1043,7 @@ try {
         probe.remove();
         return { title: title.textContent, titleColor: getComputedStyle(title).color, iconColor: getComputedStyle(icon).color, count: count?.textContent, countColor: count ? getComputedStyle(count).color : null, destructive };
       })()`);
-      assert.equal(colors.title, "8 calls · exec_command, apply_patch", "collapsed groups list unique short tool names without previews or namespaces");
+      assert.equal(colors.title, "8 actions · exec_command, apply_patch", "collapsed groups list unique short action names without previews or namespaces");
       assert.equal(colors.count, "1 error");
       assert.equal(colors.countColor, colors.destructive, "only the error count has the destructive color");
       assert.notEqual(colors.titleColor, colors.destructive, "group title remains neutral");
@@ -1055,7 +1063,7 @@ try {
       return { title: group.querySelector('[data-slot="chat-tool-call-title"]').textContent, total: tools.length, toolNames: [...new Set(tools.map(tool => tool.querySelector('[data-slot="chat-tool-call-title"]').textContent))], failedColor: getComputedStyle(failed.querySelector('[data-slot="chat-tool-call-title"]')).color, failedIcon: getComputedStyle(failed.querySelector('svg')).color, normalColor: getComputedStyle(succeeded.querySelector('[data-slot="chat-tool-call-title"]')).color, errorColor: getComputedStyle(count).color, count: count.textContent };
     })()`);
     assert.equal(nested.total, 8);
-    assert.equal(nested.title, "8 tool calls · exec_command, apply_patch");
+    assert.equal(nested.title, "8 actions · exec_command, apply_patch");
     assert.deepEqual(nested.toolNames, ["exec_command", "apply_patch"], "all individual rows show only short tool names");
     assert.equal(nested.count, "1 error");
     assert.equal(nested.failedColor, nested.errorColor, "failing command remains red");
@@ -1125,7 +1133,7 @@ try {
     await until(async () => (await rows()).length === 3, "the new call joins the opened group", 9000);
     assert.deepEqual(await rows(), ["completed:open", "completed:closed", "running:closed"]);
     assert.deepEqual(await kept(), { row: true, state: "open", output: true, reloads: 0 }, "the opened call is the same row, still open, and the list was never replaced by a loading line");
-    assert.equal(await evaluate(`${q(`${group} [data-slot="chat-tool-call-title"]`)}.textContent`), "3 tool calls · PyCode");
+    assert.equal(await evaluate(`${q(`${group} [data-slot="chat-tool-call-title"]`)}.textContent`), "3 actions · PyCode");
 
     // A refresh that fails says so under the calls it could not replace, and a retry catches up.
     failLiveSteps = true;
@@ -1168,6 +1176,130 @@ try {
     await click(row);
     await until(() => activeIs(child), "child conversation route");
     await until(() => contains("Mock child answer"), "child conversation transcript");
+  });
+
+  await check("await-woken turns render as a compact collapsed row and expand structured details", async () => {
+    const saved = copy(snapshots.get(idOf(compact)));
+    const wakeTurn = {
+      role: "user",
+      seq: 2,
+      at: 1002,
+      pending: false,
+      queued: false,
+      images: [],
+      steps: [],
+      markers: [{ kind: "await-woken", id: "w-42", cause: "event", event: "adi.agents.run.finished", check: false }],
+      text: [
+        "Woken by adi.agents.run.finished.",
+        "",
+        "What you asked to be told:",
+        "",
+        "Review layout-reviewer verdict and report back.",
+        "",
+        "The event's payload:",
+        "",
+        JSON.stringify({
+          agent: child.agent,
+          run_id: child.runId,
+          terminal_reason: "completed",
+          is_error: false,
+          duration_ms: 95000,
+          cost_micro_usd: 150000,
+          result_head: "Layout review passed cleanly.",
+        }),
+        "",
+        "This await is spent. Register another one if you still need to be woken later.",
+      ].join("\n"),
+    };
+    const next = copy(saved);
+    next.turns.push(wakeTurn, assistant("Wake handled.", 3));
+    next.total_turns = next.turns.length;
+    snapshots.set(idOf(compact), next);
+
+    await open(compact, "Wake handled.");
+    const noteSel = `${chat} [data-slot="app-chat-note"][data-kind="await-woken"]`;
+    await until(() => evaluate(`${q(noteSel)} !== null`), "compact await-woken note renders");
+    const collapsed = await evaluate(`(() => {
+      const el = ${q(noteSel)};
+      const summary = el.querySelector('summary');
+      return { open: el.open, height: el.getBoundingClientRect().height, borderLeft: getComputedStyle(el).borderLeftWidth, text: summary.textContent };
+    })()`);
+    assert.equal(collapsed.open, false, "await-woken note is collapsed by default");
+    assert.equal(collapsed.borderLeft, "0px", "collapsed note row has no left border line");
+    assert.ok(collapsed.height < 48, `collapsed row stays compact (got ${collapsed.height}px)`);
+    assert.ok(collapsed.text.includes("Woken by"), "summary labels the wake");
+    assert.ok(collapsed.text.includes("adi.agents.run.finished"), "summary names the event");
+    assert.ok(collapsed.text.includes("layout-reviewer completed"), "summary previews the finished run");
+    assert.ok(collapsed.text.includes("w-42"), "summary shows the await id");
+
+    await click(`${noteSel} > summary`);
+    await until(() => evaluate(`${q(noteSel)}.open === true`), "await-woken note expands on click");
+    const bodyText = await evaluate(`${q(`${noteSel} [data-slot="app-chat-note-body"]`)}.textContent`);
+    assert.ok(bodyText.includes("Layout review passed cleanly."), "expanded body shows result_head");
+    assert.ok(bodyText.includes("Review layout-reviewer verdict"), "expanded body shows note");
+    assert.equal(bodyText.includes("This await is spent"), false, "boilerplate footer is omitted");
+
+    await click(`${noteSel} [data-slot="app-chat-note-target"]`);
+    await until(() => activeIs(child), "clicking child run button opens child conversation");
+    await until(() => contains("Mock child answer"), "child conversation transcript loads");
+    snapshots.set(idOf(compact), saved);
+  });
+
+  await check("compacted actions group tools and waiting events while keeping agent, task, and knowledge events visible", async () => {
+    const saved = copy(snapshots.get(idOf(compact)));
+    const next = copy(saved);
+    next.turns = [
+      user("Run analysis and save knowledge", 0),
+      assistant("All steps finished.", 1, [
+        { kind: "calls", from: 0, to: 3, count: 3, tools: ["mcp__adi__PyCode", "Waiting"], preview: "Waiting on adi.agents.run.finished", status: "ok" },
+        { kind: "event", name: "Agent layout-reviewer started", type: "agent.started", metadata: { agent: child.agent, run_id: child.runId } },
+        { kind: "event", name: "Task BUG-1 created", type: "task.created", metadata: { id: "BUG-1" } },
+        { kind: "event", name: "Knowledge Finding summary added", type: "knowledge.created", metadata: { id: "k-1", base: "global/notes" } },
+        { kind: "calls", from: 6, to: 8, count: 2, tools: ["mcp__adi__PyCode", "Bash"], preview: "echo done", status: "ok" },
+      ]),
+    ];
+    next.total_turns = 2;
+    snapshots.set(idOf(compact), next);
+    liveSteps.set(idOf(compact), {
+      turn: 1,
+      steps: [
+        { kind: "tool", name: "mcp__adi__PyCode", input: '{"code":"1+1"}', output: "2", status: "ok" },
+        { kind: "tool", name: "mcp__adi__PyCode", input: '{"code":"2+2"}', output: "4", status: "ok" },
+        { kind: "event", name: "Waiting on adi.agents.run.finished", type: "await.registered", metadata: { id: "w-99" } },
+        { kind: "event", name: "Agent layout-reviewer started", type: "agent.started", metadata: { agent: child.agent, run_id: child.runId } },
+        { kind: "event", name: "Task BUG-1 created", type: "task.created", metadata: { id: "BUG-1" } },
+        { kind: "event", name: "Knowledge Finding summary added", type: "knowledge.created", metadata: { id: "k-1", base: "global/notes" } },
+        { kind: "tool", name: "mcp__adi__PyCode", input: '{"code":"3+3"}', output: "6", status: "ok" },
+        { kind: "tool", name: "Bash", input: '{"command":"echo done"}', output: "done", status: "ok" },
+      ],
+    });
+
+    await open(compact, "All steps finished.");
+    const groups = await evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(`${chat} [data-slot="chat-tool-call"][data-grouped="true"] [data-slot="chat-tool-call-title"]`)})).map(el => el.textContent)`);
+    assert.deepEqual(groups, ["3 actions · PyCode, Waiting", "2 actions · PyCode, Bash"]);
+    const groupStyle = await evaluate(`(() => {
+      const el = ${q(`${chat} [data-slot="chat-tool-call"][data-grouped="true"]`)};
+      return { kind: el.dataset.kind, borderLeft: getComputedStyle(el).borderLeftWidth };
+    })()`);
+    assert.deepEqual(groupStyle, { kind: "actions", borderLeft: "2px" });
+    const visibleEvents = await evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(`${chat} [data-slot="app-chat-event"]`)})).map(el => el.dataset.type)`);
+    assert.deepEqual(visibleEvents, ["agent.started", "task.created", "knowledge.created"]);
+
+    await click(`${chat} [data-slot="chat-tool-call"][data-grouped="true"] [data-slot="chat-tool-call-trigger"]`);
+    await until(() => evaluate(`!!document.querySelector(${JSON.stringify(`${chat} [data-slot="app-chat-event"][data-type="await.registered"]`)})`), "compacted waiting event appears inside expanded actions group");
+    assert.equal(
+      await evaluate(`getComputedStyle(${q(`${chat} [data-slot="app-chat-event"][data-type="await.registered"]`)}).borderLeftWidth`),
+      "0px",
+      "compacted event inside expanded actions group renders without a left border line",
+    );
+    assert.equal(
+      await evaluate(`${q(`${chat} [data-slot="chat-tool-call"][data-grouped="true"] [data-slot="chat-tool-call-title"]`)}.textContent`),
+      "3 actions · PyCode, Waiting",
+      "expanded title keeps total action count including compacted events",
+    );
+
+    liveSteps.delete(idOf(compact));
+    snapshots.set(idOf(compact), saved);
   });
 
   await check("new chat offers starred agents without inheriting the last viewed agent", async () => {
@@ -1567,7 +1699,9 @@ try {
     await releaseIndexRefresh();
     await until(() => evaluate(`${q(chat)}.querySelector('h1')?.textContent==='My design review'`), "header renamed");
     assert.ok(await evaluate(`${q(listLink(main))}.textContent.includes('My design review')`));
-    await click('[aria-label="Rename chat"]');
+    await doubleClick(`${chat} header h1`);
+    await until(() => evaluate(`document.activeElement === document.querySelector('[aria-label="Chat name"]')`), "double-clicking chat title enters rename mode");
+    assert.equal(await evaluate(`document.querySelector('[aria-label="Chat name"]').value`), "My design review");
     await type('[aria-label="Chat name"]', "Discard this name");
     await key("Escape");
     assert.equal(await evaluate(`${q(chat)}.querySelector('h1').textContent`), "My design review");
@@ -1575,6 +1709,10 @@ try {
     await type('[aria-label="Chat name"]', "");
     await key("Enter");
     await until(() => evaluate(`${q(chat)}.querySelector('h1')?.textContent==='Default fixture title'`), "default title restored");
+    await click('[aria-label="New conversation"]');
+    await until(() => evaluate(`${q(chat)}.querySelector('header h1')?.textContent==='New chat'`), "new chat title shown");
+    await doubleClick(`${chat} header h1`);
+    assert.equal(await evaluate(`!!document.querySelector('[data-slot="chat-rename"]')`), false, "double-clicking New chat title does not enter rename mode");
   });
 
   await check("microphone dictation appends an unsent draft and releases audio on navigation", async () => {

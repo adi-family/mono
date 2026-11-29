@@ -1379,6 +1379,11 @@ fn thinking_call(text: &str) -> adi_ui::ToolCall {
     adi_ui::ToolCall::new("thinking").param("text", text.to_string())
 }
 
+fn event_call(name: &str, event_type: &str) -> adi_ui::ToolCall {
+    let label = adi_webapp_api::types::event_action_label(event_type, name);
+    adi_ui::ToolCall::new(label).param("event", name.to_string())
+}
+
 /// Map a generic `AgentStep::Event` onto a UI [`PlatformEvent`], resolving its icon and optional
 /// click target from `event_type` + `metadata`.
 ///
@@ -1495,6 +1500,20 @@ fn local_platform_event(
             detail: meta_str("id"),
             action: None,
             href: Some(Route::Tasks.path().to_string()),
+        },
+        "knowledge.created" | "knowledge.updated" | "knowledge.base_created" => PlatformEvent {
+            icon: Lucide::BookOpen,
+            name: name.to_string(),
+            detail: meta_str("id").or_else(|| meta_str("base")),
+            action: None,
+            href: None,
+        },
+        "knowledge.deleted" | "knowledge.base_deleted" => PlatformEvent {
+            icon: Lucide::Trash2,
+            name: name.to_string(),
+            detail: meta_str("id").or_else(|| meta_str("base")),
+            action: None,
+            href: None,
         },
         "turn.started" => PlatformEvent {
             icon: Lucide::Play,
@@ -1718,19 +1737,28 @@ fn feed_turn(
                     runs.folded(at, *from, *to, *count, tools, preview, *status),
                 ));
             }
-            // A platform milestone recorded mid-turn — breaks out of any tool run so it stays
-            // visible and clickable right where it happened.
+            // A platform milestone recorded mid-turn — visible milestones break out of any action
+            // run, compacted ones fold into the run, and hidden ones are omitted.
             AgentStep::Event {
                 name,
                 event_type,
                 metadata,
-            } => {
-                if !run.is_empty() {
-                    let calls = std::mem::take(&mut run);
-                    out.push(T::Did(runs.loaded(at, run_from, calls)));
+            } => match adi_webapp_api::types::default_event_visibility(event_type) {
+                adi_webapp_api::types::EventVisibility::Hidden => {}
+                adi_webapp_api::types::EventVisibility::Visible => {
+                    if !run.is_empty() {
+                        let calls = std::mem::take(&mut run);
+                        out.push(T::Did(runs.loaded(at, run_from, calls)));
+                    }
+                    out.push(T::Event(platform_event(node, name, event_type, metadata)));
                 }
-                out.push(T::Event(platform_event(node, name, event_type, metadata)));
-            }
+                adi_webapp_api::types::EventVisibility::Compacted => {
+                    if run.is_empty() {
+                        run_from = i;
+                    }
+                    run.push(event_call(name, event_type));
+                }
+            },
             // A step kind this build cannot read. Skipped rather than drawn as an empty something:
             // it is one line of a run, and the rest of the transcript is unaffected.
             AgentStep::Unknown => {}
@@ -1836,6 +1864,13 @@ impl RunState<'_> {
                         output,
                     } => Some(tool_call(turn, from + offset, name, input, *status, output)),
                     AgentStep::Thinking { text } => Some(thinking_call(text)),
+                    AgentStep::Event {
+                        name, event_type, ..
+                    } if adi_webapp_api::types::default_event_visibility(event_type)
+                        != adi_webapp_api::types::EventVisibility::Hidden =>
+                    {
+                        Some(event_call(name, event_type))
+                    }
                     _ => None,
                 })
                 .collect(),

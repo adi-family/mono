@@ -1,9 +1,10 @@
 import { useEffect, type ReactNode } from "react";
-import { ArrowUpRight, KeyRound, Zap, type LucideIcon } from "lucide-react";
+import { ArrowUpRight, KeyRound, SlidersHorizontal, Zap, type LucideIcon } from "lucide-react";
 import { Link, Navigate, NavLink, useParams } from "react-router-dom";
 
 import { Button, SettingsLayout, SettingsNavItem } from "@design-system/ui";
 
+import { PreferencesSettings } from "../components/settings/PreferencesSettings";
 import { SecretsSettings } from "../components/settings/SecretsSettings";
 import { TriggersSettings } from "../components/settings/TriggersSettings";
 import { appHref } from "../lib/app-api";
@@ -16,6 +17,12 @@ type Section = { id: string; label: string; icon: LucideIcon; element: ReactNode
 const sections: Section[] = [
   { id: "triggers", label: "Triggers", icon: Zap, element: <TriggersSettings /> },
   { id: "secrets", label: "Secrets", icon: KeyRound, element: <SecretsSettings /> },
+  {
+    id: "preferences",
+    label: "Preferences",
+    icon: SlidersHorizontal,
+    element: <PreferencesSettings />,
+  },
 ];
 
 export function Settings() {

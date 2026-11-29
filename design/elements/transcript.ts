@@ -323,7 +323,7 @@ class AdiToolRun extends AdiElement {
 
     this.toggleAttribute("open", this.#open);
     this.must<HTMLButtonElement>(".head").setAttribute("aria-expanded", String(this.#open));
-    const count = run.count === 1 ? "1 call" : `${run.count} calls`;
+    const count = run.count === 1 ? "1 action" : `${run.count} actions`;
     this.must(".what").textContent = `${count} · ${toolsLine(run.tools ?? [])}`;
     this.must(".preview").textContent = run.preview ?? "";
 
