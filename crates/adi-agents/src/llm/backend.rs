@@ -247,6 +247,11 @@ pub struct LlmBackendManifest {
     /// The environment variable the API key is read from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    /// Optional Installed Software entry id (e.g. `"auto:claude-code:..."` or
+    /// `"manual:codex:..."`) pinning a specific CLI installation for CLI-backed runtimes.
+    /// Absent means "use the category's default from Installed Software".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
     /// The dials — `effort`, `reasoning_effort`, `thinking`, `max_tokens`, `sandbox`, and their
     /// neighbours — laid onto the run's arguments as they stand. These are what an agent's row may
     /// override.
@@ -346,6 +351,7 @@ impl LlmBackendManifest {
             ("provider", &self.provider),
             ("base_url", &self.base_url),
             ("api_key_env", &self.api_key_env),
+            ("software", &self.software),
         ] {
             if let Some(value) = clean(value.as_deref()) {
                 out.insert(key.to_string(), value.into());

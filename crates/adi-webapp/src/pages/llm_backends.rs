@@ -1466,6 +1466,7 @@ fn body_from_form(state: State, form: LlmBackendsForm) -> Result<SaveLlmBackend,
         provider,
         base_url,
         api_key_env,
+        software: String::new(),
         params,
         // A rule that matches nothing is a rule that was started and abandoned; dropping it here
         // keeps an empty row from silently classifying every error on this backend.

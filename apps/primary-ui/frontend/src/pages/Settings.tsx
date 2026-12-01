@@ -1,11 +1,21 @@
 import { useEffect, type ReactNode } from "react";
-import { ArrowUpRight, KeyRound, SlidersHorizontal, Zap, type LucideIcon } from "lucide-react";
+import {
+  ArrowUpRight,
+  Brain,
+  KeyRound,
+  Package,
+  SlidersHorizontal,
+  Zap,
+  type LucideIcon,
+} from "lucide-react";
 import { Link, Navigate, NavLink, useParams } from "react-router-dom";
 
 import { Button, SettingsLayout, SettingsNavItem } from "@design-system/ui";
 
+import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
 import { SecretsSettings } from "../components/settings/SecretsSettings";
+import { SoftwareSettings } from "../components/settings/SoftwareSettings";
 import { TriggersSettings } from "../components/settings/TriggersSettings";
 import { appHref } from "../lib/app-api";
 import { sourceName } from "../lib/app-chat-sources";
@@ -17,6 +27,18 @@ type Section = { id: string; label: string; icon: LucideIcon; element: ReactNode
 const sections: Section[] = [
   { id: "triggers", label: "Triggers", icon: Zap, element: <TriggersSettings /> },
   { id: "secrets", label: "Secrets", icon: KeyRound, element: <SecretsSettings /> },
+  {
+    id: "llm-backends",
+    label: "LLM backends",
+    icon: Brain,
+    element: <LlmBackendsSettings />,
+  },
+  {
+    id: "software",
+    label: "Installed software",
+    icon: Package,
+    element: <SoftwareSettings />,
+  },
   {
     id: "preferences",
     label: "Preferences",

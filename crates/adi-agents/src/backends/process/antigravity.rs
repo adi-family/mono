@@ -17,7 +17,7 @@ use crate::backends::harness::adi_loop::adi_mono_program;
 use crate::backends::harness::tools::CodeTools;
 use crate::backends::mcp::SERVER as ADI_MCP_SERVER;
 use crate::backends::pty::antigravity::expand_settings;
-use crate::backends::push_option;
+use crate::backends::{ResolvedCli, apply_cli_prefix, push_option};
 use crate::mcp_servers::{ResolvedMcpServer, ResolvedTransport};
 use crate::runner::{RunSpec, Session};
 
@@ -28,6 +28,7 @@ pub(crate) enum Continuation<'a> {
     Resume { conversation_id: &'a str },
 }
 
+#[cfg(test)]
 pub(crate) fn argv(
     config: &ProcessAntigravityArguments,
     spec: &RunSpec,
@@ -36,7 +37,20 @@ pub(crate) fn argv(
     message: &str,
     cont: &Continuation<'_>,
 ) -> Vec<String> {
+    argv_with_cli(config, spec, session, system_prompt, message, cont, None)
+}
+
+pub(crate) fn argv_with_cli(
+    config: &ProcessAntigravityArguments,
+    spec: &RunSpec,
+    session: &dyn Session,
+    system_prompt: Option<&str>,
+    message: &str,
+    cont: &Continuation<'_>,
+    cli: Option<&ResolvedCli>,
+) -> Vec<String> {
     let mut command = vec!["agy".to_string()];
+    apply_cli_prefix(&mut command, cli);
     if let Some(settings) = config
         .settings
         .as_deref()
@@ -111,8 +125,13 @@ pub(crate) fn argv(
 }
 
 /// Lightweight ACP argv for health/credential probes (no ADI MCP server or session attached).
-pub(crate) fn probe_argv(config: &ProcessAntigravityArguments, message: &str) -> Vec<String> {
+pub(crate) fn probe_argv_with_cli(
+    config: &ProcessAntigravityArguments,
+    message: &str,
+    cli: Option<&ResolvedCli>,
+) -> Vec<String> {
     let mut command = vec!["agy".to_string()];
+    apply_cli_prefix(&mut command, cli);
     if let Some(settings) = config
         .settings
         .as_deref()
@@ -310,6 +329,7 @@ mod tests {
             marker_note: None,
             mcp_servers: Vec::new(),
             code: CodeTools::default(),
+            cli: None,
         }
     }
 

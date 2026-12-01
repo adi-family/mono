@@ -239,6 +239,7 @@ fn extract(agent: &StoredAgent) -> (LlmBackendManifest, Vec<String>) {
             provider,
             base_url,
             api_key_env,
+            software: None,
             params,
             // Limit rules and the probe are new behaviour, not old configuration, so there is
             // nothing to migrate into them: a migrated backend never reroutes until somebody

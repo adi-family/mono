@@ -244,6 +244,7 @@ pub fn is_runnable(manifest: &StoredAgentManifest) -> bool {
             marker_note: None,
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
+            cli: None,
         })
         .is_ok()
 }
@@ -398,6 +399,7 @@ mod tests {
                 marker_note: None,
                 mcp_servers: Vec::new(),
                 code: crate::CodeTools::default(),
+                cli: None,
             }),
             Err(Error::NotRunnable(backend)) if backend == "harness:adi"
         ));

@@ -51,6 +51,8 @@ mod secrets;
 mod secrets_mine;
 mod services;
 mod shared_assets;
+/// Auto-detected and manually configured installed software on this machine.
+mod software;
 mod system;
 mod tasks;
 mod tools;
@@ -88,6 +90,7 @@ pub use secrets::*;
 pub use secrets_mine::*;
 pub use services::*;
 pub use shared_assets::*;
+pub use software::*;
 pub use system::*;
 pub use tasks::*;
 pub use tools::*;

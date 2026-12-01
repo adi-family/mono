@@ -21,9 +21,9 @@ use adi_agents::llm::{
 use adi_agents::{Agents, Backend, Error as AgentStoreError};
 
 use crate::types::{
-    ContextWarningDto, DanglingRowDto, HoldDto, LimitRuleDto, LlmBackendDto, LlmBackendRef,
-    LlmBackendsDto, LlmSettingsDto, ProbeDto, SaveLlmBackend, SaveLlmSettings, TestLlmBackend,
-    TestResultDto,
+    BackendModelOptionDto, BackendModelsDto, ContextWarningDto, DanglingRowDto, HoldDto,
+    LimitRuleDto, ListBackendModelsRequest, LlmBackendDto, LlmBackendRef, LlmBackendsDto,
+    LlmSettingsDto, ProbeDto, SaveLlmBackend, SaveLlmSettings, TestLlmBackend, TestResultDto,
 };
 
 use super::response::{FromBody, Response, error, ok_json};
@@ -305,6 +305,37 @@ pub fn test_llm_backend(store: &Agents, body: &[u8], user: Option<&str>) -> Resp
     )))
 }
 
+/// `POST /api/llm/backends/models` — query the installed CLI/SDK (Claude Code, Codex, Antigravity)
+/// for available models, falling back cleanly to canonical defaults when unavailable.
+#[must_use]
+pub fn list_llm_backend_models(store: &Agents, body: &[u8]) -> Response {
+    let req = require!(body, ListBackendModelsRequest);
+    let runtime = Backend::from(req.runtime.trim());
+    let software = blank_to_none(&req.software);
+    let settings = blank_to_none(&req.settings);
+    let result = adi_agents::llm::list_backend_models(
+        store.config(),
+        &runtime,
+        software.as_deref(),
+        settings.as_deref(),
+        req.refresh,
+    );
+    ok_json(&BackendModelsDto {
+        models: result
+            .models
+            .into_iter()
+            .map(|m| BackendModelOptionDto {
+                id: m.id,
+                label: m.label,
+                description: m.description,
+                is_default: m.is_default,
+            })
+            .collect(),
+        source: result.source,
+        error: result.error,
+    })
+}
+
 // ------------------------------------------------------------------ mapping
 
 /// A backend definition off the wire — shared by [`save_llm_backend`] (which writes it) and
@@ -326,6 +357,7 @@ fn manifest_from(req: SaveLlmBackend) -> LlmBackendManifest {
         provider: blank_to_none(&req.provider),
         base_url: blank_to_none(&req.base_url),
         api_key_env: blank_to_none(&req.api_key_env),
+        software: blank_to_none(&req.software),
         params: req.params,
         limit_rules: req.limit_rules.into_iter().map(limit_rule).collect(),
         probe: req.probe.map(probe),
@@ -388,6 +420,7 @@ fn backend_dto(
         provider: m.provider.clone().unwrap_or_default(),
         base_url: m.base_url.clone().unwrap_or_default(),
         api_key_env: m.api_key_env.clone().unwrap_or_default(),
+        software: m.software.clone().unwrap_or_default(),
         params: m.params.clone(),
         limit_rules: m.limit_rules.iter().map(limit_rule_dto).collect(),
         probe: m.probe.as_ref().map(probe_dto),
@@ -505,6 +538,15 @@ impl FromBody for LlmBackendRef {
 impl FromBody for SaveLlmSettings {
     const EXPECTED: &'static str =
         "expected JSON body { \"ask_on_switch\": false, \"probe_every\": 300 }";
+}
+
+impl FromBody for ListBackendModelsRequest {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"runtime\": \"harness:claude-sdk|process:codex|…\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.runtime.trim().is_empty()
+    }
 }
 
 impl FromBody for TestLlmBackend {

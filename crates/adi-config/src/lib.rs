@@ -42,6 +42,7 @@ mod ids;
 mod launch;
 mod layout;
 mod module;
+pub mod software;
 
 use std::path::{Path, PathBuf};
 

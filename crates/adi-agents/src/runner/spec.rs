@@ -107,4 +107,7 @@ pub struct RunSpec {
     /// [`mcp_servers`](Self::mcp_servers), because for such an agent those are functions its code
     /// calls rather than tools its model is declared.
     pub code: crate::CodeTools,
+    /// Optional resolved CLI executable from Installed Software (path + leading args + extra env)
+    /// when a backend pins a specific installation or an explicit default override is configured.
+    pub cli: Option<crate::backends::ResolvedCli>,
 }

@@ -2852,8 +2852,8 @@ const CLAUDE_TOOLS: &[&str] = &[
 /// Suggested models per backend, offered as one-tap chips on the Model picker. These mirror each
 /// backend's `model_placeholder` — the canonical aliases/ids for that engine — while the field
 /// stays free text for anything else (a full id, a provider-specific or local model).
-const CLAUDE_CLI_MODELS: &[&str] = &["opus", "sonnet", "haiku", "fable"];
-const CLAUDE_SDK_MODELS: &[&str] = &["claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"];
+const CLAUDE_CLI_MODELS: &[&str] = &["opus", "mythos", "haiku", "sonnet"];
+const CLAUDE_SDK_MODELS: &[&str] = &["opus", "mythos", "haiku", "sonnet"];
 const CODEX_MODELS: &[&str] = &["gpt-5-codex"];
 const ANTIGRAVITY_MODELS: &[&str] = &[
     "gemini-4-neon-high",
@@ -3437,7 +3437,7 @@ fn agent_form_spec() -> AgentFormSpec {
                 "pty:claude",
                 "pty · Claude CLI",
                 "pty",
-                "opus / sonnet / fable / haiku",
+                "opus / mythos / haiku / sonnet",
                 CLAUDE_CLI_MODELS,
             ),
             agent_backend(
@@ -3458,7 +3458,7 @@ fn agent_form_spec() -> AgentFormSpec {
                 "process:claude",
                 "process · Claude CLI",
                 "process",
-                "opus / sonnet / fable / haiku",
+                "opus / mythos / haiku / sonnet",
                 CLAUDE_CLI_MODELS,
             ),
             agent_backend(
@@ -3479,7 +3479,7 @@ fn agent_form_spec() -> AgentFormSpec {
                 "harness:claude-sdk",
                 "harness · Claude SDK",
                 "harness",
-                "claude-opus-4-8 / claude-sonnet-5",
+                "opus / mythos / haiku / sonnet",
                 CLAUDE_SDK_MODELS,
             ),
             agent_backend(

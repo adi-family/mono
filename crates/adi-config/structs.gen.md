@@ -4,7 +4,7 @@
 
 > The adi configurator: per-module settings directories with typed TOML config files and raw file storage under the ~/.adi/mono namespace. Pure library.
 
-6 structs · 1 enum · 1 type alias across 6 files.
+16 structs · 3 enums · 1 type alias across 7 files.
 
 ## Index
 
@@ -14,6 +14,7 @@
 - [`src/ids.rs`](#srcidsrs) — `Aliases`
 - [`src/lib.rs`](#srclibrs) — `Config`
 - [`src/module.rs`](#srcmodulers) — `Module`
+- [`src/software.rs`](#srcsoftwarers) — `BuiltinCategory`, `SoftwareError`, `InstallOrigin`, `SoftwareCategory`, `SoftwareInstall`, `SoftwareSnapshot`, `ProbeResult`, `CustomCategory`, `ManualSoftware`, `SoftwareConfig`, `SoftwareRegistry`, `DetectedCandidate`
 
 ---
 
@@ -149,6 +150,220 @@ A handle to a module's settings directory. Cheap to clone; creates nothing on di
 #[derive(Debug, Clone)]
 pub struct Module {
     dir: PathBuf,
+}
+```
+
+---
+
+## `src/software.rs`
+
+### struct `BuiltinCategory`
+
+Built-in category definition.
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct BuiltinCategory {
+    slug: &'static str,
+    name: &'static str,
+    group: &'static str,
+    description: &'static str,
+    binaries: &'static [&'static str],
+    version_args: &'static [&'static str],
+    extra_dirs: &'static [&'static str],
+}
+```
+
+### enum `SoftwareError`
+
+Errors returned by `SoftwareRegistry` operations.
+
+```rust
+#[derive(Debug)]
+pub enum SoftwareError {
+    Invalid(String),
+    Config(ConfigError),
+}
+```
+
+### enum `InstallOrigin`
+
+Whether an installation was found automatically or added by the user.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallOrigin {
+    #[default]
+    Detected,
+    Manual,
+}
+```
+
+### struct `SoftwareCategory`
+
+One slugged category in the catalog (built-in or user-defined).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareCategory {
+    pub slug: String,
+    pub name: String,
+    pub group: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    pub builtin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_id: Option<String>,
+}
+```
+
+### struct `SoftwareInstall`
+
+One concrete installation/source of a software category.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareInstall {
+    pub id: String,
+    pub category: String,
+    pub label: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    pub source: String,
+    pub origin: InstallOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub available: bool,
+    pub is_default: bool,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+```
+
+### struct `SoftwareSnapshot`
+
+Complete snapshot of categories and installations on this machine.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareSnapshot {
+    pub categories: Vec<SoftwareCategory>,
+    pub installs: Vec<SoftwareInstall>,
+    pub scanned_at: u64,
+}
+```
+
+### struct `ProbeResult`
+
+Result of probing a single executable path on demand.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub path: String,
+    pub expanded_path: String,
+    pub exists: bool,
+    pub executable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+```
+
+### struct `CustomCategory`
+
+User-defined custom category metadata stored in `software/config.toml`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomCategory {
+    pub slug: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+```
+
+### struct `ManualSoftware`
+
+Manually configured installation stored in `software/config.toml`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ManualSoftware {
+    pub id: String,
+    pub category: String,
+    pub label: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub version_args: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `SoftwareConfig`
+
+Persisted contents of `<store>/software/config.toml`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoftwareConfig {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manual: Vec<ManualSoftware>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<CustomCategory>,
+}
+```
+
+### struct `SoftwareRegistry`
+
+Reusable entry point for software detection, manual overrides, and category resolution.
+
+```rust
+#[derive(Debug, Clone)]
+pub struct SoftwareRegistry {
+    config: Config,
+    search_dirs_override: Option<Vec<PathBuf>>,
+    isolated: bool,
+}
+```
+
+### struct `DetectedCandidate`
+
+A candidate discovered before running its version probe.
+
+```rust
+struct DetectedCandidate {
+    category: &'static str,
+    path: PathBuf,
+    resolved_path: Option<PathBuf>,
+    version_args: &'static [&'static str],
 }
 ```
 

@@ -263,6 +263,7 @@ pub(crate) fn run_llm(adi: Adi, command: LlmCommand) -> Result<(), String> {
                 provider: clean(provider),
                 base_url: clean(base_url),
                 api_key_env: clean(api_key_env),
+                software: None,
                 params: parse_arguments(params)?,
                 limit_rules: parse_limit_rules(limit_rules.as_deref())?,
                 probe: probe(probe_model, probe_prompt),

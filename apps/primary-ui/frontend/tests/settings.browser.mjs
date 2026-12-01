@@ -133,6 +133,202 @@ async function secretsAnswer(request, path, source) {
   return null;
 }
 
+// ---- the fixture machines' LLM backends ----------------------------------------------------
+const llmFormSpec = {
+  backends: [
+    { id: "harness:claude-sdk", label: "harness · Claude SDK", executor: "harness", model_placeholder: "claude-opus-4-8 / claude-sonnet-5", model_suggestions: ["claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"] },
+    { id: "harness:adi", label: "harness · ADI loop", executor: "harness", model_placeholder: "kimi-k2.6 / glm-5.2", model_suggestions: ["kimi-k3", "kimi-k2.6", "glm-5.2", "gemini-2.5-pro"] },
+    { id: "process:codex", label: "process · Codex CLI", executor: "process", model_placeholder: "gpt-5-codex", model_suggestions: ["gpt-5-codex"] },
+    { id: "process:antigravity", label: "process · Google Antigravity CLI", executor: "process", model_placeholder: "gemini-4-neon-high", model_suggestions: ["gemini-4-neon-high", "gemini-3.8-flash-high"] },
+  ],
+  fields: [
+    { name: "settings", label: "Settings file", type: "text", placeholder: "~/.claude/settings.json", backend_ids: ["harness:claude-sdk", "process:antigravity"], mono: true, wide: true, owner: "credential" },
+    { name: "provider", label: "Provider", type: "select", backend_ids: ["harness:adi"], options: [{ value: "", label: "— pick a provider —" }, { value: "anthropic", label: "Anthropic" }, { value: "openai", label: "OpenAI" }, { value: "gemini", label: "Gemini" }, { value: "monshoot", label: "Monshoot" }, { value: "zai", label: "GLM (Z.ai)" }, { value: "ollama", label: "Ollama (local)" }], owner: "credential" },
+    { name: "api_key_env", label: "API key env", type: "text", placeholder: "OPENAI_API_KEY", backend_ids: ["harness:adi"], mono: true, owner: "credential" },
+    { name: "base_url", label: "Base URL", type: "text", placeholder: "provider endpoint override", backend_ids: ["harness:adi"], mono: true, wide: true, owner: "credential" },
+    { name: "effort", label: "Effort", type: "select", backend_ids: ["harness:claude-sdk"], providers: ["anthropic"], options: [{ value: "", label: "— default —" }, { value: "low", label: "low" }, { value: "high", label: "high" }], owner: "dial" },
+    { name: "max_tokens", label: "Max output tokens", type: "number", backend_ids: ["harness:adi"], numeric: true, owner: "dial" },
+  ],
+};
+const llmBackend = (fields) => ({
+  id: "", label: "", kind: "single", members: [], member_of: [], runtime: "harness:claude-sdk",
+  model: "", context_tokens: 0, settings: "", provider: "", base_url: "", api_key_env: "",
+  params: {}, limit_rules: [], probe: null, created_at: now - 5000, updated_at: now - 1000,
+  credential: "", hold: null, used_by: [], replayable: true, ...fields,
+});
+const machineLlmBackends = {
+  "": {
+    backends: [
+      llmBackend({ id: "anthropic", label: "Anthropic · Opus", runtime: "harness:claude-sdk", model: "claude-opus-4-8", context_tokens: 200000, settings: "~/.claude/settings.json", credential: "settings:/Users/alice/.claude/settings.json", used_by: ["adi-agent"] }),
+      llmBackend({ id: "codex-work", label: "Codex CLI", runtime: "process:codex", model: "gpt-5-codex", context_tokens: 200000, credential: "runtime:process:codex", hold: { credential: "runtime:process:codex", model: "gpt-5-codex", class: "quota", until: now + 3600, reason: "5-hour limit reached", set_by: "reviewer/r-1", attempts: 1, describe: "limited until 14:00 UTC" } }),
+    ],
+    settings: { ask_on_switch: false, probe_every: 300 },
+    context_warnings: [],
+    dangling: [],
+  },
+  studio: {
+    backends: [llmBackend({ id: "studio-claude", label: "Studio Claude", runtime: "harness:claude-sdk", model: "claude-sonnet-5", credential: "runtime:harness:claude-sdk" })],
+    settings: { ask_on_switch: true, probe_every: 900 },
+    context_warnings: [],
+    dangling: [],
+  },
+};
+const llmStateOf = (source) => {
+  const entry = machineLlmBackends[source ?? ""];
+  return entry ? { ...entry, backends: entry.backends.map((b) => ({ ...b })) } : null;
+};
+async function llmBackendsAnswer(request, path, source) {
+  const entry = machineLlmBackends[source ?? ""];
+  if (request.method === "GET" && path === "/api/agents") return { status: 200, data: { agents: [], form: llmFormSpec } };
+  if (request.method === "GET" && path === "/api/llm/backends") return entry ? { status: 200, data: llmStateOf(source) } : { status: 502, data: { error: "node not paired" } };
+  if (request.method !== "POST" || (!path.startsWith("/api/llm/"))) return null;
+  const body = JSON.parse(request.postData ?? "null");
+  if (path === "/api/llm/backends/test") {
+    await pause(80);
+    return { status: 200, data: { verdict: "ok", message: `Answered on ${body.draft?.model || body.id}`, elapsed_ms: 142 } };
+  }
+  if (path === "/api/llm/backends/models") {
+    const rt = body?.runtime || "";
+    if (rt.includes("claude")) {
+      return {
+        status: 200,
+        data: {
+          source: "sdk",
+          models: [
+            { id: "opus", label: "Opus 5.5", description: "Complex work", is_default: true },
+            { id: "mythos", label: "Mythos 5.2", description: "Hardest challenges", is_default: false },
+            { id: "haiku", label: "Haiku 5.5", description: "Fastest", is_default: false },
+            { id: "sonnet", label: "Sonnet 5.5", description: "Efficient", is_default: false },
+            { id: "fable", label: "Fable 5.2", description: "Deep reasoning", is_default: false },
+          ],
+        },
+      };
+    }
+    if (rt.includes("codex")) {
+      return {
+        status: 200,
+        data: {
+          source: "sdk",
+          models: [
+            { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", is_default: true },
+            { id: "gpt-6-astra", label: "GPT-6 Astra", is_default: false },
+          ],
+        },
+      };
+    }
+    if (rt.includes("antigravity")) {
+      return {
+        status: 200,
+        data: {
+          source: "sdk",
+          models: [
+            { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", is_default: true },
+            { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)", is_default: false },
+          ],
+        },
+      };
+    }
+    return { status: 200, data: { source: "fallback", models: [] } };
+  }
+  mutations.push({ path, body, ...(source ? { source } : {}) });
+  await pause(100);
+  if (path === "/api/llm/settings") {
+    entry.settings = { ask_on_switch: !!body.ask_on_switch, probe_every: Number(body.probe_every) || 0 };
+    return { status: 200, data: llmStateOf(source) };
+  }
+  if (path === "/api/llm/holds/release") {
+    const found = entry.backends.find((b) => b.id === body.id);
+    if (!found) return { status: 404, data: { error: `no backend named ${body.id}` } };
+    found.hold = null;
+    return { status: 200, data: llmStateOf(source) };
+  }
+  if (path === "/api/llm/backends/save") {
+    const cred = body.kind === "group" ? "" : (body.settings ? `settings:${body.settings}` : [body.provider, body.base_url, body.api_key_env].filter(Boolean).join("|") || `runtime:${body.runtime}`);
+    const saved = llmBackend({ ...body, credential: cred, updated_at: now });
+    const renameFrom = body.rename_from;
+    const targetId = renameFrom || body.id;
+    const idx = entry.backends.findIndex((b) => b.id === targetId);
+    if (idx >= 0) entry.backends[idx] = { ...entry.backends[idx], ...saved, id: body.id };
+    else entry.backends.push(saved);
+    return { status: 200, data: llmStateOf(source) };
+  }
+  if (path === "/api/llm/backends/delete") {
+    const idx = entry.backends.findIndex((b) => b.id === body.id);
+    if (idx < 0) return { status: 404, data: { error: `no backend named ${body.id}` } };
+    entry.backends.splice(idx, 1);
+    return { status: 200, data: llmStateOf(source) };
+  }
+  return null;
+}
+
+// ---- the fixture machines' installed software ----------------------------------------------
+const softwareState = {
+  categories: [
+    { slug: "claude-code", name: "Claude Code CLI", group: "agent-cli", description: "Anthropic's Claude Code CLI.", binaries: ["claude"], builtin: true, default_id: "auto:claude-code:local" },
+    { slug: "codex", name: "Codex CLI", group: "agent-cli", description: "OpenAI's Codex CLI.", binaries: ["codex"], builtin: true, default_id: "auto:codex:homebrew" },
+    { slug: "antigravity", name: "Antigravity CLI", group: "agent-cli", description: "Google Antigravity CLI.", binaries: ["agy"], builtin: true, default_id: null },
+    { slug: "bun", name: "Bun", group: "runtime", description: "JS/TS runtime.", binaries: ["bun"], builtin: true, default_id: "auto:bun:homebrew" },
+  ],
+  installs: [
+    { id: "auto:claude-code:local", category: "claude-code", label: "~/.local/bin", path: "/Users/alice/.local/bin/claude", source: "local", origin: "detected", version: "2.1.4 (Claude Code)", available: true, is_default: true, args: [], env: {}, version_args: ["--version"], notes: "" },
+    { id: "manual:claude-code:work", category: "claude-code", label: "Work Claude", path: "/opt/work/bin/claude", source: "manual", origin: "manual", version: "2.2.0-rc1", available: true, is_default: false, args: [], env: {}, version_args: ["--version"], notes: "" },
+    { id: "auto:codex:homebrew", category: "codex", label: "Homebrew", path: "/opt/homebrew/bin/codex", source: "homebrew", origin: "detected", version: "codex-cli 0.31.0", available: true, is_default: true, args: [], env: {}, version_args: ["--version"], notes: "" },
+    { id: "auto:bun:homebrew", category: "bun", label: "Homebrew", path: "/opt/homebrew/bin/bun", source: "homebrew", origin: "detected", version: "1.3.14", available: true, is_default: true, args: [], env: {}, version_args: ["--version"], notes: "" },
+    { id: "auto:bun:home", category: "bun", label: "~/.bun/bin", path: "/Users/alice/.bun/bin/bun", source: "bun", origin: "detected", version: "1.3.5", available: true, is_default: false, args: [], env: {}, version_args: ["--version"], notes: "" },
+  ],
+};
+const softwareSnapshot = () => ({
+  categories: softwareState.categories.map((c) => ({ ...c })),
+  installs: softwareState.installs.map((i) => ({ ...i })),
+  scanned_at: now,
+});
+async function softwareAnswer(request, path, source) {
+  if (request.method === "GET" && path === "/api/software") return { status: 200, data: softwareSnapshot() };
+  if (request.method !== "POST" || !path.startsWith("/api/software/")) return null;
+  const body = JSON.parse(request.postData ?? "null");
+  if (path === "/api/software/probe") {
+    await pause(60);
+    return { status: 200, data: { path: body.path, expanded_path: body.path.replace(/^~\//, "/Users/alice/"), exists: true, executable: true, resolved_path: null, source: "local", version: "aider 0.99.1", error: null } };
+  }
+  mutations.push({ path, body, ...(source ? { source } : {}) });
+  await pause(80);
+  if (path === "/api/software/rescan") return { status: 200, data: softwareSnapshot() };
+  if (path === "/api/software/default") {
+    for (const inst of softwareState.installs) {
+      if (inst.category === body.category) inst.is_default = inst.id === body.id;
+    }
+    const cat = softwareState.categories.find((c) => c.slug === body.category);
+    if (cat) cat.default_id = body.id;
+    return { status: 200, data: softwareSnapshot() };
+  }
+  if (path === "/api/software/save") {
+    const id = body.id || `manual-${body.category}-${softwareState.installs.length + 1}`;
+    if (!softwareState.categories.some((c) => c.slug === body.category)) {
+      softwareState.categories.push({ slug: body.category, name: body.category_name || body.category, group: "custom", description: body.category_description || "", binaries: [], builtin: false, default_id: null });
+    }
+    if (body.set_default) {
+      for (const inst of softwareState.installs) if (inst.category === body.category) inst.is_default = false;
+      const cat = softwareState.categories.find((c) => c.slug === body.category);
+      if (cat) cat.default_id = id;
+    }
+    const saved = { id, category: body.category, label: body.label || id, path: body.path, resolved_path: null, source: "manual", origin: "manual", version: "aider 0.99.1", available: true, is_default: !!body.set_default || !softwareState.installs.some((i) => i.category === body.category), args: body.args ?? [], env: body.env ?? {}, version_args: body.version_args ?? [], notes: body.notes ?? "" };
+    const idx = softwareState.installs.findIndex((i) => i.id === id);
+    if (idx >= 0) softwareState.installs[idx] = saved; else softwareState.installs.push(saved);
+    return { status: 200, data: softwareSnapshot() };
+  }
+  if (path === "/api/software/delete") {
+    const idx = softwareState.installs.findIndex((i) => i.id === body.id);
+    if (idx < 0) return { status: 404, data: { error: `no manual installation named ${body.id}` } };
+    const [removed] = softwareState.installs.splice(idx, 1);
+    if (!softwareState.installs.some((i) => i.category === removed.category)) {
+      const ci = softwareState.categories.findIndex((c) => c.slug === removed.category && !c.builtin);
+      if (ci >= 0) softwareState.categories.splice(ci, 1);
+    }
+    return { status: 200, data: softwareSnapshot() };
+  }
+  return null;
+}
+
 async function intercept({ requestId, request }) {
   const url = new URL(request.url);
   let path = url.pathname.replace(/^\/api\/app(?=\/)/, "/api");
@@ -146,7 +342,11 @@ async function intercept({ requestId, request }) {
   let data = {};
   let status = 200;
   const secretsReply = await secretsAnswer(request, path, source);
+  const llmReply = secretsReply ? null : await llmBackendsAnswer(request, path, source);
+  const softwareReply = secretsReply || llmReply ? null : await softwareAnswer(request, path, source);
   if (secretsReply) { status = secretsReply.status; data = secretsReply.data; }
+  else if (llmReply) { status = llmReply.status; data = llmReply.data; }
+  else if (softwareReply) { status = softwareReply.status; data = softwareReply.data; }
   else if (request.method === "GET" && path === "/api/fleet/nodes") data = fleet;
   else if (request.method === "GET" && path === "/api/triggers") {
     if (!list) { status = 502; data = { error: "node not paired" }; } else data = stateOf(source);
@@ -294,7 +494,7 @@ try {
     const old = await evaluate(`(() => {const a=${q('[data-slot="settings-old-ui"]')};return {tag:a.tagName,href:a.href,text:a.textContent.trim()};})()`);
     assert.deepEqual([old.tag, old.text], ["A", "Old UI settings"]);
     assert.equal(new URL(old.href).pathname, "/extended/settings", "the old settings stay one click away");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Secrets", null, "/settings/secrets"], ["Preferences", null, "/settings/preferences"]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Secrets", null, "/settings/secrets"], ["LLM backends", null, "/settings/llm-backends"], ["Installed software", null, "/settings/software"], ["Preferences", null, "/settings/preferences"]]);
     assert.deepEqual(await rowNames(), ["deploy-hook", "rewards-watch", "task-events"]);
     assert.equal((await text('[data-slot="triggers-count"]')).trim(), "3 triggers · 1 running");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-status"]'),badge=>[badge.dataset.status,badge.textContent])`), [["listening", "Listening"], ["running", "Running"], ["disabled", "Disabled"]]);
@@ -632,7 +832,7 @@ try {
   await check("Secrets lists names, scopes and sign-ins, and never a value", async () => {
     await navigate("/settings/secrets", secretRow("OPENAI_API_KEY"));
     assert.equal(await evaluate("document.title"), "Secrets — Settings — ADI");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Secrets", "page"], ["Preferences", null]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Secrets", "page"], ["LLM backends", null], ["Installed software", null], ["Preferences", null]]);
     // Global first, then project by project, each by name.
     assert.deepEqual(await secretRows(), ["global/API_KEY", "global/GMAIL_TOKEN", "global/OPENAI_API_KEY", "project-one/DEPLOY_KEY", "project-two/API_KEY"]);
     assert.equal((await text('[data-slot="secrets-count"]')).trim(), "5 secrets");
@@ -936,6 +1136,199 @@ try {
     assert.equal(await evaluate(`${q('[data-slot="preferences-reset"]')}.disabled`), true, "reset disables again at defaults");
   });
 
+  // ---- LLM backends -----------------------------------------------------------------------
+  const llmRow = (id) => `[data-slot="llm-backend-row"][data-backend="${id}"]`;
+  const llmField = (name) => `[data-slot="llm-backend-form"] [name="${name}"]`;
+
+  await check("LLM backends lists limited backends first, releases holds, and updates switching settings", async () => {
+    await navigate("/settings/llm-backends", llmRow("codex-work"));
+    assert.equal(await evaluate("document.title"), "LLM backends — Settings — ADI");
+    const ids = await evaluate(`Array.from(document.querySelectorAll('[data-slot="llm-backend-row"]'), row => row.dataset.backend)`);
+    assert.deepEqual(ids, ["codex-work", "anthropic"], "limited backend sorts first");
+    assert.equal((await text('[data-slot="llm-backends-count"]')).trim(), "2 backends · 1 limited");
+    assert.equal(await text(`${llmRow("codex-work")} [data-slot="llm-backend-status"]`), "limited until 14:00 UTC · probed 1×");
+    await screenshot("llm-backends-list");
+
+    // Release the hold right from the list row.
+    await click(`${llmRow("codex-work")} [data-slot="llm-backend-release"]`);
+    await until(async () => (await text(`${llmRow("codex-work")} [data-slot="llm-backend-status"]`)) === "Available", "hold clears on release");
+    assert.deepEqual(lastMutation(), { path: "/api/llm/holds/release", body: { id: "codex-work" } });
+
+    // Global switching switches save immediately.
+    await click('[data-slot="llm-global-settings"] [role="switch"]');
+    await until(() => evaluate(`${q('[data-slot="llm-global-settings"] [role="switch"]')}.getAttribute('aria-checked')==='true'`), "ask_on_switch turns on");
+    assert.deepEqual(lastMutation(), { path: "/api/llm/settings", body: { ask_on_switch: true, probe_every: 300 } });
+  });
+
+  await check("LLM backend quick setup preset stores an inline API key, tests live, and creates the backend", async () => {
+    await click('[data-slot="llm-backend-new"]');
+    await until(() => evaluate(`!!${q('[data-slot="llm-backend-presets"]')}`), "new backend form opens with quick-setup presets");
+    assert.equal(await evaluate(`!!${q('[data-slot="llm-backend-kind"]')}`), false, "new backend form creates a single backend without a kind toggle");
+    await click('[data-slot="llm-backend-presets"] [data-preset="kimi"]');
+    assert.equal(await evaluate(`${q(llmField("id"))}.value`), "kimi");
+    assert.equal(await evaluate(`${q(llmField("model"))}.value`), "kimi-k2.6");
+    assert.equal(await evaluate(`${q('[data-slot="llm-advanced-section"] > button')}.getAttribute('aria-expanded')`), "false", "advanced settings start collapsed");
+    assert.match(await text('[data-slot="llm-advanced-section"] > button'), /harness:adi · 256k context · 3 rules/);
+    assert.match(await text('[data-slot="llm-secret-status"]'), /MOONSHOT_API_KEY not in Secrets yet/);
+    await screenshot("llm-backends-new");
+
+    // Store the API key inline without leaving the form.
+    await value(llmField("inlineApiKey"), "sk-kimi-fixture-123");
+    await click('[data-slot="llm-save-secret-now"]');
+    await until(async () => /MOONSHOT_API_KEY stored in Secrets/.test(await text('[data-slot="llm-secret-status"]') ?? ""), "secret status flips to stored");
+
+    // Test the draft connection before saving.
+    await click('[data-slot="llm-backend-test"]');
+    await until(() => evaluate(`!!${q('[data-slot="llm-backend-test-result"]')}`), "test verdict renders");
+    assert.equal(await evaluate(`${q('[data-slot="llm-backend-test-result"]')}.dataset.verdict`), "ok");
+    assert.match(await text('[data-slot="llm-backend-test-result"]'), /kimi-k2\.6.*142 ms/);
+
+    // Save the backend.
+    await click('[data-slot="llm-backend-save"]');
+    await until(() => evaluate(`location.pathname==='/settings/llm-backends' && location.search==='?backend=kimi'`), "navigates to created backend");
+    assert.equal(lastMutation().path, "/api/llm/backends/save");
+    assert.equal(lastMutation().body.id, "kimi");
+    assert.equal(lastMutation().body.provider, "monshoot");
+    assert.equal(lastMutation().body.api_key_env, "MOONSHOT_API_KEY");
+    assert.equal(lastMutation().body.limit_rules.length, 3);
+  });
+
+  await check("Claude Code SDK, Codex, and Antigravity offer Installed Software select with collapsed Advanced settings", async () => {
+    await navigate("/settings/llm-backends?new=1", '[data-slot="llm-backend-presets"]');
+
+    // Claude Code SDK: easy setup shows Installed Software select, live SDK model select (default opus), and collapsed Advanced settings.
+    await click('[data-slot="llm-backend-presets"] [data-preset="claude-sdk"]');
+    await until(() => evaluate(`!!${q(llmField("software"))}`), "Claude Code CLI select renders");
+    await until(async () => /From SDK · 5 models/.test(await text('[data-slot="llm-models-source"]') ?? ""), "live Claude SDK models load");
+    assert.equal(await evaluate(`${q(llmField("id"))}.value`), "claude-sdk");
+    assert.equal(await evaluate(`${q(llmField("model"))}.value`), "opus", "Claude Code SDK defaults to opus");
+    const claudeModelOpts = await evaluate(`Array.from(${q(llmField("model"))}.options, o => o.value)`);
+    assert.deepEqual(claudeModelOpts, ["opus", "mythos", "haiku", "sonnet", "fable", "__custom__"]);
+    assert.equal(await evaluate(`${q('[data-slot="llm-advanced-section"] > button')}.getAttribute('aria-expanded')`), "false", "advanced settings start collapsed for Claude Code SDK");
+    assert.equal(await evaluate(`!!${q(llmField("runtime"))}`), false, "runtime stays tucked inside Advanced settings");
+    const claudeOpts = await evaluate(`Array.from(${q(llmField("software"))}.options, o => [o.value, o.textContent])`);
+    assert.equal(claudeOpts.length, 3, "Auto + 2 Claude Code sources");
+    assert.match(claudeOpts[0][1], /^Auto — ~\/\.local\/bin · 2\.1\.4/);
+    assert.equal(claudeOpts[2][0], "manual:claude-code:work");
+    assert.equal(await text('[data-slot="llm-software-path"]'), "/Users/alice/.local/bin/claude");
+    await screenshot("llm-backends-new-cli");
+
+    // Pick a specific installed software source and verify the path updates.
+    await value(llmField("software"), "manual:claude-code:work");
+    await until(async () => (await text('[data-slot="llm-software-path"]')) === "/opt/work/bin/claude", "path preview follows selected Claude installation");
+
+    // Codex CLI switches the select to Codex installations and adopts the SDK's default model.
+    await click('[data-slot="llm-backend-presets"] [data-preset="codex"]');
+    await until(async () => (await text('[data-slot="llm-software-path"]')) === "/opt/homebrew/bin/codex", "Codex select resolves Homebrew codex");
+    await until(async () => (await evaluate(`${q(llmField("model"))}.value`)) === "gpt-6.1-terra", "Codex adopts live SDK default model");
+    const codexOpts = await evaluate(`Array.from(${q(llmField("software"))}.options, o => o.value)`);
+    assert.deepEqual(codexOpts, ["", "auto:codex:homebrew"]);
+
+    // Google Antigravity (not detected in fixture) offers a direct link to add a path manually.
+    await click('[data-slot="llm-backend-presets"] [data-preset="antigravity"]');
+    await until(async () => /Add path manually/.test(await text('[data-slot="llm-software-manage"]') ?? ""), "missing Antigravity offers Add path manually");
+    assert.equal(await evaluate(`${q('[data-slot="llm-software-manage"]')}.getAttribute('href')`), "/settings/software?new=1&category=antigravity");
+
+    // Back to Claude Code SDK, pick mythos + custom software, open Advanced settings, and save.
+    await click('[data-slot="llm-backend-presets"] [data-preset="claude-sdk"]');
+    await until(async () => /From SDK · 5 models/.test(await text('[data-slot="llm-models-source"]') ?? ""), "Claude SDK models ready");
+    await value(llmField("software"), "manual:claude-code:work");
+    await value(llmField("model"), "mythos");
+    await click('[data-slot="llm-advanced-section"] > button');
+    await until(() => evaluate(`!!${q(llmField("runtime"))} && !!${q(llmField("cred_settings"))}`), "Advanced settings opens to reveal runtime, settings file, context, dials, and rules");
+    assert.equal(await evaluate(`${q(llmField("runtime"))}.value`), "harness:claude-sdk");
+    await screenshot("llm-backends-new-cli-advanced");
+
+    await click('[data-slot="llm-backend-save"]');
+    await until(() => evaluate(`location.pathname==='/settings/llm-backends' && location.search==='?backend=claude-sdk'`), "saves Claude Code SDK backend");
+    assert.equal(lastMutation().path, "/api/llm/backends/save");
+    assert.equal(lastMutation().body.runtime, "harness:claude-sdk");
+    assert.equal(lastMutation().body.model, "mythos");
+    assert.equal(lastMutation().body.software, "manual:claude-code:work");
+  });
+
+  await check("Fallback groups live in their own list, have a dedicated form, and delete cleanly", async () => {
+    await navigate("/settings/llm-backends", '[data-slot="llm-groups-section"]');
+    assert.equal(await evaluate(`!!${q('[data-slot="llm-groups-empty"]')}`), true, "fallback groups start empty");
+    await click('[data-slot="llm-group-new"]');
+    await until(() => evaluate(`!!${q('[data-slot="llm-group-add"]')}`), "dedicated fallback group form opens");
+    assert.equal(await evaluate(`!!${q('[data-slot="llm-backend-presets"]')}`), false, "group form omits single-backend presets");
+    await value(llmField("id"), "primary-chain");
+    await value(llmField("label"), "Primary failover");
+    await click('[data-slot="llm-group-add"]');
+    await click('[data-slot="llm-group-add"]');
+    const memberOrder = await evaluate(`Array.from(document.querySelectorAll('[data-slot="llm-group-members"] li'), li => li.dataset.member)`);
+    assert.equal(memberOrder.length, 2, "two members added to the group");
+    await click('[data-slot="llm-backend-save"]');
+    await until(() => evaluate(`location.search==='?backend=primary-chain'`), "group saves and opens");
+    assert.equal(lastMutation().body.kind, "group");
+    assert.deepEqual(lastMutation().body.members, memberOrder);
+
+    // Back on the main page, the group renders in the Fallback groups list — never mixed into LLM backends.
+    await navigate("/settings/llm-backends", '[data-slot="llm-group-row"][data-group="primary-chain"]');
+    const backendIds = await evaluate(`Array.from(document.querySelectorAll('[data-slot="llm-backend-row"]'), row => row.dataset.backend)`);
+    assert.equal(backendIds.includes("primary-chain"), false, "fallback groups stay out of the LLM backends list");
+    const groupIds = await evaluate(`Array.from(document.querySelectorAll('[data-slot="llm-group-row"]'), row => row.dataset.group)`);
+    assert.deepEqual(groupIds, ["primary-chain"]);
+    await screenshot("llm-backends-with-group");
+
+    // Open and delete the group via ConfirmDialog.
+    await click('[data-slot="llm-group-row"][data-group="primary-chain"] a');
+    await until(() => evaluate(`!!${q('[data-slot="llm-backend-delete"]')}`), "group detail opens");
+    await click('[data-slot="llm-backend-delete"]');
+    await until(() => evaluate(`!!${q('dialog[open]')}`), "delete confirmation opens");
+    await click('[data-slot="confirm-dialog-confirm"]');
+    await until(() => evaluate(`location.pathname==='/settings/llm-backends' && location.search===''`), "returns to list after delete");
+    assert.deepEqual(lastMutation(), { path: "/api/llm/backends/delete", body: { id: "primary-chain" } });
+  });
+
+  // ---- Installed software -----------------------------------------------------------------
+  await check("Installed software groups auto-detected multi-source tools, switches default, and supports manual geek entries", async () => {
+    await navigate("/settings/software", '[data-slot="software-category"][data-category="bun"]');
+    assert.equal(await evaluate("document.title"), "Installed software — Settings — ADI");
+    assert.equal(await text('[data-slot="software-category"][data-category="bun"] [data-slot="software-category-status"]'), "Installed · 2 sources");
+    assert.equal(await text('[data-slot="software-category"][data-category="antigravity"] [data-slot="software-category-status"]'), "Not detected");
+    await screenshot("software-list");
+
+    // Switch default bun source from Homebrew to ~/.bun/bin.
+    await click('[data-slot="software-install-row"][data-install="auto:bun:home"] [data-slot="software-set-default"]');
+    await until(() => evaluate(`!!${q('[data-slot="software-install-row"][data-install="auto:bun:home"] [data-slot="software-default-badge"]')}`), "bun default flips to ~/.bun/bin");
+    assert.deepEqual(lastMutation(), { path: "/api/software/default", body: { category: "bun", id: "auto:bun:home" } });
+
+    // Rescan system.
+    await click('[data-slot="software-rescan"]');
+    await until(() => evaluate(`!!${q('[data-slot="software-notice"]')}`), "rescan announces completion");
+    assert.equal(lastMutation().path, "/api/software/rescan");
+
+    // Add a manual geek entry under a custom category slug, probing the path first.
+    await click('[data-slot="software-new"]');
+    await until(() => evaluate(`!!${q('[data-slot="software-form"]')}`), "manual software form opens");
+    await value('[data-slot="software-form"] [name="categoryChoice"]', "__custom__");
+    await until(() => evaluate(`!!${q('[data-slot="software-form"] [name="customSlug"]')}`), "custom slug input appears");
+    await value('[data-slot="software-form"] [name="customSlug"]', "aider-cli");
+    await value('[data-slot="software-form"] [name="customName"]', "Aider CLI");
+    await value('[data-slot="software-form"] [name="label"]', "Work Aider");
+    await value('[data-slot="software-form"] [name="path"]', "~/.local/bin/aider");
+    await click('[data-slot="software-probe"]');
+    await until(() => evaluate(`!!${q('[data-slot="software-probe-result"]')}`), "probe verdict renders");
+    assert.equal(await evaluate(`${q('[data-slot="software-probe-result"]')}.dataset.ok`), "true");
+    await screenshot("software-new");
+
+    await click('[data-slot="software-save"]');
+    await until(() => evaluate(`!!${q('[data-slot="software-category"][data-category="aider-cli"]')}`), "custom category appears in list");
+    assert.equal(lastMutation().path, "/api/software/save");
+    assert.equal(lastMutation().body.category, "aider-cli");
+
+    // Edit and delete the manual entry.
+    await click('[data-slot="software-category"][data-category="aider-cli"] a[aria-label="Edit Work Aider"]');
+    await until(() => evaluate(`!!${q('[data-slot="software-delete"]')}`), "manual edit page opens");
+    await click('[data-slot="software-delete"]');
+    await until(() => evaluate(`!!${q('dialog[open]')}`), "delete confirmation opens");
+    await click('[data-slot="confirm-dialog-confirm"]');
+    await until(() => evaluate(`!${q('[data-slot="software-category"][data-category="aider-cli"]')}`), "manual entry and unused custom category removed");
+    assert.equal(lastMutation().path, "/api/software/delete");
+  });
+
   await check("phone width keeps the page, the form and the dialog inside the viewport", async () => {
     await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await navigate("/settings/triggers", row("deploy-hook"));
@@ -952,6 +1345,15 @@ try {
     await screenshot("mobile-secrets");
     await navigate("/settings/secrets?new=1", '[data-slot="secret-form"] [name="value"]');
     assert(await fits(), "the new secret form does not overflow horizontally");
+    await navigate("/settings/llm-backends", '[data-slot="llm-backend-row"]');
+    assert(await fits(), "the llm backends list does not overflow horizontally");
+    await screenshot("mobile-llm-backends");
+    await navigate("/settings/llm-backends?new=1", '[data-slot="llm-backend-presets"]');
+    assert(await fits(), "the new llm backend form does not overflow horizontally");
+    await navigate("/settings/software", '[data-slot="software-category"]');
+    assert(await fits(), "the installed software list does not overflow horizontally");
+    await navigate("/settings/software?new=1", '[data-slot="software-form"]');
+    assert(await fits(), "the add software form does not overflow horizontally");
     await navigate("/settings/preferences", '[data-slot="preferences-compaction"]');
     assert(await fits(), "the preferences page does not overflow horizontally");
     await navigate("/settings/triggers?trigger=deploy-hook", field("code"));

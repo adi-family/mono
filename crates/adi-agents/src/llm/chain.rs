@@ -161,6 +161,7 @@ impl ResolvedBackend {
         let mut patched = agent.clone();
         patched.manifest.backend = Some(self.runtime.clone());
         patched.manifest.arguments.remove(MODEL_KEY);
+        patched.manifest.arguments.remove("software");
         for key in CREDENTIAL_KEYS {
             patched.manifest.arguments.remove(key);
         }

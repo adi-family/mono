@@ -240,6 +240,9 @@ pub struct PtyClaudeArguments {
     pub append_system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_dir: Option<String>,
+    /// Optional Installed Software entry id selecting which `claude` CLI binary to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -276,6 +279,9 @@ pub struct ProcessClaudeArguments {
     pub add_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// Optional Installed Software entry id selecting which `claude` CLI binary to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -297,6 +303,9 @@ pub struct PtyCodexArguments {
     pub add_dir: Option<String>,
     #[serde(default, deserialize_with = "boolish")]
     pub web_search: bool,
+    /// Optional Installed Software entry id selecting which `codex` CLI binary to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -328,6 +337,9 @@ pub struct ProcessCodexArguments {
     /// so a manifest written while it was a choice still loads under `deny_unknown_fields`.
     #[serde(default, deserialize_with = "boolish", skip_serializing)]
     pub json_events: bool,
+    /// Optional Installed Software entry id selecting which `codex` CLI binary to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 
 /// Arguments accepted by the `pty:antigravity` backend (`agy` in a live terminal session).
@@ -361,6 +373,9 @@ pub struct PtyAntigravityArguments {
     /// Antigravity agent profile name (`agy --agent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Optional Installed Software entry id selecting which `agy` CLI binary to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 
 /// Arguments accepted by the `process:antigravity` backend (`agy --output-format stream-json -p`).
@@ -399,6 +414,9 @@ pub struct ProcessAntigravityArguments {
     /// Disable slash command and skill expansion in print mode (`agy --disable-slash-commands`).
     #[serde(default, deserialize_with = "boolish")]
     pub disable_slash_commands: bool,
+    /// Optional Installed Software entry id selecting which `agy` CLI binary to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 
 /// Arguments accepted by the `harness:claude-sdk` backend: the `claude` CLI run headless by ADI's
@@ -455,6 +473,9 @@ pub struct HarnessClaudeSdkArguments {
     /// because the run is spawned without a shell to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<String>,
+    /// Optional Installed Software entry id selecting which `claude` CLI binary to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 
 /// Arguments accepted by the `harness:adi` backend — ADI's own answering loop. `provider` selects

@@ -246,6 +246,7 @@ mod tests {
             marker_note: None,
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
+            cli: None,
         }
     }
 

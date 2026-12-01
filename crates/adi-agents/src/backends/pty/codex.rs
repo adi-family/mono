@@ -61,6 +61,7 @@ mod tests {
                 add_dir: Some("/shared".into()),
                 web_search: true,
                 system_prompt: Some("Fix the tests.".into()),
+                software: None,
             },
             ..AgentManifest::default()
         };

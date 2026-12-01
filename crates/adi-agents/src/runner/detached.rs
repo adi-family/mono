@@ -44,8 +44,8 @@ use crate::backends::harness::claude_sdk::Continuation as ClaudeContinuation;
 use crate::backends::process::antigravity::Continuation as AntigravityContinuation;
 use crate::backends::process::codex::Continuation as CodexContinuation;
 use crate::backends::{
-    adi_events, antigravity_stream, claude_stream, codex_stream, detached, harness, process,
-    quiet_codex_env,
+    adi_events, antigravity_stream, apply_cli_prefix, claude_stream, codex_stream, detached,
+    harness, process, quiet_codex_env,
 };
 use crate::error::{Error, Result};
 use crate::progress::{self, MAX_PARSE_BYTES, MAX_WHOLE_PARSE_BYTES, TurnContent};
@@ -115,12 +115,14 @@ impl DetachedRunner {
                     ),
                 );
                 let tools = crate::backends::mcp::run_scope(spec, config.allowed_tools.as_deref());
-                Ok(process::claude::argv(
+                let mut argv = process::claude::argv(
                     &config,
                     message,
                     Some(&crate::backends::mcp::config(spec, session)),
                     &tools,
-                ))
+                );
+                apply_cli_prefix(&mut argv, spec.cli.as_ref());
+                Ok(argv)
             }
             Backend::ProcessCodex => {
                 let mut config = decode::<ProcessCodexArguments>(&spec.arguments)?;
@@ -201,12 +203,13 @@ impl DetachedRunner {
                 } else {
                     CodexContinuation::First
                 };
-                Ok(process::codex::argv(
+                Ok(process::codex::argv_with_cli(
                     &config,
                     message,
                     spec.cwd.to_str(),
                     &cont,
                     &spec.mcp_servers,
+                    spec.cli.as_ref(),
                 ))
             }
             Backend::ProcessAntigravity => {
@@ -219,13 +222,14 @@ impl DetachedRunner {
                 } else {
                     AntigravityContinuation::First
                 };
-                Ok(process::antigravity::argv(
+                Ok(process::antigravity::argv_with_cli(
                     &config,
                     spec,
                     session,
                     system_prompt.as_deref(),
                     message,
                     &cont,
+                    spec.cli.as_ref(),
                 ))
             }
             Backend::HarnessClaudeSdk => {
@@ -248,13 +252,15 @@ impl DetachedRunner {
                     ClaudeContinuation::First { session_id }
                 };
                 let tools = crate::backends::mcp::run_scope(spec, config.allowed_tools.as_deref());
-                Ok(harness::claude_sdk::argv(
+                let mut argv = harness::claude_sdk::argv(
                     &config,
                     message,
                     &cont,
                     Some(&crate::backends::mcp::config(spec, session)),
                     &tools,
-                ))
+                );
+                apply_cli_prefix(&mut argv, spec.cli.as_ref());
+                Ok(argv)
             }
             Backend::HarnessAdi => {
                 let config = decode::<HarnessAdiArguments>(&spec.arguments)?;
@@ -1620,6 +1626,15 @@ fn codex_version_output(path: &Path, spec: &RunSpec) -> Option<Vec<u8>> {
 }
 
 fn resolve_codex_executable(spec: &RunSpec) -> Option<PathBuf> {
+    if let Some(cli) = &spec.cli {
+        let path = Path::new(&cli.program);
+        if path.is_absolute()
+            && codex_executable_file(path)
+            && let Ok(canonical) = path.canonicalize()
+        {
+            return Some(canonical);
+        }
+    }
     let mut directories = Vec::new();
     #[cfg(windows)]
     directories.push(spec.cwd.clone());
@@ -2450,6 +2465,7 @@ mod tests {
             marker_note: None,
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
+            cli: None,
         }
     }
 

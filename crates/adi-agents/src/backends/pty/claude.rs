@@ -60,6 +60,7 @@ mod tests {
                 add_dir: Some("/work".into()),
                 system_prompt: Some("You are a solver.".into()),
                 append_system_prompt: Some("Stay concise.".into()),
+                software: None,
             },
             ..AgentManifest::default()
         };

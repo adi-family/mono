@@ -6033,6 +6033,10 @@ pub struct LlmBackendDto {
     pub base_url: String,
     #[serde(default)]
     pub api_key_env: String,
+    /// Optional Installed Software entry id pinning a specific CLI installation (empty = category
+    /// default from Installed Software).
+    #[serde(default)]
+    pub software: String,
     /// The dials — everything the runtime understands that isn't the model or the login.
     #[serde(default)]
     pub params: BTreeMap<String, serde_json::Value>,
@@ -6159,6 +6163,8 @@ pub struct SaveLlmBackend {
     #[serde(default)]
     pub api_key_env: String,
     #[serde(default)]
+    pub software: String,
+    #[serde(default)]
     pub params: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub limit_rules: Vec<LimitRuleDto>,
@@ -6211,6 +6217,40 @@ pub struct TestResultDto {
     /// equivalent number to report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<u32>,
+}
+
+/// `POST /api/llm/backends/models` — query the installed SDK/CLI for its available models.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListBackendModelsRequest {
+    pub runtime: String,
+    #[serde(default)]
+    pub software: String,
+    #[serde(default)]
+    pub settings: String,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// One selectable model returned by `/api/llm/backends/models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendModelOptionDto {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Response from `POST /api/llm/backends/models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendModelsDto {
+    pub models: Vec<BackendModelOptionDto>,
+    /// `"sdk"` when returned live by the installed SDK/CLI, or `"fallback"` when built-in defaults
+    /// were used.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 // ------------------------------------------------------------ embedding backends
@@ -6997,6 +7037,120 @@ pub struct ChannelReplyRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ChannelProviderStatus {
     pub connected: BTreeMap<String, bool>,
+}
+
+// ------------------------------------------------------------ installed software
+
+/// One slugged software category (`claude-code`, `codex`, `antigravity`, `bun`, or a custom slug).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareCategoryDto {
+    pub slug: String,
+    pub name: String,
+    pub group: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    pub builtin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_id: Option<String>,
+}
+
+/// One detected or manually added installation of a software category.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareInstallDto {
+    pub id: String,
+    pub category: String,
+    pub label: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    pub source: String,
+    /// `"detected"` or `"manual"`.
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub available: bool,
+    pub is_default: bool,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+/// `GET /api/software` and `POST /api/software/rescan` — full snapshot of installed software.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareStateDto {
+    pub categories: Vec<SoftwareCategoryDto>,
+    pub installs: Vec<SoftwareInstallDto>,
+    pub scanned_at: u64,
+}
+
+/// `POST /api/software/save` — create or update a manual software installation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSoftwareRequest {
+    #[serde(default)]
+    pub id: String,
+    pub category: String,
+    #[serde(default)]
+    pub category_name: String,
+    #[serde(default)]
+    pub category_description: String,
+    #[serde(default)]
+    pub label: String,
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub set_default: bool,
+}
+
+/// `POST /api/software/delete` — remove a manual software installation by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareRef {
+    pub id: String,
+}
+
+/// `POST /api/software/default` — choose (or clear) the default installation for a category.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSoftwareDefaultRequest {
+    pub category: String,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `POST /api/software/probe` — check whether a candidate executable path exists and get its version.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeSoftwareRequest {
+    pub path: String,
+    #[serde(default)]
+    pub version_args: Vec<String>,
+}
+
+/// Result of `POST /api/software/probe`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareProbeDto {
+    pub path: String,
+    pub expanded_path: String,
+    pub exists: bool,
+    pub executable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[cfg(test)]

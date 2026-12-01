@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::arguments::{PtyAntigravityArguments, PtyClaudeArguments, PtyCodexArguments};
 use crate::backend::Backend;
-use crate::backends::{pty, quiet_codex_env};
+use crate::backends::{apply_cli_prefix, pty, quiet_codex_env};
 use crate::error::{Error, Result};
 use crate::runner::detached::decode;
 use crate::runner::prompt::{
@@ -63,11 +63,13 @@ impl PtyRunner {
                     ),
                 );
                 let tools = crate::backends::mcp::run_scope(spec, config.allowed_tools.as_deref());
-                Ok(pty::claude::argv(
+                let mut argv = pty::claude::argv(
                     &config,
                     Some(&crate::backends::mcp::config(spec, session)),
                     &tools,
-                ))
+                );
+                apply_cli_prefix(&mut argv, spec.cli.as_ref());
+                Ok(argv)
             }
             Backend::PtyCodex => {
                 // Neither tool help nor the location block: Codex's `system_prompt` is pushed as its
@@ -75,12 +77,16 @@ impl PtyRunner {
                 // instead of context.
                 let mut config = decode::<PtyCodexArguments>(&spec.arguments)?;
                 config.system_prompt = own_prompt(spec, config.system_prompt);
-                Ok(pty::codex::argv(&config, spec.cwd.to_str()))
+                let mut argv = pty::codex::argv(&config, spec.cwd.to_str());
+                apply_cli_prefix(&mut argv, spec.cli.as_ref());
+                Ok(argv)
             }
             Backend::PtyAntigravity => {
                 let mut config = decode::<PtyAntigravityArguments>(&spec.arguments)?;
                 config.system_prompt = own_prompt(spec, config.system_prompt);
-                Ok(pty::antigravity::argv(&config))
+                let mut argv = pty::antigravity::argv(&config);
+                apply_cli_prefix(&mut argv, spec.cli.as_ref());
+                Ok(argv)
             }
             other => Err(Error::NotRunnable(other.to_string())),
         }
@@ -353,6 +359,7 @@ mod tests {
             marker_note: None,
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
+            cli: None,
         }
     }
 

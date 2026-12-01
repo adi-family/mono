@@ -1,6 +1,7 @@
 //! Bounded Codex app-server stdio client, embedded in the binary.
 
 use crate::arguments::ProcessCodexArguments;
+use crate::backends::{ResolvedCli, apply_cli_prefix};
 use crate::mcp_servers::ResolvedMcpServer;
 
 /// Whether this turn opens a Codex thread or continues one the first turn established.
@@ -16,6 +17,7 @@ pub(crate) enum Continuation<'a> {
 /// [`RunSpec::cwd`](crate::runner::RunSpec)), passed as RPC `cwd` because it scopes Codex's sandbox,
 /// not just where the process starts. The manifest's own `working_dir` already fed into that
 /// resolution, so it is not read again here.
+#[cfg(test)]
 pub(crate) fn argv(
     config: &ProcessCodexArguments,
     message: &str,
@@ -23,12 +25,24 @@ pub(crate) fn argv(
     cont: &Continuation<'_>,
     mcp_servers: &[ResolvedMcpServer],
 ) -> Vec<String> {
+    argv_with_cli(config, message, workspace, cont, mcp_servers, None)
+}
+
+pub(crate) fn argv_with_cli(
+    config: &ProcessCodexArguments,
+    message: &str,
+    workspace: Option<&str>,
+    cont: &Continuation<'_>,
+    mcp_servers: &[ResolvedMcpServer],
+    cli: Option<&ResolvedCli>,
+) -> Vec<String> {
     let mut command = vec![
         "codex".to_string(),
         "app-server".into(),
         "--listen".into(),
         "stdio://".into(),
     ];
+    apply_cli_prefix(&mut command, cli);
     // Declared alongside everything else this agent's `-c` overrides already push; the caller is
     // expected to have run `codex_mcp::validate` first (`DetachedRunner::check`), so there is
     // nothing left here to refuse.

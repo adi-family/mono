@@ -78,3 +78,218 @@ pub(crate) fn push_mcp_config(argv: &mut Vec<String>, mcp: Option<&str>) {
         ]);
     }
 }
+
+/// Resolved CLI binary from [`adi_config::software::SoftwareRegistry`]: executable path, optional
+/// leading arguments (for wrapper/manual installs), and optional extra environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCli {
+    pub program: String,
+    pub leading_args: Vec<String>,
+    pub extra_env: std::collections::BTreeMap<String, String>,
+}
+
+/// Map a CLI-backed runtime to its slugged category in Installed Software and its fallback bare
+/// executable name on `PATH`.
+#[must_use]
+pub(crate) fn software_category(
+    backend: &crate::backend::Backend,
+) -> Option<(&'static str, &'static str)> {
+    use crate::backend::Backend;
+    match backend {
+        Backend::HarnessClaudeSdk | Backend::ProcessClaude | Backend::PtyClaude => {
+            Some(("claude-code", "claude"))
+        }
+        Backend::ProcessCodex | Backend::PtyCodex => Some(("codex", "codex")),
+        Backend::ProcessAntigravity | Backend::PtyAntigravity => Some(("antigravity", "agy")),
+        Backend::HarnessAdi | Backend::Other(_) => None,
+    }
+}
+
+/// Resolve the CLI binary for `backend` using Installed Software (`SoftwareRegistry`):
+///
+/// 1. If the backend explicitly pinned `selected_id`, resolve that exact installation.
+/// 2. Else if the operator explicitly set a default for that category in `software/config.toml`,
+///    resolve that default (fast path: skips full system scan when no override is saved).
+/// 3. Else if the fallback bare binary is already on `path_env`, return `None` so normal `PATH`
+///    lookup runs untouched (preserving agent `path` overrides and isolated test harnesses).
+/// 4. Else fall back to `SoftwareRegistry::resolve(category)` to catch tools installed outside
+///    `PATH` (e.g. `~/.claude/local`).
+#[must_use]
+pub(crate) fn resolve_cli_software(
+    config: &adi_config::Config,
+    backend: &crate::backend::Backend,
+    selected_id: Option<&str>,
+    path_env: Option<&str>,
+) -> Option<ResolvedCli> {
+    let (category, fallback_bin) = software_category(backend)?;
+    let registry = adi_config::software::SoftwareRegistry::with_config(config.clone());
+    let selected = selected_id.map(str::trim).filter(|id| !id.is_empty());
+
+    let install = if let Some(id) = selected {
+        registry.resolve_id(category, id)
+    } else if let Some(explicit) = registry.explicit_default(category) {
+        Some(explicit)
+    } else if path_env.is_some_and(|p| binary_on_path(fallback_bin, p)) {
+        None
+    } else {
+        registry.resolve(category)
+    }?;
+
+    Some(ResolvedCli {
+        program: install.path,
+        leading_args: install.args,
+        extra_env: install.env,
+    })
+}
+
+/// Replace `argv[0]` with `cli.program` and splice `cli.leading_args` immediately after it.
+pub(crate) fn apply_cli_prefix(argv: &mut Vec<String>, cli: Option<&ResolvedCli>) {
+    let Some(cli) = cli else {
+        return;
+    };
+    if argv.is_empty() {
+        return;
+    }
+    argv[0].clone_from(&cli.program);
+    if !cli.leading_args.is_empty() {
+        let rest = argv.split_off(1);
+        argv.extend(cli.leading_args.iter().cloned());
+        argv.extend(rest);
+    }
+}
+
+fn binary_on_path(name: &str, path_env: &str) -> bool {
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_exec(&candidate) {
+            return true;
+        }
+        #[cfg(windows)]
+        if is_exec(&dir.join(format!("{name}.exe"))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_exec(path: &std::path::Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Backend;
+    use adi_config::Config;
+    use adi_config::software::{ManualSoftware, SoftwareRegistry};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn apply_cli_prefix_replaces_program_and_splices_leading_args() {
+        let mut argv = vec!["claude".into(), "--print".into(), "hi".into()];
+        let cli = ResolvedCli {
+            program: "/opt/custom/claude-wrap".into(),
+            leading_args: vec!["--profile".into(), "work".into()],
+            extra_env: BTreeMap::new(),
+        };
+        apply_cli_prefix(&mut argv, Some(&cli));
+        assert_eq!(
+            argv,
+            vec![
+                "/opt/custom/claude-wrap",
+                "--profile",
+                "work",
+                "--print",
+                "hi"
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_cli_software_honors_explicit_selection_and_saved_default() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("adi-cli-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("store");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let custom_claude = bin.join("claude-work");
+        std::fs::write(&custom_claude, "#!/bin/sh\necho 2.9.0\n").unwrap();
+        let mut perms = std::fs::metadata(&custom_claude).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&custom_claude, perms).unwrap();
+
+        let cfg = Config::with_root(&store);
+        let registry = SoftwareRegistry::with_config(cfg.clone());
+        let mut env = BTreeMap::new();
+        env.insert("CLAUDE_PROFILE".into(), "work".into());
+        let saved = registry
+            .save_manual(
+                ManualSoftware {
+                    id: String::new(),
+                    category: "claude-code".into(),
+                    label: "Work Claude".into(),
+                    path: custom_claude.to_string_lossy().into_owned(),
+                    args: vec!["--flag".into()],
+                    env,
+                    version_args: vec![],
+                    notes: String::new(),
+                    created_at: 0,
+                    updated_at: 0,
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        let entry_id = saved.id;
+
+        // Explicit backend selection resolves directly to the manual binary + args + env.
+        let resolved = resolve_cli_software(
+            &cfg,
+            &Backend::HarnessClaudeSdk,
+            Some(&entry_id),
+            Some(bin.to_str().unwrap()),
+        )
+        .expect("explicit selection resolves");
+        assert_eq!(resolved.program, custom_claude.to_string_lossy());
+        assert_eq!(resolved.leading_args, vec!["--flag"]);
+        assert_eq!(
+            resolved.extra_env.get("CLAUDE_PROFILE").map(String::as_str),
+            Some("work")
+        );
+
+        // Saving it as the category default also makes Auto (selected_id = None) resolve to it.
+        registry
+            .set_default("claude-code", Some(&entry_id))
+            .unwrap();
+        let resolved_default = resolve_cli_software(
+            &cfg,
+            &Backend::HarnessClaudeSdk,
+            None,
+            Some("/usr/bin:/bin"),
+        )
+        .expect("explicit default resolves");
+        assert_eq!(resolved_default.program, custom_claude.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

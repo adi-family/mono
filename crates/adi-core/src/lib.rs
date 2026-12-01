@@ -55,6 +55,8 @@ pub use adi_agents::{
     RunLifecycle, RunLimits, RunOverrides, SecretAttachment, Sent, SpawnPolicy, StoredAgent,
     StoredAgentManifest, UNVERSIONED, contains_json_null,
 };
+/// Installed software auto-detection, manual entries, and per-category defaults.
+pub use adi_config::software;
 /// The embedding backend registry — a named, configurable set of ways to turn text into a vector,
 /// parallel to [`llm`] but narrower (no holds, no prober).
 /// Re-exported whole under a clean name for the same reason `llm` is: a caller reaching for one

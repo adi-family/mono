@@ -3282,6 +3282,24 @@ impl Agents {
         env.extend(self.config.db_env(agent.manifest.project.as_deref()));
         env.extend(workspace::env(&self.config, agent, &cwd));
         env.extend(knowledge.env());
+        let run_path = launch::run_path(bin_dir.as_deref(), &agent.manifest.path);
+        let software_id = agent
+            .manifest
+            .arguments
+            .get("software")
+            .and_then(serde_json::Value::as_str);
+        let cli = agent.manifest.backend.as_ref().and_then(|backend| {
+            backends::resolve_cli_software(&self.config, backend, software_id, Some(&run_path))
+        });
+        if let Some(resolved) = &cli {
+            env.extend(
+                resolved
+                    .extra_env
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "PATH")
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
         // The agent's own declared vars last, so an explicit `[env]` entry wins over a secret or
         // the database pointer it collides with — it is the most specific statement about this
         // agent there is. `PATH` is dropped rather than honoured: it is built from the manifest's
@@ -3305,7 +3323,7 @@ impl Agents {
         RunSpec {
             credential: None,
             cwd,
-            path: launch::run_path(bin_dir.as_deref(), &agent.manifest.path),
+            path: run_path,
             env,
             inherited_strip: self.inherited_strip(),
             arguments: agent.manifest.arguments_value(),
@@ -3324,6 +3342,7 @@ impl Agents {
             marker_note: Some(crate::marker::block()),
             mcp_servers,
             code: agent.manifest.code_tools(),
+            cli,
         }
     }
 
@@ -8278,6 +8297,7 @@ mod tests {
             marker_note: None,
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
+            cli: None,
         }
     }
 

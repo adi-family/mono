@@ -40,6 +40,7 @@ pub mod classify;
 pub mod failover;
 pub mod holds;
 pub mod migrate;
+pub mod models;
 pub mod ondemand;
 pub mod prober;
 pub mod settings;
@@ -56,6 +57,7 @@ pub use classify::{Classification, classify};
 pub use failover::{Decision, Failure, decide};
 pub use holds::{Hold, HoldKey, Holds};
 pub use migrate::{Move, Plan, Skip};
+pub use models::{BackendModelOption, BackendModels, CLAUDE_CANONICAL_MODELS, list_backend_models};
 pub use ondemand::{
     Asker, TestResult, TestVerdict, test_backend, test_manifest, test_manifest_named,
 };

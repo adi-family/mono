@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-178 structs · 53 enums · 5 type aliases across 67 files.
+182 structs · 53 enums · 5 type aliases across 69 files.
 
 ## Index
 
@@ -27,6 +27,7 @@
 - [`src/backends/jobs.rs`](#srcbackendsjobsrs) — `Job`
 - [`src/backends/mcp.rs`](#srcbackendsmcprs) — `ToolScope`, `Standing`
 - [`src/backends/mcp_hub.rs`](#srcbackendsmcp_hubrs) — `Hub`, `Inner`, `Outcome`, `Client`, `Link`, `Failed`, `StdioLink`, `HttpLink`
+- [`src/backends/mod.rs`](#srcbackendsmodrs) — `ResolvedCli`
 - [`src/backends/process/antigravity.rs`](#srcbackendsprocessantigravityrs) — `Continuation`
 - [`src/backends/process/codex.rs`](#srcbackendsprocesscodexrs) — `Continuation`
 - [`src/backends/shell.rs`](#srcbackendsshellrs) — `Shell`
@@ -44,6 +45,7 @@
 - [`src/llm/failover.rs`](#srcllmfailoverrs) — `Decision`, `Failure`
 - [`src/llm/holds.rs`](#srcllmholdsrs) — `HoldKey`, `Hold`, `Holds`
 - [`src/llm/migrate.rs`](#srcllmmigraters) — `Move`, `Skip`, `Plan`
+- [`src/llm/models.rs`](#srcllmmodelsrs) — `BackendModelOption`, `BackendModels`, `CacheKey`
 - [`src/llm/ondemand.rs`](#srcllmondemandrs) — `TestResult`, `TestVerdict`, `Asker`, `Credential`
 - [`src/llm/prober.rs`](#srcllmproberrs) — `Verdict`, `Checked`, `Prober`, `Outcome`
 - [`src/llm/settings.rs`](#srcllmsettingsrs) — `LlmSettings`
@@ -368,6 +370,8 @@ pub struct PtyClaudeArguments {
     pub append_system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 ```
 
@@ -399,6 +403,8 @@ pub struct ProcessClaudeArguments {
     pub add_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 ```
 
@@ -424,6 +430,8 @@ pub struct PtyCodexArguments {
     pub add_dir: Option<String>,
     #[serde(default, deserialize_with = "boolish")]
     pub web_search: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 ```
 
@@ -453,6 +461,8 @@ pub struct ProcessCodexArguments {
     pub web_search: bool,
     #[serde(default, deserialize_with = "boolish", skip_serializing)]
     pub json_events: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 ```
 
@@ -484,6 +494,8 @@ pub struct PtyAntigravityArguments {
     pub settings: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 ```
 
@@ -519,6 +531,8 @@ pub struct ProcessAntigravityArguments {
     pub print_timeout: Option<String>,
     #[serde(default, deserialize_with = "boolish")]
     pub disable_slash_commands: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 ```
 
@@ -552,6 +566,8 @@ pub struct HarnessClaudeSdkArguments {
     pub working_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 ```
 
@@ -1509,6 +1525,23 @@ struct HttpLink {
 
 ---
 
+## `src/backends/mod.rs`
+
+### struct `ResolvedCli`
+
+Resolved CLI binary from `adi_config::software::SoftwareRegistry`: executable path, optional leading arguments (for wrapper/manual installs), and optional extra environment variables.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCli {
+    pub program: String,
+    pub leading_args: Vec<String>,
+    pub extra_env: std::collections::BTreeMap<String, String>,
+}
+```
+
+---
+
 ## `src/backends/process/antigravity.rs`
 
 ### enum `Continuation`
@@ -2213,6 +2246,8 @@ pub struct LlmBackendManifest {
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2460,6 +2495,52 @@ pub struct Plan {
     pub moves: Vec<Move>,
     pub backends: BTreeMap<String, LlmBackendManifest>,
     pub skipped: Vec<Skip>,
+}
+```
+
+---
+
+## `src/llm/models.rs`
+
+### struct `BackendModelOption`
+
+One selectable model returned by an SDK/CLI or static fallback.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+```
+
+### struct `BackendModels`
+
+Result of querying available models for a backend runtime + optional software install.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendModels {
+    pub models: Vec<BackendModelOption>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+```
+
+### struct `CacheKey`
+
+```rust
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct CacheKey {
+    runtime: String,
+    program: String,
+    leading_args: Vec<String>,
+    settings: String,
 }
 ```
 
@@ -3503,6 +3584,7 @@ pub struct RunSpec {
     pub marker_note: Option<String>,
     pub mcp_servers: Vec<crate::mcp_servers::ResolvedMcpServer>,
     pub code: crate::CodeTools,
+    pub cli: Option<crate::backends::ResolvedCli>,
 }
 ```
 

@@ -250,8 +250,24 @@ fn ask(
                 Ok(credential) => credential,
                 Err(message) => return Err((String::new(), message)),
             };
-            let argv = claude_argv(model, manifest.settings.as_deref(), prompt);
-            let env: Vec<(String, String)> = credential.env.into_iter().collect();
+            let cli = crate::backends::resolve_cli_software(
+                config,
+                &manifest.runtime,
+                manifest.software.as_deref(),
+                Some(&adi_config::augmented_path()),
+            );
+            let mut argv = claude_argv(model, manifest.settings.as_deref(), prompt);
+            crate::backends::apply_cli_prefix(&mut argv, cli.as_ref());
+            let mut env: Vec<(String, String)> = cli
+                .as_ref()
+                .map(|c| {
+                    c.extra_env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            env.extend(credential.env);
             let outcome = run_with_env(&argv, &env).and_then(|output| {
                 if output.status.success() {
                     Ok(())
@@ -271,8 +287,23 @@ fn ask(
                 Ok(credential) => credential,
                 Err(message) => return Err((String::new(), message)),
             };
-            let argv = codex_argv(model, prompt);
-            let mut env: Vec<(String, String)> = credential.env.into_iter().collect();
+            let cli = crate::backends::resolve_cli_software(
+                config,
+                &manifest.runtime,
+                manifest.software.as_deref(),
+                Some(&adi_config::augmented_path()),
+            );
+            let argv = codex_argv(model, prompt, cli.as_ref());
+            let mut env: Vec<(String, String)> = cli
+                .as_ref()
+                .map(|c| {
+                    c.extra_env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            env.extend(credential.env);
             let id = backend_id.unwrap_or("__draft_codex");
             if let Err(error) = crate::backends::codex_home::prepare(config, id, &mut env) {
                 return Err((credential.description, error.to_string()));
@@ -291,8 +322,23 @@ fn ask(
                 Ok(credential) => credential,
                 Err(message) => return Err((String::new(), message)),
             };
-            let argv = antigravity_argv(model, manifest.settings.as_deref(), prompt);
-            let env: Vec<(String, String)> = credential.env.into_iter().collect();
+            let cli = crate::backends::resolve_cli_software(
+                config,
+                &manifest.runtime,
+                manifest.software.as_deref(),
+                Some(&adi_config::augmented_path()),
+            );
+            let argv = antigravity_argv(model, manifest.settings.as_deref(), prompt, cli.as_ref());
+            let mut env: Vec<(String, String)> = cli
+                .as_ref()
+                .map(|c| {
+                    c.extra_env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            env.extend(credential.env);
             let outcome = run_with_env(&argv, &env).and_then(|output| read_antigravity(&output));
             match outcome {
                 Ok(()) => Ok(credential.description),
@@ -470,8 +516,12 @@ fn expand_settings(value: &str) -> String {
 /// The `codex` CLI's `exec`: read-only and unattended, so a probe prompt cannot edit anything or
 /// stop to ask permission, and `--json` because [`crate::backends::codex_stream`] is the only reader
 /// that can tell a real failure from Codex's own startup narration.
-fn codex_argv(model: &str, prompt: &str) -> Vec<String> {
-    crate::backends::process::codex::argv(
+fn codex_argv(
+    model: &str,
+    prompt: &str,
+    cli: Option<&crate::backends::ResolvedCli>,
+) -> Vec<String> {
+    crate::backends::process::codex::argv_with_cli(
         &crate::arguments::ProcessCodexArguments {
             model: (!model.trim().is_empty()).then(|| model.to_string()),
             sandbox: Some(crate::arguments::CodexSandbox::ReadOnly),
@@ -482,6 +532,7 @@ fn codex_argv(model: &str, prompt: &str) -> Vec<String> {
         None,
         &crate::backends::process::codex::Continuation::First,
         &[],
+        cli,
     )
 }
 
@@ -508,8 +559,13 @@ fn read_codex(output: &std::process::Output) -> std::result::Result<(), String> 
 
 /// The `agy` CLI in read-only `plan` mode with `stream-json` so a probe cannot edit anything or
 /// hang waiting for interactive approval.
-fn antigravity_argv(model: &str, settings: Option<&str>, prompt: &str) -> Vec<String> {
-    crate::backends::process::antigravity::probe_argv(
+fn antigravity_argv(
+    model: &str,
+    settings: Option<&str>,
+    prompt: &str,
+    cli: Option<&crate::backends::ResolvedCli>,
+) -> Vec<String> {
+    crate::backends::process::antigravity::probe_argv_with_cli(
         &crate::arguments::ProcessAntigravityArguments {
             model: (!model.trim().is_empty()).then(|| model.to_string()),
             mode: Some(crate::arguments::AntigravityMode::Plan),
@@ -520,6 +576,7 @@ fn antigravity_argv(model: &str, settings: Option<&str>, prompt: &str) -> Vec<St
             ..Default::default()
         },
         &run_prompt(prompt),
+        cli,
     )
 }
 
@@ -754,7 +811,7 @@ mod tests {
     /// from the CLI's own narration.
     #[test]
     fn codex_probe_uses_read_only_app_server() {
-        let argv = codex_argv("gpt-5-codex", "ok");
+        let argv = codex_argv("gpt-5-codex", "ok", None);
         let options: serde_json::Value = serde_json::from_str(&argv[4]).unwrap();
         assert_eq!(options["command"][1], "app-server");
         assert_eq!(options["thread"]["sandbox"], "read-only");
