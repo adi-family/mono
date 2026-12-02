@@ -20,6 +20,14 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.52.1 — 2026-12-02
+
+### Fixed
+
+- **Codex conversations no longer fail to resume on await wakes or follow-up replies due to non-identity drift.** The resume fingerprint (`adi.codex-auth.v5`) now ignores routine Codex writes to user/project `config.toml` (such as `[projects]` trust entries, notices, TUI/desktop preferences, plugins, and model selection), ADI's own injected platform variables (`ADI_LEASE`, `ADI_LEASE_URL`, `ADI_KNOWLEDGE`, `ADI_MEMORY`, etc., unless explicitly referenced as a provider `env_key`), and `.git` markers when no ancestor `.codex/config.toml` sets auth or state keys.
+- **Codex resume drift errors now name what changed.** Genuine login, credential, binary, home-path, or config changes log a warning and report the exact component that drifted instead of an opaque mismatch.
+- **In-flight Codex threads migrate cleanly across fingerprint versions.** Fixed `engine_session_id` lookup so existing `v4` (and older) threads carry their thread ID forward on resume instead of failing with a missing thread ID, while continuing to refuse unverifiable threads.
+
 ## 1.52.0 — 2026-12-02
 
 ### Added
