@@ -20,6 +20,19 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.52.0 — 2026-12-02
+
+### Added
+
+- Codex (`process:codex` and `pty:codex`) parity upgrades:
+  - Registers ADI's built-in `adi-mono mcp-serve` MCP server (`Bash`, `Await`, `Ask`, `PyCode`, `TsCode`) on both `process:codex` and `pty:codex`.
+  - Composes the full platform system prompt (agent instructions, workspace location, knowledge base, spawn rules, platform markers, and CLI tool help) and delivers it natively via Codex's `developerInstructions` / `developer_instructions` instead of prepending it to the first user message.
+  - Supports unauthenticated HTTP MCP servers and arbitrary multi-header HTTP MCP servers via Codex's `env_http_headers` (keeping header secrets off `argv`), and enables declared MCP servers on `pty:codex`.
+  - Enables reasoning summaries (`summary: "auto"`) with live reasoning delta streaming and advertises `thinking` capability on `process:codex`.
+  - Delivers image attachments natively as `localImage` items on `process:codex` turns.
+  - Supports conversation rewind on `process:codex` (mid-thread via `thread/revert` and full reopen from turn 0).
+  - Reports turn `duration_ms` and MCP tool call error payloads in `codex_stream`.
+
 ## 1.51.0 — 2026-12-02
 
 ### Added
