@@ -126,13 +126,14 @@ impl DetachedRunner {
             }
             Backend::ProcessCodex => {
                 let mut config = decode::<ProcessCodexArguments>(&spec.arguments)?;
-                // No tool help: Codex has no system-prompt flag, so this value is pushed as the
-                // opening *user* prompt — help there would arrive as a question to answer, and an
-                // agent with no prompt of its own would open by reading a wall of usage text.
-                config.system_prompt = own_prompt(spec, config.system_prompt);
+                config.system_prompt = compose(spec, config.system_prompt);
                 let state = State::read(session);
                 let identity = codex_identity.expect("the Codex runner computes its identity");
-                let previous_thread = codex_thread(&state, session);
+                let previous_thread = if state.reopen {
+                    None
+                } else {
+                    codex_thread(&state, session)
+                };
                 let same_credential =
                     state.codex_credential.as_deref() == Some(identity.credential.as_str());
                 // Split by which half is actually true, so the message says which: a mismatch
@@ -140,7 +141,7 @@ impl DetachedRunner {
                 // is a real context change, never confused with this turn's identity being
                 // unobtainable in the first place (an unaudited CLI, a remotely policy-routed
                 // plan) — ADI-MONO-211.
-                if same_credential && previous_thread.is_some() {
+                if !state.reopen && same_credential && previous_thread.is_some() {
                     match (
                         state.codex_auth_context.as_deref(),
                         identity.auth_context.as_deref(),
@@ -170,9 +171,12 @@ impl DetachedRunner {
                         _ => {}
                     }
                 }
-                let cont = if !session_id.trim().is_empty() {
+                let cont = if state.reopen {
+                    CodexContinuation::First
+                } else if !session_id.trim().is_empty() {
                     CodexContinuation::Resume {
                         thread_id: session_id,
+                        revert_before_turn_id: state.codex_revert_before.as_deref(),
                     }
                 } else if same_credential
                     && state.codex_auth_context.is_none()
@@ -209,6 +213,8 @@ impl DetachedRunner {
                     spec.cwd.to_str(),
                     &cont,
                     &spec.mcp_servers,
+                    Some(session),
+                    &spec.image_paths,
                     spec.cli.as_ref(),
                 ))
             }
@@ -299,6 +305,9 @@ impl DetachedRunner {
                 _ => Uuid::new_v4().to_string(),
             },
             Backend::ProcessCodex => {
+                if state.reopen {
+                    return String::new();
+                }
                 let identity = codex_identity.expect("the Codex runner computes its identity");
                 // A thread lives beside the login that created it. Once a binding is present it
                 // and the CLI state/auth context must both match. A pre-upgrade unbound id cannot
@@ -340,10 +349,10 @@ impl DetachedRunner {
         }
         if matches!(self.backend, Backend::ProcessCodex) {
             quiet_codex_env(&mut env);
-            // The bearer tokens `process::codex_mcp::config_flags` told Codex to read by name —
+            // The header secrets `process::codex_mcp::config_flags` told Codex to read by name —
             // set here, not resolved twice, so `argv` and the process it spawns can never disagree
-            // about what an env var called `ADI_MCP_…_BEARER` holds.
-            env.extend(process::codex_mcp::bearer_env(&spec.mcp_servers));
+            // about what an env var called `ADI_MCP_…` holds.
+            env.extend(process::codex_mcp::header_env(&spec.mcp_servers));
         }
         env
     }
@@ -444,6 +453,9 @@ impl Runner for DetachedRunner {
                     let discovered_thread_id = capture_codex_thread
                         .then(|| codex_thread_id(&reaper_log))
                         .flatten();
+                    let discovered_turn_id = capture_codex_thread
+                        .then(|| codex_turn_id(&reaper_log))
+                        .flatten();
                     let discovered_antigravity_id = capture_antigravity_conv
                         .then(|| antigravity_conversation_id(&reaper_log))
                         .flatten();
@@ -451,6 +463,7 @@ impl Runner for DetachedRunner {
                         writer.as_ref(),
                         child,
                         discovered_thread_id,
+                        discovered_turn_id,
                         discovered_antigravity_id,
                     );
                 }
@@ -468,6 +481,11 @@ impl Runner for DetachedRunner {
                 state.reopen = false;
             }
             Backend::ProcessCodex => {
+                if state.reopen {
+                    state.codex_turns.clear();
+                } else {
+                    absorb_codex_turn(&mut state, session.log_path());
+                }
                 let identity = codex_identity.expect("the Codex runner computes its identity");
                 state.codex_credential = Some(identity.credential);
                 state.codex_auth_context = Some(identity.auth_context.unwrap_or_else(|| {
@@ -484,9 +502,17 @@ impl Runner for DetachedRunner {
                     );
                     CODEX_AUTH_UNVERIFIABLE.to_string()
                 }));
-                // A credential switch deliberately starts a new thread. Drop the old login's id
-                // immediately; the new one is captured from this child's `thread.started` event.
-                state.codex_thread_id = (!session_id.is_empty()).then_some(session_id);
+                // A credential switch or full rewind deliberately starts a new thread. Drop the
+                // old login's id immediately; the new one is captured from `thread.started`.
+                if session_id.is_empty() {
+                    state.codex_thread_id = None;
+                    state.codex_turns.clear();
+                } else {
+                    state.codex_thread_id = Some(session_id);
+                }
+                state.codex_turn_at = Some(now_unix_secs());
+                state.codex_revert_before = None;
+                state.reopen = false;
             }
             Backend::ProcessAntigravity => {
                 state.antigravity_credential = Some(antigravity_credential(spec).to_string());
@@ -582,13 +608,13 @@ impl Runner for DetachedRunner {
         )
     }
 
-    /// The two harness engines. The adi loop replays the store's transcript every turn, so it has
-    /// nothing of its own to cut; Claude's CLI can resume at an earlier entry of its session. Codex
-    /// keeps its thread behind an app-server this runner has no truncating resume for.
+    /// `harness:adi` replays the store's transcript every turn, Claude's CLI resumes at an earlier
+    /// entry of its session, and `process:codex` calls `thread/revert` (or starts a fresh thread
+    /// when rewinding to the opening turn).
     fn rewinds(&self) -> bool {
         matches!(
             self.backend,
-            Backend::HarnessClaudeSdk | Backend::HarnessAdi
+            Backend::HarnessClaudeSdk | Backend::HarnessAdi | Backend::ProcessCodex
         )
     }
 
@@ -613,6 +639,45 @@ impl Runner for DetachedRunner {
                 state.resume_at = anchor;
                 session.set_state(state.into_value())
             }
+            Backend::ProcessCodex => {
+                let mut state = State::read(session);
+                absorb_codex_turn(&mut state, session.log_path());
+                let target_index = state.codex_turns.iter().position(|t| t.at >= from);
+                match target_index {
+                    Some(0) => {
+                        state.codex_thread_id = None;
+                        state.codex_turns.clear();
+                        state.codex_revert_before = None;
+                        state.codex_turn_at = None;
+                        state.reopen = true;
+                    }
+                    Some(index) => {
+                        state.codex_revert_before = Some(state.codex_turns[index].turn_id.clone());
+                        state.codex_turns.truncate(index);
+                        state.codex_turn_at = None;
+                    }
+                    None if state.codex_turns.is_empty()
+                        && codex_thread(&state, session).is_some() =>
+                    {
+                        return Err(Error::Unsupported(
+                            "this older Codex conversation has no recorded turn ids to rewind to"
+                                .into(),
+                        ));
+                    }
+                    None if state.codex_turns.is_empty() => {
+                        state.codex_thread_id = None;
+                        state.codex_revert_before = None;
+                        state.codex_turn_at = None;
+                        state.reopen = true;
+                    }
+                    None => {
+                        // Target timestamp is after every completed/started Codex turn (e.g. an
+                        // errored turn that never reached `turn/start`); keep the prior turns intact.
+                        state.codex_turn_at = None;
+                    }
+                }
+                session.set_state(state.into_value())
+            }
             _ => Err(Error::Unsupported(format!(
                 "a {} conversation can't be rewound",
                 self.backend
@@ -620,36 +685,32 @@ impl Runner for DetachedRunner {
         }
     }
 
-    /// The adi loop puts the bytes in the request body, because it is the one engine here whose
-    /// request body this crate writes. The other three are handed their message as a command-line
-    /// argument (`claude --print -- <text>`, `codex exec <text>`) where a picture has no
-    /// representation — so they are told **where the file is** instead, and open it themselves.
-    ///
-    /// That works because all three are coding agents with a file-reading tool that decodes images:
-    /// what arrives is the same picture, one tool call later. See
-    /// [`ImageDelivery`](crate::runner::ImageDelivery) for what each costs.
+    /// `harness:adi` encodes image bytes in its request body, and `process:codex` hands local
+    /// image paths natively to `turn/start` (`localImage` items) so the model receives them inline
+    /// without burning a tool call. The remaining CLI engines take their message as plain text, so
+    /// they are told where the file is on disk instead.
     fn image_delivery(&self) -> ImageDelivery {
         match self.backend {
-            Backend::HarnessAdi => ImageDelivery::Inline,
-            Backend::ProcessClaude
-            | Backend::ProcessCodex
-            | Backend::ProcessAntigravity
-            | Backend::HarnessClaudeSdk => ImageDelivery::Path,
+            Backend::HarnessAdi | Backend::ProcessCodex => ImageDelivery::Inline,
+            Backend::ProcessClaude | Backend::ProcessAntigravity | Backend::HarnessClaudeSdk => {
+                ImageDelivery::Path
+            }
             _ => ImageDelivery::None,
         }
     }
 
     fn emits(&self) -> EventKinds {
         match self.backend {
-            Backend::ProcessClaude | Backend::HarnessClaudeSdk | Backend::ProcessAntigravity => {
-                EventKinds {
-                    message: true,
-                    tool_call: true,
-                    thinking: true,
-                    metrics: true,
-                }
-            }
-            Backend::ProcessCodex | Backend::HarnessAdi => EventKinds {
+            Backend::ProcessClaude
+            | Backend::HarnessClaudeSdk
+            | Backend::ProcessAntigravity
+            | Backend::ProcessCodex => EventKinds {
+                message: true,
+                tool_call: true,
+                thinking: true,
+                metrics: true,
+            },
+            Backend::HarnessAdi => EventKinds {
                 message: true,
                 tool_call: true,
                 thinking: false,
@@ -706,6 +767,14 @@ impl Runner for DetachedRunner {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CodexTurnAnchor {
+    /// Unix seconds when this Codex turn was launched (`>= user_turn.at`).
+    at: u64,
+    /// Codex `turn/start` id emitted in `turn.started`.
+    turn_id: String,
+}
+
 /// What this runner keeps about a session: the child it started, and the engine session that child
 /// established. Nothing else — everything durable is the store's.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -730,14 +799,24 @@ struct State {
     /// Set by a rewind, spent by the next turn: the entry of Claude's session to resume at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resume_at: Option<String>,
-    /// Set by a rewind that kept nothing of Claude's session, spent by the next turn: establish a
-    /// new session although this one [has started](Session::has_started).
+    /// Set by a rewind that kept nothing of the engine's session, spent by the next turn: establish
+    /// a new session/thread although this one [has started](Session::has_started).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reopen: bool,
     /// Codex's generated thread id. Deliberately not shared with Claude's client-minted id: the
     /// backend pinned to a conversation can change during failover, while this state slot remains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_thread_id: Option<String>,
+    /// Ordered `(launch_unix_secs, codex_turn_id)` anchors recorded for this Codex thread so
+    /// [`DetachedRunner::rewind`] can call `thread/revert` with `beforeTurnId`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    codex_turns: Vec<CodexTurnAnchor>,
+    /// Launch timestamp (unix seconds) of the latest Codex turn while waiting for its `turn_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_turn_at: Option<u64>,
+    /// Set by a mid-thread Codex rewind, spent by the next turn's `thread/revert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_revert_before: Option<String>,
     /// Stable identity of the login beside which [`codex_thread_id`](Self::codex_thread_id) lives.
     /// Never a secret value; this is the pinned LLM backend's credential key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -801,6 +880,7 @@ fn forget_child(
     writer: &dyn StateWriter,
     child: Spawned,
     codex_thread_id: Option<String>,
+    codex_turn_id: Option<String>,
     antigravity_conversation_id: Option<String>,
 ) {
     let Some(observed) = writer.state() else {
@@ -817,10 +897,33 @@ fn forget_child(
     if let Some(thread_id) = codex_thread_id {
         state.codex_thread_id = Some(thread_id);
     }
+    if let Some(turn_id) = codex_turn_id {
+        record_codex_turn(&mut state, turn_id);
+    }
     if let Some(conv_id) = antigravity_conversation_id {
         state.antigravity_conversation_id = Some(conv_id);
     }
     let _ = writer.compare_and_set_state(&observed, state.into_value());
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn record_codex_turn(state: &mut State, turn_id: String) {
+    if state.codex_turns.iter().any(|t| t.turn_id == turn_id) {
+        return;
+    }
+    let at = state.codex_turn_at.unwrap_or_else(now_unix_secs);
+    state.codex_turns.push(CodexTurnAnchor { at, turn_id });
+}
+
+fn absorb_codex_turn(state: &mut State, log_path: &Path) {
+    if let Some(turn_id) = codex_turn_id(log_path) {
+        record_codex_turn(state, turn_id);
+    }
 }
 
 /// Read just the beginning of a Codex log, where `thread.started` is emitted. Capping this read is
@@ -835,6 +938,17 @@ fn codex_thread_id(path: &Path) -> Option<String> {
         .read_to_end(&mut bytes)
         .ok()?;
     codex_stream::thread_id(&bytes)
+}
+
+/// Read the `turn.started` event's `turn_id` from the start of a Codex log.
+fn codex_turn_id(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_PARSE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    codex_stream::turn_id(&bytes)
 }
 
 /// The thread id already established by this session, including the log-only form written by ADI
@@ -2471,6 +2585,7 @@ mod tests {
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
             cli: None,
+            image_paths: Vec::new(),
         }
     }
 
@@ -2734,10 +2849,12 @@ mod tests {
             "go",
         );
         assert!(!first.iter().any(|arg| arg == "resume"), "{first:?}");
+        let first_opts: Value = serde_json::from_str(&first[4]).unwrap();
         assert_eq!(
-            first.last().map(String::as_str),
-            Some("Work carefully.\n\ngo")
+            first_opts["thread"]["developerInstructions"],
+            "Work carefully."
         );
+        assert_eq!(first.last().map(String::as_str), Some("go"));
 
         let auth_context = codex_auth_context(&spec).expect("explicit key context");
         let again = argv_of(
@@ -4063,10 +4180,9 @@ mod tests {
 
         let argv = argv_of(Backend::ProcessCodex, &run, &session, "try here");
         assert!(!argv.iter().any(|arg| arg == "resume"), "{argv:?}");
-        assert_eq!(
-            argv.last().map(String::as_str),
-            Some("Codex opening\n\ntry here")
-        );
+        let opts: Value = serde_json::from_str(&argv[4]).unwrap();
+        assert_eq!(opts["thread"]["developerInstructions"], "Codex opening");
+        assert_eq!(argv.last().map(String::as_str), Some("try here"));
     }
 
     #[test]
@@ -4233,10 +4349,22 @@ mod tests {
             &FakeSession::new("codex-located"),
             "go",
         );
+        let codex_opts: Value = serde_json::from_str(&codex[4]).unwrap();
+        let codex_prompt = codex_opts["thread"]["developerInstructions"]
+            .as_str()
+            .expect("codex carries composed developerInstructions");
+        let codex_note = codex_prompt
+            .find("# Where you are")
+            .expect("codex gets the location note");
+        let codex_tools = codex_prompt
+            .find("# Your tools")
+            .expect("codex gets the tools list");
+        assert!(codex_note < codex_tools, "{codex_prompt}");
         assert!(
-            codex.iter().all(|arg| !arg.contains("# Where you are")),
-            "codex must not be handed the location block: {codex:?}"
+            codex_prompt.starts_with("You are a planner."),
+            "{codex_prompt}"
         );
+        assert_eq!(codex.last().map(String::as_str), Some("go"));
     }
 
     /// Both Claude engines are pointed at this run's own MCP server, scoped to the conversation it
@@ -4374,14 +4502,20 @@ mod tests {
             &FakeSession::new("codex-tools"),
             "fix the tests",
         );
+        let codex_opts: Value = serde_json::from_str(&codex[4]).unwrap();
+        let codex_prompt = codex_opts["thread"]["developerInstructions"]
+            .as_str()
+            .expect("codex passes composed developerInstructions");
         assert!(
-            codex.iter().all(|arg| !arg.contains("adi-tasks")),
-            "codex must not be handed tool help: {codex:?}"
+            codex_prompt.starts_with("You are a planner."),
+            "{codex_prompt}"
         );
-        assert_eq!(
-            codex.last().map(String::as_str),
-            Some("You are a planner.\n\nfix the tests")
+        assert!(codex_prompt.contains("## adi-tasks"), "{codex_prompt}");
+        assert!(
+            codex_prompt.contains("Usage: adi-tasks <CMD>"),
+            "{codex_prompt}"
         );
+        assert_eq!(codex.last().map(String::as_str), Some("fix the tests"));
     }
 
     /// The adi loop's turn is a re-entry into this binary addressed by agent + conversation, and
@@ -4480,6 +4614,7 @@ mod tests {
                 pid: 4321,
                 started: Some(111),
             },
+            None,
             None,
             None,
         );
@@ -4731,13 +4866,101 @@ mod tests {
 
     #[test]
     fn what_each_engine_can_ever_report() {
-        let claude = DetachedRunner::new(Backend::ProcessClaude).emits();
-        assert!(claude.message && claude.tool_call && claude.thinking && claude.metrics);
-        for backend in [Backend::ProcessCodex, Backend::HarnessAdi] {
+        for backend in [
+            Backend::ProcessClaude,
+            Backend::HarnessClaudeSdk,
+            Backend::ProcessAntigravity,
+            Backend::ProcessCodex,
+        ] {
             let emits = DetachedRunner::new(backend).emits();
-            assert!(emits.message && emits.tool_call && emits.metrics);
-            assert!(!emits.thinking);
+            assert!(emits.message && emits.tool_call && emits.thinking && emits.metrics);
         }
+        let adi = DetachedRunner::new(Backend::HarnessAdi).emits();
+        assert!(adi.message && adi.tool_call && adi.metrics);
+        assert!(!adi.thinking);
+    }
+
+    #[test]
+    fn codex_rewind_reverts_mid_thread_and_reopens_from_first_turn() {
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        assert!(runner.rewinds());
+        let mut run = spec(json!({}));
+        run.env
+            .push(("CODEX_API_KEY".into(), "stable-test-login".into()));
+        let auth_context = codex_auth_context(&run).expect("explicit key context");
+
+        // Mid-thread rewind: keeps turn-1 and queues revertBeforeTurnId = turn-2.
+        let mid = FakeSession::new("codex-rewind-mid")
+            .started()
+            .with_state(json!({
+                "codex_thread_id": "thread-1",
+                "codex_credential": "runtime:process:codex",
+                "codex_auth_context": auth_context,
+                "codex_turns": [
+                    { "at": 100, "turn_id": "turn-1" },
+                    { "at": 200, "turn_id": "turn-2" },
+                    { "at": 300, "turn_id": "turn-3" }
+                ]
+            }));
+        runner.rewind(&mid, 200).expect("mid-thread rewind");
+        let mid_state = State::read(&mid);
+        assert_eq!(mid_state.codex_thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(mid_state.codex_revert_before.as_deref(), Some("turn-2"));
+        assert_eq!(mid_state.codex_turns.len(), 1);
+        assert!(!mid_state.reopen);
+        let argv = argv_of(Backend::ProcessCodex, &run, &mid, "retry turn 2");
+        let opts: Value = serde_json::from_str(&argv[4]).unwrap();
+        assert_eq!(opts["thread"]["threadId"], "thread-1");
+        assert_eq!(opts["revertBeforeTurnId"], "turn-2");
+
+        // Rewinding the first turn clears the thread and reopens cleanly on the next turn.
+        runner.rewind(&mid, 100).expect("first-turn rewind");
+        let fresh_state = State::read(&mid);
+        assert_eq!(fresh_state.codex_thread_id, None);
+        assert!(fresh_state.codex_turns.is_empty());
+        assert!(fresh_state.reopen);
+        let argv = argv_of(Backend::ProcessCodex, &run, &mid, "start over");
+        let opts: Value = serde_json::from_str(&argv[4]).unwrap();
+        assert!(opts["thread"].get("threadId").is_none());
+        assert!(opts.get("revertBeforeTurnId").is_none());
+
+        // A pre-tracking legacy thread without turn ids refuses mid-thread rewind honestly.
+        let legacy = FakeSession::new("codex-rewind-legacy")
+            .started()
+            .with_state(json!({
+                "codex_thread_id": "legacy-thread",
+                "codex_credential": "runtime:process:codex",
+                "codex_auth_context": auth_context,
+            }));
+        assert!(matches!(
+            runner.rewind(&legacy, 100),
+            Err(Error::Unsupported(msg)) if msg.contains("no recorded turn ids")
+        ));
+    }
+
+    #[test]
+    fn codex_passes_inline_image_paths_and_adi_mcp_server() {
+        let mut run = spec(json!({}));
+        run.image_paths = vec![std::path::PathBuf::from("/tmp/shot.png")];
+        let argv = argv_of(
+            Backend::ProcessCodex,
+            &run,
+            &FakeSession::new("codex-inline-images"),
+            "inspect this",
+        );
+        let opts: Value = serde_json::from_str(&argv[4]).unwrap();
+        assert_eq!(opts["images"], json!(["/tmp/shot.png"]));
+        let cmd: Vec<&str> = opts["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            cmd.iter()
+                .any(|arg| arg.starts_with("mcp_servers.adi.args=")),
+            "process:codex registers adi mcp-serve: {cmd:?}"
+        );
     }
 
     #[test]
@@ -4931,6 +5154,7 @@ mod tests {
                 started: Some(111),
             },
             Some("codex-thread".to_string()),
+            Some("codex-turn-1".to_string()),
             Some("agy-conv".to_string()),
         );
 
@@ -4975,6 +5199,7 @@ mod tests {
                 started: Some(111),
             },
             Some("stale-thread".to_string()),
+            None,
             Some("stale-agy-conv".to_string()),
         );
 
@@ -4997,6 +5222,7 @@ mod tests {
                 pid: 999,
                 started: Some(111),
             },
+            None,
             None,
             None,
         );
@@ -5059,6 +5285,7 @@ mod tests {
                 started: Some(111),
             },
             Some("stale-thread".to_string()),
+            None,
             None,
         );
 

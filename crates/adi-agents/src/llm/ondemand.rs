@@ -532,6 +532,8 @@ fn codex_argv(
         None,
         &crate::backends::process::codex::Continuation::First,
         &[],
+        None,
+        &[],
         cli,
     )
 }

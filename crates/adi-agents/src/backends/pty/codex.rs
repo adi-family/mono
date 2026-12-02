@@ -1,13 +1,21 @@
 //! `pty:codex` command construction.
 
 use crate::arguments::{CodexApproval, CodexSandbox, PtyCodexArguments};
+use crate::backends::process::codex_mcp;
 use crate::backends::push_option;
+use crate::mcp_servers::ResolvedMcpServer;
+use crate::runner::Session;
 
 /// Build the Codex CLI command run by the shared pty executor. `workspace` is the session's
 /// resolved directory (`crate::workspace::resolve`, by way of [`RunSpec::cwd`](crate::runner::RunSpec))
 /// — passed as `--cd` because it scopes Codex's sandbox, not just where the process starts. The
 /// manifest's own `working_dir` already fed into that resolution, so it is not read again here.
-pub(crate) fn argv(config: &PtyCodexArguments, workspace: Option<&str>) -> Vec<String> {
+pub(crate) fn argv(
+    config: &PtyCodexArguments,
+    workspace: Option<&str>,
+    mcp_servers: &[ResolvedMcpServer],
+    session: Option<&dyn Session>,
+) -> Vec<String> {
     let mut argv = vec!["codex".to_string()];
     push_option(&mut argv, "--model", config.model.as_deref());
     push_option(
@@ -31,13 +39,24 @@ pub(crate) fn argv(config: &PtyCodexArguments, workspace: Option<&str>) -> Vec<S
             format!("model_reasoning_effort={}", effort.as_str()),
         ]);
     }
+    if let (Some(session), Some(cwd)) = (session, workspace) {
+        for flag in codex_mcp::adi_server_flags(session.agent(), session.id(), cwd) {
+            argv.extend(["--config".into(), flag]);
+        }
+    }
+    for flag in codex_mcp::config_flags(mcp_servers) {
+        argv.extend(["--config".into(), flag]);
+    }
     if let Some(prompt) = config
         .system_prompt
         .as_deref()
         .map(str::trim)
         .filter(|prompt| !prompt.is_empty())
     {
-        argv.push(prompt.into());
+        argv.extend([
+            "--config".into(),
+            format!("developer_instructions={}", codex_mcp::toml_string(prompt)),
+        ]);
     }
     argv
 }
@@ -66,7 +85,7 @@ mod tests {
             ..AgentManifest::default()
         };
         assert_eq!(
-            argv(&manifest.arguments, Some("/repo")),
+            argv(&manifest.arguments, Some("/repo"), &[], None),
             [
                 "codex",
                 "--model",
@@ -82,7 +101,8 @@ mod tests {
                 "--search",
                 "--config",
                 "model_reasoning_effort=high",
-                "Fix the tests."
+                "--config",
+                "developer_instructions=\"Fix the tests.\"",
             ]
         );
     }

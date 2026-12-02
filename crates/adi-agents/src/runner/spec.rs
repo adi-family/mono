@@ -110,4 +110,8 @@ pub struct RunSpec {
     /// Optional resolved CLI executable from Installed Software (path + leading args + extra env)
     /// when a backend pins a specific installation or an explicit default override is configured.
     pub cli: Option<crate::backends::ResolvedCli>,
+    /// Local filesystem paths of image attachments for the current turn, handed natively to
+    /// engines whose turn protocol accepts inline image items (such as `process:codex`'s
+    /// `localImage` input). Empty when the turn carries no images.
+    pub image_paths: Vec<PathBuf>,
 }

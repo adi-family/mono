@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import time
 import uuid
 import subprocess
 import sys
@@ -67,6 +68,7 @@ def run(options, message):
     usage = {}
     items = {}
     completed = False
+    turn_started = None
 
     def send(value):
         child.stdin.write(json.dumps(value) + '\n')
@@ -77,6 +79,19 @@ def run(options, message):
         if not line:
             raise RuntimeError('Codex app-server closed before completing the turn')
         return json.loads(line)
+
+    def reasoning_item(item_id):
+        item = items.setdefault(
+            item_id,
+            {'id': item_id, 'type': 'reasoning', 'summary': [], 'content': [], 'text': ''},
+        )
+        item.setdefault('summary', [])
+        item.setdefault('content', [])
+        return item
+
+    def sync_reasoning_text(item):
+        parts = [part for part in (item.get('summary', []) + item.get('content', [])) if part]
+        item['text'] = '\n'.join(parts)
 
     def event(value):
         nonlocal usage, completed
@@ -100,12 +115,33 @@ def run(options, message):
                 if source in item:
                     item[target] = item[source]
             if item['type'] == 'reasoning':
-                item['text'] = '\n'.join(item.get('summary', []) + item.get('content', []))
+                sync_reasoning_text(item)
             items[item['id']] = item
             emit(method.replace('/', '.'), item=item)
         elif method == 'item/agentMessage/delta':
             item = items.setdefault(p['itemId'], {'id': p['itemId'], 'type': 'agent_message', 'text': ''})
             item['text'] = item.get('text', '') + p['delta']
+            emit('item.updated', item=item)
+        elif method == 'item/reasoning/summaryPartAdded':
+            item = reasoning_item(p['itemId'])
+            idx = int(p.get('summaryIndex', 0))
+            while len(item['summary']) <= idx:
+                item['summary'].append('')
+        elif method == 'item/reasoning/summaryTextDelta':
+            item = reasoning_item(p['itemId'])
+            idx = int(p.get('summaryIndex', 0))
+            while len(item['summary']) <= idx:
+                item['summary'].append('')
+            item['summary'][idx] += p.get('delta', '')
+            sync_reasoning_text(item)
+            emit('item.updated', item=item)
+        elif method == 'item/reasoning/textDelta':
+            item = reasoning_item(p['itemId'])
+            idx = int(p.get('contentIndex', 0))
+            while len(item['content']) <= idx:
+                item['content'].append('')
+            item['content'][idx] += p.get('delta', '')
+            sync_reasoning_text(item)
             emit('item.updated', item=item)
         elif method == 'thread/tokenUsage/updated':
             u = p['tokenUsage']['last']
@@ -116,7 +152,10 @@ def run(options, message):
             turn = p['turn']
             if turn['status'] != 'completed':
                 raise RuntimeError(json.dumps(turn.get('error') or {'message': turn['status']}))
-            emit('turn.completed', usage=usage)
+            fields = {'usage': usage}
+            if turn_started is not None:
+                fields['duration_ms'] = int((time.monotonic() - turn_started) * 1000)
+            emit('turn.completed', **fields)
             completed = True
             return True
         return False
@@ -149,9 +188,23 @@ def run(options, message):
             fork_params = dict(params, excludeTurns=True)
             thread = request('thread/fork', fork_params)['thread']['id']
             emit('item.completed', item={'id': 'adi-thread-fork', 'type': 'agent_message',
-                 'text': 'ADI продолжает диалог в отдельной ветке с сохранённой историей: исходный диалог открыт в другом приложении.'})
+                 'text': 'ADI is continuing this conversation in a forked branch with preserved history because the original thread is open in another app.'})
         emit('thread.started', thread_id=thread)
-        request('turn/start', {'threadId': thread, 'input': [{'type': 'text', 'text': message}]})
+        revert_before = options.get('revertBeforeTurnId')
+        if revert_before:
+            request('thread/revert', {'threadId': thread, 'beforeTurnId': revert_before})
+        turn_input = [{'type': 'text', 'text': message}]
+        for image_path in options.get('images', []):
+            turn_input.append({'type': 'localImage', 'path': image_path})
+        turn_params = {'threadId': thread, 'input': turn_input}
+        summary = options.get('summary')
+        if summary:
+            turn_params['summary'] = summary
+        turn_started = time.monotonic()
+        turn_resp = request('turn/start', turn_params)
+        turn_id = (turn_resp or {}).get('turn', {}).get('id')
+        if turn_id:
+            emit('turn.started', turn_id=turn_id)
         while not completed:
             event(receive())
     finally:

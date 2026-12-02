@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-182 structs · 53 enums · 5 type aliases across 69 files.
+183 structs · 53 enums · 5 type aliases across 69 files.
 
 ## Index
 
@@ -59,7 +59,7 @@
 - [`src/questions.rs`](#srcquestionsrs) — `Settled`
 - [`src/review.rs`](#srcreviewrs) — `Options`, `Review`, `Evidence`, `History`, `Totals`
 - [`src/run.rs`](#srcrunrs) — `Launch`, `LaunchOptions`, `Sent`, `RunLifecycle`, `Peek`, `RunInfo`, `Pane`
-- [`src/runner/detached.rs`](#srcrunnerdetachedrs) — `DetachedRunner`, `State`, `CodexIdentity`, `CodexProviderAuth`, `CodexConfigSnapshot`, `CodexManagedPreferences`, `CodexConfigLayer`, `AuthFileFingerprint`, `ChatgptIdClaims`, `Cursor`
+- [`src/runner/detached.rs`](#srcrunnerdetachedrs) — `DetachedRunner`, `CodexTurnAnchor`, `State`, `CodexIdentity`, `CodexProviderAuth`, `CodexConfigSnapshot`, `CodexManagedPreferences`, `CodexConfigLayer`, `AuthFileFingerprint`, `ChatgptIdClaims`, `Cursor`
 - [`src/runner/event.rs`](#srcrunnereventrs) — `RunEvent`, `EventKinds`, `EventBatch`
 - [`src/runner/human.rs`](#srcrunnerhumanrs) — `State`, `HumanRunner`
 - [`src/runner/mod.rs`](#srcrunnermodrs) — `RunnerKind`, `ImageDelivery`, `Stopped`
@@ -1570,6 +1570,7 @@ pub(crate) enum Continuation<'a> {
     First,
     Resume {
         thread_id: &'a str,
+        revert_before_turn_id: Option<&'a str>,
     },
 }
 ```
@@ -3288,6 +3289,16 @@ pub struct DetachedRunner {
 }
 ```
 
+### struct `CodexTurnAnchor`
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CodexTurnAnchor {
+    at: u64,
+    turn_id: String,
+}
+```
+
 ### struct `State`
 
 What this runner keeps about a session: the child it started, and the engine session that child established. Nothing else — everything durable is the store's.
@@ -3307,6 +3318,12 @@ struct State {
     reopen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    codex_turns: Vec<CodexTurnAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_turn_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_revert_before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_credential: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3585,6 +3602,7 @@ pub struct RunSpec {
     pub mcp_servers: Vec<crate::mcp_servers::ResolvedMcpServer>,
     pub code: crate::CodeTools,
     pub cli: Option<crate::backends::ResolvedCli>,
+    pub image_paths: Vec<PathBuf>,
 }
 ```
 

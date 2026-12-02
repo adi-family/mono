@@ -25,8 +25,11 @@ for line in sys.stdin:
  elif m=='thread/fork':
   assert p['threadId']=='locked' and p['excludeTurns'] is True
   r={'thread':{'id':'branched'}}
+ elif m=='thread/revert':
+  assert p['threadId']=='saved' and p['beforeTurnId']=='turn-2'
+  r={}
  elif m in ('thread/start','thread/resume'): r={'thread':{'id':p.get('threadId','new')}}
- elif m=='turn/start': r={'turn':{'id':'turn'}}
+ elif m=='turn/start': r={'turn':{'id':'turn-1'}}
  print(json.dumps({'id':v['id'],'result':r}),flush=True)
  if m=='turn/start':
   mode=p['input'][0]['text']
@@ -34,22 +37,50 @@ for line in sys.stdin:
   if mode=='approval':
    print(json.dumps({'id':99,'method':'item/commandExecution/requestApproval','params':{}}),flush=True)
    continue
-  for method,params in [('item/agentMessage/delta',{'itemId':'msg','delta':'Hello'}),('item/completed',{'item':{'id':'msg','type':'agentMessage','text':'Hello'}}),('turn/completed',{'turn':{'status':mode}})]:
+  if mode=='images':
+   assert len(p['input'])==2 and p['input'][1]=={'type':'localImage','path':'/tmp/a.png'}
+   assert p.get('summary')=='auto'
+   mode='completed'
+  for method,params in [
+   ('item/reasoning/summaryTextDelta',{'itemId':'r1','summaryIndex':0,'delta':'Think '}),
+   ('item/reasoning/summaryTextDelta',{'itemId':'r1','summaryIndex':0,'delta':'hard'}),
+   ('item/completed',{'item':{'id':'r1','type':'reasoning','summary':['Think hard'],'content':[]}}),
+   ('item/agentMessage/delta',{'itemId':'msg','delta':'Hello'}),
+   ('item/completed',{'item':{'id':'msg','type':'agentMessage','text':'Hello'}}),
+   ('turn/completed',{'turn':{'status':mode}}),
+  ]:
    print(json.dumps({'method':method,'params':params}),flush=True)
 '''
 
 class ProtocolTests(unittest.TestCase):
-    def run_turn(self, mode='completed', thread=None):
+    def run_turn(self, mode='completed', thread=None, **extra):
         output = io.StringIO()
+        opts = {'command': [sys.executable, '-u', '-c', SERVER], 'thread': thread or {}}
+        opts.update(extra)
         with contextlib.redirect_stdout(output):
-            client.run({'command': [sys.executable, '-u', '-c', SERVER],
-                        'thread': thread or {}}, mode)
+            client.run(opts, mode)
         return [json.loads(line) for line in output.getvalue().splitlines()]
 
     def test_start_stream_complete(self):
         events = self.run_turn()
         self.assertEqual(events[0]['thread_id'], 'new')
-        self.assertEqual(events[1]['item']['text'], 'Hello')
+        self.assertEqual(events[1], {'type': 'turn.started', 'turn_id': 'turn-1'})
+        reasoning = [e for e in events if e.get('item', {}).get('type') == 'reasoning']
+        self.assertTrue(any(e['item']['text'] == 'Think hard' for e in reasoning))
+        msgs = [e for e in events if e.get('item', {}).get('type') == 'agent_message']
+        self.assertEqual(msgs[0]['item']['text'], 'Hello')
+        self.assertEqual(events[-1]['type'], 'turn.completed')
+        self.assertIsInstance(events[-1]['duration_ms'], int)
+
+    def test_resume_revert_and_images(self):
+        events = self.run_turn(
+            mode='images',
+            thread={'threadId': 'saved'},
+            revertBeforeTurnId='turn-2',
+            images=['/tmp/a.png'],
+            summary='auto',
+        )
+        self.assertEqual(events[0]['thread_id'], 'saved')
         self.assertEqual(events[-1]['type'], 'turn.completed')
 
     def test_resume(self):

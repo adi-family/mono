@@ -302,6 +302,7 @@ mod tests {
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
             cli: None,
+            image_paths: Vec::new(),
         }
     }
 

@@ -1,8 +1,11 @@
 //! Bounded Codex app-server stdio client, embedded in the binary.
 
+use std::path::PathBuf;
+
 use crate::arguments::ProcessCodexArguments;
 use crate::backends::{ResolvedCli, apply_cli_prefix};
 use crate::mcp_servers::ResolvedMcpServer;
+use crate::runner::Session;
 
 /// Whether this turn opens a Codex thread or continues one the first turn established.
 ///
@@ -10,7 +13,10 @@ use crate::mcp_servers::ResolvedMcpServer;
 /// The runner keeps that id after the child exits and hands it back here for every later turn.
 pub(crate) enum Continuation<'a> {
     First,
-    Resume { thread_id: &'a str },
+    Resume {
+        thread_id: &'a str,
+        revert_before_turn_id: Option<&'a str>,
+    },
 }
 
 /// `workspace` is the run's resolved directory (`crate::workspace::resolve`, by way of
@@ -25,15 +31,27 @@ pub(crate) fn argv(
     cont: &Continuation<'_>,
     mcp_servers: &[ResolvedMcpServer],
 ) -> Vec<String> {
-    argv_with_cli(config, message, workspace, cont, mcp_servers, None)
+    argv_with_cli(
+        config,
+        message,
+        workspace,
+        cont,
+        mcp_servers,
+        None,
+        &[],
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn argv_with_cli(
     config: &ProcessCodexArguments,
     message: &str,
     workspace: Option<&str>,
     cont: &Continuation<'_>,
     mcp_servers: &[ResolvedMcpServer],
+    session: Option<&dyn Session>,
+    image_paths: &[PathBuf],
     cli: Option<&ResolvedCli>,
 ) -> Vec<String> {
     let mut command = vec![
@@ -43,9 +61,11 @@ pub(crate) fn argv_with_cli(
         "stdio://".into(),
     ];
     apply_cli_prefix(&mut command, cli);
-    // Declared alongside everything else this agent's `-c` overrides already push; the caller is
-    // expected to have run `codex_mcp::validate` first (`DetachedRunner::check`), so there is
-    // nothing left here to refuse.
+    if let (Some(session), Some(cwd)) = (session, workspace) {
+        for flag in super::codex_mcp::adi_server_flags(session.agent(), session.id(), cwd) {
+            command.extend(["-c".to_string(), flag]);
+        }
+    }
     for flag in super::codex_mcp::config_flags(mcp_servers) {
         command.extend(["-c".to_string(), flag]);
     }
@@ -80,32 +100,45 @@ pub(crate) fn argv_with_cli(
     if let Some(approval) = config.approval {
         thread["approvalPolicy"] = approval.as_str().into();
     }
-    let message = match cont {
-        Continuation::First => run_prompt(config, message),
-        Continuation::Resume { thread_id } => {
-            thread["threadId"] = (*thread_id).into();
-            run_message(message)
+    if matches!(cont, Continuation::First)
+        && let Some(prompt) = config
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+    {
+        thread["developerInstructions"] = prompt.into();
+    }
+    let mut options = serde_json::json!({
+        "command": command,
+        "thread": thread,
+        "summary": "auto",
+    });
+    if let Continuation::Resume {
+        thread_id,
+        revert_before_turn_id,
+    } = cont
+    {
+        options["thread"]["threadId"] = (*thread_id).into();
+        if let Some(before) = revert_before_turn_id {
+            options["revertBeforeTurnId"] = (*before).into();
         }
-    };
+    }
+    if !image_paths.is_empty() {
+        let images: Vec<String> = image_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        options["images"] = serde_json::json!(images);
+    }
     vec![
         "python3".into(),
         "-u".into(),
         "-c".into(),
         include_str!("codex_app_server.py").into(),
-        serde_json::json!({"command": command, "thread": thread}).to_string(),
-        message,
+        options.to_string(),
+        run_message(message),
     ]
-}
-
-fn run_prompt(config: &ProcessCodexArguments, message: &str) -> String {
-    let system = config.system_prompt.as_deref().unwrap_or("").trim();
-    let message = message.trim();
-    match (system.is_empty(), message.is_empty()) {
-        (true, true) => "run".into(),
-        (true, false) => message.into(),
-        (false, true) => system.into(),
-        (false, false) => format!("{system}\n\n{message}"),
-    }
 }
 
 fn run_message(message: &str) -> String {
@@ -128,6 +161,7 @@ mod tests {
             approval: Some(crate::arguments::CodexApproval::Never),
             add_dir: Some("/tmp/a space".into()),
             web_search: true,
+            system_prompt: Some("You are a helper.".into()),
             ..Default::default()
         };
         let args = argv(
@@ -142,17 +176,23 @@ mod tests {
         assert_eq!(opts["thread"]["model"], "example");
         assert_eq!(opts["thread"]["sandbox"], "workspace-write");
         assert_eq!(opts["thread"]["approvalPolicy"], "never");
+        assert_eq!(opts["thread"]["developerInstructions"], "You are a helper.");
+        assert_eq!(opts["summary"], "auto");
         assert!(opts["thread"].get("threadId").is_none());
         assert_eq!(args.last().unwrap(), "--help");
         let args = argv(
             &config,
             "-",
             None,
-            &Continuation::Resume { thread_id: "saved" },
+            &Continuation::Resume {
+                thread_id: "saved",
+                revert_before_turn_id: Some("turn-2"),
+            },
             &[],
         );
         let opts: serde_json::Value = serde_json::from_str(&args[4]).unwrap();
         assert_eq!(opts["thread"]["threadId"], "saved");
+        assert_eq!(opts["revertBeforeTurnId"], "turn-2");
         assert_eq!(args.last().unwrap(), "-");
     }
 }

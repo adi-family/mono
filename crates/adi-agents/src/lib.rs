@@ -1811,6 +1811,11 @@ impl Agents {
             turn.markers = markers.to_vec();
             store.append_turn(&agent.name, &record.id, turn)?;
         }
+        spec.image_paths = images
+            .iter()
+            .filter(|a| store::is_image(&a.media_type))
+            .map(|a| store.attachment_path(a))
+            .collect();
         let message = &with_prelude(
             &for_engine(runner.as_ref(), &store, markers, message, images),
             &ran,
@@ -2854,6 +2859,12 @@ impl Agents {
             turn.markers.clone_from(&message.markers);
             store.append_turn(&agent.name, &record.id, turn)?;
         }
+        spec.image_paths = messages
+            .iter()
+            .flat_map(|m| m.images.iter())
+            .filter(|a| store::is_image(&a.media_type))
+            .map(|a| store.attachment_path(a))
+            .collect();
         let sent = for_engine_batch(runner, store, messages);
         self.send_or_note_failure(runner, &spec, store, &agent.name, &record.id, &sent)?;
         Ok(launch_of(agent, runner, &session))
@@ -3343,6 +3354,7 @@ impl Agents {
             mcp_servers,
             code: agent.manifest.code_tools(),
             cli,
+            image_paths: Vec::new(),
         }
     }
 
@@ -8298,6 +8310,7 @@ mod tests {
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
             cli: None,
+            image_paths: Vec::new(),
         }
     }
 
@@ -9374,13 +9387,9 @@ mod tests {
             .expect("reply");
 
         let sessions = store.sessions();
-        // All three CLI engines, because they are one rule and not three: whatever is handed its
-        // message on a command line is told where the file is.
-        for backend in [
-            Backend::HarnessClaudeSdk,
-            Backend::ProcessClaude,
-            Backend::ProcessCodex,
-        ] {
+        // Path-delivery CLI engines are told to read each file; inline engines (Codex, adi) get
+        // the image natively in the turn payload and only receive a "saved on disk" note.
+        for backend in [Backend::HarnessClaudeSdk, Backend::ProcessClaude] {
             let sent = for_engine(
                 runner_for(&backend).expect("a runner").as_ref(),
                 &sessions,
@@ -9405,6 +9414,23 @@ mod tests {
             // text — the extension is the only thing telling it otherwise.
             assert!(sent.contains(".png"), "{backend}: {sent}");
         }
+        let codex_sent = for_engine(
+            runner_for(&Backend::ProcessCodex)
+                .expect("a runner")
+                .as_ref(),
+            &sessions,
+            &[],
+            "what is wrong here?",
+            std::slice::from_ref(&image),
+        );
+        assert!(
+            codex_sent.contains("also saved on this machine"),
+            "process:codex delivers images inline via localImage: {codex_sent}"
+        );
+        assert!(
+            codex_sent.contains(&sessions.attachment_path(&image).display().to_string()),
+            "{codex_sent}",
+        );
 
         let turn = sessions
             .turns("printer", &conv)

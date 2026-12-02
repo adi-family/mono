@@ -20,10 +20,9 @@
 //! **Order is content**, as it is for Claude: each `agent_message` keeps its place in the sequence
 //! and only the last one becomes [`TurnContent::text`].
 //!
-//! Codex emits `reasoning` items only when `model_reasoning_summary` is on, and nothing in ADI's
-//! invocation turns it on — which is why `process:codex` still does not advertise `thinking` in
-//! `emits`. They are parsed anyway: a step that arrives is worth showing, and the flag is about what
-//! the engine normally sends.
+//! Codex emits `reasoning` items (streamed via `item/reasoning/summaryTextDelta` and finalized in
+//! `item.completed`) when `turn/start` requests `summary: "auto"`, so `process:codex` advertises
+//! `thinking` in `emits`.
 //!
 //! The format is the CLI's, not ours. An unrecognised *event* is skipped; an unrecognised *item* is
 //! shown as a step named after its type rather than dropped, so a newer Codex's tool does not go
@@ -49,6 +48,25 @@ pub(crate) fn thread_id(log: &[u8]) -> Option<String> {
         }
         event
             .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+/// The durable turn id Codex announces right after `turn/start` in `turn.started`.
+///
+/// Kept beside [`thread_id`] so the detached runner can record each turn's Codex id and pass it as
+/// `beforeTurnId` to `thread/revert` on rewind.
+pub(crate) fn turn_id(log: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(log).lines().find_map(|line| {
+        let event = serde_json::from_str::<Value>(line.trim()).ok()?;
+        if event.get("type").and_then(Value::as_str) != Some("turn.started") {
+            return None;
+        }
+        event
+            .get("turn_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
@@ -83,7 +101,7 @@ pub(crate) fn parse(log: &[u8]) -> TurnContent {
             "item.started" | "item.updated" | "item.completed" => {
                 absorb_item(&event, &mut steps, &mut item_index);
             }
-            "turn.completed" => metrics = Some(usage_metrics(event.get("usage"))),
+            "turn.completed" => metrics = Some(usage_metrics(&event)),
             // Both say the same thing, and a failing turn sends both — the first one with a message
             // wins so the account of what went wrong is the engine's first word on it.
             "turn.failed" | "error" => {
@@ -322,7 +340,11 @@ fn tool_step(kind: &str, item: &Value) -> Step {
                 (server, tool) => format!("{server}.{tool}"),
             },
             item.get("arguments").map(compact_json).unwrap_or_default(),
-            item.get("result").map(compact_json).unwrap_or_default(),
+            item.get("result")
+                .filter(|v| !v.is_null())
+                .or_else(|| item.get("error").filter(|v| !v.is_null()))
+                .map(compact_json)
+                .unwrap_or_default(),
         ),
         "web_search" => (
             "web_search".to_string(),
@@ -407,7 +429,8 @@ fn pop_trailing_message(steps: &mut Vec<Step>) -> Option<String> {
 /// ending worth classifying: a clean run would have its own answer matched against the backend's
 /// `limit_rules`, and an agent that so much as discusses a rate limit would take its working
 /// backend out of the chain. Naming the ending is what says there is nothing to diagnose.
-fn usage_metrics(usage: Option<&Value>) -> TurnMetrics {
+fn usage_metrics(event: &Value) -> TurnMetrics {
+    let usage = event.get("usage");
     TurnMetrics {
         terminal_reason: Some("completed".to_string()),
         input_tokens: usage
@@ -416,6 +439,8 @@ fn usage_metrics(usage: Option<&Value>) -> TurnMetrics {
         output_tokens: usage
             .and_then(|u| u.get("output_tokens"))
             .and_then(Value::as_u64),
+        duration_ms: event.get("duration_ms").and_then(Value::as_u64),
+        num_turns: event.get("num_turns").and_then(Value::as_u64),
         ..TurnMetrics::default()
     }
 }
@@ -681,5 +706,33 @@ mod tests {
                 output: String::new(),
             }]
         );
+    }
+
+    #[test]
+    fn turn_id_duration_and_mcp_error_output_are_parsed() {
+        let log = concat!(
+            "{\"type\":\"thread.started\",\"thread_id\":\"thr-1\"}\n",
+            "{\"type\":\"turn.started\",\"turn_id\":\"turn-42\"}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"mcp_tool_call\",\"server\":\"adi\",\"tool\":\"Await\",\"arguments\":{\"seconds\":5},\"error\":{\"message\":\"boom\"},\"status\":\"failed\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"a1\",\"type\":\"agent_message\",\"text\":\"done\"}}\n",
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4},\"duration_ms\":321,\"num_turns\":2}\n",
+        );
+        assert_eq!(turn_id(log.as_bytes()).as_deref(), Some("turn-42"));
+        let parsed = parse(log.as_bytes());
+        assert_eq!(parsed.text, "done");
+        assert_eq!(
+            parsed.steps,
+            [Step::Tool {
+                name: "adi.Await".into(),
+                input: r#"{"seconds":5}"#.into(),
+                status: ToolStatus::Error,
+                output: r#"{"message":"boom"}"#.into(),
+            }]
+        );
+        let metrics = parsed.metrics.expect("metrics");
+        assert_eq!(metrics.input_tokens, Some(10));
+        assert_eq!(metrics.output_tokens, Some(4));
+        assert_eq!(metrics.duration_ms, Some(321));
+        assert_eq!(metrics.num_turns, Some(2));
     }
 }

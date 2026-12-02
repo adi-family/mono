@@ -860,6 +860,7 @@ mod tests {
             mcp_servers: vec![server.clone()],
             code,
             cli: None,
+            image_paths: Vec::new(),
         };
         let session = FakeSession {
             log: std::env::temp_dir().join("conv-1.log"),
@@ -1143,6 +1144,7 @@ mod tests {
             mcp_servers: resolved,
             code: CodeTools::default(),
             cli: None,
+            image_paths: Vec::new(),
         };
 
         let mcp_config_json = config(&spec, &session);

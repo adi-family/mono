@@ -21,7 +21,7 @@ use crate::backends::{apply_cli_prefix, pty, quiet_codex_env};
 use crate::error::{Error, Result};
 use crate::runner::detached::decode;
 use crate::runner::prompt::{
-    own_prompt, with_knowledge, with_markers, with_tool_help, with_workspace,
+    compose, own_prompt, with_knowledge, with_markers, with_tool_help, with_workspace,
 };
 use crate::runner::{
     EventBatch, EventKinds, RunEvent, RunSpec, Runner, RunnerKind, Session, Stopped, Terminal,
@@ -72,12 +72,10 @@ impl PtyRunner {
                 Ok(argv)
             }
             Backend::PtyCodex => {
-                // Neither tool help nor the location block: Codex's `system_prompt` is pushed as its
-                // opening *user* turn, so either would open the session with something to answer
-                // instead of context.
                 let mut config = decode::<PtyCodexArguments>(&spec.arguments)?;
-                config.system_prompt = own_prompt(spec, config.system_prompt);
-                let mut argv = pty::codex::argv(&config, spec.cwd.to_str());
+                config.system_prompt = compose(spec, config.system_prompt);
+                let mut argv =
+                    pty::codex::argv(&config, spec.cwd.to_str(), &spec.mcp_servers, Some(session));
                 apply_cli_prefix(&mut argv, spec.cli.as_ref());
                 Ok(argv)
             }
@@ -103,7 +101,7 @@ impl Runner for PtyRunner {
             Backend::PtyClaude => decode::<PtyClaudeArguments>(&spec.arguments).map(drop),
             Backend::PtyCodex => {
                 crate::backends::mcp::refuse_code_only(&self.backend, spec.code)?;
-                crate::backends::mcp::refuse_unless_supported(&self.backend, &spec.mcp_servers)?;
+                crate::backends::process::codex_mcp::validate(&spec.mcp_servers)?;
                 decode::<PtyCodexArguments>(&spec.arguments).map(drop)
             }
             Backend::PtyAntigravity => {
@@ -141,9 +139,12 @@ impl Runner for PtyRunner {
         // nothing injected can shadow the agent's own `.bin` and tool directories.
         let mut env = spec.env.clone();
         // Codex narrates itself to stderr at `INFO`, which in a terminal is a hundred-odd lines
-        // scrolling over the TUI it is trying to draw.
+        // scrolling over the TUI it is trying to draw. Also export HTTP MCP header secrets by name.
         if matches!(self.backend, Backend::PtyCodex) {
             quiet_codex_env(&mut env);
+            env.extend(crate::backends::process::codex_mcp::header_env(
+                &spec.mcp_servers,
+            ));
         }
         env.push(("PATH".to_string(), spec.path.clone()));
         adi_pty::launch(&name, &argv, &spec.cwd, &env, &spec.inherited_strip)
@@ -360,6 +361,7 @@ mod tests {
             mcp_servers: Vec::new(),
             code: crate::CodeTools::default(),
             cli: None,
+            image_paths: Vec::new(),
         }
     }
 
@@ -441,8 +443,18 @@ mod tests {
         let codex = PtyRunner::new(Backend::PtyCodex)
             .argv(&spec, &FakeSession::new("solver"))
             .expect("argv");
-        assert!(codex.iter().all(|arg| !arg.contains("adi-db")), "{codex:?}");
-        assert_eq!(codex.last().map(String::as_str), Some("You are a solver."));
+        let dev_idx = codex
+            .iter()
+            .position(|arg| arg.starts_with("developer_instructions="))
+            .expect("codex passes composed developer_instructions");
+        assert!(codex[dev_idx].contains("You are a solver."), "{codex:?}");
+        assert!(codex[dev_idx].contains("adi-db"), "{codex:?}");
+        assert!(
+            codex
+                .iter()
+                .any(|arg| arg.starts_with("mcp_servers.adi.args=")),
+            "pty:codex registers ADI's mcp-serve server: {codex:?}"
+        );
         let cd = codex.iter().position(|arg| arg == "--cd").expect("--cd");
         assert_eq!(codex[cd + 1], spec.cwd.display().to_string());
 
