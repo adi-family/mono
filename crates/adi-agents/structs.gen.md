@@ -3387,6 +3387,7 @@ struct CodexConfigLayer {
     value: Option<toml::Value>,
     valid: bool,
     can_select_provider: bool,
+    is_managed: bool,
 }
 ```
 

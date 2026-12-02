@@ -153,16 +153,32 @@ impl DetachedRunner {
                                 codex_unverifiable_reason(spec)
                             )));
                         }
+                        (Some(CODEX_AUTH_UNVERIFIABLE), Some(_)) => {
+                            return Err(Error::Launch(
+                                "cannot safely resume the Codex conversation: its previous turn \
+                                 was not bound to a verifiable login/session context; start a new \
+                                 conversation"
+                                    .to_string(),
+                            ));
+                        }
                         (Some(stored), Some(current))
                             if stored != current
                                 && codex_auth_context_is_current_scheme(stored) =>
                         {
-                            return Err(Error::Launch(
+                            let detail = codex_auth_context_diff(stored, current);
+                            tracing::warn!(
+                                session = %session.id(),
+                                changed = %detail,
+                                stored = %stored,
+                                current = %current,
+                                "refusing to resume Codex conversation after login/session \
+                                 context change"
+                            );
+                            return Err(Error::Launch(format!(
                                 "cannot safely resume the Codex conversation: its login/session \
-                                 context changed since this thread's last turn; start a new \
-                                 conversation"
-                                    .to_string(),
-                            ));
+                                 context changed since this thread's last turn ({detail}); start a \
+                                 new conversation"
+                            )));
                         }
                         // An equal context resumes; a stored context without the current scheme
                         // tag was written by an older binary under a previous formula, so it can
@@ -310,14 +326,21 @@ impl DetachedRunner {
                 }
                 let identity = codex_identity.expect("the Codex runner computes its identity");
                 // A thread lives beside the login that created it. Once a binding is present it
-                // and the CLI state/auth context must both match. A pre-upgrade unbound id cannot
-                // prove which ambient account created it, so it is never handed to a new turn.
+                // and the CLI state/auth context must both match (or the stored context must be a
+                // migratable legacy-scheme digest from an older binary, never `unverifiable:v1`).
+                // A pre-upgrade unbound id cannot prove which ambient account created it, so it is
+                // never handed to a new turn.
                 let binding_matches = state.codex_credential.as_deref()
                     == Some(identity.credential.as_str())
-                    && state
-                        .codex_auth_context
-                        .as_deref()
-                        .is_some_and(|stored| identity.auth_context.as_deref() == Some(stored));
+                    && match (
+                        state.codex_auth_context.as_deref(),
+                        identity.auth_context.as_deref(),
+                    ) {
+                        (Some(stored), Some(current)) => {
+                            stored == current || codex_auth_context_is_migratable_legacy(stored)
+                        }
+                        _ => false,
+                    };
                 if !binding_matches {
                     return String::new();
                 }
@@ -1030,7 +1053,50 @@ const CODEX_AUTH_UNVERIFIABLE: &str = "unverifiable:v1";
 /// because its digest cannot be expected to equal a current one even for the very same login. Bump
 /// the version whenever the digest inputs change, so pre-change threads migrate instead of reading
 /// as an account switch.
-const CODEX_AUTH_SCHEME: &str = "adi.codex-auth.v4";
+const CODEX_AUTH_SCHEME: &str = "adi.codex-auth.v5";
+
+/// Non-managed `config.toml` keys that can affect login identity, state storage, provider routing,
+/// or project-root discovery. Everything else in user/project `config.toml` (approvals, sandbox,
+/// `[projects]` trust entries, `[notice]`, `[tui]`, `[desktop]`, `[hooks]`, `[plugins]`, model
+/// selection, etc.) is routinely mutated by Codex itself and is not login identity.
+const CODEX_CONFIG_IDENTITY_KEYS: &[&str] = &[
+    "sqlite_home",
+    "cli_auth_credentials_store",
+    "auth_credentials_store",
+    "model_provider",
+    "model_providers",
+    "profile",
+    "profiles",
+    "project_root_markers",
+    "forced_login_method",
+    "forced_chatgpt_workspace_id",
+    "allowed_login_methods",
+    "allowed_workspace_id",
+    "allowed_chatgpt_workspace_ids",
+    "chatgpt_base_url",
+    "openai_base_url",
+    "oss_provider",
+];
+
+/// Platform variables ADI injects into `RunSpec::env` that carry run/workspace/lease plumbing
+/// rather than Codex provider credentials. Excluded from the identity environment digest unless a
+/// custom `model_providers.<name>.env_key` explicitly names one of them, so moving between
+/// `adi-app` and `adi-mono` CLI (`ADI_LEASE` / `ADI_LEASE_URL`) or updating project knowledge
+/// bases (`ADI_KNOWLEDGE` / `ADI_MEMORY`) between turns never strands an open thread.
+const ADI_PLATFORM_ENV_KEYS: &[&str] = &[
+    "ADI_AGENT",
+    "ADI_DB",
+    "ADI_DB_DIR",
+    "ADI_KNOWLEDGE",
+    "ADI_LEASE",
+    "ADI_LEASE_URL",
+    "ADI_MEMORY",
+    "ADI_PROJECT",
+    "ADI_PROJECT_DIR",
+    "ADI_PROJECTS_DIR",
+    "ADI_RUN_ID",
+    "ADI_WORKDIR",
+];
 
 /// Whether `stored` carries [`CODEX_AUTH_SCHEME`] — i.e. was written by this binary's current
 /// auth-context formula and may be compared digest-for-digest. Anything else is a legacy context to
@@ -1039,6 +1105,73 @@ fn codex_auth_context_is_current_scheme(stored: &str) -> bool {
     stored
         .strip_prefix(CODEX_AUTH_SCHEME)
         .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Whether `stored` was written by an older binary's auth-context formula and may be migrated
+/// forward on resume. Unverifiable turns (`unverifiable:v1`) and empty values are never migrated.
+fn codex_auth_context_is_migratable_legacy(stored: &str) -> bool {
+    !stored.is_empty()
+        && stored != CODEX_AUTH_UNVERIFIABLE
+        && !codex_auth_context_is_current_scheme(stored)
+}
+
+fn codex_auth_context_parts(encoded: &str) -> Option<BTreeMap<&str, &str>> {
+    let rest = encoded.strip_prefix(CODEX_AUTH_SCHEME)?.strip_prefix(':')?;
+    let mut parts = BTreeMap::new();
+    for entry in rest.split(',') {
+        let (key, value) = entry.split_once('=')?;
+        parts.insert(key, value);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Human-readable, secret-free summary of which component(s) differed between two current-scheme
+/// Codex auth-context fingerprints.
+fn codex_auth_context_diff(stored: &str, current: &str) -> String {
+    const COMPONENTS: &[(&str, &str)] = &[
+        ("home", "Codex home/state path"),
+        ("exe", "Codex CLI binary/version"),
+        ("env", "run environment/credentials"),
+        ("cfg", "Codex config"),
+        ("auth", "Codex auth.json login"),
+    ];
+    let (Some(old), Some(new)) = (
+        codex_auth_context_parts(stored),
+        codex_auth_context_parts(current),
+    ) else {
+        return "fingerprint format changed".to_string();
+    };
+    let mut changed = Vec::new();
+    for &(key, label) in COMPONENTS {
+        if old.get(key) != new.get(key) {
+            changed.push(label);
+        }
+    }
+    if changed.is_empty() {
+        "context fingerprint changed".to_string()
+    } else {
+        format!("{} changed", changed.join(", "))
+    }
+}
+
+fn finish_component_digest(digest: Sha256) -> String {
+    let bytes = digest.finalize();
+    // 16 bytes (128 bits = 32 hex chars) per component gives 2^64 collision resistance while
+    // keeping the persisted state slot compact and self-diagnosing.
+    let mut out = String::with_capacity(32);
+    for byte in &bytes[..16] {
+        // Writing into a String cannot fail.
+        write!(&mut out, "{byte:02x}").expect("write a digest");
+    }
+    out
+}
+
+fn filter_codex_identity_config(value: &toml::Value) -> toml::Value {
+    let mut filtered = value.clone();
+    if let Some(table) = filtered.as_table_mut() {
+        table.retain(|key, _| CODEX_CONFIG_IDENTITY_KEYS.contains(&key));
+    }
+    filtered
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1120,26 +1253,68 @@ fn codex_auth_context_with_preferences(
         return None;
     }
 
-    let mut digest = Sha256::new();
-    hash_part(&mut digest, "domain", b"adi.process-codex.auth-context.v1");
+    let mut home_digest = Sha256::new();
     hash_part(
-        &mut digest,
+        &mut home_digest,
+        "domain",
+        b"adi.process-codex.auth-context.v5.home",
+    );
+    hash_part(
+        &mut home_digest,
         "codex_home",
         codex_home.to_string_lossy().as_bytes(),
     );
     hash_part(
-        &mut digest,
+        &mut home_digest,
         "sqlite_home",
         sqlite_home.to_string_lossy().as_bytes(),
     );
-    let codex_version = hash_codex_executable(&mut digest, spec)?;
+
+    let mut exe_digest = Sha256::new();
+    hash_part(
+        &mut exe_digest,
+        "domain",
+        b"adi.process-codex.auth-context.v5.exe",
+    );
+    let codex_version = hash_codex_executable(&mut exe_digest, spec)?;
+
     // Provider auth/routing can name arbitrary variables (`env_key`, AWS credentials, local OSS
-    // endpoints, future built-ins), so the per-run overlay is hashed wholesale with no allowlist.
-    // The app server's inherited ambient environment and `PATH` are deliberately left out: they
-    // are identity-irrelevant here and drift when the server restarts, which used to read as a
-    // login/session change and refuse an otherwise-valid resume. Only the digest is persisted.
-    hash_identity_environment(&mut digest, spec);
-    config.hash_into(&mut digest);
+    // endpoints, future built-ins), so the per-run overlay is hashed wholesale with no allowlist,
+    // excluding only ADI's own injected platform plumbing vars (unless explicitly named as a
+    // provider `env_key`). The app server's inherited ambient environment and `PATH` are
+    // deliberately left out: they drift across restarts without changing login identity.
+    let mut env_digest = Sha256::new();
+    hash_part(
+        &mut env_digest,
+        "domain",
+        b"adi.process-codex.auth-context.v5.env",
+    );
+    let provider_env_keys = config.provider_env_keys();
+    hash_identity_environment(&mut env_digest, spec, &provider_env_keys);
+
+    let mut cfg_digest = Sha256::new();
+    hash_part(
+        &mut cfg_digest,
+        "domain",
+        b"adi.process-codex.auth-context.v5.cfg",
+    );
+    config.hash_into(&mut cfg_digest);
+
+    let mut auth_digest = Sha256::new();
+    hash_part(
+        &mut auth_digest,
+        "domain",
+        b"adi.process-codex.auth-context.v5.auth",
+    );
+    hash_part(
+        &mut auth_digest,
+        "provider_auth",
+        match provider_auth {
+            CodexProviderAuth::OpenAi => b"openai",
+            CodexProviderAuth::Bound => b"bound",
+            CodexProviderAuth::Unverifiable => b"unverifiable",
+        },
+    );
     if provider_auth == CodexProviderAuth::OpenAi {
         // A keyring/auto/ephemeral login has no stable public account identifier ADI can read.
         // Even a credential-looking env var can be ignored by a forced login policy.
@@ -1162,7 +1337,7 @@ fn codex_auth_context_with_preferences(
         // switch. Workspace plans with remote policy are deliberately not resumable because that
         // policy is fetched by Codex and cannot be fingerprinted before a turn starts.
         let auth_file = hash_auth_file(
-            &mut digest,
+            &mut auth_digest,
             &codex_home.join("auth.json"),
             codex_audited_oauth_semantics(&codex_version),
         );
@@ -1171,16 +1346,14 @@ fn codex_auth_context_with_preferences(
         }
     }
 
-    let bytes = digest.finalize();
-    let mut encoded =
-        String::with_capacity(CODEX_AUTH_SCHEME.len() + ":sha256:".len() + bytes.len() * 2);
-    encoded.push_str(CODEX_AUTH_SCHEME);
-    encoded.push_str(":sha256:");
-    for byte in bytes {
-        // Writing into a String cannot fail.
-        write!(&mut encoded, "{byte:02x}").expect("write a digest");
-    }
-    Some(encoded)
+    Some(format!(
+        "{CODEX_AUTH_SCHEME}:home={},exe={},env={},cfg={},auth={}",
+        finish_component_digest(home_digest),
+        finish_component_digest(exe_digest),
+        finish_component_digest(env_digest),
+        finish_component_digest(cfg_digest),
+        finish_component_digest(auth_digest),
+    ))
 }
 
 /// Every readable local Codex config layer that can affect this run.
@@ -1208,6 +1381,7 @@ impl CodexConfigSnapshot {
             &mut seen,
             PathBuf::from("/etc/codex/config.toml"),
             true,
+            true,
         );
         #[cfg(windows)]
         push_codex_config_layer(
@@ -1218,18 +1392,34 @@ impl CodexConfigSnapshot {
                 .join("Codex")
                 .join("config.toml"),
             true,
+            true,
         );
 
-        push_codex_config_layer(&mut layers, &mut seen, home.join("config.toml"), true);
+        push_codex_config_layer(
+            &mut layers,
+            &mut seen,
+            home.join("config.toml"),
+            true,
+            false,
+        );
 
+        let mut has_project_identity_config = false;
         let ancestors: Vec<&Path> = cwd.ancestors().collect();
         for ancestor in ancestors.into_iter().rev() {
-            push_codex_config_layer(
-                &mut layers,
-                &mut seen,
-                ancestor.join(".codex").join("config.toml"),
-                false,
-            );
+            let path = ancestor.join(".codex").join("config.toml");
+            if seen.insert(path.clone()) {
+                let layer = CodexConfigLayer::read(path, false, false);
+                if !layer.valid
+                    || layer.value.as_ref().is_some_and(|value| {
+                        filter_codex_identity_config(value)
+                            .as_table()
+                            .is_some_and(|table| !table.is_empty())
+                    })
+                {
+                    has_project_identity_config = true;
+                }
+                layers.push(layer);
+            }
         }
         // Legacy managed config and requirements outrank ordinary local layers. Include both the
         // documented system locations and old CODEX_HOME-adjacent spellings seen in installations.
@@ -1239,6 +1429,7 @@ impl CodexConfigSnapshot {
             &mut seen,
             PathBuf::from("/etc/codex/managed_config.toml"),
             true,
+            true,
         );
         #[cfg(unix)]
         push_codex_config_layer(
@@ -1246,6 +1437,7 @@ impl CodexConfigSnapshot {
             &mut seen,
             PathBuf::from("/etc/codex/requirements.toml"),
             false,
+            true,
         );
         #[cfg(windows)]
         {
@@ -1255,18 +1447,20 @@ impl CodexConfigSnapshot {
                 &mut seen,
                 root.join("managed_config.toml"),
                 false,
+                true,
             );
             push_codex_config_layer(
                 &mut layers,
                 &mut seen,
                 root.join("requirements.toml"),
                 false,
+                true,
             );
         }
         // Keep old CODEX_HOME-adjacent spellings in the digest so creating/removing one invalidates
         // a binding, but v0.154 does not load either as provider config.
         for name in ["managed_config.toml", "requirements.toml"] {
-            push_codex_config_layer(&mut layers, &mut seen, home.join(name), false);
+            push_codex_config_layer(&mut layers, &mut seen, home.join(name), false, true);
         }
         push_codex_managed_preference_layer(
             &mut layers,
@@ -1282,24 +1476,29 @@ impl CodexConfigSnapshot {
         );
 
         // Whether a project layer is enabled depends on the discovered project root. Bind every
-        // possible marker named by any local layer (plus Codex's `.git` default), so creating or
-        // removing a marker cannot silently activate different auth/state config between turns.
-        let mut markers = BTreeSet::from([".git".to_string(), ".git/HEAD".to_string()]);
-        for marker in layers
-            .iter()
-            .filter_map(|layer| layer.value.as_ref())
-            .filter_map(|value| value.get("project_root_markers"))
-            .filter_map(toml::Value::as_array)
-            .flatten()
-            .filter_map(toml::Value::as_str)
-            .filter(|marker| !marker.is_empty())
-        {
-            markers.insert(marker.to_string());
-        }
-        let mut seen_markers = BTreeSet::new();
-        for ancestor in cwd.ancestors() {
-            for marker in &markers {
-                push_codex_marker_state(&mut layers, &mut seen_markers, ancestor.join(marker));
+        // possible marker named by any local layer (plus Codex's `.git` default) whenever an
+        // ancestor `.codex/config.toml` carries identity/state keys, so creating or removing a
+        // marker cannot silently activate different auth/state config between turns. When no
+        // ancestor `.codex/config.toml` has identity keys, skip markers so `git init` in a fresh
+        // workspace does not invalidate an open thread.
+        if has_project_identity_config {
+            let mut markers = BTreeSet::from([".git".to_string(), ".git/HEAD".to_string()]);
+            for marker in layers
+                .iter()
+                .filter_map(|layer| layer.value.as_ref())
+                .filter_map(|value| value.get("project_root_markers"))
+                .filter_map(toml::Value::as_array)
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .filter(|marker| !marker.is_empty())
+            {
+                markers.insert(marker.to_string());
+            }
+            let mut seen_markers = BTreeSet::new();
+            for ancestor in cwd.ancestors() {
+                for marker in &markers {
+                    push_codex_marker_state(&mut layers, &mut seen_markers, ancestor.join(marker));
+                }
             }
         }
 
@@ -1322,23 +1521,63 @@ impl CodexConfigSnapshot {
                 "config_path",
                 layer.path.to_string_lossy().as_bytes(),
             );
-            match &layer.bytes {
-                Some(bytes) => {
-                    // Execution policy is not login identity. Changing approvals or sandbox
-                    // must not strand a conversation after its operator updates permissions.
-                    if let Some(mut value) = layer.value.clone() {
-                        if let Some(table) = value.as_table_mut() {
-                            table.remove("approval_policy");
-                            table.remove("sandbox_mode");
+            if layer.is_managed {
+                match &layer.bytes {
+                    Some(bytes) => {
+                        // Execution policy is not login identity. Changing approvals or sandbox
+                        // must not strand a conversation after its operator updates permissions.
+                        if let Some(mut value) = layer.value.clone() {
+                            if let Some(table) = value.as_table_mut() {
+                                table.remove("approval_policy");
+                                table.remove("sandbox_mode");
+                            }
+                            hash_part(digest, "config_bytes", value.to_string().as_bytes());
+                        } else {
+                            hash_part(digest, "config_bytes", bytes);
                         }
-                        hash_part(digest, "config_bytes", value.to_string().as_bytes());
-                    } else {
-                        hash_part(digest, "config_bytes", bytes);
                     }
+                    None => hash_part(digest, "config_bytes", b"<missing>"),
                 }
-                None => hash_part(digest, "config_bytes", b"<missing>"),
+            } else {
+                // Non-managed user/project config.toml files are routinely mutated by Codex itself
+                // (e.g. `[projects."<cwd>"] trust_level = "trusted"`, `[notice]`, `[tui]`,
+                // `[desktop]`, `[hooks]`, `[plugins]`, model selection). Hash only auth/state/
+                // provider/root-discovery keys, and treat a missing file the same as a file with
+                // no identity keys so Codex creating config.toml to record trust does not break
+                // resume.
+                let normalized = layer
+                    .value
+                    .as_ref()
+                    .map(filter_codex_identity_config)
+                    .filter(|value| value.as_table().is_some_and(|table| !table.is_empty()))
+                    .map(|value| value.to_string())
+                    .unwrap_or_default();
+                hash_part(digest, "config_bytes", normalized.as_bytes());
             }
         }
+    }
+
+    fn provider_env_keys(&self) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for value in self
+            .layers
+            .iter()
+            .filter(|layer| layer.can_select_provider)
+            .filter_map(|layer| layer.value.as_ref())
+        {
+            if let Some(providers) = value.get("model_providers").and_then(toml::Value::as_table) {
+                for definition in providers.values() {
+                    if let Some(env_key) = definition
+                        .get("env_key")
+                        .and_then(toml::Value::as_str)
+                        .filter(|key| !key.is_empty())
+                    {
+                        keys.insert(normalized_env_key(env_key));
+                    }
+                }
+            }
+        }
+        keys
     }
 
     /// Any opaque auth store anywhere in the local layer stack makes account identity unverifiable.
@@ -1492,10 +1731,13 @@ struct CodexConfigLayer {
     /// Project `.codex/config.toml` is hashed and may configure ordinary settings, but Codex
     /// explicitly deny-lists provider/profile routing from that layer.
     can_select_provider: bool,
+    /// System/MDM/requirements layers and root markers are hashed in full; user and project
+    /// `config.toml` layers are filtered to [`CODEX_CONFIG_IDENTITY_KEYS`].
+    is_managed: bool,
 }
 
 impl CodexConfigLayer {
-    fn read(path: PathBuf, can_select_provider: bool) -> Self {
+    fn read(path: PathBuf, can_select_provider: bool, is_managed: bool) -> Self {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let value = std::str::from_utf8(&bytes)
@@ -1507,6 +1749,7 @@ impl CodexConfigLayer {
                     valid: value.is_some(),
                     value,
                     can_select_provider,
+                    is_managed,
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self {
@@ -1515,6 +1758,7 @@ impl CodexConfigLayer {
                 value: None,
                 valid: true,
                 can_select_provider,
+                is_managed,
             },
             Err(_) => Self {
                 path,
@@ -1522,6 +1766,7 @@ impl CodexConfigLayer {
                 value: None,
                 valid: false,
                 can_select_provider,
+                is_managed,
             },
         }
     }
@@ -1549,6 +1794,7 @@ fn push_codex_managed_preference_layer(
         valid: value.is_some(),
         value,
         can_select_provider,
+        is_managed: true,
     });
 }
 
@@ -1574,6 +1820,7 @@ fn push_codex_marker_state(
         value: None,
         valid,
         can_select_provider: false,
+        is_managed: true,
     });
 }
 
@@ -1582,9 +1829,14 @@ fn push_codex_config_layer(
     seen: &mut BTreeSet<PathBuf>,
     path: PathBuf,
     can_select_provider: bool,
+    is_managed: bool,
 ) {
     if seen.insert(path.clone()) {
-        layers.push(CodexConfigLayer::read(path, can_select_provider));
+        layers.push(CodexConfigLayer::read(
+            path,
+            can_select_provider,
+            is_managed,
+        ));
     }
 }
 
@@ -1831,7 +2083,11 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 /// computes it, whereas the ambient environment drifts across a server restart; `PATH` is
 /// redundant because the resolved Codex executable is already fingerprinted by
 /// [`hash_codex_executable`].
-fn hash_identity_environment(digest: &mut Sha256, spec: &RunSpec) {
+fn hash_identity_environment(
+    digest: &mut Sha256,
+    spec: &RunSpec,
+    provider_env_keys: &BTreeSet<String>,
+) {
     let mut overlay = spec.env.clone();
     quiet_codex_env(&mut overlay);
     let mut env: BTreeMap<String, String> = BTreeMap::new();
@@ -1839,6 +2095,13 @@ fn hash_identity_environment(digest: &mut Sha256, spec: &RunSpec) {
         env.insert(normalized_env_key(&key), value);
     }
     for (key, value) in env {
+        if ADI_PLATFORM_ENV_KEYS
+            .iter()
+            .any(|platform_key| normalized_env_key(platform_key) == key)
+            && !provider_env_keys.contains(&key)
+        {
+            continue;
+        }
         hash_part(digest, "env_key", key.as_bytes());
         hash_part(digest, "env_value", value.as_bytes());
     }
@@ -4084,16 +4347,218 @@ mod tests {
         let session = session.started().with_state(json!({
             "codex_thread_id": "thread-a",
             "codex_credential": identity.credential.clone(),
-            // A bare sha256 with no current-scheme prefix: the shape an older binary wrote.
+            // A bare sha256 or previous-version scheme tag: the shape an older binary wrote.
             "codex_auth_context":
-                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "adi.codex-auth.v4:sha256:0000000000000000000000000000000000000000000000000000000000000000",
         }));
+        let state = State::read(&session);
+        let session_id =
+            runner.engine_session_id_with_identity(&state, &session, &run, Some(&identity));
+        assert_eq!(
+            session_id, "thread-a",
+            "engine_session_id must carry the legacy thread id forward for migration",
+        );
         let argv = runner
-            .argv(&run, &session, "continue", "thread-a", Some(&identity))
+            .argv(&run, &session, "continue", &session_id, Some(&identity))
             .expect("a legacy-scheme thread must be migrated forward, not refused");
         assert!(
             argv.join(" ").contains("thread-a"),
             "the legacy thread id is resumed rather than a fresh one opened: {argv:?}",
+        );
+    }
+
+    #[test]
+    fn an_unverifiable_codex_thread_is_never_migrated_on_resume() {
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        let session = FakeSession::new("codex-unverifiable-no-migrate");
+        let home = session.log.parent().expect("scratch").join("codex-home");
+        write_codex_auth(&home, "account-a", "user-a", "access-one");
+        let mut run = spec(json!({}));
+        run.env.push((
+            "CODEX_HOME".to_string(),
+            home.to_string_lossy().into_owned(),
+        ));
+        let identity = CodexIdentity::of(&run);
+        assert!(identity.auth_context.is_some());
+        let session = session.started().with_state(json!({
+            "codex_thread_id": "thread-unverified",
+            "codex_credential": identity.credential.clone(),
+            "codex_auth_context": CODEX_AUTH_UNVERIFIABLE,
+        }));
+        let state = State::read(&session);
+        let session_id =
+            runner.engine_session_id_with_identity(&state, &session, &run, Some(&identity));
+        assert!(
+            session_id.is_empty(),
+            "an unverifiable thread id must never be migrated into a verified resume",
+        );
+        assert!(matches!(
+            runner.argv(&run, &session, "continue", &session_id, Some(&identity)),
+            Err(Error::Launch(message)) if message.contains("previous turn was not bound to a verifiable")
+        ));
+    }
+
+    #[test]
+    fn codex_runtime_config_mutations_preserve_login_identity() {
+        let session = FakeSession::new("codex-runtime-config-mutations");
+        let home = session.log.parent().expect("scratch").join("codex-home");
+        std::fs::create_dir_all(&home).unwrap();
+        write_codex_auth(&home, "account-a", "user-a", "access-one");
+        let mut run = spec(json!({}));
+        run.env.push((
+            "CODEX_HOME".to_string(),
+            home.to_string_lossy().into_owned(),
+        ));
+        let before = codex_auth_context(&run).expect("missing config.toml is verifiable");
+
+        // Codex routinely creates or updates config.toml on Turn 1 with project trust,
+        // notices, TUI/desktop preferences, plugins, or model selection.
+        let path = home.join("config.toml");
+        std::fs::write(
+            &path,
+            "approval_policy = 'never'\n\
+             sandbox_mode = 'danger-full-access'\n\
+             model = 'gpt-5.4'\n\
+             model_reasoning_effort = 'high'\n\
+             [projects.\"/tmp/some-workspace\"]\n\
+             trust_level = 'trusted'\n\
+             [notice]\n\
+             hide_full_access_warning = true\n\
+             [tui]\n\
+             screen_reader_detection_done = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_auth_context(&run).as_deref(),
+            Some(before.as_str()),
+            "routine Codex writes to config.toml must not invalidate resume",
+        );
+
+        // Changing an actual state/identity key must still invalidate the digest.
+        std::fs::write(
+            &path,
+            "sqlite_home = '/tmp/other-codex-state'\n\
+             [projects.\"/tmp/some-workspace\"]\n\
+             trust_level = 'trusted'\n",
+        )
+        .unwrap();
+        assert_ne!(
+            codex_auth_context(&run).as_deref(),
+            Some(before.as_str()),
+            "state-path config changes must still invalidate resume",
+        );
+    }
+
+    #[test]
+    fn codex_adi_platform_env_changes_preserve_login_identity() {
+        let session = FakeSession::new("codex-adi-platform-env");
+        let home = session.log.parent().expect("scratch").join("codex-home");
+        std::fs::create_dir_all(&home).unwrap();
+        write_codex_auth(&home, "account-a", "user-a", "access-one");
+        let mut run = spec(json!({}));
+        run.env.push((
+            "CODEX_HOME".to_string(),
+            home.to_string_lossy().into_owned(),
+        ));
+        run.env.push(("ADI_RUN_ID".into(), "conv-1".into()));
+        let before = codex_auth_context(&run).expect("base run is verifiable");
+
+        // Moving between CLI and adi-app (ADI_LEASE/ADI_LEASE_URL) or adding a project
+        // knowledge base (ADI_KNOWLEDGE/ADI_MEMORY) must not look like an account change.
+        run.env.push(("ADI_LEASE".into(), "cap-token-1".into()));
+        run.env
+            .push(("ADI_LEASE_URL".into(), "http://127.0.0.1:8000".into()));
+        run.env.push(("ADI_KNOWLEDGE".into(), "kb-1 kb-2".into()));
+        run.env.push(("ADI_MEMORY".into(), "mem-1".into()));
+        assert_eq!(
+            codex_auth_context(&run).as_deref(),
+            Some(before.as_str()),
+            "ADI platform env plumbing must not invalidate Codex resume",
+        );
+
+        // If a custom provider explicitly names one of those keys as its env_key, bind it.
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = 'custom'\n\
+             [model_providers.custom]\n\
+             base_url = 'https://models.example.test/v1'\n\
+             env_key = 'ADI_LEASE'\n",
+        )
+        .unwrap();
+        let with_custom = codex_auth_context(&run).expect("custom provider is verifiable");
+        run.env
+            .iter_mut()
+            .find(|(k, _)| k == "ADI_LEASE")
+            .unwrap()
+            .1 = "cap-token-2".into();
+        assert_ne!(
+            codex_auth_context(&run).as_deref(),
+            Some(with_custom.as_str()),
+            "an ADI_* var explicitly referenced as provider env_key must remain bound",
+        );
+    }
+
+    #[test]
+    fn codex_git_init_without_project_config_preserves_login_identity() {
+        let session = FakeSession::new("codex-git-init-no-project-cfg");
+        let root = session.log.parent().expect("scratch");
+        let home = root.join("codex-home");
+        let project = root.join("fresh-workspace");
+        std::fs::create_dir_all(&project).unwrap();
+        write_codex_auth(&home, "account-a", "user-a", "access-one");
+        let mut run = spec(json!({}));
+        run.cwd = project.clone();
+        run.env.push((
+            "CODEX_HOME".to_string(),
+            home.to_string_lossy().into_owned(),
+        ));
+
+        let before = codex_auth_context_with_preferences(&run, CodexManagedPreferences::default())
+            .expect("workspace without .git is verifiable");
+        std::fs::create_dir(project.join(".git")).unwrap();
+        std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(
+            codex_auth_context_with_preferences(&run, CodexManagedPreferences::default())
+                .as_deref(),
+            Some(before.as_str()),
+            "git init without any ancestor .codex/config.toml must not break resume",
+        );
+    }
+
+    #[test]
+    fn codex_auth_context_drift_names_the_changed_component() {
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        let session = FakeSession::new("codex-drift-diagnostics");
+        let home = session.log.parent().expect("scratch").join("codex-home");
+        write_codex_auth(&home, "account-a", "user-a", "access-one");
+        let mut run = spec(json!({}));
+        run.credential = Some("openai-a".into());
+        run.env.push((
+            "CODEX_HOME".to_string(),
+            home.to_string_lossy().into_owned(),
+        ));
+        let first_identity = CodexIdentity::of(&run);
+        let stored_context = first_identity.auth_context.expect("initial context");
+        let session = session.started().with_state(json!({
+            "codex_thread_id": "thread-a",
+            "codex_credential": "openai-a",
+            "codex_auth_context": stored_context,
+        }));
+
+        // Switch auth.json account -> error should pinpoint auth.json login.
+        write_codex_auth(&home, "account-b", "user-b", "access-two");
+        let switched_identity = CodexIdentity::of(&run);
+        let err = runner
+            .argv(&run, &session, "continue", "", Some(&switched_identity))
+            .expect_err("account switch must refuse resume");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Codex auth.json login changed"),
+            "drift message must name the changed component: {msg}",
+        );
+        assert!(
+            !msg.contains("access-two") && !msg.contains("account-b"),
+            "drift message must not leak credential or account values: {msg}",
         );
     }
 
