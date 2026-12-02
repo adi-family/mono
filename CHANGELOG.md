@@ -20,6 +20,17 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.51.0 — 2026-12-02
+
+### Added
+
+- Settings -> **LLM backends** and **Installed software** pages in the primary interface: guided quick setup, inline encrypted Secrets helper, live connection testing, fallback groups, multi-source CLI auto-detection with per-backend software selection, and zero-token live SDK model discovery for Claude Code, Codex CLI, and Google Antigravity.
+- Chat usability improvements in the primary interface: double-click chat titles to rename, transcript compaction, chat preferences in Settings, and knowledge timeline events.
+
+### Fixed
+
+- Codex-backed agents signed in with ChatGPT now allow multi-turn resume on any `codex-cli` version `0.154.0` and newer (including `0.173.0` and future releases), removing the `0.163` upper version cap.
+
 ## 1.50.0 — 2026-11-28
 
 ### Added
