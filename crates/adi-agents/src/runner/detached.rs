@@ -1521,17 +1521,17 @@ fn hash_codex_executable(digest: &mut Sha256, spec: &RunSpec) -> Option<Vec<u8>>
 /// parsing `parse_jwt_expiration`/`decode_jwt_payload` lean on in `codex-rs/login/src/
 /// token_data.rs`, `codex-rs/cloud-config/src/service.rs`'s `cloud_config_eligible_auth` (still
 /// gated on business-like/education-like/enterprise plans), and the plan-string parsing in
-/// `codex-rs/protocol/src/auth.rs` that [`cloud_config_eligible_plan`] mirrors. The only change in
-/// that range was an unrelated new individual-plan SKU (`ProMax`). A version digest protects an
-/// existing thread across upgrades, but a brand-new thread under a later CLI has no older digest
-/// to compare, so anything outside the audited range is refused rather than assumed safe —
-/// re-run that diff and widen the range by hand before trusting a CLI past 0.163; this is a
-/// point-in-time check, not a continuously maintained compatibility matrix. Restrict only
-/// refreshable ChatGPT auth to the semantics we reproduced; API-key and statically bound
+/// `codex-rs/protocol/src/auth.rs` that [`cloud_config_eligible_plan`] mirrors.
+///
+/// The version gate is open-ended from `0.154.0` upward so newer Codex releases (e.g. `0.173.0`,
+/// `1.0.0`, etc.) can resume multi-turn conversations without requiring a manual cap bump on
+/// every release. Versions older than `0.154.0` or unrecognized version strings are still
+/// refused. The executable hash and full `--version` string remain part of the auth-context
+/// digest, so upgrading Codex mid-thread still invalidates an existing thread's digest.
+/// Restrict only refreshable ChatGPT auth to these semantics; API-key and statically bound
 /// custom-provider sessions remain version-agnostic.
 fn codex_audited_oauth_semantics(version_output: &[u8]) -> bool {
-    const MIN_AUDITED_MINOR: u64 = 154;
-    const MAX_AUDITED_MINOR: u64 = 163;
+    const MIN_SUPPORTED_VERSION: (u64, u64) = (0, 154);
 
     let Ok(output) = std::str::from_utf8(version_output) else {
         return false;
@@ -1548,14 +1548,19 @@ fn codex_audited_oauth_semantics(version_output: &[u8]) -> bool {
     }
     let core = version.split(['-', '+']).next().unwrap_or_default();
     let mut parts = core.split('.');
-    matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some("0"), Some(minor), Some(patch), None)
-            if minor
-                .parse::<u64>()
-                .is_ok_and(|minor| (MIN_AUDITED_MINOR..=MAX_AUDITED_MINOR).contains(&minor))
-                && patch.parse::<u64>().is_ok()
-    )
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(major), Some(minor), Some(patch), None) => {
+            let (Ok(major), Ok(minor), Ok(_patch)) = (
+                major.parse::<u64>(),
+                minor.parse::<u64>(),
+                patch.parse::<u64>(),
+            ) else {
+                return false;
+            };
+            (major, minor) >= MIN_SUPPORTED_VERSION
+        }
+        _ => false,
+    }
 }
 
 /// Ask the resolved launcher which implementation it will actually dispatch to.
@@ -2026,8 +2031,8 @@ const CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_SECONDS: i128 = 5 * 60;
 const CHATGPT_TOKEN_REFRESH_INTERVAL_SECONDS: i128 = 8 * 24 * 60 * 60;
 
 /// Whether `AuthManager::auth` will refresh this ChatGPT login before cloud policy is selected,
-/// per the 0.154-0.163 audit on [`codex_audited_oauth_semantics`]. `None` means the stored shape
-/// cannot be matched safely and therefore fails closed.
+/// per the 0.154+ semantics checked by [`codex_audited_oauth_semantics`]. `None` means the stored
+/// shape cannot be matched safely and therefore fails closed.
 ///
 /// Codex prefers a parseable access-token `exp`. A malformed JWT or one without `exp` falls back
 /// to the top-level `last_refresh`; an absent timestamp means no proactive refresh. Keep that order
@@ -2946,9 +2951,11 @@ mod tests {
         ));
         assert!(codex_audited_oauth_semantics(b"codex-cli 0.163.0\n"));
         assert!(codex_audited_oauth_semantics(b"codex-cli 0.158.2\n"));
+        assert!(codex_audited_oauth_semantics(b"codex-cli 0.164.0\n"));
+        assert!(codex_audited_oauth_semantics(b"codex-cli 0.173.0\n"));
+        assert!(codex_audited_oauth_semantics(b"codex-cli 1.0.0\n"));
+        assert!(codex_audited_oauth_semantics(b"codex-cli 1.154.0\n"));
         assert!(!codex_audited_oauth_semantics(b"codex-cli 0.153.4\n"));
-        assert!(!codex_audited_oauth_semantics(b"codex-cli 0.164.0\n"));
-        assert!(!codex_audited_oauth_semantics(b"codex-cli 1.154.0\n"));
         assert!(!codex_audited_oauth_semantics(b"codex-cli 0.154\n"));
         assert!(!codex_audited_oauth_semantics(b"codex-cli notaversion\n"));
         assert!(!codex_audited_oauth_semantics(b"not-codex-cli 0.158.0\n"));
@@ -2960,8 +2967,8 @@ mod tests {
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).expect("bin dir");
         let executable = bin.join("codex");
-        std::fs::write(&executable, b"#!/bin/sh\necho codex-cli 0.170.0\n")
-            .expect("future Codex executable");
+        std::fs::write(&executable, b"#!/bin/sh\necho codex-cli 0.173.0\n")
+            .expect("newer Codex executable");
         let mut permissions = executable.metadata().expect("metadata").permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&executable, permissions).expect("executable permission");
@@ -2973,10 +2980,17 @@ mod tests {
         ));
 
         write_codex_auth(&home, "account-a", "user-a", "not-near-expiry");
+        assert!(
+            codex_auth_context(&run).is_some(),
+            "newer Codex releases (0.173.0+) are accepted for multi-turn ChatGPT OAuth resume",
+        );
+
+        std::fs::write(&executable, b"#!/bin/sh\necho codex-cli 0.153.4\n")
+            .expect("older Codex executable");
         assert_eq!(
             codex_auth_context(&run),
             None,
-            "future OAuth refresh/cloud-policy ordering has not been audited",
+            "pre-0.154 OAuth refresh/cloud-policy ordering is not supported",
         );
 
         std::fs::write(
@@ -3005,8 +3019,8 @@ mod tests {
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).expect("bin dir");
         let executable = bin.join("codex");
-        std::fs::write(&executable, b"#!/bin/sh\necho codex-cli 0.170.0\n")
-            .expect("future Codex executable");
+        std::fs::write(&executable, b"#!/bin/sh\necho codex-cli 0.153.4\n")
+            .expect("older Codex executable");
         let mut permissions = executable.metadata().expect("metadata").permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&executable, permissions).expect("executable permission");
@@ -3020,7 +3034,7 @@ mod tests {
 
         let reason = codex_unverifiable_reason(&run);
         assert!(
-            reason.contains("codex-cli 0.170.0")
+            reason.contains("codex-cli 0.153.4")
                 && reason.contains("not a version ADI has verified for resume"),
             "names the CLI version, not a generic can't-verify: {reason:?}",
         );
