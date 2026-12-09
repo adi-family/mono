@@ -1905,20 +1905,34 @@ impl Dns {
         }
     }
 
-    /// The one privileged step on Windows: add the `.adi` NRPT rule (one UAC prompt). The
+    /// The one privileged step on Windows: add the `.adi` NRPT rule, trust the local SSL CA in
+    /// `LocalMachine\Root`, and enable Firefox enterprise root trust (one UAC prompt). The
     /// front-door task itself is per-user and installed unprivileged.
     #[cfg(windows)]
     pub fn install_route(self) {
         write_config();
         install_frontdoor_task();
-        // Idempotent NRPT install: drop any existing `.adi` rule, then add ours pointing the
-        // whole `.adi` namespace at the local resolver, and flush the client cache.
+        // Idempotent NRPT + SSL CA + Firefox policy install in one elevated PowerShell run.
         let domain = domain();
+        let ca_pem = service_dir().join("tls").join("ca.pem");
+        let ca_pem = ca_pem.to_string_lossy().replace('\'', "''");
         let ps = format!(
             "$ErrorActionPreference='Stop';\n\
              Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '.{domain}' }} | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue;\n\
              Add-DnsClientNrptRule -Namespace '.{domain}' -NameServers '127.0.0.1';\n\
-             Clear-DnsClientCache;\n"
+             Clear-DnsClientCache;\n\
+             $ca = '{ca_pem}';\n\
+             $i = 0; while (-not (Test-Path $ca) -and $i -lt 20) {{ Start-Sleep -Milliseconds 250; $i++ }};\n\
+             if (Test-Path $ca) {{\n\
+                 Import-Certificate -FilePath $ca -CertStoreLocation 'Cert:\\LocalMachine\\Root' | Out-Null;\n\
+             }}\n\
+             foreach ($key in @(\n\
+                 'HKLM:\\SOFTWARE\\Policies\\Mozilla\\Firefox\\Certificates',\n\
+                 'HKLM:\\SOFTWARE\\Policies\\LibreWolf\\Certificates'\n\
+             )) {{\n\
+                 New-Item -Path $key -Force | Out-Null;\n\
+                 New-ItemProperty -Path $key -Name 'ImportEnterpriseRoots' -Value 1 -PropertyType DWord -Force | Out-Null;\n\
+             }}\n"
         );
         let out = proc::run_admin(&ps);
         if out.ok() {
@@ -2091,13 +2105,13 @@ impl Service for Dns {
         write_frontdoor_config();
     }
 
-    // Windows: install the NRPT route + front-door task once; thereafter only refresh the
-    // (unprivileged) front-door task when its config drifts.
+    // Windows: keep `up`/`enable` strictly unprivileged — never raise a UAC prompt on app startup
+    // or service toggles. Only refresh the unprivileged per-user front-door task when its config
+    // drifts; NRPT + SSL CA + Firefox setup run only when the user explicitly clicks
+    // "Setup DNS and security (SSL)" or runs `adi-mono dns install-route`.
     #[cfg(windows)]
     fn on_enable(&self) {
-        if !self.route_installed() {
-            self.install_route();
-        } else if !frontdoor_config_current() {
+        if !frontdoor_config_current() {
             self.update_frontdoor();
         }
     }

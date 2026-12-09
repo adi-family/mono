@@ -66,10 +66,10 @@ impl Report {
     /// ports registry and never hard-coded.
     pub fn dashboard_url(&self) -> String {
         if self.setup.dns_route {
-            return format!("http://app.{DOMAIN}/");
+            return format!("https://app.{DOMAIN}/");
         }
         self.app_port().map_or_else(
-            || format!("http://app.{DOMAIN}/"),
+            || format!("https://app.{DOMAIN}/"),
             |p| format!("http://127.0.0.1:{p}/"),
         )
     }
@@ -153,7 +153,7 @@ mod tests {
             r#"{"any_running":true,"setup":{"dns_route":true},
                 "services":[{"id":"app","enabled":true,"detail":"serving 127.0.0.1:8000"}]}"#,
         );
-        assert_eq!(report.dashboard_url(), "http://app.adi/");
+        assert_eq!(report.dashboard_url(), "https://app.adi/");
     }
 
     #[test]
@@ -173,7 +173,7 @@ mod tests {
         let report = report_from(r#"{"services":[]}"#);
         assert!(!report.any_running);
         assert!(!report.any_enabled());
-        assert_eq!(report.dashboard_url(), "http://app.adi/");
+        assert_eq!(report.dashboard_url(), "https://app.adi/");
     }
 
     #[test]

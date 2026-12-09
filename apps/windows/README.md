@@ -13,9 +13,10 @@ Run **ADI-Setup-x64.exe** and click through it. That is the whole procedure.
 
 It installs into your own user account (`%LOCALAPPDATA%\Programs\ADI`), so installing raises no
 administrator prompt. One step during the install does ask for administrator, once: pointing the
-`.adi` namespace at the local resolver, so `http://app.adi/` works. Say no to it and everything
-still runs — the control panel opens on `http://127.0.0.1:<port>/` instead, and you can set the
-domain up later from ADI's icon by the clock.
+`.adi` namespace at the local resolver and trusting ADI's local SSL certificate, so
+`https://app.adi/` works. Say no to it and everything still runs — the control panel opens on
+`http://127.0.0.1:<port>/` instead, and you can set it up later from **Setup DNS and security (SSL)**
+in ADI's icon by the clock (app startup never prompts for administrator).
 
 Afterwards there is one thing to open: **ADI**, in the Start menu and on the desktop.
 
@@ -90,9 +91,11 @@ The installer offers this, and ADI's tray menu offers it again if you skipped it
     adi dns install-route
 
 On Windows this adds a **DNS Client NRPT rule** pointing the whole `.adi` namespace at the local
-resolver — the one step that raises a UAC prompt. The resolver then binds `127.0.0.1:53` (NRPT
-can redirect a namespace, not a port), and the front door serves `*.adi` on `127.0.0.53:80`.
-Remove it with `adi dns remove-route`.
+resolver, imports ADI's local SSL CA into `LocalMachine\Root` (trusted by Edge, Chrome, Brave,
+and other Chromium browsers), and enables `ImportEnterpriseRoots` for Firefox/LibreWolf — all in
+one UAC prompt. The resolver binds `127.0.0.1:53` (NRPT can redirect a namespace, not a port), and
+the front door serves `*.adi` on `127.0.0.53:443` with automatic HTTP → HTTPS redirect from `:80`.
+Remove the NRPT rule with `adi dns remove-route`.
 
 You never need it: `http://127.0.0.1:<port>/` always works, and ADI opens that URL when the
 domain is not set up.

@@ -47,10 +47,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     FindWindowW, GetCursorPos, GetMessageW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
-    LR_LOADFROMFILE, LR_SHARED, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL,
-    SetForegroundWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    LR_LOADFROMFILE, LR_SHARED, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::cli::{self, Report};
@@ -468,8 +468,8 @@ unsafe fn balloon(hwnd: HWND, which: usize) {
     let (title, body) = match which {
         BALLOON_ROUTE => (
             "ADI is running",
-            "To reach it at http://app.adi/ as well, choose \"Set up the .adi domain\" from this \
-             icon. It asks for admin once.",
+            "To reach it at https://app.adi/ as well, choose \"Setup DNS and security (SSL)\" \
+             from this icon. It asks for admin once.",
         ),
         BALLOON_STUCK => (
             "ADI did not start",
@@ -527,25 +527,24 @@ unsafe fn show_menu(hwnd: HWND) {
             AppendMenuW(menu, MF_STRING, ID_START, wide("Start ADI").as_ptr());
         }
 
-        // Checked and unclickable once it is done: the state is worth showing, and re-running an
-        // install that is already in place would spend a UAC prompt to change nothing.
-        if report.setup.dns_route {
-            AppendMenuW(
-                menu,
-                MF_STRING | MF_CHECKED | MF_GRAYED,
-                ID_ROUTE,
-                wide("The .adi domain is set up").as_ptr(),
-            );
-        } else {
+        if !report.setup.dns_route {
             AppendMenuW(
                 menu,
                 MF_STRING,
                 ID_ROUTE,
-                wide("Set up the .adi domain…").as_ptr(),
+                wide("Setup DNS and security (SSL)…").as_ptr(),
             );
         }
 
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        if report.setup.dns_route {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_ROUTE,
+                wide("Resetup DNS and SSL…").as_ptr(),
+            );
+        }
         AppendMenuW(
             menu,
             MF_STRING,
