@@ -732,21 +732,26 @@ fn network_report() -> (String, Vec<String>) {
     let panel = format!("http://127.0.0.1:{}/api/health", crate::app::port());
     let front = format!("http://{host}/");
     for url in [&panel, &front] {
-        let probe = block(&[
+        // `-L` follows the front door's 307 HTTP -> HTTPS redirect when TLS is bound, so the
+        // probe exercises the same redirect + TLS + upstream path a browser takes (and still
+        // passes on plain-HTTP installs where no redirect happens).
+        let argv = [
             "curl",
             "-sS",
+            "-L",
             "-m",
             PROBE_TIMEOUT,
             "-o",
             "/dev/null",
             "-w",
-            "%{http_code}",
+            "%{http_code} %{url_effective}",
             url,
-        ]);
-        if !probe.contains("200") {
+        ];
+        let result = proc::run(&argv);
+        if !http_probe_ok(&result) {
             findings.push(format!("{url} did not answer 200 — see network.txt"));
         }
-        out.push_str(&probe);
+        out.push_str(&format_block(&argv, &result));
     }
     (out, findings)
 }
@@ -1088,6 +1093,10 @@ fn gate(value: bool) -> &'static str {
 /// report is never read as a clean result.
 fn block(argv: &[&str]) -> String {
     let out = proc::run(argv);
+    format_block(argv, &out)
+}
+
+fn format_block(argv: &[&str], out: &proc::Output) -> String {
     let body = out.text.trim_end();
     let body = if body.is_empty() {
         format!("(no output, exit {})", out.status)
@@ -1095,6 +1104,19 @@ fn block(argv: &[&str]) -> String {
         body.to_string()
     };
     format!("\n$ {}\n{body}\n", argv.join(" "))
+}
+
+/// Whether a `curl -w "%{http_code} %{url_effective}"` probe succeeded with HTTP 200.
+///
+/// Checking the exit status and leading status code rather than `.contains("200")` avoids false
+/// positives when a URL, port (e.g. `:8200`), or error message happens to contain `200`.
+fn http_probe_ok(out: &proc::Output) -> bool {
+    out.ok()
+        && out
+            .text
+            .split_whitespace()
+            .next()
+            .is_some_and(|code| code == "200")
 }
 
 fn one_line(argv: &[&str]) -> String {
@@ -1340,5 +1362,38 @@ mod tests {
             },
         };
         assert!(setup_findings(&report).is_empty());
+    }
+
+    #[test]
+    fn http_probe_accepts_200_including_after_https_redirect() {
+        for text in [
+            "200 http://127.0.0.1:8000/api/health",
+            "200 https://app.adi/",
+        ] {
+            let out = proc::Output {
+                status: 0,
+                text: text.to_string(),
+            };
+            assert!(http_probe_ok(&out), "expected ok for: {text}");
+        }
+    }
+
+    #[test]
+    fn http_probe_rejects_non_200_and_errors_even_if_url_contains_200() {
+        for (status, text) in [
+            (0, "307 http://app.adi/"),
+            (0, "502 http://127.0.0.1:8200/api/health"),
+            (
+                60,
+                "000 https://app.adi/\ncurl: (60) SSL certificate problem",
+            ),
+            (28, "000 http://app.adi/\ncurl: (28) Operation timed out"),
+        ] {
+            let out = proc::Output {
+                status,
+                text: text.to_string(),
+            };
+            assert!(!http_probe_ok(&out), "expected failure for: {text}");
+        }
     }
 }

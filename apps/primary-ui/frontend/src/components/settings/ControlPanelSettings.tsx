@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -74,8 +74,24 @@ type DiagnosticReport = {
   findings: string[];
 };
 
+type ChangelogEntry = {
+  version: string;
+  date: string | null;
+  notes: string;
+};
+
+type ChangelogPage = {
+  entries: ChangelogEntry[];
+  offset: number;
+  limit: number;
+  total: number;
+  has_more: boolean;
+};
+
 const SYSTEM_QUERY_KEY = ["settings-control-panel", "system"] as const;
 const UPDATE_QUERY_KEY = ["settings-control-panel", "update"] as const;
+const CHANGELOG_QUERY_KEY = ["settings-control-panel", "changelog"] as const;
+const CHANGELOG_PAGE_SIZE = 10;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -107,6 +123,21 @@ export function ControlPanelSettings() {
     refetchInterval: (query) => (query.state.data?.installing || installingUpdate ? 2_000 : 30_000),
   });
 
+  const changelogQuery = useInfiniteQuery({
+    queryKey: CHANGELOG_QUERY_KEY,
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) =>
+      settingsRequest<ChangelogPage>(
+        undefined,
+        `/update/changelog?offset=${pageParam}&limit=${CHANGELOG_PAGE_SIZE}`,
+        undefined,
+        signal,
+      ),
+    getNextPageParam: (lastPage) =>
+      lastPage.has_more ? lastPage.offset + lastPage.entries.length : undefined,
+    retry: false,
+  });
+
   useEffect(() => {
     if (!restarting) return;
     let cancelled = false;
@@ -123,6 +154,7 @@ export function ControlPanelSettings() {
               setRestarting(false);
               void queryClient.invalidateQueries({ queryKey: SYSTEM_QUERY_KEY });
               void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+              void queryClient.invalidateQueries({ queryKey: CHANGELOG_QUERY_KEY });
             }
             return;
           }
@@ -149,6 +181,23 @@ export function ControlPanelSettings() {
   const update = updateQuery.data;
   const anyEnabled = status?.services.some((service) => service.enabled) ?? false;
   const isUpdating = Boolean(update?.installing || installingUpdate);
+
+  const changelogPages = changelogQuery.data?.pages ?? [];
+  const fetchedChangelog = changelogPages.flatMap((page) => page.entries);
+  const changelogTotal = changelogPages[0]?.total ?? fetchedChangelog.length;
+  const changelogEntries: ChangelogEntry[] =
+    fetchedChangelog.length > 0
+      ? fetchedChangelog
+      : update?.notes && update.notes.trim().length > 0
+        ? [
+            {
+              version: update.latest ?? update.installed,
+              date: null,
+              notes: update.notes,
+            },
+          ]
+        : [];
+  const remainingChangelog = Math.max(0, changelogTotal - changelogEntries.length);
 
   async function handlePowerToggle(nextOn: boolean) {
     setError(null);
@@ -211,6 +260,7 @@ export function ControlPanelSettings() {
     try {
       const fresh = await settingsRequest<UpdateState>(undefined, "/update/check", {});
       queryClient.setQueryData(UPDATE_QUERY_KEY, fresh);
+      void queryClient.invalidateQueries({ queryKey: CHANGELOG_QUERY_KEY });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not check for updates.");
     } finally {
@@ -481,20 +531,76 @@ export function ControlPanelSettings() {
             </div>
           </div>
 
-          {update?.notes && update.notes.trim().length > 0 && (
+          {changelogEntries.length > 0 && (
             <div
               data-slot="control-panel-changelog"
-              className="bg-muted/30 space-y-2 rounded-lg border px-3.5 py-3 text-xs"
+              className="bg-muted/30 space-y-3 rounded-lg border px-3.5 py-3 text-xs"
             >
               <div className="text-muted-foreground flex items-center justify-between gap-2 text-[11px] font-medium tracking-wide uppercase">
                 <span>Changelog</span>
-                {(update.latest ?? update.installed) && (
-                  <span className="font-mono normal-case">
-                    v{update.latest ?? update.installed}
-                  </span>
-                )}
+                <span className="font-mono normal-case">
+                  {changelogTotal > changelogEntries.length
+                    ? `${changelogEntries.length} of ${changelogTotal} releases`
+                    : `${changelogEntries.length} ${changelogEntries.length === 1 ? "release" : "releases"}`}
+                </span>
               </div>
-              <ChatMarkdown>{update.notes}</ChatMarkdown>
+              <div className="divide-border/60 divide-y">
+                {changelogEntries.map((entry) => {
+                  const isInstalled = update?.installed === entry.version;
+                  const isAvailable =
+                    Boolean(update?.update_available) && update?.latest === entry.version;
+                  return (
+                    <div
+                      key={entry.version}
+                      data-slot="control-panel-changelog-entry"
+                      className="space-y-1.5 py-3 first:pt-0 last:pb-0"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-semibold">v{entry.version}</span>
+                          {isAvailable && (
+                            <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
+                              Available
+                            </span>
+                          )}
+                          {isInstalled && (
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                              Installed
+                            </span>
+                          )}
+                        </div>
+                        {entry.date && (
+                          <span className="text-muted-foreground font-mono text-[11px]">
+                            {entry.date}
+                          </span>
+                        )}
+                      </div>
+                      <ChatMarkdown>{entry.notes}</ChatMarkdown>
+                    </div>
+                  );
+                })}
+              </div>
+              {changelogQuery.hasNextPage && (
+                <div className="pt-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={changelogQuery.isFetchingNextPage}
+                    disabledReason="Loading more changelog entries."
+                    onClick={() => void changelogQuery.fetchNextPage()}
+                  >
+                    {changelogQuery.isFetchingNextPage && (
+                      <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                    )}
+                    {changelogQuery.isFetchingNextPage
+                      ? "Loading…"
+                      : remainingChangelog > 0
+                        ? `Load more (${remainingChangelog} remaining)`
+                        : "Load more"}
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </div>

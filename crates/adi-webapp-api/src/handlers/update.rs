@@ -17,13 +17,20 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use adi_update::{Engine, Version, host_platform};
 use serde::{Deserialize, Serialize};
 
-use crate::types::UpdateState;
+use crate::types::{ChangelogEntry, ChangelogPage, UpdateState};
 
 use super::response::{Response, error, ok_json};
+
+/// The repo's release changelog, embedded so installed binaries can serve version history
+/// without a git checkout on disk.
+const CHANGELOG_MD: &str = include_str!("../../../../CHANGELOG.md");
+const DEFAULT_CHANGELOG_LIMIT: usize = 10;
+const MAX_CHANGELOG_LIMIT: usize = 50;
 
 /// The marker written when an install is handed to the CLI, beside the updater's own
 /// `state.json`.
@@ -59,6 +66,99 @@ struct Installing {
 #[must_use]
 pub fn update_state() -> Response {
     ok_json(&snapshot())
+}
+
+/// `GET /api/update/changelog?offset=0&limit=10` — paginated release history from the embedded
+/// `CHANGELOG.md`, with any newer remote release notes from the latest update check prepended.
+#[must_use]
+pub fn update_changelog(offset: Option<usize>, limit: Option<usize>) -> Response {
+    let offset = offset.unwrap_or(0);
+    let limit = limit
+        .unwrap_or(DEFAULT_CHANGELOG_LIMIT)
+        .clamp(1, MAX_CHANGELOG_LIMIT);
+
+    let embedded = embedded_changelog();
+    let state = snapshot();
+    let pending_release = state.latest.as_deref().and_then(|latest| {
+        let notes = state.notes.as_deref()?.trim();
+        if notes.is_empty() || embedded.iter().any(|e| e.version == latest) {
+            return None;
+        }
+        Some(ChangelogEntry {
+            version: latest.to_string(),
+            date: None,
+            notes: notes.to_string(),
+        })
+    });
+
+    let total = embedded.len() + usize::from(pending_release.is_some());
+    let entries: Vec<ChangelogEntry> = pending_release
+        .into_iter()
+        .chain(embedded.iter().cloned())
+        .skip(offset)
+        .take(limit)
+        .collect();
+    let has_more = offset.saturating_add(entries.len()) < total;
+
+    ok_json(&ChangelogPage {
+        entries,
+        offset,
+        limit,
+        total,
+        has_more,
+    })
+}
+
+fn embedded_changelog() -> &'static [ChangelogEntry] {
+    static PARSED: OnceLock<Vec<ChangelogEntry>> = OnceLock::new();
+    PARSED.get_or_init(|| parse_changelog(CHANGELOG_MD))
+}
+
+fn parse_changelog(markdown: &str) -> Vec<ChangelogEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<(String, Option<String>, Vec<&str>)> = None;
+
+    let flush = |entries: &mut Vec<ChangelogEntry>,
+                 current: Option<(String, Option<String>, Vec<&str>)>| {
+        if let Some((version, date, lines)) = current {
+            let notes = lines.join("\n").trim().to_string();
+            if !notes.is_empty() {
+                entries.push(ChangelogEntry {
+                    version,
+                    date,
+                    notes,
+                });
+            }
+        }
+    };
+
+    for line in markdown.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            flush(&mut entries, current.take());
+            let heading = heading.trim();
+            if heading.eq_ignore_ascii_case("unreleased") || heading.is_empty() {
+                continue;
+            }
+            let (version, date) = split_release_heading(heading);
+            current = Some((version, date, Vec::new()));
+        } else if let Some((_, _, ref mut lines)) = current {
+            lines.push(line);
+        }
+    }
+    flush(&mut entries, current);
+    entries
+}
+
+fn split_release_heading(heading: &str) -> (String, Option<String>) {
+    for sep in [" — ", " – ", " - "] {
+        if let Some((ver, date)) = heading.split_once(sep) {
+            let ver = ver.trim().to_string();
+            let date = date.trim();
+            let date = (!date.is_empty()).then(|| date.to_string());
+            return (ver, date);
+        }
+    }
+    (heading.trim().to_string(), None)
 }
 
 /// `POST /api/update/check` — fetch the release manifest and compare it against the
@@ -512,5 +612,67 @@ mod tests {
             bin.file_name().and_then(|n| n.to_str()),
             Some(format!("adi-mono{}", std::env::consts::EXE_SUFFIX).as_str())
         );
+    }
+
+    #[test]
+    fn parses_embedded_changelog_entries() {
+        let entries = embedded_changelog();
+        assert!(
+            entries.len() >= 10,
+            "expected at least 10 changelog entries, got {}",
+            entries.len()
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.version.eq_ignore_ascii_case("unreleased") && !e.notes.is_empty())
+        );
+        assert!(entries[0].date.is_some());
+    }
+
+    #[test]
+    fn parse_changelog_skips_unreleased_and_splits_dates() {
+        let md = "\
+# Changelog
+
+## Unreleased
+
+## 1.53.0 — 2026-12-09
+
+### Added
+- Thing A
+
+## 1.52.0 - 2026-12-02
+
+### Fixed
+- Thing B
+";
+        let entries = parse_changelog(md);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].version, "1.53.0");
+        assert_eq!(entries[0].date.as_deref(), Some("2026-12-09"));
+        assert!(entries[0].notes.contains("Thing A"));
+        assert_eq!(entries[1].version, "1.52.0");
+        assert_eq!(entries[1].date.as_deref(), Some("2026-12-02"));
+        assert!(entries[1].notes.contains("Thing B"));
+    }
+
+    #[test]
+    fn update_changelog_paginates_with_offset_and_limit() {
+        let res1 = update_changelog(Some(0), Some(10));
+        assert_eq!(res1.status, 200);
+        let page1: ChangelogPage = serde_json::from_str(&res1.body).expect("valid json");
+        assert_eq!(page1.entries.len(), 10);
+        assert_eq!(page1.offset, 0);
+        assert_eq!(page1.limit, 10);
+        assert!(page1.total > 10);
+        assert!(page1.has_more);
+
+        let res2 = update_changelog(Some(10), Some(10));
+        assert_eq!(res2.status, 200);
+        let page2: ChangelogPage = serde_json::from_str(&res2.body).expect("valid json");
+        assert_eq!(page2.entries.len(), 10);
+        assert_eq!(page2.offset, 10);
+        assert_ne!(page1.entries[0].version, page2.entries[0].version);
     }
 }

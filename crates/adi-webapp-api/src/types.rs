@@ -78,6 +78,24 @@ pub struct UpdateState {
     pub installing: bool,
 }
 
+/// One release entry in the changelog (`GET /api/update/changelog`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangelogEntry {
+    pub version: String,
+    pub date: Option<String>,
+    pub notes: String,
+}
+
+/// Paginated changelog response for `GET /api/update/changelog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangelogPage {
+    pub entries: Vec<ChangelogEntry>,
+    pub offset: usize,
+    pub limit: usize,
+    pub total: usize,
+    pub has_more: bool,
+}
+
 /// `GET /api/system` — the System page's whole read: `adi-core`'s own `Report`, mirrored field
 /// for field (`crates/adi-core/src/commands.rs`) rather than shared with it, since this crate
 /// compiles for wasm without `adi-core` at all; plus what the page needs beside it.

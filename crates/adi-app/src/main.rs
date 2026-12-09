@@ -870,6 +870,10 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
     match (req.method.as_str(), path) {
         ("GET", "/api/health") => handlers::health(SERVICE, VERSION, start),
         ("GET", "/api/update") => handlers::update_state(),
+        ("GET", "/api/update/changelog") => handlers::update_changelog(
+            req.query_param("offset").and_then(|n| n.parse().ok()),
+            req.query_param("limit").and_then(|n| n.parse().ok()),
+        ),
         ("POST", "/api/update/check") => handlers::check_update(),
         ("POST", "/api/update/run") => handlers::run_update(),
         ("GET", "/api/system") => handlers::system_status(agents),
