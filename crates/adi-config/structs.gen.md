@@ -4,7 +4,7 @@
 
 > The adi configurator: per-module settings directories with typed TOML config files and raw file storage under the ~/.adi/mono namespace. Pure library.
 
-16 structs · 3 enums · 1 type alias across 7 files.
+19 structs · 3 enums · 1 type alias across 7 files.
 
 ## Index
 
@@ -14,7 +14,7 @@
 - [`src/ids.rs`](#srcidsrs) — `Aliases`
 - [`src/lib.rs`](#srclibrs) — `Config`
 - [`src/module.rs`](#srcmodulers) — `Module`
-- [`src/software.rs`](#srcsoftwarers) — `BuiltinCategory`, `SoftwareError`, `InstallOrigin`, `SoftwareCategory`, `SoftwareInstall`, `SoftwareSnapshot`, `ProbeResult`, `CustomCategory`, `ManualSoftware`, `SoftwareConfig`, `SoftwareRegistry`, `DetectedCandidate`
+- [`src/software.rs`](#srcsoftwarers) — `BuiltinCategory`, `SoftwareError`, `InstallOrigin`, `SoftwareCategory`, `SoftwareInstall`, `SoftwareSnapshot`, `ProbeResult`, `CustomCategory`, `ManualSoftware`, `SoftwareConfig`, `CachedManualProbe`, `SoftwareCache`, `RefreshGuard`, `SoftwareRegistry`, `DetectedCandidate`
 
 ---
 
@@ -339,6 +339,48 @@ pub struct SoftwareConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<CustomCategory>,
 }
+```
+
+### struct `CachedManualProbe`
+
+Cached probe result for one manual installation so cached reads and config mutations (`set_default`, `delete_manual`) never spawn subprocesses for unchanged manual entries.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct CachedManualProbe {
+    id: String,
+    path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    version_args: Vec<String>,
+    available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+```
+
+### struct `SoftwareCache`
+
+Persisted scan cache in `<store>/software/cache.toml`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SoftwareCache {
+    scanned_at: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    detected: Vec<SoftwareInstall>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    manual_probes: Vec<CachedManualProbe>,
+}
+```
+
+### struct `RefreshGuard`
+
+```rust
+struct RefreshGuard;
 ```
 
 ### struct `SoftwareRegistry`

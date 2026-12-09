@@ -67,14 +67,76 @@ export type SoftwareProbe = {
   error?: string | null;
 };
 
-// ---- Queries & URLs ------------------------------------------------------------------------
+// ---- Queries, client cache & URLs ----------------------------------------------------------
+
+const SOFTWARE_CACHE_PREFIX = "adi.software.v1:";
+
+export const SOFTWARE_STALE_TIME_MS = 5 * 60_000;
+
+function softwareStorageKey(source?: string): string {
+  return `${SOFTWARE_CACHE_PREFIX}${source?.trim() || "local"}`;
+}
+
+function browserStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readCachedSoftware(source?: string): SoftwareState | undefined {
+  const storage = browserStorage();
+  if (!storage) return undefined;
+  try {
+    const raw = storage.getItem(softwareStorageKey(source));
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Partial<SoftwareState> | null;
+    if (
+      !parsed ||
+      !Array.isArray(parsed.categories) ||
+      !Array.isArray(parsed.installs) ||
+      typeof parsed.scanned_at !== "number"
+    ) {
+      return undefined;
+    }
+    return parsed as SoftwareState;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeCachedSoftware(source: string | undefined, state: SoftwareState): void {
+  const storage = browserStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(softwareStorageKey(source), JSON.stringify(state));
+  } catch {
+    // Ignore quota / private-mode storage failures.
+  }
+}
+
+export function formatScannedAt(scannedAtSeconds: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(scannedAtSeconds) || scannedAtSeconds <= 0) return "";
+  const ageSeconds = Math.max(0, Math.floor(nowMs / 1000 - scannedAtSeconds));
+  if (ageSeconds < 60) return "just now";
+  const minutes = Math.floor(ageSeconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
 
 export const softwareKey = (source?: string) => ["settings-software", source ?? ""] as const;
 
 export const loadSoftware =
   (source?: string) =>
-  ({ signal }: { signal: AbortSignal }) =>
-    settingsRequest<SoftwareState>(source, "/software", undefined, signal);
+  async ({ signal }: { signal: AbortSignal }) => {
+    const state = await settingsRequest<SoftwareState>(source, "/software", undefined, signal);
+    writeCachedSoftware(source, state);
+    return state;
+  };
 
 export function softwareHref(entryId?: string): string {
   if (!entryId) return "/settings/software";

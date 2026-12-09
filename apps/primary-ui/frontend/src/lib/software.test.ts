@@ -6,19 +6,23 @@ import {
   CUSTOM_CATEGORY_VALUE,
   draftOfInstall,
   emptySoftwareDraft,
+  formatScannedAt,
   groupCategories,
   newSoftwareHref,
   normalizeSlug,
   parseArgsLines,
   parseEnvLines,
   parseVersionArgs,
+  readCachedSoftware,
   saveSoftwareBody,
   softwareDraftProblem,
   softwareHref,
   softwareKey,
   sourceDisplayLabel,
+  writeCachedSoftware,
   type SoftwareCategory,
   type SoftwareInstall,
+  type SoftwareState,
 } from "./software";
 
 const sampleCategories: SoftwareCategory[] = [
@@ -180,4 +184,54 @@ test("normalizeSlug, env/arg parsing, validation, and saveSoftwareBody handle ge
   assert.equal(roundTrip.categoryChoice, "claude-code");
   assert.equal(roundTrip.envText, "CLAUDE_CONFIG_DIR=/tmp/c");
   assert.equal(sourceDisplayLabel("homebrew"), "Homebrew");
+});
+
+test("readCachedSoftware and writeCachedSoftware round-trip per source and ignore corrupt entries", () => {
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    clear: () => store.clear(),
+    key: (i: number) => [...store.keys()][i] ?? null,
+    get length() {
+      return store.size;
+    },
+  } as Storage;
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = { localStorage: storage };
+  try {
+    assert.equal(readCachedSoftware(), undefined);
+    const snap: SoftwareState = {
+      categories: sampleCategories,
+      installs: sampleInstalls,
+      scanned_at: 1_700_000_000,
+    };
+    writeCachedSoftware(undefined, snap);
+    assert.deepEqual(readCachedSoftware(), snap);
+    assert.equal(readCachedSoftware("studio"), undefined);
+
+    store.set("adi.software.v1:studio", "{not valid json");
+    assert.equal(readCachedSoftware("studio"), undefined);
+
+    store.set("adi.software.v1:studio", JSON.stringify({ categories: "bad" }));
+    assert.equal(readCachedSoftware("studio"), undefined);
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test("formatScannedAt renders human-readable relative ages", () => {
+  const nowMs = 1_700_010_000 * 1000;
+  assert.equal(formatScannedAt(0, nowMs), "");
+  assert.equal(formatScannedAt(1_700_009_980, nowMs), "just now");
+  assert.equal(formatScannedAt(1_700_009_700, nowMs), "5m ago");
+  assert.equal(formatScannedAt(1_700_002_800, nowMs), "2h ago");
+  assert.equal(formatScannedAt(1_700_010_000 - 3 * 86_400, nowMs), "3d ago");
 });

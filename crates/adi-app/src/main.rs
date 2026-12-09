@@ -1040,9 +1040,8 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/llm/holds/release") => handlers::release_llm_hold(agents, &req.body),
         ("POST", "/api/llm/settings") => handlers::save_llm_settings(agents, &req.body),
 
-        ("GET", "/api/software") | ("POST", "/api/software/rescan") => {
-            handlers::software(agents.config())
-        }
+        ("GET", "/api/software") => handlers::software(agents.config()),
+        ("POST", "/api/software/rescan") => handlers::rescan_software(agents.config()),
         ("POST", "/api/software/save") => handlers::save_software(agents.config(), &req.body),
         ("POST", "/api/software/delete") => handlers::delete_software(agents.config(), &req.body),
         ("POST", "/api/software/default") => {

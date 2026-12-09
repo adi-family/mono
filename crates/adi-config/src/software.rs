@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,12 @@ pub const SOFTWARE_MODULE: &str = "software";
 
 /// Persisted manual entries, custom categories, and per-category defaults.
 pub const CONFIG_FILE: &str = "config.toml";
+
+/// Cached results of the last system scan (`<store>/software/cache.toml`).
+pub const CACHE_FILE: &str = "cache.toml";
+
+/// Age in seconds after which a cached snapshot triggers a non-blocking background rescan.
+pub const CACHE_STALE_SECS: u64 = 300;
 
 /// Hard ceiling on waiting for a binary's `--version` probe so a broken or interactive binary
 /// never stalls a system scan.
@@ -377,6 +384,47 @@ pub struct SoftwareConfig {
     pub categories: Vec<CustomCategory>,
 }
 
+/// Cached probe result for one manual installation so cached reads and config mutations
+/// (`set_default`, `delete_manual`) never spawn subprocesses for unchanged manual entries.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct CachedManualProbe {
+    id: String,
+    path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    version_args: Vec<String>,
+    available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+/// Persisted scan cache in `<store>/software/cache.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SoftwareCache {
+    /// Unix epoch seconds when the last full system scan completed.
+    scanned_at: u64,
+    /// Auto-detected installations from the last full system scan.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    detected: Vec<SoftwareInstall>,
+    /// Cached probe results for manual entries.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    manual_probes: Vec<CachedManualProbe>,
+}
+
+/// Guard ensuring at most one background cache refresh runs at a time per process.
+static BACKGROUND_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+struct RefreshGuard;
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        BACKGROUND_REFRESHING.store(false, Ordering::Release);
+    }
+}
+
 /// Reusable entry point for software detection, manual overrides, and category resolution.
 #[derive(Debug, Clone)]
 pub struct SoftwareRegistry {
@@ -416,6 +464,20 @@ impl SoftwareRegistry {
         self.config.module(SOFTWARE_MODULE).file(CONFIG_FILE)
     }
 
+    fn cache_file(&self) -> crate::ConfigFile<SoftwareCache> {
+        self.config.module(SOFTWARE_MODULE).file(CACHE_FILE)
+    }
+
+    fn load_cache(&self) -> Option<SoftwareCache> {
+        let cache = self.cache_file().load().ok()?;
+        (cache.scanned_at > 0).then_some(cache)
+    }
+
+    fn save_cache(&self, cache: &SoftwareCache) {
+        // Cache writes are best-effort; a read-only or temporary store failure must not break reads.
+        let _ = self.cache_file().save(cache);
+    }
+
     /// Read the stored configuration, defaulting to empty when the file does not exist yet.
     ///
     /// # Errors
@@ -434,10 +496,10 @@ impl SoftwareRegistry {
     }
 
     /// Scan the machine and merge detected installations with manual entries and saved defaults.
+    /// Always performs a fresh system scan and updates `<store>/software/cache.toml`.
     ///
     /// # Errors
     /// Returns [`SoftwareError::Config`] if the persisted configuration is unreadable.
-    #[allow(clippy::too_many_lines)]
     pub fn snapshot(&self) -> Result<SoftwareSnapshot, SoftwareError> {
         let stored = self.load_config()?;
         let base_dirs = self.base_search_dirs();
@@ -489,48 +551,7 @@ impl SoftwareRegistry {
 
             let man_handles: Vec<_> = manual_entries
                 .into_iter()
-                .map(|entry| {
-                    scope.spawn(move || {
-                        let expanded = expand_tilde(&entry.path, home_ref);
-                        let available = is_executable_file(&expanded);
-                        let resolved_path = if available {
-                            canonical_if_different(&expanded).map(|p| p.display().to_string())
-                        } else {
-                            None
-                        };
-                        let version_args_ref: Vec<&str> = if entry.version_args.is_empty() {
-                            vec!["--version"]
-                        } else {
-                            entry.version_args.iter().map(String::as_str).collect()
-                        };
-                        let version = if available {
-                            probe_version(&expanded, &version_args_ref)
-                        } else {
-                            None
-                        };
-                        let label = if entry.label.trim().is_empty() {
-                            entry.id.clone()
-                        } else {
-                            entry.label.clone()
-                        };
-                        SoftwareInstall {
-                            id: entry.id,
-                            category: entry.category,
-                            label,
-                            path: entry.path,
-                            resolved_path,
-                            source: "manual".to_string(),
-                            origin: InstallOrigin::Manual,
-                            version,
-                            available,
-                            is_default: false,
-                            args: entry.args,
-                            env: entry.env,
-                            version_args: entry.version_args,
-                            notes: entry.notes,
-                        }
-                    })
-                })
+                .map(|entry| scope.spawn(move || probe_manual_entry(entry, home_ref)))
                 .collect();
 
             let mut det = Vec::with_capacity(det_handles.len());
@@ -548,103 +569,116 @@ impl SoftwareRegistry {
             (det, man)
         });
 
-        // Merge manual entries first, then detected installs.
-        let mut installs = Vec::with_capacity(manual_installs.len() + detected_installs.len());
-        installs.extend(manual_installs);
-        installs.extend(detected_installs);
+        let scanned_at = now_unix();
+        let cache = SoftwareCache {
+            scanned_at,
+            detected: detected_installs.clone(),
+            manual_probes: manual_installs
+                .iter()
+                .map(CachedManualProbe::from_install)
+                .collect(),
+        };
+        self.save_cache(&cache);
 
-        // Build category list: all built-in categories + any custom categories referenced by
-        // `stored.categories` or `stored.manual`.
-        let mut categories: Vec<SoftwareCategory> = BUILTIN_CATEGORIES
-            .iter()
-            .map(|cat| SoftwareCategory {
-                slug: cat.slug.to_string(),
-                name: cat.name.to_string(),
-                group: cat.group.to_string(),
-                description: cat.description.to_string(),
-                binaries: cat.binaries.iter().map(|b| (*b).to_string()).collect(),
-                builtin: true,
-                default_id: None,
-            })
-            .collect();
+        Ok(assemble_snapshot(
+            &stored,
+            detected_installs,
+            manual_installs,
+            scanned_at,
+        ))
+    }
 
-        let mut known_slugs: BTreeSet<String> = categories.iter().map(|c| c.slug.clone()).collect();
-        for custom in &stored.categories {
-            if !custom.slug.is_empty() && known_slugs.insert(custom.slug.clone()) {
-                categories.push(SoftwareCategory {
-                    slug: custom.slug.clone(),
-                    name: if custom.name.trim().is_empty() {
-                        humanize_slug(&custom.slug)
-                    } else {
-                        custom.name.clone()
-                    },
-                    group: "custom".to_string(),
-                    description: custom.description.clone(),
-                    binaries: Vec::new(),
-                    builtin: false,
-                    default_id: None,
-                });
-            }
-        }
-        for inst in &installs {
-            if known_slugs.insert(inst.category.clone()) {
-                categories.push(SoftwareCategory {
-                    slug: inst.category.clone(),
-                    name: humanize_slug(&inst.category),
-                    group: "custom".to_string(),
-                    description: String::new(),
-                    binaries: Vec::new(),
-                    builtin: false,
-                    default_id: None,
-                });
-            }
+    /// Return a snapshot backed by `<store>/software/cache.toml` merged with the live
+    /// `<store>/software/config.toml` (manual entries, custom categories, and defaults).
+    ///
+    /// Falls back to a full [`snapshot`](Self::snapshot) only when no cache exists yet.
+    /// Any manual entry that was added or had its path/version flags edited since the last scan
+    /// is probed individually without rescanning the whole machine.
+    ///
+    /// # Errors
+    /// Returns [`SoftwareError::Config`] if the persisted configuration is unreadable.
+    pub fn cached_snapshot(&self) -> Result<SoftwareSnapshot, SoftwareError> {
+        let Some(mut cache) = self.load_cache() else {
+            return self.snapshot();
+        };
+        let stored = self.load_config()?;
+        let home_dir = home();
+        let home_ref: &Path = &home_dir;
+
+        let mut detected_installs = cache.detected.clone();
+        for inst in &mut detected_installs {
+            inst.is_default = false;
         }
 
-        // Resolve default installation per category: explicit default if it still exists and is
-        // available, else the first available installation for that category.
-        for category in &mut categories {
-            let preferred = stored.defaults.get(&category.slug).cloned();
-            let chosen_id = preferred
-                .filter(|pref| {
-                    installs
-                        .iter()
-                        .any(|i| i.category == category.slug && i.id == *pref && i.available)
-                })
-                .or_else(|| {
-                    installs
-                        .iter()
-                        .find(|i| i.category == category.slug && i.available)
-                        .map(|i| i.id.clone())
-                });
-            if let Some(ref chosen) = chosen_id {
-                for inst in &mut installs {
-                    if inst.category == category.slug && inst.id == *chosen {
-                        inst.is_default = true;
+        let mut manual_installs = Vec::with_capacity(stored.manual.len());
+        let mut to_probe: Vec<ManualSoftware> = Vec::new();
+        for entry in &stored.manual {
+            if let Some(hit) = cache.manual_probes.iter().find(|p| {
+                p.id == entry.id && p.path == entry.path && p.version_args == entry.version_args
+            }) {
+                manual_installs.push(manual_install_from_probe(entry.clone(), hit));
+            } else {
+                to_probe.push(entry.clone());
+            }
+        }
+
+        let probes_dirty = !to_probe.is_empty() || cache.manual_probes.len() != stored.manual.len();
+        if !to_probe.is_empty() {
+            let probed: Vec<SoftwareInstall> = std::thread::scope(|scope| {
+                let handles: Vec<_> = to_probe
+                    .into_iter()
+                    .map(|entry| scope.spawn(move || probe_manual_entry(entry, home_ref)))
+                    .collect();
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    if let Ok(item) = handle.join() {
+                        out.push(item);
                     }
                 }
-            }
-            category.default_id = chosen_id;
+                out
+            });
+            manual_installs.extend(probed);
         }
 
-        // Sort installs within each category: default first, then available, then manual before
-        // detected, then by label/path.
-        installs.sort_by(|a, b| {
-            a.category
-                .cmp(&b.category)
-                .then_with(|| b.is_default.cmp(&a.is_default))
-                .then_with(|| b.available.cmp(&a.available))
-                .then_with(|| {
-                    (a.origin != InstallOrigin::Manual).cmp(&(b.origin != InstallOrigin::Manual))
-                })
-                .then_with(|| a.label.cmp(&b.label))
-                .then_with(|| a.path.cmp(&b.path))
-        });
+        if probes_dirty {
+            cache.manual_probes = manual_installs
+                .iter()
+                .map(CachedManualProbe::from_install)
+                .collect();
+            self.save_cache(&cache);
+        }
 
-        Ok(SoftwareSnapshot {
-            categories,
-            installs,
-            scanned_at: now_unix(),
-        })
+        Ok(assemble_snapshot(
+            &stored,
+            detected_installs,
+            manual_installs,
+            cache.scanned_at,
+        ))
+    }
+
+    /// If the cached snapshot is older than [`CACHE_STALE_SECS`], kick off a single non-blocking
+    /// background rescan so the next read gets fresh data without stalling the caller.
+    pub fn refresh_cache_if_stale(&self, scanned_at: u64) {
+        if self.isolated || now_unix().saturating_sub(scanned_at) < CACHE_STALE_SECS {
+            return;
+        }
+        if BACKGROUND_REFRESHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let registry = self.clone();
+        if std::thread::Builder::new()
+            .name("adi-software-refresh".into())
+            .spawn(move || {
+                let _guard = RefreshGuard;
+                let _ = registry.snapshot();
+            })
+            .is_err()
+        {
+            BACKGROUND_REFRESHING.store(false, Ordering::Release);
+        }
     }
 
     /// Resolve the preferred available installation for a slugged category (e.g. `"claude-code"`,
@@ -963,6 +997,189 @@ impl SoftwareRegistry {
             }
         }
         dirs
+    }
+}
+
+impl CachedManualProbe {
+    fn from_install(inst: &SoftwareInstall) -> Self {
+        Self {
+            id: inst.id.clone(),
+            path: inst.path.clone(),
+            version_args: inst.version_args.clone(),
+            available: inst.available,
+            resolved_path: inst.resolved_path.clone(),
+            version: inst.version.clone(),
+        }
+    }
+}
+
+fn probe_manual_entry(entry: ManualSoftware, home_ref: &Path) -> SoftwareInstall {
+    let expanded = expand_tilde(&entry.path, home_ref);
+    let available = is_executable_file(&expanded);
+    let resolved_path = if available {
+        canonical_if_different(&expanded).map(|p| p.display().to_string())
+    } else {
+        None
+    };
+    let version_args_ref: Vec<&str> = if entry.version_args.is_empty() {
+        vec!["--version"]
+    } else {
+        entry.version_args.iter().map(String::as_str).collect()
+    };
+    let version = if available {
+        probe_version(&expanded, &version_args_ref)
+    } else {
+        None
+    };
+    let label = if entry.label.trim().is_empty() {
+        entry.id.clone()
+    } else {
+        entry.label.clone()
+    };
+    SoftwareInstall {
+        id: entry.id,
+        category: entry.category,
+        label,
+        path: entry.path,
+        resolved_path,
+        source: "manual".to_string(),
+        origin: InstallOrigin::Manual,
+        version,
+        available,
+        is_default: false,
+        args: entry.args,
+        env: entry.env,
+        version_args: entry.version_args,
+        notes: entry.notes,
+    }
+}
+
+fn manual_install_from_probe(entry: ManualSoftware, probe: &CachedManualProbe) -> SoftwareInstall {
+    let label = if entry.label.trim().is_empty() {
+        entry.id.clone()
+    } else {
+        entry.label.clone()
+    };
+    SoftwareInstall {
+        id: entry.id,
+        category: entry.category,
+        label,
+        path: entry.path,
+        resolved_path: probe.resolved_path.clone(),
+        source: "manual".to_string(),
+        origin: InstallOrigin::Manual,
+        version: probe.version.clone(),
+        available: probe.available,
+        is_default: false,
+        args: entry.args,
+        env: entry.env,
+        version_args: entry.version_args,
+        notes: entry.notes,
+    }
+}
+
+fn assemble_snapshot(
+    stored: &SoftwareConfig,
+    detected_installs: Vec<SoftwareInstall>,
+    manual_installs: Vec<SoftwareInstall>,
+    scanned_at: u64,
+) -> SoftwareSnapshot {
+    // Merge manual entries first, then detected installs.
+    let mut installs = Vec::with_capacity(manual_installs.len() + detected_installs.len());
+    installs.extend(manual_installs);
+    installs.extend(detected_installs);
+
+    // Build category list: all built-in categories + any custom categories referenced by
+    // `stored.categories` or `stored.manual`.
+    let mut categories: Vec<SoftwareCategory> = BUILTIN_CATEGORIES
+        .iter()
+        .map(|cat| SoftwareCategory {
+            slug: cat.slug.to_string(),
+            name: cat.name.to_string(),
+            group: cat.group.to_string(),
+            description: cat.description.to_string(),
+            binaries: cat.binaries.iter().map(|b| (*b).to_string()).collect(),
+            builtin: true,
+            default_id: None,
+        })
+        .collect();
+
+    let mut known_slugs: BTreeSet<String> = categories.iter().map(|c| c.slug.clone()).collect();
+    for custom in &stored.categories {
+        if !custom.slug.is_empty() && known_slugs.insert(custom.slug.clone()) {
+            categories.push(SoftwareCategory {
+                slug: custom.slug.clone(),
+                name: if custom.name.trim().is_empty() {
+                    humanize_slug(&custom.slug)
+                } else {
+                    custom.name.clone()
+                },
+                group: "custom".to_string(),
+                description: custom.description.clone(),
+                binaries: Vec::new(),
+                builtin: false,
+                default_id: None,
+            });
+        }
+    }
+    for inst in &installs {
+        if known_slugs.insert(inst.category.clone()) {
+            categories.push(SoftwareCategory {
+                slug: inst.category.clone(),
+                name: humanize_slug(&inst.category),
+                group: "custom".to_string(),
+                description: String::new(),
+                binaries: Vec::new(),
+                builtin: false,
+                default_id: None,
+            });
+        }
+    }
+
+    // Resolve default installation per category: explicit default if it still exists and is
+    // available, else the first available installation for that category.
+    for category in &mut categories {
+        let preferred = stored.defaults.get(&category.slug).cloned();
+        let chosen_id = preferred
+            .filter(|pref| {
+                installs
+                    .iter()
+                    .any(|i| i.category == category.slug && i.id == *pref && i.available)
+            })
+            .or_else(|| {
+                installs
+                    .iter()
+                    .find(|i| i.category == category.slug && i.available)
+                    .map(|i| i.id.clone())
+            });
+        if let Some(ref chosen) = chosen_id {
+            for inst in &mut installs {
+                if inst.category == category.slug && inst.id == *chosen {
+                    inst.is_default = true;
+                }
+            }
+        }
+        category.default_id = chosen_id;
+    }
+
+    // Sort installs within each category: default first, then available, then manual before
+    // detected, then by label/path.
+    installs.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| b.is_default.cmp(&a.is_default))
+            .then_with(|| b.available.cmp(&a.available))
+            .then_with(|| {
+                (a.origin != InstallOrigin::Manual).cmp(&(b.origin != InstallOrigin::Manual))
+            })
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    SoftwareSnapshot {
+        categories,
+        installs,
+        scanned_at,
     }
 }
 
@@ -1437,6 +1654,81 @@ mod tests {
         assert!(registry.delete_manual(&saved.id).unwrap());
         assert!(!registry.delete_manual(&saved.id).unwrap());
         assert!(registry.resolve("aider-cli").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_snapshot_reuses_scan_until_explicit_rescan_while_reflecting_config_changes() {
+        let root = scratch("cache");
+        let store = Config::with_root(root.join("store"));
+        let dir_a = root.join("bin-a");
+        let dir_b = root.join("bin-b");
+
+        write_fake_bin(&dir_a, "claude", "2.1.0 (Claude Code)");
+        let registry = SoftwareRegistry::with_config(store.clone())
+            .with_search_dirs(vec![dir_a.clone(), dir_b.clone()]);
+
+        // First cached_snapshot has no cache yet, so it scans and writes cache.toml.
+        let first = registry.cached_snapshot().unwrap();
+        assert!(
+            store
+                .module(SOFTWARE_MODULE)
+                .file::<SoftwareCache>(CACHE_FILE)
+                .exists()
+        );
+        let first_claudes: Vec<_> = first
+            .installs
+            .iter()
+            .filter(|i| i.category == "claude-code")
+            .collect();
+        assert_eq!(first_claudes.len(), 1);
+
+        // Add a second binary on disk; cached_snapshot should still serve the cached scan.
+        write_fake_bin(&dir_b, "claude", "2.2.0 (Claude Code)");
+        let cached = registry.cached_snapshot().unwrap();
+        assert_eq!(cached.scanned_at, first.scanned_at);
+        let cached_claudes: Vec<_> = cached
+            .installs
+            .iter()
+            .filter(|i| i.category == "claude-code")
+            .collect();
+        assert_eq!(cached_claudes.len(), 1);
+
+        // Manual entry added to config.toml appears immediately in cached_snapshot without rescan.
+        let wrapper = write_fake_bin(&root.join("custom"), "my-claude", "2.9.0-custom");
+        let saved = registry
+            .save_manual(
+                ManualSoftware {
+                    id: String::new(),
+                    category: "claude-code".into(),
+                    label: "Custom Claude".into(),
+                    path: wrapper.display().to_string(),
+                    ..ManualSoftware::default()
+                },
+                None,
+                true,
+            )
+            .unwrap();
+        let after_save = registry.cached_snapshot().unwrap();
+        assert_eq!(after_save.scanned_at, first.scanned_at);
+        let manual = after_save
+            .installs
+            .iter()
+            .find(|i| i.id == saved.id)
+            .expect("manual entry present in cached snapshot");
+        assert!(manual.is_default);
+        assert_eq!(manual.version.as_deref(), Some("2.9.0-custom"));
+
+        // Explicit snapshot() rescans the machine and picks up dir_b/claude too.
+        let rescanned = registry.snapshot().unwrap();
+        let rescanned_claudes: Vec<_> = rescanned
+            .installs
+            .iter()
+            .filter(|i| i.category == "claude-code")
+            .collect();
+        assert_eq!(rescanned_claudes.len(), 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -64,7 +64,14 @@ import {
 } from "../../lib/llm-backends";
 import { loadSecrets, secretNameProblem, secretsKey, type SecretsState } from "../../lib/secrets";
 import { settingsRequest } from "../../lib/settings-api";
-import { loadSoftware, newSoftwareHref, softwareHref, softwareKey } from "../../lib/software";
+import {
+  SOFTWARE_STALE_TIME_MS,
+  loadSoftware,
+  newSoftwareHref,
+  readCachedSoftware,
+  softwareHref,
+  softwareKey,
+} from "../../lib/software";
 
 function Section({
   title,
@@ -372,7 +379,9 @@ export function LlmBackendEditor({
   const softwareQuery = useQuery({
     queryKey: softwareKey(source),
     queryFn: loadSoftware(source),
-    staleTime: 30_000,
+    initialData: () => readCachedSoftware(source),
+    initialDataUpdatedAt: 0,
+    staleTime: SOFTWARE_STALE_TIME_MS,
     retry: false,
   });
   const globalSecrets = (secretsQuery.data?.secrets ?? []).filter((item) => !item.project);

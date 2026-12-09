@@ -21,12 +21,16 @@ import { settingsRequest } from "../../lib/settings-api";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
   SOFTWARE_GROUPS,
+  SOFTWARE_STALE_TIME_MS,
+  formatScannedAt,
   groupCategories,
   loadSoftware,
   newSoftwareHref,
+  readCachedSoftware,
   softwareHref,
   softwareKey,
   sourceDisplayLabel,
+  writeCachedSoftware,
   type CategoryWithInstalls,
   type SaveSoftware,
   type SoftwareFilter,
@@ -36,6 +40,7 @@ import {
 } from "../../lib/software";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { SoftwareEditor } from "./SoftwareEditor";
+import { SoftwareIcon } from "./SoftwareIcon";
 
 const description =
   "Auto-detected CLIs and runtimes on this machine, grouped by category. Add custom builds manually and choose the default ADI uses.";
@@ -61,6 +66,7 @@ function useSoftwareActions(source?: string) {
     setNotice(null);
     try {
       const state = await settingsRequest<SoftwareState>(source, path, body);
+      writeCachedSoftware(source, state);
       await cache.cancelQueries({ queryKey: key });
       cache.setQueryData(key, state);
       return state;
@@ -314,25 +320,32 @@ function CategoryCard({
       className="gap-0 overflow-hidden p-0 shadow-none"
     >
       <div className="bg-muted/30 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b px-4 py-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            <h5 className="text-sm font-medium">{category.name}</h5>
-            <code className="text-muted-foreground font-mono text-xs">{category.slug}</code>
-            {availableCount > 0 ? (
-              <Badge variant="success" data-slot="software-category-status" data-status="installed">
-                {availableCount === 1 ? "Installed" : `Installed · ${availableCount} sources`}
-              </Badge>
-            ) : (
-              <Badge variant="muted" data-slot="software-category-status" data-status="missing">
-                Not detected
-              </Badge>
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <SoftwareIcon slug={category.slug} group={category.group} />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <h5 className="text-sm font-medium">{category.name}</h5>
+              <code className="text-muted-foreground font-mono text-xs">{category.slug}</code>
+              {availableCount > 0 ? (
+                <Badge
+                  variant="success"
+                  data-slot="software-category-status"
+                  data-status="installed"
+                >
+                  {availableCount === 1 ? "Installed" : `Installed · ${availableCount} sources`}
+                </Badge>
+              ) : (
+                <Badge variant="muted" data-slot="software-category-status" data-status="missing">
+                  Not detected
+                </Badge>
+              )}
+            </div>
+            {category.description && (
+              <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+                {category.description}
+              </p>
             )}
           </div>
-          {category.description && (
-            <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
-              {category.description}
-            </p>
-          )}
         </div>
         <Button
           asChild
@@ -416,6 +429,8 @@ function SoftwareList({
   const grouped = groupCategories(categories, installs, search, filter);
   const shownCategories = grouped.reduce((sum, g) => sum + g.items.length, 0);
   const isFiltered = !!search.trim() || filter !== "all";
+  const scannedAt = query.data?.scanned_at ?? 0;
+  const scannedLabel = formatScannedAt(scannedAt);
 
   return (
     <SettingsSection
@@ -497,11 +512,17 @@ function SoftwareList({
             <p
               role="status"
               data-slot="software-count"
+              title={
+                scannedAt > 0
+                  ? `Last scanned ${new Date(scannedAt * 1000).toLocaleString()}`
+                  : undefined
+              }
               className="text-muted-foreground text-xs sm:ml-auto"
             >
               {isFiltered
                 ? `${shownCategories} of ${categories.length} categories`
                 : `${installedCategories} of ${categories.length} installed · ${availableSources} ${availableSources === 1 ? "source" : "sources"}`}
+              {scannedLabel ? ` · Scanned ${scannedLabel}` : ""}
             </p>
           </div>
 
@@ -710,7 +731,9 @@ function SoftwareSection({ source }: { source?: string }) {
   const query = useQuery({
     queryKey: softwareKey(source),
     queryFn: loadSoftware(source),
-    staleTime: 60_000,
+    initialData: () => readCachedSoftware(source),
+    initialDataUpdatedAt: 0,
+    staleTime: SOFTWARE_STALE_TIME_MS,
     retry: false,
   });
   const actions = useSoftwareActions(source);

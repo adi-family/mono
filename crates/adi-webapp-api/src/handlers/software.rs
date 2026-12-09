@@ -16,10 +16,25 @@ use crate::types::{
 
 use super::response::{FromBody, Response, error, ok_json};
 
-/// `GET /api/software` and `POST /api/software/rescan` — scan the system and return all
-/// categories, auto-detected installations, manual entries, and resolved defaults.
+/// `GET /api/software` — return the cached system snapshot merged with live manual entries and
+/// defaults (instant when `<store>/software/cache.toml` exists), triggering a non-blocking
+/// background rescan when the cache is older than [`adi_config::software::CACHE_STALE_SECS`].
 #[must_use]
 pub fn software(config: &Config) -> Response {
+    let registry = SoftwareRegistry::with_config(config.clone());
+    match registry.cached_snapshot() {
+        Ok(snap) => {
+            registry.refresh_cache_if_stale(snap.scanned_at);
+            ok_json(&snapshot_dto(snap))
+        }
+        Err(err) => software_error(&err),
+    }
+}
+
+/// `POST /api/software/rescan` — force a fresh system scan, update the cache, and return all
+/// categories, auto-detected installations, manual entries, and resolved defaults.
+#[must_use]
+pub fn rescan_software(config: &Config) -> Response {
     let registry = SoftwareRegistry::with_config(config.clone());
     snapshot_response(&registry)
 }
@@ -55,17 +70,17 @@ pub fn save_software(config: &Config, body: &[u8]) -> Response {
     if let Err(err) = registry.save_manual(entry, custom_category, req.set_default) {
         return software_error(&err);
     }
-    snapshot_response(&registry)
+    cached_snapshot_response(&registry)
 }
 
-/// `POST /api/software/delete` — remove a manual installation by id, then return the fresh
-/// snapshot.
+/// `POST /api/software/delete` — remove a manual installation by id, then return the updated
+/// snapshot from cache + live config.
 #[must_use]
 pub fn delete_software(config: &Config, body: &[u8]) -> Response {
     let req = require!(body, SoftwareRef);
     let registry = SoftwareRegistry::with_config(config.clone());
     match registry.delete_manual(&req.id) {
-        Ok(true) => snapshot_response(&registry),
+        Ok(true) => cached_snapshot_response(&registry),
         Ok(false) => error(
             404,
             &format!("no manual installation named {}", req.id.trim()),
@@ -75,7 +90,7 @@ pub fn delete_software(config: &Config, body: &[u8]) -> Response {
 }
 
 /// `POST /api/software/default` — choose or clear the preferred installation for a category, then
-/// return the fresh snapshot.
+/// return the updated snapshot from cache + live config.
 #[must_use]
 pub fn set_software_default(config: &Config, body: &[u8]) -> Response {
     let req = require!(body, SetSoftwareDefaultRequest);
@@ -83,7 +98,7 @@ pub fn set_software_default(config: &Config, body: &[u8]) -> Response {
     if let Err(err) = registry.set_default(&req.category, req.id.as_deref()) {
         return software_error(&err);
     }
-    snapshot_response(&registry)
+    cached_snapshot_response(&registry)
 }
 
 /// `POST /api/software/probe` — check whether a path exists, is executable, and report its
@@ -98,6 +113,13 @@ pub fn probe_software(config: &Config, body: &[u8]) -> Response {
 
 fn snapshot_response(registry: &SoftwareRegistry) -> Response {
     match registry.snapshot() {
+        Ok(snap) => ok_json(&snapshot_dto(snap)),
+        Err(err) => software_error(&err),
+    }
+}
+
+fn cached_snapshot_response(registry: &SoftwareRegistry) -> Response {
+    match registry.cached_snapshot() {
         Ok(snap) => ok_json(&snapshot_dto(snap)),
         Err(err) => software_error(&err),
     }
