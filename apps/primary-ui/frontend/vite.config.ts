@@ -12,6 +12,12 @@ import { defineConfig } from "vite";
 // no host, no public port, because this process has no address of its own (see above).
 const PORT = Number(process.env.PORT ?? process.env.PORT_HTTP ?? 5173);
 
+// Optional proxy target for live React HMR against a running adi-app backend (`bun run dev:primary`).
+const DEV_API_TARGET =
+  process.env.VITE_DEV_API_TARGET ||
+  (process.env.VITE_APP_API_BASE === "/api" ? "http://app.adi" : undefined);
+const DEV_API_ORIGIN = DEV_API_TARGET ? new URL(DEV_API_TARGET).origin : undefined;
+
 // The component library next door (../packages/ui). This dashboard is its live playground, so it
 // imports the library's TypeScript SOURCE directly — no build step in the loop, edits hot-reload.
 const UI_SRC = path.resolve(import.meta.dirname, "../packages/ui/src");
@@ -62,6 +68,36 @@ export default defineConfig({
     allowedHosts: [".adi"],
     // Let Vite serve the UI library's source, which sits outside this app's root (one level up).
     fs: { allow: [path.resolve(import.meta.dirname, "..")] },
+    proxy: DEV_API_TARGET
+      ? {
+          "/api": {
+            target: DEV_API_TARGET,
+            changeOrigin: true,
+            ws: true,
+            configure(proxy) {
+              if (!DEV_API_ORIGIN) return;
+              const rewriteOrigin = (proxyReq: {
+                getHeader(name: string): unknown;
+                setHeader(name: string, value: string): void;
+              }) => {
+                if (proxyReq.getHeader("origin")) {
+                  proxyReq.setHeader("origin", DEV_API_ORIGIN);
+                }
+              };
+              proxy.on("proxyReq", rewriteOrigin);
+              proxy.on("proxyReqWs", rewriteOrigin);
+            },
+          },
+          "/assets/mark.svg": {
+            target: DEV_API_TARGET,
+            changeOrigin: true,
+          },
+          "/manifest.webmanifest": {
+            target: DEV_API_TARGET,
+            changeOrigin: true,
+          },
+        }
+      : undefined,
     hmr: {
       // Deliberately no `port` / `clientPort`: Vite's injected client falls back to
       // `location.port` (and `location.hostname`) whenever neither is set, so the HMR
