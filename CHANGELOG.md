@@ -20,6 +20,17 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.53.0 — 2026-12-09
+
+### Added
+
+- **Freeform desktop mode on the Home page**: arrange apps freely on the desktop canvas with iOS-style folders, a floating dock, right-click context menus, custom URL icons, and a **Home** desktop settings section in Settings.
+- **Real image icons for dashboards**: dashboards can now use image icons across the local API, mesh sync, and web UIs, including marketplace-installed apps.
+
+### Fixed
+
+- Removed noisy inline error notices from the Home page.
+
 ## 1.52.1 — 2026-12-02
 
 ### Fixed
