@@ -30,6 +30,7 @@ export type HomeApp = {
   href: string | null;
   icon: LucideIcon | null;
   iconUrl: string | null;
+  fallbackIconUrl?: string | null;
   notice?: string;
 };
 

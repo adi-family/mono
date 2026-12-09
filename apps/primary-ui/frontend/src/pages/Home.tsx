@@ -9,13 +9,11 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
+  EyeOff,
   Folder,
-  FolderPlus,
-  LayoutDashboard,
-  LayoutGrid,
+  Globe,
   MessageSquare,
   Plus,
-  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -26,6 +24,7 @@ import { Link } from "react-router-dom";
 
 import { Button, Card, cn } from "@design-system/ui";
 
+import { FreeformContextMenu, type FreeformContextTarget } from "../components/FreeformContextMenu";
 import { useChatComposer } from "../lib/app-chat-composer";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { hasSource } from "../lib/app-chat-sources";
@@ -40,28 +39,51 @@ import {
 } from "../lib/home-apps";
 import {
   addAppToFolder,
+  applyFreeformOrder,
   canvasHeightFor,
   CELL_HEIGHT,
   CELL_WIDTH,
   cellToPixel,
   columnsForWidth,
+  createCustomShortcut,
   createFolder,
+  deleteCustomShortcut,
   deleteFolder,
   folderIdFromKey,
   folderItemKey,
+  gridOffsetX,
+  hideAppKey,
   isFolderItemKey,
   moveAppToCell,
   pixelToCell,
+  readBackgroundImage,
+  readCustomNames,
+  readCustomShortcuts,
   readFreeformFolders,
+  readFreeformOrder,
   readFreeformPositions,
+  readHiddenApps,
   readHomeMode,
   removeAppFromFolder,
   renameFolder,
   resolvePositions,
+  resolveShortcutIconUrls,
+  setCustomAppName,
   shiftItemsForTarget,
+  shortcutIdFromKey,
+  shortcutItemKey,
+  unhideAppKey,
+  updateCustomShortcut,
+  writeBackgroundImage,
+  writeCustomNames,
+  writeCustomShortcuts,
   writeFreeformFolders,
+  writeFreeformOrder,
   writeFreeformPositions,
-  writeHomeMode,
+  writeHiddenApps,
+  type CustomAppNames,
+  type CustomShortcut,
+  type CustomShortcutIconMode,
   type FreeformPositions,
   type GridCell,
   type HomeFolder,
@@ -79,29 +101,33 @@ function AppTileIcon({
   name,
   icon: Icon,
   iconUrl,
+  fallbackIconUrl,
   compact,
 }: {
   name: string;
   icon: LucideIcon | null;
   iconUrl: string | null;
+  fallbackIconUrl?: string | null;
   compact?: boolean;
 }) {
-  const [failed, setFailed] = useState(false);
+  const [stage, setStage] = useState<0 | 1 | 2>(0);
   useEffect(() => {
-    setFailed(false);
-  }, [iconUrl]);
+    setStage(0);
+  }, [iconUrl, fallbackIconUrl]);
 
-  if (iconUrl && !failed) {
+  const activeUrl = stage === 0 ? iconUrl : stage === 1 ? (fallbackIconUrl ?? null) : null;
+
+  if (activeUrl) {
     return (
       <img
-        src={iconUrl}
+        src={activeUrl}
         alt=""
         draggable={false}
         data-slot="home-app-icon"
         className={cn("size-full object-contain", compact ? "rounded-md" : "rounded-2xl")}
         decoding="async"
         referrerPolicy="no-referrer"
-        onError={() => setFailed(true)}
+        onError={() => setStage((current) => (current === 0 && fallbackIconUrl ? 1 : 2))}
       />
     );
   }
@@ -127,22 +153,30 @@ function AppTile({
   dragging,
   folderPreparing,
   folderMergeTarget,
+  hidden,
+  overBackground,
   onClickCapture,
+  onContextMenu,
 }: {
   app: HomeApp;
   freeform?: boolean;
   dragging?: boolean;
   folderPreparing?: boolean;
   folderMergeTarget?: boolean;
+  hidden?: boolean;
+  overBackground?: boolean;
   onClickCapture?: (event: React.MouseEvent) => void;
+  onContextMenu?: (event: React.MouseEvent) => void;
 }) {
-  const { name, description, source, href, notice, icon, iconUrl } = app;
+  const { name, description, source, href, notice, icon, iconUrl, fallbackIconUrl } = app;
   const label = `${name} · ${source || "This machine"}${notice ? ` · ${notice}` : ""}`;
   const content = (
     <Card
       className={cn(
         "group-hover:bg-muted/50 group-focus-visible:bg-muted/50 relative h-full items-center justify-center gap-1.5 rounded-xl border-transparent bg-transparent px-2 py-2 text-center shadow-none transition-all",
         freeform && "select-none",
+        hidden && "opacity-50",
+        overBackground && "group-hover:bg-background/45 group-focus-visible:bg-background/45",
         dragging &&
           "bg-background/95 border-border/80 shadow-xl ring-1 ring-ring/30 backdrop-blur-sm",
         folderPreparing && !folderMergeTarget && "bg-muted/50 ring-ring/40 ring-1",
@@ -157,13 +191,22 @@ function AppTile({
           New folder
         </span>
       )}
+      {hidden && (
+        <span
+          data-slot="home-app-hidden-badge"
+          className="bg-muted text-muted-foreground border-border pointer-events-none absolute top-1 right-1 z-20 rounded-full border px-1.5 py-0.2 text-[9px] font-medium"
+        >
+          Hidden
+        </span>
+      )}
       <span
         className={cn(
           "bg-muted relative flex size-14 shrink-0 items-center justify-center rounded-2xl transition-transform",
+          overBackground && "bg-background/85 shadow-sm backdrop-blur-xs",
           folderMergeTarget && "ring-ring/60 scale-95 ring-2 ring-offset-2 ring-offset-background",
         )}
       >
-        <AppTileIcon name={name} icon={icon} iconUrl={iconUrl} />
+        <AppTileIcon name={name} icon={icon} iconUrl={iconUrl} fallbackIconUrl={fallbackIconUrl} />
         {href && (
           <ArrowUpRight
             className="text-muted-foreground absolute -top-1 -right-1 size-3.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
@@ -172,7 +215,15 @@ function AppTile({
         )}
       </span>
       <div className="w-full min-w-0">
-        <h4 className="truncate text-xs leading-4 font-normal">{name}</h4>
+        <h4
+          className={cn(
+            "truncate text-xs leading-4 font-normal",
+            overBackground &&
+              "bg-background/75 mx-auto w-fit max-w-full rounded px-1.5 py-0.5 backdrop-blur-xs",
+          )}
+        >
+          {name}
+        </h4>
         {notice && (
           <p className="text-muted-foreground mt-0.5 truncate text-[11px] leading-4">{notice}</p>
         )}
@@ -189,6 +240,7 @@ function AppTile({
     className,
     draggable: freeform ? false : undefined,
     onClickCapture,
+    onContextMenu,
   };
 
   if (!href) {
@@ -217,15 +269,19 @@ function FolderTile({
   apps,
   dragging,
   dropTarget,
+  overBackground,
   onOpen,
   onClickCapture,
+  onContextMenu,
 }: {
   folder: HomeFolder;
   apps: HomeApp[];
   dragging?: boolean;
   dropTarget?: boolean;
+  overBackground?: boolean;
   onOpen: () => void;
   onClickCapture?: (event: React.MouseEvent) => void;
+  onContextMenu?: (event: React.MouseEvent) => void;
 }) {
   const previewApps = apps.slice(0, 4);
   const countLabel =
@@ -241,6 +297,7 @@ function FolderTile({
       draggable={false}
       onClick={onOpen}
       onClickCapture={onClickCapture}
+      onContextMenu={onContextMenu}
       className={cn(
         "group focus-visible:ring-ring block h-full w-full rounded-xl text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background",
         dragging ? "cursor-grabbing" : "cursor-grab",
@@ -249,12 +306,18 @@ function FolderTile({
       <Card
         className={cn(
           "group-hover:bg-muted/50 group-focus-visible:bg-muted/50 h-full items-center justify-center gap-1.5 rounded-xl border-transparent bg-transparent px-2 py-2 text-center shadow-none transition-all select-none",
+          overBackground && "group-hover:bg-background/45 group-focus-visible:bg-background/45",
           dragging &&
             "bg-background/95 border-border/80 shadow-xl ring-1 ring-ring/30 backdrop-blur-sm",
           dropTarget && "bg-muted/70 ring-ring scale-105 ring-2",
         )}
       >
-        <span className="bg-muted/80 border-border/60 relative flex size-14 shrink-0 items-center justify-center rounded-2xl border p-1.5">
+        <span
+          className={cn(
+            "bg-muted/80 border-border/60 relative flex size-14 shrink-0 items-center justify-center rounded-2xl border p-1.5",
+            overBackground && "bg-background/85 shadow-sm backdrop-blur-xs",
+          )}
+        >
           {previewApps.length > 0 ? (
             <span className="grid size-full grid-cols-2 grid-rows-2 gap-1">
               {previewApps.map((app) => (
@@ -262,7 +325,13 @@ function FolderTile({
                   key={app.key}
                   className="bg-background/90 flex items-center justify-center overflow-hidden rounded-md"
                 >
-                  <AppTileIcon name={app.name} icon={app.icon} iconUrl={app.iconUrl} compact />
+                  <AppTileIcon
+                    name={app.name}
+                    icon={app.icon}
+                    iconUrl={app.iconUrl}
+                    fallbackIconUrl={app.fallbackIconUrl}
+                    compact
+                  />
                 </span>
               ))}
             </span>
@@ -271,7 +340,15 @@ function FolderTile({
           )}
         </span>
         <div className="w-full min-w-0">
-          <h4 className="truncate text-xs leading-4 font-normal">{folder.name}</h4>
+          <h4
+            className={cn(
+              "truncate text-xs leading-4 font-normal",
+              overBackground &&
+                "bg-background/75 mx-auto w-fit max-w-full rounded px-1.5 py-0.5 backdrop-blur-xs",
+            )}
+          >
+            {folder.name}
+          </h4>
         </div>
       </Card>
     </button>
@@ -301,11 +378,22 @@ const CENTER_ZONE_RATIO = 0.58;
 export function Home() {
   const { newConversation, sources } = useChatSelection();
   const { setPendingDraft } = useChatComposer();
-  const [mode, setMode] = useState<HomeMode>(() => readHomeMode());
+  const [mode] = useState<HomeMode>(() => readHomeMode());
   const [savedPositions, setSavedPositions] = useState<FreeformPositions>(() =>
     readFreeformPositions(),
   );
+  const [savedOrder, setSavedOrder] = useState<string[]>(() => readFreeformOrder());
   const [folders, setFolders] = useState<HomeFolder[]>(() => readFreeformFolders());
+  const [customShortcuts, setCustomShortcuts] = useState<CustomShortcut[]>(() =>
+    readCustomShortcuts(),
+  );
+  const [customNames, setCustomNames] = useState<CustomAppNames>(() => readCustomNames());
+  const [hiddenApps, setHiddenApps] = useState<string[]>(() => readHiddenApps());
+  const [backgroundImage, setBackgroundImage] = useState<string | null>(() =>
+    readBackgroundImage(),
+  );
+  const [showHidden, setShowHidden] = useState(false);
+  const [contextMenu, setContextMenu] = useState<FreeformContextTarget | null>(null);
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
   const [justCreatedFolderId, setJustCreatedFolderId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -345,11 +433,44 @@ export function Home() {
   // The topbar machine selector decides whose apps are listed, exactly as it does for the chats.
   const remote = sources.nodes.length > 0;
   const shown = machines.filter((item) => hasSource(sources, item.id));
-  const shownApps = shown.flatMap((item) => item.apps);
+  const shortcutApps = useMemo<HomeApp[]>(
+    () =>
+      customShortcuts.map((shortcut) => {
+        const icons = resolveShortcutIconUrls(shortcut);
+        return {
+          id: shortcut.id,
+          key: shortcutItemKey(shortcut.id),
+          name: shortcut.name,
+          description: shortcut.url,
+          source: "",
+          href: shortcut.url,
+          icon: Globe,
+          iconUrl: icons.primary,
+          fallbackIconUrl: icons.fallback,
+        };
+      }),
+    [customShortcuts],
+  );
+  const shortcutsById = useMemo(
+    () => new Map(customShortcuts.map((item) => [item.id, item])),
+    [customShortcuts],
+  );
+  const rawShownApps = [...shown.flatMap((item) => item.apps), ...shortcutApps];
+  const originalNamesByKey = useMemo(
+    () => new Map(rawShownApps.map((item) => [item.key, item.name])),
+    [rawShownApps],
+  );
+  const shownApps = useMemo(
+    () =>
+      rawShownApps.map((item) =>
+        customNames[item.key] ? { ...item, name: customNames[item.key] } : item,
+      ),
+    [rawShownApps, customNames],
+  );
   const search = mode === "strict" ? query.trim().toLowerCase() : "";
   const apps = search
     ? shownApps.filter((app) =>
-        `${app.name} ${app.description} ${app.source || "This machine"}`
+        `${app.name} ${originalNamesByKey.get(app.key) ?? ""} ${app.description} ${app.source || "This machine"}`
           .toLowerCase()
           .includes(search),
       )
@@ -393,15 +514,15 @@ export function Home() {
     return () => observer.disconnect();
   }, [mode]);
 
-  // Close the folder modal on Escape.
+  // Close the folder modal on Escape (unless a context menu is open on top of it).
   useEffect(() => {
-    if (!openFolderId) return;
+    if (!openFolderId || contextMenu) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpenFolderId(null);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openFolderId]);
+  }, [openFolderId, contextMenu]);
 
   // Focus & select the folder name input right after creating a new folder.
   useEffect(() => {
@@ -413,55 +534,243 @@ export function Home() {
   }, [openFolderId, justCreatedFolderId]);
 
   const appsByKey = useMemo(() => new Map(shownApps.map((item) => [item.key, item])), [shownApps]);
+  const hiddenSet = useMemo(() => new Set(hiddenApps), [hiddenApps]);
+  const hiddenCount = useMemo(
+    () => shownApps.filter((item) => hiddenSet.has(item.key)).length,
+    [shownApps, hiddenSet],
+  );
   const folderedAppKeys = useMemo(
     () => new Set(folders.flatMap((folder) => folder.appKeys)),
     [folders],
   );
   const desktopApps = useMemo(
-    () => shownApps.filter((item) => !folderedAppKeys.has(item.key)),
-    [shownApps, folderedAppKeys],
+    () =>
+      shownApps.filter(
+        (item) => !folderedAppKeys.has(item.key) && (showHidden || !hiddenSet.has(item.key)),
+      ),
+    [shownApps, folderedAppKeys, showHidden, hiddenSet],
   );
   const freeformItemKeys = useMemo(
-    () => [
-      ...folders.map((folder) => folderItemKey(folder.id)),
-      ...desktopApps.map((item) => item.key),
-    ],
-    [folders, desktopApps],
+    () =>
+      applyFreeformOrder(
+        [
+          ...folders.map((folder) => folderItemKey(folder.id)),
+          ...desktopApps.map((item) => item.key),
+        ],
+        savedOrder,
+      ),
+    [folders, desktopApps, savedOrder],
   );
 
   const columns = useMemo(() => columnsForWidth(canvasWidth), [canvasWidth]);
+  const offsetX = useMemo(() => gridOffsetX(canvasWidth, columns), [canvasWidth, columns]);
   const resolvedPositions = useMemo(
     () => resolvePositions(freeformItemKeys, savedPositions, columns),
     [freeformItemKeys, savedPositions, columns],
   );
-  const freeformHeight = useMemo(() => canvasHeightFor(resolvedPositions, 4), [resolvedPositions]);
-  const hasCustomLayout = Object.keys(savedPositions).length > 0;
+  const displayPositions = drag?.moved ? drag.previewPositions : resolvedPositions;
+  const freeformHeight = useMemo(() => canvasHeightFor(displayPositions, 1), [displayPositions]);
+  const hasCustomLayout = Object.keys(savedPositions).length > 0 || savedOrder.length > 0;
+  const hasBackgroundImage = mode === "freeform" && Boolean(backgroundImage);
   const openFolder = openFolderId ? (folders.find((f) => f.id === openFolderId) ?? null) : null;
   const openFolderApps = openFolder
     ? openFolder.appKeys.flatMap((key) => {
+        if (!showHidden && hiddenSet.has(key)) return [];
         const match = appsByKey.get(key);
         return match ? [match] : [];
       })
     : [];
 
-  function changeMode(next: HomeMode) {
-    setMode(next);
-    writeHomeMode(next);
-    setDrag(null);
-    setOpenFolderId(null);
-  }
-
   function resetLayout() {
     setSavedPositions({});
     writeFreeformPositions({});
+    setSavedOrder([]);
+    writeFreeformOrder([]);
   }
 
-  function handleCreateFolder() {
+  function handleSetCustomName(appKey: string, customName: string, originalName: string) {
+    setCustomNames((current) => {
+      const next = setCustomAppName(current, appKey, customName, originalName);
+      writeCustomNames(next);
+      return next;
+    });
+  }
+
+  function handleToggleHidden(appKey: string, hide: boolean) {
+    setHiddenApps((current) => {
+      const next = hide ? hideAppKey(current, appKey) : unhideAppKey(current, appKey);
+      writeHiddenApps(next);
+      if (next.length === 0) setShowHidden(false);
+      return next;
+    });
+  }
+
+  function handleUnhideAll() {
+    setHiddenApps([]);
+    writeHiddenApps([]);
+    setShowHidden(false);
+  }
+
+  function handleSetBackgroundImage(imageUrl: string | null) {
+    const result = writeBackgroundImage(imageUrl);
+    if (result.ok) {
+      setBackgroundImage(imageUrl ? readBackgroundImage() : null);
+    }
+    return result;
+  }
+
+  function handleCreateFolderAt(cell: GridCell) {
     const { folders: next, folder } = createFolder(folders);
     setFolders(next);
     writeFreeformFolders(next);
+    const key = folderItemKey(folder.id);
+    setSavedPositions((current) => {
+      const occupied = Object.values(resolvedPositions).some(
+        (pos) => pos.col === cell.col && pos.row === cell.row,
+      );
+      const updated = occupied ? { ...current } : { ...current, [key]: cell };
+      writeFreeformPositions(updated);
+      return updated;
+    });
     setJustCreatedFolderId(folder.id);
     setOpenFolderId(folder.id);
+  }
+
+  function openBackgroundContextMenu(event: React.MouseEvent) {
+    if (mode !== "freeform") return;
+    event.preventDefault();
+    let cell: GridCell = { col: 0, row: 0 };
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (rect) {
+      cell = pixelToCell(
+        event.clientX - rect.left - CELL_WIDTH / 2,
+        event.clientY - rect.top - CELL_HEIGHT / 2,
+        columns,
+        offsetX,
+      );
+    }
+    setContextMenu({
+      kind: "background",
+      cell,
+      x: event.clientX,
+      y: event.clientY,
+    });
+  }
+
+  function handleCreateShortcutAt(
+    cell: GridCell,
+    input: {
+      url: string;
+      name: string;
+      iconMode: CustomShortcutIconMode;
+      customIconUrl: string | null;
+    },
+  ): { ok: boolean; error?: string } {
+    const created = createCustomShortcut(customShortcuts, input);
+    if ("error" in created) return { ok: false, error: created.error };
+    const persisted = writeCustomShortcuts(created.shortcuts);
+    if (!persisted.ok) return persisted;
+    setCustomShortcuts(created.shortcuts);
+    const key = shortcutItemKey(created.shortcut.id);
+    setSavedPositions((current) => {
+      const occupied = Object.values(resolvedPositions).some(
+        (pos) => pos.col === cell.col && pos.row === cell.row,
+      );
+      if (occupied) return current;
+      const updated = { ...current, [key]: cell };
+      writeFreeformPositions(updated);
+      return updated;
+    });
+    return { ok: true };
+  }
+
+  function handleUpdateShortcut(
+    shortcutId: string,
+    input: {
+      url: string;
+      name: string;
+      iconMode: CustomShortcutIconMode;
+      customIconUrl: string | null;
+    },
+  ): { ok: boolean; error?: string } {
+    const updated = updateCustomShortcut(customShortcuts, shortcutId, input);
+    if ("error" in updated) return { ok: false, error: updated.error };
+    const persisted = writeCustomShortcuts(updated.shortcuts);
+    if (!persisted.ok) return persisted;
+    setCustomShortcuts(updated.shortcuts);
+    return { ok: true };
+  }
+
+  function handleDeleteShortcut(shortcutId: string) {
+    const next = deleteCustomShortcut(customShortcuts, shortcutId);
+    writeCustomShortcuts(next);
+    setCustomShortcuts(next);
+    const key = shortcutItemKey(shortcutId);
+    setFolders((current) => {
+      const cleaned = current.map((folder) =>
+        folder.appKeys.includes(key)
+          ? { ...folder, appKeys: folder.appKeys.filter((k) => k !== key) }
+          : folder,
+      );
+      writeFreeformFolders(cleaned);
+      return cleaned;
+    });
+    setSavedPositions((current) => {
+      if (!Object.hasOwn(current, key)) return current;
+      const copy = { ...current };
+      delete copy[key];
+      writeFreeformPositions(copy);
+      return copy;
+    });
+    setSavedOrder((current) => {
+      if (!current.includes(key)) return current;
+      const filtered = current.filter((k) => k !== key);
+      writeFreeformOrder(filtered);
+      return filtered;
+    });
+    setCustomNames((current) => {
+      if (!Object.hasOwn(current, key)) return current;
+      const copy = { ...current };
+      delete copy[key];
+      writeCustomNames(copy);
+      return copy;
+    });
+    setHiddenApps((current) => {
+      if (!current.includes(key)) return current;
+      const filtered = current.filter((k) => k !== key);
+      writeHiddenApps(filtered);
+      return filtered;
+    });
+  }
+
+  function openAppContextMenu(event: React.MouseEvent, app: HomeApp, folderId?: string) {
+    if (mode !== "freeform") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const shortcutId = shortcutIdFromKey(app.key);
+    setContextMenu({
+      kind: "app",
+      app,
+      originalName: originalNamesByKey.get(app.key) ?? app.name,
+      customName: customNames[app.key],
+      hidden: hiddenSet.has(app.key),
+      folderId,
+      shortcut: shortcutId ? shortcutsById.get(shortcutId) : undefined,
+      x: event.clientX,
+      y: event.clientY,
+    });
+  }
+
+  function openFolderContextMenu(event: React.MouseEvent, folder: HomeFolder) {
+    if (mode !== "freeform") return;
+    event.preventDefault();
+    event.stopPropagation();
+    setContextMenu({
+      kind: "folder",
+      folder,
+      x: event.clientX,
+      y: event.clientY,
+    });
   }
 
   function handleRenameFolder(folderId: string, name: string) {
@@ -541,9 +850,10 @@ export function Home() {
 
   function beginDrag(event: ReactPointerEvent<HTMLLIElement>, itemKey: string) {
     if (mode !== "freeform" || event.button !== 0) return;
+    setContextMenu(null);
     const cell = resolvedPositions[itemKey];
     if (!cell) return;
-    const { x, y } = cellToPixel(cell);
+    const { x, y } = cellToPixel(cell, offsetX);
     const startClientX = event.clientX;
     const startClientY = event.clientY;
     const draggingFolder = isFolderItemKey(itemKey);
@@ -571,8 +881,8 @@ export function Home() {
 
       const dragX = x + dx;
       const dragY = y + dy;
-      latestTarget = pixelToCell(dragX, dragY, columns);
-      const targetPixel = cellToPixel(latestTarget);
+      latestTarget = pixelToCell(dragX, dragY, columns, offsetX);
+      const targetPixel = cellToPixel(latestTarget, offsetX);
       const relX = Math.abs(dragX - targetPixel.x) / (CELL_WIDTH / 2);
       const relY = Math.abs(dragY - targetPixel.y) / (CELL_HEIGHT / 2);
       const inCenterZone = relX <= CENTER_ZONE_RATIO && relY <= CENTER_ZONE_RATIO;
@@ -674,76 +984,6 @@ export function Home() {
     window.addEventListener("pointercancel", handleCancel);
   }
 
-  const modeSwitcher = (
-    <div className="flex items-center gap-1.5">
-      {mode === "freeform" && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          data-slot="home-new-folder"
-          className="text-muted-foreground hover:text-foreground h-8 gap-1.5 px-2.5 text-xs"
-          onClick={handleCreateFolder}
-          title="Create a new folder"
-        >
-          <FolderPlus className="size-3.5" aria-hidden="true" />
-          <span>New folder</span>
-        </Button>
-      )}
-      {mode === "freeform" && hasCustomLayout && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          data-slot="home-reset-layout"
-          className="text-muted-foreground hover:text-foreground h-8 gap-1.5 px-2.5 text-xs"
-          onClick={resetLayout}
-          title="Reset desktop icon positions"
-        >
-          <RotateCcw className="size-3.5" aria-hidden="true" />
-          <span className="hidden sm:inline">Reset layout</span>
-        </Button>
-      )}
-      <div
-        role="group"
-        aria-label="Workspace mode"
-        data-slot="home-mode-switch"
-        className="bg-muted/70 border-border/60 inline-flex items-center rounded-lg border p-0.5"
-      >
-        <button
-          type="button"
-          data-slot="home-mode-freeform"
-          aria-pressed={mode === "freeform"}
-          onClick={() => changeMode("freeform")}
-          className={cn(
-            "focus-visible:ring-ring inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2",
-            mode === "freeform"
-              ? "bg-background text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <LayoutDashboard className="size-3.5" aria-hidden="true" />
-          Freeform
-        </button>
-        <button
-          type="button"
-          data-slot="home-mode-strict"
-          aria-pressed={mode === "strict"}
-          onClick={() => changeMode("strict")}
-          className={cn(
-            "focus-visible:ring-ring inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2",
-            mode === "strict"
-              ? "bg-background text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <LayoutGrid className="size-3.5" aria-hidden="true" />
-          Strict
-        </button>
-      </div>
-    </div>
-  );
-
   const errorNotices = (localError || fleetError) && (
     <div className="mb-3 space-y-2 text-xs leading-5">
       {localError && (
@@ -801,90 +1041,116 @@ export function Home() {
     </p>
   );
 
-  const displayPositions = drag?.moved ? drag.previewPositions : resolvedPositions;
   const shouldAnimateTile = Boolean(drag?.moved || animateDrop);
   const dropPreview =
-    drag?.moved && !drag.hoverFolderId && !drag.dwellAppKey ? cellToPixel(drag.targetCell) : null;
+    drag?.moved && !drag.hoverFolderId && !drag.dwellAppKey
+      ? cellToPixel(drag.targetCell, offsetX)
+      : null;
 
   return (
     <main
       aria-label="Home"
       data-home-mode={mode}
-      className="relative mx-auto flex w-full min-w-0 max-w-7xl flex-1 flex-col py-3 sm:px-4 sm:py-6 lg:px-6 lg:py-8"
+      onContextMenu={mode === "freeform" ? openBackgroundContextMenu : undefined}
+      className={cn(
+        "relative mx-auto flex w-full min-w-0 max-w-7xl flex-1 flex-col py-3 sm:px-4 sm:py-6 lg:px-6 lg:py-8",
+        hasBackgroundImage && "overflow-hidden rounded-2xl px-3",
+      )}
     >
+      {hasBackgroundImage && backgroundImage && (
+        <div
+          aria-hidden="true"
+          data-slot="home-freeform-background"
+          className="pointer-events-none absolute inset-0 z-0 bg-cover bg-center bg-no-repeat"
+          style={{ backgroundImage: `url(${JSON.stringify(backgroundImage)})` }}
+        >
+          <div className="bg-background/30 dark:bg-background/45 absolute inset-0" />
+        </div>
+      )}
       {mode === "strict" ? (
-        <>
-          <header className="flex flex-wrap items-center justify-between gap-5">
-            <div>
-              <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">Your workspace</h2>
-              <p className="text-muted-foreground mt-2 text-sm">Open an app or start a new chat.</p>
+        <section aria-labelledby="home-apps-title" className="flex-1">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <h3 id="home-apps-title" className="text-sm font-semibold">
+                All apps
+              </h3>
+              <span
+                data-slot="home-app-count"
+                className="bg-muted text-muted-foreground rounded-md px-1.5 py-0.5 text-[11px] tabular-nums"
+              >
+                {shownApps.length}
+              </span>
             </div>
-            {modeSwitcher}
-          </header>
-
-          <section aria-labelledby="home-apps-title" className="mt-10 flex-1 sm:mt-12">
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-2.5">
-                <h3 id="home-apps-title" className="text-sm font-semibold">
-                  All apps
-                </h3>
-                <span
-                  data-slot="home-app-count"
-                  className="bg-muted text-muted-foreground rounded-md px-1.5 py-0.5 text-[11px] tabular-nums"
+            <div className="relative w-full sm:w-60">
+              <Search
+                className="text-muted-foreground pointer-events-none absolute top-2.5 left-3 size-4"
+                aria-hidden="true"
+              />
+              <input
+                ref={searchRef}
+                type="search"
+                aria-label="Search apps"
+                placeholder="Search apps…"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                className="border-input placeholder:text-muted-foreground focus-visible:ring-ring h-9 w-full rounded-lg border bg-transparent pr-9 pl-9 text-sm outline-none focus-visible:ring-2 [&::-webkit-search-cancel-button]:appearance-none"
+              />
+              {query && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="absolute top-1 right-1 size-7"
+                  aria-label="Clear app search"
+                  onClick={() => {
+                    setQuery("");
+                    searchRef.current?.focus();
+                  }}
                 >
-                  {shownApps.length}
-                </span>
-              </div>
-              <div className="relative w-full sm:w-60">
-                <Search
-                  className="text-muted-foreground pointer-events-none absolute top-2.5 left-3 size-4"
-                  aria-hidden="true"
-                />
-                <input
-                  ref={searchRef}
-                  type="search"
-                  aria-label="Search apps"
-                  placeholder="Search apps…"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  className="border-input placeholder:text-muted-foreground focus-visible:ring-ring h-9 w-full rounded-lg border bg-transparent pr-9 pl-9 text-sm outline-none focus-visible:ring-2 [&::-webkit-search-cancel-button]:appearance-none"
-                />
-                {query && (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="absolute top-1 right-1 size-7"
-                    aria-label="Clear app search"
-                    onClick={() => {
-                      setQuery("");
-                      searchRef.current?.focus();
-                    }}
-                  >
-                    <X className="size-3.5" aria-hidden="true" />
-                  </Button>
-                )}
-              </div>
+                  <X className="size-3.5" aria-hidden="true" />
+                </Button>
+              )}
             </div>
+          </div>
 
-            {errorNotices}
+          {errorNotices}
 
-            <ul
-              aria-label="Applications"
-              aria-busy={loading}
-              className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-2 sm:gap-3"
-            >
-              {apps.map((app) => (
-                <li key={app.key} data-source={app.source} className="min-w-0">
-                  <AppTile app={app} />
-                </li>
-              ))}
-            </ul>
-            {statusNotice}
-          </section>
-        </>
+          <ul
+            aria-label="Applications"
+            aria-busy={loading}
+            className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-2 sm:gap-3"
+          >
+            {apps.map((app) => (
+              <li key={app.key} data-source={app.source} className="min-w-0">
+                <AppTile app={app} />
+              </li>
+            ))}
+          </ul>
+          {statusNotice}
+        </section>
       ) : (
-        <section aria-label="Desktop workspace" className="flex flex-1 flex-col">
-          <div className="mb-2 flex items-center justify-end">{modeSwitcher}</div>
+        <section aria-label="Desktop workspace" className="relative z-10 flex flex-1 flex-col">
+          {showHidden && hiddenCount > 0 && (
+            <div
+              className="mb-2 flex items-center justify-end"
+              onContextMenu={(event) => event.stopPropagation()}
+            >
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-slot="home-showing-hidden"
+                className={cn(
+                  "text-muted-foreground hover:text-foreground h-8 gap-1.5 px-2.5 text-xs",
+                  hasBackgroundImage && "bg-background/75 rounded-lg shadow-xs backdrop-blur-md",
+                )}
+                onClick={() => setShowHidden(false)}
+                title="Hide hidden apps again"
+              >
+                <EyeOff className="size-3.5" aria-hidden="true" />
+                <span>Showing {hiddenCount} hidden</span>
+              </Button>
+            </div>
+          )}
           {errorNotices}
           <div className="relative flex-1">
             {dropPreview && (
@@ -911,11 +1177,12 @@ export function Home() {
               {folders.map((folder) => {
                 const itemKey = folderItemKey(folder.id);
                 const cell = displayPositions[itemKey] ?? { col: 0, row: 0 };
-                const { x, y } = cellToPixel(cell);
+                const { x, y } = cellToPixel(cell, offsetX);
                 const isDragging = drag?.key === itemKey && drag.moved;
                 const left = isDragging ? drag.originX + drag.dx : x;
                 const top = isDragging ? drag.originY + drag.dy : y;
                 const folderApps = folder.appKeys.flatMap((key) => {
+                  if (!showHidden && hiddenSet.has(key)) return [];
                   const match = appsByKey.get(key);
                   return match ? [match] : [];
                 });
@@ -946,7 +1213,9 @@ export function Home() {
                       apps={folderApps}
                       dragging={isDragging}
                       dropTarget={drag?.hoverFolderId === folder.id}
+                      overBackground={hasBackgroundImage}
                       onOpen={() => setOpenFolderId(folder.id)}
+                      onContextMenu={(event) => openFolderContextMenu(event, folder)}
                       onClickCapture={(event) => {
                         if (suppressClickKeyRef.current === itemKey) {
                           event.preventDefault();
@@ -959,16 +1228,18 @@ export function Home() {
               })}
               {desktopApps.map((app) => {
                 const cell = displayPositions[app.key] ?? { col: 0, row: 0 };
-                const { x, y } = cellToPixel(cell);
+                const { x, y } = cellToPixel(cell, offsetX);
                 const isDragging = drag?.key === app.key && drag.moved;
                 const left = isDragging ? drag.originX + drag.dx : x;
                 const top = isDragging ? drag.originY + drag.dy : y;
+                const isHidden = hiddenSet.has(app.key);
                 return (
                   <li
                     key={app.key}
                     data-source={app.source}
                     data-col={cell.col}
                     data-row={cell.row}
+                    data-hidden={isHidden ? "true" : undefined}
                     data-slot="home-freeform-item"
                     onPointerDown={(event) => beginDrag(event, app.key)}
                     className={cn(
@@ -990,8 +1261,11 @@ export function Home() {
                       app={app}
                       freeform
                       dragging={isDragging}
+                      hidden={isHidden}
+                      overBackground={hasBackgroundImage}
                       folderPreparing={drag?.dwellAppKey === app.key}
                       folderMergeTarget={drag?.mergeAppKey === app.key}
+                      onContextMenu={(event) => openAppContextMenu(event, app)}
                       onClickCapture={(event) => {
                         if (suppressClickKeyRef.current === app.key) {
                           event.preventDefault();
@@ -1012,6 +1286,7 @@ export function Home() {
         <div
           data-slot="home-folder-backdrop"
           className="bg-background/60 fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+          onContextMenu={(event) => event.stopPropagation()}
           onClick={(event) => {
             if (event.target === event.currentTarget) setOpenFolderId(null);
           }}
@@ -1067,7 +1342,11 @@ export function Home() {
                 >
                   {openFolderApps.map((app) => (
                     <li key={app.key} className="group/item relative min-w-0">
-                      <AppTile app={app} />
+                      <AppTile
+                        app={app}
+                        hidden={hiddenSet.has(app.key)}
+                        onContextMenu={(event) => openAppContextMenu(event, app, openFolder.id)}
+                      />
                       <button
                         type="button"
                         data-slot="home-folder-remove-app"
@@ -1091,8 +1370,34 @@ export function Home() {
         </div>
       )}
 
+      {contextMenu && (
+        <FreeformContextMenu
+          target={contextMenu}
+          backgroundImage={backgroundImage}
+          hiddenCount={hiddenCount}
+          showHidden={showHidden}
+          hasCustomLayout={hasCustomLayout}
+          onClose={() => setContextMenu(null)}
+          onSetCustomName={handleSetCustomName}
+          onToggleHidden={handleToggleHidden}
+          onRemoveFromFolder={handleRemoveAppFromFolder}
+          onOpenFolder={(folderId) => setOpenFolderId(folderId)}
+          onRenameFolder={handleRenameFolder}
+          onDeleteFolder={handleDeleteFolder}
+          onSetBackgroundImage={handleSetBackgroundImage}
+          onCreateFolderAt={handleCreateFolderAt}
+          onCreateShortcutAt={handleCreateShortcutAt}
+          onUpdateShortcut={handleUpdateShortcut}
+          onDeleteShortcut={handleDeleteShortcut}
+          onToggleShowHidden={() => setShowHidden((current) => !current)}
+          onUnhideAll={handleUnhideAll}
+          onResetLayout={resetLayout}
+        />
+      )}
+
       <div
         data-slot="home-floating-dock"
+        onContextMenu={(event) => event.stopPropagation()}
         className="pointer-events-none sticky bottom-4 z-30 mx-auto mt-auto flex w-fit justify-center pt-6"
       >
         <div className="bg-background/90 border-border/80 pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-full border p-1.5 shadow-lg backdrop-blur-md">

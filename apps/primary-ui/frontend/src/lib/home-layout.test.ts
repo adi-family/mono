@@ -4,27 +4,64 @@ import { test } from "node:test";
 
 import {
   addAppToFolder,
+  applyFreeformOrder,
+  autoShortcutIconUrls,
+  CANVAS_PADDING,
+  canvasHeightFor,
+  CELL_GAP,
+  CELL_HEIGHT,
   cellToPixel,
   columnsForWidth,
+  createCustomShortcut,
   createFolder,
+  defaultShortcutName,
+  deleteCustomShortcut,
   deleteFolder,
   folderIdFromKey,
   folderItemKey,
+  gridOffsetX,
+  hideAppKey,
+  HOME_BG_IMAGE_KEY,
+  HOME_CUSTOM_NAMES_KEY,
+  HOME_CUSTOM_SHORTCUTS_KEY,
   HOME_FOLDERS_KEY,
+  HOME_HIDDEN_APPS_KEY,
   HOME_LAYOUT_KEY,
   HOME_MODE_KEY,
+  HOME_ORDER_KEY,
   isFolderItemKey,
+  isShortcutItemKey,
   moveAppToCell,
+  normalizeShortcutUrl,
   pixelToCell,
+  readBackgroundImage,
+  readCustomNames,
+  readCustomShortcuts,
   readFreeformFolders,
+  readFreeformOrder,
   readFreeformPositions,
+  readHiddenApps,
   readHomeMode,
   removeAppFromFolder,
   renameFolder,
+  reorderItemKeys,
   resolvePositions,
+  resolveShortcutIconUrls,
+  setCustomAppName,
   shiftItemsForTarget,
+  shortcutIdFromKey,
+  shortcutItemKey,
+  unhideAppKey,
+  updateCustomShortcut,
+  validateBackgroundImage,
+  visualItemOrder,
+  writeBackgroundImage,
+  writeCustomNames,
+  writeCustomShortcuts,
   writeFreeformFolders,
+  writeFreeformOrder,
   writeFreeformPositions,
+  writeHiddenApps,
   writeHomeMode,
 } from "./home-layout";
 
@@ -122,11 +159,20 @@ test("moves an app to an empty cell or swaps with an occupied cell", () => {
   });
 });
 
-test("round-trips pixel and cell coordinates", () => {
+test("round-trips pixel and cell coordinates with horizontal centering", () => {
   const cols = columnsForWidth(900);
   assert.ok(cols >= 4);
-  const px = cellToPixel({ col: 2, row: 3 });
-  assert.deepEqual(pixelToCell(px.x, px.y, cols), { col: 2, row: 3 });
+  const offsetX = gridOffsetX(900, cols);
+  assert.ok(offsetX >= 8);
+  const px = cellToPixel({ col: 2, row: 3 }, offsetX);
+  assert.deepEqual(pixelToCell(px.x, px.y, cols, offsetX), { col: 2, row: 3 });
+
+  // Exact content height: 1 row and 3 rows with no phantom trailing rows.
+  assert.equal(canvasHeightFor({ a: { col: 0, row: 0 } }), CANVAS_PADDING * 2 + CELL_HEIGHT);
+  assert.equal(
+    canvasHeightFor({ a: { col: 0, row: 2 } }),
+    CANVAS_PADDING * 2 + 3 * CELL_HEIGHT + 2 * CELL_GAP,
+  );
 });
 
 test("creates, renames, populates, removes from, and deletes folders with persistence", () => {
@@ -156,4 +202,144 @@ test("creates, renames, populates, removes from, and deletes folders with persis
   assert.deepEqual(folders, []);
   writeFreeformFolders(folders, storage);
   assert.equal(storage.getItem(HOME_FOLDERS_KEY), null);
+});
+
+test("reads, updates, resets, and persists custom app names", () => {
+  const storage = memoryStorage();
+  assert.deepEqual(readCustomNames(storage), {});
+  storage.setItem(HOME_CUSTOM_NAMES_KEY, "{bad");
+  assert.deepEqual(readCustomNames(storage), {});
+
+  let names = setCustomAppName({}, '["","crm"]', "  Sales CRM  ", "CRM");
+  assert.deepEqual(names, { '["","crm"]': "Sales CRM" });
+  writeCustomNames(names, storage);
+  assert.deepEqual(readCustomNames(storage), { '["","crm"]': "Sales CRM" });
+
+  // Setting back to default or empty clears the custom name.
+  names = setCustomAppName(names, '["","crm"]', "CRM", "CRM");
+  assert.deepEqual(names, {});
+  writeCustomNames(names, storage);
+  assert.equal(storage.getItem(HOME_CUSTOM_NAMES_KEY), null);
+});
+
+test("hides, unhides, and persists hidden app keys", () => {
+  const storage = memoryStorage();
+  assert.deepEqual(readHiddenApps(storage), []);
+  storage.setItem(HOME_HIDDEN_APPS_KEY, "not-an-array");
+  assert.deepEqual(readHiddenApps(storage), []);
+
+  let hidden = hideAppKey([], '["","app-a"]');
+  hidden = hideAppKey(hidden, '["","app-a"]');
+  hidden = hideAppKey(hidden, '["","app-b"]');
+  assert.deepEqual(hidden, ['["","app-a"]', '["","app-b"]']);
+  writeHiddenApps(hidden, storage);
+  assert.deepEqual(readHiddenApps(storage), ['["","app-a"]', '["","app-b"]']);
+
+  hidden = unhideAppKey(hidden, '["","app-a"]');
+  assert.deepEqual(hidden, ['["","app-b"]']);
+  hidden = unhideAppKey(hidden, '["","app-b"]');
+  writeHiddenApps(hidden, storage);
+  assert.equal(storage.getItem(HOME_HIDDEN_APPS_KEY), null);
+});
+
+test("validates and persists freeform background images", () => {
+  const storage = memoryStorage();
+  assert.equal(readBackgroundImage(storage), null);
+  assert.equal(validateBackgroundImage("javascript:alert(1)"), null);
+  assert.equal(validateBackgroundImage("ftp://example.com/bg.png"), null);
+  assert.equal(
+    validateBackgroundImage("https://example.com/wallpaper.jpg"),
+    "https://example.com/wallpaper.jpg",
+  );
+  assert.equal(
+    validateBackgroundImage("data:image/png;base64,iVBORw0KGgo="),
+    "data:image/png;base64,iVBORw0KGgo=",
+  );
+
+  const rejected = writeBackgroundImage("javascript:alert(1)", storage);
+  assert.equal(rejected.ok, false);
+  assert.equal(storage.getItem(HOME_BG_IMAGE_KEY), null);
+
+  const saved = writeBackgroundImage("https://example.com/bg.webp", storage);
+  assert.equal(saved.ok, true);
+  assert.equal(readBackgroundImage(storage), "https://example.com/bg.webp");
+
+  const cleared = writeBackgroundImage(null, storage);
+  assert.equal(cleared.ok, true);
+  assert.equal(storage.getItem(HOME_BG_IMAGE_KEY), null);
+});
+
+test("persists, applies, and reorders browser-local freeform item order", () => {
+  const storage = memoryStorage();
+  assert.deepEqual(readFreeformOrder(storage), []);
+  storage.setItem(HOME_ORDER_KEY, "not-an-array");
+  assert.deepEqual(readFreeformOrder(storage), []);
+
+  const reordered = reorderItemKeys(["a", "b", "c"], 2, 0);
+  assert.deepEqual(reordered, ["c", "a", "b"]);
+  writeFreeformOrder(reordered, storage);
+  assert.deepEqual(readFreeformOrder(storage), ["c", "a", "b"]);
+
+  // Newly discovered apps are appended after saved order.
+  assert.deepEqual(applyFreeformOrder(["a", "b", "c", "d"], reordered), ["c", "a", "b", "d"]);
+
+  // Visual order respects savedPositions row-major when present.
+  assert.deepEqual(
+    visualItemOrder(
+      ["a", "b", "c"],
+      [],
+      { c: { col: 0, row: 0 }, b: { col: 1, row: 0 }, a: { col: 0, row: 1 } },
+      4,
+    ),
+    ["c", "b", "a"],
+  );
+
+  writeFreeformOrder([], storage);
+  assert.equal(storage.getItem(HOME_ORDER_KEY), null);
+});
+
+test("normalizes URLs, derives auto favicons, and persists custom shortcuts", () => {
+  const storage = memoryStorage();
+  assert.deepEqual(readCustomShortcuts(storage), []);
+
+  assert.equal(normalizeShortcutUrl("github.com/adi-family"), "https://github.com/adi-family");
+  assert.equal(normalizeShortcutUrl("my-app.adi"), "http://my-app.adi/");
+  assert.equal(normalizeShortcutUrl("javascript:alert(1)"), null);
+  assert.equal(defaultShortcutName("https://www.github.com/adi"), "github.com");
+
+  const publicIcons = autoShortcutIconUrls("https://github.com/adi");
+  assert.ok(publicIcons.primary?.includes("favicons"));
+  assert.equal(publicIcons.fallback, "https://github.com/favicon.ico");
+
+  const localIcons = autoShortcutIconUrls("http://my-app.adi/dashboard");
+  assert.equal(localIcons.primary, "http://my-app.adi/favicon.ico");
+  assert.equal(localIcons.fallback, null);
+
+  const created = createCustomShortcut([], { url: "github.com", id: "s1" });
+  assert.ok("shortcut" in created);
+  assert.equal(created.shortcut.name, "github.com");
+  assert.equal(created.shortcut.iconMode, "auto");
+  assert.equal(isShortcutItemKey(shortcutItemKey("s1")), true);
+  assert.equal(shortcutIdFromKey(shortcutItemKey("s1")), "s1");
+
+  const saved = writeCustomShortcuts(created.shortcuts, storage);
+  assert.equal(saved.ok, true);
+  assert.deepEqual(readCustomShortcuts(storage), created.shortcuts);
+
+  const updated = updateCustomShortcut(created.shortcuts, "s1", {
+    url: "https://github.com/adi",
+    name: "GitHub",
+    iconMode: "custom",
+    customIconUrl: "https://example.com/gh.png",
+  });
+  assert.ok("shortcuts" in updated);
+  assert.deepEqual(resolveShortcutIconUrls(updated.shortcuts[0]), {
+    primary: "https://example.com/gh.png",
+    fallback: null,
+  });
+
+  const deleted = deleteCustomShortcut(updated.shortcuts, "s1");
+  assert.deepEqual(deleted, []);
+  writeCustomShortcuts(deleted, storage);
+  assert.equal(storage.getItem(HOME_CUSTOM_SHORTCUTS_KEY), null);
 });

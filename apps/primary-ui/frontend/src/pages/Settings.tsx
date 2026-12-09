@@ -3,6 +3,7 @@ import {
   ArrowUpRight,
   Brain,
   KeyRound,
+  LayoutDashboard,
   Package,
   SlidersHorizontal,
   Zap,
@@ -12,6 +13,7 @@ import { Link, Navigate, NavLink, useParams } from "react-router-dom";
 
 import { Button, SettingsLayout, SettingsNavItem } from "@design-system/ui";
 
+import { HomeSettings } from "../components/settings/HomeSettings";
 import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
 import { SecretsSettings } from "../components/settings/SecretsSettings";
@@ -44,6 +46,12 @@ const sections: Section[] = [
     label: "Preferences",
     icon: SlidersHorizontal,
     element: <PreferencesSettings />,
+  },
+  {
+    id: "home",
+    label: "Home desktop",
+    icon: LayoutDashboard,
+    element: <HomeSettings />,
   },
 ];
 

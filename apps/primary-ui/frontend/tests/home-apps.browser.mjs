@@ -234,11 +234,13 @@ try {
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('[data-slot="app-topbar"]')).display`), 'flex');
   });
 
-  await check("Home defaults to Freeform mode without workspace text or search, and has the bottom floating dock", async () => {
+  await check("Home defaults to Freeform mode without workspace text, mode switch, or New folder button, and has the bottom floating dock", async () => {
     const home = 'main[aria-label="Home"]';
     assert.equal(await evaluate(`${q(home)}.dataset.homeMode`), "freeform");
     assert.equal(await evaluate(`${q(home)}.innerText.includes('Your workspace')`), false);
     assert.equal(await evaluate(`${q(home)}.innerText.includes('Open an app or start a new chat')`), false);
+    assert.equal(await evaluate(`!!${q('[data-slot="home-mode-switch"]')}`), false);
+    assert.equal(await evaluate(`!!${q('[data-slot="home-new-folder"]')}`), false);
     assert.equal(await evaluate(`!!${q('[aria-label="Search apps"]')}`), false);
     assert.equal(await evaluate(`!!${q('[data-slot="home-floating-dock"]')}`), true);
     assert.equal(await evaluate(`${q('[data-slot="home-new-chat"]')}.textContent.trim()`), "New chat");
@@ -247,7 +249,13 @@ try {
   });
 
   await check("Freeform mode can create, rename, drag apps into, persist, and delete folders", async () => {
-    await click('[data-slot="home-new-folder"]');
+    await evaluate(`(() => {
+      const el = document.querySelector('main[aria-label="Home"]');
+      const r = el.getBoundingClientRect();
+      el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: r.left + r.width / 2, clientY: r.top + 200 }));
+    })()`);
+    await until(() => evaluate(`!!${q('[data-slot="freeform-menu-new-folder"]')}`), "background menu opens for new folder");
+    await click('[data-slot="freeform-menu-new-folder"]');
     await until(() => evaluate(`!!${q('[data-slot="home-folder-modal"]')}`), "folder modal opens");
     assert.equal(await evaluate(`!!${q('[data-slot="home-folder-add-app"]')}`), false);
     await fill('[data-slot="home-folder-name"]', "Work");
@@ -314,6 +322,75 @@ try {
     await until(() => evaluate(`!!${q('[data-slot="home-folder-modal"]')} && document.querySelectorAll('[data-slot="home-folder-modal"] ul > li').length === 2`), "dropping creates folder with both apps");
     await click('[data-slot="home-folder-delete"]');
     await until(() => evaluate(`!${q('[data-slot="home-folder-modal"]')} && document.querySelectorAll('[data-slot="home-folder-tile"]').length === 0`), "cleanup folder");
+    await ready(2);
+  });
+
+  await check("Freeform right-click supports custom app names, hiding/unhiding, and background images", async () => {
+    const rightClick = async (selectorExpr) => {
+      await evaluate(`(() => {
+        const el = ${selectorExpr};
+        if (!el) throw new Error("Right-click target not found");
+        const r = el.getBoundingClientRect();
+        el.dispatchEvent(new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: r.left + Math.min(24, r.width / 2),
+          clientY: r.top + Math.min(24, r.height / 2),
+        }));
+      })()`);
+    };
+
+    // 1. Right-click an app -> Set custom name -> persists across reload -> Reset name.
+    await rightClick(q(app("", "Sleeping app")));
+    await until(() => evaluate(`${q('[data-slot="freeform-context-menu"]')}?.dataset.contextKind === 'app'`), "app context menu opens");
+    await click('[data-slot="freeform-menu-rename"]');
+    await until(() => evaluate(`!!${q('[data-slot="freeform-rename-input"]')}`), "rename input opens");
+    await fill('[data-slot="freeform-rename-input"]', "Naptime");
+    await click('[data-slot="freeform-rename-save"]');
+    await until(() => evaluate(`!!${q(app("", "Naptime"))}`), "app displays custom name");
+    await reload();
+    await until(() => evaluate(`!!${q(app("", "Naptime"))}`), "custom name persists across reload");
+
+    await rightClick(q(app("", "Naptime")));
+    await until(() => evaluate(`!!${q('[data-slot="freeform-menu-reset-name"]')}`), "reset name option shown");
+    await click('[data-slot="freeform-menu-reset-name"]');
+    await until(() => evaluate(`!!${q(app("", "Sleeping app"))}`), "original name restored");
+
+    // 2. Right-click an app -> Hide -> persists -> right-click background -> Show hidden -> Unhide.
+    await rightClick(q(app("", "Sleeping app")));
+    await until(() => evaluate(`!!${q('[data-slot="freeform-menu-toggle-hide"]')}`), "hide menu item shown");
+    await click('[data-slot="freeform-menu-toggle-hide"]');
+    await until(() => evaluate(`document.querySelectorAll('${grid} > li[data-slot="home-freeform-item"]').length === 1`), "hidden app disappears");
+    await reload();
+    await until(() => evaluate(`document.querySelectorAll('${grid} > li[data-slot="home-freeform-item"]').length === 1`), "hidden state persists across reload");
+
+    await rightClick(`document.querySelector('main[aria-label="Home"]')`);
+    await until(() => evaluate(`${q('[data-slot="freeform-context-menu"]')}?.dataset.contextKind === 'background'`), "background context menu opens");
+    await click('[data-slot="freeform-menu-toggle-show-hidden"]');
+    await until(() => evaluate(`document.querySelectorAll('${grid} > li[data-hidden="true"]').length === 1`), "hidden app is revealed dimmed");
+
+    await rightClick(q(app("", "Sleeping app")));
+    await until(() => evaluate(`${q('[data-slot="freeform-menu-toggle-hide"]')}?.textContent.trim() === 'Unhide'`), "unhide menu item shown");
+    await click('[data-slot="freeform-menu-toggle-hide"]');
+    await until(() => evaluate(`document.querySelectorAll('${grid} > li[data-slot="home-freeform-item"]').length === 2 && document.querySelectorAll('${grid} > li[data-hidden="true"]').length === 0`), "app unhidden");
+
+    // 3. Right-click background -> Set background image -> persists -> Remove background image.
+    const sampleBg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect width='4' height='4' fill='%23222'/%3E%3C/svg%3E";
+    await rightClick(`document.querySelector('main[aria-label="Home"]')`);
+    await until(() => evaluate(`!!${q('[data-slot="freeform-menu-set-bg"]')}`), "set background menu item shown");
+    await click('[data-slot="freeform-menu-set-bg"]');
+    await until(() => evaluate(`!!${q('[data-slot="freeform-bg-url-input"]')}`), "background URL input opens");
+    await fill('[data-slot="freeform-bg-url-input"]', sampleBg);
+    await click('[data-slot="freeform-bg-save"]');
+    await until(() => evaluate(`!!${q('[data-slot="home-freeform-background"]')}`), "background layer renders");
+    await reload();
+    await until(() => evaluate(`!!${q('[data-slot="home-freeform-background"]')}`), "background persists across reload");
+
+    await rightClick(`document.querySelector('main[aria-label="Home"]')`);
+    await until(() => evaluate(`!!${q('[data-slot="freeform-menu-remove-bg"]')}`), "remove background menu item shown");
+    await click('[data-slot="freeform-menu-remove-bg"]');
+    await until(() => evaluate(`!${q('[data-slot="home-freeform-background"]')}`), "background image removed");
     await ready(2);
   });
 
@@ -399,10 +476,14 @@ try {
     assert.equal(await evaluate(`${q('main[aria-label="Home"]')}.innerText.includes('locked-machine')`), false);
   });
 
-  await check("Strict mode shows workspace header, app count and search across chosen machines", async () => {
-    await click('[data-slot="home-mode-strict"]');
+  await check("Strict mode shows app count and search without workspace header or mode switch", async () => {
+    await evaluate(`localStorage.setItem('adi.home-mode.v1', 'strict')`);
+    await reload();
+    await ready(7);
     assert.equal(await evaluate(`${q('main[aria-label="Home"]')}.dataset.homeMode`), "strict");
-    assert.equal(await evaluate(`${q('main[aria-label="Home"]')}.innerText.includes('Your workspace')`), true);
+    assert.equal(await evaluate(`${q('main[aria-label="Home"]')}.innerText.includes('Your workspace')`), false);
+    assert.equal(await evaluate(`${q('main[aria-label="Home"]')}.innerText.includes('Open an app or start a new chat')`), false);
+    assert.equal(await evaluate(`!!${q('[data-slot="home-mode-switch"]')}`), false);
     assert.equal(await evaluate(`${q('[data-slot="home-app-count"]')}.textContent`), "7");
     await type("CRM");
     assert.equal(await evaluate(`document.querySelectorAll('${grid} > li').length`), 2);
