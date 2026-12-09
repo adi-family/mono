@@ -13,6 +13,7 @@ import {
 
 import { Button, SettingsSection, Switch } from "@design-system/ui";
 
+import { ChatMarkdown } from "../ChatMarkdown";
 import { appHref } from "../../lib/app-api";
 import { sourceName } from "../../lib/app-chat-sources";
 import { settingsRequest } from "../../lib/settings-api";
@@ -418,68 +419,84 @@ export function ControlPanelSettings() {
           )}
         </div>
 
-        {/* Updates */}
-        <div
-          data-slot="control-panel-updates"
-          className="flex flex-wrap items-center justify-between gap-4 rounded-xl border px-4 py-3.5"
-        >
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-2 text-sm font-medium">
-              <ArrowUpCircle className="text-muted-foreground size-4" aria-hidden="true" />
-              <span>Updates</span>
-              {update && (
-                <span className="text-muted-foreground font-mono text-xs font-normal">
-                  v{update.installed}
-                </span>
-              )}
+        {/* Updates & Changelog */}
+        <div data-slot="control-panel-updates" className="space-y-3 rounded-xl border px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 text-sm font-medium">
+                <ArrowUpCircle className="text-muted-foreground size-4" aria-hidden="true" />
+                <span>Updates</span>
+                {update && (
+                  <span className="text-muted-foreground font-mono text-xs font-normal">
+                    v{update.installed}
+                  </span>
+                )}
+              </div>
+              <p className="text-muted-foreground text-xs">
+                {isUpdating
+                  ? "Installing update — ADI will restart automatically."
+                  : update?.update_available && update.latest
+                    ? `Version ${update.latest} is available.`
+                    : update?.outcome === "up-to-date"
+                      ? "Up to date."
+                      : update?.error
+                        ? update.error
+                        : "Check the release channel for a newer build."}
+              </p>
             </div>
-            <p className="text-muted-foreground text-xs">
-              {isUpdating
-                ? "Installing update — ADI will restart automatically."
-                : update?.update_available && update.latest
-                  ? `Version ${update.latest} is available.`
-                  : update?.outcome === "up-to-date"
-                    ? "Up to date."
-                    : update?.error
-                      ? update.error
-                      : "Check the release channel for a newer build."}
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            {update?.update_available && update.latest && !isUpdating && (
+            <div className="flex items-center gap-2">
+              {update?.update_available && update.latest && !isUpdating && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={restarting || checkingUpdate}
+                  disabledReason={
+                    restarting ? "Services are restarting." : "Wait for the update check to finish."
+                  }
+                  onClick={() => void handleRunUpdate()}
+                >
+                  Update to {update.latest}
+                </Button>
+              )}
               <Button
                 type="button"
+                variant="outline"
                 size="sm"
-                disabled={restarting || checkingUpdate}
+                disabled={checkingUpdate || isUpdating || restarting}
                 disabledReason={
-                  restarting ? "Services are restarting." : "Wait for the update check to finish."
+                  isUpdating
+                    ? "An update is currently installing."
+                    : restarting
+                      ? "Services are restarting."
+                      : "Already checking for updates."
                 }
-                onClick={() => void handleRunUpdate()}
+                onClick={() => void handleCheckUpdate()}
               >
-                Update to {update.latest}
+                <RefreshCw
+                  className={`size-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
+                  aria-hidden="true"
+                />
+                {checkingUpdate ? "Checking…" : "Check for updates"}
               </Button>
-            )}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={checkingUpdate || isUpdating || restarting}
-              disabledReason={
-                isUpdating
-                  ? "An update is currently installing."
-                  : restarting
-                    ? "Services are restarting."
-                    : "Already checking for updates."
-              }
-              onClick={() => void handleCheckUpdate()}
-            >
-              <RefreshCw
-                className={`size-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
-                aria-hidden="true"
-              />
-              {checkingUpdate ? "Checking…" : "Check for updates"}
-            </Button>
+            </div>
           </div>
+
+          {update?.notes && update.notes.trim().length > 0 && (
+            <div
+              data-slot="control-panel-changelog"
+              className="bg-muted/30 space-y-2 rounded-lg border px-3.5 py-3 text-xs"
+            >
+              <div className="text-muted-foreground flex items-center justify-between gap-2 text-[11px] font-medium tracking-wide uppercase">
+                <span>Changelog</span>
+                {(update.latest ?? update.installed) && (
+                  <span className="font-mono normal-case">
+                    v{update.latest ?? update.installed}
+                  </span>
+                )}
+              </div>
+              <ChatMarkdown>{update.notes}</ChatMarkdown>
+            </div>
+          )}
         </div>
 
         {/* Diagnostics */}
