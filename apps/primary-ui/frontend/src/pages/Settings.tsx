@@ -2,6 +2,7 @@ import { useEffect, type ReactNode } from "react";
 import {
   ArrowUpRight,
   Brain,
+  Gauge,
   KeyRound,
   LayoutDashboard,
   Package,
@@ -13,6 +14,7 @@ import { Link, Navigate, NavLink, useParams } from "react-router-dom";
 
 import { Button, SettingsLayout, SettingsNavItem } from "@design-system/ui";
 
+import { ControlPanelSettings } from "../components/settings/ControlPanelSettings";
 import { HomeSettings } from "../components/settings/HomeSettings";
 import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
@@ -52,6 +54,12 @@ const sections: Section[] = [
     label: "Home desktop",
     icon: LayoutDashboard,
     element: <HomeSettings />,
+  },
+  {
+    id: "control-panel",
+    label: "Control panel",
+    icon: Gauge,
+    element: <ControlPanelSettings />,
   },
 ];
 

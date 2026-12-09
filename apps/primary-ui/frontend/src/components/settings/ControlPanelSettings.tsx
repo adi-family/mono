@@ -1,0 +1,552 @@
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertCircle,
+  ArrowDownToLine,
+  ArrowUpCircle,
+  Bug,
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  RotateCw,
+} from "lucide-react";
+
+import { Button, SettingsSection, Switch } from "@design-system/ui";
+
+import { appHref } from "../../lib/app-api";
+import { sourceName } from "../../lib/app-chat-sources";
+import { settingsRequest } from "../../lib/settings-api";
+import { useSettingsSource } from "../../lib/settings-source";
+
+type SystemAction = {
+  id: string;
+  title: string;
+  args: string[];
+};
+
+type SystemService = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  running: boolean;
+  detail: string;
+  actions: SystemAction[];
+};
+
+type SystemSetup = {
+  location_durable: boolean;
+  dns_route: boolean;
+  front_door: boolean;
+  front_door_answering: boolean;
+  ready: boolean;
+};
+
+type SystemStatus = {
+  any_running: boolean;
+  services: SystemService[];
+  setup: SystemSetup;
+  live_runs: number;
+};
+
+type UpdateState = {
+  installed: string;
+  running: string;
+  latest: string | null;
+  update_available: boolean;
+  platform: string;
+  has_artifact: boolean | null;
+  notes: string | null;
+  outcome: string | null;
+  error: string | null;
+  error_kind: string | null;
+  checked_secs_ago: number | null;
+  installed_secs_ago: number | null;
+  stale: boolean;
+  installing: boolean;
+};
+
+type DiagnosticReport = {
+  download_url: string;
+  file_name: string;
+  bytes: number;
+  files: string[];
+  findings: string[];
+};
+
+const SYSTEM_QUERY_KEY = ["settings-control-panel", "system"] as const;
+const UPDATE_QUERY_KEY = ["settings-control-panel", "update"] as const;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function ControlPanelSettings() {
+  const [source] = useSettingsSource();
+  const queryClient = useQueryClient();
+
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [collectingReport, setCollectingReport] = useState(false);
+  const [report, setReport] = useState<DiagnosticReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const systemQuery = useQuery({
+    queryKey: SYSTEM_QUERY_KEY,
+    queryFn: ({ signal }) => settingsRequest<SystemStatus>(undefined, "/system", undefined, signal),
+    refetchInterval: restarting ? false : 4_000,
+  });
+
+  const updateQuery = useQuery({
+    queryKey: UPDATE_QUERY_KEY,
+    queryFn: ({ signal }) => settingsRequest<UpdateState>(undefined, "/update", undefined, signal),
+    refetchInterval: (query) => (query.state.data?.installing || installingUpdate ? 2_000 : 30_000),
+  });
+
+  useEffect(() => {
+    if (!restarting) return;
+    let cancelled = false;
+    const deadline = Date.now() + 90_000;
+
+    async function pollHealth() {
+      // Wait briefly so the detached restart actually stops the old process first.
+      await new Promise((r) => setTimeout(r, 1_500));
+      while (!cancelled && Date.now() < deadline) {
+        try {
+          const res = await fetch(appHref("/api/health"), { cache: "no-store" });
+          if (res.ok) {
+            if (!cancelled) {
+              setRestarting(false);
+              void queryClient.invalidateQueries({ queryKey: SYSTEM_QUERY_KEY });
+              void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+            }
+            return;
+          }
+        } catch {
+          // Still restarting
+        }
+        await new Promise((r) => setTimeout(r, 1_000));
+      }
+      if (!cancelled) {
+        setRestarting(false);
+        setError(
+          "ADI did not come back within 90 seconds. Check the system logs or try reloading.",
+        );
+      }
+    }
+
+    void pollHealth();
+    return () => {
+      cancelled = true;
+    };
+  }, [restarting, queryClient]);
+
+  const status = systemQuery.data;
+  const update = updateQuery.data;
+  const anyEnabled = status?.services.some((service) => service.enabled) ?? false;
+  const isUpdating = Boolean(update?.installing || installingUpdate);
+
+  async function handlePowerToggle(nextOn: boolean) {
+    setError(null);
+    if (!nextOn) {
+      const runs = status?.live_runs ?? 0;
+      const runNote =
+        runs > 0 ? ` ${runs} active agent run${runs === 1 ? "" : "s"} will stop.` : "";
+      if (!window.confirm(`Stop all ADI services on this machine?${runNote}`)) return;
+    }
+    setBusyAction("power");
+    try {
+      await settingsRequest<{ ok: boolean }>(undefined, "/system/power", { on: nextOn });
+      if (nextOn) {
+        setRestarting(true);
+      } else {
+        void queryClient.invalidateQueries({ queryKey: SYSTEM_QUERY_KEY });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not change ADI power state.");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRestart() {
+    setError(null);
+    const runs = status?.live_runs ?? 0;
+    const runNote = runs > 0 ? ` ${runs} active agent run${runs === 1 ? "" : "s"} will stop.` : "";
+    if (!window.confirm(`Restart ADI services on this machine (except DNS)?${runNote}`)) return;
+    setBusyAction("restart");
+    try {
+      await settingsRequest<{ ok: boolean }>(undefined, "/system/restart", {});
+      setRestarting(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not restart ADI services.");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleServiceAction(serviceId: string, action: SystemAction) {
+    setError(null);
+    const key = `${serviceId}:${action.id}`;
+    setBusyAction(key);
+    try {
+      const fresh = await settingsRequest<SystemStatus>(undefined, "/system/action", {
+        args: action.args,
+      });
+      queryClient.setQueryData(SYSTEM_QUERY_KEY, fresh);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Could not run ${action.title}.`);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleCheckUpdate() {
+    setError(null);
+    setCheckingUpdate(true);
+    try {
+      const fresh = await settingsRequest<UpdateState>(undefined, "/update/check", {});
+      queryClient.setQueryData(UPDATE_QUERY_KEY, fresh);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not check for updates.");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleRunUpdate() {
+    setError(null);
+    if (!window.confirm(`Install ADI ${update?.latest ?? "update"} and restart services?`)) return;
+    setInstallingUpdate(true);
+    try {
+      await settingsRequest<{ ok: boolean }>(undefined, "/update/run", {});
+      setRestarting(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start the update.");
+    } finally {
+      setInstallingUpdate(false);
+    }
+  }
+
+  async function handleDiagnose() {
+    setError(null);
+    setCollectingReport(true);
+    try {
+      const collected = await settingsRequest<DiagnosticReport>(undefined, "/system/diagnose", {});
+      setReport(collected);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not collect diagnostic report.");
+    } finally {
+      setCollectingReport(false);
+    }
+  }
+
+  const powerLabel = restarting
+    ? "Restarting…"
+    : status?.any_running
+      ? "Running"
+      : anyEnabled
+        ? "Starting…"
+        : "Off";
+
+  const powerDotClass = restarting
+    ? "bg-amber-500"
+    : status?.any_running
+      ? "bg-emerald-500"
+      : anyEnabled
+        ? "bg-amber-500"
+        : "bg-muted-foreground/50";
+
+  return (
+    <SettingsSection
+      title="Control panel"
+      description="Manage local ADI services, restart the stack, install updates, and collect diagnostic reports on this machine."
+      actions={
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={restarting || busyAction !== null}
+          disabledReason={
+            restarting
+              ? "Services are already restarting."
+              : "Wait for the current action to finish."
+          }
+          onClick={() => void handleRestart()}
+          data-slot="control-panel-restart"
+        >
+          <RotateCw
+            className={`size-3.5 ${busyAction === "restart" || restarting ? "animate-spin" : ""}`}
+            aria-hidden="true"
+          />
+          {restarting ? "Restarting…" : "Restart services"}
+        </Button>
+      }
+    >
+      <div className="space-y-6">
+        {source && (
+          <div className="bg-muted/40 text-muted-foreground rounded-xl border px-4 py-3 text-xs">
+            Control panel actions always apply to <strong>this machine</strong>, not{" "}
+            <span>{sourceName(source)}</span>.
+          </div>
+        )}
+
+        {(error || systemQuery.error) && (
+          <div
+            role="alert"
+            className="border-destructive/40 bg-destructive/10 text-destructive flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs"
+          >
+            <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span>
+              {error ??
+                (systemQuery.error instanceof Error
+                  ? systemQuery.error.message
+                  : "Could not load system status.")}
+            </span>
+          </div>
+        )}
+
+        {/* Power & overall status */}
+        <div
+          data-slot="control-panel-status"
+          className="flex flex-wrap items-center justify-between gap-4 rounded-xl border px-4 py-3.5"
+        >
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <span className={`inline-block size-2 rounded-full ${powerDotClass}`} />
+              <span>{powerLabel}</span>
+              {status && status.live_runs > 0 && (
+                <span className="text-muted-foreground text-xs font-normal">
+                  · {status.live_runs} active agent run{status.live_runs === 1 ? "" : "s"}
+                </span>
+              )}
+            </div>
+            {status && (
+              <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                <span>DNS route: {status.setup.dns_route ? "ready" : "not set up"}</span>
+                <span>
+                  Front door:{" "}
+                  {status.setup.front_door_answering
+                    ? "answering"
+                    : status.setup.front_door
+                      ? "installed"
+                      : "not set up"}
+                </span>
+              </div>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5">
+            <span className="text-muted-foreground text-xs">ADI services</span>
+            <Switch
+              aria-label="ADI services"
+              data-slot="control-panel-power-switch"
+              checked={anyEnabled}
+              disabled={!status || restarting || busyAction !== null}
+              onCheckedChange={(checked) => void handlePowerToggle(checked)}
+            />
+          </div>
+        </div>
+
+        {/* Managed services */}
+        <div data-slot="control-panel-services" className="space-y-2.5">
+          <h4 className="text-sm font-medium">Services</h4>
+          {systemQuery.isLoading ? (
+            <div className="text-muted-foreground flex items-center gap-2 rounded-xl border px-4 py-6 text-xs">
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+              Loading services…
+            </div>
+          ) : (
+            <ul className="divide-y overflow-hidden rounded-xl border">
+              {(status?.services ?? []).map((service) => {
+                const dot = service.running
+                  ? "bg-emerald-500"
+                  : service.enabled
+                    ? "bg-amber-500"
+                    : "bg-muted-foreground/40";
+                return (
+                  <li
+                    key={service.id}
+                    data-slot="control-panel-service-row"
+                    data-service-id={service.id}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 text-sm font-medium">
+                        <span className={`inline-block size-2 shrink-0 rounded-full ${dot}`} />
+                        <span>{service.name}</span>
+                      </div>
+                      {service.detail && (
+                        <p className="text-muted-foreground mt-0.5 truncate text-xs">
+                          {service.detail}
+                        </p>
+                      )}
+                    </div>
+                    {service.actions.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {service.actions.map((action) => {
+                          const key = `${service.id}:${action.id}`;
+                          return (
+                            <Button
+                              key={action.id}
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={restarting || busyAction !== null}
+                              disabledReason={
+                                restarting
+                                  ? "Services are restarting."
+                                  : "Wait for the current action to finish."
+                              }
+                              onClick={() => void handleServiceAction(service.id, action)}
+                            >
+                              {busyAction === key && (
+                                <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                              )}
+                              {action.title}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        {/* Updates */}
+        <div
+          data-slot="control-panel-updates"
+          className="flex flex-wrap items-center justify-between gap-4 rounded-xl border px-4 py-3.5"
+        >
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <ArrowUpCircle className="text-muted-foreground size-4" aria-hidden="true" />
+              <span>Updates</span>
+              {update && (
+                <span className="text-muted-foreground font-mono text-xs font-normal">
+                  v{update.installed}
+                </span>
+              )}
+            </div>
+            <p className="text-muted-foreground text-xs">
+              {isUpdating
+                ? "Installing update — ADI will restart automatically."
+                : update?.update_available && update.latest
+                  ? `Version ${update.latest} is available.`
+                  : update?.outcome === "up-to-date"
+                    ? "Up to date."
+                    : update?.error
+                      ? update.error
+                      : "Check the release channel for a newer build."}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {update?.update_available && update.latest && !isUpdating && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={restarting || checkingUpdate}
+                disabledReason={
+                  restarting ? "Services are restarting." : "Wait for the update check to finish."
+                }
+                onClick={() => void handleRunUpdate()}
+              >
+                Update to {update.latest}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={checkingUpdate || isUpdating || restarting}
+              disabledReason={
+                isUpdating
+                  ? "An update is currently installing."
+                  : restarting
+                    ? "Services are restarting."
+                    : "Already checking for updates."
+              }
+              onClick={() => void handleCheckUpdate()}
+            >
+              <RefreshCw
+                className={`size-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              {checkingUpdate ? "Checking…" : "Check for updates"}
+            </Button>
+          </div>
+        </div>
+
+        {/* Diagnostics */}
+        <div
+          data-slot="control-panel-diagnostics"
+          className="space-y-3 rounded-xl border px-4 py-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 text-sm font-medium">
+                <Bug className="text-muted-foreground size-4" aria-hidden="true" />
+                <span>Diagnostics</span>
+              </div>
+              <p className="text-muted-foreground text-xs">
+                Collect logs, service status, and DNS/network checks into one shareable archive
+                (secrets are redacted).
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {report && (
+                <Button asChild variant="outline" size="sm">
+                  <a href={appHref(report.download_url)} download={report.file_name}>
+                    <ArrowDownToLine className="size-3.5" aria-hidden="true" />
+                    Download ({formatBytes(report.bytes)})
+                  </a>
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={collectingReport || restarting}
+                disabledReason={
+                  collectingReport
+                    ? "Collecting diagnostic report."
+                    : "Wait for services to finish restarting."
+                }
+                onClick={() => void handleDiagnose()}
+              >
+                {collectingReport && (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                )}
+                {collectingReport ? "Collecting…" : "Create report"}
+              </Button>
+            </div>
+          </div>
+
+          {report && (
+            <div className="bg-muted/30 space-y-1.5 rounded-lg border px-3 py-2.5 text-xs">
+              <div className="flex items-center gap-1.5 font-medium">
+                <CheckCircle2 className="size-3.5 text-emerald-500" aria-hidden="true" />
+                <span>{report.file_name}</span>
+                <span className="text-muted-foreground font-normal">
+                  ({report.files.length} files, {formatBytes(report.bytes)})
+                </span>
+              </div>
+              {report.findings.length > 0 && (
+                <ul className="text-muted-foreground list-disc space-y-0.5 pl-4">
+                  {report.findings.slice(0, 6).map((finding, idx) => (
+                    <li key={idx}>{finding}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </SettingsSection>
+  );
+}
