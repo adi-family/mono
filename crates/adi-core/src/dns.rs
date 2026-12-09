@@ -1662,6 +1662,46 @@ impl Dns {
                 .is_err()
     }
 
+    #[cfg(target_os = "macos")]
+    fn restore_user_ownership(paths: &[&Path]) {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+            fn getuid() -> u32;
+            fn getgid() -> u32;
+            fn chown(path: *const std::ffi::c_char, owner: u32, group: u32) -> i32;
+        }
+        let (euid, raw_uid, raw_gid) = unsafe { (geteuid(), getuid(), getgid()) };
+        if euid != 0 {
+            return;
+        }
+        let uid = if raw_uid != 0 {
+            raw_uid
+        } else if let Some(v) = std::env::var("ADI_REAL_UID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&v| v != 0)
+        {
+            v
+        } else {
+            return;
+        };
+        let gid = if raw_uid != 0 {
+            raw_gid
+        } else {
+            std::env::var("ADI_REAL_GID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(20)
+        };
+        for path in paths {
+            if let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+                unsafe {
+                    let _ = chown(cpath.as_ptr(), uid, gid);
+                }
+            }
+        }
+    }
+
     /// The one privileged step: install the `/etc/resolver` route AND the root front-door daemon in a single admin prompt.
     #[cfg(target_os = "macos")]
     pub fn install_route(self) {
@@ -1680,6 +1720,11 @@ impl Dns {
             eprintln!("adi: {objection}");
             return;
         }
+        Self::restore_user_ownership(&[
+            &stage_path(),
+            &frontdoor_plist_stage(),
+            &frontdoor_config_path(),
+        ]);
 
         let stage = stage_path();
         let stage = stage.to_string_lossy();
@@ -1687,6 +1732,9 @@ impl Dns {
         let resolver = resolver.to_string_lossy();
         let plist_stage = frontdoor_plist_stage();
         let plist_stage = plist_stage.to_string_lossy();
+        let ca_pem = service_dir().join("tls").join("ca.pem");
+        let ca_pem_json = serde_json::to_string(&[ca_pem.to_string_lossy().as_ref()])
+            .unwrap_or_else(|_| "[]".to_string());
         let program = install_program_shell();
         let shell = format!(
             "{program}\
@@ -1696,11 +1744,28 @@ impl Dns {
              && cp '{plist_stage}' '{frontdoor_plist}'\
              && chown root:wheel '{frontdoor_plist}'\
              && chmod 644 '{frontdoor_plist}'\
+             && (launchctl enable system/{frontdoor_label} 2>/dev/null || true)\
              && (launchctl bootout system/{frontdoor_label} 2>/dev/null || true)\
-             && launchctl bootstrap system '{frontdoor_plist}'\
+             && (i=0; while launchctl print system/{frontdoor_label} >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.15; i=$((i+1)); done)\
+             && (launchctl bootstrap system '{frontdoor_plist}' || (sleep 0.5 && launchctl bootstrap system '{frontdoor_plist}'))\
              && launchctl enable system/{frontdoor_label}\
+             && (launchctl kickstart -k system/{frontdoor_label} 2>/dev/null || true)\
              && dscacheutil -flushcache\
-             && killall -HUP mDNSResponder"
+             && killall -HUP mDNSResponder\
+             && domains=\"org.mozilla.firefox org.mozilla.firefoxdeveloperedition org.mozilla.nightly org.mozilla.firefoxbeta app.zen-browser.zen org.mozilla.librewolf net.waterfox.waterfox org.mozilla.floorp\"; \
+                for app in /Applications/*.app \"$HOME\"/Applications/*.app; do \
+                  if [ -f \"$app/Contents/Resources/omni.ja\" ]; then \
+                    bid=$(defaults read \"$app/Contents/Info.plist\" CFBundleIdentifier 2>/dev/null || true); \
+                    case \"$bid\" in ''|org.torproject.*) ;; *) domains=\"$domains $bid\" ;; esac; \
+                  fi; \
+                done; \
+                for ff in $(printf '%s\n' $domains | sort -u); do \
+                  p=\"/Library/Preferences/$ff.plist\"; \
+                  defaults write \"$p\" EnterprisePoliciesEnabled -bool true; \
+                  defaults write \"$p\" Certificates -dict-add ImportEnterpriseRoots -bool true; \
+                  plutil -replace Certificates.Install -json '{ca_pem_json}' \"$p\"; \
+                  chmod 644 \"$p\"; \
+                done"
         );
         report_admin(
             "installing the .adi route + front door",
@@ -1757,9 +1822,12 @@ impl Dns {
              && cp '{plist_stage}' '{frontdoor_plist}'\
              && chown root:wheel '{frontdoor_plist}'\
              && chmod 644 '{frontdoor_plist}'\
+             && (launchctl enable system/{frontdoor_label} 2>/dev/null || true)\
              && (launchctl bootout system/{frontdoor_label} 2>/dev/null || true)\
-             && launchctl bootstrap system '{frontdoor_plist}'\
-             && launchctl enable system/{frontdoor_label}"
+             && (i=0; while launchctl print system/{frontdoor_label} >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.15; i=$((i+1)); done)\
+             && (launchctl bootstrap system '{frontdoor_plist}' || (sleep 0.5 && launchctl bootstrap system '{frontdoor_plist}'))\
+             && launchctl enable system/{frontdoor_label}\
+             && (launchctl kickstart -k system/{frontdoor_label} 2>/dev/null || true)"
         );
         report_admin("installing the front door", &proc::run_admin(&shell));
     }
@@ -1992,41 +2060,13 @@ impl Service for Dns {
         vec![binary_path(), config_path().to_string_lossy().into_owned()]
     }
 
-    // Installed once and left in place, so toggling never re-prompts; removal is an explicit
-    // action. The one exception is a stale front-door config or daemon plist (e.g. upgrading
-    // from the old runner-based front door, or rolling out the self-watch env) — update it
-    // once here. A hand-repointed daemon plist (dev machines) is never auto-migrated:
-    // `install-route` stays the explicit way to reclaim it.
+    /// macOS: write the unprivileged front-door config and never prompt for admin rights on
+    /// `up`/`enable`. Installing `/etc/resolver`, the root front-door daemon, and trusting the
+    /// local SSL CA happen only when the user explicitly clicks "Setup DNS and security (SSL)"
+    /// or runs `adi-mono dns install-route`.
     #[cfg(target_os = "macos")]
     fn on_enable(&self) {
-        if !self.route_installed() {
-            self.install_route();
-        } else if self.front_door_confirmed_dead() && may_repair_front_door() {
-            // Installed and dead: the files say provisioned, the socket says nothing is there.
-            // Asked *before* the drift comparison below, because those two only ever compare
-            // files with other files — and files that agree with each other say nothing about a
-            // daemon launchd forgot. A dead front door is also the bigger fault of the two, and
-            // the repair re-stages the plist anyway, so it fixes any drift on its way past.
-            //
-            // Recorded before the prompt, so a cancelled one counts as an attempt and does not
-            // come straight back on the next `up` in the same sitting.
-            record_front_door_repair();
-            if frontdoor_plist_managed() {
-                // The narrow repair: re-stage the plist and the daemon's program, boot it out,
-                // bootstrap it back, `enable` it (for a background item switched off in System
-                // Settings) — without touching `/etc/resolver`, which was never the broken half.
-                self.install_front_door();
-            } else {
-                // Somebody repointed the daemon at their own build. Rewriting their plist is
-                // still off the table — but *loading* it rewrites nothing, and this branch used
-                // to skip such a machine entirely, leaving the one failure it exists to fix.
-                bootstrap_frontdoor_only();
-            }
-        } else if frontdoor_plist_managed()
-            && (!frontdoor_config_current() || !frontdoor_plist_current())
-        {
-            self.update_frontdoor();
-        }
+        write_frontdoor_config();
     }
 
     /// Linux: write the node's route table, and leave `:80` untouched.

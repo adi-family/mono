@@ -10,6 +10,22 @@ enum PowerState: Equatable {
     case on
 }
 
+/// How *Open control panel* opens `app.<domain>/`: inside the ADI app's own window or in the
+/// system default browser.
+enum PanelMode: String, CaseIterable, Identifiable {
+    case appWrapper = "app_wrapper"
+    case defaultBrowser = "default_browser"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .appWrapper: "App wrapper"
+        case .defaultBrowser: "Default browser"
+        }
+    }
+}
+
 /// How long to wait for the stack to answer before giving up on opening the dashboard.
 /// Generous: a cold start binds ports, reads the store and, on a node, waits for the mesh.
 private let serviceStartTimeout: TimeInterval = 30
@@ -48,11 +64,21 @@ final class AppModel: ObservableObject {
     }
 
     @Published var notice: Notice?
+
+    private static let panelModeKey = "panelMode"
+
+    /// Where *Open control panel* opens `app.<domain>/`. Persisted across launches.
+    @Published var panelMode: PanelMode {
+        didSet { UserDefaults.standard.set(panelMode.rawValue, forKey: Self.panelModeKey) }
+    }
+
     /// Set once the stack has been auto-started, so it happens once per launch and not on
     /// every two-second poll that happens to arrive after the last permission is granted.
     private var didAutoStart = false
 
     init() {
+        let saved = UserDefaults.standard.string(forKey: Self.panelModeKey)
+        panelMode = saved.flatMap(PanelMode.init(rawValue:)) ?? .appWrapper
         refresh()
         // Bring the whole stack up on launch (`adi-mono up`): idempotent and it never
         // restarts a running service, so on a machine that's already up it's a no-op, while
@@ -119,18 +145,56 @@ final class AppModel: ObservableObject {
 
     var stage: Stage {
         if !report.setup.locationDurable { return .mustMove }
-        if !report.setup.ready { return .needsPermissions }
         return .ready
     }
 
     var hasDNS: Bool { report.setup.dnsRoute }
     var hasNetwork: Bool { report.setup.frontDoor }
 
+    /// True while the explicit DNS + front-door + SSL CA setup is running.
+    @Published private(set) var settingUpDNS = false
+    /// True when the active front-door CA is trusted in macOS Keychain.
+    @Published private(set) var sslTrusted = false
+    /// Shows the visual Background App Activity guide sheet before opening System Settings.
+    @Published var showApprovalGuide = false
+
+    /// Both DNS routing + front door AND the local SSL CA trust are in place.
+    var dnsAndSSLReady: Bool {
+        report.setup.dnsRoute && report.setup.frontDoor && sslTrusted
+    }
+
     /// Grant the DNS route — one admin prompt.
     func grantDNS() { perform(["dns", "grant-dns"]) }
 
     /// Grant the front door — one admin prompt.
     func grantNetwork() { perform(["dns", "grant-network"]) }
+
+    /// Explicitly install the `.adi` DNS route, front-door daemon, and trust the local SSL CA in
+    /// the macOS System Keychain via `SMAppService.daemon` behind native Touch ID (`LAContext`).
+    func setupDNSAndSecurity() {
+        guard !settingUpDNS else { return }
+        settingUpDNS = true
+        Task {
+            let outcome = await HelperClient.setupDNSAndSecurity()
+            let (latest, trusted) = await Task.detached(priority: .userInitiated) {
+                (Core.report(), HelperClient.isFrontDoorCATrusted())
+            }.value
+            if let latest { self.report = latest }
+            self.sslTrusted = trusted
+            self.settingUpDNS = false
+            switch outcome {
+            case .succeeded, .cancelled:
+                break
+            case .needsApproval:
+                self.showApprovalGuide = true
+            case let .failed(detail):
+                self.notice = Notice(
+                    title: "DNS and SSL setup did not finish",
+                    body: detail
+                )
+            }
+        }
+    }
 
     /// True while services are being started on the way to the dashboard.
     @Published private(set) var launching = false
@@ -148,7 +212,7 @@ final class AppModel: ObservableObject {
     func openDashboard() {
         guard !launching else { return }
         if anyRunning {
-            showPanel.send()
+            presentPanel()
             return
         }
         launching = true
@@ -164,7 +228,7 @@ final class AppModel: ObservableObject {
                 if let settled { self.report = settled }
                 self.launching = false
                 if cameUp {
-                    self.showPanel.send()
+                    self.presentPanel()
                 } else {
                     self.notice = Notice(
                         title: "ADI did not start",
@@ -173,6 +237,15 @@ final class AppModel: ObservableObject {
                     )
                 }
             }
+        }
+    }
+
+    private func presentPanel() {
+        switch panelMode {
+        case .appWrapper:
+            showPanel.send()
+        case .defaultBrowser:
+            NSWorkspace.shared.open(Core.panelURL)
         }
     }
 
@@ -185,13 +258,12 @@ final class AppModel: ObservableObject {
     /// the panel should appear, the scene decides how.
     let showPanel = PassthroughSubject<Void, Never>()
 
-    /// Start the stack as soon as — and only once — setup is complete.
+    /// Start the unprivileged user services once the app is in a durable location.
     ///
-    /// Called on launch and after every action, so granting the second permission starts
-    /// everything without a further click. The flag is what keeps the two-second poll from
-    /// re-running `up` forever.
+    /// `adi-mono up` never requests admin rights on macOS; DNS, front-door, and SSL CA setup are
+    /// triggered only when the user clicks *Setup DNS and security (SSL)*.
     func autoStartIfReady() {
-        guard !didAutoStart, report.setup.ready else { return }
+        guard !didAutoStart, report.setup.locationDurable else { return }
         didAutoStart = true
         perform(["up"])
     }
@@ -512,11 +584,14 @@ final class AppModel: ObservableObject {
     /// Poll `adi-mono status --json` off the main thread; publish on the main actor.
     func refresh() {
         Task.detached(priority: .utility) {
-            if let latest = Core.report() {
-                await MainActor.run {
+            let latest = Core.report()
+            let trusted = HelperClient.isFrontDoorCATrusted()
+            await MainActor.run {
+                if let latest {
                     self.report = latest
                     self.autoStartIfReady()
                 }
+                self.sslTrusted = trusted
             }
         }
     }

@@ -287,6 +287,57 @@ pub async fn serve(
     }
 }
 
+/// Accept loop for a plain-HTTP listener when HTTPS is also bound: redirect every request to
+/// `https://` on `tls_port` with `307 Temporary Redirect` (preserving method and body).
+pub async fn serve_redirect_https(listener: TcpListener, tls_port: u16) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                tokio::spawn(async move {
+                    if let Err(e) = handle_redirect_https(stream, tls_port).await {
+                        debug!(%peer, error = %e, "redirect connection error");
+                    }
+                });
+            }
+            Err(e) => {
+                warn!(error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn handle_redirect_https<S: ClientStream>(
+    mut client: S,
+    tls_port: u16,
+) -> anyhow::Result<()> {
+    let head = read_head(&mut client).await?;
+    let Some(host) = extract_host(&head) else {
+        return respond_error(&mut client, 400, "Bad Request", "Missing Host header.").await;
+    };
+    let bare_host = host_key(&host);
+    let target = extract_target(&head);
+    let path = match target.as_deref() {
+        Some(t) if t.starts_with('/') && !t.starts_with("//") => t,
+        _ => "/",
+    };
+    let location = if tls_port == 443 {
+        format!("https://{bare_host}{path}")
+    } else {
+        format!("https://{bare_host}:{tls_port}{path}")
+    };
+    let response = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\n\
+         Location: {location}\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    client.write_all(response.as_bytes()).await?;
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
 /// Accept loop for a TLS listener: complete the handshake, then hand the decrypted stream to the
 /// same [`handle`] the plain front door uses.
 ///

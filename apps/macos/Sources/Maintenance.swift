@@ -44,6 +44,25 @@ struct MaintenanceFooter: View {
                 },
                 openIssue: { model.openIssue() }
             )
+
+            if offerUpdate, model.dnsAndSSLReady {
+                HStack(spacing: 8) {
+                    if model.settingUpDNS {
+                        ProgressView().controlSize(.small)
+                        Text("Setting up DNS and SSL…")
+                            .font(ADI.TextStyle.label)
+                            .foregroundStyle(ADI.ink3)
+                    } else {
+                        Button("Resetup DNS and SSL") {
+                            model.setupDNSAndSecurity()
+                        }
+                        .buttonStyle(.adi(.normal, .small))
+                        .disabled(model.busy)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 22)
+            }
         }
     }
 }

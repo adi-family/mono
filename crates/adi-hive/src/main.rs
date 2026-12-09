@@ -94,10 +94,13 @@ async fn main() -> anyhow::Result<()> {
         Some(shared::wake_path()),
     ));
 
-    let mut bound = Vec::with_capacity(resolved.binds.len());
+    let mut bound = Vec::with_capacity(resolved.binds.len() + resolved.tls_binds.len());
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
-    bind_plain(&resolved, &route_rx, &demand, &mut bound, &mut tasks).await;
-    bind_tls(&path, &resolved, &route_rx, &demand, &mut bound, &mut tasks).await;
+    let tls_port = bind_tls(&path, &resolved, &route_rx, &demand, &mut bound, &mut tasks).await;
+    bind_plain(
+        &resolved, &route_rx, &demand, tls_port, &mut bound, &mut tasks,
+    )
+    .await;
 
     if tasks.is_empty() {
         // Name them: this is the last line before the process exits, and under a supervisor that
@@ -250,6 +253,7 @@ async fn bind_plain(
     resolved: &config::Resolved,
     route_rx: &watch::Receiver<Arc<Router>>,
     demand: &Arc<Demand>,
+    redirect_tls_port: Option<u16>,
     bound: &mut Vec<String>,
     tasks: &mut Vec<JoinHandle<()>>,
 ) {
@@ -258,13 +262,21 @@ async fn bind_plain(
         match TcpListener::bind(addr).await {
             Ok(listener) => {
                 let local = listener.local_addr().unwrap_or(*addr);
-                info!(%local, "listening");
-                bound.push(local.to_string());
-                tasks.push(tokio::spawn(proxy::serve(
-                    listener,
-                    route_rx.clone(),
-                    Arc::clone(demand),
-                )));
+                if let Some(tls_port) = redirect_tls_port {
+                    info!(%local, tls_port, "listening (redirecting to HTTPS)");
+                    bound.push(local.to_string());
+                    tasks.push(tokio::spawn(proxy::serve_redirect_https(
+                        listener, tls_port,
+                    )));
+                } else {
+                    info!(%local, "listening");
+                    bound.push(local.to_string());
+                    tasks.push(tokio::spawn(proxy::serve(
+                        listener,
+                        route_rx.clone(),
+                        Arc::clone(demand),
+                    )));
+                }
             }
             Err(e) => {
                 warn!(%addr, error = %e, "could not bind (privileged port needs root, or in use?); skipping");
@@ -274,8 +286,8 @@ async fn bind_plain(
 }
 
 /// Add the HTTPS front door, when the config asks for one, appending whatever bound to `bound` and
-/// `tasks`. Everything about it is best-effort: a certificate we can't mint or a port we can't take
-/// is a warning, never a reason to drop the plain-HTTP front door `app.adi` already depends on.
+/// `tasks`. Returns the bound TLS port when at least one TLS listener came up, so plain HTTP
+/// listeners can redirect to HTTPS.
 async fn bind_tls(
     path: &Path,
     resolved: &config::Resolved,
@@ -283,9 +295,9 @@ async fn bind_tls(
     demand: &Arc<Demand>,
     bound: &mut Vec<String>,
     tasks: &mut Vec<JoinHandle<()>>,
-) {
+) -> Option<u16> {
     if resolved.tls_binds.is_empty() {
-        return;
+        return None;
     }
     let hosts: Vec<String> = resolved.routes.iter().map(|r| r.host.clone()).collect();
     // The mesh SANs are minted once, at start: a node paired later is covered from the next start,
@@ -299,7 +311,7 @@ async fn bind_tls(
         Ok(ready) => ready,
         Err(e) => {
             warn!(error = %e, "TLS unavailable; serving plain HTTP only");
-            return;
+            return None;
         }
     };
     if ready.ca_is_new {
@@ -312,6 +324,7 @@ async fn bind_tls(
         info!(ca = %ready.ca_path.display(), "using the existing local CA");
     }
     let acceptor = tokio_rustls::TlsAcceptor::from(ready.config);
+    let mut bound_port = None;
     for addr in &resolved.tls_binds {
         ensure_loopback_alias(addr.ip());
         match TcpListener::bind(addr).await {
@@ -319,6 +332,7 @@ async fn bind_tls(
                 let local = listener.local_addr().unwrap_or(*addr);
                 info!(%local, "listening (TLS)");
                 bound.push(format!("{local} (tls)"));
+                bound_port.get_or_insert(local.port());
                 tasks.push(tokio::spawn(proxy::serve_tls(
                     listener,
                     acceptor.clone(),
@@ -332,6 +346,7 @@ async fn bind_tls(
             ),
         }
     }
+    bound_port
 }
 
 /// Say so when a **root** hive is reading a config an ordinary user can write.

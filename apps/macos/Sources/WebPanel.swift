@@ -3,13 +3,14 @@ import Security
 import SwiftUI
 import WebKit
 
-/// The page behind `PanelWindow`: a `WKWebView`, everything the bar above it needs to know, and
-/// the two decisions a web view has to make on its own — what leaves for the default browser, and
-/// what a page's `confirm()` is answered with.
+/// The page behind `PanelWindow`: a `WKWebView` locked to the control panel (`app.<domain>`),
+/// opening anything else in the default browser, and implementing the native JS dialogs and file
+/// picker WebKit delegates to its embedder.
 ///
-/// This is a viewer, not a second control panel. Every button in it is a browser button, and the
-/// thing it browses is the panel `adi-app` already serves; the house rule that control logic lives
-/// in `adi-core` is not bent by it, because nothing here decides anything about the install.
+/// This is a viewer, not a browser and not a second control panel. Every button in it is a browser
+/// control, and the thing it displays is the panel `adi-app` already serves; the house rule that
+/// control logic lives in `adi-core` is not bent by it, because nothing here decides anything
+/// about the install.
 ///
 /// Deliberately *not* `@MainActor`. WebKit's delegate protocols are not actor-isolated, and a
 /// main-actor class satisfying them warns today and is rejected under Swift 6. Everything here is
@@ -18,32 +19,10 @@ import WebKit
 final class WebPanel: NSObject, ObservableObject, Identifiable {
     let id = UUID()
 
-    /// Where this tab opens: the panel for the first one, a dashboard's host for the rest.
+    /// The control panel's home URL (`https://app.<domain>/`).
     let home: URL
 
-    /// Whether this tab is the app itself. The app's tab cannot be closed, and cannot be navigated
-    /// off its own host — a link that would take it somewhere else opens a tab instead, which is
-    /// what makes "the first tab is always the control panel" true rather than merely usual.
-    ///
-    /// Not the same thing as `pinned` below, though both keep a tab where it is: this one is a fact
-    /// about the window and is decided when the tab is made; that one is something the operator did.
-    let isApp: Bool
-
-    /// Whether the operator asked to keep this tab (`PanelTabs.togglePin`).
-    ///
-    /// A pinned tab sits at the front of the strip, so it keeps the same ⌘-number as tabs open and
-    /// close around it, and it stops answering the two gestures that close a tab *under the pointer*
-    /// — the ⨯ on the chip, which it no longer draws, and the wheel-click. ⌘W and the tab menu's own
-    /// *Close Tab* still close it: both name what they are about to do, which is exactly what the
-    /// other two cannot.
-    @Published var pinned = false
-
-    /// What the operator called this tab, if they called it anything (the tab's own menu, through
-    /// `rename`). It beats the page's own title in `label` — a dashboard that titles every one of
-    /// its pages "Grafana" is the case this exists for.
-    @Published private(set) var name: String?
-
-    /// The page's own title, for the tab to wear. Empty until the page says.
+    /// The page's own title, for the window to wear. Empty until the page says.
     @Published private(set) var title = ""
     @Published private(set) var canGoBack = false
     @Published private(set) var canGoForward = false
@@ -51,32 +30,25 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
     /// Why the last navigation failed, until the next one starts.
     @Published private(set) var failure: String?
 
-    /// Where a link that wants a window of its own goes. Set by `PanelTabs`, which is the only
-    /// thing that can make one — a page cannot open a tab, it can only ask for one.
-    var openInNewTab: ((URL) -> Void)?
-
     let webView: WKWebView
 
-    /// Held for as long as the tab is: dropping these stops the observations.
+    /// Held for as long as the panel is: dropping these stops the observations.
     private var observations: [NSKeyValueObservation] = []
 
-    init(home: URL, isApp: Bool = false) {
+    init(home: URL) {
         self.home = home
-        self.isApp = isApp
 
         let configuration = WKWebViewConfiguration()
         // The default, persistent data store. The panel keeps view state in `localStorage` and
         // the front door's hosts are stable across launches on purpose, so a window that forgot
         // where it was every time would be a demo of the panel rather than the panel.
         configuration.websiteDataStore = .default()
-        configuration.userContentController.addUserScript(Self.nativeFlag)
-        webView = PageView(frame: .zero, configuration: configuration)
+        webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        // The two-finger swipe, which is the only back gesture anyone tries. Safe here in a way it
-        // is not on the phone: this window has a back button on screen as well.
+        // The two-finger swipe, which is the only back gesture anyone tries.
         webView.allowsBackForwardNavigationGestures = true
         // The page surface behind the page — the frame before the panel paints, and the rubber
         // band past its end. Without it both are the opaque white a `WKWebView` starts on, which
@@ -89,11 +61,8 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
         }
 
         // The title is watched rather than sampled. A page sets `document.title` when it likes —
-        // at parse time, or after its script has run, which for a dashboard is *after* the load
-        // finished — so reading it in the navigation callbacks catches it only sometimes. Sampling
-        // it was flaky in exactly the way that matters: the same tab came up "ADI — agents on your
-        // own machine" one run and "landing.adi" the next, and the tab's name is the only thing
-        // there is to click on.
+        // at parse time, or after its script has run — so reading it in the navigation callbacks
+        // catches it only sometimes.
         observations = [
             webView.observe(\.title) { [weak self] view, _ in
                 self?.title = view.title ?? ""
@@ -101,7 +70,7 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
         ]
     }
 
-    // MARK: what the bar does
+    // MARK: navigation controls
 
     /// Load the panel, once. Called when the window appears, which SwiftUI may do more than once
     /// per window — the guard is what keeps a redraw from throwing away where you had navigated
@@ -115,25 +84,16 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
     func goForward() { webView.goForward() }
     func stop() { webView.stopLoading() }
 
-    /// Reload — or load this tab's page, if the first attempt failed and there is nothing to
-    /// reload.
+    /// Reload — or load the panel, if the first attempt failed and there is nothing to reload.
     func reload() {
         if webView.url == nil { load(home) } else { webView.reload() }
     }
 
     /// ⇧⌘R: reload without the cache, the way a browser's hard reload does.
-    ///
-    /// Worth its own keystroke here rather than being a browser habit copied for the sake of it. A
-    /// dashboard is a bun-served bundle that somebody may have just rebuilt, and an ordinary reload
-    /// is entitled to hand back the JavaScript it already has — which is precisely the case where
-    /// pressing ⌘R twice and seeing no change is most confusing.
     func reloadFromOrigin() {
         if webView.url == nil { load(home) } else { webView.reloadFromOrigin() }
     }
 
-    /// Send this tab somewhere. Used when a link asks for a host that is already open in a tab:
-    /// the tab is brought forward and taken to the page the link named, rather than a second tab
-    /// for the same dashboard appearing every time somebody clicks it.
     func load(_ url: URL) {
         failure = nil
         webView.load(URLRequest(url: url))
@@ -147,9 +107,9 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
 
     // MARK: zoom
 
-    /// How far this page is blown up. Per tab, and not remembered across launches: a dashboard
-    /// zoomed in to read one number is not a preference, and a window that came back at 175% with
-    /// no visible reason why would be a bug report.
+    /// How far this page is blown up. Not remembered across launches: a page zoomed in to read
+    /// one number is not a preference, and a window that came back at 175% with no visible reason
+    /// why would be a bug report.
     @Published private(set) var zoom: Double = 1
 
     /// The stops ⌘+ and ⌘− walk, which are a browser's. A multiplier per press would take the same
@@ -170,9 +130,6 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
 
     // MARK: find in page
 
-    /// Whether the find bar is open on this tab, and what is in it. Per tab, because a search is
-    /// about the page you are looking at — switching tabs and finding the other tab's query still
-    /// in the box would be a search of the wrong document.
     @Published private(set) var finding = false
     @Published var query = ""
 
@@ -218,84 +175,43 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
         }
     }
 
-    /// Tell the page it is in the app, before any of it runs.
-    ///
-    /// The app wears the mark and the wordmark as its first tab, so the page must not draw them
-    /// again a few pixels below (`adi-webapp`'s `native::in_app`, read by `launcher::brand` and
-    /// `launcher::floating`). A user script rather than a User-Agent suffix: the UA is sent to
-    /// every host this window opens and to every request they make, and this is nobody's business
-    /// but the page's.
-    ///
-    /// The menu those triggers opened is still there and still ⌘K — the page listens for the
-    /// keystroke itself, and nothing here touches that.
-    ///
-    /// `atDocumentStart`, `forMainFrameOnly: false`, so it is true before the WASM boots and in
-    /// whatever the page frames.
-    private static let nativeFlag = WKUserScript(
-        source: "window.__adiNative = true;",
-        injectionTime: .atDocumentStart,
-        forMainFrameOnly: false
-    )
-
-    /// What this tab says it is: the name it was given, else the page's own title, else the host it
-    /// is on until there is one.
+    /// What this window says it is: the page's own title, else the host it is on until there is one.
     var label: String {
-        if let name { return name }
         if !title.isEmpty { return title }
-        return webView.url?.host ?? home.host ?? "…"
+        return webView.url?.host ?? home.host ?? "ADI"
     }
 
-    /// Call this tab something. Blank puts it back to whatever the page calls itself — which is the
-    /// only undo a rename needs, and is what an emptied box means rather than a tab with no name.
-    func rename(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        name = trimmed.isEmpty ? nil : trimmed
-    }
-
-    /// Read the page's own state back into the bar.
+    /// Read the page's own state back into published properties.
     private func sync() {
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         title = webView.title ?? ""
     }
 
-    /// Whether a URL belongs to this install: its own zone (`app.adi`, `<project>.adi`, and the
-    /// `….n.adi` names a node's services are fronted under) or a loopback port, which is how a
-    /// service is reached before it has a host of its own.
+    /// Whether a URL belongs to the control panel itself (`app.<domain>`).
     ///
-    /// The zone is the flavour's, not the literal `adi`: a dev build browses `.adi-dev`, and
-    /// sending its links to the release install's zone is exactly the mix-up `ADIDomain` exists
-    /// to prevent.
+    /// Only pages on the control panel's own host stay inside this window; every other page —
+    /// dashboards, hive services, localhost ports, and external sites — opens in a new tab in the
+    /// default browser.
+    private func isAppHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), let homeHost = home.host?.lowercased() else {
+            return false
+        }
+        return host == homeHost
+    }
+
+    private static func isWebURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
+    /// Whether a URL belongs to this install: its own zone (`app.adi`, `<project>.adi`, and the
+    /// `….n.adi` names a node's services are fronted under) or a loopback port. Used to decide
+    /// which TLS challenges trust the front door's own CA.
     static func isLocal(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return url.isFileURL }
         if host == Core.domain || host.hasSuffix(".\(Core.domain)") { return true }
         return ["localhost", "127.0.0.1", "::1"].contains(host)
-    }
-}
-
-// MARK: - the one key the page does not get
-
-/// The tab's web view, with a single keystroke handed back to the window.
-///
-/// WebKit claims ⌃⇥ as a key equivalent of its own — inside a page it walks the focus ring — and a
-/// *view's* key equivalent is offered before the menu bar's, so **Show Next Tab** never saw the
-/// keystroke while a page had the keyboard. Measured, with the web view first responder: ⌃⇥ moved
-/// nothing, the very same event handed straight to the main menu switched tabs, and a ⌃-letter item
-/// on that menu fired normally — so what WebKit takes is the Tab key, not the modifier.
-///
-/// Between the window's tabs and the page's focus ring the window wins: ⌃⇥ is declined here and
-/// falls through to the menu bar, and everything else is passed on untouched. Tab on its own — which
-/// is how a form is actually walked — is not a key equivalent and never comes through here at all.
-final class PageView: WKWebView {
-    /// Tab.
-    private static let tabKey: UInt16 = 48
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if event.keyCode == Self.tabKey, mods.contains(.control), !mods.contains(.command) {
-            return false
-        }
-        return super.performKeyEquivalent(with: event)
     }
 }
 
@@ -310,39 +226,33 @@ extension WebPanel: WKNavigationDelegate {
             return
         }
 
-        // A click that leaves this machine leaves this window: an issue tracker, a docs site,
-        // somebody's repository. A *click* only — a redirect, a form post or a subframe is the
-        // page doing its job, and a page whose own hop through some other origin opened in Safari
-        // would never come back to finish.
-        if navigationAction.navigationType == .linkActivated, !Self.isLocal(url) {
+        // ⌘-click always opens in a new tab in the default browser.
+        let isLinkClick = navigationAction.navigationType == .linkActivated
+        if isLinkClick, navigationAction.modifierFlags.contains(.command), Self.isWebURL(url) {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
         }
 
-        // Two ways a navigation on this machine becomes a tab instead.
-        //
-        // Anything that would carry the *app's* tab off the panel's own host — not clicks only:
-        // a `window.location`, a meta refresh and a redirect are navigations too, and an invariant
-        // that holds for one kind of navigation and not the others is not an invariant. It is what
-        // makes "the first tab is the control panel" a fact rather than a habit.
-        //
-        // And a ⌘-click, anywhere, because that is what a ⌘-click has always meant.
+        // Anything that would navigate the main frame off `app.<domain>` — clicks, redirects,
+        // `window.location` — opens in the default browser instead, keeping this window dedicated
+        // to the control panel. Non-HTTP(S) internal URLs (`about:blank`, `blob:`, `data:`) stay
+        // allowed.
         let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
-        let commandClick = navigationAction.navigationType == .linkActivated
-            && navigationAction.modifierFlags.contains(.command)
-        if mainFrame, leavesAppHost(url) || commandClick, let openInNewTab {
-            openInNewTab(url)
+        if mainFrame, Self.isWebURL(url), !isAppHost(url) {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+
+        // A link clicked inside a subframe that leaves `app.<domain>` also opens in the browser.
+        if !mainFrame, isLinkClick, Self.isWebURL(url), !isAppHost(url) {
+            NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
         }
 
         decisionHandler(.allow)
-    }
-
-    /// Whether this navigation would carry the app's own tab off the host it opens on.
-    private func leavesAppHost(_ url: URL) -> Bool {
-        isApp && url.host != home.host
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -430,19 +340,18 @@ extension WebPanel: WKNavigationDelegate {
 
 extension WebPanel: WKUIDelegate {
     /// `target="_blank"` and `window.open`, which is how the panel links to every dashboard and
-    /// every hive service it lists. A page asking for a window of its own gets a **tab** when the
-    /// thing it names is on this machine, and the default browser when it is not.
+    /// every hive service it lists. Anything outside `app.<domain>` (or ⌘-clicked) opens in a new
+    /// tab in the default browser; an `app.<domain>` link loads in this window.
     ///
-    /// Returning nil is what tells WebKit not to expect a web view back — the tab makes its own.
+    /// Returning nil tells WebKit not to expect a new web view back.
     func webView(_ webView: WKWebView,
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url {
-            if !Self.isLocal(url) {
+            let commandClick = navigationAction.modifierFlags.contains(.command)
+            if commandClick || !isAppHost(url) {
                 NSWorkspace.shared.open(url)
-            } else if let openInNewTab {
-                openInNewTab(url)
             } else {
                 webView.load(navigationAction.request)
             }
@@ -492,9 +401,7 @@ extension WebPanel: WKUIDelegate {
     /// The file picker, for the same reason the three above are here. A page cannot open one by
     /// itself — `<input type=file>` asks its embedder — and WebKit's answer to a `WKUIDelegate`
     /// that does not implement this is *nothing at all*: the composer's paperclip opens no window,
-    /// logs no error, and looks like a dead button. Verified against WebKit directly: it asks for
-    /// the panel even though the input behind the paperclip is `display:none`, so nothing on the
-    /// page's side needs changing.
+    /// logs no error, and looks like a dead button.
     func webView(_ webView: WKWebView,
                  runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo,

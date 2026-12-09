@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import Security
 
 /// Bridges the app to `adi-core` by running the bundled `adi-mono` CLI. The app owns
 /// no launchd/config/route logic anymore — every action is `adi-mono <args>`, and live
@@ -18,6 +20,12 @@ enum Core {
     struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }
+    }
+
+    /// The launchd label prefix for this install — `family.adi.app`, or `family.adi-dev.app`.
+    static var labelPrefix: String {
+        (Bundle.main.object(forInfoDictionaryKey: "ADILabelPrefix") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "family.adi.app"
     }
 
     /// The zone this install serves — `adi`, or `adi-dev` for a dev build. From the bundle's
@@ -40,15 +48,16 @@ enum Core {
         URL(string: "https://app.\(domain)/") ?? URL(string: "https://app.adi/")!
     }
 
-    /// The front door's certificate authority, `~/<ADI_DIR>/mono/hive/tls/ca.pem` — `adi-hive`
-    /// writes it beside the `hive.yaml` it serves from. `ADIDir` is stamped by build.sh with the
-    /// flavour's store directory, so a dev bundle pins the dev install's CA and not the real one.
+    /// The front door's certificate authority, `~/<ADI_DIR>/mono/dns/tls/ca.pem` — `adi-hive`
+    /// writes it beside the `hive-frontdoor.yaml` it serves from. `ADIDir` is stamped by build.sh
+    /// with the flavour's store directory, so a dev bundle pins the dev install's CA and not the
+    /// real one.
     static var frontDoorCA: URL {
         let dir = (Bundle.main.object(forInfoDictionaryKey: "ADIDir") as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? ".adi"
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(dir)
-            .appendingPathComponent("mono/hive/tls/ca.pem")
+            .appendingPathComponent("mono/dns/tls/ca.pem")
     }
 
     private static var binaryPath: String {
@@ -129,6 +138,18 @@ enum Core {
         return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
+    /// Run `adi-mono <args>` as root behind the native macOS SecurityAgent prompt (supports Touch ID
+    /// and Apple Watch, shows the ADI app icon, and avoids the `osascript` malware warning).
+    /// Blocking — callers run it off the main thread.
+    static func runAdmin(_ args: [String], prompt: String) -> (status: Int32, output: String) {
+        var fullArgs: [String] = []
+        if let flavor {
+            fullArgs += ["--flavor", flavor]
+        }
+        fullArgs += args
+        return AdminAuth.run(binaryPath, args: fullArgs, prompt: prompt)
+    }
+
     /// `adi-mono status --json`, decoded into the report the menu renders.
     static func report() -> Report? {
         let result = run(["status", "--json"])
@@ -206,5 +227,95 @@ enum Core {
                 : complaint))
         }
         return .success(decoded)
+    }
+}
+
+/// Native macOS elevation via Security.framework (`AuthorizationCopyRights` +
+/// `AuthorizationExecuteWithPrivileges`), which displays the standard Touch ID / password sheet
+/// branded with ADI's own icon rather than `osascript`'s unsigned-script warning.
+private enum AdminAuth {
+    private typealias ExecuteFn = @convention(c) (
+        AuthorizationRef,
+        UnsafePointer<CChar>,
+        AuthorizationFlags,
+        UnsafePointer<UnsafeMutablePointer<CChar>?>,
+        UnsafeMutablePointer<UnsafeMutablePointer<FILE>?>?
+    ) -> OSStatus
+
+    static func run(_ executablePath: String, args: [String], prompt: String) -> (status: Int32, output: String) {
+        var authRef: AuthorizationRef?
+        var status = AuthorizationCreate(nil, nil, [], &authRef)
+        guard status == errAuthorizationSuccess, let auth = authRef else {
+            return (-1, "AuthorizationCreate failed (\(status))")
+        }
+        defer { AuthorizationFree(auth, []) }
+
+        let rightStatus: OSStatus = kAuthorizationRightExecute.withCString { rightName in
+            kAuthorizationEnvironmentPrompt.withCString { promptKey in
+                prompt.withCString { promptVal in
+                    var rightItem = AuthorizationItem(name: rightName, valueLength: 0, value: nil, flags: 0)
+                    var envItem = AuthorizationItem(
+                        name: promptKey,
+                        valueLength: strlen(promptVal),
+                        value: UnsafeMutableRawPointer(mutating: promptVal),
+                        flags: 0
+                    )
+                    return withUnsafeMutablePointer(to: &rightItem) { rightPtr in
+                        withUnsafeMutablePointer(to: &envItem) { envPtr in
+                            var rights = AuthorizationRights(count: 1, items: rightPtr)
+                            var env = AuthorizationEnvironment(count: 1, items: envPtr)
+                            let flags: AuthorizationFlags = [
+                                .interactionAllowed,
+                                .extendRights,
+                                .preAuthorize,
+                            ]
+                            return AuthorizationCopyRights(auth, &rights, &env, flags, nil)
+                        }
+                    }
+                }
+            }
+        }
+        if rightStatus == errAuthorizationCanceled {
+            return (128, "")
+        }
+        guard rightStatus == errAuthorizationSuccess else {
+            return (-1, "Authorization failed (\(rightStatus))")
+        }
+
+        guard let handle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+              let sym = dlsym(handle, "AuthorizationExecuteWithPrivileges")
+        else {
+            return (-1, "Security.framework does not export AuthorizationExecuteWithPrivileges")
+        }
+        let execFn = unsafeBitCast(sym, to: ExecuteFn.self)
+
+        var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+        cArgs.append(nil)
+        defer { cArgs.forEach { if let p = $0 { free(p) } } }
+
+        var pipe: UnsafeMutablePointer<FILE>?
+        status = executablePath.withCString { pathPtr in
+            cArgs.withUnsafeBufferPointer { buf in
+                execFn(auth, pathPtr, [], buf.baseAddress!, &pipe)
+            }
+        }
+        guard status == errAuthorizationSuccess else {
+            return (-1, "AuthorizationExecuteWithPrivileges failed (\(status))")
+        }
+
+        var data = Data()
+        if let pipe {
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = fread(&buffer, 1, buffer.count, pipe)
+                if n > 0 {
+                    data.append(contentsOf: buffer[0..<n])
+                } else {
+                    break
+                }
+            }
+            fclose(pipe)
+        }
+        return (0, String(data: data, encoding: .utf8) ?? "")
     }
 }

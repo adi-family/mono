@@ -78,10 +78,23 @@ pub fn run_with_env<S: AsRef<OsStr>>(env: &[(&str, String)], argv: &[S]) -> Outp
 /// compiling a call to an `osascript` that is not there.
 #[cfg(target_os = "macos")]
 pub fn run_admin(code: &str) -> Output {
+    // Already running as root (e.g. launched by ADI.app via AuthorizationExecuteWithPrivileges,
+    // or under `sudo`): execute directly without raising a second osascript prompt.
+    if is_root() {
+        return run(&["/bin/sh", "-c", code]);
+    }
     // Escape for AppleScript string literal: backslash first, then double-quote.
     let escaped = code.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("do shell script \"{escaped}\" with administrator privileges");
     run(&["/usr/bin/osascript", "-e", &script])
+}
+
+#[cfg(target_os = "macos")]
+fn is_root() -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() == 0 }
 }
 
 #[cfg(windows)]

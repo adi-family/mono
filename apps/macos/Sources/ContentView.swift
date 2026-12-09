@@ -44,6 +44,16 @@ struct ContentView: View {
         // this is the view that can open it. `openWindow` on an already-open window brings it
         // forward, so pressing the button twice does what pressing it twice means.
         .onReceive(model.showPanel) { openWindow(id: PanelWindow.sceneID) }
+        .sheet(isPresented: $model.showApprovalGuide) {
+            BackgroundApprovalSheet(
+                openSettings: { HelperClient.openBackgroundSettings() },
+                continueSetup: {
+                    model.showApprovalGuide = false
+                    model.setupDNSAndSecurity()
+                },
+                cancel: { model.showApprovalGuide = false }
+            )
+        }
         .alert(model.notice?.title ?? "",
                isPresented: Binding(get: { model.notice != nil },
                                     set: { if !$0 { model.notice = nil } })) {
@@ -114,14 +124,28 @@ struct ContentView: View {
 
     private var readyStep: some View {
         // One thing to read, one thing to change, one thing to press — in that order. The state
-        // is information and has no button; the switch is a setting; the panel is the action.
+        // is information and has no button; the switch and mode are settings; the panel is the
+        // action.
         VStack(alignment: .leading, spacing: 12) {
             StatusLine(state: model.powerState, title: model.statusSummary)
             ServicesToggle(isOn: model.servicesOn, busy: model.busy)
+            PanelModePicker(selection: $model.panelMode)
             DashboardButton(busy: model.launching, accent: !model.updateAvailable) {
                 model.openDashboard()
             }
             .padding(.top, 8)
+            if !model.dnsAndSSLReady {
+                Button(action: { model.setupDNSAndSecurity() }) {
+                    HStack(spacing: 6) {
+                        if model.settingUpDNS {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(model.settingUpDNS ? "Setting up DNS and SSL…" : "Setup DNS and security (SSL)")
+                    }
+                }
+                .buttonStyle(.adi(.normal, wide: true))
+                .disabled(model.busy || model.settingUpDNS)
+            }
         }
     }
 }
@@ -214,5 +238,101 @@ struct PermissionRow: View {
             }
         }
         .padding(.vertical, 10)
+    }
+}
+
+/// Two-mode segmented control choosing whether *Open control panel* opens the built-in app window
+/// or the system default browser (§6: raised surface, chosen segment a tone change).
+private struct PanelModePicker: View {
+    @Binding var selection: PanelMode
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Open in")
+                .font(ADI.TextStyle.label)
+                .foregroundStyle(ADI.ink3)
+
+            HStack(spacing: 2) {
+                ForEach(PanelMode.allCases) { mode in
+                    let active = selection == mode
+                    Button {
+                        selection = mode
+                    } label: {
+                        Text(mode.title)
+                            .font(active ? ADI.sans(13, .medium) : ADI.sans(13, .regular))
+                            .foregroundStyle(active ? ADI.ink : ADI.ink2)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(
+                                active ? ADI.bgActive : Color.clear,
+                                in: RoundedRectangle(cornerRadius: ADI.Radius.sm)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: ADI.Radius.sm))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(ADI.bgRaise, in: RoundedRectangle(cornerRadius: ADI.Radius.md))
+            .overlay(
+                RoundedRectangle(cornerRadius: ADI.Radius.md)
+                    .stroke(ADI.line, lineWidth: 1)
+            )
+        }
+    }
+}
+
+/// Visual guide shown before opening System Settings → Login Items so the user can see the exact
+/// **Background App Activity → ADI** toggle to enable.
+private struct BackgroundApprovalSheet: View {
+    let openSettings: () -> Void
+    let continueSetup: () -> Void
+    let cancel: () -> Void
+
+    private static let guideImage: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "background-activity-guide", withExtension: "png") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Allow ADI in the background")
+                    .font(ADI.TextStyle.section)
+                    .foregroundStyle(ADI.ink)
+                Text("In System Settings, turn on ADI under Background App Activity, then click Continue.")
+                    .font(ADI.TextStyle.small)
+                    .foregroundStyle(ADI.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let image = Self.guideImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: ADI.Radius.md))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ADI.Radius.md)
+                            .stroke(ADI.lineStrong, lineWidth: 1)
+                    )
+            }
+
+            HStack(spacing: 8) {
+                Button("Cancel", action: cancel)
+                    .buttonStyle(.adi(.quiet))
+                Spacer(minLength: 0)
+                Button("Open System Settings", action: openSettings)
+                    .buttonStyle(.adi(.normal))
+                Button("Continue", action: continueSetup)
+                    .buttonStyle(.adi(.accent))
+            }
+            .padding(.top, 2)
+        }
+        .padding(20)
+        .frame(width: 440)
+        .background(ADI.bgSide)
+        .preferredColorScheme(.dark)
     }
 }

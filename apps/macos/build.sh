@@ -132,6 +132,7 @@ plutil -replace CFBundleIdentifier -string "$ADI_BUNDLE_ID" "$APP/Contents/Info.
 plutil -replace CFBundleExecutable -string "$APP_NAME" "$APP/Contents/Info.plist"
 plutil -replace ADIFlavor -string "$ADI_FLAVOR" "$APP/Contents/Info.plist"
 plutil -replace ADIDomain -string "$ADI_DOMAIN" "$APP/Contents/Info.plist"
+plutil -replace ADILabelPrefix -string "$ADI_LABEL_PREFIX" "$APP/Contents/Info.plist"
 plutil -replace ADIDir -string "$ADI_DIR" "$APP/Contents/Info.plist"
 # The panel window is a WKWebView on https://app.$ADI_DOMAIN, but its pages still link to plain
 # http:// hosts in the zone, and App Transport Security blocks those unless the zone is excepted
@@ -154,6 +155,7 @@ plutil -replace NSAppTransportSecurity -json "{
 # with their OFL beside them. Info.plist's ATSApplicationFontsPath points at this directory, so
 # the app registers them at launch; missing, the views fall back to the system face.
 cp -R "$SCRIPT_DIR/Resources/Fonts" "$APP/Contents/Resources/Fonts"
+cp "$SCRIPT_DIR/Resources/background-activity-guide.png" "$APP/Contents/Resources/background-activity-guide.png"
 plutil -replace CFBundleIconFile -string "$APP_NAME" "$APP/Contents/Info.plist"
 # adi-mono resolves the service binaries as siblings, so they all live side by side
 # in Resources (the user Hive supervises adi-channelsd). Fuse the
@@ -179,14 +181,43 @@ echo "==> compiling Swift (universal: ${SWIFT_ARCHES[*]}, macos$DEPLOY_TARGET)"
 SWIFT_TMP="$(mktemp -d)"
 trap 'rm -rf "$SWIFT_TMP"' EXIT
 swift_slices=()
+helper_slices=()
 for a in "${SWIFT_ARCHES[@]}"; do
     swiftc -parse-as-library -O \
         -target "${a}-apple-macos${DEPLOY_TARGET}" \
         -o "$SWIFT_TMP/$APP_NAME-$a" \
         "$SCRIPT_DIR"/Sources/*.swift
     swift_slices+=("$SWIFT_TMP/$APP_NAME-$a")
+
+    swiftc -parse-as-library -O \
+        -target "${a}-apple-macos${DEPLOY_TARGET}" \
+        -o "$SWIFT_TMP/adi-helper-$a" \
+        "$SCRIPT_DIR/Sources/HelperProtocol.swift" \
+        "$SCRIPT_DIR/Helper/HelperMain.swift"
+    helper_slices+=("$SWIFT_TMP/adi-helper-$a")
 done
 lipo -create "${swift_slices[@]}" -output "$APP/Contents/MacOS/$APP_NAME"
+lipo -create "${helper_slices[@]}" -output "$APP/Contents/MacOS/adi-helper"
+
+mkdir -p "$APP/Contents/Library/LaunchDaemons"
+HELPER_LABEL="${ADI_LABEL_PREFIX}.helper"
+cat > "$APP/Contents/Library/LaunchDaemons/${HELPER_LABEL}.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${HELPER_LABEL}</string>
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/adi-helper</string>
+    <key>MachServices</key>
+    <dict>
+        <key>${HELPER_LABEL}</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
+EOF
 
 # Sign nested Mach-O first, then the bundle. With SIGN_ID set (a "Developer ID
 # Application" identity) we sign for distribution: hardened runtime + secure
@@ -198,6 +229,7 @@ if [ -n "${SIGN_ID:-}" ]; then
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP/Contents/Resources/adi-app"
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP/Contents/Resources/adi-channelsd"
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP/Contents/Resources/adi-mono"
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP/Contents/MacOS/adi-helper"
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP"
     codesign --verify --strict --verbose=2 "$APP"
 else
@@ -207,6 +239,7 @@ else
     codesign --force --sign - --timestamp=none "$APP/Contents/Resources/adi-app"
     codesign --force --sign - --timestamp=none "$APP/Contents/Resources/adi-channelsd"
     codesign --force --sign - --timestamp=none "$APP/Contents/Resources/adi-mono"
+    codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/adi-helper"
     codesign --force --sign - --timestamp=none "$APP"
 fi
 

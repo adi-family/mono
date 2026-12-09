@@ -25,9 +25,9 @@ struct ADIApp: App {
             PanelWindow(home: Core.panelURL)
         }
         .defaultSize(width: 1180, height: 800)
-        // A title bar of its own line, with the tabs on the next one — and it stays **AppKit's**,
-        // so double-click to zoom or minimise (as that Mac is set to), drag, and the rest work
-        // because they are the real thing rather than an imitation.
+        // A title bar of its own — and it stays **AppKit's**, so double-click to zoom or minimise
+        // (as that Mac is set to), drag, and the rest work because they are the real thing rather
+        // than an imitation.
         //
         // `.hiddenTitleBar` is here for one of the two things it does: it makes SwiftUI *want* the
         // title bar transparent, which is what lets the window's own `--bg-side` show through
@@ -36,10 +36,10 @@ struct ADIApp: App {
         // click in it; `WindowChrome` takes that bit back out and keeps it out.
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
-        // ⌘R and ⌘W, on the menu bar (`PanelCommands`). Attached to this scene because it is the
-        // window they are for, though a menu bar belongs to the app: the items are on it whichever
-        // window is front, and it is `FrontPanel` — which knows the panel's tabs and whether the
-        // panel has the keyboard — that decides what they do and whether they can be pressed.
+        // ⌘R, ⌘W, ⌘F, zoom, etc., on the menu bar (`PanelCommands`). Attached to this scene because
+        // it is the window they are for, though a menu bar belongs to the app: the items are on it
+        // whichever window is front, and it is `FrontPanel` — which knows the panel and whether it
+        // has the keyboard — that decides what they do and whether they can be pressed.
         .commands { PanelCommands() }
     }
 }

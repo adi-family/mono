@@ -35,6 +35,8 @@
          shelling out to ask. Restamped per flavour by build.sh alongside ADIFlavor. -->
     <key>ADIDomain</key>
     <string>adi</string>
+    <key>ADILabelPrefix</key>
+    <string>family.adi.app</string>
     <!-- The store directory under $HOME, so the panel window can find the front door's CA
          (~/<ADIDir>/mono/hive/tls/ca.pem) and trust it for this zone. Restamped per flavour. -->
     <key>ADIDir</key>
