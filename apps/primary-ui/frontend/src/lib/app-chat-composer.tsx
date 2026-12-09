@@ -77,6 +77,7 @@ function useComposerState() {
   const { conversations, sourceStates } = useChatList();
   const navigate = useNavigate();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const pendingDraftRef = useRef<string | null>(null);
   const [imageDrafts, setImageDrafts] = useState<Record<string, DraftImage[]>>({});
   const imageErrors = useScopedErrors();
   // Uploads settle outside React's update cycle and need the newest list synchronously.
@@ -235,9 +236,20 @@ function useComposerState() {
     }
   }, [settled, desktop, openingRecent, recentHref, recentSaved, selectionKey, navigate]);
 
+  useEffect(() => {
+    if (enabled && !active && pendingDraftRef.current !== null) {
+      const text = pendingDraftRef.current;
+      pendingDraftRef.current = null;
+      setDrafts((current) => ({ ...current, [selectionKey]: text }));
+    }
+  }, [enabled, active, selectionKey]);
+
   return {
     draft: drafts[selectionKey] ?? "",
     setDraft: (value: string) => setDrafts((current) => ({ ...current, [selectionKey]: value })),
+    setPendingDraft: (value: string) => {
+      pendingDraftRef.current = value;
+    },
     appendDraft: (text: string) =>
       setDrafts((current) => ({
         ...current,

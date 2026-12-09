@@ -188,7 +188,7 @@ try {
     await until(() => evaluate(`!window.staleDocument && !!${q(grid)}`), "the reloaded Home is mounted");
   }
   async function ready(count = 2) {
-    await until(() => evaluate(`${q(grid)}?.getAttribute('aria-busy')==='false' && ${q('[data-slot="home-app-count"]')}?.textContent==='${count}'`), "Home catalog is settled");
+    await until(() => evaluate(`${q(grid)}?.getAttribute('aria-busy')==='false' && document.querySelectorAll('${grid} > li').length===${count}`), "Home catalog is settled");
   }
   async function setTheme(dark) {
     const toggle = '[data-slot="theme-toggle"]';
@@ -234,6 +234,89 @@ try {
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('[data-slot="app-topbar"]')).display`), 'flex');
   });
 
+  await check("Home defaults to Freeform mode without workspace text or search, and has the bottom floating dock", async () => {
+    const home = 'main[aria-label="Home"]';
+    assert.equal(await evaluate(`${q(home)}.dataset.homeMode`), "freeform");
+    assert.equal(await evaluate(`${q(home)}.innerText.includes('Your workspace')`), false);
+    assert.equal(await evaluate(`${q(home)}.innerText.includes('Open an app or start a new chat')`), false);
+    assert.equal(await evaluate(`!!${q('[aria-label="Search apps"]')}`), false);
+    assert.equal(await evaluate(`!!${q('[data-slot="home-floating-dock"]')}`), true);
+    assert.equal(await evaluate(`${q('[data-slot="home-new-chat"]')}.textContent.trim()`), "New chat");
+    assert.equal(await evaluate(`${q('[data-slot="home-list-chats"]')}.textContent.trim()`), "List chats");
+    assert.equal(await evaluate(`${q('[data-slot="home-create-app-chat"]')}.textContent.trim()`), "Create app");
+  });
+
+  await check("Freeform mode can create, rename, drag apps into, persist, and delete folders", async () => {
+    await click('[data-slot="home-new-folder"]');
+    await until(() => evaluate(`!!${q('[data-slot="home-folder-modal"]')}`), "folder modal opens");
+    assert.equal(await evaluate(`!!${q('[data-slot="home-folder-add-app"]')}`), false);
+    await fill('[data-slot="home-folder-name"]', "Work");
+    await click('[data-slot="home-folder-close"]');
+    await until(() => evaluate(`!${q('[data-slot="home-folder-modal"]')}`), "folder modal closes");
+    assert.equal(await evaluate(`document.querySelectorAll('[data-slot="home-folder-tile"]').length`), 1);
+    assert.equal(await evaluate(`${q('[data-slot="home-folder-tile"]')}.textContent.includes('Work')`), true);
+    const pts = await evaluate(`(() => {
+      const app = ${q(`${grid} > li[data-slot="home-freeform-item"]`)}.getBoundingClientRect();
+      const folder = ${q('[data-slot="home-folder-tile"]')}.getBoundingClientRect();
+      return {
+        app: { x: app.x + app.width / 2, y: app.y + app.height / 2 },
+        folder: { x: folder.x + folder.width / 2, y: folder.y + folder.height / 2 },
+      };
+    })()`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: pts.app.x, y: pts.app.y });
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: pts.folder.x, y: pts.folder.y });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: pts.folder.x, y: pts.folder.y });
+    await until(() => evaluate(`document.querySelectorAll('${grid} > li[data-slot="home-freeform-item"]').length === 1`), "app is dragged into folder");
+    await reload();
+    await until(() => evaluate(`document.querySelectorAll('[data-slot="home-folder-tile"]').length === 1`), "folder persists across reload");
+    await click('[data-slot="home-folder-tile"]');
+    await until(() => evaluate(`!!${q('[data-slot="home-folder-modal"]')} && document.querySelectorAll('[data-slot="home-folder-modal"] ul > li').length === 1`), "folder reopens with dragged app");
+    await click('[data-slot="home-folder-delete"]');
+    await until(() => evaluate(`!${q('[data-slot="home-folder-modal"]')} && document.querySelectorAll('[data-slot="home-folder-tile"]').length === 0`), "deleting folder returns apps to desktop");
+    await ready(2);
+  });
+
+  await check("iOS-style long-hover over another app creates a folder, and edge-shift reorders", async () => {
+    const first = `${grid} > li[data-slot="home-freeform-item"]:nth-of-type(1)`;
+    const second = `${grid} > li[data-slot="home-freeform-item"]:nth-of-type(2)`;
+    const rects = await evaluate(`(() => {
+      const a = ${q(first)}.getBoundingClientRect();
+      const b = ${q(second)}.getBoundingClientRect();
+      return {
+        a: { x: a.x + a.width / 2, y: a.y + a.height / 2 },
+        b: { x: b.x + b.width / 2, y: b.y + b.height / 2 },
+        bEdge: { x: b.x + b.width * 0.9, y: b.y + b.height / 2 },
+      };
+    })()`);
+
+    // 1. Shift slightly onto the outer edge of the second app -> shifts it aside without creating a folder.
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: rects.a.x, y: rects.a.y });
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: rects.bEdge.x, y: rects.bEdge.y });
+    await until(() => evaluate(`${q(second)}.dataset.col === '0'`), "second app shifts left in real time");
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: rects.bEdge.x, y: rects.bEdge.y });
+    await until(() => evaluate(`${q(first)}.dataset.col === '1' && ${q(second)}.dataset.col === '0'`), "shift commits new positions");
+    assert.equal(await evaluate(`document.querySelectorAll('[data-slot="home-folder-tile"]').length`), 0);
+    await pause(220);
+
+    // 2. Long-hover directly over the center of the other app (>=450ms) -> shows New folder badge and creates a folder on drop.
+    const afterShift = await evaluate(`(() => {
+      const a = ${q(first)}.getBoundingClientRect();
+      const b = ${q(second)}.getBoundingClientRect();
+      return {
+        a: { x: a.x + a.width / 2, y: a.y + a.height / 2 },
+        b: { x: b.x + b.width / 2, y: b.y + b.height / 2 },
+      };
+    })()`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: afterShift.a.x, y: afterShift.a.y });
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: afterShift.b.x, y: afterShift.b.y });
+    await until(() => evaluate(`!!${q('[data-slot="home-folder-create-badge"]')}`), "long-hover shows New folder badge");
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: afterShift.b.x, y: afterShift.b.y });
+    await until(() => evaluate(`!!${q('[data-slot="home-folder-modal"]')} && document.querySelectorAll('[data-slot="home-folder-modal"] ul > li').length === 2`), "dropping creates folder with both apps");
+    await click('[data-slot="home-folder-delete"]');
+    await until(() => evaluate(`!${q('[data-slot="home-folder-modal"]')} && document.querySelectorAll('[data-slot="home-folder-tile"]').length === 0`), "cleanup folder");
+    await ready(2);
+  });
+
   await check("Home has no machine filter, lock or unlock controls of its own", async () => {
     const home = 'main[aria-label="Home"]';
     assert.equal(await evaluate(`document.querySelectorAll('${home} nav, ${home} [data-slot="home-machine-filter"], ${home} [aria-label="Unavailable machines"]').length`), 0);
@@ -247,9 +330,8 @@ try {
     assert.equal(await evaluate(`${q(selector)}.textContent.trim()`), "This machine");
     assert.equal(await evaluate(`document.querySelectorAll('${grid} > li').length`), 2);
     assert.equal(await evaluate(`document.querySelectorAll('${grid} > li[data-source=""]').length`), 2);
-    assert.equal(await evaluate(`${q(app("", "Sleeping app"))}.textContent.includes('This machine')`), true);
+    assert.equal(await evaluate(`${q(app("", "Sleeping app"))}.textContent.includes('This machine')`), false);
     assert.equal(await evaluate(`${q(grid)}.textContent.includes('Archived app')`), false);
-    assert.equal(await evaluate(`${q('[data-slot="home-app-count"]')}.textContent`), "2");
   });
 
   await check("ticking machines in the topbar selector adds their apps without leaving Home", async () => {
@@ -263,7 +345,7 @@ try {
     assert.equal(await evaluate(`document.querySelectorAll('${grid} > li[data-source="server-alpha"]').length`), 4);
     await toggleMachines("server-beta");
     await ready(7);
-    assert.equal(await evaluate(`${q(app("server-beta", "CRM"))}.textContent.includes('server-beta')`), true);
+    assert.equal(await evaluate(`${q(app("server-beta", "CRM"))}.textContent.includes('server-beta')`), false);
     assert.equal(await evaluate("location.pathname + location.search"), "/");
     assert.deepEqual(await evaluate("JSON.parse(localStorage.getItem('adi-session-sources'))"), { local: true, nodes: ["server-alpha", "server-beta"] });
   });
@@ -317,7 +399,11 @@ try {
     assert.equal(await evaluate(`${q('main[aria-label="Home"]')}.innerText.includes('locked-machine')`), false);
   });
 
-  await check("search composes with the chosen machines across names, descriptions and machines", async () => {
+  await check("Strict mode shows workspace header, app count and search across chosen machines", async () => {
+    await click('[data-slot="home-mode-strict"]');
+    assert.equal(await evaluate(`${q('main[aria-label="Home"]')}.dataset.homeMode`), "strict");
+    assert.equal(await evaluate(`${q('main[aria-label="Home"]')}.innerText.includes('Your workspace')`), true);
+    assert.equal(await evaluate(`${q('[data-slot="home-app-count"]')}.textContent`), "7");
     await type("CRM");
     assert.equal(await evaluate(`document.querySelectorAll('${grid} > li').length`), 2);
     await toggleMachines("server-beta");
