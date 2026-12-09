@@ -482,8 +482,7 @@ export function Home() {
   const issues = shown.filter((item) => item.issue && !item.saved);
   const issueKey = JSON.stringify(issues.map((item) => [item.id, item.issue]));
 
-  // A chosen machine that is locked or unreachable is a background condition: it is recorded in
-  // the event log once per change instead of taking space above the apps.
+  // Record catalog and machine issues in the event log instead of showing error texts on Home.
   useEffect(() => {
     for (const item of issues)
       reportEvent({
@@ -493,6 +492,28 @@ export function Home() {
         message: item.issue ?? "",
       });
   }, [issueKey]);
+
+  useEffect(() => {
+    if (localError) {
+      reportEvent({
+        level: "error",
+        source: "",
+        area: "Apps",
+        message: localError,
+      });
+    }
+  }, [localError]);
+
+  useEffect(() => {
+    if (fleetError) {
+      reportEvent({
+        level: "error",
+        source: "fleet",
+        area: "Apps",
+        message: fleetError,
+      });
+    }
+  }, [fleetError]);
 
   useEffect(() => {
     document.title = "Home — ADI";
@@ -984,39 +1005,6 @@ export function Home() {
     window.addEventListener("pointercancel", handleCancel);
   }
 
-  const errorNotices = (localError || fleetError) && (
-    <div className="mb-3 space-y-2 text-xs leading-5">
-      {localError && (
-        <p role="alert" className="text-muted-foreground">
-          This machine: {localError}{" "}
-          <button
-            type="button"
-            className="focus-visible:ring-ring rounded underline underline-offset-4 outline-none focus-visible:ring-2"
-            onClick={() => {
-              void local.refetch();
-            }}
-          >
-            Retry
-          </button>
-        </p>
-      )}
-      {fleetError && (
-        <p role="alert" className="text-muted-foreground">
-          Other machines: {fleetError}{" "}
-          <button
-            type="button"
-            className="focus-visible:ring-ring rounded underline underline-offset-4 outline-none focus-visible:ring-2"
-            onClick={() => {
-              void fleet.refetch();
-            }}
-          >
-            Retry
-          </button>
-        </p>
-      )}
-    </div>
-  );
-
   const statusNotice = (
     <p
       role="status"
@@ -1033,11 +1021,9 @@ export function Home() {
             : `No apps found for “${query.trim()}”.`
           : apps.length
             ? `${apps.length} apps.`
-            : localError || fleetError || issues.length
-              ? "Some apps could not be loaded."
-              : remote
-                ? "No apps on the selected machines yet."
-                : "No apps on this machine yet."}
+            : remote
+              ? "No apps on the selected machines yet."
+              : "No apps on this machine yet."}
     </p>
   );
 
@@ -1112,8 +1098,6 @@ export function Home() {
             </div>
           </div>
 
-          {errorNotices}
-
           <ul
             aria-label="Applications"
             aria-busy={loading}
@@ -1151,7 +1135,6 @@ export function Home() {
               </Button>
             </div>
           )}
-          {errorNotices}
           <div className="relative flex-1">
             {dropPreview && (
               <div

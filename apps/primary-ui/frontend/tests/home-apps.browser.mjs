@@ -530,20 +530,18 @@ try {
     await ready(7);
   });
 
-  await check("a refresh that fails keeps the saved apps listed beside the notice", async () => {
+  await check("a refresh that fails keeps the saved apps listed without inline error text", async () => {
     failLocal = true;
     failFleet = true;
+    await evaluate("sessionStorage.removeItem('adi.event-log.v1')");
     await reload();
-    await until(() => evaluate(`document.querySelectorAll('main[aria-label="Home"] [role="alert"]').length===2`), "both failures are visible");
+    await until(() => evaluate(`${eventLog}.filter(event=>event.area==='Apps' && event.level==='error').length >= 2`), "both failures are recorded in the event log");
+    assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Home"] [role="alert"]').length`), 0);
     assert.equal(await evaluate(`document.querySelectorAll('${grid} > li').length`), 7);
-    assert.deepEqual(await evaluate("window.homeFrames"), [{ apps: 7, busy: "false", status: "7 apps." }]);
     failLocal = false;
     failFleet = false;
-    await click('[role="alert"] button');
-    await until(() => evaluate(`document.querySelectorAll('[role="alert"]').length===1`), "the first Retry recovers");
-    await click('[role="alert"] button');
-    await until(() => evaluate(`document.querySelectorAll('[role="alert"]').length===0`), "the second Retry recovers");
-    assert.equal(await evaluate(`document.querySelectorAll('${grid} > li').length`), 7);
+    await reload();
+    await ready(7);
   });
 
   await check("a machine failure in the saved catalog is logged only once this visit has read it", async () => {
@@ -563,32 +561,30 @@ try {
     await toggleMachines("failed-machine");
   });
 
-  await check("a local catalog failure preserves remote apps and Retry recovers independently", async () => {
+  await check("a local catalog failure preserves remote apps without showing error text on Home", async () => {
     failLocal = true;
     await forgetSaved("local");
     await reload();
     await ready(5);
-    await until(() => evaluate(`Array.from(document.querySelectorAll('[role="alert"]')).some(el=>el.textContent.startsWith('This machine:'))`), "local failure is visible");
+    assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Home"] [role="alert"]').length`), 0);
     assert.equal(await evaluate(`document.querySelectorAll('${grid} > li').length`), 5);
     assert.equal(await evaluate(`!!${q(app("server-beta", "CRM"))}`), true);
     failLocal = false;
-    await click('[role="alert"] button');
+    await reload();
     await ready(7);
-    assert.equal(await evaluate(`document.querySelectorAll('[role="alert"]').length`), 0);
   });
 
-  await check("a fleet catalog failure preserves local apps and Retry restores remote machines", async () => {
+  await check("a fleet catalog failure preserves local apps without showing error text on Home", async () => {
     failFleet = true;
     await forgetSaved("fleet");
     await reload();
     await ready(2);
-    await until(() => evaluate(`Array.from(document.querySelectorAll('[role="alert"]')).some(el=>el.textContent.startsWith('Other machines:'))`), "fleet failure is visible");
+    assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Home"] [role="alert"]').length`), 0);
     assert.equal(await evaluate(`document.querySelectorAll('${grid} > li').length`), 2);
     assert.equal(await evaluate(`${q(app("", "Design System"))}.getAttribute('href')`), "/library");
     failFleet = false;
-    await click('[role="alert"] button');
+    await reload();
     await ready(7);
-    assert.equal(await evaluate(`document.querySelectorAll('[role="alert"]').length`), 0);
   });
 
   await check("a fleet catalog failure is not shown while only this machine is chosen", async () => {
