@@ -452,6 +452,21 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
     }
 
     if req.method == "GET"
+        && let Some(id) = dashboard_icon_id(req.route_path())
+    {
+        let immutable = req.path.contains("?v=") || req.path.contains("&v=");
+        return serve_dashboard_icon(&mut stream, app.projects.config(), id, immutable).await;
+    }
+
+    if req.method == "GET"
+        && let Some((node, rest)) = viewer::split_node_path(&req.path)
+        && dashboard_icon_id(rest.split('?').next().unwrap_or(rest)).is_some()
+    {
+        let immutable = rest.contains("?v=") || rest.contains("&v=");
+        return serve_remote_dashboard_icon(&mut stream, &app.secrets, node, rest, immutable).await;
+    }
+
+    if req.method == "GET"
         && let Some(name) = req
             .route_path()
             .strip_prefix("/api/system/diagnose/download/")
@@ -1257,6 +1272,19 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             let live = scan::listening_ports();
             handlers::import_dashboard(projects, ports, &live, &req.body)
         }
+        ("POST", p) if dashboard_icon_id(p).is_some() => {
+            let id = dashboard_icon_id(p).unwrap_or("");
+            handlers::upload_dashboard_icon(
+                projects.config(),
+                id,
+                req.header("content-type"),
+                &req.body,
+            )
+        }
+        ("DELETE", p) if dashboard_icon_id(p).is_some() => {
+            let id = dashboard_icon_id(p).unwrap_or("");
+            handlers::delete_dashboard_icon(projects.config(), id)
+        }
         ("GET", "/api/marketplace") => handlers::marketplace(projects.config()),
         ("POST", "/api/marketplace/sync") => handlers::sync_marketplace(projects.config()),
         ("POST", "/api/marketplace/install") => {
@@ -1462,6 +1490,51 @@ async fn refresh_secret(secrets: &Secrets, body: &[u8]) -> Response {
     match secrets.set_oauth(project, name, &token, secret.description.as_deref()) {
         Ok(_) => handlers::secrets(secrets),
         Err(e) => Response::from(&e),
+    }
+}
+
+/// Extract `<id>` from `/api/dashboards/<id>/icon`, rejecting nested slashes.
+fn dashboard_icon_id(route_path: &str) -> Option<&str> {
+    let rest = route_path.strip_prefix("/api/dashboards/")?;
+    let id = rest.strip_suffix("/icon")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+/// Stream a local dashboard's resolved icon image.
+async fn serve_dashboard_icon(
+    stream: &mut TcpStream,
+    cfg: &adi_config::Config,
+    id: &str,
+    immutable: bool,
+) -> anyhow::Result<()> {
+    let Some(icon) = handlers::dashboard_icon_bytes(cfg, id) else {
+        return http::write_json(stream, 404, r#"{"ok":false,"error":"no dashboard icon"}"#).await;
+    };
+    http::write_icon(stream, icon.content_type, immutable, &icon.bytes).await
+}
+
+/// Stream a paired node's dashboard icon image through `/api/node/<node>/api/dashboards/<id>/icon`.
+async fn serve_remote_dashboard_icon(
+    stream: &mut TcpStream,
+    secrets: &adi_secrets::Secrets,
+    node: &str,
+    rest: &str,
+    immutable: bool,
+) -> anyhow::Result<()> {
+    match viewer::proxy_bytes(secrets, node, rest).await {
+        Ok((content_type, bytes)) => {
+            // Only forward recognized image MIME types so a remote node cannot serve active HTML.
+            let Some(canonical) = handlers::canonical_icon_content_type(&content_type) else {
+                return http::write_json(
+                    stream,
+                    502,
+                    r#"{"ok":false,"error":"remote node returned non-image icon"}"#,
+                )
+                .await;
+            };
+            http::write_icon(stream, canonical, immutable, &bytes).await
+        }
+        Err(response) => http::write_json(stream, response.status, &response.body).await,
     }
 }
 

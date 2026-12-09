@@ -516,3 +516,65 @@ test("an unreadable, outdated or unavailable store means an empty start, not an 
   assert.deepEqual(saveLocalApps({ dashboards: [] }, undefined), []);
   assert.equal(savedFleetMachines(undefined), undefined);
 });
+
+test("icon_url accepts safe dashboard, node, https, and data image URLs and persists in saved catalogs", () => {
+  const storage = memoryStorage();
+  const apps = saveLocalApps(
+    {
+      dashboards: [
+        { id: "local-svg", icon_url: "/api/dashboards/local-svg/icon?v=abc123" },
+        { id: "https-img", icon_url: "https://example.com/logo.png" },
+        { id: "data-img", icon_url: "data:image/png;base64,AAAA" },
+        { id: "unsafe-http", icon_url: "http://example.com/logo.png" },
+        { id: "unsafe-js", icon_url: "javascript:alert(1)" },
+        { id: "unsafe-path", icon_url: "/etc/passwd" },
+      ],
+    },
+    storage,
+    5000,
+  );
+  assert.deepEqual(
+    apps.map((app) => app.iconUrl),
+    [
+      "/api/app/dashboards/local-svg/icon?v=abc123",
+      "https://example.com/logo.png",
+      "data:image/png;base64,AAAA",
+      null,
+      null,
+      null,
+    ],
+  );
+  assert.deepEqual(
+    savedLocalApps(storage)?.data.map((app) => app.iconUrl),
+    apps.map((app) => app.iconUrl),
+  );
+
+  const machines = saveFleetMachines(
+    {
+      nodes: [
+        {
+          node: "studio",
+          locked: false,
+          dashboards: [
+            {
+              id: "crm",
+              url: "http://crm.studio.n.adi/",
+              allowed: true,
+              icon_url: "/api/node/studio/api/dashboards/crm/icon?v=deadbeef",
+            },
+          ],
+        },
+      ],
+    },
+    storage,
+    6000,
+  );
+  assert.equal(
+    machines[0]?.apps[0]?.iconUrl,
+    "/api/app/node/studio/api/dashboards/crm/icon?v=deadbeef",
+  );
+  assert.equal(
+    savedFleetMachines(storage)?.data[0]?.apps[0]?.iconUrl,
+    "/api/app/node/studio/api/dashboards/crm/icon?v=deadbeef",
+  );
+});

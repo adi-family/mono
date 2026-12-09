@@ -659,6 +659,7 @@ mod tests {
             moved_to: None,
             never_started: false,
             icon: None,
+            icon_url: None,
             created_from: None,
         };
         let mut svc = svc("frontend", None, None);

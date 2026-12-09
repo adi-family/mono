@@ -92,6 +92,18 @@ Create-time failures:
 The marketplace's `template` kind installs a template by landing a folder straight into
 `templates/`.
 
+## Icons
+A dashboard can carry a real image icon (PNG, WebP, JPEG, GIF, SVG, or ICO, max 512 KiB).
+`GET /api/dashboards` resolves the image and returns `icon_url`:
+
+1. `config.toml` `icon` if it is an `https://` URL, `data:image/…` URI, or relative image path inside the dashboard directory.
+2. Root `icon.png`, `icon.webp`, `icon.jpg`, `icon.jpeg`, `icon.gif`, `icon.svg`, or `icon.ico`.
+3. `frontend/favicon.{svg,png,ico}` or `frontend/public/favicon.{svg,png,ico}`.
+
+- Serve: `GET /api/dashboards/<id>/icon?v=<hash>` (also forwarded over the mesh at `/api/node/<node>/api/dashboards/<id>/icon`).
+- Upload / remove: `POST /api/dashboards/<id>/icon` (raw image bytes + `Content-Type`) and `DELETE /api/dashboards/<id>/icon`.
+- Fallback when no image exists: Lucide icon name in `config.toml`, then initials.
+
 ## Notes
 - Pin a dashboard always-up: add `start: always` next to `restart: always` on **both** services
   in the dashboard's own `.adi/hive.yaml`. Needed whenever something other than this install's

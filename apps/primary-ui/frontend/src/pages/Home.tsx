@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpRight, Plus, Search, X } from "lucide-react";
+import { ArrowUpRight, Plus, Search, X, type LucideIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Button, Card, cn } from "@design-system/ui";
@@ -21,6 +21,43 @@ function appInitials(name: string) {
   return (
     words.length > 1 ? `${words[0][0]}${words[words.length - 1][0]}` : name.slice(0, 2)
   ).toUpperCase();
+}
+
+function AppTileIcon({
+  name,
+  icon: Icon,
+  iconUrl,
+}: {
+  name: string;
+  icon: LucideIcon | null;
+  iconUrl: string | null;
+}) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [iconUrl]);
+
+  if (iconUrl && !failed) {
+    return (
+      <img
+        src={iconUrl}
+        alt=""
+        data-slot="home-app-icon"
+        className="size-full rounded-2xl object-contain"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  if (Icon) {
+    return <Icon className="size-7" aria-hidden="true" />;
+  }
+  return (
+    <span className="text-lg font-semibold tracking-tight" aria-hidden="true">
+      {appInitials(name)}
+    </span>
+  );
 }
 
 export function Home() {
@@ -185,18 +222,12 @@ export function Home() {
           aria-busy={loading}
           className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-2 sm:gap-3"
         >
-          {apps.map(({ key, name, description, source, href, notice, icon: Icon }) => {
+          {apps.map(({ key, name, description, source, href, notice, icon, iconUrl }) => {
             const label = `${name} · ${source || "This machine"}${notice ? ` · ${notice}` : ""}`;
             const content = (
               <Card className="group-hover:bg-muted/50 group-focus-visible:bg-muted/50 h-full items-center gap-3 rounded-xl border-transparent bg-transparent px-2 py-4 text-center shadow-none transition-colors">
                 <span className="bg-muted relative flex size-14 shrink-0 items-center justify-center rounded-2xl">
-                  {Icon ? (
-                    <Icon className="size-7" aria-hidden="true" />
-                  ) : (
-                    <span className="text-lg font-semibold tracking-tight" aria-hidden="true">
-                      {appInitials(name)}
-                    </span>
-                  )}
+                  <AppTileIcon name={name} icon={icon} iconUrl={iconUrl} />
                   {href && (
                     <ArrowUpRight
                       className="text-muted-foreground absolute -top-1 -right-1 size-3.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"

@@ -17,6 +17,7 @@
 
 pub mod bundle;
 pub mod hive;
+pub mod icon;
 pub mod manifest;
 
 pub use bundle::{
@@ -28,5 +29,10 @@ pub use hive::{
     API_PATH, HIVE_ARCHIVED, HIVE_LIVE, HOST_ZONE, HiveFile, WIDGET_DIR, WIDGET_PATH,
     dashboard_host, declared_host, has_widgets, hive_yaml, is_current, is_one_origin, parse_hive,
     preferred_host,
+};
+pub use icon::{
+    IconBytes, IconError, MAX_ICON_BYTES, ROOT_ICON_CANDIDATES, ResolvedIcon, content_type_for_ext,
+    delete_icon, ext_for_content_type, icon_url_for, is_image_url, read_icon, resolve_icon,
+    write_icon,
 };
 pub use manifest::{CreatedFrom, Manifest, Widget, read_manifest, write_manifest};

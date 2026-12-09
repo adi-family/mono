@@ -287,6 +287,46 @@ pub async fn write_cached(
     Ok(())
 }
 
+/// Stream a dashboard icon image inline with `nosniff`, immutable caching when `immutable` is set
+/// (i.e. a `?v=<hash>` query param is present), and a strict sandbox CSP on SVGs so navigating to
+/// the icon URL directly cannot execute scripts on the panel origin.
+///
+/// # Errors
+/// Fails if the socket write fails.
+pub async fn write_icon(
+    stream: &mut TcpStream,
+    content_type: &str,
+    immutable: bool,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    let cache = if immutable {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, no-cache"
+    };
+    let csp = if content_type.starts_with("image/svg+xml") {
+        "Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'\r\n"
+    } else {
+        ""
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {len}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         {csp}\
+         Cache-Control: {cache}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        len = body.len(),
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 /// Download without caching: report URLs can be reused for newly generated content.
 ///
 /// # Errors

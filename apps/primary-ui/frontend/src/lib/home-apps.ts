@@ -29,6 +29,7 @@ export type HomeApp = {
   source: string;
   href: string | null;
   icon: LucideIcon | null;
+  iconUrl: string | null;
   notice?: string;
 };
 
@@ -84,6 +85,16 @@ const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const validHost = (value: string) =>
   value.length <= 253 && value.split(".").every((label) => dnsLabel.test(label));
 
+function resolveIconUrl(value: unknown): string | null {
+  const raw = text(value);
+  if (!raw) return null;
+  if (/^(https:\/\/|data:image\/)/i.test(raw)) return raw;
+  if (raw.startsWith("/api/dashboards/") || raw.startsWith("/api/node/")) {
+    return `${appApiBase()}${raw.slice("/api".length)}`;
+  }
+  return null;
+}
+
 function appInfo(value: unknown, source: string): HomeApp | null {
   if (!object(value) || !text(value.id)) return null;
   const id = text(value.id);
@@ -99,6 +110,7 @@ function appInfo(value: unknown, source: string): HomeApp | null {
       : Object.hasOwn(defaultIcons, id)
         ? defaultIcons[id]
         : null,
+    iconUrl: resolveIconUrl(value.icon_url),
   };
 }
 
@@ -211,12 +223,13 @@ const localFields = [
   "name",
   "description",
   "icon",
+  "icon_url",
   "host",
   "archived_at",
   "frontend_running",
   "frontend_port",
 ];
-const remoteFields = ["id", "name", "description", "icon", "url", "allowed"];
+const remoteFields = ["id", "name", "description", "icon", "icon_url", "url", "allowed"];
 const keep = (value: unknown, fields: string[]) =>
   object(value)
     ? Object.fromEntries(

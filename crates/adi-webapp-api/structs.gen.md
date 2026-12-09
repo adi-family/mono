@@ -4361,6 +4361,8 @@ pub struct Dashboard {
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
     pub created_from: Option<String>,
 }
 ```
@@ -4832,6 +4834,8 @@ pub struct NodeDashboard {
     pub url: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 ```
 

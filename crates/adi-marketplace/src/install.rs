@@ -462,9 +462,14 @@ fn land(
             // The arrival state: archived until started.
             archived_at: Some(adi_config::now_unix()),
             moved_to: None,
-            // Kept from the app's own `config.toml`, when it ships one naming its picture and
-            // the widgets it offers.
-            icon: shipped.icon,
+            // Kept from the app's own `config.toml`, falling back to the marketplace catalog's
+            // image icon when the repo carries neither `config.toml` icon nor a local icon file.
+            icon: shipped.icon.or_else(|| {
+                adi_dashboards::resolve_icon(dir, None)
+                    .is_none()
+                    .then(|| entry.icon().map(str::to_string))
+                    .flatten()
+            }),
             widget: shipped.widget,
             created_from: shipped.created_from,
         },

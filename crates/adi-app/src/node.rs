@@ -85,6 +85,57 @@ pub(crate) async fn get(
     call(node, reqwest::Method::GET, path, auth, None, timeout).await
 }
 
+/// GET raw bytes and their `Content-Type` from a paired node (used for binary assets like
+/// dashboard icons).
+pub(crate) async fn get_bytes(
+    node: &str,
+    path: &str,
+    auth: &str,
+    timeout: std::time::Duration,
+) -> Result<(String, Vec<u8>), CallError> {
+    let gateway = adi_mesh::gateway::configured_addr();
+    let host = format!("{APP_SERVICE}.{node}.{MESH_ZONE}");
+    crate::ensure_tls_provider();
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| CallError {
+            status: 500,
+            message: format!("building the HTTP client: {e}"),
+        })?;
+    let response = client
+        .get(format!("http://{gateway}{path}"))
+        .header(reqwest::header::HOST, &host)
+        .header(reqwest::header::AUTHORIZATION, auth)
+        .send()
+        .await
+        .map_err(|e| unreachable(node, gateway, &e))?;
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    if status == 200 {
+        let bytes = response.bytes().await.map_err(|e| CallError {
+            status: 502,
+            message: format!("reading response from {node}: {e}"),
+        })?;
+        return Ok((content_type, bytes.to_vec()));
+    }
+    let html = content_type.starts_with("text/html");
+    let body = response.text().await.unwrap_or_default();
+    Err(CallError {
+        status: if status == 401 || status == 404 {
+            status
+        } else {
+            502
+        },
+        message: refusal(node, path, status, html, &body),
+    })
+}
+
 pub(crate) async fn post(
     node: &str,
     path: &str,

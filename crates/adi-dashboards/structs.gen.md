@@ -4,12 +4,13 @@
 
 > The on-disk contract of a dashboard directory: its manifest, its hive file and hostname, and the bundle it becomes when it travels.
 
-10 structs · 2 enums · 1 type alias across 3 files.
+11 structs · 4 enums · 1 type alias across 4 files.
 
 ## Index
 
 - [`src/bundle.rs`](#srcbundlers) — `BundleFile`, `DashboardBundle`, `DecodedFiles`, `BundleError`, `CollectError`
 - [`src/hive.rs`](#srchivers) — `HiveFile`, `HiveService`, `HiveRunner`, `HiveScript`, `HiveProxy`
+- [`src/icon.rs`](#srciconrs) — `ResolvedIcon`, `IconBytes`, `IconError`
 - [`src/manifest.rs`](#srcmanifestrs) — `Manifest`, `CreatedFrom`, `Widget`
 
 ---
@@ -170,6 +171,57 @@ pub struct HiveProxy {
     pub host: String,
     #[serde(default)]
     pub path: Option<String>,
+}
+```
+
+---
+
+## `src/icon.rs`
+
+### enum `ResolvedIcon`
+
+A dashboard's resolved image icon.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedIcon {
+    File {
+        path: PathBuf,
+        content_type: &'static str,
+        version: String,
+    },
+    Url(String),
+}
+```
+
+### struct `IconBytes`
+
+The raw bytes of a local dashboard icon, ready to serve over HTTP.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconBytes {
+    pub bytes: Vec<u8>,
+    pub content_type: &'static str,
+    pub version: String,
+}
+```
+
+### enum `IconError`
+
+Errors returned by `write_icon`.
+
+```rust
+#[derive(Debug, Error)]
+pub enum IconError {
+    #[error("unsupported image type {0:?}; expected png, webp, jpeg, gif, svg, or ico")]
+    UnsupportedType(String),
+    #[error("icon image must not be empty")]
+    Empty,
+    #[error("icon image is too large ({0} bytes; max {MAX_ICON_BYTES} bytes)")]
+    TooLarge(usize),
+    #[error("failed to write icon: {0}")]
+    Io(std::io::Error),
 }
 ```
 

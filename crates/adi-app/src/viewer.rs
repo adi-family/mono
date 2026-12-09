@@ -320,6 +320,27 @@ pub(crate) async fn proxy(
     }
 }
 
+/// Forward a binary GET (e.g. a dashboard icon) to a paired node, preserving its Content-Type.
+pub(crate) async fn proxy_bytes(
+    secrets: &Secrets,
+    node: &str,
+    path: &str,
+) -> Result<(String, Vec<u8>), Response> {
+    node::require_paired(node)?;
+    let Some(credential) = credentials(secrets).remove(node) else {
+        return Err(handlers::error(
+            401,
+            &format!(
+                "{node} is locked here — give this machine its password on the Fleet page first"
+            ),
+        ));
+    };
+    let auth = credential.auth();
+    node::get_bytes(node, path, &auth, LIST_TIMEOUT)
+        .await
+        .map_err(|e| handlers::error(e.status, &e.message))
+}
+
 /// Grant this machine `http:<service>` using the node's petname for our mesh key.
 pub(crate) async fn grant_self(
     petname: &str,
@@ -429,6 +450,13 @@ fn assemble(petname: &str, dashboards: Vec<Dashboard>, grants: &[Grant]) -> Vec<
             let allowed = service
                 .as_deref()
                 .is_some_and(|label| grants.iter().any(|g| g.allows(Target::Http(label))));
+            let icon_url = d.icon_url.map(|url| {
+                if url.starts_with("/api/dashboards/") {
+                    format!("{NODE_PREFIX}{petname}{url}")
+                } else {
+                    url
+                }
+            });
             NodeDashboard {
                 url: node::mesh_url(petname, d.host.as_deref()),
                 id: d.id,
@@ -438,6 +466,7 @@ fn assemble(petname: &str, dashboards: Vec<Dashboard>, grants: &[Grant]) -> Vec<
                 running: d.frontend_running,
                 allowed,
                 icon: d.icon,
+                icon_url,
             }
         })
         .collect()
@@ -574,6 +603,7 @@ mod tests {
             moved_to: None,
             never_started: false,
             icon: None,
+            icon_url: None,
             created_from: None,
         }
     }

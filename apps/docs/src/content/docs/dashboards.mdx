@@ -83,6 +83,17 @@ shell. That's what makes the exact same dashboard work locally at `<host>.adi`, 
 [[Fleet|the mesh]] at `<host>.<node>.n.adi`, and behind a real domain later, for every viewer,
 with no substitution.
 
+## Icons
+
+A dashboard can supply a real image icon (PNG, WebP, JPEG, GIF, SVG, or ICO, up to 512 KiB).
+`GET /api/dashboards` resolves an icon in priority order and exposes it as `icon_url`:
+
+1. `config.toml` `icon` when set to an `https://` URL, a `data:image/…` URI, or a relative image path inside the dashboard directory (for example `assets/logo.png`).
+2. A root icon file: `icon.png`, `icon.webp`, `icon.jpg`, `icon.jpeg`, `icon.gif`, `icon.svg`, or `icon.ico`.
+3. Existing favicons: `frontend/favicon.{svg,png,ico}` or `frontend/public/favicon.{svg,png,ico}`.
+
+Local icons are served from `GET /api/dashboards/<id>/icon?v=<hash>` (with immutable caching on versioned URLs and a sandbox CSP on SVGs) and forwarded over the mesh via `/api/node/<node>/api/dashboards/<id>/icon`. You can also upload or remove a custom root icon via `POST /api/dashboards/<id>/icon` (raw image bytes with `Content-Type`) and `DELETE /api/dashboards/<id>/icon`. When no image is present, the UI falls back to a Lucide icon name in `config.toml` and then initials.
+
 ## Archiving
 
 `POST /api/dashboards/archive`, then `/delete` — delete refuses unless the dashboard is

@@ -4996,6 +4996,10 @@ pub struct Dashboard {
     /// when it names none. The client draws it only if the name is in its own icon set.
     #[serde(default)]
     pub icon: Option<String>,
+    /// URL of a real image icon for this dashboard (`/api/dashboards/<id>/icon?v=<hash>`,
+    /// `https://…`, or `data:image/…`), when an image file or URL is present.
+    #[serde(default)]
+    pub icon_url: Option<String>,
     /// The template id it was created from — `None` means either the original dependency-free
     /// scaffold or a dashboard created before templates existed. Just the id: `config.toml`'s
     /// `[created_from]` also keeps the exact command, which this DTO does not carry. Purely
@@ -5557,6 +5561,10 @@ pub struct NodeDashboard {
     /// panel predates the field.
     #[serde(default)]
     pub icon: Option<String>,
+    /// URL of a real image icon for this remote dashboard (rewritten through `/api/node/<node>/…`
+    /// when served by the remote node).
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 
 /// `POST /api/fleet/dashboards/unlock` — hand this machine a node's password so it can ask that

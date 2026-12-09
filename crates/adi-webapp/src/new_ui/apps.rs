@@ -112,7 +112,9 @@ impl Apps {
                     .filter(|d| !d.is_archived())
                     .collect::<Vec<Dashboard>>();
                 for d in &live {
-                    self.picture(format!(":{}", d.id), None, &d.id);
+                    if d.icon_url.is_none() {
+                        self.picture(format!(":{}", d.id), None, &d.id);
+                    }
                     self.widget(format!(":{}", d.id), None, &d.id);
                 }
                 cache::save(LOCAL_KEY, &live);
@@ -123,7 +125,9 @@ impl Apps {
             if let Ok(f) = fetch::fleet_dashboards().await {
                 for n in f.nodes.iter().filter(|n| !n.locked && n.error.is_none()) {
                     for d in &n.dashboards {
-                        self.picture(format!("{}:{}", n.node, d.id), Some(&n.node), &d.id);
+                        if d.icon_url.is_none() {
+                            self.picture(format!("{}:{}", n.node, d.id), Some(&n.node), &d.id);
+                        }
                         self.widget(format!("{}:{}", n.node, d.id), Some(&n.node), &d.id);
                     }
                 }
@@ -300,11 +304,13 @@ impl Tile {
         } else {
             format!("{} — not running, and no address to start it at", d.name)
         };
-        let favicon = if d.frontend_running {
-            href.as_deref().and_then(favicon)
-        } else {
-            None
-        };
+        let favicon = d.icon_url.clone().or_else(|| {
+            if d.frontend_running {
+                href.as_deref().and_then(favicon)
+            } else {
+                None
+            }
+        });
         Self {
             favicon,
             icon: d.icon.clone(),
@@ -343,11 +349,13 @@ impl Tile {
                 format!("{} on {node} — no address reaches it from here", d.name),
             ),
         };
-        let favicon = if d.running && d.allowed {
-            href.as_deref().and_then(favicon)
-        } else {
-            None
-        };
+        let favicon = d.icon_url.clone().or_else(|| {
+            if d.running && d.allowed {
+                href.as_deref().and_then(favicon)
+            } else {
+                None
+            }
+        });
         Self {
             favicon,
             icon: d.icon.clone(),

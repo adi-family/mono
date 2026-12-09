@@ -595,6 +595,71 @@ fn migrate_hive(dir: &Path, name: &str) {
     let _ = std::fs::write(path, hive_yaml(dir, &host));
 }
 
+// MARK: dashboard icon image
+
+/// Map an HTTP `Content-Type` header to a canonical dashboard icon MIME type, if supported.
+#[must_use]
+pub fn canonical_icon_content_type(content_type: &str) -> Option<&'static str> {
+    adi_dashboards::ext_for_content_type(content_type).map(|(_, mime)| mime)
+}
+
+/// Read the raw bytes of a dashboard's resolved local icon file, if it has one.
+#[must_use]
+pub fn dashboard_icon_bytes(cfg: &Config, id: &str) -> Option<adi_dashboards::IconBytes> {
+    let dir = dashboard_dir(cfg, id)?;
+    let manifest = read_manifest(&dir);
+    adi_dashboards::read_icon(&dir, manifest.icon.as_deref())
+}
+
+/// `POST /api/dashboards/<id>/icon` — replace a dashboard's custom root `icon.<ext>` file.
+#[must_use]
+pub fn upload_dashboard_icon(
+    cfg: &Config,
+    id: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Response {
+    let Some(dir) = dashboard_dir(cfg, id) else {
+        return error(404, &format!("no such dashboard: {id}"));
+    };
+    let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) else {
+        return error(400, "missing Content-Type header for icon image");
+    };
+    match adi_dashboards::write_icon(&dir, ct, body) {
+        Ok(written) => ok_json(&serde_json::json!({
+            "ok": true,
+            "icon_url": format!("/api/dashboards/{id}/icon?v={}", written.version),
+        })),
+        Err(adi_dashboards::IconError::TooLarge(n)) => {
+            error(413, &format!("icon image is too large ({n} bytes)"))
+        }
+        Err(
+            e @ (adi_dashboards::IconError::UnsupportedType(_) | adi_dashboards::IconError::Empty),
+        ) => error(400, &e.to_string()),
+        Err(adi_dashboards::IconError::Io(e)) => error(500, &format!("failed to save icon: {e}")),
+    }
+}
+
+/// `DELETE /api/dashboards/<id>/icon` — remove a dashboard's custom root `icon.*` file.
+#[must_use]
+pub fn delete_dashboard_icon(cfg: &Config, id: &str) -> Response {
+    let Some(dir) = dashboard_dir(cfg, id) else {
+        return error(404, &format!("no such dashboard: {id}"));
+    };
+    match adi_dashboards::delete_icon(&dir) {
+        Ok(_) => {
+            let manifest = read_manifest(&dir);
+            let icon_url = adi_dashboards::resolve_icon(&dir, manifest.icon.as_deref())
+                .map(|r| adi_dashboards::icon_url_for(id, &r));
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "icon_url": icon_url,
+            }))
+        }
+        Err(e) => error(500, &format!("failed to remove icon: {e}")),
+    }
+}
+
 // MARK: moving a dashboard to another machine
 
 /// Pack a dashboard's authored files into a [`DashboardBundle`] ready to POST at another machine.
@@ -878,7 +943,9 @@ fn read_dashboard(dir: &Path, ports: &Ports, live: &[UsedPort]) -> Dashboard {
         // through Restore (which stamps nothing) and a record written before the stamp existed.
         never_started: manifest.archived_at.is_some()
             && adi_marketplace::install::never_started(dir),
-        icon: manifest.icon,
+        icon: manifest.icon.clone(),
+        icon_url: adi_dashboards::resolve_icon(dir, manifest.icon.as_deref())
+            .map(|r| adi_dashboards::icon_url_for(&id, &r)),
         dir: dir.display().to_string(),
         id,
         created_from: manifest.created_from.map(|c| c.template),
