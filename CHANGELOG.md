@@ -20,6 +20,21 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.54.0 — 2026-12-10
+
+### Added
+
+- **Files workspace (`/files`) with multi-mode viewing and editing**: browse the ADI store and open files in **Interactive**, **Split**, **View**, and **Raw** modes — including multi-sheet **XLSX**, **CSV**, and **TSV** spreadsheets, rich **DOCX** and **DOCS** documents, split live **Markdown** with interactive checkboxes, and a **SQLite** studio (table browser, inline cell editing, row insert/delete, schema inspection, and read-only/read-write SQL console), plus TOML, YAML, and TSX syntax highlighting.
+- **Native macOS window tabs (`Cmd+T`) and clickable chat file links**: file paths in chat transcripts open directly in `/files` in a new tab or ADI window.
+- **Control panel section in Settings**: inspect installed version and read the paginated multi-version release changelog directly in `/settings`, alongside faster cached loading for Installed software.
+- **HTTPS by default on macOS and Windows**: automatic HTTPS redirect, macOS Touch ID DNS/SSL helper, Firefox trust policies, and single-prompt Windows setup without startup UAC.
+- **Inline image delivery for Claude agents**: send attached images directly to Claude over `stream-json` stdin, and fail fast if an image cannot be delivered.
+
+### Fixed
+
+- Local TLS setup now recovers cleanly from a stale same-subject ADI local CA in system trust stores, and Windows setup re-prompts for routes installed without a trusted CA.
+- Polished Home links, chat tool calls, markdown table cell wrapping, button icons, and theme preferences.
+
 ## 1.53.0 — 2026-12-09
 
 ### Added
