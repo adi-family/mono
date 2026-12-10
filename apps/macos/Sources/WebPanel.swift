@@ -32,6 +32,11 @@ final class WebPanel: NSObject, ObservableObject, Identifiable {
 
     let webView: WKWebView
 
+    /// Called when the page asks for a new tab/window (`target="_blank"` / `window.open`) pointing
+    /// at an `app.<domain>` URL, so the macOS app opens a dedicated ADI window instead of replacing
+    /// the current page.
+    var onOpenWindow: ((URL) -> Void)?
+
     /// Held for as long as the panel is: dropping these stops the observations.
     private var observations: [NSKeyValueObservation] = []
 
@@ -229,7 +234,11 @@ extension WebPanel: WKNavigationDelegate {
         // ⌘-click always opens in a new tab in the default browser.
         let isLinkClick = navigationAction.navigationType == .linkActivated
         if isLinkClick, navigationAction.modifierFlags.contains(.command), Self.isWebURL(url) {
-            NSWorkspace.shared.open(url)
+            if isAppHost(url), let open = onOpenWindow {
+                open(url)
+            } else {
+                NSWorkspace.shared.open(url)
+            }
             decisionHandler(.cancel)
             return
         }
@@ -339,9 +348,9 @@ extension WebPanel: WKNavigationDelegate {
 // MARK: - what a page asks of its window
 
 extension WebPanel: WKUIDelegate {
-    /// `target="_blank"` and `window.open`, which is how the panel links to every dashboard and
-    /// every hive service it lists. Anything outside `app.<domain>` (or ⌘-clicked) opens in a new
-    /// tab in the default browser; an `app.<domain>` link loads in this window.
+    /// `target="_blank"` and `window.open`. Anything outside `app.<domain>` opens in a new tab in
+    /// the default browser; an `app.<domain>` link opens a new ADI window via `onOpenWindow` (or
+    /// loads in place if no window opener is attached).
     ///
     /// Returning nil tells WebKit not to expect a new web view back.
     func webView(_ webView: WKWebView,
@@ -349,8 +358,11 @@ extension WebPanel: WKUIDelegate {
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url {
-            let commandClick = navigationAction.modifierFlags.contains(.command)
-            if commandClick || !isAppHost(url) {
+            if !isAppHost(url) {
+                NSWorkspace.shared.open(url)
+            } else if let open = onOpenWindow {
+                open(url)
+            } else if navigationAction.modifierFlags.contains(.command) {
                 NSWorkspace.shared.open(url)
             } else {
                 webView.load(navigationAction.request)

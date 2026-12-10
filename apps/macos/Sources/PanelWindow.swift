@@ -11,12 +11,16 @@ struct PanelWindow: View {
     /// The scene id. `AppModel` asks for the panel and `ContentView` opens it, so the name has to
     /// be one constant rather than a string typed in both places.
     static let sceneID = "panel"
+    /// Child panel windows opened when a page requests a new tab (`target="_blank"` / `window.open`)
+    /// for an `app.<domain>` URL.
+    static let childSceneID = "panel-child"
 
     @StateObject private var panel: WebPanel
 
     /// `.key` while this window has the keyboard, `.active`/`.inactive` otherwise — the one thing
     /// the menu bar has to know that the window does not tell it by existing.
     @Environment(\.controlActiveState) private var active
+    @Environment(\.openWindow) private var openWindow
 
     init(home: URL) {
         _panel = StateObject(wrappedValue: WebPanel(home: home))
@@ -42,9 +46,14 @@ struct PanelWindow: View {
         // What ⌘R, ⌘W, ⌘F, zoom, etc. act on, and when (`PanelCommands`). The window tells the
         // menu bar it is here rather than the menu bar going looking: `controlActiveState` is
         // `.key` exactly while this window has the keyboard.
-        .onAppear { FrontPanel.shared.opened(panel, front: active == .key) }
-        .onDisappear { FrontPanel.shared.closed() }
-        .onChange(of: active) { FrontPanel.shared.front($0 == .key) }
+        .onAppear {
+            panel.onOpenWindow = { url in
+                openWindow(id: PanelWindow.childSceneID, value: url)
+            }
+            FrontPanel.shared.opened(panel, front: active == .key)
+        }
+        .onDisappear { FrontPanel.shared.closed(panel) }
+        .onChange(of: active) { FrontPanel.shared.front(panel, isFront: $0 == .key) }
     }
 }
 

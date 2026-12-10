@@ -54,6 +54,7 @@ function StoreFileChip({
         label={name}
         filePath={path}
         title={title}
+        newTab
         data-file-path={path}
         onClick={onClick}
       />
@@ -66,6 +67,7 @@ function StoreFileChip({
       to={to}
       filePath={path}
       title={title}
+      newTab
       data-file-path={path}
       onClick={onClick}
     >

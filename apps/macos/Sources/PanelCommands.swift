@@ -39,20 +39,34 @@ final class FrontPanel: ObservableObject {
     /// no *change* for `front` to catch, and ⌘R would stay greyed out until you clicked away from
     /// the window and back.
     func opened(_ panel: WebPanel, front: Bool) {
-        self.panel = panel
-        isFront = front
-        page = panel.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
+        guard front || self.panel == nil else { return }
+        attach(panel, front: front)
     }
 
-    func closed() {
+    func closed(_ panel: WebPanel) {
+        guard self.panel?.id == panel.id else { return }
         page = nil
-        panel = nil
+        self.panel = nil
         isFront = false
     }
 
-    func front(_ isFront: Bool) { self.isFront = isFront }
+    func front(_ panel: WebPanel, isFront: Bool) {
+        if isFront {
+            attach(panel, front: true)
+        } else if self.panel?.id == panel.id {
+            self.isFront = false
+        }
+    }
+
+    private func attach(_ panel: WebPanel, front: Bool) {
+        if self.panel?.id != panel.id {
+            self.panel = panel
+            page = panel.objectWillChange.sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+        }
+        isFront = front
+    }
 
     /// The page a keystroke means, when the panel window is in front.
     private var active: WebPanel? { isFront ? panel : nil }

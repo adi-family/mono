@@ -20,6 +20,8 @@ export interface ResourceLabelProps {
   /** Optional full path used to pick a code vs text file icon. */
   filePath?: string;
   title?: string;
+  /** Open the resource in a new browser tab. */
+  newTab?: boolean;
   className?: string;
   onClick?: () => void;
   "data-file-path"?: string;
@@ -58,12 +60,14 @@ export function ResourceLabel({
   children,
   filePath,
   title,
+  newTab = false,
   className,
   onClick,
   "data-file-path": dataFilePath,
 }: ResourceLabelProps) {
   const inRouter = useInRouterContext();
   const classes = cn("resource-label", `resource-label--${kind}`, className);
+  const tabProps = newTab ? { target: "_blank", rel: "noopener noreferrer" } : {};
 
   const content = (
     <>
@@ -88,6 +92,7 @@ export function ResourceLabel({
       <Link
         to={to}
         title={title}
+        {...tabProps}
         data-slot="chat-file-link"
         data-resource-kind={kind}
         data-file-path={dataFilePath}
@@ -103,6 +108,7 @@ export function ResourceLabel({
     <a
       href={to}
       title={title}
+      {...tabProps}
       data-slot="chat-file-link"
       data-resource-kind={kind}
       data-file-path={dataFilePath}

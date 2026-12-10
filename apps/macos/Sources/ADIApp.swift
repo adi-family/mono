@@ -41,5 +41,15 @@ struct ADIApp: App {
         // whichever window is front, and it is `FrontPanel` — which knows the panel and whether it
         // has the keyboard — that decides what they do and whether they can be pressed.
         .commands { PanelCommands() }
+
+        // Child windows opened from the panel (`target="_blank"`, `window.open`, or ⌘-click on an
+        // `app.<domain>` link such as `/files?path=…`). Shares `WKWebsiteDataStore.default()` with
+        // the primary panel window so theme, sidebar width, and machine selection carry across.
+        WindowGroup("Control panel", id: PanelWindow.childSceneID, for: URL.self) { $url in
+            PanelWindow(home: url ?? Core.panelURL)
+        }
+        .defaultSize(width: 1180, height: 800)
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
     }
 }
