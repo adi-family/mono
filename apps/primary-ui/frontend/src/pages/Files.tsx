@@ -1,30 +1,45 @@
-import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Check,
   ChevronRight,
+  Code2,
+  Columns2,
   Copy,
   CornerDownLeft,
+  Database,
+  Eye,
   FileCode,
+  FileSpreadsheet,
   FileText,
   Folder,
   FolderOpen,
   LoaderCircle,
   RefreshCw,
   Save,
+  SlidersHorizontal,
 } from "lucide-react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import { Button, CodeEditor, cn } from "@design-system/ui";
 
+import { DocumentViewer } from "../components/file-viewers/DocumentViewer";
+import { MarkdownViewer } from "../components/file-viewers/MarkdownViewer";
+import { SpreadsheetViewer } from "../components/file-viewers/SpreadsheetViewer";
+import { SqliteViewer } from "../components/file-viewers/SqliteViewer";
 import { copyText } from "../lib/copy-text";
+import { decodeDocxBase64ToHtml, encodeHtmlToDocxBase64 } from "../lib/docx-codec";
 import {
+  defaultModeForKind,
+  fileKindForPath,
   fileNameOf,
   filesHref,
   formatFileSize,
+  fsBinaryKey,
   fsFileKey,
   fsListKey,
+  fsSqliteTablesKey,
   FsRequestError,
   joinFilePath,
   languageForPath,
@@ -33,31 +48,56 @@ import {
   parseLineHash,
   pathBreadcrumbs,
   readStoreFile,
+  readStoreFileBinary,
+  supportedModesForKind,
   writeStoreFile,
+  writeStoreFileBinary,
+  type FileKind,
+  type FileViewMode,
+  type FsBinaryContent,
   type FsContent,
 } from "../lib/files";
 import { useFilesSource } from "../lib/files-source";
+import {
+  parseDelimited,
+  parseXlsxBase64,
+  serializeDelimited,
+  serializeXlsxBase64,
+  type WorkbookData,
+} from "../lib/tabular";
 
-function useRequestedPath(): { path: string; invalid: boolean } {
+function useRequestedPath(): {
+  path: string;
+  invalid: boolean;
+  requestedMode: FileViewMode | null;
+} {
   const [searchParams] = useSearchParams();
   const { pathname } = useLocation();
+  const rawMode = searchParams.get("mode");
+  const requestedMode: FileViewMode | null =
+    rawMode === "interactive" || rawMode === "split" || rawMode === "view" || rawMode === "raw"
+      ? rawMode
+      : null;
+
   const fromQuery = searchParams.get("path");
   if (fromQuery !== null) {
     const normalized = normalizeFilePath(fromQuery);
-    return normalized === null ? { path: "", invalid: true } : { path: normalized, invalid: false };
+    return normalized === null
+      ? { path: "", invalid: true, requestedMode }
+      : { path: normalized, invalid: false, requestedMode };
   }
   if (pathname.startsWith("/files/")) {
     try {
       const raw = decodeURIComponent(pathname.slice("/files/".length));
       const normalized = normalizeFilePath(raw);
       return normalized === null
-        ? { path: "", invalid: true }
-        : { path: normalized, invalid: false };
+        ? { path: "", invalid: true, requestedMode }
+        : { path: normalized, invalid: false, requestedMode };
     } catch {
-      return { path: "", invalid: true };
+      return { path: "", invalid: true, requestedMode };
     }
   }
-  return { path: "", invalid: false };
+  return { path: "", invalid: false, requestedMode };
 }
 
 function isNotAFileError(error: unknown): boolean {
@@ -65,6 +105,25 @@ function isNotAFileError(error: unknown): boolean {
     error instanceof FsRequestError &&
     error.status === 400 &&
     error.message.toLowerCase().startsWith("not a file:")
+  );
+}
+
+function EntryIcon({ path, isDir }: { path: string; isDir: boolean }) {
+  if (isDir) {
+    return <Folder aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />;
+  }
+  const kind = fileKindForPath(path);
+  if (kind === "xlsx" || kind === "csv" || kind === "tsv") {
+    return <FileSpreadsheet aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />;
+  }
+  if (kind === "sqlite") {
+    return <Database aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />;
+  }
+  const lang = languageForPath(path);
+  return lang === "plain" ? (
+    <FileText aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />
+  ) : (
+    <FileCode aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />
   );
 }
 
@@ -123,7 +182,6 @@ function DirectoryView({
       <ul className="divide-border/60 mx-auto max-w-3xl divide-y rounded-lg border">
         {entries.map((entry) => {
           const target = joinFilePath(dir, entry.name);
-          const lang = entry.is_dir ? "plain" : languageForPath(target);
           return (
             <li key={entry.name}>
               <button
@@ -131,13 +189,7 @@ function DirectoryView({
                 className="hover:bg-accent/60 focus-visible:ring-ring flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset"
                 onClick={() => onOpenPath(target)}
               >
-                {entry.is_dir ? (
-                  <Folder aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />
-                ) : lang === "plain" ? (
-                  <FileText aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />
-                ) : (
-                  <FileCode aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />
-                )}
+                <EntryIcon path={target} isDir={entry.is_dir} />
                 <span className="min-w-0 flex-1 truncate font-mono text-xs">{entry.name}</span>
                 {!entry.is_dir && (
                   <span className="text-muted-foreground shrink-0 text-xs tabular-nums">
@@ -153,17 +205,128 @@ function DirectoryView({
   );
 }
 
+function ModeSwitcher({
+  kind,
+  mode,
+  onChange,
+}: {
+  kind: FileKind;
+  mode: FileViewMode;
+  onChange: (next: FileViewMode) => void;
+}) {
+  const support = supportedModesForKind(kind);
+  const items: {
+    id: FileViewMode;
+    label: string;
+    enabled: boolean;
+    icon: typeof Eye;
+    title: string;
+  }[] = [
+    {
+      id: "interactive",
+      label: "Interactive",
+      enabled: support.interactive,
+      icon: SlidersHorizontal,
+      title: support.interactive
+        ? "Interactive editor"
+        : "Interactive mode is not available for this file type",
+    },
+    ...(support.split
+      ? [
+          {
+            id: "split" as const,
+            label: "Split",
+            enabled: true,
+            icon: Columns2,
+            title: "Side-by-side editor and live preview",
+          },
+        ]
+      : []),
+    {
+      id: "view",
+      label: "View",
+      enabled: support.view,
+      icon: Eye,
+      title: "Read-only preview",
+    },
+    {
+      id: "raw",
+      label: "Raw",
+      enabled: support.raw,
+      icon: Code2,
+      title: support.rawReadOnly ? "Raw structure (read-only)" : "Raw text editor",
+    },
+  ];
+
+  return (
+    <div
+      role="tablist"
+      aria-label="File viewer mode"
+      data-slot="files-mode-switcher"
+      className="bg-muted flex shrink-0 items-center rounded-md p-0.5 text-xs"
+    >
+      {items.map((item) => {
+        const Icon = item.icon;
+        const active = mode === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            disabled={!item.enabled}
+            title={item.title}
+            data-mode={item.id}
+            onClick={() => onChange(item.id)}
+            className={cn(
+              "inline-flex items-center gap-1 rounded px-2 py-1 text-xs transition-colors",
+              active
+                ? "bg-background text-foreground font-medium shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+              !item.enabled && "cursor-not-allowed opacity-40 hover:text-muted-foreground",
+            )}
+          >
+            <Icon aria-hidden="true" className="size-3" />
+            <span className="hidden sm:inline">{item.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function Files() {
   const [source] = useFilesSource();
-  const { path: activePath, invalid } = useRequestedPath();
+  const { path: activePath, invalid, requestedMode } = useRequestedPath();
   const { hash } = useLocation();
   const targetLine = parseLineHash(hash);
   const editorContainerRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
+  const fileKind: FileKind = activePath ? fileKindForPath(activePath) : "text";
+  const isBinaryKind = fileKind === "xlsx" || fileKind === "docx";
+  const isSqliteKind = fileKind === "sqlite";
+  const isTextKind = !isBinaryKind && !isSqliteKind;
+
+  const [modeState, setModeState] = useState<{ key: string; mode: FileViewMode }>({
+    key: "",
+    mode: "raw",
+  });
+
+  // Text file state (md, csv, tsv, docs, text/code)
   const [buffer, setBuffer] = useState("");
   const [baseline, setBaseline] = useState<{ key: string; content: string } | null>(null);
+
+  // Binary file state (xlsx workbook / docx html)
+  const [xlsxWorkbook, setXlsxWorkbook] = useState<WorkbookData | null>(null);
+  const [xlsxBaseline, setXlsxBaseline] = useState<string | null>(null);
+  const [docxHtml, setDocxHtml] = useState<string>("");
+  const [docxBaseline, setDocxBaseline] = useState<string | null>(null);
+  const [docxDecoding, setDocxDecoding] = useState(false);
+  const [docxDecodeError, setDocxDecodeError] = useState<string | null>(null);
+  const [docResetCounter, setDocResetCounter] = useState(0);
+
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -172,34 +335,112 @@ export function Files() {
 
   const fileIdentity = `${source ?? ""}::${activePath}`;
 
+  // Resolve active mode for this file: user choice for this file -> URL ?mode -> smart default.
+  const support = supportedModesForKind(fileKind);
+  const rawActiveMode: FileViewMode =
+    modeState.key === fileIdentity
+      ? modeState.mode
+      : requestedMode && support[requestedMode]
+        ? requestedMode
+        : defaultModeForKind(fileKind);
+  const activeMode: FileViewMode = support[rawActiveMode]
+    ? rawActiveMode
+    : defaultModeForKind(fileKind);
+
+  function handleModeChange(next: FileViewMode) {
+    if (!support[next]) return;
+    setModeState({ key: fileIdentity, mode: next });
+    if (fileKind === "docs" || fileKind === "docx") {
+      setDocResetCounter((c) => c + 1);
+    }
+  }
+
+  // Text file query
   const fileQuery = useQuery({
     queryKey: fsFileKey(source, activePath),
     queryFn: ({ signal }) => readStoreFile(source, activePath, signal),
-    enabled: Boolean(activePath) && !invalid,
+    enabled: Boolean(activePath) && !invalid && isTextKind,
     retry: false,
   });
 
-  const isDirectory = Boolean(activePath) && fileQuery.isError && isNotAFileError(fileQuery.error);
+  // Binary file query (XLSX / DOCX)
+  const binaryQuery = useQuery({
+    queryKey: fsBinaryKey(source, activePath),
+    queryFn: ({ signal }) => readStoreFileBinary(source, activePath, signal),
+    enabled: Boolean(activePath) && !invalid && isBinaryKind,
+    retry: false,
+  });
 
-  // Sync loaded content into the editor buffer whenever a new file loads or is explicitly reloaded.
+  const isDirectory =
+    Boolean(activePath) &&
+    ((isTextKind && fileQuery.isError && isNotAFileError(fileQuery.error)) ||
+      (isBinaryKind && binaryQuery.isError && isNotAFileError(binaryQuery.error)));
+
+  // Sync loaded text content into editor buffer.
   useEffect(() => {
-    if (!fileQuery.data) return;
+    if (!isTextKind || !fileQuery.data) return;
     setBaseline((current) => {
-      // Preserve unsaved user edits if React Query background-refetches the same file.
       if (current && current.key === fileIdentity && buffer !== current.content) {
         return current;
       }
       setBuffer(fileQuery.data.content);
+      setDocResetCounter((c) => c + 1);
       return { key: fileIdentity, content: fileQuery.data.content };
     });
     setSaveError(null);
-  }, [fileIdentity, fileQuery.data, fileQuery.dataUpdatedAt]);
+  }, [isTextKind, fileIdentity, fileQuery.data, fileQuery.dataUpdatedAt]);
+
+  // Sync loaded binary content (XLSX or DOCX).
+  useEffect(() => {
+    if (!isBinaryKind || !binaryQuery.data) return;
+    const base64 = binaryQuery.data.base64;
+    setSaveError(null);
+
+    if (fileKind === "xlsx") {
+      try {
+        const parsed = parseXlsxBase64(base64);
+        const snap = JSON.stringify(parsed);
+        setXlsxWorkbook(parsed);
+        setXlsxBaseline(snap);
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : "Could not parse XLSX workbook.");
+      }
+      return;
+    }
+
+    if (fileKind === "docx") {
+      let cancelled = false;
+      setDocxDecoding(true);
+      setDocxDecodeError(null);
+      void decodeDocxBase64ToHtml(base64)
+        .then((html) => {
+          if (cancelled) return;
+          setDocxHtml(html);
+          setDocxBaseline(html);
+          setDocResetCounter((c) => c + 1);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setDocxDecodeError(err instanceof Error ? err.message : "Could not decode DOCX file.");
+        })
+        .finally(() => {
+          if (!cancelled) setDocxDecoding(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [isBinaryKind, fileKind, fileIdentity, binaryQuery.data, binaryQuery.dataUpdatedAt]);
 
   // Clear local state when navigating away from a file.
   useEffect(() => {
     if (!activePath) {
       setBaseline(null);
       setBuffer("");
+      setXlsxWorkbook(null);
+      setXlsxBaseline(null);
+      setDocxHtml("");
+      setDocxBaseline(null);
       setSaveError(null);
     }
   }, [activePath]);
@@ -214,12 +455,47 @@ export function Files() {
     return () => window.clearTimeout(timer);
   }, [copiedPath]);
 
-  const loaded = baseline?.key === fileIdentity ? fileQuery.data : undefined;
-  const dirty = Boolean(loaded) && buffer !== baseline?.content;
+  const textLoaded = isTextKind && baseline?.key === fileIdentity ? fileQuery.data : undefined;
+  const binaryLoaded = isBinaryKind ? binaryQuery.data : undefined;
+
+  const dirty = useMemo(() => {
+    if (isTextKind) return Boolean(textLoaded) && buffer !== baseline?.content;
+    if (fileKind === "xlsx") {
+      return (
+        Boolean(xlsxWorkbook && xlsxBaseline !== null) &&
+        JSON.stringify(xlsxWorkbook) !== xlsxBaseline
+      );
+    }
+    if (fileKind === "docx") {
+      return docxBaseline !== null && docxHtml !== docxBaseline;
+    }
+    return false;
+  }, [
+    isTextKind,
+    textLoaded,
+    buffer,
+    baseline,
+    fileKind,
+    xlsxWorkbook,
+    xlsxBaseline,
+    docxHtml,
+    docxBaseline,
+  ]);
+
+  const loadedSize = textLoaded?.size ?? binaryLoaded?.size ?? null;
+
+  // CSV / TSV workbook derived from `buffer` so interactive/view/raw stay in sync.
+  const delimitedWorkbook = useMemo<WorkbookData | null>(() => {
+    if (fileKind !== "csv" && fileKind !== "tsv") return null;
+    const delim = fileKind === "tsv" ? "\t" : ",";
+    return {
+      sheets: [{ name: fileNameOf(activePath), rows: parseDelimited(buffer, delim) }],
+    };
+  }, [fileKind, buffer, activePath]);
 
   // Scroll CodeEditor to `#L<line>` when navigating to a specific line number.
   useEffect(() => {
-    if (!loaded || !targetLine) return;
+    if (!textLoaded || !targetLine || activeMode !== "raw") return;
     const area = editorContainerRef.current?.querySelector<HTMLTextAreaElement>(
       '[data-slot="code-editor-input"]',
     );
@@ -239,17 +515,29 @@ export function Files() {
     area.scrollTop = Math.max(0, (currentLine - 4) * 20);
     area.dispatchEvent(new Event("scroll"));
     area.dispatchEvent(new Event("select"));
-  }, [fileIdentity, loaded, targetLine]);
+  }, [fileIdentity, textLoaded, targetLine, activeMode]);
 
   async function handleSave() {
-    if (!activePath || !loaded || !dirty || saving) return;
+    if (!activePath || !dirty || saving || isSqliteKind) return;
     setSaving(true);
     setSaveError(null);
     try {
-      const saved: FsContent = await writeStoreFile(source, activePath, buffer);
-      queryClient.setQueryData(fsFileKey(source, activePath), saved);
-      setBaseline({ key: fileIdentity, content: saved.content });
-      setBuffer(saved.content);
+      if (isTextKind) {
+        const saved: FsContent = await writeStoreFile(source, activePath, buffer);
+        queryClient.setQueryData(fsFileKey(source, activePath), saved);
+        setBaseline({ key: fileIdentity, content: saved.content });
+        setBuffer(saved.content);
+      } else if (fileKind === "xlsx" && xlsxWorkbook) {
+        const base64 = serializeXlsxBase64(xlsxWorkbook);
+        const saved: FsBinaryContent = await writeStoreFileBinary(source, activePath, base64);
+        queryClient.setQueryData(fsBinaryKey(source, activePath), saved);
+        setXlsxBaseline(JSON.stringify(xlsxWorkbook));
+      } else if (fileKind === "docx") {
+        const base64 = await encodeHtmlToDocxBase64(docxHtml);
+        const saved: FsBinaryContent = await writeStoreFileBinary(source, activePath, base64);
+        queryClient.setQueryData(fsBinaryKey(source, activePath), saved);
+        setDocxBaseline(docxHtml);
+      }
     } catch (cause) {
       setSaveError(cause instanceof Error ? cause.message : "Could not save file. Try again.");
     } finally {
@@ -260,16 +548,31 @@ export function Files() {
   async function handleReload() {
     if (!activePath || saving) return;
     setSaveError(null);
+    if (isSqliteKind) {
+      await queryClient.invalidateQueries({ queryKey: fsSqliteTablesKey(source, activePath) });
+      await queryClient.invalidateQueries({
+        queryKey: ["files", "sqlite-rows", source ?? "", activePath],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["files", "sqlite-schema", source ?? "", activePath],
+      });
+      return;
+    }
+    if (isBinaryKind) {
+      await binaryQuery.refetch();
+      return;
+    }
     const result = await fileQuery.refetch();
     if (result.data) {
       setBaseline({ key: fileIdentity, content: result.data.content });
       setBuffer(result.data.content);
+      setDocResetCounter((c) => c + 1);
     }
   }
 
   // Cmd+S / Ctrl+S saves the active file when dirty.
   useEffect(() => {
-    if (!activePath || !loaded) return;
+    if (!activePath || isSqliteKind) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
@@ -278,7 +581,7 @@ export function Files() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activePath, loaded, dirty, saving, buffer, source]);
+  }, [activePath, isSqliteKind, dirty, saving, buffer, xlsxWorkbook, docxHtml, source]);
 
   function openQuickPath(event: FormEvent) {
     event.preventDefault();
@@ -296,6 +599,11 @@ export function Files() {
   }
 
   const crumbs = pathBreadcrumbs(activePath);
+  const isFetching = isTextKind
+    ? fileQuery.isFetching
+    : isBinaryKind
+      ? binaryQuery.isFetching
+      : false;
 
   if (invalid) {
     return (
@@ -327,8 +635,8 @@ export function Files() {
         <div className="space-y-1">
           <h2 className="text-sm font-medium">No file open</h2>
           <p className="text-muted-foreground max-w-sm text-xs leading-relaxed">
-            Pick a file from the sidebar or enter a store path below. Folders load one level at a
-            time.
+            Pick a file from the sidebar or enter a store path below. Supports XLSX, DOCX, DOCS,
+            Markdown, CSV, TSV, SQLite, and code files.
           </p>
         </div>
         <form onSubmit={openQuickPath} className="w-full max-w-sm space-y-1.5">
@@ -337,7 +645,7 @@ export function Files() {
               type="text"
               data-slot="files-empty-path-input"
               aria-label="File path"
-              placeholder="e.g. projects/my-app/config.toml"
+              placeholder="e.g. samples/budget.xlsx"
               value={quickPath}
               onChange={(event) => {
                 setQuickPath(event.target.value);
@@ -432,16 +740,18 @@ export function Files() {
         </div>
 
         {!isDirectory && (
-          <div className="flex shrink-0 items-center gap-1.5">
-            {loaded && (
+          <div className="flex shrink-0 items-center gap-2">
+            <ModeSwitcher kind={fileKind} mode={activeMode} onChange={handleModeChange} />
+
+            {loadedSize !== null && (
               <span
                 data-slot="files-status"
                 className={cn(
-                  "hidden text-xs sm:inline",
+                  "hidden text-xs md:inline",
                   dirty ? "text-warning font-medium" : "text-muted-foreground",
                 )}
               >
-                {dirty ? "Unsaved" : formatFileSize(loaded.size)}
+                {dirty ? "Unsaved" : formatFileSize(loadedSize)}
               </span>
             )}
             <Button
@@ -449,33 +759,35 @@ export function Files() {
               size="sm"
               variant="ghost"
               className="h-7 px-2 text-xs"
-              disabled={fileQuery.isFetching || saving}
+              disabled={isFetching || saving}
               disabledReason="The file is busy."
               onClick={() => void handleReload()}
               title="Reload from disk"
             >
               <RefreshCw
                 aria-hidden="true"
-                className={cn("size-3.5", fileQuery.isFetching && "motion-safe:animate-spin")}
+                className={cn("size-3.5", isFetching && "motion-safe:animate-spin")}
               />
-              <span className="hidden sm:inline">Reload</span>
+              <span className="hidden lg:inline">Reload</span>
             </Button>
-            <Button
-              type="button"
-              size="sm"
-              className="h-7 px-2.5 text-xs"
-              data-slot="files-save"
-              disabled={!loaded || !dirty || saving}
-              disabledReason={saving ? "Saving file…" : "No unsaved changes."}
-              onClick={() => void handleSave()}
-            >
-              {saving ? (
-                <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
-              ) : (
-                <Save aria-hidden="true" className="size-3.5" />
-              )}
-              Save
-            </Button>
+            {!isSqliteKind && (
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                data-slot="files-save"
+                disabled={!dirty || saving}
+                disabledReason={saving ? "Saving file…" : "No unsaved changes."}
+                onClick={() => void handleSave()}
+              >
+                {saving ? (
+                  <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+                ) : (
+                  <Save aria-hidden="true" className="size-3.5" />
+                )}
+                Save
+              </Button>
+            )}
           </div>
         )}
       </header>
@@ -492,28 +804,142 @@ export function Files() {
           dir={activePath}
           onOpenPath={(next) => navigate(filesHref(next))}
         />
-      ) : fileQuery.isPending ? (
+      ) : isSqliteKind ? (
+        <SqliteViewer source={source} path={activePath} mode={activeMode} />
+      ) : (isTextKind && fileQuery.isPending) ||
+        (isBinaryKind && binaryQuery.isPending) ||
+        docxDecoding ? (
         <div className="flex flex-1 items-center justify-center p-6">
           <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
             <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
             Loading file…
           </p>
         </div>
-      ) : fileQuery.isError ? (
+      ) : (isTextKind && fileQuery.isError) ||
+        (isBinaryKind && binaryQuery.isError) ||
+        docxDecodeError ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
           <p role="alert" className="text-destructive max-w-md text-sm">
-            {fileQuery.error.message}
+            {docxDecodeError ??
+              (isTextKind ? fileQuery.error?.message : binaryQuery.error?.message) ??
+              "Could not open file."}
           </p>
           <Button type="button" size="sm" variant="outline" onClick={() => void handleReload()}>
             Retry
           </Button>
         </div>
+      ) : fileKind === "xlsx" ? (
+        activeMode === "raw" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="bg-muted/30 text-muted-foreground border-b px-4 py-1.5 text-xs">
+              Binary XLSX workbook — showing read-only JSON representation. Switch to{" "}
+              <span className="text-foreground font-medium">Interactive</span> to edit cells &amp;
+              sheets.
+            </div>
+            <CodeEditor
+              value={JSON.stringify(xlsxWorkbook ?? { sheets: [] }, null, 2)}
+              onValueChange={() => {}}
+              readOnly
+              language="json"
+              label={activePath}
+              aria-label={`Raw JSON view of ${activePath}`}
+              className="h-full max-h-none flex-1 resize-none rounded-none border-0 focus-within:ring-0"
+              style={{ height: undefined }}
+            />
+          </div>
+        ) : (
+          <SpreadsheetViewer
+            workbook={xlsxWorkbook ?? { sheets: [{ name: "Sheet1", rows: [[""]] }] }}
+            mode={activeMode === "interactive" ? "interactive" : "view"}
+            multiSheet
+            onChange={setXlsxWorkbook}
+          />
+        )
+      ) : fileKind === "docx" ? (
+        activeMode === "raw" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="bg-muted/30 text-muted-foreground border-b px-4 py-1.5 text-xs">
+              Binary DOCX document — showing read-only extracted HTML structure. Switch to{" "}
+              <span className="text-foreground font-medium">Interactive</span> to edit and save back
+              to DOCX.
+            </div>
+            <CodeEditor
+              value={docxHtml}
+              onValueChange={() => {}}
+              readOnly
+              language="plain"
+              label={activePath}
+              aria-label={`Raw HTML view of ${activePath}`}
+              className="h-full max-h-none flex-1 resize-none rounded-none border-0 focus-within:ring-0"
+              style={{ height: undefined }}
+            />
+          </div>
+        ) : (
+          <DocumentViewer
+            html={docxHtml}
+            resetKey={`${fileIdentity}:${docResetCounter}`}
+            mode={activeMode === "interactive" ? "interactive" : "view"}
+            onChange={setDocxHtml}
+          />
+        )
+      ) : (fileKind === "csv" || fileKind === "tsv") && activeMode === "split" ? (
+        <div data-slot="delimited-split" className="flex min-h-0 flex-1 divide-x">
+          <div className="flex min-h-0 flex-1 flex-col">
+            <CodeEditor
+              key={`${fileIdentity}:split`}
+              value={buffer}
+              onValueChange={setBuffer}
+              language="plain"
+              label={activePath}
+              aria-label={`Raw editor for ${activePath}`}
+              className="h-full max-h-none flex-1 resize-none rounded-none border-0 focus-within:ring-0"
+              style={{ height: undefined }}
+            />
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col">
+            <SpreadsheetViewer
+              workbook={
+                delimitedWorkbook ?? { sheets: [{ name: fileNameOf(activePath), rows: [[""]] }] }
+              }
+              mode="view"
+            />
+          </div>
+        </div>
+      ) : (fileKind === "csv" || fileKind === "tsv") && activeMode !== "raw" ? (
+        <SpreadsheetViewer
+          workbook={
+            delimitedWorkbook ?? { sheets: [{ name: fileNameOf(activePath), rows: [[""]] }] }
+          }
+          mode={activeMode === "interactive" ? "interactive" : "view"}
+          onChange={(wb) => {
+            const delim = fileKind === "tsv" ? "\t" : ",";
+            setBuffer(serializeDelimited(wb.sheets[0]?.rows ?? [[""]], delim));
+          }}
+        />
+      ) : fileKind === "md" && activeMode !== "raw" ? (
+        <MarkdownViewer
+          value={buffer}
+          mode={
+            activeMode === "interactive" ? "interactive" : activeMode === "split" ? "split" : "view"
+          }
+          onChange={setBuffer}
+        />
+      ) : fileKind === "docs" && activeMode !== "raw" ? (
+        <DocumentViewer
+          html={buffer}
+          resetKey={`${fileIdentity}:${docResetCounter}`}
+          mode={
+            activeMode === "interactive" ? "interactive" : activeMode === "split" ? "split" : "view"
+          }
+          onChange={setBuffer}
+        />
       ) : (
         <div ref={editorContainerRef} className="flex min-h-0 flex-1 flex-col">
           <CodeEditor
-            key={fileIdentity}
+            key={`${fileIdentity}:${activeMode}`}
             value={buffer}
-            onValueChange={setBuffer}
+            onValueChange={activeMode === "view" ? () => {} : setBuffer}
+            readOnly={activeMode === "view"}
             language={languageForPath(activePath)}
             label={activePath}
             aria-label={`Editor for ${activePath}`}

@@ -439,6 +439,75 @@ impl Db {
     }
 }
 
+/// Open a read-write SQLite connection to an arbitrary path on disk, applying [`PRAGMAS`].
+///
+/// # Errors
+/// [`Error::Sqlite`] if SQLite refuses the file.
+pub fn connect_path(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(PRAGMAS)?;
+    Ok(conn)
+}
+
+/// Open a **read-only** SQLite connection to an existing file on disk.
+///
+/// # Errors
+/// [`Error::NotFound`] when the file doesn't exist, or [`Error::Sqlite`] on an open failure.
+pub fn connect_path_readonly(path: &Path) -> Result<Connection> {
+    if !path.exists() {
+        return Err(Error::NotFound(path.display().to_string()));
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+/// Run a write/DDL statement on an existing connection with JSON-typed parameters.
+/// With no `params` the whole string runs as a batch.
+///
+/// # Errors
+/// [`Error::Sqlite`] when SQLite rejects a statement.
+pub fn exec_on_json(
+    conn: &Connection,
+    sql: &str,
+    params: &[serde_json::Value],
+) -> Result<ExecResult> {
+    let bound: Vec<rusqlite::types::Value> = params.iter().map(value::to_sql_json).collect();
+    if bound.is_empty() {
+        conn.execute_batch(sql)?;
+    } else {
+        conn.execute(sql, rusqlite::params_from_iter(bound))?;
+    }
+    Ok(ExecResult {
+        changes: conn.changes(),
+        last_insert_rowid: conn.last_insert_rowid(),
+    })
+}
+
+/// The `CREATE` statements on an existing connection — the whole schema, or just `table`'s.
+///
+/// # Errors
+/// [`Error::Sqlite`] on a read failure.
+pub fn schema_on(conn: &Connection, table: Option<&str>) -> Result<String> {
+    let mut stmt = conn.prepare(
+        "select sql from sqlite_master
+          where sql is not null and name not like 'sqlite_%'
+            and (?1 is null or name = ?1)
+          order by case type when 'table' then 0 when 'view' then 1 else 2 end, name",
+    )?;
+    let statements: Vec<String> = stmt
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(statements
+        .iter()
+        .map(|s| format!("{};", s.trim_end_matches(';')))
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
 /// Run `sql` on an existing connection and collect the result set — the shared body behind
 /// [`Db::query`] and any caller holding its own [`Connection`] (a read-only one, say).
 ///

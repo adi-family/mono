@@ -906,6 +906,12 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/fs/read") => handlers::fs_read(projects, &req.body),
         ("POST", "/api/fs/write") => handlers::fs_write(projects, &req.body),
         ("POST", "/api/fs/create") => handlers::fs_create(projects, &req.body),
+        ("POST", "/api/fs/read-binary") => handlers::fs_read_binary(projects, &req.body),
+        ("POST", "/api/fs/write-binary") => handlers::fs_write_binary(projects, &req.body),
+        ("POST", "/api/fs/sqlite/tables") => handlers::fs_sqlite_tables(projects, &req.body),
+        ("POST", "/api/fs/sqlite/schema") => handlers::fs_sqlite_schema(projects, &req.body),
+        ("POST", "/api/fs/sqlite/query") => handlers::fs_sqlite_query(projects, &req.body),
+        ("POST", "/api/fs/sqlite/exec") => handlers::fs_sqlite_exec(projects, &req.body),
         ("POST", "/api/projects/workspaces") => handlers::workspaces_state(projects, &req.body),
         ("POST", "/api/projects/workspaces/create") => {
             handlers::create_workspace(projects, &req.body)

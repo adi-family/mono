@@ -176,13 +176,26 @@ impl Jail {
     /// [`Error::Escape`] if `rel` escapes the base, [`Error::NotFound`] if it's missing,
     /// [`Error::NotAFile`] if it's a directory, or [`Error::Io`] on any other read failure.
     pub fn read(&self, rel: &str) -> Result<Vec<u8>> {
+        let path = self.resolve_existing_file(rel)?;
+        std::fs::read(&path).map_err(|e| Error::io(rel, e))
+    }
+
+    /// Resolve `rel` to a jailed, symlink-checked path to an existing regular file.
+    ///
+    /// Useful for callers (such as SQLite) that must open the file directly by path rather than
+    /// slurping its bytes into memory.
+    ///
+    /// # Errors
+    /// [`Error::Escape`] if `rel` escapes the base, [`Error::NotFound`] if it's missing,
+    /// [`Error::NotAFile`] if it's a directory, or [`Error::Io`] on any other failure.
+    pub fn resolve_existing_file(&self, rel: &str) -> Result<PathBuf> {
         let path = self.resolve(rel)?;
         self.guard(rel, &path)?;
         let meta = std::fs::metadata(&path).map_err(|e| Error::io(rel, e))?;
         if meta.is_dir() {
             return Err(Error::NotAFile(rel.to_string()));
         }
-        std::fs::read(&path).map_err(|e| Error::io(rel, e))
+        Ok(path)
     }
 
     /// Read the file at `rel` as UTF-8 text.

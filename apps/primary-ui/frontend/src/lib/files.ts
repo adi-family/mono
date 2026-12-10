@@ -23,6 +23,61 @@ export interface FsContent {
   modified: number;
 }
 
+export interface FsBinaryContent {
+  path: string;
+  base64: string;
+  size: number;
+  modified?: number | null;
+}
+
+export interface DbColumnDto {
+  name: string;
+  decl_type: string;
+  notnull: boolean;
+  pk: boolean;
+}
+
+export interface DbTableDto {
+  name: string;
+  kind: string;
+  rows: number;
+  columns: DbColumnDto[];
+}
+
+export interface FsSqliteTables {
+  path: string;
+  size: number;
+  modified?: number | null;
+  tables: DbTableDto[];
+}
+
+export interface FsSqliteSchema {
+  path: string;
+  schema: string;
+}
+
+export interface DbQueryResult {
+  columns: string[];
+  rows: unknown[][];
+}
+
+export interface DbExecResult {
+  changes: number;
+  last_insert_rowid: number;
+}
+
+export type FileKind = "xlsx" | "csv" | "tsv" | "md" | "docx" | "docs" | "sqlite" | "text";
+
+export type FileViewMode = "interactive" | "split" | "view" | "raw";
+
+export interface ModeSupport {
+  interactive: boolean;
+  split: boolean;
+  view: boolean;
+  raw: boolean;
+  rawReadOnly?: boolean;
+}
+
 export class FsRequestError extends Error {
   status: number;
 
@@ -39,6 +94,18 @@ export function fsListKey(source: string | undefined, dir: string) {
 
 export function fsFileKey(source: string | undefined, path: string) {
   return ["files", "read", source ?? "", path] as const;
+}
+
+export function fsBinaryKey(source: string | undefined, path: string) {
+  return ["files", "read-binary", source ?? "", path] as const;
+}
+
+export function fsSqliteTablesKey(source: string | undefined, path: string) {
+  return ["files", "sqlite-tables", source ?? "", path] as const;
+}
+
+export function fsSqliteSchemaKey(source: string | undefined, path: string, table?: string) {
+  return ["files", "sqlite-schema", source ?? "", path, table ?? ""] as const;
 }
 
 /**
@@ -104,6 +171,61 @@ export function pathBreadcrumbs(path: string): { label: string; path: string }[]
     crumbs.push({ label: part, path: current });
   }
   return crumbs;
+}
+
+/** Classify a file path into a high-level viewer kind. */
+export function fileKindForPath(path: string): FileKind {
+  const name = fileNameOf(path).toLowerCase();
+  const dot = name.lastIndexOf(".");
+  const ext = dot >= 0 ? name.slice(dot + 1) : "";
+  switch (ext) {
+    case "xlsx":
+    case "xls":
+    case "ods":
+      return "xlsx";
+    case "csv":
+      return "csv";
+    case "tsv":
+      return "tsv";
+    case "md":
+    case "markdown":
+    case "mdx":
+      return "md";
+    case "docx":
+      return "docx";
+    case "docs":
+    case "doc":
+      return "docs";
+    case "sqlite":
+    case "sqlite3":
+    case "db":
+    case "db3":
+      return "sqlite";
+    default:
+      return "text";
+  }
+}
+
+/** Which of the viewer modes (`interactive`, `split`, `view`, `raw`) a file kind supports. */
+export function supportedModesForKind(kind: FileKind): ModeSupport {
+  switch (kind) {
+    case "xlsx":
+    case "docx":
+    case "sqlite":
+      return { interactive: true, split: false, view: true, raw: true, rawReadOnly: true };
+    case "csv":
+    case "tsv":
+    case "md":
+    case "docs":
+      return { interactive: true, split: true, view: true, raw: true };
+    case "text":
+      return { interactive: false, split: false, view: true, raw: true };
+  }
+}
+
+/** Default viewer mode when opening a file of `kind` with no explicit mode override. */
+export function defaultModeForKind(kind: FileKind): FileViewMode {
+  return supportedModesForKind(kind).interactive ? "interactive" : "raw";
 }
 
 /** Map a file path's extension to a CodeEditor syntax language. */
@@ -209,6 +331,7 @@ const KNOWN_STORE_DIRS = new Set([
   "projects",
   "relay",
   "reports",
+  "samples",
   "schedules",
   "secrets",
   "sessions",
@@ -247,6 +370,17 @@ const DETECTABLE_EXTENSIONS = new Set([
   "bash",
   "zsh",
   "md",
+  "markdown",
+  "csv",
+  "tsv",
+  "xlsx",
+  "xls",
+  "docx",
+  "docs",
+  "doc",
+  "sqlite",
+  "sqlite3",
+  "db",
   "txt",
   "rs",
   "sql",
@@ -441,4 +575,67 @@ export async function writeStoreFile(
   content: string,
 ): Promise<FsContent> {
   return fsRequest<FsContent>(source, "/fs/write", { path, content });
+}
+
+/** Read one binary file from the ADI store as base64. */
+export async function readStoreFileBinary(
+  source: string | undefined,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FsBinaryContent> {
+  return fsRequest<FsBinaryContent>(source, "/fs/read-binary", { path }, signal);
+}
+
+/** Atomically save one binary file (base64-encoded) inside the ADI store. */
+export async function writeStoreFileBinary(
+  source: string | undefined,
+  path: string,
+  base64: string,
+): Promise<FsBinaryContent> {
+  return fsRequest<FsBinaryContent>(source, "/fs/write-binary", { path, base64 });
+}
+
+/** List tables and views of a jailed SQLite file in the ADI store. */
+export async function sqliteTables(
+  source: string | undefined,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FsSqliteTables> {
+  return fsRequest<FsSqliteTables>(source, "/fs/sqlite/tables", { path }, signal);
+}
+
+/** Fetch CREATE DDL statements for a jailed SQLite file (whole db or one table). */
+export async function sqliteSchema(
+  source: string | undefined,
+  path: string,
+  table?: string,
+  signal?: AbortSignal,
+): Promise<FsSqliteSchema> {
+  return fsRequest<FsSqliteSchema>(
+    source,
+    "/fs/sqlite/schema",
+    table ? { path, table } : { path },
+    signal,
+  );
+}
+
+/** Run a read-only SQL query against a jailed SQLite file. */
+export async function sqliteQuery(
+  source: string | undefined,
+  path: string,
+  sql: string,
+  params: unknown[] = [],
+  signal?: AbortSignal,
+): Promise<DbQueryResult> {
+  return fsRequest<DbQueryResult>(source, "/fs/sqlite/query", { path, sql, params }, signal);
+}
+
+/** Run a read-write SQL statement or batch against a jailed SQLite file. */
+export async function sqliteExec(
+  source: string | undefined,
+  path: string,
+  sql: string,
+  params: unknown[] = [],
+): Promise<DbExecResult> {
+  return fsRequest<DbExecResult>(source, "/fs/sqlite/exec", { path, sql, params });
 }

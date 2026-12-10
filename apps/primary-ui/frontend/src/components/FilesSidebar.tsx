@@ -4,7 +4,9 @@ import {
   ChevronDown,
   ChevronRight,
   CornerDownLeft,
+  Database,
   FileCode,
+  FileSpreadsheet,
   FileText,
   Folder,
   FolderOpen,
@@ -17,6 +19,7 @@ import { Button, cn } from "@design-system/ui";
 
 import {
   ancestorDirs,
+  fileKindForPath,
   filesHref,
   fsListKey,
   joinFilePath,
@@ -46,6 +49,15 @@ function useActiveFilePath(): string {
 }
 
 function FileIcon({ path }: { path: string }) {
+  const kind = fileKindForPath(path);
+  if (kind === "xlsx" || kind === "csv" || kind === "tsv") {
+    return (
+      <FileSpreadsheet aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />
+    );
+  }
+  if (kind === "sqlite") {
+    return <Database aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />;
+  }
   const lang = languageForPath(path);
   const Icon = lang === "plain" ? FileText : FileCode;
   return <Icon aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />;

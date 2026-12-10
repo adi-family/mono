@@ -8,11 +8,19 @@
 
 use adi_fs::Jail;
 use adi_projects::Projects;
+use base64::Engine as _;
 
-use crate::types::{FsContent, FsCreate, FsListing, FsRef, FsWrite};
+use crate::types::{
+    DbColumnDto, DbExecResult, DbQueryResult, DbTableDto, FsBinaryContent, FsContent, FsCreate,
+    FsListing, FsRef, FsSqliteQuery, FsSqliteRef, FsSqliteSchema, FsSqliteTables, FsWrite,
+    FsWriteBinary,
+};
 
 use super::files::{MAX_TEXT_BYTES, normalize_rel, parent_rel};
-use super::response::{FromBody, Response, error, ok_json};
+use super::response::{FromBody, Response, clean, error, ok_json};
+
+/// Maximum binary file size accepted by `/api/fs/read-binary` and `/api/fs/write-binary` (25 MiB).
+const MAX_BINARY_BYTES: u64 = 25 * 1024 * 1024;
 
 /// `POST /api/fs/list` — list a directory inside the ADI store. `path` is relative to the store
 /// root (`""` is the root).
@@ -102,6 +110,202 @@ pub fn fs_create(store: &Projects, body: &[u8]) -> Response {
     }
 }
 
+/// `POST /api/fs/read-binary` — read one binary file inside the ADI store as base64.
+/// Files over [`MAX_BINARY_BYTES`] are refused.
+#[must_use]
+pub fn fs_read_binary(store: &Projects, body: &[u8]) -> Response {
+    let req = require!(body, FsRef);
+    if req.path.trim().is_empty() {
+        return error(400, "a file path is required");
+    }
+    read_binary_content(&store_jail(store), &req.path)
+}
+
+/// `POST /api/fs/write-binary` — decode base64 and atomically save one binary file inside the
+/// ADI store. Returns the fresh [`FsBinaryContent`] (re-read metadata) so the client updates its
+/// size/modified in one round-trip.
+#[must_use]
+pub fn fs_write_binary(store: &Projects, body: &[u8]) -> Response {
+    let req = require!(body, FsWriteBinary);
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(req.base64.trim()) {
+        Ok(b) => b,
+        Err(e) => return error(400, &format!("invalid base64 payload: {e}")),
+    };
+    if bytes.len() as u64 > MAX_BINARY_BYTES {
+        return error(
+            413,
+            &format!("file too large to save (max {MAX_BINARY_BYTES} bytes)"),
+        );
+    }
+    let jail = store_jail(store);
+    if let Err(e) = jail.write(&req.path, &bytes) {
+        return Response::from(&e);
+    }
+    let meta = match jail.metadata(&req.path) {
+        Ok(m) => m,
+        Err(e) => return Response::from(&e),
+    };
+    ok_json(&FsBinaryContent {
+        path: normalize_rel(&req.path),
+        base64: req.base64,
+        size: meta.size,
+        modified: meta.modified,
+    })
+}
+
+/// `POST /api/fs/sqlite/tables` — list tables and views of an arbitrary SQLite file inside the
+/// ADI store, opened read-only.
+#[must_use]
+pub fn fs_sqlite_tables(store: &Projects, body: &[u8]) -> Response {
+    let req = require!(body, FsSqliteRef);
+    if req.path.trim().is_empty() {
+        return error(400, "a file path is required");
+    }
+    let jail = store_jail(store);
+    let meta = match jail.metadata(&req.path) {
+        Ok(m) => m,
+        Err(e) => return Response::from(&e),
+    };
+    if meta.is_dir {
+        return error(400, &format!("not a file: {}", req.path));
+    }
+    let abs = match jail.resolve_existing_file(&req.path) {
+        Ok(p) => p,
+        Err(e) => return Response::from(&e),
+    };
+    let conn = match adi_db::connect_path_readonly(&abs) {
+        Ok(c) => c,
+        Err(e) => return Response::from(&e),
+    };
+    match adi_db::tables_on(&conn) {
+        Ok(tables) => ok_json(&FsSqliteTables {
+            path: normalize_rel(&req.path),
+            size: meta.size,
+            modified: meta.modified,
+            tables: tables
+                .into_iter()
+                .map(|t| DbTableDto {
+                    name: t.name,
+                    kind: t.kind,
+                    rows: t.rows,
+                    columns: t
+                        .columns
+                        .into_iter()
+                        .map(|c| DbColumnDto {
+                            name: c.name,
+                            decl_type: c.decl_type,
+                            notnull: c.notnull,
+                            pk: c.pk,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// `POST /api/fs/sqlite/schema` — DDL statements for an arbitrary SQLite file inside the ADI store.
+#[must_use]
+pub fn fs_sqlite_schema(store: &Projects, body: &[u8]) -> Response {
+    let req = require!(body, FsSqliteRef);
+    if req.path.trim().is_empty() {
+        return error(400, "a file path is required");
+    }
+    let jail = store_jail(store);
+    let abs = match jail.resolve_existing_file(&req.path) {
+        Ok(p) => p,
+        Err(e) => return Response::from(&e),
+    };
+    let conn = match adi_db::connect_path_readonly(&abs) {
+        Ok(c) => c,
+        Err(e) => return Response::from(&e),
+    };
+    let table = clean(req.table);
+    match adi_db::schema_on(&conn, table.as_deref()) {
+        Ok(schema) => ok_json(&FsSqliteSchema {
+            path: normalize_rel(&req.path),
+            schema,
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// `POST /api/fs/sqlite/query` — run a read-only SQL query against an arbitrary SQLite file
+/// inside the ADI store.
+#[must_use]
+pub fn fs_sqlite_query(store: &Projects, body: &[u8]) -> Response {
+    let req = require!(body, FsSqliteQuery);
+    let jail = store_jail(store);
+    let abs = match jail.resolve_existing_file(&req.path) {
+        Ok(p) => p,
+        Err(e) => return Response::from(&e),
+    };
+    let conn = match adi_db::connect_path_readonly(&abs) {
+        Ok(c) => c,
+        Err(e) => return Response::from(&e),
+    };
+    match adi_db::query_on_json(&conn, &req.sql, &req.params) {
+        Ok(result) => ok_json(&DbQueryResult {
+            columns: result.columns,
+            rows: result.rows,
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// `POST /api/fs/sqlite/exec` — run a write/DDL statement against an arbitrary SQLite file
+/// inside the ADI store.
+#[must_use]
+pub fn fs_sqlite_exec(store: &Projects, body: &[u8]) -> Response {
+    let req = require!(body, FsSqliteQuery);
+    let jail = store_jail(store);
+    let abs = match jail.resolve_existing_file(&req.path) {
+        Ok(p) => p,
+        Err(e) => return Response::from(&e),
+    };
+    let conn = match adi_db::connect_path(&abs) {
+        Ok(c) => c,
+        Err(e) => return Response::from(&e),
+    };
+    match adi_db::exec_on_json(&conn, &req.sql, &req.params) {
+        Ok(result) => ok_json(&DbExecResult {
+            changes: result.changes,
+            last_insert_rowid: result.last_insert_rowid,
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// Read `rel` as raw bytes encoded to base64, enforcing the [`MAX_BINARY_BYTES`] cap.
+fn read_binary_content(jail: &Jail, rel: &str) -> Response {
+    let meta = match jail.metadata(rel) {
+        Ok(meta) => meta,
+        Err(e) => return Response::from(&e),
+    };
+    if meta.is_dir {
+        return error(400, &format!("not a file: {rel}"));
+    }
+    if meta.size > MAX_BINARY_BYTES {
+        return error(
+            413,
+            &format!(
+                "file too large to open ({} bytes, max {MAX_BINARY_BYTES})",
+                meta.size
+            ),
+        );
+    }
+    match jail.read(rel) {
+        Ok(bytes) => ok_json(&FsBinaryContent {
+            path: normalize_rel(rel),
+            base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            size: meta.size,
+            modified: meta.modified,
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
 /// Read `rel` as text and shape an [`FsContent`], enforcing the [`MAX_TEXT_BYTES`] cap.
 fn read_content(jail: &Jail, rel: &str) -> Response {
     let meta = match jail.metadata(rel) {
@@ -160,5 +364,30 @@ impl FromBody for FsCreate {
 
     fn is_complete(&self) -> bool {
         !self.path.trim().is_empty()
+    }
+}
+
+impl FromBody for FsWriteBinary {
+    const EXPECTED: &'static str = "expected JSON body { \"path\": \"…\", \"base64\": \"…\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.path.trim().is_empty()
+    }
+}
+
+impl FromBody for FsSqliteRef {
+    const EXPECTED: &'static str = "expected JSON body { \"path\": \"…\", \"table\"?: \"…\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.path.trim().is_empty()
+    }
+}
+
+impl FromBody for FsSqliteQuery {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"path\": \"…\", \"sql\": \"…\", \"params\"?: […] }";
+
+    fn is_complete(&self) -> bool {
+        !self.path.trim().is_empty() && !self.sql.trim().is_empty()
     }
 }

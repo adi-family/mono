@@ -4687,6 +4687,77 @@ pub struct FsCreate {
     pub kind: String,
 }
 
+/// `POST /api/fs/read-binary` — one binary file's raw bytes as base64, read through the store jail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsBinaryContent {
+    /// The file path, relative to the store root.
+    pub path: String,
+    /// Standard base64-encoded file bytes.
+    pub base64: String,
+    /// The file size in bytes.
+    pub size: u64,
+    /// Last-modified time as Unix epoch seconds, when the platform reports it.
+    #[serde(default)]
+    pub modified: Option<u64>,
+}
+
+/// Request body for `POST /api/fs/write-binary` — atomically save base64-encoded binary bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWriteBinary {
+    /// The file path to write, relative to the store root.
+    pub path: String,
+    /// Standard base64-encoded file bytes.
+    pub base64: String,
+}
+
+/// Request body for `POST /api/fs/sqlite/tables` and `POST /api/fs/sqlite/schema`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSqliteRef {
+    /// The SQLite file path, relative to the store root.
+    #[serde(default)]
+    pub path: String,
+    /// Optional table name filter (used by `/schema`).
+    #[serde(default)]
+    pub table: Option<String>,
+}
+
+/// `POST /api/fs/sqlite/tables` — tables/views of an arbitrary jailed SQLite file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSqliteTables {
+    /// The SQLite file path, relative to the store root.
+    pub path: String,
+    /// The file size in bytes.
+    pub size: u64,
+    /// Last-modified time as Unix epoch seconds, when the platform reports it.
+    #[serde(default)]
+    pub modified: Option<u64>,
+    /// Tables and views with their columns and live row counts.
+    pub tables: Vec<DbTableDto>,
+}
+
+/// `POST /api/fs/sqlite/schema` — DDL statements of an arbitrary jailed SQLite file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSqliteSchema {
+    /// The SQLite file path, relative to the store root.
+    pub path: String,
+    /// Semicolon-separated `CREATE` statements.
+    pub schema: String,
+}
+
+/// Request body for `POST /api/fs/sqlite/query` and `POST /api/fs/sqlite/exec`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FsSqliteQuery {
+    /// The SQLite file path, relative to the store root.
+    #[serde(default)]
+    pub path: String,
+    /// The SQL statement (or batch, when `params` is empty on `/exec`).
+    #[serde(default)]
+    pub sql: String,
+    /// Optional positional JSON-typed bind parameters (`?1`, `?2`, ...).
+    #[serde(default)]
+    pub params: Vec<serde_json::Value>,
+}
+
 // ---- project workspaces & hooks (script files under <project>/.adi/hooks + the
 // ---- .adi/workspaces.toml registry) ---------------------------------------------------
 
