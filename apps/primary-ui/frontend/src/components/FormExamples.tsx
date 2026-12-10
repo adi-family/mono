@@ -87,6 +87,14 @@ for (const commit of payload.commits ?? []) {
   console.log(\`  \${commit.id.slice(0, 7)} \${commit.message}\`, 42, true);
 }
 `,
+  tsx: `export function StatusBadge({ ok, count }: { ok: boolean; count: number }) {
+  return (
+    <span className="badge" data-ok={ok}>
+      {ok ? "Healthy" : "Degraded"} ({count})
+    </span>
+  );
+}
+`,
   json: `{
   "name": "deploy-hook",
   "enabled": true,
@@ -134,6 +142,7 @@ steps:
 const editorLanguages = [
   ["sh", "Shell"],
   ["ts", "TypeScript"],
+  ["tsx", "TSX"],
   ["json", "JSON"],
   ["py", "Python"],
   ["toml", "TOML"],

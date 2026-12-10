@@ -16,6 +16,7 @@ describe("highlightCode", () => {
   const samples = {
     sh: '#!/bin/sh\n# poll forever\nwhile true; do\n  url="${ADI_URL:-http://x}"\n  curl -fsS "$url" | head -c 3500 > "$ADI_PAYLOAD_FILE"\n  count=$((count + 1))\n  sleep 21600 # six hours\ndone\n',
     ts: '// watch\nconst every = Number(process.env.ADI_INTERVAL_SECS ?? 300) * 1000;\n/* block\n comment */\nfor (;;) {\n  const body = await (await fetch(url)).text();\n  console.log(`changed: ${body.length}`, \'x\', true);\n}\n',
+    tsx: 'export function Card({ title }: { title: string }) {\n  return (\n    <section className="card" data-open={true}>\n      <h2>{title}</h2>\n      <p>It\'s ready.</p>\n      <Icon />\n    </section>\n  );\n}\n',
     json: '{ "name": "deploy", "retries": 3, "ok": true, "tags": ["a", null], "ratio": -0.5 }\n',
     py: '# tally\nimport json\n@cache\ndef load(path, strict=True):\n    """Read\n    it."""\n    rows = json.loads(open(path).read())\n    return [r for r in rows if r["n"] >= 1.5]\nprint(f"{len(load(\'a.json\'))} rows", r\'\\d+\')\n',
     toml: '# project config\n[package]\nname = "adi"\nversion = "1.0.0"\nenabled = true\nretries = 3\nupdated = 2026-12-10T20:00:00Z\n\n[[services]]\n"host.name" = \'app.adi\'\nports = [8000, 8443]\n',
@@ -46,6 +47,87 @@ describe("highlightCode", () => {
       "kw:const", "kw:await", "func:fetch", "punct:(", "punct:);", "comment:// go", "punct:.", "func:env", "punct:.", "func:X", "str:`t${n}`",
     ]);
     expect(tokens(highlightCode("ts", "/* a\n b */ 42"))).toEqual(["comment:/* a\n b */", "num:42"]);
+    // Regex literals (including `/` after `=>` and `'` inside regex) and nested template literals do not bleed into following code.
+    expect(
+      tokens(
+        highlightCode(
+          "ts",
+          "const isName = (key: string) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key);\n" +
+            "const quote = (value: string) => `'${value.replace(/'/g, `'\\\\''`)}'`;\n" +
+            "function replaceFile(a: number) { return a / 2; }",
+        ),
+      ),
+    ).toEqual([
+      "kw:const",
+      "punct:(",
+      "punct::",
+      "punct:)",
+      "str:/^[A-Za-z_][A-Za-z0-9_]*$/",
+      "punct:.",
+      "func:test",
+      "punct:(",
+      "punct:);",
+      "kw:const",
+      "punct:(",
+      "punct::",
+      "punct:)",
+      "str:`'${value.replace(/'/g, `'\\\\''`)}'`",
+      "punct:;",
+      "kw:function",
+      "func:replaceFile",
+      "punct:(",
+      "punct::",
+      "punct:)",
+      "punct:{",
+      "kw:return",
+      "num:2",
+      "punct:;",
+      "punct:}",
+    ]);
+  });
+
+  test("tsx: JSX tags, attributes, expressions, fragments, and apostrophes in text", () => {
+    expect(
+      tokens(
+        highlightCode(
+          "tsx",
+          'export function Greeting({ name }: { name: string }) {\n  return (\n    <>\n      <h1 className="title">It\'s {name}</h1>\n      <Icon size={16} />\n    </>\n  );\n}',
+        ),
+      ),
+    ).toEqual([
+      "kw:export",
+      "kw:function",
+      "func:Greeting",
+      "punct:({",
+      "punct:}:",
+      "punct:{",
+      "punct::",
+      "punct:})",
+      "punct:{",
+      "kw:return",
+      "punct:(",
+      "punct:<>",
+      "punct:<",
+      "func:h1",
+      "key:className",
+      "punct:=",
+      'str:"title"',
+      "punct:>",
+      "punct:{",
+      "punct:}</",
+      "func:h1",
+      "punct:>",
+      "punct:<",
+      "func:Icon",
+      "key:size",
+      "punct:={",
+      "num:16",
+      "punct:}",
+      "punct:/>",
+      "punct:</>",
+      "punct:);",
+      "punct:}",
+    ]);
   });
 
   test("python: comments, strings with prefixes and triple quotes, keywords, calls, bindings and decorators", () => {

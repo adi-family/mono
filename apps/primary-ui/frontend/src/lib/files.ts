@@ -112,12 +112,13 @@ export function languageForPath(path: string): CodeLanguage {
   const dot = name.lastIndexOf(".");
   const ext = dot >= 0 ? name.slice(dot + 1) : "";
   switch (ext) {
-    case "ts":
     case "tsx":
+    case "jsx":
+      return "tsx";
+    case "ts":
     case "mts":
     case "cts":
     case "js":
-    case "jsx":
     case "mjs":
     case "cjs":
       return "ts";

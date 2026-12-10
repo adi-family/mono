@@ -10,7 +10,7 @@
  * reproduces the source exactly, which is what keeps the painted layer under the caret.
  */
 
-export type CodeLanguage = "sh" | "ts" | "json" | "py" | "toml" | "yaml" | "plain";
+export type CodeLanguage = "sh" | "ts" | "tsx" | "json" | "py" | "toml" | "yaml" | "plain";
 
 /** What a run of characters is, which is all the renderer needs to pick a colour. */
 export type CodeToken =
@@ -47,6 +47,7 @@ export const codeTokenInk: Record<CodeToken, string> = {
 export const codeLanguageLabels: Record<CodeLanguage, string> = {
   sh: "Shell",
   ts: "TypeScript",
+  tsx: "TSX",
   json: "JSON",
   py: "Python",
   toml: "TOML",
@@ -225,8 +226,118 @@ function scanJson(source: string, emit: Emit) {
   }
 }
 
+const TS_REGEX_PREV_KEYWORDS = new Set([
+  "await",
+  "case",
+  "delete",
+  "do",
+  "else",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
+
+/**
+ * The index just past a JS/TS regex literal `/pattern/flags` opening at `i`, or `null` if it
+ * doesn't close before the end of the line (so an incomplete `/` never swallows the file).
+ */
+function pastTsRegex(source: string, i: number): number | null {
+  let j = i + 1;
+  let inClass = false;
+  while (j < source.length) {
+    const ch = source[j];
+    if (ch === "\n" || ch === "\r") return null;
+    if (ch === "\\" && j + 1 < source.length && source[j + 1] !== "\n" && source[j + 1] !== "\r") {
+      j += 2;
+      continue;
+    }
+    if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (ch === "/" && !inClass) {
+      return past(source, j + 1, isAlpha);
+    }
+    j += 1;
+  }
+  return null;
+}
+
+/**
+ * The index just past a JS/TS template literal opening at `i`, tracking nested `${...}`
+ * expressions (including strings, regexes, comments, and nested template literals inside them).
+ */
+function pastTsTemplate(source: string, i: number): number {
+  let j = i + 1;
+  while (j < source.length) {
+    const ch = source[j];
+    if (ch === "\\" && j + 1 < source.length) {
+      j += 2;
+    } else if (ch === "`") {
+      return j + 1;
+    } else if (ch === "$" && source[j + 1] === "{") {
+      j += 2;
+      let depth = 1;
+      let canRegex = true;
+      while (j < source.length && depth > 0) {
+        const inner = source[j];
+        if (inner === "/" && source[j + 1] === "/") {
+          j = past(source, j, (x) => x !== "\n");
+        } else if (inner === "/" && source[j + 1] === "*") {
+          const close = source.indexOf("*/", j + 2);
+          j = close < 0 ? source.length : close + 2;
+        } else if (inner === "/" && canRegex) {
+          const end = pastTsRegex(source, j);
+          if (end !== null) {
+            j = end;
+            canRegex = false;
+          } else {
+            j += 1;
+            canRegex = true;
+          }
+        } else if (inner === '"' || inner === "'") {
+          j = pastString(source, j);
+          canRegex = false;
+        } else if (inner === "`") {
+          j = pastTsTemplate(source, j);
+          canRegex = false;
+        } else if (inner === "{") {
+          depth += 1;
+          j += 1;
+          canRegex = true;
+        } else if (inner === "}") {
+          depth -= 1;
+          j += 1;
+          canRegex = false;
+        } else if (inner === " " || inner === "\t" || inner === "\n" || inner === "\r") {
+          j += 1;
+        } else if (isAlpha(inner) || inner === "_" || inner === "$") {
+          const next = past(source, j, (x) => isWord(x) || x === "$");
+          canRegex = TS_REGEX_PREV_KEYWORDS.has(source.slice(j, next));
+          j = next;
+        } else if (isDigit(inner)) {
+          j = past(source, j, (x) => isWord(x) || x === ".");
+          canRegex = false;
+        } else {
+          canRegex = "([{:;,=!?&|^~+-*%<>".includes(inner);
+          j += 1;
+        }
+      }
+    } else {
+      j += 1;
+    }
+  }
+  return j;
+}
+
 function scanTs(source: string, emit: Emit) {
   let i = 0;
+  // Whether `/` at the current position can start a regex literal rather than division.
+  let canRegex = true;
   while (i < source.length) {
     const c = source[i];
     if (c === "/" && source[i + 1] === "/") {
@@ -239,18 +350,37 @@ function scanTs(source: string, emit: Emit) {
       const next = close < 0 ? source.length : close + 2;
       emit("comment", i, next);
       i = next;
-    } else if (c === '"' || c === "'" || c === "`") {
+    } else if (c === "/" && canRegex) {
+      const next = pastTsRegex(source, i);
+      if (next !== null) {
+        emit("str", i, next);
+        i = next;
+        canRegex = false;
+      } else {
+        emit("plain", i, i + 1);
+        i += 1;
+        canRegex = true;
+      }
+    } else if (c === '"' || c === "'") {
       const next = pastString(source, i);
       emit("str", i, next);
       i = next;
+      canRegex = false;
+    } else if (c === "`") {
+      const next = pastTsTemplate(source, i);
+      emit("str", i, next);
+      i = next;
+      canRegex = false;
     } else if (isDigit(c)) {
       const next = past(source, i, (ch) => isWord(ch) || ch === ".");
       emit("num", i, next);
       i = next;
+      canRegex = false;
     } else if (isAlpha(c) || c === "_" || c === "$") {
       const next = past(source, i, (ch) => isWord(ch) || ch === "$");
+      const word = source.slice(i, next);
       let token: CodeToken = "plain";
-      if (TS_KEYWORDS.has(source.slice(i, next))) token = "kw";
+      if (TS_KEYWORDS.has(word)) token = "kw";
       else {
         // A name is a `func` when it is called or reached through a dot — that covers both
         // `join(...)` and `process.env`, which is what a module is skimmed for.
@@ -259,8 +389,12 @@ function scanTs(source: string, emit: Emit) {
       }
       emit(token, i, next);
       i = next;
+      canRegex = TS_REGEX_PREV_KEYWORDS.has(word);
     } else {
       emit("{}[]();,.:".includes(c) ? "punct" : "plain", i, i + 1);
+      if (c !== " " && c !== "\t" && c !== "\n" && c !== "\r") {
+        canRegex = "([{:;,=!?&|^~+-*%<>".includes(c);
+      }
       i += 1;
     }
   }
@@ -670,9 +804,233 @@ function scanYaml(source: string, emit: Emit) {
   }
 }
 
+/** Whether `<` at `i` opens a JSX fragment (`<>`) or tag (`<div`, `<Foo.Bar`). */
+function isJsxOpen(source: string, i: number): boolean {
+  const next = source[i + 1];
+  if (!next) return false;
+  if (next === ">") return true;
+  if (!isAlpha(next) && next !== "_" && next !== "$") return false;
+  const end = past(source, i + 1, (ch) => isWord(ch) || ch === "$" || ch === "." || ch === "-");
+  const after = source[end];
+  return (
+    after === undefined ||
+    after === ">" ||
+    after === "/" ||
+    after === " " ||
+    after === "\t" ||
+    after === "\n" ||
+    after === "\r"
+  );
+}
+
+/**
+ * TSX / JSX. Extends TypeScript scanning with JSX tags, attributes, fragments, and children text
+ * (so prose apostrophes like `<p>It's ready</p>` never open a JS string).
+ */
+function scanTsx(source: string, emit: Emit) {
+  type Frame = { kind: "children" } | { kind: "expr"; braces: number };
+  const stack: Frame[] = [];
+  let i = 0;
+  let canRegex = true;
+
+  /** Scan a JSX opening tag `<Tag attr="v" onClick={...}>` or fragment `<>`. */
+  function scanOpenTag() {
+    if (source[i + 1] === ">") {
+      emit("punct", i, i + 2);
+      i += 2;
+      stack.push({ kind: "children" });
+      return;
+    }
+    emit("punct", i, i + 1);
+    i += 1;
+    const nameEnd = past(source, i, (ch) => isWord(ch) || ch === "$" || ch === "." || ch === "-");
+    if (nameEnd > i) {
+      emit("func", i, nameEnd);
+      i = nameEnd;
+    }
+    // Scan attributes until `>` or `/>`.
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === "/" && source[i + 1] === ">") {
+        emit("punct", i, i + 2);
+        i += 2;
+        canRegex = false;
+        return;
+      }
+      if (ch === ">") {
+        emit("punct", i, i + 1);
+        i += 1;
+        stack.push({ kind: "children" });
+        return;
+      }
+      if (ch === '"' || ch === "'") {
+        const next = pastString(source, i);
+        emit("str", i, next);
+        i = next;
+      } else if (ch === "{") {
+        emit("punct", i, i + 1);
+        i += 1;
+        // Scan balanced TS expression inside JSX attribute `{...}`.
+        const exprEnd = scanEmbeddedExpr();
+        i = exprEnd;
+      } else if (ch === "/" && source[i + 1] === "/") {
+        const next = past(source, i, (x) => x !== "\n");
+        emit("comment", i, next);
+        i = next;
+      } else if (ch === "/" && source[i + 1] === "*") {
+        const close = source.indexOf("*/", i + 2);
+        const next = close < 0 ? source.length : close + 2;
+        emit("comment", i, next);
+        i = next;
+      } else if (isAlpha(ch) || ch === "_" || ch === "$") {
+        const next = past(source, i, (x) => isWord(x) || x === "$" || x === "-" || x === ":");
+        emit("key", i, next);
+        i = next;
+      } else {
+        emit(ch === "=" ? "punct" : "plain", i, i + 1);
+        i += 1;
+      }
+    }
+  }
+
+  /** Scan a balanced TS expression inside `{...}` until its closing `}`, emitting tokens. */
+  function scanEmbeddedExpr(): number {
+    const startDepth = stack.length;
+    stack.push({ kind: "expr", braces: 1 });
+    canRegex = true;
+    while (i < source.length && stack.length > startDepth) {
+      step();
+    }
+    return i;
+  }
+
+  function step() {
+    const top = stack[stack.length - 1];
+    if (top?.kind === "children") {
+      const c = source[i];
+      if (c === "<" && source[i + 1] === "/") {
+        emit("punct", i, i + 2);
+        i += 2;
+        const nameEnd = past(
+          source,
+          i,
+          (ch) => isWord(ch) || ch === "$" || ch === "." || ch === "-",
+        );
+        if (nameEnd > i) {
+          emit("func", i, nameEnd);
+          i = nameEnd;
+        }
+        const ws = past(source, i, (ch) => ch === " " || ch === "\t" || ch === "\n" || ch === "\r");
+        if (ws > i) {
+          emit("plain", i, ws);
+          i = ws;
+        }
+        if (source[i] === ">") {
+          emit("punct", i, i + 1);
+          i += 1;
+        }
+        stack.pop();
+        canRegex = false;
+        return;
+      }
+      if (c === "<" && isJsxOpen(source, i)) {
+        scanOpenTag();
+        return;
+      }
+      if (c === "{") {
+        emit("punct", i, i + 1);
+        i += 1;
+        stack.push({ kind: "expr", braces: 1 });
+        canRegex = true;
+        return;
+      }
+      const next = past(source, i + 1, (ch) => ch !== "<" && ch !== "{");
+      emit("plain", i, next);
+      i = next;
+      return;
+    }
+
+    const c = source[i];
+    if (c === "/" && source[i + 1] === "/") {
+      const next = past(source, i, (ch) => ch !== "\n");
+      emit("comment", i, next);
+      i = next;
+    } else if (c === "/" && source[i + 1] === "*") {
+      const close = source.indexOf("*/", i + 2);
+      const next = close < 0 ? source.length : close + 2;
+      emit("comment", i, next);
+      i = next;
+    } else if (c === "<" && canRegex && isJsxOpen(source, i)) {
+      scanOpenTag();
+    } else if (c === "/" && canRegex) {
+      const next = pastTsRegex(source, i);
+      if (next !== null) {
+        emit("str", i, next);
+        i = next;
+        canRegex = false;
+      } else {
+        emit("plain", i, i + 1);
+        i += 1;
+        canRegex = true;
+      }
+    } else if (c === '"' || c === "'") {
+      const next = pastString(source, i);
+      emit("str", i, next);
+      i = next;
+      canRegex = false;
+    } else if (c === "`") {
+      const next = pastTsTemplate(source, i);
+      emit("str", i, next);
+      i = next;
+      canRegex = false;
+    } else if (isDigit(c)) {
+      const next = past(source, i, (ch) => isWord(ch) || ch === ".");
+      emit("num", i, next);
+      i = next;
+      canRegex = false;
+    } else if (isAlpha(c) || c === "_" || c === "$") {
+      const next = past(source, i, (ch) => isWord(ch) || ch === "$");
+      const word = source.slice(i, next);
+      let token: CodeToken = "plain";
+      if (TS_KEYWORDS.has(word)) token = "kw";
+      else {
+        const after = past(source, next, (ch) => ch === " " || ch === "\t");
+        if (source[after] === "(" || (i > 0 && source[i - 1] === ".")) token = "func";
+      }
+      emit(token, i, next);
+      i = next;
+      canRegex = TS_REGEX_PREV_KEYWORDS.has(word);
+    } else {
+      if (top?.kind === "expr") {
+        if (c === "{") top.braces += 1;
+        else if (c === "}") {
+          top.braces -= 1;
+          if (top.braces === 0) {
+            emit("punct", i, i + 1);
+            i += 1;
+            stack.pop();
+            canRegex = false;
+            return;
+          }
+        }
+      }
+      emit("{}[]();,.:".includes(c) ? "punct" : "plain", i, i + 1);
+      if (c !== " " && c !== "\t" && c !== "\n" && c !== "\r") {
+        canRegex = "([{:;,=!?&|^~+-*%<>".includes(c);
+      }
+      i += 1;
+    }
+  }
+
+  while (i < source.length) {
+    step();
+  }
+}
+
 const scanners: Record<Exclude<CodeLanguage, "plain">, (source: string, emit: Emit) => void> = {
   sh: scanSh,
   ts: scanTs,
+  tsx: scanTsx,
   json: scanJson,
   py: scanPy,
   toml: scanToml,

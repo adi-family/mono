@@ -67,7 +67,8 @@ describe("files path helpers", () => {
 
 describe("files display helpers", () => {
   test("maps file extensions to CodeEditor languages", () => {
-    assert.equal(languageForPath("src/app.tsx"), "ts");
+    assert.equal(languageForPath("src/app.tsx"), "tsx");
+    assert.equal(languageForPath("src/widget.jsx"), "tsx");
     assert.equal(languageForPath("script.mjs"), "ts");
     assert.equal(languageForPath("data/meta.json"), "json");
     assert.equal(languageForPath("tools/run.py"), "py");
