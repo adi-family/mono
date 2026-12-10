@@ -252,13 +252,19 @@ function AppTile({
   }
   if (href.startsWith("/")) {
     return (
-      <Link {...props} data-slot="home-app-link" to={href}>
+      <Link
+        {...props}
+        data-slot="home-app-link"
+        to={href}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
         {content}
       </Link>
     );
   }
   return (
-    <a {...props} data-slot="home-app-link" href={href}>
+    <a {...props} data-slot="home-app-link" href={href} target="_blank" rel="noopener noreferrer">
       {content}
     </a>
   );

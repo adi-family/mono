@@ -2,7 +2,7 @@ import { Suspense, useLayoutEffect, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { Outlet, useLocation } from "react-router-dom";
 
-import { AppLayout, Button, ThemeToggle } from "@design-system/ui";
+import { AppLayout, Button } from "@design-system/ui";
 
 import { useTheme } from "../lib/theme";
 import { ComponentSidebar } from "./ComponentSidebar";
@@ -115,12 +115,6 @@ export function ShowcaseLayout() {
           <div className="flex shrink-0 items-center gap-1.5">
             {/* The chat page hides this topbar on phones and shows its own copy in the sidebar. */}
             <NodeSelector hideOnMobile={isInterface} />
-            <ThemeToggle
-              size="sm"
-              className="h-7 gap-1.5 px-2 text-xs"
-              theme={theme}
-              onThemeChange={setTheme}
-            />
           </div>
         </>
       }

@@ -6,7 +6,7 @@ import { cn } from "../lib/cn";
 import { HelpTooltip, type HelpPosition } from "./help-tooltip";
 
 const buttonVariants = cva(
-  "inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-sm font-medium transition-all disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]",
+  "inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-sm font-medium transition-all disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]",
   {
     variants: {
       variant: {
@@ -20,7 +20,7 @@ const buttonVariants = cva(
       },
       size: {
         default: "h-8 px-3 py-1 has-[>svg]:px-2.5",
-        sm: "h-7 rounded-md px-2.5 has-[>svg]:px-2",
+        sm: "h-7 rounded-md px-2.5 has-[>svg]:px-2 [&_svg:not([class*='size-'])]:size-3.5",
         lg: "h-9 rounded-md px-4 has-[>svg]:px-3",
         icon: "size-8",
       },

@@ -7,9 +7,12 @@ import {
   CircleCheck,
   CircleX,
   ListTree,
+  Monitor,
+  Moon,
   Play,
   RotateCcw,
   Square,
+  Sun,
   Timer,
   Trash2,
   Workflow,
@@ -20,6 +23,7 @@ import {
 import { Button, SettingsSection, Switch } from "@design-system/ui";
 
 import { chatQueryKeys } from "../../lib/app-chat-queries";
+import { useTheme, type ThemePreference } from "../../lib/theme";
 import {
   categoryDisplayMode,
   eventDisplayMode,
@@ -60,6 +64,12 @@ const EVENT_ICONS: Record<string, LucideIcon> = {
   "workflow.enabled": Workflow,
   "workflow.disabled": Workflow,
 };
+
+const THEME_OPTIONS: readonly { value: ThemePreference; label: string; icon: LucideIcon }[] = [
+  { value: "light", label: "Light", icon: Sun },
+  { value: "dark", label: "Dark", icon: Moon },
+  { value: "system", label: "System", icon: Monitor },
+];
 
 const MODE_OPTIONS: readonly { value: EventDisplayMode; label: string }[] = [
   { value: "visible", label: "Visible" },
@@ -123,8 +133,9 @@ function categorySummary(counts: Record<EventDisplayMode, number>): string {
 
 export function PreferencesSettings() {
   const [prefs, setPrefs] = useChatPreferences();
+  const { preference: themePreference, setPreference: setThemePreference } = useTheme();
   const queryClient = useQueryClient();
-  const atDefaults = isDefaultChatPreferences(prefs);
+  const atDefaults = isDefaultChatPreferences(prefs) && themePreference === "system";
 
   function invalidateChat() {
     void queryClient.invalidateQueries({ queryKey: chatQueryKeys.all });
@@ -146,13 +157,14 @@ export function PreferencesSettings() {
 
   function handleReset() {
     resetChatPreferences();
+    setThemePreference("system");
     invalidateChat();
   }
 
   return (
     <SettingsSection
       title="Preferences"
-      description="Control how events and system messages are displayed in the chat transcript. Saved in this browser."
+      description="Control appearance and how events and system messages are displayed in the chat transcript. Saved in this browser."
       actions={
         <Button
           type="button"
@@ -169,6 +181,47 @@ export function PreferencesSettings() {
       }
     >
       <div className="space-y-6">
+        <div data-slot="preferences-theme" className="rounded-xl border px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-sm font-medium">Appearance</div>
+              <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+                Choose a light or dark theme, or follow your system appearance.
+              </p>
+            </div>
+            <div
+              role="radiogroup"
+              aria-label="Theme"
+              data-slot="preferences-theme-picker"
+              data-value={themePreference}
+              className="bg-muted inline-flex shrink-0 items-center rounded-lg p-0.5 text-xs"
+            >
+              {THEME_OPTIONS.map((option) => {
+                const Icon = option.icon;
+                const active = themePreference === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-theme-option={option.value}
+                    onClick={() => setThemePreference(option.value)}
+                    className={`focus-visible:ring-ring/50 flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors outline-none focus-visible:ring-2 ${
+                      active
+                        ? "bg-background text-foreground font-medium shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
         <div data-slot="preferences-platform-notes" className="rounded-xl border px-4 py-3.5">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">

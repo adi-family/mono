@@ -167,7 +167,7 @@ function ChatThread({
         tabIndex={0}
         onScroll={handleScroll}
         className={cn(
-          "focus-visible:ring-ring/50 min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain outline-none focus-visible:ring-2 focus-visible:ring-inset",
+          "focus-visible:ring-ring/50 min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain outline-none focus-visible:ring-2 focus-visible:ring-inset",
           newestAtTop && "[overflow-anchor:none]",
         )}
       >

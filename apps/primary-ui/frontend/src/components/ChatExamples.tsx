@@ -48,18 +48,32 @@ const gitOutput = `## feature/chat-tools
  M src/styles.css`;
 
 const pythonCell = `# Which components changed since the last release?
-changed = sh("git diff --name-only v1.44.0 -- packages/ui/src/components").lines
-sizes = {Path(f).stem: len(Path(f).read_text().splitlines()) for f in changed}
+changed = sh(
+    "git diff --name-only v1.44.0 -- packages/ui/src/components"
+).lines
+sizes = {
+    Path(f).stem: len(Path(f).read_text().splitlines())
+    for f in changed
+}
 sorted(sizes.items(), key=lambda item: -item[1])[:3]`;
 
 const pythonOutput = `[('chat-tool-call', 318), ('code-editor', 189), ('chat', 174)]`;
 
 const typescriptCell = `// The same question, asked in TypeScript.
-const changed = (await sh("git diff --name-only v1.44.0 -- packages/ui/src/components")).lines;
-const sizes = changed.map((file) => [path.basename(file, ".tsx"), fs.readFileSync(file, "utf8").split("\\n").length] as const);
+const changed = (
+  await sh("git diff --name-only v1.44.0 -- packages/ui/src/components")
+).lines;
+const sizes = changed.map((file) => [
+  path.basename(file, ".tsx"),
+  fs.readFileSync(file, "utf8").split("\\n").length,
+] as const);
 sizes.sort((a, b) => b[1] - a[1]).slice(0, 3);`;
 
-const typescriptOutput = `[ [ "chat-tool-call", 318 ], [ "code-editor", 189 ], [ "chat", 174 ] ]`;
+const typescriptOutput = `[
+  ["chat-tool-call", 318],
+  ["code-editor", 189],
+  ["chat", 174]
+]`;
 
 const layoutDiff = [
   {
@@ -97,6 +111,8 @@ function AgentActivity({ status }: { status: ChatToolCallStatus }) {
     <ChatToolCall
       kind="agent"
       title="Layout reviewer · Check chat layout"
+      description="Review chat spacing and narrow screens"
+      meta={status === "completed" ? "Completed" : "Running"}
       status={status}
       href="/library/agents/layout-reviewer"
       linkProps={{
@@ -115,9 +131,9 @@ function AgentActivity({ status }: { status: ChatToolCallStatus }) {
         },
       }}
     >
-      <div className="px-3 py-2 text-xs">
+      <div className="px-3 py-2 text-xs leading-5">
         <p>Check the chat spacing and scan the layout on narrow screens.</p>
-        <p className="mt-1 text-muted-foreground">
+        <p className="text-muted-foreground mt-1">
           {status === "completed"
             ? "The message spacing is consistent and the layout fits mobile screens."
             : "Reviewing the updated conversation layout."}
@@ -140,11 +156,24 @@ function ConversationTools() {
       >
         <ChatToolOutput label="Git output">{gitOutput}</ChatToolOutput>
       </ChatToolCall>
-      <ChatToolCall kind="code" title="PyCode" status="completed" defaultOpen>
+      <ChatToolCall
+        kind="code"
+        title="PyCode"
+        description="Count changed UI component lines"
+        status="completed"
+        meta="Python"
+        defaultOpen
+      >
         <ChatToolCode language="py">{pythonCell}</ChatToolCode>
         <ChatToolOutput label="Python output">{pythonOutput}</ChatToolOutput>
       </ChatToolCall>
-      <ChatToolCall kind="code" title="TsCode" status="completed">
+      <ChatToolCall
+        kind="code"
+        title="TsCode"
+        description="Count changed UI component lines"
+        status="completed"
+        meta="TypeScript"
+      >
         <ChatToolCode language="ts">{typescriptCell}</ChatToolCode>
         <ChatToolOutput label="TypeScript output">{typescriptOutput}</ChatToolOutput>
       </ChatToolCall>
@@ -491,8 +520,12 @@ export function ChatExamples() {
         <ChatMessageContent>Today</ChatMessageContent>
       </ChatMessage>
       {messages.map((message) => (
-        <ChatMessage key={message.id} from={message.from}>
-          <div className="min-w-0">
+        <ChatMessage
+          key={message.id}
+          from={message.from}
+          className={message.tools ? "w-full max-w-full" : undefined}
+        >
+          <div className="min-w-0 flex-1">
             <ChatMessageMeta>
               {message.from === "assistant" ? "Design assistant" : "You"}
             </ChatMessageMeta>

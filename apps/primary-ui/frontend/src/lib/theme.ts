@@ -7,6 +7,8 @@ import {
   useLocalStorageState,
 } from "@design-system/ui";
 
+export type ThemePreference = Theme | "system";
+
 const storageKey = "design-system-theme";
 const systemQuery = "(prefers-color-scheme: dark)";
 
@@ -27,13 +29,14 @@ function applyTheme(theme: Theme) {
 applyTheme(readLocalStorage(storageKey, null, themeCodec) ?? getSystemTheme());
 
 export function useTheme() {
-  const [preference, setPreference] = useLocalStorageState<Theme | null>(
+  const [storedPreference, setStoredPreference] = useLocalStorageState<Theme | null>(
     storageKey,
     null,
     themeCodec,
   );
   const [systemTheme, setSystemTheme] = useState(getSystemTheme);
-  const theme = preference ?? systemTheme;
+  const preference: ThemePreference = storedPreference ?? "system";
+  const theme = storedPreference ?? systemTheme;
 
   useLayoutEffect(() => {
     applyTheme(theme);
@@ -52,8 +55,12 @@ export function useTheme() {
   }, []);
 
   function setTheme(nextTheme: Theme) {
-    setPreference(nextTheme);
+    setStoredPreference(nextTheme);
   }
 
-  return { theme, setTheme };
+  function setPreference(nextPreference: ThemePreference) {
+    setStoredPreference(nextPreference === "system" ? null : nextPreference);
+  }
+
+  return { theme, setTheme, preference, setPreference };
 }

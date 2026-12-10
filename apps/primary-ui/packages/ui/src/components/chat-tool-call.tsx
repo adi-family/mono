@@ -116,20 +116,17 @@ function ChatToolCall({
       : group && status === "error"
         ? "Error"
         : null;
+  const chevronClassName = cn(
+    "size-3 shrink-0 opacity-40 transition-transform duration-150 group-hover/tool-call:opacity-100 group-has-[:focus-visible]/tool-call:opacity-100",
+    expanded && "rotate-180 opacity-100",
+  );
   const summary = (
     <>
       <Icon
         className={cn("size-3.5 shrink-0", status === "running" && "motion-safe:animate-spin")}
         aria-hidden="true"
       />
-      <span
-        data-slot="chat-tool-call-title"
-        title={title}
-        className={cn(
-          "min-w-0 truncate",
-          (kind === "terminal" || kind === "code" || kind === "git") && "font-mono",
-        )}
-      >
+      <span data-slot="chat-tool-call-title" title={title} className="min-w-0 truncate">
         {title}
       </span>
       {errorSummary && (
@@ -141,13 +138,7 @@ function ChatToolCall({
         {statusLabels?.[status] ?? defaultStatusLabels[status]}
       </span>
       {hasContent && href === undefined && (
-        <ChevronDown
-          aria-hidden="true"
-          className={cn(
-            "size-3 shrink-0 opacity-40 group-hover/tool-call:opacity-100 group-focus-visible/tool-call:opacity-100",
-            expanded && "rotate-180 opacity-100",
-          )}
-        />
+        <ChevronDown aria-hidden="true" className={chevronClassName} />
       )}
     </>
   );
@@ -168,7 +159,10 @@ function ChatToolCall({
       className={cn("min-w-0 text-sm", className)}
       {...props}
     >
-      <div data-slot="chat-tool-call-header" className="flex min-w-0 items-center gap-1.5">
+      <div
+        data-slot="chat-tool-call-header"
+        className="group/tool-call flex min-h-7 min-w-0 items-center gap-1.5"
+      >
         {href !== undefined ? (
           <>
             <a
@@ -178,7 +172,7 @@ function ChatToolCall({
               className={cn(
                 summaryVariants({ status: summaryStatus }),
                 hoverColor,
-                "focus-visible:ring-ring/50 rounded-sm py-1 outline-none focus-visible:ring-2",
+                "focus-visible:ring-ring/50 min-h-7 rounded-sm py-1 outline-none focus-visible:ring-2",
                 linkProps?.className,
               )}
             >
@@ -192,15 +186,13 @@ function ChatToolCall({
                 aria-expanded={expanded}
                 aria-controls={contentId}
                 onClick={toggleOpen}
-                className="group/tool-call text-muted-foreground hover:text-foreground focus-visible:ring-ring/50 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-sm outline-none focus-visible:ring-2"
+                className={cn(
+                  summaryStatus === "error" ? "text-destructive" : "text-muted-foreground",
+                  hoverColor,
+                  "focus-visible:ring-ring/50 flex h-7 w-5 shrink-0 cursor-pointer items-center justify-center rounded-sm outline-none focus-visible:ring-2",
+                )}
               >
-                <ChevronDown
-                  aria-hidden="true"
-                  className={cn(
-                    "size-3 opacity-40 group-hover/tool-call:opacity-100 group-focus-visible/tool-call:opacity-100",
-                    expanded && "rotate-180 opacity-100",
-                  )}
-                />
+                <ChevronDown aria-hidden="true" className={chevronClassName} />
               </button>
             )}
           </>
@@ -214,13 +206,15 @@ function ChatToolCall({
             className={cn(
               summaryVariants({ status: summaryStatus }),
               hoverColor,
-              "group/tool-call focus-visible:ring-ring/50 w-full cursor-pointer rounded-sm py-1 text-left outline-none focus-visible:ring-2",
+              "focus-visible:ring-ring/50 min-h-7 w-full cursor-pointer rounded-sm py-1 text-left outline-none focus-visible:ring-2",
             )}
           >
             {summary}
           </button>
         ) : (
-          <div className={cn(summaryVariants({ status: summaryStatus }), "py-1")}>{summary}</div>
+          <div className={cn(summaryVariants({ status: summaryStatus }), "min-h-7 py-1")}>
+            {summary}
+          </div>
         )}
       </div>
       {hasContent && (
@@ -230,13 +224,22 @@ function ChatToolCall({
           hidden={!expanded}
           className="ml-5 min-w-0 pb-2"
         >
-          {(description || meta != null) && (
-            <div className="text-muted-foreground flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 py-1 text-[11px] wrap-anywhere">
-              {description && <span>{description}</span>}
-              {meta != null && <span data-slot="chat-tool-call-meta">{meta}</span>}
-            </div>
-          )}
-          {hasOutput && <div className="overflow-hidden rounded-md border">{children}</div>}
+          <div className="divide-border overflow-hidden rounded-md border divide-y">
+            {(description || meta != null) && (
+              <div
+                data-slot="chat-tool-call-meta-bar"
+                className="bg-muted/30 text-muted-foreground flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5 text-xs leading-5 wrap-anywhere"
+              >
+                {description && <span className="min-w-0">{description}</span>}
+                {meta != null && (
+                  <span data-slot="chat-tool-call-meta" className="shrink-0">
+                    {meta}
+                  </span>
+                )}
+              </div>
+            )}
+            {hasOutput && children}
+          </div>
         </div>
       )}
     </div>
