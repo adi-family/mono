@@ -193,6 +193,15 @@ pub(crate) fn block(config: &Config, agent: &StoredAgent, workdir: &Path) -> Str
             None => out.push('.'),
         }
     }
+    let _ = write!(
+        out,
+        "\n\nWhen you refer to a file inside the ADI store (`{}`), link to it in Markdown as \
+         `[label](/files?path=<relative-path>)` — for example \
+         `[adi-agent.toml](/files?path=agents/adi-agent.toml)` — using a path relative to the \
+         store root (URL-encoding spaces or special characters if any). The UI opens those links \
+         directly in the file editor.",
+        config.root().display(),
+    );
     out
 }
 
@@ -355,6 +364,7 @@ mod tests {
         assert!(block.contains("move there **once**"), "{block}");
         assert!(block.contains(WORKDIR_ENV), "{block}");
         assert!(block.contains(PROJECTS_DIR_ENV), "{block}");
+        assert!(block.contains("/files?path="), "{block}");
         assert!(!block.contains("You are scoped to"), "{block}");
     }
 

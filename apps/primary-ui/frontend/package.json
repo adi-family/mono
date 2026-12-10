@@ -20,6 +20,7 @@
     "test:marketplace:browser": "bun tests/marketplace.browser.mjs",
     "test:tasks": "bun test src/lib/tasks.test.ts",
     "test:knowledge": "bun test src/lib/knowledge.test.ts",
+    "test:files": "bun test src/lib/files.test.ts",
     "test:settings": "bun test src/lib/triggers.test.ts src/lib/secrets.test.ts src/lib/llm-backends.test.ts src/lib/software.test.ts src/lib/chat-preferences.test.ts",
     "test:settings:browser": "bun tests/settings.browser.mjs"
   },

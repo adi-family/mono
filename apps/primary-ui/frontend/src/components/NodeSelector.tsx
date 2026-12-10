@@ -8,6 +8,7 @@ import { Button, cn } from "@design-system/ui";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { appHref } from "../lib/app-api";
 import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources";
+import { useFilesSource } from "../lib/files-source";
 import { useKnowledgeSource } from "../lib/knowledge-source";
 import { useMarketplaceSource } from "../lib/marketplace-source";
 import { useSettingsSource } from "../lib/settings-source";
@@ -32,10 +33,21 @@ export type NodeSelection = {
 function useSelection(): NodeSelection {
   const { pathname } = useLocation();
   const { sources, toggleSource } = useChatSelection();
+  const [filesSource, setFilesSource] = useFilesSource();
   const [knowledgeSource, setKnowledgeSource] = useKnowledgeSource();
   const [marketplaceSource, setMarketplaceSource] = useMarketplaceSource();
   const [settingsSource, setSettingsSource] = useSettingsSource();
   const [tasksSource, setTasksSource] = useTasksSource();
+  if (pathname === "/files" || pathname.startsWith("/files/")) {
+    return {
+      heading: "Files on",
+      label: "Files machine",
+      multiple: false,
+      chosen: [filesSource],
+      isChosen: (source) => source === filesSource,
+      choose: setFilesSource,
+    };
+  }
   if (pathname === "/knowledge" || pathname.startsWith("/knowledge/")) {
     return {
       heading: "Knowledge on",

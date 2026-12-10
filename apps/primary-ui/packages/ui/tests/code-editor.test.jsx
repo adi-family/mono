@@ -18,6 +18,8 @@ describe("highlightCode", () => {
     ts: '// watch\nconst every = Number(process.env.ADI_INTERVAL_SECS ?? 300) * 1000;\n/* block\n comment */\nfor (;;) {\n  const body = await (await fetch(url)).text();\n  console.log(`changed: ${body.length}`, \'x\', true);\n}\n',
     json: '{ "name": "deploy", "retries": 3, "ok": true, "tags": ["a", null], "ratio": -0.5 }\n',
     py: '# tally\nimport json\n@cache\ndef load(path, strict=True):\n    """Read\n    it."""\n    rows = json.loads(open(path).read())\n    return [r for r in rows if r["n"] >= 1.5]\nprint(f"{len(load(\'a.json\'))} rows", r\'\\d+\')\n',
+    toml: '# project config\n[package]\nname = "adi"\nversion = "1.0.0"\nenabled = true\nretries = 3\nupdated = 2026-12-10T20:00:00Z\n\n[[services]]\n"host.name" = \'app.adi\'\nports = [8000, 8443]\n',
+    yaml: '---\n# deploy workflow\nname: deploy\ndefaults: &base\n  retries: 3\n  enabled: true\nsteps:\n  - <<: *base\n    run: "bun test"\n    note: \'it\'\'s fine\'\n    empty: null\n',
   };
 
   test("the runs always reproduce the source exactly, for every language and for odd input", () => {
@@ -63,6 +65,106 @@ describe("highlightCode", () => {
   test("json: keys are told from string values", () => {
     expect(tokens(highlightCode("json", '{"a": "b", "n": -1.5, "t": true}'))).toEqual([
       "punct:{", 'key:"a"', "punct::", 'str:"b"', "punct:,", 'key:"n"', "punct::", "num:-1.5", "punct:,", 'key:"t"', "punct::", "kw:true", "punct:}",
+    ]);
+  });
+
+  test("toml: tables, dotted and quoted keys, strings, booleans, numbers, dates and comments", () => {
+    expect(
+      tokens(
+        highlightCode(
+          "toml",
+          '# cfg\n[server.http]\nport = 8000\n"tls.enabled" = true\n[[nodes]]\nname = \'alpha\'',
+        ),
+      ),
+    ).toEqual([
+      "comment:# cfg",
+      "punct:[",
+      "func:server",
+      "punct:.",
+      "func:http",
+      "punct:]",
+      "key:port",
+      "punct:=",
+      "num:8000",
+      'key:"tls.enabled"',
+      "punct:=",
+      "kw:true",
+      "punct:[[",
+      "func:nodes",
+      "punct:]]",
+      "key:name",
+      "punct:=",
+      "str:'alpha'",
+    ]);
+    // Dotted keys, inline tables, and multiline strings.
+    expect(
+      tokens(highlightCode("toml", 'a.b = { c = -1.5, d = false }\nbody = """line1\nline2"""')),
+    ).toEqual([
+      "key:a",
+      "punct:.",
+      "key:b",
+      "punct:=",
+      "punct:{",
+      "key:c",
+      "punct:=",
+      "num:-1.5",
+      "punct:,",
+      "key:d",
+      "punct:=",
+      "kw:false",
+      "punct:}",
+      "key:body",
+      "punct:=",
+      'str:"""line1\nline2"""',
+    ]);
+  });
+
+  test("yaml: keys, comments, strings, anchors, aliases, booleans, nulls, numbers and markers", () => {
+    expect(
+      tokens(
+        highlightCode(
+          "yaml",
+          '---\n# cfg\nname: "adi"\nport: 8080\nenabled: true\nempty: null\nbase: &ref\n  - *ref\n  - \'ok\'',
+        ),
+      ),
+    ).toEqual([
+      "punct:---",
+      "comment:# cfg",
+      "key:name",
+      "punct::",
+      'str:"adi"',
+      "key:port",
+      "punct::",
+      "num:8080",
+      "key:enabled",
+      "punct::",
+      "kw:true",
+      "key:empty",
+      "punct::",
+      "kw:null",
+      "key:base",
+      "punct::",
+      "func:&ref",
+      "punct:-",
+      "func:*ref",
+      "punct:-",
+      "str:'ok'",
+    ]);
+    // Quoted keys, numeric keys, and flow collections.
+    expect(tokens(highlightCode("yaml", '{"a.b": [1, false, ~], 80: http}'))).toEqual([
+      "punct:{",
+      'key:"a.b"',
+      "punct::",
+      "punct:[",
+      "num:1",
+      "punct:,",
+      "kw:false",
+      "punct:,",
+      "kw:~",
+      "punct:],",
+      "key:80",
+      "punct::",
+      "punct:}",
     ]);
   });
 

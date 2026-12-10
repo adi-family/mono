@@ -10,7 +10,7 @@
  * reproduces the source exactly, which is what keeps the painted layer under the caret.
  */
 
-export type CodeLanguage = "sh" | "ts" | "json" | "py" | "plain";
+export type CodeLanguage = "sh" | "ts" | "json" | "py" | "toml" | "yaml" | "plain";
 
 /** What a run of characters is, which is all the renderer needs to pick a colour. */
 export type CodeToken =
@@ -49,6 +49,8 @@ export const codeLanguageLabels: Record<CodeLanguage, string> = {
   ts: "TypeScript",
   json: "JSON",
   py: "Python",
+  toml: "TOML",
+  yaml: "YAML",
   plain: "Plain text",
 };
 
@@ -410,11 +412,271 @@ function scanPy(source: string, emit: Emit) {
   }
 }
 
+/**
+ * The index just past a TOML string opening at `i`. Double-quoted strings honour backslash
+ * escapes; single-quoted literal strings do not. Triple-quoted forms span lines; single-quoted
+ * forms stop at the end of their line so an unclosed quote never colours the rest of the file.
+ */
+function pastTomlString(source: string, i: number): number {
+  const quote = source[i];
+  const basic = quote === '"';
+  const triple = source.startsWith(quote.repeat(3), i);
+  i += triple ? 3 : 1;
+  while (i < source.length) {
+    const c = source[i];
+    if (basic && c === "\\" && i + 1 < source.length) i += 2;
+    else if (triple && source.startsWith(quote.repeat(3), i)) {
+      // TOML allows up to two extra quotes immediately before the closing delimiter (e.g. `""""""`).
+      let end = i + 3;
+      while (end < source.length && end < i + 5 && source[end] === quote) end += 1;
+      return end;
+    } else if (!triple && c === quote) return i + 1;
+    else if (!triple && c === "\n") return i;
+    else i += 1;
+  }
+  return i;
+}
+
+const isTomlBareKey = (c: string) => isWord(c) || c === "-";
+
+/** Whether `i` is the first non-blank character on its line. */
+function atLineStart(source: string, i: number): boolean {
+  let j = i - 1;
+  while (j >= 0 && (source[j] === " " || source[j] === "\t")) j -= 1;
+  return j < 0 || source[j] === "\n";
+}
+
+/** Whether a key token ending at `next` is followed on the same line by `=` or `.` (dotted key). */
+function followedByKeyOp(source: string, next: number): boolean {
+  let j = next;
+  while (j < source.length) {
+    j = past(source, j, (ch) => ch === " " || ch === "\t");
+    const c = source[j];
+    if (c === "=") return true;
+    if (c !== ".") return false;
+    j = past(source, j + 1, (ch) => ch === " " || ch === "\t");
+    const seg = source[j];
+    if (!seg || seg === "\n") return false;
+    if (seg === '"' || seg === "'") j = pastTomlString(source, j);
+    else if (isTomlBareKey(seg)) j = past(source, j, isTomlBareKey);
+    else return false;
+  }
+  return false;
+}
+
+/**
+ * TOML. Table headers (`[section]`, `[[array]]`), bare and quoted keys, strings, booleans,
+ * numbers/dates, and `#` comments.
+ */
+function scanToml(source: string, emit: Emit) {
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i];
+    if (c === "#") {
+      const next = past(source, i, (ch) => ch !== "\n");
+      emit("comment", i, next);
+      i = next;
+    } else if (c === "[" && atLineStart(source, i)) {
+      const double = source[i + 1] === "[";
+      const openEnd = i + (double ? 2 : 1);
+      emit("punct", i, openEnd);
+      i = openEnd;
+      // Scan the table header until its closing `]` / `]]` or end of line.
+      while (i < source.length && source[i] !== "\n") {
+        const ch = source[i];
+        if (ch === "]") {
+          const closeEnd = double && source[i + 1] === "]" ? i + 2 : i + 1;
+          emit("punct", i, closeEnd);
+          i = closeEnd;
+          break;
+        }
+        if (ch === "#") {
+          const next = past(source, i, (x) => x !== "\n");
+          emit("comment", i, next);
+          i = next;
+          break;
+        }
+        if (ch === '"' || ch === "'") {
+          const next = pastTomlString(source, i);
+          emit("func", i, next);
+          i = next;
+        } else if (isTomlBareKey(ch)) {
+          const next = past(source, i, isTomlBareKey);
+          emit("func", i, next);
+          i = next;
+        } else {
+          emit(ch === "." ? "punct" : "plain", i, i + 1);
+          i += 1;
+        }
+      }
+    } else if (c === '"' || c === "'") {
+      const triple = source.startsWith(c.repeat(3), i);
+      const next = pastTomlString(source, i);
+      emit(!triple && followedByKeyOp(source, next) ? "key" : "str", i, next);
+      i = next;
+    } else if (
+      isDigit(c) ||
+      ((c === "+" || c === "-") &&
+        (isDigit(source[i + 1] ?? "") ||
+          source.startsWith("inf", i + 1) ||
+          source.startsWith("nan", i + 1)))
+    ) {
+      const next = past(
+        source,
+        i + 1,
+        (ch) => isWord(ch) || ch === "." || ch === "-" || ch === "+" || ch === ":",
+      );
+      // A bare key starting with digits (e.g. `1234 = "x"` or `2026-01 = "x"`) is still a key.
+      const isKey = followedByKeyOp(source, next);
+      emit(isKey ? "key" : "num", i, next);
+      i = next;
+    } else if (isTomlBareKey(c)) {
+      const next = past(source, i, isTomlBareKey);
+      const word = source.slice(i, next);
+      if (followedByKeyOp(source, next)) emit("key", i, next);
+      else if (word === "true" || word === "false") emit("kw", i, next);
+      else if (word === "inf" || word === "nan") emit("num", i, next);
+      else emit("plain", i, next);
+      i = next;
+    } else {
+      emit("[]{}.,=".includes(c) ? "punct" : "plain", i, i + 1);
+      i += 1;
+    }
+  }
+}
+
+const YAML_KEYWORDS = new Set([
+  "true",
+  "false",
+  "null",
+  "True",
+  "False",
+  "Null",
+  "TRUE",
+  "FALSE",
+  "NULL",
+  "~",
+]);
+
+/** The index just past a YAML single-quoted string (`''` escapes a literal `'`). */
+function pastYamlSingleString(source: string, i: number): number {
+  i += 1;
+  while (i < source.length) {
+    if (source[i] === "'") {
+      if (source[i + 1] === "'") i += 2;
+      else return i + 1;
+    } else if (source[i] === "\n") {
+      return i;
+    } else {
+      i += 1;
+    }
+  }
+  return i;
+}
+
+/** Whether `:` at `i` is a YAML mapping separator (followed by whitespace, newline, or EOF). */
+function isYamlColon(source: string, i: number): boolean {
+  if (source[i] !== ":") return false;
+  const next = source[i + 1];
+  return next === undefined || next === " " || next === "\t" || next === "\n" || next === "\r";
+}
+
+const isYamlKeyChar = (c: string) => isWord(c) || c === "-" || c === "." || c === "/";
+
+/**
+ * YAML. Mapping keys, comments, quoted strings, anchors/aliases/tags, booleans/nulls,
+ * numbers/dates, document markers, and flow punctuation.
+ */
+function scanYaml(source: string, emit: Emit) {
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i];
+    if (
+      c === "#" &&
+      (i === 0 || source[i - 1] === " " || source[i - 1] === "\t" || source[i - 1] === "\n")
+    ) {
+      const next = past(source, i, (ch) => ch !== "\n");
+      emit("comment", i, next);
+      i = next;
+    } else if (
+      atLineStart(source, i) &&
+      (source.startsWith("---", i) || source.startsWith("...", i)) &&
+      (i + 3 >= source.length ||
+        source[i + 3] === " " ||
+        source[i + 3] === "\t" ||
+        source[i + 3] === "\n" ||
+        source[i + 3] === "\r")
+    ) {
+      emit("punct", i, i + 3);
+      i += 3;
+    } else if (c === '"') {
+      const next = pastString(source, i);
+      const after = past(source, next, (ch) => ch === " " || ch === "\t");
+      emit(isYamlColon(source, after) ? "key" : "str", i, next);
+      i = next;
+    } else if (c === "'") {
+      const next = pastYamlSingleString(source, i);
+      const after = past(source, next, (ch) => ch === " " || ch === "\t");
+      emit(isYamlColon(source, after) ? "key" : "str", i, next);
+      i = next;
+    } else if ((c === "&" || c === "*") && isYamlKeyChar(source[i + 1] ?? "")) {
+      const next = past(source, i + 1, isYamlKeyChar);
+      emit("func", i, next);
+      i = next;
+    } else if (c === "!" && source[i + 1] && !" \t\n\r".includes(source[i + 1])) {
+      const next = past(source, i + 1, (ch) => !" \t\n\r,[]{}".includes(ch));
+      emit("func", i, next);
+      i = next;
+    } else if (
+      c === "-" &&
+      (source[i + 1] === " " ||
+        source[i + 1] === "\t" ||
+        source[i + 1] === "\n" ||
+        i + 1 >= source.length)
+    ) {
+      emit("punct", i, i + 1);
+      i += 1;
+    } else if (isDigit(c) || ((c === "+" || c === "-") && isDigit(source[i + 1] ?? ""))) {
+      const next = past(
+        source,
+        i + 1,
+        (ch) => isWord(ch) || ch === "." || ch === "-" || ch === "+" || ch === ":",
+      );
+      // Trim trailing `:` if it acts as a mapping separator (e.g. `8080: http`).
+      let end = next;
+      if (end > i + 1 && source[end - 1] === ":" && isYamlColon(source, end - 1)) {
+        end -= 1;
+      }
+      const after = past(source, end, (ch) => ch === " " || ch === "\t");
+      emit(isYamlColon(source, after) ? "key" : "num", i, end);
+      i = end;
+    } else if (c === "~" && (i + 1 >= source.length || " \t\n\r,]}".includes(source[i + 1]))) {
+      emit("kw", i, i + 1);
+      i += 1;
+    } else if (isAlpha(c) || c === "_") {
+      const next = past(source, i, isYamlKeyChar);
+      const after = past(source, next, (ch) => ch === " " || ch === "\t");
+      if (isYamlColon(source, after)) {
+        emit("key", i, next);
+      } else {
+        const word = source.slice(i, next);
+        emit(YAML_KEYWORDS.has(word) ? "kw" : "plain", i, next);
+      }
+      i = next;
+    } else {
+      emit("[]{},:?".includes(c) ? "punct" : "plain", i, i + 1);
+      i += 1;
+    }
+  }
+}
+
 const scanners: Record<Exclude<CodeLanguage, "plain">, (source: string, emit: Emit) => void> = {
   sh: scanSh,
   ts: scanTs,
   json: scanJson,
   py: scanPy,
+  toml: scanToml,
+  yaml: scanYaml,
 };
 
 /** Beyond this the text is painted plain: highlighting is an enhancement, never a gate. */

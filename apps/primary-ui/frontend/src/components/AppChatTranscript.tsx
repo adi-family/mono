@@ -569,14 +569,14 @@ function PlatformNoteRow({
               <div className="space-y-1">
                 <div className="text-[11px] font-medium">Result</div>
                 <div className="bg-muted/20 text-foreground/90 rounded-md border px-3 py-2">
-                  <ChatMarkdown>{note.resultHead}</ChatMarkdown>
+                  <ChatMarkdown source={source}>{note.resultHead}</ChatMarkdown>
                 </div>
               </div>
             )}
             {wake.note && (
               <div className="space-y-1">
                 <div className="text-[11px] font-medium">Note</div>
-                <ChatMarkdown>{wake.note}</ChatMarkdown>
+                <ChatMarkdown source={source}>{wake.note}</ChatMarkdown>
               </div>
             )}
             {formattedPayload &&
@@ -611,7 +611,7 @@ function PlatformNoteRow({
             )}
           </>
         ) : (
-          turn.text && <ChatMarkdown>{turn.text}</ChatMarkdown>
+          turn.text && <ChatMarkdown source={source}>{turn.text}</ChatMarkdown>
         )}
         <AppChatAttachments turn={turn} source={source} />
       </div>
@@ -667,7 +667,7 @@ export function appChatTranscriptEntries({
           <div className="min-w-0">
             {turn.text && (
               <ChatMessageContent className="whitespace-normal">
-                <ChatMarkdown>{turn.text}</ChatMarkdown>
+                <ChatMarkdown source={conversation.source}>{turn.text}</ChatMarkdown>
               </ChatMessageContent>
             )}
             <AppChatAttachments turn={turn} source={conversation.source} />
@@ -706,7 +706,7 @@ export function appChatTranscriptEntries({
           {parts.map((part) =>
             part.kind === "message" ? (
               <ChatMessageContent key={part.key} className="whitespace-normal">
-                <ChatMarkdown>{part.text}</ChatMarkdown>
+                <ChatMarkdown source={conversation.source}>{part.text}</ChatMarkdown>
               </ChatMessageContent>
             ) : part.kind === "event" ? (
               <EventRow

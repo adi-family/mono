@@ -111,12 +111,33 @@ for test in sorted(slow, key=lambda t: -t["seconds"])[:10]:
 if not slow:
     print('nothing slower than 1.5s')
 `,
+  toml: `# Project manifest.
+[project]
+name = "adi-app"
+enabled = true
+retries = 3
+
+[[services]]
+host = "app.adi"
+ports = [8000, 8443]
+`,
+  yaml: `# Workflow definition.
+name: nightly-check
+enabled: true
+retries: 3
+steps:
+  - name: build
+    run: "bun run build"
+    env: null
+`,
 };
 const editorLanguages = [
   ["sh", "Shell"],
   ["ts", "TypeScript"],
   ["json", "JSON"],
   ["py", "Python"],
+  ["toml", "TOML"],
+  ["yaml", "YAML"],
 ] as const;
 
 const settingsCode = `<SettingsLayout

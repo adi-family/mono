@@ -95,6 +95,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
         });
     let knowledge = document == "/knowledge";
+    let files = document == "/files" || path.starts_with("/files/");
     if path == "/"
         || matches!(
             document,
@@ -109,6 +110,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
         || settings
         || tasks
         || knowledge
+        || files
         || path.starts_with("/chat/")
     {
         return Some("index.html");
@@ -208,6 +210,9 @@ mod tests {
             "/tasks/BUGBOUNTY-1195/",
             "/knowledge",
             "/knowledge/",
+            "/files",
+            "/files/",
+            "/files/projects/demo/config.toml",
         ] {
             let asset = ui.read(path).unwrap_or_else(|| panic!("missing {path}"));
             assert_eq!(asset.relative, "index.html", "{path}");

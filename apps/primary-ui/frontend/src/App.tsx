@@ -34,6 +34,8 @@ const Knowledge = lazy(() =>
   import("./pages/Knowledge").then((module) => ({ default: module.Knowledge })),
 );
 
+const Files = lazy(() => import("./pages/Files").then((module) => ({ default: module.Files })));
+
 const Settings = lazy(() =>
   import("./pages/Settings").then((module) => ({ default: module.Settings })),
 );
@@ -75,6 +77,8 @@ export default function App() {
             <Route path="/tasks" element={<Tasks />} />
             <Route path="/tasks/:taskId" element={<Tasks />} />
             <Route path="/knowledge" element={<Knowledge />} />
+            <Route path="/files" element={<Files />} />
+            <Route path="/files/*" element={<Files />} />
             <Route path="/marketplace" element={<Marketplace />} />
             <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />
             <Route path="/settings" element={<Settings />} />

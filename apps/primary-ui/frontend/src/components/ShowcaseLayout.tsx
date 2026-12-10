@@ -6,6 +6,7 @@ import { AppLayout, Button } from "@design-system/ui";
 
 import { useTheme } from "../lib/theme";
 import { ComponentSidebar } from "./ComponentSidebar";
+import { FilesSidebar } from "./FilesSidebar";
 import { ShowcaseNavigation } from "./ShowcaseNavigation";
 import { AppChatSidebar } from "./AppChatSidebar";
 import { NodeSelector } from "./NodeSelector";
@@ -17,27 +18,32 @@ export function ShowcaseLayout() {
   const isHome = pathname === "/";
   const isTasks = pathname === "/tasks" || pathname.startsWith("/tasks/");
   const isKnowledge = pathname === "/knowledge" || pathname.startsWith("/knowledge/");
+  const isFiles = pathname === "/files" || pathname.startsWith("/files/");
   const isMarketplace = pathname === "/marketplace" || pathname.startsWith("/marketplace/");
   const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
   const isInterface = pathname === "/interface";
   const chatDetail =
     isInterface &&
     (new URLSearchParams(search).has("agent") || new URLSearchParams(search).has("run"));
+  const fileDetail =
+    isFiles && (Boolean(new URLSearchParams(search).get("path")) || pathname.startsWith("/files/"));
   const title = isHome
     ? "Home"
     : isTasks
       ? "Tasks"
       : isKnowledge
         ? "Knowledge"
-        : isMarketplace
-          ? "Marketplace"
-          : isSettings
-            ? "Settings"
-            : pathname === "/library/agents/layout-reviewer"
-              ? "Layout reviewer"
-              : pathname === "/library"
-                ? "Components"
-                : "Chats";
+        : isFiles
+          ? "Files"
+          : isMarketplace
+            ? "Marketplace"
+            : isSettings
+              ? "Settings"
+              : pathname === "/library/agents/layout-reviewer"
+                ? "Layout reviewer"
+                : pathname === "/library"
+                  ? "Components"
+                  : "Chats";
 
   useLayoutEffect(() => {
     if (!hash) window.scrollTo(0, 0);
@@ -50,17 +56,21 @@ export function ShowcaseLayout() {
           ? chatDetail
             ? "conversation"
             : "chats"
-          : isTasks
-            ? "tasks"
-            : isKnowledge
-              ? "knowledge"
-              : "page"
+          : isFiles
+            ? fileDetail
+              ? "file"
+              : "files"
+            : isTasks
+              ? "tasks"
+              : isKnowledge
+                ? "knowledge"
+                : "page"
       }
       focusMode={focusMode}
       sidebarWidthStorageKey="adi.sidebar-width.v1"
       lang="en"
-      className={isInterface || isTasks || isKnowledge ? "overflow-hidden" : undefined}
-      surface={isInterface || isTasks || isKnowledge ? "joined" : "separate"}
+      className={isInterface || isTasks || isKnowledge || isFiles ? "overflow-hidden" : undefined}
+      surface={isInterface || isTasks || isKnowledge || isFiles ? "joined" : "separate"}
       surfaceProps={isInterface ? { className: "dark:bg-black" } : undefined}
       primaryNavigation={
         <>
@@ -93,16 +103,24 @@ export function ShowcaseLayout() {
           </svg>
         </Button>
       }
-      secondaryNavigation={isInterface ? <AppChatSidebar /> : <ComponentSidebar />}
+      secondaryNavigation={
+        isInterface ? <AppChatSidebar /> : isFiles ? <FilesSidebar /> : <ComponentSidebar />
+      }
       secondaryNavigationProps={
-        isInterface ? { className: "bg-muted/50 dark:bg-background" } : undefined
+        isInterface || isFiles ? { className: "bg-muted/50 dark:bg-background" } : undefined
       }
       hideSecondaryNavigation={isHome || isTasks || isKnowledge || isMarketplace || isSettings}
       topbar={
         <>
           <div className="flex min-w-0 items-center gap-2">
             <span className="text-muted-foreground hidden text-sm sm:inline">
-              {isHome || isInterface || isTasks || isKnowledge || isMarketplace || isSettings
+              {isHome ||
+              isInterface ||
+              isTasks ||
+              isKnowledge ||
+              isFiles ||
+              isMarketplace ||
+              isSettings
                 ? "ADI"
                 : "Design System"}
             </span>
@@ -113,8 +131,8 @@ export function ShowcaseLayout() {
             <h1 className="truncate text-sm font-medium">{title}</h1>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {/* The chat page hides this topbar on phones and shows its own copy in the sidebar. */}
-            <NodeSelector hideOnMobile={isInterface} />
+            {/* The chat and files pages hide this topbar on phones and show their own copy in the sidebar. */}
+            <NodeSelector hideOnMobile={isInterface || isFiles} />
           </div>
         </>
       }
@@ -122,7 +140,7 @@ export function ShowcaseLayout() {
         id: "page-content",
         tabIndex: -1,
         className:
-          isInterface || isTasks || isKnowledge
+          isInterface || isTasks || isKnowledge || isFiles
             ? "flex min-h-0 flex-col overflow-hidden p-0 sm:p-0"
             : isHome
               ? "flex"

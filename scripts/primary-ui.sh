@@ -13,5 +13,6 @@ bun run test:home
 bun run test:chat
 bun run test:tasks
 bun run test:knowledge
+bun run test:files
 bun run test:settings
 bun run build:primary

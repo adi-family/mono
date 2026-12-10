@@ -1,4 +1,15 @@
-import { memo, useEffect, useId, useRef, useState, type ComponentProps } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { Check, Copy, X } from "lucide-react";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkBreaks from "remark-breaks";
@@ -6,12 +17,68 @@ import remarkGfm from "remark-gfm";
 
 import { Button } from "@design-system/ui";
 import { copyText } from "../lib/copy-text";
+import { detectStoreFileLink, filesHref, parseStoreFileHref } from "../lib/files";
+import { setFilesSource } from "../lib/files-source";
+import { ResourceLabel, splitResourcePath } from "./ResourceLabel";
+
+const InsidePreContext = createContext(false);
+const InsideLinkContext = createContext(false);
+
+function StoreFileChip({
+  path,
+  line,
+  source,
+  children,
+}: {
+  path: string;
+  line?: number;
+  source?: string;
+  children?: ReactNode;
+}) {
+  const to = filesHref(path, line);
+  const title = line ? `Open ${path} at line ${line} in Files` : `Open ${path} in Files`;
+  const onClick = () => {
+    setFilesSource(source);
+  };
+
+  // If the link text is a path (or omitted for auto-detected inline code), render dimmed parent + bold filename.
+  const textChild = typeof children === "string" ? children.trim() : null;
+  if (children === undefined || (textChild && textChild.includes("/"))) {
+    const rawDisplay = textChild ?? (line ? `${path}:${line}` : path);
+    const { prefix, name } = splitResourcePath(rawDisplay);
+    return (
+      <ResourceLabel
+        kind="file"
+        to={to}
+        prefix={prefix}
+        label={name}
+        filePath={path}
+        title={title}
+        data-file-path={path}
+        onClick={onClick}
+      />
+    );
+  }
+
+  return (
+    <ResourceLabel
+      kind="file"
+      to={to}
+      filePath={path}
+      title={title}
+      data-file-path={path}
+      onClick={onClick}
+    >
+      {children}
+    </ResourceLabel>
+  );
+}
 
 /**
  * A fenced block with a copy button at its top-right corner. The button belongs to the frame
  * around the block, not to the block, so it stays in the corner while the code scrolls.
  */
-function CodeBlock({ node: _node, ...props }: ComponentProps<"pre"> & ExtraProps) {
+function CodeBlock({ node: _node, children, ...props }: ComponentProps<"pre"> & ExtraProps) {
   const block = useRef<HTMLPreElement>(null);
   const [outcome, setOutcome] = useState<"copied" | "failed" | null>(null);
   useEffect(() => {
@@ -28,7 +95,11 @@ function CodeBlock({ node: _node, ...props }: ComponentProps<"pre"> & ExtraProps
     outcome === "copied" ? "Copied" : outcome === "failed" ? "Could not copy" : "Copy code";
   return (
     <div data-slot="chat-markdown-code" className="group/code relative">
-      <pre {...props} ref={block} tabIndex={0} role="region" aria-label="Code block" />
+      <InsidePreContext.Provider value={true}>
+        <pre {...props} ref={block} tabIndex={0} role="region" aria-label="Code block">
+          {children}
+        </pre>
+      </InsidePreContext.Provider>
       <Button
         type="button"
         size="icon"
@@ -59,40 +130,85 @@ function CodeBlock({ node: _node, ...props }: ComponentProps<"pre"> & ExtraProps
   );
 }
 
-const components: Components = {
-  a: ({ node: _node, href, children, ...props }) =>
-    href ? (
-      <a
-        {...props}
-        href={href}
-        target={href.startsWith("#") ? undefined : "_blank"}
-        rel={href.startsWith("#") ? undefined : "noopener noreferrer"}
+function InlineCode({
+  node: _node,
+  children,
+  source,
+  ...props
+}: ComponentProps<"code"> & ExtraProps & { source?: string }) {
+  const insidePre = useContext(InsidePreContext);
+  const insideLink = useContext(InsideLinkContext);
+  if (!insidePre && !insideLink && typeof children === "string") {
+    const detected = detectStoreFileLink(children);
+    if (detected) {
+      return <StoreFileChip path={detected.path} line={detected.line} source={source} />;
+    }
+  }
+  return <code {...props}>{children}</code>;
+}
+
+function createComponents(source?: string): Components {
+  return {
+    a: ({ node: _node, href, children, className, ...props }) => {
+      if (!href) return <span>{children}</span>;
+      const storeLink = parseStoreFileHref(href);
+      if (storeLink) {
+        return (
+          <InsideLinkContext.Provider value={true}>
+            <StoreFileChip
+              path={storeLink.path}
+              line={storeLink.line}
+              source={storeLink.source ?? source}
+            >
+              {children}
+            </StoreFileChip>
+          </InsideLinkContext.Provider>
+        );
+      }
+      return (
+        <InsideLinkContext.Provider value={true}>
+          <a
+            {...props}
+            className={className}
+            href={href}
+            target={href.startsWith("#") ? undefined : "_blank"}
+            rel={href.startsWith("#") ? undefined : "noopener noreferrer"}
+          >
+            {children}
+          </a>
+        </InsideLinkContext.Provider>
+      );
+    },
+    pre: CodeBlock,
+    code: (props) => <InlineCode {...props} source={source} />,
+    // Sideways overscroll stays inside the table; a vertical wheel turn must still reach the transcript.
+    table: ({ node: _node, ...props }) => (
+      <div
+        data-slot="chat-markdown-table"
+        tabIndex={0}
+        role="region"
+        aria-label="Table"
+        className="max-w-full overflow-x-auto overscroll-x-contain rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
-        {children}
-      </a>
-    ) : (
-      <span>{children}</span>
+        <table {...props} />
+      </div>
     ),
-  pre: CodeBlock,
-  // Sideways overscroll stays inside the table; a vertical wheel turn must still reach the transcript.
-  table: ({ node: _node, ...props }) => (
-    <div
-      data-slot="chat-markdown-table"
-      tabIndex={0}
-      role="region"
-      aria-label="Table"
-      className="max-w-full overflow-x-auto overscroll-x-contain rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-    >
-      <table {...props} />
-    </div>
-  ),
-  img: ({ node: _node, src, alt, ...props }) =>
-    src ? <img {...props} src={src} alt={alt ?? ""} loading="lazy" /> : <span>{alt}</span>,
-};
+    img: ({ node: _node, src, alt, ...props }) =>
+      src ? <img {...props} src={src} alt={alt ?? ""} loading="lazy" /> : <span>{alt}</span>,
+  };
+}
 
 /** Message text only; execution output and tool arguments keep their literal formatting. */
-export const ChatMarkdown = memo(function ChatMarkdown({ children }: { children: string }) {
+export const ChatMarkdown = memo(function ChatMarkdown({
+  children,
+  source,
+}: {
+  children: string;
+  /** Paired machine petname when this message came from a remote node, or undefined for this machine. */
+  source?: string;
+}) {
   const id = useId();
+  const components = useMemo(() => createComponents(source), [source]);
   return (
     <div
       data-slot="chat-markdown"
