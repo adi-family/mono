@@ -20,6 +20,16 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.54.1 — 2026-12-10
+
+### Changed
+
+- **Markdown files in `/files`**: dropped the separate `Interactive` mode so `.md` files open directly in **`Split`** mode (`Split | View | Raw`) using the full `CodeEditor` on the left with the H1–H3 & formatting toolbar and live interactive preview on the right.
+
+### Fixed
+
+- **Unified `⌘Z` / `⇧⌘Z` (`Ctrl+Z` / `Ctrl+Y`) undo and redo across all file editors**: works reliably in browsers and the macOS app (`WKWebView`), including after toolbar formatting actions, spreadsheet edits, and rich document edits, while preserving the cursor position inside `.docx` and `.docs` documents.
+
 ## 1.54.0 — 2026-12-10
 
 ### Added
