@@ -120,6 +120,18 @@ struct CaMeta {
 /// see [`mesh_sans`] for why those need one SAN apiece.
 const MESH_ZONE_SAN: &str = "*.n.adi";
 
+/// The revision of leaf certificate parameters. A leaf on disk recorded under an older number is
+/// re-issued without touching the CA.
+///
+/// * `1` — no Authority Key Identifier (implicit: `cert.json` had no `params_version`).
+/// * `2` — includes `AuthorityKeyIdentifier` so verifiers (OpenSSL / Node.js) can match the right
+///   issuer key when an older `adi local CA` with the same subject still sits in a trust store.
+const LEAF_PARAMS_VERSION: u32 = 2;
+
+const fn default_leaf_params_version() -> u32 {
+    1
+}
+
 /// What the leaf on disk was minted for, so we can tell whether it still fits the config without
 /// parsing X.509. Written beside it as `cert.json`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -128,6 +140,9 @@ struct LeafMeta {
     hosts: Vec<String>,
     /// Unix seconds; drives renewal without an X.509 parser in the dependency tree.
     issued_unix: i64,
+    /// [`LEAF_PARAMS_VERSION`] at the time it was generated.
+    #[serde(default = "default_leaf_params_version")]
+    params_version: u32,
 }
 
 /// A ready TLS front door.
@@ -355,6 +370,9 @@ fn load_or_create_leaf(
         params.is_ca = IsCa::NoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        // Emit Authority Key Identifier so OpenSSL / Node.js can pick the signing CA key when an
+        // older `adi local CA` with the same DN still sits in a system or cached trust store.
+        params.use_authority_key_identifier_extension = true;
         let now = OffsetDateTime::now_utc();
         // Backdate slightly: a client whose clock trails ours shouldn't see a not-yet-valid cert.
         params.not_before = now - TimeDuration::hours(1);
@@ -368,6 +386,7 @@ fn load_or_create_leaf(
         let meta = LeafMeta {
             hosts: wanted.to_vec(),
             issued_unix: now.unix_timestamp(),
+            params_version: LEAF_PARAMS_VERSION,
         };
         write_public(
             &meta_path,
@@ -403,6 +422,9 @@ fn reissue_reason(
         // Can't tell what it covers, so don't trust that it covers the right thing.
         return Some("certificate metadata missing or unreadable");
     };
+    if meta.params_version != LEAF_PARAMS_VERSION {
+        return Some("leaf certificate parameters changed");
+    }
     if meta.hosts != wanted {
         return Some("proxied host set changed");
     }
@@ -833,6 +855,83 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "{name} should be 0600, was {mode:o}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A leaf without `params_version` in `cert.json` (minted before AKI was added) is re-issued
+    /// automatically while leaving the trusted CA untouched.
+    #[test]
+    fn a_leaf_from_an_older_parameter_set_is_reissued_without_replacing_the_ca() {
+        let dir =
+            std::env::temp_dir().join(format!("adi-hive-tls-leaf-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hosts = vec!["app.adi".to_string()];
+
+        prepare(&dir, &hosts, None).expect("first prepare");
+        let ca_pem = std::fs::read_to_string(dir.join("ca.pem")).unwrap();
+        let leaf_pem = std::fs::read_to_string(dir.join("cert.pem")).unwrap();
+
+        // Simulate a v1 `cert.json` written before `params_version` existed.
+        let v1_meta = serde_json::json!({
+            "hosts": san_list(&hosts, None),
+            "issued_unix": OffsetDateTime::now_utc().unix_timestamp(),
+        });
+        std::fs::write(dir.join("cert.json"), v1_meta.to_string()).unwrap();
+
+        let upgraded = prepare(&dir, &hosts, None).expect("prepare over v1 leaf");
+        assert!(
+            !upgraded.ca_is_new,
+            "upgrading the leaf must not replace the CA"
+        );
+        assert_eq!(ca_pem, std::fs::read_to_string(dir.join("ca.pem")).unwrap());
+        assert_ne!(
+            leaf_pem,
+            std::fs::read_to_string(dir.join("cert.pem")).unwrap(),
+            "a v1 leaf must be re-issued with the current parameters"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When a trust bundle holds two `adi local CA` roots with identical subjects and different
+    /// keys (the stale-CA-first collision that triggers OpenSSL `CERT_SIGNATURE_FAILURE`), a leaf
+    /// minted by `prepare` must still verify because it carries an Authority Key Identifier.
+    #[test]
+    fn leaf_carries_aki_and_verifies_alongside_a_stale_same_subject_ca() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("adi-hive-tls-aki-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Mint an unrelated stale CA with the exact same DN, then mint the real CA + leaf.
+        let stale_ca = CertifiedIssuer::self_signed(
+            ca_params().expect("ca params"),
+            KeyPair::generate().expect("stale ca key"),
+        )
+        .expect("stale ca");
+        prepare(&dir, &["app.adi".to_string()], None).expect("prepare");
+
+        let real_ca_pem = std::fs::read_to_string(dir.join("ca.pem")).unwrap();
+        let bundle_path = dir.join("bundle.pem");
+        // Put the stale CA *first* so a name-only lookup hits the wrong key.
+        std::fs::write(&bundle_path, format!("{}\n{}", stale_ca.pem(), real_ca_pem)).unwrap();
+
+        let Ok(out) = Command::new("openssl")
+            .args(["verify", "-CAfile"])
+            .arg(&bundle_path)
+            .arg(dir.join("cert.pem"))
+            .output()
+        else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "leaf must verify when a stale same-DN CA precedes the real CA in the bundle: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

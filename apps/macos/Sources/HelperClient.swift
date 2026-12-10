@@ -133,10 +133,43 @@ enum HelperClient {
             [kSecTrustSettingsResult as String: SecTrustSettingsResult.trustRoot.rawValue],
         ]
         let trustStatus = SecTrustSettingsSetTrustSettings(cert, .user, settings as CFArray)
-        if trustStatus == errSecSuccess || trustStatus == errSecUserCanceled {
+        if trustStatus == errSecSuccess {
+            pruneStaleFrontDoorCAs(keepingDER: der)
+            return nil
+        }
+        if trustStatus == errSecUserCanceled {
             return nil
         }
         return "Could not trust CA certificate (\(trustStatus))."
+    }
+
+    /// Remove older `adi local CA` certificates from the user keychain so a rotated CA does not
+    /// leave behind duplicate same-subject roots with stale keys.
+    private static func pruneStaleFrontDoorCAs(keepingDER activeDER: Data) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassCertificate,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnRef as String: true,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let certs = result as? [SecCertificate]
+        else {
+            return
+        }
+        for candidate in certs {
+            guard (SecCertificateCopySubjectSummary(candidate) as String?) == "adi local CA" else {
+                continue
+            }
+            let candidateDER = SecCertificateCopyData(candidate) as Data
+            guard candidateDER != activeDER else { continue }
+            _ = SecTrustSettingsRemoveTrustSettings(candidate, .user)
+            let deleteQuery: [String: Any] = [
+                kSecClass as String: kSecClassCertificate,
+                kSecValueRef as String: candidate,
+            ]
+            _ = SecItemDelete(deleteQuery as CFDictionary)
+        }
     }
 
     private enum AuthResult {
