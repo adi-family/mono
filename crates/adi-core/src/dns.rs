@@ -277,6 +277,13 @@ fn route_marker() -> PathBuf {
     service_dir().join("route.installed")
 }
 
+// What `install_route` writes into the marker. `1` was written by installs that added only the
+// NRPT rule (some of them automatically, from `on_enable`) and never trusted the local CA; a
+// marker that old must read as "not set up", or the tray sends that machine to `https://app.adi`
+// behind a certificate the browser rejects, and offers no setup to fix it.
+#[cfg(windows)]
+const ROUTE_MARKER_VERSION: &str = "2";
+
 // MARK: front-door settings — the .adi hosts the front door proxies to the control panel
 
 /// Simple, user-editable settings for the always-on front door: the `.adi` hosts proxied to
@@ -1621,11 +1628,13 @@ impl Dns {
         self.dns_route_installed() && self.front_door_installed()
     }
 
-    /// Half of [`Self::route_installed`] — the NRPT rule, recorded by a marker on install.
+    /// Half of [`Self::route_installed`] — the NRPT rule and the trusted local CA, recorded by a
+    /// marker on install.
     #[cfg(windows)]
     #[must_use]
     pub fn dns_route_installed(self) -> bool {
-        route_marker().exists()
+        std::fs::read_to_string(route_marker())
+            .is_ok_and(|marker| marker.trim() == ROUTE_MARKER_VERSION)
     }
 
     /// Half of [`Self::route_installed`] — the front door's scheduled task.
@@ -1923,9 +1932,8 @@ impl Dns {
              Clear-DnsClientCache;\n\
              $ca = '{ca_pem}';\n\
              $i = 0; while (-not (Test-Path $ca) -and $i -lt 20) {{ Start-Sleep -Milliseconds 250; $i++ }};\n\
-             if (Test-Path $ca) {{\n\
-                 Import-Certificate -FilePath $ca -CertStoreLocation 'Cert:\\LocalMachine\\Root' | Out-Null;\n\
-             }}\n\
+             if (-not (Test-Path $ca)) {{ throw ('local SSL CA not found at ' + $ca) }};\n\
+             Import-Certificate -FilePath $ca -CertStoreLocation 'Cert:\\LocalMachine\\Root' | Out-Null;\n\
              foreach ($key in @(\n\
                  'HKLM:\\SOFTWARE\\Policies\\Mozilla\\Firefox\\Certificates',\n\
                  'HKLM:\\SOFTWARE\\Policies\\LibreWolf\\Certificates'\n\
@@ -1937,7 +1945,9 @@ impl Dns {
         let out = proc::run_admin(&ps);
         if out.ok() {
             let _ = std::fs::create_dir_all(service_dir());
-            let _ = std::fs::write(route_marker(), "1\n");
+            let _ = std::fs::write(route_marker(), format!("{ROUTE_MARKER_VERSION}\n"));
+        } else {
+            eprintln!("adi: .adi DNS and SSL setup failed: {}", out.text.trim());
         }
     }
 
