@@ -12,20 +12,20 @@ import {
 } from "./tabular";
 
 describe("fileKindForPath & modes", () => {
-  test("classifies interactive formats and defaults to interactive mode", () => {
-    for (const [path, kind, hasSplit] of [
-      ["samples/budget.xlsx", "xlsx", false],
-      ["samples/notes.docx", "docx", false],
-      ["samples/guide.docs", "docs", true],
-      ["samples/readme.md", "md", true],
-      ["samples/metrics.csv", "csv", true],
-      ["samples/events.tsv", "tsv", true],
-      ["samples/demo.sqlite", "sqlite", false],
-      ["db/global.db", "sqlite", false],
+  test("classifies rich/data formats and selects default modes", () => {
+    for (const [path, kind, hasInteractive, hasSplit, expectedDefault] of [
+      ["samples/budget.xlsx", "xlsx", true, false, "interactive"],
+      ["samples/notes.docx", "docx", true, false, "interactive"],
+      ["samples/guide.docs", "docs", true, true, "interactive"],
+      ["samples/readme.md", "md", false, true, "split"],
+      ["samples/metrics.csv", "csv", true, true, "interactive"],
+      ["samples/events.tsv", "tsv", true, true, "interactive"],
+      ["samples/demo.sqlite", "sqlite", true, false, "interactive"],
+      ["db/global.db", "sqlite", true, false, "interactive"],
     ] as const) {
       assert.equal(fileKindForPath(path), kind);
-      assert.equal(defaultModeForKind(kind), "interactive");
-      assert.equal(supportedModesForKind(kind).interactive, true);
+      assert.equal(defaultModeForKind(kind), expectedDefault);
+      assert.equal(supportedModesForKind(kind).interactive, hasInteractive);
       assert.equal(supportedModesForKind(kind).split, hasSplit);
       assert.equal(supportedModesForKind(kind).view, true);
       assert.equal(supportedModesForKind(kind).raw, true);

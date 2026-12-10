@@ -16,9 +16,11 @@ import {
   Folder,
   FolderOpen,
   LoaderCircle,
+  Redo2,
   RefreshCw,
   Save,
   SlidersHorizontal,
+  Undo2,
 } from "lucide-react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -65,6 +67,7 @@ import {
   serializeXlsxBase64,
   type WorkbookData,
 } from "../lib/tabular";
+import { useUndoState } from "../lib/undo-history";
 
 function useRequestedPath(): {
   path: string;
@@ -222,15 +225,17 @@ function ModeSwitcher({
     icon: typeof Eye;
     title: string;
   }[] = [
-    {
-      id: "interactive",
-      label: "Interactive",
-      enabled: support.interactive,
-      icon: SlidersHorizontal,
-      title: support.interactive
-        ? "Interactive editor"
-        : "Interactive mode is not available for this file type",
-    },
+    ...(support.interactive
+      ? [
+          {
+            id: "interactive" as const,
+            label: "Interactive",
+            enabled: true,
+            icon: SlidersHorizontal,
+            title: "Interactive editor",
+          },
+        ]
+      : []),
     ...(support.split
       ? [
           {
@@ -314,14 +319,20 @@ export function Files() {
     mode: "raw",
   });
 
-  // Text file state (md, csv, tsv, docs, text/code)
-  const [buffer, setBuffer] = useState("");
+  // Text file state (md, csv, tsv, docs, text/code) with undo/redo history
+  const textHistory = useUndoState<string>("");
+  const buffer = textHistory.value;
+  const setBuffer = textHistory.set;
   const [baseline, setBaseline] = useState<{ key: string; content: string } | null>(null);
 
-  // Binary file state (xlsx workbook / docx html)
-  const [xlsxWorkbook, setXlsxWorkbook] = useState<WorkbookData | null>(null);
+  // Binary file state (xlsx workbook / docx html) with undo/redo history
+  const xlsxHistory = useUndoState<WorkbookData | null>(null);
+  const xlsxWorkbook = xlsxHistory.value;
+  const setXlsxWorkbook = xlsxHistory.set;
   const [xlsxBaseline, setXlsxBaseline] = useState<string | null>(null);
-  const [docxHtml, setDocxHtml] = useState<string>("");
+  const docxHistory = useUndoState<string>("");
+  const docxHtml = docxHistory.value;
+  const setDocxHtml = docxHistory.set;
   const [docxBaseline, setDocxBaseline] = useState<string | null>(null);
   const [docxDecoding, setDocxDecoding] = useState(false);
   const [docxDecodeError, setDocxDecodeError] = useState<string | null>(null);
@@ -383,7 +394,7 @@ export function Files() {
       if (current && current.key === fileIdentity && buffer !== current.content) {
         return current;
       }
-      setBuffer(fileQuery.data.content);
+      textHistory.reset(fileQuery.data.content);
       setDocResetCounter((c) => c + 1);
       return { key: fileIdentity, content: fileQuery.data.content };
     });
@@ -400,7 +411,7 @@ export function Files() {
       try {
         const parsed = parseXlsxBase64(base64);
         const snap = JSON.stringify(parsed);
-        setXlsxWorkbook(parsed);
+        xlsxHistory.reset(parsed);
         setXlsxBaseline(snap);
       } catch (err) {
         setSaveError(err instanceof Error ? err.message : "Could not parse XLSX workbook.");
@@ -415,7 +426,7 @@ export function Files() {
       void decodeDocxBase64ToHtml(base64)
         .then((html) => {
           if (cancelled) return;
-          setDocxHtml(html);
+          docxHistory.reset(html);
           setDocxBaseline(html);
           setDocResetCounter((c) => c + 1);
         })
@@ -436,10 +447,10 @@ export function Files() {
   useEffect(() => {
     if (!activePath) {
       setBaseline(null);
-      setBuffer("");
-      setXlsxWorkbook(null);
+      textHistory.reset("");
+      xlsxHistory.reset(null);
       setXlsxBaseline(null);
-      setDocxHtml("");
+      docxHistory.reset("");
       setDocxBaseline(null);
       setSaveError(null);
     }
@@ -526,7 +537,9 @@ export function Files() {
         const saved: FsContent = await writeStoreFile(source, activePath, buffer);
         queryClient.setQueryData(fsFileKey(source, activePath), saved);
         setBaseline({ key: fileIdentity, content: saved.content });
-        setBuffer(saved.content);
+        if (saved.content !== buffer) {
+          textHistory.reset(saved.content);
+        }
       } else if (fileKind === "xlsx" && xlsxWorkbook) {
         const base64 = serializeXlsxBase64(xlsxWorkbook);
         const saved: FsBinaryContent = await writeStoreFileBinary(source, activePath, base64);
@@ -565,23 +578,118 @@ export function Files() {
     const result = await fileQuery.refetch();
     if (result.data) {
       setBaseline({ key: fileIdentity, content: result.data.content });
-      setBuffer(result.data.content);
+      textHistory.reset(result.data.content);
       setDocResetCounter((c) => c + 1);
     }
   }
 
-  // Cmd+S / Ctrl+S saves the active file when dirty.
+  const canUndo = isTextKind
+    ? textHistory.canUndo
+    : fileKind === "xlsx"
+      ? xlsxHistory.canUndo
+      : fileKind === "docx"
+        ? docxHistory.canUndo
+        : false;
+  const canRedo = isTextKind
+    ? textHistory.canRedo
+    : fileKind === "xlsx"
+      ? xlsxHistory.canRedo
+      : fileKind === "docx"
+        ? docxHistory.canRedo
+        : false;
+  const isEditableMode =
+    !isSqliteKind && activeMode !== "view" && !(activeMode === "raw" && support.rawReadOnly);
+
+  function handleUndo() {
+    if (!isEditableMode) return;
+    if (isTextKind) textHistory.undo();
+    else if (fileKind === "xlsx") xlsxHistory.undo();
+    else if (fileKind === "docx") docxHistory.undo();
+  }
+
+  function handleRedo() {
+    if (!isEditableMode) return;
+    if (isTextKind) textHistory.redo();
+    else if (fileKind === "xlsx") xlsxHistory.redo();
+    else if (fileKind === "docx") docxHistory.redo();
+  }
+
+  // Cmd+S / Ctrl+S saves; Cmd+Z / Ctrl+Z undoes; Cmd+Shift+Z / Ctrl+Y redoes across all editors.
+  // Also handles `beforeinput` (`historyUndo` / `historyRedo`) so macOS WKWebView's native
+  // Edit > Undo / Redo menu items drive the exact same undo/redo stack.
   useEffect(() => {
     if (!activePath || isSqliteKind) return;
+
+    const shouldHandleUndoTarget = (target: EventTarget | null) => {
+      if (!isEditableMode) return false;
+      const el = target instanceof HTMLElement ? target : null;
+      if (el?.dataset.noFileUndo === "true") return false;
+      if (el && !el.closest('[data-slot="files-page"]')) return false;
+      return true;
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+      const mod = event.metaKey || event.ctrlKey;
+      if (!mod || event.altKey) return;
+      const key = event.key.toLowerCase();
+
+      if (key === "s" && !event.shiftKey) {
         event.preventDefault();
         if (dirty && !saving) void handleSave();
+        return;
+      }
+
+      if (!shouldHandleUndoTarget(event.target)) return;
+
+      if (key === "z") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+      } else if (key === "y" && event.ctrlKey && !event.metaKey) {
+        event.preventDefault();
+        handleRedo();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activePath, isSqliteKind, dirty, saving, buffer, xlsxWorkbook, docxHtml, source]);
+
+    const onBeforeInput = (event: InputEvent) => {
+      if (event.inputType !== "historyUndo" && event.inputType !== "historyRedo") return;
+      if (!shouldHandleUndoTarget(event.target)) return;
+      if (event.inputType === "historyUndo" && canUndo) {
+        event.preventDefault();
+        handleUndo();
+      } else if (event.inputType === "historyRedo" && canRedo) {
+        event.preventDefault();
+        handleRedo();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    window.addEventListener("beforeinput", onBeforeInput, { capture: true });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+      window.removeEventListener("beforeinput", onBeforeInput, { capture: true });
+    };
+  }, [
+    activePath,
+    isSqliteKind,
+    isEditableMode,
+    isTextKind,
+    fileKind,
+    dirty,
+    saving,
+    canUndo,
+    canRedo,
+    buffer,
+    xlsxWorkbook,
+    docxHtml,
+    source,
+    textHistory,
+    xlsxHistory,
+    docxHistory,
+  ]);
 
   function openQuickPath(event: FormEvent) {
     event.preventDefault();
@@ -754,6 +862,42 @@ export function Files() {
                 {dirty ? "Unsaved" : formatFileSize(loadedSize)}
               </span>
             )}
+            {!isSqliteKind && (
+              <div className="flex items-center gap-0.5">
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="size-7"
+                  data-slot="files-undo"
+                  disabled={!isEditableMode || !canUndo}
+                  disabledReason={
+                    isEditableMode ? "Nothing to undo." : "Switch to an editable mode to undo."
+                  }
+                  onClick={handleUndo}
+                  title="Undo (⌘Z)"
+                  aria-label="Undo"
+                >
+                  <Undo2 aria-hidden="true" className="size-3.5" />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="size-7"
+                  data-slot="files-redo"
+                  disabled={!isEditableMode || !canRedo}
+                  disabledReason={
+                    isEditableMode ? "Nothing to redo." : "Switch to an editable mode to redo."
+                  }
+                  onClick={handleRedo}
+                  title="Redo (⇧⌘Z)"
+                  aria-label="Redo"
+                >
+                  <Redo2 aria-hidden="true" className="size-3.5" />
+                </Button>
+              </div>
+            )}
             <Button
               type="button"
               size="sm"
@@ -877,7 +1021,7 @@ export function Files() {
         ) : (
           <DocumentViewer
             html={docxHtml}
-            resetKey={`${fileIdentity}:${docResetCounter}`}
+            resetKey={`${fileIdentity}:${docResetCounter}:${docxHistory.revision}`}
             mode={activeMode === "interactive" ? "interactive" : "view"}
             onChange={setDocxHtml}
           />
@@ -918,16 +1062,15 @@ export function Files() {
         />
       ) : fileKind === "md" && activeMode !== "raw" ? (
         <MarkdownViewer
+          path={activePath}
           value={buffer}
-          mode={
-            activeMode === "interactive" ? "interactive" : activeMode === "split" ? "split" : "view"
-          }
+          mode={activeMode === "split" ? "split" : "view"}
           onChange={setBuffer}
         />
       ) : fileKind === "docs" && activeMode !== "raw" ? (
         <DocumentViewer
           html={buffer}
-          resetKey={`${fileIdentity}:${docResetCounter}`}
+          resetKey={`${fileIdentity}:${docResetCounter}:${textHistory.revision}`}
           mode={
             activeMode === "interactive" ? "interactive" : activeMode === "split" ? "split" : "view"
           }

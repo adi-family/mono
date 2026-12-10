@@ -5,6 +5,7 @@ import {
   Code,
   Heading1,
   Heading2,
+  Heading3,
   Italic,
   Link as LinkIcon,
   List,
@@ -15,11 +16,12 @@ import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
-import { Button, cn } from "@design-system/ui";
+import { Button, CodeEditor, cn } from "@design-system/ui";
 
 interface MarkdownViewerProps {
+  path: string;
   value: string;
-  mode: "interactive" | "split" | "view";
+  mode: "split" | "view";
   onChange?: (next: string) => void;
 }
 
@@ -141,8 +143,8 @@ function RenderedMarkdown({
   );
 }
 
-export function MarkdownViewer({ value, mode, onChange }: MarkdownViewerProps) {
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+export function MarkdownViewer({ path, value, mode, onChange }: MarkdownViewerProps) {
+  const editorWrapRef = useRef<HTMLDivElement>(null);
 
   if (mode === "view") {
     return (
@@ -154,51 +156,102 @@ export function MarkdownViewer({ value, mode, onChange }: MarkdownViewerProps) {
     );
   }
 
+  function getEditorTextarea(): HTMLTextAreaElement | null {
+    return (
+      editorWrapRef.current?.querySelector<HTMLTextAreaElement>(
+        '[data-slot="code-editor-input"]',
+      ) ?? null
+    );
+  }
+
+  /**
+   * Apply a range replacement via `execCommand("insertText")` so WebKit/WKWebView keeps its
+   * native undo stack active (which allows macOS Edit > Undo / Cmd+Z to fire), falling back to
+   * controlled state updates if the command is unsupported.
+   */
+  function applyRangeEdit(
+    from: number,
+    to: number,
+    replacement: string,
+    selStart: number,
+    selEnd: number,
+  ) {
+    const el = getEditorTextarea();
+    if (!el || !onChange) return;
+    el.focus();
+    el.setSelectionRange(from, to);
+    const inserted =
+      replacement.length > 0
+        ? document.execCommand("insertText", false, replacement)
+        : from === to || document.execCommand("delete");
+    if (!inserted) {
+      const next = `${value.slice(0, from)}${replacement}${value.slice(to)}`;
+      onChange(next);
+    }
+    window.requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(selStart, selEnd);
+      el.dispatchEvent(new Event("select"));
+    });
+  }
+
   function wrapSelection(before: string, after = "", placeholder = "text") {
-    const el = textareaRef.current;
+    const el = getEditorTextarea();
     if (!el || !onChange) return;
     const start = el.selectionStart;
     const end = el.selectionEnd;
     const selected = value.slice(start, end) || placeholder;
-    const next = `${value.slice(0, start)}${before}${selected}${after}${value.slice(end)}`;
-    onChange(next);
-    window.requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(start + before.length, start + before.length + selected.length);
-    });
+    const replacement = `${before}${selected}${after}`;
+    applyRangeEdit(
+      start,
+      end,
+      replacement,
+      start + before.length,
+      start + before.length + selected.length,
+    );
   }
 
-  function prefixLine(prefix: string) {
-    const el = textareaRef.current;
+  function setHeading(level: 1 | 2 | 3) {
+    const el = getEditorTextarea();
     if (!el || !onChange) return;
     const start = el.selectionStart;
     const lineStart = value.lastIndexOf("\n", start - 1) + 1;
-    const next = `${value.slice(0, lineStart)}${prefix}${value.slice(lineStart)}`;
-    onChange(next);
-    window.requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(start + prefix.length, start + prefix.length);
-    });
+    const lineEndIdx = value.indexOf("\n", start);
+    const lineEnd = lineEndIdx < 0 ? value.length : lineEndIdx;
+    const line = value.slice(lineStart, lineEnd);
+    const stripped = line.replace(/^#{1,6}\s+/, "");
+    const prefix = `${"#".repeat(level)} `;
+    const nextLine = `${prefix}${stripped}`;
+    const delta = nextLine.length - line.length;
+    const pos = Math.max(lineStart + prefix.length, start + delta);
+    applyRangeEdit(lineStart, lineEnd, nextLine, pos, pos);
+  }
+
+  function prefixLine(prefix: string) {
+    const el = getEditorTextarea();
+    if (!el || !onChange) return;
+    const start = el.selectionStart;
+    const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+    const pos = start + prefix.length;
+    applyRangeEdit(lineStart, lineStart, prefix, pos, pos);
   }
 
   function insertSnippet(snippet: string) {
-    const el = textareaRef.current;
+    const el = getEditorTextarea();
     if (!el || !onChange) return;
     const start = el.selectionStart;
     const end = el.selectionEnd;
-    const next = `${value.slice(0, start)}${snippet}${value.slice(end)}`;
-    onChange(next);
-    window.requestAnimationFrame(() => {
-      el.focus();
-      const pos = start + snippet.length;
-      el.setSelectionRange(pos, pos);
-    });
+    const pos = start + snippet.length;
+    applyRangeEdit(start, end, snippet, pos, pos);
   }
 
   return (
-    <div data-slot="markdown-interactive" className="flex min-h-0 flex-1 flex-col">
+    <div data-slot="markdown-split" className="flex min-h-0 flex-1 flex-col">
       {/* Formatting toolbar */}
-      <div className="bg-muted/30 flex flex-wrap items-center gap-1 border-b px-3 py-1.5">
+      <div
+        className="bg-muted/30 flex flex-wrap items-center gap-1 border-b px-3 py-1.5"
+        onMouseDown={(e) => e.preventDefault()}
+      >
         <Button
           type="button"
           variant="ghost"
@@ -206,7 +259,7 @@ export function MarkdownViewer({ value, mode, onChange }: MarkdownViewerProps) {
           className="size-7"
           title="Heading 1"
           aria-label="Heading 1"
-          onClick={() => prefixLine("# ")}
+          onClick={() => setHeading(1)}
         >
           <Heading1 className="size-3.5" />
         </Button>
@@ -217,9 +270,20 @@ export function MarkdownViewer({ value, mode, onChange }: MarkdownViewerProps) {
           className="size-7"
           title="Heading 2"
           aria-label="Heading 2"
-          onClick={() => prefixLine("## ")}
+          onClick={() => setHeading(2)}
         >
           <Heading2 className="size-3.5" />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7"
+          title="Heading 3"
+          aria-label="Heading 3"
+          onClick={() => setHeading(3)}
+        >
+          <Heading3 className="size-3.5" />
         </Button>
         <div className="bg-border mx-1 h-4 w-px" />
         <Button
@@ -315,25 +379,26 @@ export function MarkdownViewer({ value, mode, onChange }: MarkdownViewerProps) {
         </Button>
       </div>
 
-      {/* Editor (and live preview in Split mode) */}
+      {/* Raw CodeEditor on left + live preview on right */}
       <div className="flex min-h-0 flex-1 divide-x">
-        <textarea
-          ref={textareaRef}
-          value={value}
-          onChange={(e) => onChange?.(e.target.value)}
-          aria-label="Markdown editor"
-          spellCheck
-          className="bg-background min-h-0 flex-1 resize-none p-4 font-mono text-xs leading-relaxed outline-none"
-        />
-        {mode === "split" && (
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-            <RenderedMarkdown
-              content={value}
-              interactiveCheckboxes
-              onToggleCheckbox={(idx) => onChange?.(toggleTaskCheckbox(value, idx))}
-            />
-          </div>
-        )}
+        <div ref={editorWrapRef} className="flex min-h-0 flex-1 flex-col">
+          <CodeEditor
+            value={value}
+            onValueChange={(next) => onChange?.(next)}
+            language="plain"
+            label={path}
+            aria-label={`Markdown editor for ${path}`}
+            className="h-full max-h-none flex-1 resize-none rounded-none border-0 focus-within:ring-0"
+            style={{ height: undefined }}
+          />
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          <RenderedMarkdown
+            content={value}
+            interactiveCheckboxes
+            onToggleCheckbox={(idx) => onChange?.(toggleTaskCheckbox(value, idx))}
+          />
+        </div>
       </div>
     </div>
   );

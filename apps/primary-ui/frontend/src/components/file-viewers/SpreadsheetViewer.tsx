@@ -263,6 +263,7 @@ export function SpreadsheetViewer({
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Filter rows…"
             aria-label="Filter rows"
+            data-no-file-undo="true"
             className="w-36 bg-transparent text-xs outline-none sm:w-44"
           />
           {search && (

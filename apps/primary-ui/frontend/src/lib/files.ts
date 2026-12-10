@@ -213,9 +213,10 @@ export function supportedModesForKind(kind: FileKind): ModeSupport {
     case "docx":
     case "sqlite":
       return { interactive: true, split: false, view: true, raw: true, rawReadOnly: true };
+    case "md":
+      return { interactive: false, split: true, view: true, raw: true };
     case "csv":
     case "tsv":
-    case "md":
     case "docs":
       return { interactive: true, split: true, view: true, raw: true };
     case "text":
@@ -225,7 +226,10 @@ export function supportedModesForKind(kind: FileKind): ModeSupport {
 
 /** Default viewer mode when opening a file of `kind` with no explicit mode override. */
 export function defaultModeForKind(kind: FileKind): FileViewMode {
-  return supportedModesForKind(kind).interactive ? "interactive" : "raw";
+  const support = supportedModesForKind(kind);
+  if (support.interactive) return "interactive";
+  if (support.split) return "split";
+  return "raw";
 }
 
 /** Map a file path's extension to a CodeEditor syntax language. */

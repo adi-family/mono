@@ -567,6 +567,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Filter page…"
                   aria-label="Filter rows"
+                  data-no-file-undo="true"
                   className="w-32 bg-transparent text-xs outline-none sm:w-44"
                 />
                 {search && (

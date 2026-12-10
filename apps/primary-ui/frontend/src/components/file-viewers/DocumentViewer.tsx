@@ -39,18 +39,104 @@ const DOC_PROSE_CLASS =
   "[&_td]:border [&_td]:border-border [&_td]:px-3 [&_td]:py-1.5 " +
   "[&_a]:text-primary [&_a]:underline";
 
+function getSelectionOffsets(root: HTMLElement): { start: number; end: number } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
+    return null;
+  }
+  const preStart = document.createRange();
+  preStart.selectNodeContents(root);
+  preStart.setEnd(range.startContainer, range.startOffset);
+  const start = preStart.toString().length;
+
+  const preEnd = document.createRange();
+  preEnd.selectNodeContents(root);
+  preEnd.setEnd(range.endContainer, range.endOffset);
+  const end = preEnd.toString().length;
+
+  return { start, end };
+}
+
+function restoreSelectionOffsets(root: HTMLElement, start: number, end: number) {
+  const sel = window.getSelection();
+  if (!sel) return;
+
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes: Text[] = [];
+  let total = 0;
+  let current = walker.nextNode();
+  while (current) {
+    const textNode = current as Text;
+    nodes.push(textNode);
+    total += textNode.data.length;
+    current = walker.nextNode();
+  }
+
+  const range = document.createRange();
+  if (nodes.length === 0) {
+    const target = root.firstChild ?? root;
+    range.setStart(target, 0);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return;
+  }
+
+  const clampedStart = Math.max(0, Math.min(start, total));
+  const clampedEnd = Math.max(clampedStart, Math.min(end, total));
+
+  let remainingStart = clampedStart;
+  let startNode = nodes[nodes.length - 1];
+  let startOffset = startNode.data.length;
+  for (const node of nodes) {
+    if (remainingStart <= node.data.length) {
+      startNode = node;
+      startOffset = remainingStart;
+      break;
+    }
+    remainingStart -= node.data.length;
+  }
+
+  let remainingEnd = clampedEnd;
+  let endNode = nodes[nodes.length - 1];
+  let endOffset = endNode.data.length;
+  for (const node of nodes) {
+    if (remainingEnd <= node.data.length) {
+      endNode = node;
+      endOffset = remainingEnd;
+      break;
+    }
+    remainingEnd -= node.data.length;
+  }
+
+  range.setStart(startNode, startOffset);
+  range.setEnd(endNode, endOffset);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
 export function DocumentViewer({ html, resetKey, mode, onChange }: DocumentViewerProps) {
   const editorRef = useRef<HTMLDivElement>(null);
   const lastEmittedRef = useRef<string | null>(null);
 
-  // Sync external HTML into the contentEditable only on load/reload/mode switch, not while typing.
+  // Sync external HTML into the contentEditable on load/reload/undo/redo, preserving caret inside the doc.
   useEffect(() => {
     if (mode !== "interactive") return;
     const el = editorRef.current;
     if (!el) return;
     if (lastEmittedRef.current === html && el.innerHTML === html) return;
+    const wasFocused = document.activeElement === el || el.contains(document.activeElement);
+    const saved = wasFocused ? getSelectionOffsets(el) : null;
     el.innerHTML = html || "<p></p>";
     lastEmittedRef.current = el.innerHTML;
+    if (wasFocused) {
+      el.focus();
+      if (saved) {
+        restoreSelectionOffsets(el, saved.start, saved.end);
+      }
+    }
   }, [resetKey, mode, html]);
 
   function exec(command: string, value?: string) {
