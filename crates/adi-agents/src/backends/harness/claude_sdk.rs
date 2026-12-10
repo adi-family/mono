@@ -27,7 +27,7 @@ pub(crate) enum Continuation<'a> {
 
 pub(crate) fn argv(
     config: &HarnessClaudeSdkArguments,
-    message: &str,
+    message: Option<&str>,
     cont: &Continuation<'_>,
     mcp: Option<&str>,
     tools: &ToolScope,
@@ -41,6 +41,9 @@ pub(crate) fn argv(
         "stream-json".to_string(),
         "--verbose".to_string(),
     ]);
+    if message.is_none() {
+        argv.extend(["--input-format".to_string(), "stream-json".to_string()]);
+    }
     match cont {
         Continuation::First { session_id } => {
             push_option(&mut argv, "--session-id", Some(session_id));
@@ -76,11 +79,13 @@ pub(crate) fn argv(
         argv.extend(["--append-system-prompt".into(), prompt]);
     }
     push_mcp_config(&mut argv, mcp);
-    // `--tools` / `--allowed-tools` are variadic (`<tools...>`), so a bare positional prompt right
-    // after them would be swallowed as another tool. `--` ends option parsing, so the prompt is
-    // always taken as the prompt regardless of which flags precede it.
-    argv.push("--".to_string());
-    argv.push(run_message(message));
+    if let Some(message) = message {
+        // `--tools` / `--allowed-tools` are variadic (`<tools...>`), so a bare positional prompt
+        // right after them would be swallowed as another tool. `--` ends option parsing, so the
+        // prompt is always taken as the prompt regardless of which flags precede it.
+        argv.push("--".to_string());
+        argv.push(run_message(message));
+    }
     argv
 }
 
@@ -165,7 +170,7 @@ mod tests {
         assert_eq!(
             argv(
                 &config,
-                "plan the migration",
+                Some("plan the migration"),
                 &Continuation::First {
                     session_id: "sid-1"
                 },
@@ -204,7 +209,7 @@ mod tests {
     fn a_reply_resumes_the_session_instead_of_establishing_one() {
         let argv = argv(
             &HarnessClaudeSdkArguments::default(),
-            "and now write a test",
+            Some("and now write a test"),
             &Continuation::Resume {
                 session_id: "sid-1",
                 at: None,
@@ -236,7 +241,7 @@ mod tests {
     fn the_turn_after_a_rewind_resumes_at_the_kept_entry() {
         let argv = argv(
             &HarnessClaudeSdkArguments::default(),
-            "ask it differently",
+            Some("ask it differently"),
             &Continuation::Resume {
                 session_id: "sid-1",
                 at: Some("entry-7"),
@@ -262,7 +267,7 @@ mod tests {
         };
         let argv = argv(
             &config,
-            "",
+            Some(""),
             &Continuation::First {
                 session_id: "sid-1",
             },
@@ -286,7 +291,7 @@ mod tests {
         };
         let argv = argv(
             &config,
-            "",
+            Some(""),
             &Continuation::First {
                 session_id: "sid-1",
             },
@@ -307,7 +312,7 @@ mod tests {
     fn argv_defaults_to_a_bare_print_run_with_no_builtin_tools() {
         let argv = argv(
             &HarnessClaudeSdkArguments::default(),
-            "",
+            Some(""),
             &Continuation::First {
                 session_id: "sid-1",
             },
@@ -330,6 +335,37 @@ mod tests {
                 "mcp__adi",
                 "--",
                 "run",
+            ]
+        );
+    }
+
+    #[test]
+    fn argv_uses_stream_json_input_when_message_is_on_stdin() {
+        let argv = argv(
+            &HarnessClaudeSdkArguments::default(),
+            None,
+            &Continuation::First {
+                session_id: "sid-1",
+            },
+            None,
+            &scope_tools(None),
+        );
+        assert_eq!(
+            argv,
+            [
+                "claude",
+                "--print",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--session-id",
+                "sid-1",
+                "--tools",
+                "",
+                "--allowed-tools",
+                "mcp__adi",
             ]
         );
     }

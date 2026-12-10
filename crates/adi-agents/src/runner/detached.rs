@@ -95,6 +95,7 @@ impl DetachedRunner {
     ///
     /// `process:claude` has no such pair: it remains a one-shot `--print` run. The adi loop
     /// continues by replaying the transcript, addressed by agent + conversation id alone.
+    #[cfg(test)]
     fn argv(
         &self,
         spec: &RunSpec,
@@ -103,6 +104,18 @@ impl DetachedRunner {
         session_id: &str,
         codex_identity: Option<&CodexIdentity>,
     ) -> Result<Vec<String>> {
+        self.command(spec, session, message, session_id, codex_identity)
+            .map(|(argv, _)| argv)
+    }
+
+    fn command(
+        &self,
+        spec: &RunSpec,
+        session: &dyn Session,
+        message: &str,
+        session_id: &str,
+        codex_identity: Option<&CodexIdentity>,
+    ) -> Result<(Vec<String>, Option<Vec<u8>>)> {
         match &self.backend {
             Backend::ProcessClaude => {
                 let mut config = decode::<ProcessClaudeArguments>(&spec.arguments)?;
@@ -115,14 +128,15 @@ impl DetachedRunner {
                     ),
                 );
                 let tools = crate::backends::mcp::run_scope(spec, config.allowed_tools.as_deref());
+                let stdin = crate::backends::claude_stream_json_input(message, &spec.image_paths);
                 let mut argv = process::claude::argv(
                     &config,
-                    message,
+                    stdin.is_none().then_some(message),
                     Some(&crate::backends::mcp::config(spec, session)),
                     &tools,
                 );
                 apply_cli_prefix(&mut argv, spec.cli.as_ref());
-                Ok(argv)
+                Ok((argv, stdin))
             }
             Backend::ProcessCodex => {
                 let mut config = decode::<ProcessCodexArguments>(&spec.arguments)?;
@@ -223,15 +237,18 @@ impl DetachedRunner {
                 } else {
                     CodexContinuation::First
                 };
-                Ok(process::codex::argv_with_cli(
-                    &config,
-                    message,
-                    spec.cwd.to_str(),
-                    &cont,
-                    &spec.mcp_servers,
-                    Some(session),
-                    &spec.image_paths,
-                    spec.cli.as_ref(),
+                Ok((
+                    process::codex::argv_with_cli(
+                        &config,
+                        message,
+                        spec.cwd.to_str(),
+                        &cont,
+                        &spec.mcp_servers,
+                        Some(session),
+                        &spec.image_paths,
+                        spec.cli.as_ref(),
+                    ),
+                    None,
                 ))
             }
             Backend::ProcessAntigravity => {
@@ -244,14 +261,17 @@ impl DetachedRunner {
                 } else {
                     AntigravityContinuation::First
                 };
-                Ok(process::antigravity::argv_with_cli(
-                    &config,
-                    spec,
-                    session,
-                    system_prompt.as_deref(),
-                    message,
-                    &cont,
-                    spec.cli.as_ref(),
+                Ok((
+                    process::antigravity::argv_with_cli(
+                        &config,
+                        spec,
+                        session,
+                        system_prompt.as_deref(),
+                        message,
+                        &cont,
+                        spec.cli.as_ref(),
+                    ),
+                    None,
                 ))
             }
             Backend::HarnessClaudeSdk => {
@@ -274,20 +294,21 @@ impl DetachedRunner {
                     ClaudeContinuation::First { session_id }
                 };
                 let tools = crate::backends::mcp::run_scope(spec, config.allowed_tools.as_deref());
+                let stdin = crate::backends::claude_stream_json_input(message, &spec.image_paths);
                 let mut argv = harness::claude_sdk::argv(
                     &config,
-                    message,
+                    stdin.is_none().then_some(message),
                     &cont,
                     Some(&crate::backends::mcp::config(spec, session)),
                     &tools,
                 );
                 apply_cli_prefix(&mut argv, spec.cli.as_ref());
-                Ok(argv)
+                Ok((argv, stdin))
             }
             Backend::HarnessAdi => {
                 let config = decode::<HarnessAdiArguments>(&spec.arguments)?;
                 harness::adi_loop::validate(&config)?;
-                Ok(harness::adi_loop::argv(session.agent(), session.id()))
+                Ok((harness::adi_loop::argv(session.agent(), session.id()), None))
             }
             other => Err(Error::NotRunnable(other.to_string())),
         }
@@ -448,7 +469,8 @@ impl Runner for DetachedRunner {
             self.engine_session_id_with_identity(&state, session, spec, codex_identity.as_ref());
         // Build the command before spawning anything, so an unrunnable engine or a mistyped
         // argument fails with nothing started and nothing written.
-        let argv = self.argv(spec, session, message, &session_id, codex_identity.as_ref())?;
+        let (argv, stdin_bytes) =
+            self.command(spec, session, message, &session_id, codex_identity.as_ref())?;
 
         let log = session.log_path();
         let dir = log.parent().unwrap_or_else(|| Path::new("."));
@@ -462,7 +484,7 @@ impl Runner for DetachedRunner {
         let capture_codex_thread = matches!(self.backend, Backend::ProcessCodex);
         let capture_antigravity_conv = matches!(self.backend, Backend::ProcessAntigravity);
         let reaper_log = log.to_path_buf();
-        let child = detached::spawn_child(
+        let child = detached::spawn_child_with_stdin(
             dir,
             slot,
             log,
@@ -471,6 +493,7 @@ impl Runner for DetachedRunner {
             &argv,
             &self.run_env(spec),
             &spec.inherited_strip,
+            stdin_bytes,
             move |child| {
                 if let Some(writer) = writer {
                     let discovered_thread_id = capture_codex_thread
@@ -708,16 +731,18 @@ impl Runner for DetachedRunner {
         }
     }
 
-    /// `harness:adi` encodes image bytes in its request body, and `process:codex` hands local
-    /// image paths natively to `turn/start` (`localImage` items) so the model receives them inline
-    /// without burning a tool call. The remaining CLI engines take their message as plain text, so
-    /// they are told where the file is on disk instead.
+    /// `harness:adi` encodes image bytes in its request body, `process:codex` hands local image
+    /// paths natively to `turn/start` (`localImage` items), and the Claude print backends send
+    /// base64 image blocks over `--input-format stream-json` stdin — so all four deliver images
+    /// inline without needing a file-reading tool call. `process:antigravity` still takes its
+    /// message as plain text and is told where the file is on disk instead.
     fn image_delivery(&self) -> ImageDelivery {
         match self.backend {
-            Backend::HarnessAdi | Backend::ProcessCodex => ImageDelivery::Inline,
-            Backend::ProcessClaude | Backend::ProcessAntigravity | Backend::HarnessClaudeSdk => {
-                ImageDelivery::Path
-            }
+            Backend::HarnessAdi
+            | Backend::ProcessCodex
+            | Backend::ProcessClaude
+            | Backend::HarnessClaudeSdk => ImageDelivery::Inline,
+            Backend::ProcessAntigravity => ImageDelivery::Path,
             _ => ImageDelivery::None,
         }
     }
@@ -5401,6 +5426,57 @@ mod tests {
             runner.rewind(&legacy, 100),
             Err(Error::Unsupported(msg)) if msg.contains("no recorded turn ids")
         ));
+    }
+
+    #[test]
+    fn claude_passes_inline_images_over_stream_json_stdin() {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-claude-runner-img-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        std::fs::write(&png, b"\x89PNG").unwrap();
+
+        let mut run = spec(json!({}));
+        run.image_paths = vec![png];
+        let session = FakeSession::new("claude-inline-images");
+
+        for backend in [Backend::HarnessClaudeSdk, Backend::ProcessClaude] {
+            let runner = DetachedRunner::new(backend.clone());
+            assert_eq!(runner.image_delivery(), ImageDelivery::Inline);
+            let (argv, stdin) = runner
+                .command(&run, &session, "describe this", "sid-1", None)
+                .expect("command");
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["--input-format", "stream-json"]),
+                "{backend}: {argv:?}"
+            );
+            assert!(
+                argv.windows(3)
+                    .any(|w| w == ["--output-format", "stream-json", "--verbose"]),
+                "{backend}: {argv:?}"
+            );
+            assert!(!argv.iter().any(|a| a == "--"), "{backend}: {argv:?}");
+            let stdin = stdin.expect("inline image payload on stdin");
+            let parsed: Value = serde_json::from_slice(&stdin).expect("valid JSON");
+            assert_eq!(parsed["type"], "user");
+            assert_eq!(parsed["message"]["content"][0]["type"], "image");
+            assert_eq!(
+                parsed["message"]["content"][0]["source"]["media_type"],
+                "image/png"
+            );
+            assert_eq!(
+                parsed["message"]["content"][0]["source"]["data"],
+                "iVBORw=="
+            );
+            assert_eq!(parsed["message"]["content"][1]["type"], "text");
+            assert_eq!(parsed["message"]["content"][1]["text"], "describe this");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

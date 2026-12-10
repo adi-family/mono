@@ -9387,35 +9387,10 @@ mod tests {
             .expect("reply");
 
         let sessions = store.sessions();
-        // Path-delivery CLI engines are told to read each file; inline engines (Codex, adi) get
-        // the image natively in the turn payload and only receive a "saved on disk" note.
-        for backend in [Backend::HarnessClaudeSdk, Backend::ProcessClaude] {
-            let sent = for_engine(
-                runner_for(&backend).expect("a runner").as_ref(),
-                &sessions,
-                &[],
-                "what is wrong here?",
-                std::slice::from_ref(&image),
-            );
-            assert!(
-                sent.starts_with("what is wrong here?\n\n"),
-                "{backend}: {sent}"
-            );
-            assert!(
-                sent.contains("Read each of these files"),
-                "{backend}: {sent}"
-            );
-            assert!(
-                sent.contains(&sessions.attachment_path(&image).display().to_string()),
-                "{backend}: {sent}",
-            );
-            assert!(sent.contains("(screenshot.png)"), "{backend}: {sent}");
-            // A path that does not name the file as a picture is a path a reading tool decodes as
-            // text — the extension is the only thing telling it otherwise.
-            assert!(sent.contains(".png"), "{backend}: {sent}");
-        }
-        let codex_sent = for_engine(
-            runner_for(&Backend::ProcessCodex)
+        // Path-delivery CLI engines are told to read each file; inline engines (Claude, Codex,
+        // adi) get the image natively in the turn payload and only receive a "saved on disk" note.
+        let path_sent = for_engine(
+            runner_for(&Backend::ProcessAntigravity)
                 .expect("a runner")
                 .as_ref(),
             &sessions,
@@ -9424,13 +9399,53 @@ mod tests {
             std::slice::from_ref(&image),
         );
         assert!(
-            codex_sent.contains("also saved on this machine"),
-            "process:codex delivers images inline via localImage: {codex_sent}"
+            path_sent.starts_with("what is wrong here?\n\n"),
+            "process:antigravity: {path_sent}"
         );
         assert!(
-            codex_sent.contains(&sessions.attachment_path(&image).display().to_string()),
-            "{codex_sent}",
+            path_sent.contains("Read each of these files"),
+            "process:antigravity: {path_sent}"
         );
+        assert!(
+            path_sent.contains(&sessions.attachment_path(&image).display().to_string()),
+            "process:antigravity: {path_sent}",
+        );
+        assert!(
+            path_sent.contains("(screenshot.png)"),
+            "process:antigravity: {path_sent}"
+        );
+        // A path that does not name the file as a picture is a path a reading tool decodes as
+        // text — the extension is the only thing telling it otherwise.
+        assert!(
+            path_sent.contains(".png"),
+            "process:antigravity: {path_sent}"
+        );
+
+        for backend in [
+            Backend::HarnessClaudeSdk,
+            Backend::ProcessClaude,
+            Backend::ProcessCodex,
+        ] {
+            let inline_sent = for_engine(
+                runner_for(&backend).expect("a runner").as_ref(),
+                &sessions,
+                &[],
+                "what is wrong here?",
+                std::slice::from_ref(&image),
+            );
+            assert!(
+                inline_sent.contains("also saved on this machine"),
+                "{backend} delivers images inline: {inline_sent}"
+            );
+            assert!(
+                !inline_sent.contains("Read each of these files"),
+                "{backend}: {inline_sent}"
+            );
+            assert!(
+                inline_sent.contains(&sessions.attachment_path(&image).display().to_string()),
+                "{backend}: {inline_sent}",
+            );
+        }
 
         let turn = sessions
             .turns("printer", &conv)

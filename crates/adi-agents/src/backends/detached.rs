@@ -100,6 +100,7 @@ pub(crate) fn scrub_ambient(
 // it, where to run it, what to run, what to run it with, who it must not inherit from, and who to
 // tell when it ends. Bundling them into a struct would move the same list one line up and give
 // the caller a type to fill in.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_child(
     dir: &Path,
@@ -110,6 +111,33 @@ pub(crate) fn spawn_child(
     argv: &[String],
     run_env: &[(String, String)],
     inherited_strip: &[String],
+    on_exit: impl FnOnce(Spawned) + Send + 'static,
+) -> Result<Spawned> {
+    spawn_child_with_stdin(
+        dir,
+        run_id,
+        log,
+        base_dir,
+        run_path,
+        argv,
+        run_env,
+        inherited_strip,
+        None,
+        on_exit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_child_with_stdin(
+    dir: &Path,
+    run_id: &str,
+    log: &Path,
+    base_dir: &Path,
+    run_path: &str,
+    argv: &[String],
+    run_env: &[(String, String)],
+    inherited_strip: &[String],
+    stdin_bytes: Option<Vec<u8>>,
     on_exit: impl FnOnce(Spawned) + Send + 'static,
 ) -> Result<Spawned> {
     archive_previous_turn(dir, run_id, log);
@@ -131,7 +159,11 @@ pub(crate) fn spawn_child(
         .envs(&base)
         .envs(run_env.iter().map(|(k, v)| (k, v)))
         .env("PATH", run_path)
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(errlog));
     // Detach the run from the launcher's process group so a Ctrl-C / signal to the parent
@@ -142,6 +174,16 @@ pub(crate) fn spawn_child(
     let mut child = command
         .spawn()
         .map_err(|e| Error::Launch(format!("couldn't spawn {program}: {e}")))?;
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            // Write on a dedicated thread so a multi-megabyte inline image payload never deadlocks
+            // against the OS pipe buffer before the child starts reading; dropping `stdin` closes
+            // the write end and signals EOF.
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            });
+        }
+    }
     let pid = child.id();
     // Asked immediately, and of the child rather than the clock: this is the number that makes the
     // pid mean one process instead of one slot, and reading it here is the only moment it is
@@ -994,6 +1036,42 @@ mod tests {
         assert!(
             !contains_marker(&out, "parents-value"),
             "the parent's ambient value for that name is gone"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_child_with_stdin_delivers_payload_and_closes_eof() {
+        let dir = scratch_dir("stdin-payload");
+        let log = dir.join("run-1.log");
+        let payload = b"{\"type\":\"user\",\"text\":\"hello-from-stdin\"}\n".to_vec();
+        let argv = vec!["/bin/cat".to_string()];
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_child_with_stdin(
+            &dir,
+            "run-1",
+            &log,
+            &dir,
+            "/usr/bin:/bin",
+            &argv,
+            &[],
+            &[],
+            Some(payload),
+            move |_| {
+                let _ = tx.send(());
+            },
+        )
+        .expect("spawn");
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("cat should see EOF and exit");
+        let logged = std::fs::read_to_string(&log).expect("read log");
+        assert!(
+            logged.contains("hello-from-stdin"),
+            "expected piped stdin in log, got:\n{logged}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

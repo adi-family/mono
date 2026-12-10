@@ -573,6 +573,8 @@ What the leaf on disk was minted for, so we can tell whether it still fits the c
 struct LeafMeta {
     hosts: Vec<String>,
     issued_unix: i64,
+    #[serde(default = "default_leaf_params_version")]
+    params_version: u32,
 }
 ```
 

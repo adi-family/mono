@@ -193,6 +193,84 @@ fn is_exec(path: &std::path::Path) -> bool {
     }
 }
 
+/// Build a single NDJSON `user` message for `claude --print --input-format stream-json` carrying
+/// inline base64 image blocks followed by the turn's text.
+///
+/// Returns `None` when `image_paths` is empty or no readable image file can be encoded, so callers
+/// fall back to the normal positional CLI prompt.
+pub(crate) fn claude_stream_json_input(
+    message: &str,
+    image_paths: &[std::path::PathBuf],
+) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+
+    if image_paths.is_empty() {
+        return None;
+    }
+
+    let mut content: Vec<serde_json::Value> = Vec::with_capacity(image_paths.len() + 1);
+    for path in image_paths {
+        let Some(media_type) = image_media_type(path) else {
+            tracing::warn!(path = %path.display(), "skipping unsupported image extension for claude stream-json input");
+            continue;
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "couldn't read attached image for claude stream-json input");
+                continue;
+            }
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        content.push(serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": encoded,
+            },
+        }));
+    }
+
+    if content.is_empty() {
+        return None;
+    }
+
+    let text = message.trim();
+    if !text.is_empty() {
+        content.push(serde_json::json!({
+            "type": "text",
+            "text": text,
+        }));
+    }
+
+    let envelope = serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        },
+    });
+    let mut payload = serde_json::to_vec(&envelope).ok()?;
+    payload.push(b'\n');
+    Some(payload)
+}
+
+fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +367,48 @@ mod tests {
         )
         .expect("explicit default resolves");
         assert_eq!(resolved_default.program, custom_claude.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_stream_json_input_encodes_images_and_text_or_returns_none() {
+        assert!(claude_stream_json_input("hi", &[]).is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "adi-claude-img-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        let jpg = dir.join("photo.JPEG");
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&png, b"\x89PNG").unwrap();
+        std::fs::write(&jpg, b"\xff\xd8\xff").unwrap();
+        std::fs::write(&pdf, b"%PDF").unwrap();
+
+        let missing = dir.join("missing.png");
+        let bytes = claude_stream_json_input("what is in these?", &[png, missing, pdf, jpg])
+            .expect("stream-json payload");
+        assert!(bytes.ends_with(b"\n"), "must be newline-delimited JSON");
+
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["role"], "user");
+        let content = parsed["message"]["content"]
+            .as_array()
+            .expect("content array");
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["type"], "base64");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(content[0]["source"]["data"], "iVBORw==");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(content[1]["source"]["data"], "/9j/");
+        assert_eq!(content[2]["type"], "text");
+        assert_eq!(content[2]["text"], "what is in these?");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

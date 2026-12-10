@@ -8,7 +8,7 @@ use crate::backends::{push_mcp_config, push_option, push_tool_scope};
 
 pub(crate) fn argv(
     config: &ProcessClaudeArguments,
-    message: &str,
+    message: Option<&str>,
     mcp: Option<&str>,
     tools: &ToolScope,
 ) -> Vec<String> {
@@ -25,12 +25,17 @@ pub(crate) fn argv(
         config.effort.map(ClaudeEffort::as_str),
     );
     // Default to a streamed event log so a run's progress (tool calls, thinking, metrics) is
-    // captured and can be shown as a feed; an explicit format is respected. `stream-json` needs
-    // `--verbose` in print mode.
-    match config
-        .output_format
-        .unwrap_or(ClaudeOutputFormat::StreamJson)
-    {
+    // captured and can be shown as a feed; an explicit format is respected unless stdin carries
+    // `stream-json` (for inline images), which the CLI requires to pair with
+    // `--output-format stream-json --verbose`.
+    let output_format = if message.is_none() {
+        ClaudeOutputFormat::StreamJson
+    } else {
+        config
+            .output_format
+            .unwrap_or(ClaudeOutputFormat::StreamJson)
+    };
+    match output_format {
         ClaudeOutputFormat::StreamJson => {
             argv.extend([
                 "--output-format".to_string(),
@@ -39,6 +44,9 @@ pub(crate) fn argv(
             ]);
         }
         other => push_option(&mut argv, "--output-format", Some(other.as_str())),
+    }
+    if message.is_none() {
+        argv.extend(["--input-format".to_string(), "stream-json".to_string()]);
     }
     push_tool_scope(&mut argv, tools);
     if let Some(value) = config.max_budget_usd {
@@ -64,10 +72,12 @@ pub(crate) fn argv(
         argv.extend(["--append-system-prompt".into(), prompts.join("\n\n")]);
     }
     push_mcp_config(&mut argv, mcp);
-    // `--tools` / `--allowed-tools` are variadic, so end option parsing with `--` before the
-    // positional prompt or it could be swallowed as another tool value.
-    argv.push("--".to_string());
-    argv.push(run_message(message));
+    if let Some(message) = message {
+        // `--tools` / `--allowed-tools` are variadic, so end option parsing with `--` before the
+        // positional prompt or it could be swallowed as another tool value.
+        argv.push("--".to_string());
+        argv.push(run_message(message));
+    }
     argv
 }
 
@@ -104,7 +114,7 @@ mod tests {
         assert_eq!(
             argv(
                 &manifest.arguments,
-                "prepare the release",
+                Some("prepare the release"),
                 None,
                 &scope_tools(manifest.arguments.allowed_tools.as_deref()),
             ),
@@ -137,7 +147,7 @@ mod tests {
     fn argv_defaults_to_stream_json_so_a_run_emits_progress() {
         let argv = argv(
             &ProcessClaudeArguments::default(),
-            "go",
+            Some("go"),
             None,
             &scope_tools(None),
         );
@@ -153,5 +163,23 @@ mod tests {
                 .as_slice()
             )
         );
+    }
+
+    #[test]
+    fn argv_uses_stream_json_input_and_forces_stream_json_output_when_message_is_on_stdin() {
+        let config = ProcessClaudeArguments {
+            output_format: Some(ClaudeOutputFormat::Json),
+            ..ProcessClaudeArguments::default()
+        };
+        let argv = argv(&config, None, None, &scope_tools(None));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--output-format", "stream-json", "--verbose"])
+        );
+        assert!(!argv.iter().any(|a| a == "--"));
     }
 }
