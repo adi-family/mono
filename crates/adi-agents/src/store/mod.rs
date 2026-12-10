@@ -50,7 +50,7 @@ use crate::progress::TurnContent;
 
 pub use attachments::{
     Attachment, MAX_BYTES as MAX_ATTACHMENT_BYTES, MAX_FILE_BYTES as MAX_ATTACHED_FILE_BYTES,
-    MEDIA_TYPES, is_image, max_bytes as max_attachment_bytes,
+    MEDIA_TYPES, image_media_type, is_image, max_bytes as max_attachment_bytes,
 };
 pub use db::now_ms;
 pub(crate) use dispatch::DispatchRow;

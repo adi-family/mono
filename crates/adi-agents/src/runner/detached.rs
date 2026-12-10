@@ -128,7 +128,7 @@ impl DetachedRunner {
                     ),
                 );
                 let tools = crate::backends::mcp::run_scope(spec, config.allowed_tools.as_deref());
-                let stdin = crate::backends::claude_stream_json_input(message, &spec.image_paths);
+                let stdin = crate::backends::claude_stream_json_input(message, &spec.image_paths)?;
                 let mut argv = process::claude::argv(
                     &config,
                     stdin.is_none().then_some(message),
@@ -294,7 +294,7 @@ impl DetachedRunner {
                     ClaudeContinuation::First { session_id }
                 };
                 let tools = crate::backends::mcp::run_scope(spec, config.allowed_tools.as_deref());
-                let stdin = crate::backends::claude_stream_json_input(message, &spec.image_paths);
+                let stdin = crate::backends::claude_stream_json_input(message, &spec.image_paths)?;
                 let mut argv = harness::claude_sdk::argv(
                     &config,
                     stdin.is_none().then_some(message),

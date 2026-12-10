@@ -196,44 +196,44 @@ fn is_exec(path: &std::path::Path) -> bool {
 /// Build a single NDJSON `user` message for `claude --print --input-format stream-json` carrying
 /// inline base64 image blocks followed by the turn's text.
 ///
-/// Returns `None` when `image_paths` is empty or no readable image file can be encoded, so callers
-/// fall back to the normal positional CLI prompt.
+/// `Ok(None)` only when there are no images, so the caller passes the prompt positionally.
+///
+/// # Errors
+/// [`Error::Launch`](crate::error::Error::Launch) when an attached image cannot be read or is not one of the four types a
+/// request body carries. Never skipped: the message already tells the model the images are "above",
+/// so a turn sent without one would point it at a picture that is not there.
 pub(crate) fn claude_stream_json_input(
     message: &str,
     image_paths: &[std::path::PathBuf],
-) -> Option<Vec<u8>> {
+) -> crate::error::Result<Option<Vec<u8>>> {
     use base64::Engine as _;
 
     if image_paths.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut content: Vec<serde_json::Value> = Vec::with_capacity(image_paths.len() + 1);
     for path in image_paths {
-        let Some(media_type) = image_media_type(path) else {
-            tracing::warn!(path = %path.display(), "skipping unsupported image extension for claude stream-json input");
-            continue;
-        };
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::warn!(path = %path.display(), error = %err, "couldn't read attached image for claude stream-json input");
-                continue;
-            }
-        };
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let media_type = crate::store::image_media_type(path).ok_or_else(|| {
+            crate::error::Error::Launch(format!(
+                "attached image {} is not a png, jpeg, webp or gif",
+                path.display()
+            ))
+        })?;
+        let bytes = std::fs::read(path).map_err(|e| {
+            crate::error::Error::Launch(format!(
+                "couldn't read attached image {}: {e}",
+                path.display()
+            ))
+        })?;
         content.push(serde_json::json!({
             "type": "image",
             "source": {
                 "type": "base64",
                 "media_type": media_type,
-                "data": encoded,
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
             },
         }));
-    }
-
-    if content.is_empty() {
-        return None;
     }
 
     let text = message.trim();
@@ -251,24 +251,11 @@ pub(crate) fn claude_stream_json_input(
             "content": content,
         },
     });
-    let mut payload = serde_json::to_vec(&envelope).ok()?;
+    let mut payload = serde_json::to_vec(&envelope).map_err(|e| {
+        crate::error::Error::Launch(format!("couldn't encode the turn for claude: {e}"))
+    })?;
     payload.push(b'\n');
-    Some(payload)
-}
-
-fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg" | "jpeg") => Some("image/jpeg"),
-        Some("webp") => Some("image/webp"),
-        Some("gif") => Some("image/gif"),
-        _ => None,
-    }
+    Ok(Some(payload))
 }
 
 #[cfg(test)]
@@ -372,8 +359,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_stream_json_input_encodes_images_and_text_or_returns_none() {
-        assert!(claude_stream_json_input("hi", &[]).is_none());
+    fn claude_stream_json_input_encodes_images_and_text() {
+        assert!(claude_stream_json_input("hi", &[]).unwrap().is_none());
 
         let dir = std::env::temp_dir().join(format!(
             "adi-claude-img-{}-{}",
@@ -383,13 +370,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("shot.png");
         let jpg = dir.join("photo.JPEG");
-        let pdf = dir.join("doc.pdf");
         std::fs::write(&png, b"\x89PNG").unwrap();
         std::fs::write(&jpg, b"\xff\xd8\xff").unwrap();
-        std::fs::write(&pdf, b"%PDF").unwrap();
 
-        let missing = dir.join("missing.png");
-        let bytes = claude_stream_json_input("what is in these?", &[png, missing, pdf, jpg])
+        let bytes = claude_stream_json_input("what is in these?", &[png, jpg])
+            .expect("readable images")
             .expect("stream-json payload");
         assert!(bytes.ends_with(b"\n"), "must be newline-delimited JSON");
 
@@ -409,6 +394,27 @@ mod tests {
         assert_eq!(content[1]["source"]["data"], "/9j/");
         assert_eq!(content[2]["type"], "text");
         assert_eq!(content[2]["text"], "what is in these?");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The message already says the images are "above"; sending the turn without one would point
+    /// the model at a picture that never arrived.
+    #[test]
+    fn claude_stream_json_input_refuses_an_image_it_cannot_send() {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-claude-img-bad-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&png, b"\x89PNG").unwrap();
+        std::fs::write(&pdf, b"%PDF").unwrap();
+
+        assert!(claude_stream_json_input("hi", &[png.clone(), dir.join("missing.png")]).is_err());
+        assert!(claude_stream_json_input("hi", &[png, pdf]).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

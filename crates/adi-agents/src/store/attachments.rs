@@ -87,6 +87,16 @@ const TYPES: [(&str, &str); 4] = [
 /// The image types a message may carry — the wire names, for error messages and validation.
 pub const MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
+/// The media type of a stored image, read back from the extension [`extension`] gave it — the
+/// inverse of [`TYPES`], plus `jpeg` for a path that did not come from this store. `None` for
+/// anything that is not one of the four.
+#[must_use]
+pub fn image_media_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let ext = if ext == "jpeg" { "jpg" } else { ext.as_str() };
+    TYPES.iter().find(|(_, e)| *e == ext).map(|(mime, _)| *mime)
+}
+
 const DIR: &str = "attachments";
 
 /// One attached image, as a message carries it.
