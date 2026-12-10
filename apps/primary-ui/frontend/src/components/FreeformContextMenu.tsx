@@ -476,7 +476,7 @@ export function FreeformContextMenu({
           }}
         >
           <div className="flex items-center gap-2.5">
-            <span className="bg-muted border-border/60 flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border">
+            <span className="icon-glass icon-glass-sm bg-muted border-border/60 flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border">
               {shortcutPreviewUrl && !previewFailed ? (
                 <img
                   src={shortcutPreviewUrl}

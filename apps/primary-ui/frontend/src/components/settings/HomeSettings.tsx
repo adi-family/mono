@@ -92,7 +92,7 @@ function SmallItemIcon({ app, folder }: { app?: HomeApp; folder?: HomeFolder }) 
   const [stage, setStage] = useState<0 | 1 | 2>(0);
   if (folder) {
     return (
-      <span className="bg-muted border-border/60 flex size-8 shrink-0 items-center justify-center rounded-lg border">
+      <span className="icon-glass icon-glass-sm bg-muted border-border/60 flex size-8 shrink-0 items-center justify-center rounded-lg border">
         <Folder className="text-muted-foreground size-4" aria-hidden="true" />
       </span>
     );
@@ -101,7 +101,7 @@ function SmallItemIcon({ app, folder }: { app?: HomeApp; folder?: HomeFolder }) 
   const Icon = app.icon;
   const activeUrl = stage === 0 ? app.iconUrl : stage === 1 ? (app.fallbackIconUrl ?? null) : null;
   return (
-    <span className="bg-muted flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg">
+    <span className="icon-glass icon-glass-sm bg-muted flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg">
       {activeUrl ? (
         <img
           src={activeUrl}
@@ -743,7 +743,7 @@ export function HomeSettings() {
             }}
           >
             <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-              <div className="bg-muted/60 border-border/80 flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl border">
+              <div className="icon-glass bg-muted/60 border-border/80 flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl border">
                 {shortcutPreviewUrl && !shortcutPreviewFailed ? (
                   <img
                     src={shortcutPreviewUrl}

@@ -165,9 +165,18 @@
 .chat-markdown :where(th, td) {
   border: 1px solid color-mix(in oklab, currentColor 20%, transparent);
   padding: 0.45rem 0.65rem;
-  white-space: nowrap;
+  vertical-align: top;
 }
-.chat-markdown th { font-weight: 600; background: color-mix(in oklab, currentColor 5%, transparent); }
+.chat-markdown th {
+  font-weight: 600;
+  white-space: nowrap;
+  background: color-mix(in oklab, currentColor 5%, transparent);
+}
+.chat-markdown td {
+  white-space: normal;
+  overflow-wrap: break-word;
+  max-width: 28rem;
+}
 .chat-markdown hr { border-top: 1px solid color-mix(in oklab, currentColor 20%, transparent); }
 .chat-markdown img { display: block; max-width: 100%; height: auto; border-radius: 0.375rem; }
 .chat-markdown .footnotes { margin-top: 1rem; font-size: 0.85em; }
@@ -333,5 +342,304 @@
 
   [data-mobile-screen="conversation"] [data-slot="chat-composer"] {
     margin-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+/* Subtle 3D glass lens sitting above app, folder, and software icon tiles. */
+.icon-glass {
+  position: relative;
+  isolation: isolate;
+  box-shadow:
+    0 1px 1px rgb(0 0 0 / 0.06),
+    0 2px 6px -1px rgb(0 0 0 / 0.1),
+    0 5px 10px -6px rgb(0 0 0 / 0.1);
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.icon-glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      110% 56% at 50% -22%,
+      rgb(255 255 255 / 0.28) 0%,
+      rgb(255 255 255 / 0.09) 42%,
+      rgb(255 255 255 / 0) 58%
+    ),
+    radial-gradient(
+      80% 36% at 50% 108%,
+      rgb(255 255 255 / 0.1) 0%,
+      rgb(255 255 255 / 0) 68%
+    ),
+    linear-gradient(
+      155deg,
+      rgb(255 255 255 / 0.11) 0%,
+      rgb(255 255 255 / 0.02) 34%,
+      rgb(255 255 255 / 0) 56%,
+      rgb(0 0 0 / 0.035) 100%
+    );
+  box-shadow:
+    inset 0 1px 0.5px rgb(255 255 255 / 0.46),
+    inset 0 1.5px 2.5px rgb(255 255 255 / 0.12),
+    inset 0 -1px 1.5px rgb(0 0 0 / 0.09),
+    inset 0 0 0 0.75px rgb(255 255 255 / 0.2);
+  transition: opacity 160ms ease;
+}
+
+.dark .icon-glass {
+  box-shadow:
+    0 1px 1px rgb(0 0 0 / 0.26),
+    0 3px 7px -2px rgb(0 0 0 / 0.34),
+    0 6px 12px -6px rgb(0 0 0 / 0.28);
+}
+
+.dark .icon-glass::after {
+  background:
+    radial-gradient(
+      110% 56% at 50% -22%,
+      rgb(255 255 255 / 0.16) 0%,
+      rgb(255 255 255 / 0.05) 42%,
+      rgb(255 255 255 / 0) 58%
+    ),
+    radial-gradient(
+      80% 36% at 50% 108%,
+      rgb(255 255 255 / 0.06) 0%,
+      rgb(255 255 255 / 0) 68%
+    ),
+    linear-gradient(
+      155deg,
+      rgb(255 255 255 / 0.08) 0%,
+      rgb(255 255 255 / 0.01) 34%,
+      rgb(255 255 255 / 0) 56%,
+      rgb(0 0 0 / 0.11) 100%
+    );
+  box-shadow:
+    inset 0 1px 0.5px rgb(255 255 255 / 0.24),
+    inset 0 1.5px 2.5px rgb(255 255 255 / 0.06),
+    inset 0 -1px 1.5px rgb(0 0 0 / 0.24),
+    inset 0 0 0 0.75px rgb(255 255 255 / 0.1);
+}
+
+.group:hover .icon-glass:not(.icon-glass-sm),
+.group:focus-visible .icon-glass:not(.icon-glass-sm) {
+  transform: translateY(-1px);
+  box-shadow:
+    0 1.5px 2px rgb(0 0 0 / 0.07),
+    0 4px 9px -2px rgb(0 0 0 / 0.13),
+    0 8px 14px -7px rgb(0 0 0 / 0.13);
+}
+
+.dark .group:hover .icon-glass:not(.icon-glass-sm),
+.dark .group:focus-visible .icon-glass:not(.icon-glass-sm) {
+  box-shadow:
+    0 1.5px 2px rgb(0 0 0 / 0.32),
+    0 5px 10px -2px rgb(0 0 0 / 0.42),
+    0 8px 16px -7px rgb(0 0 0 / 0.34);
+}
+
+.icon-glass-sm {
+  box-shadow:
+    0 1px 1px rgb(0 0 0 / 0.05),
+    0 1.5px 3.5px -1px rgb(0 0 0 / 0.08);
+}
+
+.dark .icon-glass-sm {
+  box-shadow:
+    0 1px 1px rgb(0 0 0 / 0.24),
+    0 1.5px 4px -1px rgb(0 0 0 / 0.3);
+}
+
+.icon-glass-sm::after {
+  box-shadow:
+    inset 0 0.75px 0.5px rgb(255 255 255 / 0.4),
+    inset 0 -0.75px 1px rgb(0 0 0 / 0.08),
+    inset 0 0 0 0.5px rgb(255 255 255 / 0.18);
+}
+
+.dark .icon-glass-sm::after {
+  box-shadow:
+    inset 0 0.75px 0.5px rgb(255 255 255 / 0.2),
+    inset 0 -0.75px 1px rgb(0 0 0 / 0.2),
+    inset 0 0 0 0.5px rgb(255 255 255 / 0.09);
+}
+
+/* Matching subtle 3D glass sheen for buttons, dock actions, and sidebar/topbar controls. */
+@layer components {
+  :is(
+      [data-slot="button"],
+      button.inline-flex.cursor-pointer,
+      [data-slot="home-floating-dock"] :is(button, a),
+      [data-slot="app-topbar"] :is(button, a)
+    ):not(.underline-offset-4):not([data-slot="workspace-expand"]) {
+    position: relative;
+    isolation: isolate;
+    cursor: pointer;
+    box-shadow:
+      0 1px 1px rgb(0 0 0 / 0.06),
+      0 1.5px 3px -1px rgb(0 0 0 / 0.09);
+  }
+
+  .dark
+    :is(
+      [data-slot="button"],
+      button.inline-flex.cursor-pointer,
+      [data-slot="home-floating-dock"] :is(button, a),
+      [data-slot="app-topbar"] :is(button, a)
+    ):not(.underline-offset-4):not([data-slot="workspace-expand"]) {
+    box-shadow:
+      0 1px 1px rgb(0 0 0 / 0.24),
+      0 1.5px 4px -1px rgb(0 0 0 / 0.3);
+  }
+
+  :is(
+      [data-slot="button"],
+      button.inline-flex.cursor-pointer,
+      [data-slot="home-floating-dock"] :is(button, a),
+      [data-slot="app-topbar"] :is(button, a)
+    ):not(.underline-offset-4):not([data-slot="workspace-expand"])::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: inherit;
+    pointer-events: none;
+    background:
+      radial-gradient(
+        115% 60% at 50% -26%,
+        rgb(255 255 255 / 0.24) 0%,
+        rgb(255 255 255 / 0.07) 44%,
+        rgb(255 255 255 / 0) 60%
+      ),
+      linear-gradient(
+        180deg,
+        rgb(255 255 255 / 0.1) 0%,
+        rgb(255 255 255 / 0) 52%,
+        rgb(0 0 0 / 0.04) 100%
+      );
+    box-shadow:
+      inset 0 1px 0.5px rgb(255 255 255 / 0.4),
+      inset 0 -1px 1px rgb(0 0 0 / 0.08),
+      inset 0 0 0 0.5px rgb(255 255 255 / 0.18);
+    transition: opacity 150ms ease;
+  }
+
+  .dark
+    :is(
+      [data-slot="button"],
+      button.inline-flex.cursor-pointer,
+      [data-slot="home-floating-dock"] :is(button, a),
+      [data-slot="app-topbar"] :is(button, a)
+    ):not(.underline-offset-4):not([data-slot="workspace-expand"])::after {
+    background:
+      radial-gradient(
+        115% 60% at 50% -26%,
+        rgb(255 255 255 / 0.15) 0%,
+        rgb(255 255 255 / 0.04) 44%,
+        rgb(255 255 255 / 0) 60%
+      ),
+      linear-gradient(
+        180deg,
+        rgb(255 255 255 / 0.07) 0%,
+        rgb(255 255 255 / 0) 52%,
+        rgb(0 0 0 / 0.1) 100%
+      );
+    box-shadow:
+      inset 0 1px 0.5px rgb(255 255 255 / 0.22),
+      inset 0 -1px 1px rgb(0 0 0 / 0.22),
+      inset 0 0 0 0.5px rgb(255 255 255 / 0.1);
+  }
+
+  /* Desktop global sidebar rail buttons get the same subtle 3D glass tile at rest. */
+  @media (min-width: 768px) {
+    [data-slot="global-navigation"] :is(a, button) {
+      position: relative;
+      isolation: isolate;
+      cursor: pointer;
+      box-shadow:
+        0 1px 1px rgb(0 0 0 / 0.05),
+        0 1.5px 3px -1px rgb(0 0 0 / 0.08);
+    }
+
+    .dark [data-slot="global-navigation"] :is(a, button) {
+      box-shadow:
+        0 1px 1px rgb(0 0 0 / 0.24),
+        0 1.5px 4px -1px rgb(0 0 0 / 0.28);
+    }
+
+    [data-slot="global-navigation"] :is(a, button)::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: 1;
+      border-radius: inherit;
+      pointer-events: none;
+      background:
+        radial-gradient(
+          115% 60% at 50% -26%,
+          rgb(255 255 255 / 0.26) 0%,
+          rgb(255 255 255 / 0.08) 44%,
+          rgb(255 255 255 / 0) 60%
+        ),
+        linear-gradient(
+          180deg,
+          rgb(255 255 255 / 0.1) 0%,
+          rgb(255 255 255 / 0) 52%,
+          rgb(0 0 0 / 0.035) 100%
+        );
+      box-shadow:
+        inset 0 1px 0.5px rgb(255 255 255 / 0.42),
+        inset 0 -1px 1px rgb(0 0 0 / 0.08),
+        inset 0 0 0 0.5px rgb(255 255 255 / 0.2);
+      transition: opacity 150ms ease;
+    }
+
+    .dark [data-slot="global-navigation"] :is(a, button)::after {
+      background:
+        radial-gradient(
+          115% 60% at 50% -26%,
+          rgb(255 255 255 / 0.14) 0%,
+          rgb(255 255 255 / 0.04) 44%,
+          rgb(255 255 255 / 0) 60%
+        ),
+        linear-gradient(
+          180deg,
+          rgb(255 255 255 / 0.06) 0%,
+          rgb(255 255 255 / 0) 52%,
+          rgb(0 0 0 / 0.1) 100%
+        );
+      box-shadow:
+        inset 0 1px 0.5px rgb(255 255 255 / 0.22),
+        inset 0 -1px 1px rgb(0 0 0 / 0.22),
+        inset 0 0 0 0.5px rgb(255 255 255 / 0.1);
+    }
+
+    [data-slot="global-navigation"] :is(a, button):active::after {
+      opacity: 0.65;
+    }
+  }
+
+  /* Ensure all nav/dock/topbar/button controls show a pointer cursor when enabled. */
+  [data-slot="global-navigation"] :is(a, button) {
+    cursor: pointer;
+  }
+
+  :is([data-slot="button"], button):disabled {
+    cursor: default;
+  }
+
+  /* Subtle press-in feedback when clicking a glass button. */
+  :is(
+      [data-slot="button"],
+      button.inline-flex.cursor-pointer,
+      [data-slot="home-floating-dock"] :is(button, a),
+      [data-slot="app-topbar"] :is(button, a)
+    ):not(.underline-offset-4):not([data-slot="workspace-expand"]):active:not(:disabled)::after {
+    opacity: 0.65;
   }
 }

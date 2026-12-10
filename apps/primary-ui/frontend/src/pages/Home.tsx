@@ -201,15 +201,15 @@ function AppTile({
       )}
       <span
         className={cn(
-          "bg-muted relative flex size-14 shrink-0 items-center justify-center rounded-2xl transition-transform",
-          overBackground && "bg-background/85 shadow-sm backdrop-blur-xs",
+          "icon-glass bg-muted relative flex size-14 shrink-0 items-center justify-center rounded-2xl transition-transform",
+          overBackground && "bg-background/85 backdrop-blur-xs",
           folderMergeTarget && "ring-ring/60 scale-95 ring-2 ring-offset-2 ring-offset-background",
         )}
       >
         <AppTileIcon name={name} icon={icon} iconUrl={iconUrl} fallbackIconUrl={fallbackIconUrl} />
         {href && (
           <ArrowUpRight
-            className="text-muted-foreground absolute -top-1 -right-1 size-3.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+            className="text-muted-foreground absolute -top-1 -right-1 z-10 size-3.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
             aria-hidden="true"
           />
         )}
@@ -314,8 +314,8 @@ function FolderTile({
       >
         <span
           className={cn(
-            "bg-muted/80 border-border/60 relative flex size-14 shrink-0 items-center justify-center rounded-2xl border p-1.5",
-            overBackground && "bg-background/85 shadow-sm backdrop-blur-xs",
+            "icon-glass bg-muted/80 border-border/60 relative flex size-14 shrink-0 items-center justify-center rounded-2xl border p-1.5",
+            overBackground && "bg-background/85 backdrop-blur-xs",
           )}
         >
           {previewApps.length > 0 ? (
@@ -323,7 +323,7 @@ function FolderTile({
               {previewApps.map((app) => (
                 <span
                   key={app.key}
-                  className="bg-background/90 flex items-center justify-center overflow-hidden rounded-md"
+                  className="icon-glass icon-glass-sm bg-background/90 flex items-center justify-center overflow-hidden rounded-md"
                 >
                   <AppTileIcon
                     name={app.name}
