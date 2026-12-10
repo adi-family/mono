@@ -16,14 +16,16 @@ struct PanelWindow: View {
     static let childSceneID = "panel-child"
 
     @StateObject private var panel: WebPanel
+    private let preferTab: Bool
 
     /// `.key` while this window has the keyboard, `.active`/`.inactive` otherwise — the one thing
     /// the menu bar has to know that the window does not tell it by existing.
     @Environment(\.controlActiveState) private var active
     @Environment(\.openWindow) private var openWindow
 
-    init(home: URL) {
+    init(home: URL, preferTab: Bool = false) {
         _panel = StateObject(wrappedValue: WebPanel(home: home))
+        self.preferTab = preferTab
     }
 
     var body: some View {
@@ -41,7 +43,7 @@ struct PanelWindow: View {
         .navigationTitle(panel.label)
         .frame(minWidth: 720, minHeight: 480)
         .background(ADI.bg)
-        .background(WindowChrome())
+        .background(WindowChrome(preferTab: preferTab))
         .preferredColorScheme(.dark)
         // What ⌘R, ⌘W, ⌘F, zoom, etc. act on, and when (`PanelCommands`). The window tells the
         // menu bar it is here rather than the menu bar going looking: `controlActiveState` is
@@ -292,38 +294,73 @@ private struct BarButton: View {
 /// * **The background colour** holds once set — it was never the problem, though it looked like it
 ///   while the transparency underneath kept flipping back.
 private struct WindowChrome: NSViewRepresentable {
-    final class Coordinator {
-        var observer: NSObjectProtocol?
-    }
+    static let tabbingIdentifier = "family.adi.panel"
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    let preferTab: Bool
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        // On the next turn of the loop: a view has no window at the moment it is made.
-        DispatchQueue.main.async {
-            guard let window = view.window else { return }
-            Self.apply(to: window)
-            // And on every window update from then on, because SwiftUI re-asserts the window's
-            // configuration long after the view is built — a bounded timer loses that race, and
-            // `updateNSView` alone stops running once the page settles.
-            context.coordinator.observer = NotificationCenter.default.addObserver(
+    final class ObserverView: NSView {
+        var preferTab = false
+        private var observer: NSObjectProtocol?
+        private var attachedWindowID: ObjectIdentifier?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+                self.observer = nil
+            }
+            guard let window else { return }
+            WindowChrome.apply(to: window)
+            observer = NotificationCenter.default.addObserver(
                 forName: NSWindow.didUpdateNotification, object: window, queue: .main
             ) { note in
-                Self.apply(to: note.object as? NSWindow)
+                WindowChrome.apply(to: note.object as? NSWindow)
+            }
+            let id = ObjectIdentifier(window)
+            if preferTab, attachedWindowID != id {
+                attachedWindowID = id
+                DispatchQueue.main.async { [weak window] in
+                    guard let window else { return }
+                    WindowChrome.apply(to: window)
+                    WindowChrome.attachToTabGroupIfNeeded(window)
+                }
             }
         }
+
+        deinit {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.preferTab = preferTab
         return view
     }
 
-    func updateNSView(_ view: NSView, context: Context) {
-        DispatchQueue.main.async { Self.apply(to: view.window) }
+    func updateNSView(_ view: ObserverView, context: Context) {
+        view.preferTab = preferTab
+        if let window = view.window {
+            Self.apply(to: window)
+        }
     }
 
-    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
-        if let observer = coordinator.observer {
-            NotificationCenter.default.removeObserver(observer)
+    /// Merge a newly opened child panel window into the frontmost existing panel window as a
+    /// native macOS tab, so opening a file link from chat lands in a tab rather than a floating
+    /// window (while still allowing the user to tear any tab out into its own window).
+    private static func attachToTabGroupIfNeeded(_ window: NSWindow) {
+        if (window.tabGroup?.windows.count ?? 0) > 1 { return }
+        guard let host = NSApp.orderedWindows.first(where: {
+            $0 !== window && $0.isVisible && $0.tabbingIdentifier == Self.tabbingIdentifier
+        }) else {
+            return
         }
+        Self.apply(to: host)
+        host.addTabbedWindow(window, ordered: .above)
+        host.tabGroup?.selectedWindow = window
+        window.makeKeyAndOrderFront(nil)
     }
 
     /// Only what has drifted, because this runs on every window update and assigning either one
@@ -340,6 +377,12 @@ private struct WindowChrome: NSViewRepresentable {
         // Belongs to `.hiddenTitleBar`; asserted anyway so the intent is stated where the colour is.
         if !window.titlebarAppearsTransparent {
             window.titlebarAppearsTransparent = true
+        }
+        if window.tabbingMode != .preferred {
+            window.tabbingMode = .preferred
+        }
+        if window.tabbingIdentifier != Self.tabbingIdentifier {
+            window.tabbingIdentifier = Self.tabbingIdentifier
         }
         let surface = NSColor(ADI.bgSide)
         if window.backgroundColor != surface {

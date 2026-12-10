@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// A standard single-window macOS app: a small dark panel that controls the local ADI services
@@ -6,6 +7,10 @@ import SwiftUI
 @main
 struct ADIApp: App {
     @StateObject private var model = AppModel()
+
+    init() {
+        NSWindow.allowsAutomaticWindowTabbing = true
+    }
 
     var body: some Scene {
         Window("ADI", id: "main") {
@@ -46,7 +51,7 @@ struct ADIApp: App {
         // `app.<domain>` link such as `/files?path=…`). Shares `WKWebsiteDataStore.default()` with
         // the primary panel window so theme, sidebar width, and machine selection carry across.
         WindowGroup("Control panel", id: PanelWindow.childSceneID, for: URL.self) { $url in
-            PanelWindow(home: url ?? Core.panelURL)
+            PanelWindow(home: url ?? Core.panelURL, preferTab: true)
         }
         .defaultSize(width: 1180, height: 800)
         .windowStyle(.hiddenTitleBar)

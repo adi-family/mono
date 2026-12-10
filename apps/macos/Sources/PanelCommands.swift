@@ -75,6 +75,10 @@ final class FrontPanel: ObservableObject {
         NSApp.keyWindow?.performClose(nil)
     }
 
+    func openNewTab() {
+        active?.onOpenWindow?(Core.panelURL)
+    }
+
     func openInDefaultBrowser() { active?.openInDefaultBrowser() }
     func reload() { active?.reload() }
     func reloadFromOrigin() { active?.reloadFromOrigin() }
@@ -117,7 +121,11 @@ final class FrontPanel: ObservableObject {
 /// in and leaves the File menu with exactly one ⌘W.
 struct PanelCommands: Commands {
     var body: some Commands {
-        // File › Open in Browser and Close Window.
+        // File › New Tab (⌘T).
+        CommandGroup(replacing: .newItem) {
+            NewTabCommand()
+        }
+        // File › Open in Browser and Close Window / Tab.
         CommandGroup(replacing: .saveItem) {
             OpenInBrowserCommand()
             Divider()
@@ -135,6 +143,17 @@ struct PanelCommands: Commands {
         }
         // Edit › Find, where every Mac app has kept it.
         CommandGroup(after: .textEditing) { FindCommands() }
+    }
+}
+
+/// ⌘T. Opens a new native macOS tab at the control panel home.
+private struct NewTabCommand: View {
+    @ObservedObject private var panel = FrontPanel.shared
+
+    var body: some View {
+        Button("New Tab") { panel.openNewTab() }
+            .keyboardShortcut("t", modifiers: .command)
+            .disabled(!panel.isFront)
     }
 }
 
