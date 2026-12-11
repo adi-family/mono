@@ -115,14 +115,19 @@ function appInfo(value: unknown, source: string): HomeApp | null {
   };
 }
 
+function currentScheme(): "http:" | "https:" {
+  return typeof location !== "undefined" && location.protocol === "https:" ? "https:" : "http:";
+}
+
 export function localApps(payload: unknown): HomeApp[] {
   if (!object(payload) || !Array.isArray(payload.dashboards))
     throw new Error("The app catalog could not be read.");
+  const scheme = currentScheme();
   return payload.dashboards.flatMap((value) => {
     const app = appInfo(value, "");
     if (!app || !object(value) || value.archived_at != null) return [];
     const host = text(value.host).toLowerCase();
-    if (host && validHost(host)) app.href = `http://${host}/`;
+    if (host && validHost(host)) app.href = `${scheme}//${host}/`;
     else if (
       value.frontend_running === true &&
       Number.isInteger(value.frontend_port) &&
@@ -149,6 +154,9 @@ function remoteUrl(value: unknown, node: string): string | null {
       !url.hostname.endsWith(`.${node}.n.adi`)
     )
       return null;
+    if (url.protocol === "http:" && currentScheme() === "https:") {
+      url.protocol = "https:";
+    }
     return url.href;
   } catch {
     return null;
@@ -161,7 +169,7 @@ export function fleetMachines(payload: unknown): HomeMachine[] {
   return payload.nodes.flatMap((value) => {
     if (!object(value) || !dnsLabel.test(text(value.node))) return [];
     const node = text(value.node);
-    const href = `http://app.${node}.n.adi/`;
+    const href = `${currentScheme()}//app.${node}.n.adi/`;
     const locked = value.locked === true;
     const issue = locked
       ? text(value.error) || "Unlock this machine to see its apps."

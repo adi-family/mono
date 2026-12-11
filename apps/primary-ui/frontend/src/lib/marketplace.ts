@@ -106,15 +106,25 @@ export const hasDashboardElements = (app: Pick<MarketplaceApp, "bundle">) =>
     copy.elements.some((element) => element.kind === "dashboards" && !!element.id),
   );
 
+function currentScheme(protocol?: string): "http:" | "https:" {
+  const value = protocol ?? (typeof location !== "undefined" ? location.protocol : undefined);
+  return value === "https:" ? "https:" : "http:";
+}
+
 /** Where a started copy opens. An installed app's `.adi` host is its own machine's name for it;
  * from here a paired machine's app is reached through the mesh as `<name>.<machine>.n.adi`. */
-export function installHref(host: string | null | undefined, source?: string): string | null {
+export function installHref(
+  host: string | null | undefined,
+  source?: string,
+  protocol?: string,
+): string | null {
   const name = host?.trim().toLowerCase();
   if (!name) return null;
-  if (!source) return `http://${name}`;
+  const scheme = currentScheme(protocol);
+  if (!source) return `${scheme}//${name}`;
   const service = name.endsWith(".adi") ? name.slice(0, -".adi".length) : "";
   return /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(service)
-    ? `http://${service}.${source}.n.adi/`
+    ? `${scheme}//${service}.${source}.n.adi/`
     : null;
 }
 

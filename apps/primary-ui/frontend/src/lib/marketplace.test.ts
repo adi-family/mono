@@ -23,6 +23,12 @@ test("a started copy opens on its own machine, through the mesh for a paired one
   assert.equal(installHref(".adi", "studio"), null);
   assert.equal(installHref("", "studio"), null);
   assert.equal(installHref(null), null);
+  // Follows the current page scheme (e.g. https:// when viewing the panel over TLS).
+  assert.equal(installHref("rss-reader.adi", undefined, "https:"), "https://rss-reader.adi");
+  assert.equal(
+    installHref("rss-reader.adi", "studio", "https:"),
+    "https://rss-reader.studio.n.adi/",
+  );
 });
 
 test("the remembered marketplace machine is a paired petname, else this machine", () => {
