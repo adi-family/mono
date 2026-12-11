@@ -6,8 +6,10 @@ import {
   ChevronRight,
   Circle,
   Clock,
+  Columns3,
   Crosshair,
   Folder,
+  List,
   ListFilter,
   ListTree,
   LoaderCircle,
@@ -22,6 +24,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { Button, cn } from "@design-system/ui";
 
 import { ConfirmDialog } from "../components/settings/ConfirmDialog";
+import { TaskBoardView } from "../components/tasks/TaskBoardView";
 import { TaskDetailPane } from "../components/tasks/TaskDetailPane";
 import { GiveUpDialog, TaskFormDialog } from "../components/tasks/TaskFormDialog";
 import {
@@ -44,10 +47,13 @@ import {
   formatFullTimestamp,
   formatRelativeAge,
   hasActiveExtraFilters,
+  isDefaultStatusFilter,
   loadTaskConversations,
   loadTaskDetail,
   loadTaskProjects,
   loadTasks,
+  loadTaskViewMode,
+  saveTaskViewMode,
   taskConversationsKey,
   taskDetailKey,
   taskProjectsKey,
@@ -56,6 +62,7 @@ import {
   toggleStatusFilter,
   toggleTaskSort,
   UNASSIGNED_VALUE,
+  type EnrichedTask,
   type ExtraFilter,
   type NewTaskInput,
   type OptionalTaskFilterKey,
@@ -64,6 +71,7 @@ import {
   type TaskSortColumn,
   type TasksState,
   type TaskUiStatus,
+  type TaskViewMode,
   type TriFilter,
   type UpdateTaskInput,
   type UpdatedWindow,
@@ -125,13 +133,17 @@ function TasksWorkspace({ source }: { source?: string }) {
   const navigate = useNavigate();
   const machine = source ? sourceName(source) : "this machine";
 
-  const [filters, setFilters] = useState<TaskFilterState>(defaultTaskFilters);
+  const [viewMode, setViewMode] = useState<TaskViewMode>(loadTaskViewMode);
+  const [filters, setFilters] = useState<TaskFilterState>(() =>
+    loadTaskViewMode() === "board" ? { ...defaultTaskFilters, statuses: [] } : defaultTaskFilters,
+  );
   const [visibleOptionalFilters, setVisibleOptionalFilters] = useState<OptionalTaskFilterKey[]>([]);
   const [autoOpenFilter, setAutoOpenFilter] = useState<OptionalTaskFilterKey | null>(null);
   const [sort, setSort] = useState<TaskSort>(defaultTaskSort);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(routeTaskId ?? null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(Boolean(routeTaskId));
+  const [boardDetailOpen, setBoardDetailOpen] = useState(Boolean(routeTaskId));
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
 
   const [formDialog, setFormDialog] = useState<
@@ -150,8 +162,20 @@ function TasksWorkspace({ source }: { source?: string }) {
     if (routeTaskId && routeTaskId !== selectedId) {
       setSelectedId(routeTaskId);
       setMobileDetailOpen(true);
+      setBoardDetailOpen(true);
     }
   }, [routeTaskId]);
+
+  useEffect(() => {
+    if (viewMode !== "board" || !boardDetailOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !formDialog && !giveUpTaskId && !deleteTaskId) {
+        setBoardDetailOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [viewMode, boardDetailOpen, formDialog, giveUpTaskId, deleteTaskId]);
 
   const tasksQuery = useQuery({
     queryKey: tasksKey(source),
@@ -252,7 +276,34 @@ function TasksWorkspace({ source }: { source?: string }) {
   function selectTask(id: string, openMobile = true) {
     setSelectedId(id);
     if (openMobile) setMobileDetailOpen(true);
+    setBoardDetailOpen(true);
     if (routeTaskId) navigate("/tasks", { replace: true });
+  }
+
+  function switchViewMode(next: TaskViewMode) {
+    if (next === viewMode) return;
+    setViewMode(next);
+    saveTaskViewMode(next);
+    if (next === "board") {
+      setBoardDetailOpen(false);
+      if (isDefaultStatusFilter(filters.statuses)) {
+        setFilters((current) => ({ ...current, statuses: [] }));
+      }
+    }
+  }
+
+  function handleMoveTaskStatus(task: EnrichedTask, targetStatus: TaskUiStatus) {
+    if (targetStatus === "done") {
+      if (task.row.output_schema != null) {
+        selectTask(task.row.id);
+        return;
+      }
+      void actions.complete(task.row.id);
+    } else if (targetStatus === "open") {
+      void actions.reopen(task.row.id);
+    } else if (targetStatus === "archived") {
+      void actions.archive(task.row.id, false);
+    }
   }
 
   function focusTask(id: string) {
@@ -283,10 +334,24 @@ function TasksWorkspace({ source }: { source?: string }) {
   }
 
   function resetAllFilters() {
-    setFilters(defaultTaskFilters);
+    setFilters(viewMode === "board" ? { ...defaultTaskFilters, statuses: [] } : defaultTaskFilters);
     setVisibleOptionalFilters([]);
     setAutoOpenFilter(null);
   }
+
+  const hasFiltersToClear =
+    viewMode === "board"
+      ? filters.project !== "all" ||
+        filters.statuses.length > 0 ||
+        filters.assignee !== "all" ||
+        filters.updated !== "all" ||
+        filters.hasSubtasks !== "all" ||
+        filters.hasConversations !== "all" ||
+        filters.tag !== "all" ||
+        filters.extra !== "all" ||
+        filters.search.trim().length > 0 ||
+        visibleOptionalFilters.length > 0
+      : hasActiveExtraFilters(filters) || visibleOptionalFilters.length > 0;
 
   const availableOptionalFilters = (
     [
@@ -582,7 +647,7 @@ function TasksWorkspace({ source }: { source?: string }) {
             onAdd={(key) => addOptionalFilter(key as OptionalTaskFilterKey)}
           />
 
-          {(hasActiveExtraFilters(filters) || visibleOptionalFilters.length > 0) && (
+          {hasFiltersToClear && (
             <button
               type="button"
               data-slot="tasks-clear-filters"
@@ -595,8 +660,44 @@ function TasksWorkspace({ source }: { source?: string }) {
           )}
         </div>
 
-        {/* Search + New task */}
+        {/* Search + View switch + New task */}
         <div className="ml-auto flex items-center gap-2">
+          <div
+            role="radiogroup"
+            aria-label="Task view"
+            data-slot="tasks-view-switch"
+            className="bg-muted inline-flex h-8 items-center rounded-lg p-0.5 text-xs"
+          >
+            {(
+              [
+                { value: "list" as const, label: "List", icon: List },
+                { value: "board" as const, label: "Board", icon: Columns3 },
+              ] as const
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const active = viewMode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  data-view={opt.value}
+                  onClick={() => switchViewMode(opt.value)}
+                  className={cn(
+                    "focus-visible:ring-ring inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors outline-none focus-visible:ring-2",
+                    active
+                      ? "bg-background text-foreground font-medium shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <Icon aria-hidden="true" strokeWidth={1.75} className="size-3.5 shrink-0" />
+                  <span className="hidden sm:inline">{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
           <label className="border-input text-muted-foreground focus-within:ring-ring flex h-8 min-w-44 items-center gap-2 rounded-lg border px-2.5 focus-within:ring-2 sm:min-w-52">
             <Search aria-hidden="true" strokeWidth={2} className="size-3.5 shrink-0" />
             <input
@@ -671,288 +772,419 @@ function TasksWorkspace({ source }: { source?: string }) {
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* 2. TASK LIST */}
-          <section
-            data-region="task-list"
-            aria-label="Task list"
-            className={cn(
-              "border-border min-h-0 min-w-0 flex-[3] flex-col overflow-y-auto lg:flex lg:border-r",
-              mobileDetailOpen && selected ? "hidden" : "flex",
-            )}
-          >
-            {/* 2a. Focus breadcrumb */}
-            {activeFocusId && crumbs.length > 0 && (
-              <nav
-                data-region="focus-breadcrumb"
-                aria-label="Focus path"
-                className="border-border bg-muted/30 flex shrink-0 flex-wrap items-center gap-1.5 border-b px-5 py-2.5 text-[13px] lg:px-7"
-              >
-                <Crosshair
-                  aria-hidden="true"
-                  strokeWidth={1.75}
-                  className="text-foreground size-4 shrink-0"
-                />
-                <button
-                  type="button"
-                  onClick={exitFocus}
-                  className="text-muted-foreground hover:text-foreground hover:bg-muted/60 h-7 rounded-md px-1.5 text-[13px] transition-colors"
+          {viewMode === "board" ? (
+            <section
+              data-region="task-board-pane"
+              aria-label="Task board"
+              className={cn(
+                "min-h-0 min-w-0 flex-1 flex-col overflow-hidden lg:flex",
+                mobileDetailOpen && boardDetailOpen && selected ? "hidden" : "flex",
+                boardDetailOpen && selected && "border-border lg:border-r",
+              )}
+            >
+              {/* Focus breadcrumb */}
+              {activeFocusId && crumbs.length > 0 && (
+                <nav
+                  data-region="focus-breadcrumb"
+                  aria-label="Focus path"
+                  className="border-border bg-muted/30 flex shrink-0 flex-wrap items-center gap-1.5 border-b px-5 py-2.5 text-[13px] lg:px-7"
                 >
-                  All tasks
-                </button>
-                {crumbs.map((crumb, idx) => {
-                  const isLast = idx === crumbs.length - 1;
-                  return (
-                    <span key={crumb.id} className="contents">
-                      <ChevronRight
-                        aria-hidden="true"
-                        className="text-muted-foreground/50 size-3.5 shrink-0"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFocusId(crumb.id);
-                          const kids = index.childrenByParent.get(crumb.id) ?? [];
-                          setSelectedId((kids[0] ?? crumb).id);
-                        }}
-                        className={cn(
-                          "hover:bg-muted/60 h-7 max-w-64 truncate rounded-md px-1.5 text-[13px] transition-colors",
-                          isLast
-                            ? "text-foreground font-medium"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        <span className="font-mono text-xs">{crumb.id}</span> {crumb.title}
-                      </button>
-                    </span>
-                  );
-                })}
-                <button
-                  type="button"
-                  aria-label="Exit focus"
-                  onClick={exitFocus}
-                  className="text-muted-foreground hover:text-foreground hover:bg-muted/60 ml-auto inline-flex size-7 items-center justify-center rounded-md transition-colors"
-                >
-                  <X aria-hidden="true" className="size-3.5" />
-                </button>
-              </nav>
-            )}
-
-            {/* Column headers (clickable to sort) */}
-            <div className="border-border bg-background/95 text-muted-foreground sticky top-0 z-10 grid grid-cols-[minmax(0,1fr)_88px_56px_64px] items-center gap-4 border-b px-5 py-2.5 text-xs backdrop-blur-xs lg:px-7">
-              <div className="flex min-w-0">{renderSortButton("task", listHeading)}</div>
-              <div className="flex">{renderSortButton("subtasks", "Subtasks")}</div>
-              <div className="flex">{renderSortButton("chats", "Chats")}</div>
-              <div className="flex justify-end">{renderSortButton("updated", "Updated", true)}</div>
-            </div>
-
-            {visibleTasks.length > 0 ? (
-              <>
-                <div role="list" aria-label="Tasks">
-                  {visibleTasks.map((item) => {
-                    const isSelected = selected?.row.id === item.row.id;
-                    const projLabel = projectLabelOf(item.row.project);
-                    const updatedAge = formatRelativeAge(
-                      item.row.updated_at || item.row.created_at,
-                    );
+                  <Crosshair
+                    aria-hidden="true"
+                    strokeWidth={1.75}
+                    className="text-foreground size-4 shrink-0"
+                  />
+                  <button
+                    type="button"
+                    onClick={exitFocus}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted/60 h-7 rounded-md px-1.5 text-[13px] transition-colors"
+                  >
+                    All tasks
+                  </button>
+                  {crumbs.map((crumb, idx) => {
+                    const isLast = idx === crumbs.length - 1;
                     return (
-                      <button
-                        key={item.row.id}
-                        type="button"
-                        role="listitem"
-                        data-slot="task-row"
-                        data-task-id={item.row.id}
-                        data-selected={isSelected ? "true" : undefined}
-                        onClick={() => selectTask(item.row.id)}
-                        onDoubleClick={() => focusTask(item.row.id)}
-                        className={cn(
-                          "border-border focus-visible:ring-ring grid w-full grid-cols-[minmax(0,1fr)_88px_56px_64px] items-center gap-4 border-b px-5 py-3.5 text-left text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset lg:px-7",
-                          isSelected ? "bg-muted/70" : "hover:bg-muted/40 bg-transparent",
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-3">
-                          <TaskStatusIcon status={item.uiStatus} />
-                          <span className="flex min-w-0 flex-col gap-0.5">
-                            <span
-                              className={cn(
-                                "truncate font-medium",
-                                item.uiStatus === "done" || item.uiStatus === "archived"
-                                  ? "text-muted-foreground"
-                                  : "text-foreground",
-                              )}
-                            >
-                              {item.row.title}
-                            </span>
-                            <span className="text-muted-foreground flex items-center gap-2 font-mono text-xs">
-                              <span className="shrink-0">{item.row.id}</span>
-                              {projLabel && (
-                                <span className="inline-flex min-w-0 items-center gap-1 font-sans">
-                                  <Folder
-                                    aria-hidden="true"
-                                    strokeWidth={1.75}
-                                    className="size-3 shrink-0"
-                                  />
-                                  <span className="truncate">{projLabel}</span>
-                                </span>
-                              )}
-                              {item.row.assignee && (
-                                <span className="hidden min-w-0 items-center gap-1 font-sans sm:inline-flex">
-                                  <User
-                                    aria-hidden="true"
-                                    strokeWidth={1.75}
-                                    className="size-3 shrink-0"
-                                  />
-                                  <span className="truncate">{item.row.assignee}</span>
-                                </span>
-                              )}
-                            </span>
-                          </span>
-                        </span>
-
-                        <span className="text-muted-foreground flex items-center gap-1.5 font-mono text-xs tabular-nums">
-                          {item.hasSubs ? (
-                            <>
-                              <ListTree
-                                aria-hidden="true"
-                                strokeWidth={1.75}
-                                className="size-3.5 shrink-0"
-                              />
-                              <span>{item.subsLabel}</span>
-                              <span className="bg-border flex h-1 w-7 shrink-0 overflow-hidden rounded-full">
-                                <span
-                                  className="bg-muted-foreground h-1"
-                                  style={{ width: `${item.subsPct}%` }}
-                                />
-                              </span>
-                            </>
-                          ) : (
-                            <span className="text-muted-foreground/50">—</span>
-                          )}
-                        </span>
-
-                        <span
+                      <span key={crumb.id} className="contents">
+                        <ChevronRight
+                          aria-hidden="true"
+                          className="text-muted-foreground/50 size-3.5 shrink-0"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFocusId(crumb.id);
+                            const kids = index.childrenByParent.get(crumb.id) ?? [];
+                            setSelectedId((kids[0] ?? crumb).id);
+                          }}
                           className={cn(
-                            "flex items-center gap-1.5 font-mono text-xs tabular-nums",
-                            item.chats > 0 ? "text-foreground/80" : "text-muted-foreground/50",
+                            "hover:bg-muted/60 h-7 max-w-64 truncate rounded-md px-1.5 text-[13px] transition-colors",
+                            isLast
+                              ? "text-foreground font-medium"
+                              : "text-muted-foreground hover:text-foreground",
                           )}
                         >
-                          <MessageSquare
-                            aria-hidden="true"
-                            strokeWidth={1.75}
-                            className="size-3.5 shrink-0"
-                          />
-                          {item.chats}
-                        </span>
-
-                        <span
-                          className="text-muted-foreground text-right font-mono text-xs tabular-nums"
-                          title={formatFullTimestamp(item.row.updated_at || item.row.created_at)}
-                        >
-                          {updatedAge}
-                        </span>
-                      </button>
+                          <span className="font-mono text-xs">{crumb.id}</span> {crumb.title}
+                        </button>
+                      </span>
                     );
                   })}
-                </div>
-                {remainingCount > 0 && (
-                  <div className="flex justify-center py-4">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
-                    >
-                      Show more ({remainingCount} remaining)
-                    </Button>
-                  </div>
-                )}
-              </>
-            ) : (
-              <div
-                data-slot="tasks-empty"
-                className="text-muted-foreground flex flex-col items-start gap-3 px-7 py-10 text-[13px]"
-              >
-                <p>
-                  {rawTasks.length === 0
-                    ? `No tasks on ${machine} yet.`
-                    : "No tasks match these filters"}
-                </p>
-                {hasActiveExtraFilters(filters) ? (
-                  <Button type="button" variant="outline" size="sm" onClick={resetAllFilters}>
-                    Reset filters
-                  </Button>
-                ) : (
-                  <Button
+                  <button
                     type="button"
-                    size="sm"
-                    onClick={() => setFormDialog({ mode: "create", defaultParent: activeFocusId })}
+                    aria-label="Exit focus"
+                    onClick={exitFocus}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted/60 ml-auto inline-flex size-7 items-center justify-center rounded-md transition-colors"
                   >
-                    <Plus aria-hidden="true" className="size-3.5" />
-                    New task
-                  </Button>
-                )}
-              </div>
-            )}
-          </section>
+                    <X aria-hidden="true" className="size-3.5" />
+                  </button>
+                </nav>
+              )}
 
-          {/* 3. TASK DETAIL */}
-          <div
-            className={cn(
-              "min-h-0 min-w-0 flex-[2] flex-col lg:flex lg:min-w-[360px] lg:max-w-[580px]",
-              mobileDetailOpen && selected ? "flex" : "hidden",
-            )}
-          >
-            {selected ? (
-              <TaskDetailPane
-                task={selected}
-                subtasks={selectedSubtasks}
-                projectLabel={projectLabelOf(selected.row.project)}
-                detail={detailQuery.data}
-                detailLoading={detailQuery.isPending}
-                source={source}
+              <TaskBoardView
+                tasks={filtered.tasks}
+                selectedStatuses={filters.statuses}
+                archivedCount={filtered.counts.archived}
+                selectedId={selected?.row.id ?? null}
+                detailOpen={boardDetailOpen}
                 busy={actions.busy}
-                actionError={actions.error}
-                onBackToList={() => setMobileDetailOpen(false)}
-                onFocus={() => focusTask(selected.row.id)}
-                onSelectParent={(parentId) => {
-                  const parent = index.byId.get(parentId);
-                  if (!parent) return;
-                  setFocusId(parent.parent ?? null);
-                  selectTask(parent.id);
-                }}
-                onOpenSubtask={(subtaskId) => {
-                  setFocusId(selected.row.id);
-                  selectTask(subtaskId);
-                }}
-                onAddSubtask={() => {
+                projectLabelOf={projectLabelOf}
+                onSelectTask={(id) => selectTask(id)}
+                onFocusTask={(id) => focusTask(id)}
+                onMoveStatus={handleMoveTaskStatus}
+                onNewTask={() => {
                   actions.clearError();
                   setFormDialog({
                     mode: "create",
-                    defaultParent: selected.row.id,
-                    defaultProject: selected.row.project ?? null,
+                    defaultParent: activeFocusId,
+                    defaultProject:
+                      filters.project !== "all" && filters.project !== "__none__"
+                        ? filters.project
+                        : activeFocusId
+                          ? index.byId.get(activeFocusId)?.project
+                          : null,
                   });
                 }}
-                onEdit={() => {
-                  actions.clearError();
-                  setFormDialog({ mode: "edit", taskId: selected.row.id });
-                }}
-                onComplete={async (id, result) => Boolean(await actions.complete(id, result))}
-                onReopen={async (id) => Boolean(await actions.reopen(id))}
-                onArchive={async (id, cascade) => Boolean(await actions.archive(id, cascade))}
-                onGiveUp={() => {
-                  actions.clearError();
-                  setGiveUpTaskId(selected.row.id);
-                }}
-                onDelete={() => {
-                  actions.clearError();
-                  setDeleteTaskId(selected.row.id);
-                }}
               />
-            ) : (
-              <div className="text-muted-foreground flex flex-1 items-center justify-center p-8 text-[13px]">
-                Select a task to see its details
+            </section>
+          ) : (
+            /* 2. TASK LIST */
+            <section
+              data-region="task-list"
+              aria-label="Task list"
+              className={cn(
+                "border-border min-h-0 min-w-0 flex-[3] flex-col overflow-y-auto lg:flex lg:border-r",
+                mobileDetailOpen && selected ? "hidden" : "flex",
+              )}
+            >
+              {/* 2a. Focus breadcrumb */}
+              {activeFocusId && crumbs.length > 0 && (
+                <nav
+                  data-region="focus-breadcrumb"
+                  aria-label="Focus path"
+                  className="border-border bg-muted/30 flex shrink-0 flex-wrap items-center gap-1.5 border-b px-5 py-2.5 text-[13px] lg:px-7"
+                >
+                  <Crosshair
+                    aria-hidden="true"
+                    strokeWidth={1.75}
+                    className="text-foreground size-4 shrink-0"
+                  />
+                  <button
+                    type="button"
+                    onClick={exitFocus}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted/60 h-7 rounded-md px-1.5 text-[13px] transition-colors"
+                  >
+                    All tasks
+                  </button>
+                  {crumbs.map((crumb, idx) => {
+                    const isLast = idx === crumbs.length - 1;
+                    return (
+                      <span key={crumb.id} className="contents">
+                        <ChevronRight
+                          aria-hidden="true"
+                          className="text-muted-foreground/50 size-3.5 shrink-0"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFocusId(crumb.id);
+                            const kids = index.childrenByParent.get(crumb.id) ?? [];
+                            setSelectedId((kids[0] ?? crumb).id);
+                          }}
+                          className={cn(
+                            "hover:bg-muted/60 h-7 max-w-64 truncate rounded-md px-1.5 text-[13px] transition-colors",
+                            isLast
+                              ? "text-foreground font-medium"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          <span className="font-mono text-xs">{crumb.id}</span> {crumb.title}
+                        </button>
+                      </span>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    aria-label="Exit focus"
+                    onClick={exitFocus}
+                    className="text-muted-foreground hover:text-foreground hover:bg-muted/60 ml-auto inline-flex size-7 items-center justify-center rounded-md transition-colors"
+                  >
+                    <X aria-hidden="true" className="size-3.5" />
+                  </button>
+                </nav>
+              )}
+
+              {/* Column headers (clickable to sort) */}
+              <div className="border-border bg-background/95 text-muted-foreground sticky top-0 z-10 grid grid-cols-[minmax(0,1fr)_88px_56px_64px] items-center gap-4 border-b px-5 py-2.5 text-xs backdrop-blur-xs lg:px-7">
+                <div className="flex min-w-0">{renderSortButton("task", listHeading)}</div>
+                <div className="flex">{renderSortButton("subtasks", "Subtasks")}</div>
+                <div className="flex">{renderSortButton("chats", "Chats")}</div>
+                <div className="flex justify-end">
+                  {renderSortButton("updated", "Updated", true)}
+                </div>
               </div>
-            )}
-          </div>
+
+              {visibleTasks.length > 0 ? (
+                <>
+                  <div role="list" aria-label="Tasks">
+                    {visibleTasks.map((item) => {
+                      const isSelected = selected?.row.id === item.row.id;
+                      const projLabel = projectLabelOf(item.row.project);
+                      const updatedAge = formatRelativeAge(
+                        item.row.updated_at || item.row.created_at,
+                      );
+                      return (
+                        <button
+                          key={item.row.id}
+                          type="button"
+                          role="listitem"
+                          data-slot="task-row"
+                          data-task-id={item.row.id}
+                          data-selected={isSelected ? "true" : undefined}
+                          onClick={() => selectTask(item.row.id)}
+                          onDoubleClick={() => focusTask(item.row.id)}
+                          className={cn(
+                            "border-border focus-visible:ring-ring grid w-full grid-cols-[minmax(0,1fr)_88px_56px_64px] items-center gap-4 border-b px-5 py-3.5 text-left text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset lg:px-7",
+                            isSelected ? "bg-muted/70" : "hover:bg-muted/40 bg-transparent",
+                          )}
+                        >
+                          <span className="flex min-w-0 items-center gap-3">
+                            <TaskStatusIcon status={item.uiStatus} />
+                            <span className="flex min-w-0 flex-col gap-0.5">
+                              <span
+                                className={cn(
+                                  "truncate font-medium",
+                                  item.uiStatus === "done" || item.uiStatus === "archived"
+                                    ? "text-muted-foreground"
+                                    : "text-foreground",
+                                )}
+                              >
+                                {item.row.title}
+                              </span>
+                              <span className="text-muted-foreground flex items-center gap-2 font-mono text-xs">
+                                <span className="shrink-0">{item.row.id}</span>
+                                {projLabel && (
+                                  <span className="inline-flex min-w-0 items-center gap-1 font-sans">
+                                    <Folder
+                                      aria-hidden="true"
+                                      strokeWidth={1.75}
+                                      className="size-3 shrink-0"
+                                    />
+                                    <span className="truncate">{projLabel}</span>
+                                  </span>
+                                )}
+                                {item.row.assignee && (
+                                  <span className="hidden min-w-0 items-center gap-1 font-sans sm:inline-flex">
+                                    <User
+                                      aria-hidden="true"
+                                      strokeWidth={1.75}
+                                      className="size-3 shrink-0"
+                                    />
+                                    <span className="truncate">{item.row.assignee}</span>
+                                  </span>
+                                )}
+                              </span>
+                            </span>
+                          </span>
+
+                          <span className="text-muted-foreground flex items-center gap-1.5 font-mono text-xs tabular-nums">
+                            {item.hasSubs ? (
+                              <>
+                                <ListTree
+                                  aria-hidden="true"
+                                  strokeWidth={1.75}
+                                  className="size-3.5 shrink-0"
+                                />
+                                <span>{item.subsLabel}</span>
+                                <span className="bg-border flex h-1 w-7 shrink-0 overflow-hidden rounded-full">
+                                  <span
+                                    className="bg-muted-foreground h-1"
+                                    style={{ width: `${item.subsPct}%` }}
+                                  />
+                                </span>
+                              </>
+                            ) : (
+                              <span className="text-muted-foreground/50">—</span>
+                            )}
+                          </span>
+
+                          <span
+                            className={cn(
+                              "flex items-center gap-1.5 font-mono text-xs tabular-nums",
+                              item.chats > 0 ? "text-foreground/80" : "text-muted-foreground/50",
+                            )}
+                          >
+                            <MessageSquare
+                              aria-hidden="true"
+                              strokeWidth={1.75}
+                              className="size-3.5 shrink-0"
+                            />
+                            {item.chats}
+                          </span>
+
+                          <span
+                            className="text-muted-foreground text-right font-mono text-xs tabular-nums"
+                            title={formatFullTimestamp(item.row.updated_at || item.row.created_at)}
+                          >
+                            {updatedAge}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {remainingCount > 0 && (
+                    <div className="flex justify-center py-4">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+                      >
+                        Show more ({remainingCount} remaining)
+                      </Button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div
+                  data-slot="tasks-empty"
+                  className="text-muted-foreground flex flex-col items-start gap-3 px-7 py-10 text-[13px]"
+                >
+                  <p>
+                    {rawTasks.length === 0
+                      ? `No tasks on ${machine} yet.`
+                      : "No tasks match these filters"}
+                  </p>
+                  {hasActiveExtraFilters(filters) ? (
+                    <Button type="button" variant="outline" size="sm" onClick={resetAllFilters}>
+                      Reset filters
+                    </Button>
+                  ) : rawTasks.length > 0 && filters.statuses.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setFilters((current) => ({ ...current, statuses: [] }))}
+                      >
+                        Show all statuses
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() =>
+                          setFormDialog({ mode: "create", defaultParent: activeFocusId })
+                        }
+                      >
+                        <Plus aria-hidden="true" className="size-3.5" />
+                        New task
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() =>
+                        setFormDialog({ mode: "create", defaultParent: activeFocusId })
+                      }
+                    >
+                      <Plus aria-hidden="true" className="size-3.5" />
+                      New task
+                    </Button>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 3. TASK DETAIL */}
+          {(viewMode === "list" || (boardDetailOpen && selected)) && (
+            <div
+              className={cn(
+                "min-h-0 min-w-0 flex-col",
+                viewMode === "board"
+                  ? "flex w-full lg:w-[440px] lg:shrink-0"
+                  : cn(
+                      "flex-[2] lg:flex lg:min-w-[360px] lg:max-w-[580px]",
+                      mobileDetailOpen && selected ? "flex" : "hidden",
+                    ),
+              )}
+            >
+              {selected ? (
+                <TaskDetailPane
+                  task={selected}
+                  subtasks={selectedSubtasks}
+                  projectLabel={projectLabelOf(selected.row.project)}
+                  detail={detailQuery.data}
+                  detailLoading={detailQuery.isPending}
+                  source={source}
+                  busy={actions.busy}
+                  actionError={actions.error}
+                  onBackToList={() => {
+                    setMobileDetailOpen(false);
+                    setBoardDetailOpen(false);
+                  }}
+                  onClose={viewMode === "board" ? () => setBoardDetailOpen(false) : undefined}
+                  onFocus={() => focusTask(selected.row.id)}
+                  onSelectParent={(parentId) => {
+                    const parent = index.byId.get(parentId);
+                    if (!parent) return;
+                    setFocusId(parent.parent ?? null);
+                    selectTask(parent.id);
+                  }}
+                  onOpenSubtask={(subtaskId) => {
+                    setFocusId(selected.row.id);
+                    selectTask(subtaskId);
+                  }}
+                  onAddSubtask={() => {
+                    actions.clearError();
+                    setFormDialog({
+                      mode: "create",
+                      defaultParent: selected.row.id,
+                      defaultProject: selected.row.project ?? null,
+                    });
+                  }}
+                  onEdit={() => {
+                    actions.clearError();
+                    setFormDialog({ mode: "edit", taskId: selected.row.id });
+                  }}
+                  onComplete={async (id, result) => Boolean(await actions.complete(id, result))}
+                  onReopen={async (id) => Boolean(await actions.reopen(id))}
+                  onArchive={async (id, cascade) => Boolean(await actions.archive(id, cascade))}
+                  onGiveUp={() => {
+                    actions.clearError();
+                    setGiveUpTaskId(selected.row.id);
+                  }}
+                  onDelete={() => {
+                    actions.clearError();
+                    setDeleteTaskId(selected.row.id);
+                  }}
+                />
+              ) : (
+                <div className="text-muted-foreground flex flex-1 items-center justify-center p-8 text-[13px]">
+                  Select a task to see its details
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

@@ -105,6 +105,31 @@ export type OptionalTaskFilterKey =
   "updated" | "hasSubtasks" | "hasConversations" | "tag" | "extra";
 export type TaskSortColumn = "task" | "subtasks" | "chats" | "updated";
 export type SortDirection = "asc" | "desc";
+export type TaskViewMode = "list" | "board";
+
+export const TASK_VIEW_MODE_STORAGE_KEY = "adi:tasks:view-mode";
+
+export function loadTaskViewMode(): TaskViewMode {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const stored = window.localStorage.getItem(TASK_VIEW_MODE_STORAGE_KEY);
+      if (stored === "list" || stored === "board") return stored;
+    }
+  } catch {
+    // Ignore storage access errors (private browsing / sandbox).
+  }
+  return "list";
+}
+
+export function saveTaskViewMode(mode: TaskViewMode): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(TASK_VIEW_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
 
 export interface ProjectOption {
   value: string;
@@ -148,7 +173,7 @@ export const UNASSIGNED_VALUE = "__unassigned__";
 
 export const defaultTaskFilters: TaskFilterState = {
   project: "all",
-  statuses: [],
+  statuses: ["open"],
   assignee: "all",
   updated: "all",
   hasSubtasks: "all",
@@ -157,6 +182,10 @@ export const defaultTaskFilters: TaskFilterState = {
   extra: "all",
   search: "",
 };
+
+export function isDefaultStatusFilter(statuses: readonly TaskUiStatus[]): boolean {
+  return statuses.length === 1 && statuses[0] === "open";
+}
 
 export function toggleStatusFilter(
   current: readonly TaskUiStatus[],
@@ -270,7 +299,7 @@ const UPDATED_WINDOW_SECS: Record<Exclude<UpdatedWindow, "all">, number> = {
 export function hasActiveExtraFilters(filters: TaskFilterState): boolean {
   return (
     filters.project !== "all" ||
-    filters.statuses.length > 0 ||
+    !isDefaultStatusFilter(filters.statuses) ||
     filters.assignee !== "all" ||
     filters.updated !== "all" ||
     filters.hasSubtasks !== "all" ||
@@ -279,6 +308,39 @@ export function hasActiveExtraFilters(filters: TaskFilterState): boolean {
     filters.extra !== "all" ||
     filters.search.trim().length > 0
   );
+}
+
+export const BOARD_STATUS_ORDER: readonly TaskUiStatus[] = ["open", "blocked", "done", "archived"];
+
+export function boardColumnsFor(
+  selectedStatuses: readonly TaskUiStatus[],
+  archivedCount: number,
+): TaskUiStatus[] {
+  if (selectedStatuses.length > 0) {
+    return BOARD_STATUS_ORDER.filter((status) => selectedStatuses.includes(status));
+  }
+  return archivedCount > 0 ? ["open", "blocked", "done", "archived"] : ["open", "blocked", "done"];
+}
+
+export function groupTasksByStatus(
+  tasks: readonly EnrichedTask[],
+): Record<TaskUiStatus, EnrichedTask[]> {
+  const groups: Record<TaskUiStatus, EnrichedTask[]> = {
+    open: [],
+    blocked: [],
+    done: [],
+    archived: [],
+  };
+  for (const item of tasks) {
+    groups[item.uiStatus].push(item);
+  }
+  return groups;
+}
+
+export function canDropTaskInStatus(fromStatus: TaskUiStatus, targetStatus: TaskUiStatus): boolean {
+  if (fromStatus === targetStatus) return false;
+  // Blocked is computed from open subtasks/dependencies, not set directly.
+  return targetStatus === "open" || targetStatus === "done" || targetStatus === "archived";
 }
 
 export interface FilteredTasksResult {

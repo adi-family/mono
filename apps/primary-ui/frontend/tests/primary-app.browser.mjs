@@ -342,15 +342,22 @@ try {
       assert.equal(await evaluate(`!!${q('[data-slot="filter-updated"]')}`), true, "active Updated filter stays in the row");
       await click('[data-slot="filter-updated"] [data-slot="filter-remove"]');
       assert.equal(await evaluate(`!!${q('[data-slot="filter-updated"]')}`), false, "resetting Updated compacts it back into Add filter");
-      // Status filter is a multi-select popover; clicking Open and Blocked selects both.
+      // Status filter defaults to Open and is a multi-select popover; clicking Blocked selects both Open and Blocked.
+      assert.match(await evaluate(`${q('[data-slot="filter-status"] > button')}.textContent`), /Open/, "Status filter defaults to Open");
       await click('[data-slot="filter-status"] > button');
       await until(() => evaluate(`!!${q('[data-slot="filter-status"] [role="menu"]')}`), "status popover opens");
-      await click('[data-slot="filter-status"] [data-status="open"]');
+      assert.equal(await evaluate(`${q('[data-slot="filter-status"] [data-status="open"]')}.getAttribute('aria-checked')`), "true");
       await click('[data-slot="filter-status"] [data-status="blocked"]');
       assert.equal(await evaluate(`${q('[data-slot="filter-status"] [data-status="open"]')}.getAttribute('aria-checked')`), "true");
       assert.equal(await evaluate(`${q('[data-slot="filter-status"] [data-status="blocked"]')}.getAttribute('aria-checked')`), "true");
       await click('[data-slot="filter-status"] [data-status="all"]');
       await until(() => evaluate(`!${q('[data-slot="filter-status"] [role="menu"]')}`), "clicking All statuses clears and closes popover");
+      // View switcher toggles between List and Trello-like Board columns.
+      await click('[data-slot="tasks-view-switch"] [data-view="board"]');
+      await until(() => evaluate(`!!${q('[data-region="task-board"]')}`), "Board view renders Trello-like columns");
+      assert.equal(await evaluate(`document.querySelectorAll('[data-slot="task-board-column"]').length >= 3`), true, "Board renders Open, Blocked, and Done columns");
+      await click('[data-slot="tasks-view-switch"] [data-view="list"]');
+      await until(() => evaluate(`!!${q('[data-region="task-list"]')}`), "List view restores");
       // Sorting lives in the column headers.
       assert.equal(await evaluate(`${q('[data-slot="tasks-sort-column"][data-column="updated"]')}.getAttribute('aria-sort')`), "descending");
       await click('[data-slot="tasks-sort-column"][data-column="task"]');

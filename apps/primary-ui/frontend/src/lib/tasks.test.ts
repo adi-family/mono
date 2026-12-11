@@ -3,13 +3,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  boardColumnsFor,
   buildTaskIndex,
+  canDropTaskInStatus,
   collectProjectOptions,
   defaultTaskFilters,
   defaultTaskSort,
   filterTasks,
   focusBreadcrumbs,
   formatRelativeAge,
+  groupTasksByStatus,
+  hasActiveExtraFilters,
+  isDefaultStatusFilter,
   NO_PROJECT_VALUE,
   toggleStatusFilter,
   toggleTaskSort,
@@ -124,21 +129,36 @@ test("filters by project, status, focus, assignee, subtasks, conversations, and 
   ];
   const index = buildTaskIndex(tasks, { "BILL-1": 3, "BILL-2": 1 });
 
-  const top = filterTasks(index, null, defaultTaskFilters, now);
+  const allStatusFilters = { ...defaultTaskFilters, statuses: [] };
+
+  // Default filter selects Open status only.
+  assert.deepEqual(defaultTaskFilters.statuses, ["open"]);
+  assert.equal(isDefaultStatusFilter(defaultTaskFilters.statuses), true);
+  assert.equal(hasActiveExtraFilters(defaultTaskFilters), false);
+  assert.equal(hasActiveExtraFilters(allStatusFilters), true);
+
+  const defaultTop = filterTasks(index, null, defaultTaskFilters, now);
+  assert.deepEqual(
+    defaultTop.tasks.map((t) => t.row.id),
+    ["DATA-1"],
+  );
+  assert.deepEqual(defaultTop.counts, { all: 3, open: 1, blocked: 1, done: 1, archived: 0 });
+
+  const top = filterTasks(index, null, allStatusFilters, now);
   assert.deepEqual(
     top.tasks.map((t) => t.row.id),
     ["BILL-1", "DATA-1", "t1"],
   );
   assert.deepEqual(top.counts, { all: 3, open: 1, blocked: 1, done: 1, archived: 0 });
 
-  const focused = filterTasks(index, "BILL-1", defaultTaskFilters, now);
+  const focused = filterTasks(index, "BILL-1", allStatusFilters, now);
   assert.deepEqual(
     focused.tasks.map((t) => t.row.id),
     ["BILL-2"],
   );
   assert.equal(focused.counts.open, 1);
 
-  const searched = filterTasks(index, null, { ...defaultTaskFilters, search: "db migration" }, now);
+  const searched = filterTasks(index, null, { ...allStatusFilters, search: "db migration" }, now);
   assert.equal(searched.searchingAllLevels, true);
   assert.deepEqual(
     searched.tasks.map((t) => t.row.id),
@@ -146,37 +166,37 @@ test("filters by project, status, focus, assignee, subtasks, conversations, and 
   );
 
   assert.deepEqual(
-    filterTasks(index, null, { ...defaultTaskFilters, project: NO_PROJECT_VALUE }, now).tasks.map(
+    filterTasks(index, null, { ...allStatusFilters, project: NO_PROJECT_VALUE }, now).tasks.map(
       (t) => t.row.id,
     ),
     ["t1"],
   );
   assert.deepEqual(
-    filterTasks(index, null, { ...defaultTaskFilters, assignee: UNASSIGNED_VALUE }, now).tasks.map(
+    filterTasks(index, null, { ...allStatusFilters, assignee: UNASSIGNED_VALUE }, now).tasks.map(
       (t) => t.row.id,
     ),
     ["t1"],
   );
   assert.deepEqual(
-    filterTasks(index, null, { ...defaultTaskFilters, updated: "1h" }, now).tasks.map(
+    filterTasks(index, null, { ...allStatusFilters, updated: "1h" }, now).tasks.map(
       (t) => t.row.id,
     ),
     ["BILL-1"],
   );
   assert.deepEqual(
-    filterTasks(index, null, { ...defaultTaskFilters, hasSubtasks: "yes" }, now).tasks.map(
+    filterTasks(index, null, { ...allStatusFilters, hasSubtasks: "yes" }, now).tasks.map(
       (t) => t.row.id,
     ),
     ["BILL-1"],
   );
   assert.deepEqual(
-    filterTasks(index, null, { ...defaultTaskFilters, hasConversations: "yes" }, now).tasks.map(
+    filterTasks(index, null, { ...allStatusFilters, hasConversations: "yes" }, now).tasks.map(
       (t) => t.row.id,
     ),
     ["BILL-1"],
   );
   assert.deepEqual(
-    filterTasks(index, null, { ...defaultTaskFilters, tag: "weekly" }, now).tasks.map(
+    filterTasks(index, null, { ...allStatusFilters, tag: "weekly" }, now).tasks.map(
       (t) => t.row.id,
     ),
     ["DATA-1"],
@@ -214,26 +234,52 @@ test("filters by project, status, focus, assignee, subtasks, conversations, and 
     direction: "desc",
   });
   assert.deepEqual(
-    filterTasks(index, null, defaultTaskFilters, now, {
+    filterTasks(index, null, allStatusFilters, now, {
       column: "task",
       direction: "asc",
     }).tasks.map((t) => t.row.id),
     ["BILL-1", "t1", "DATA-1"],
   );
   assert.deepEqual(
-    filterTasks(index, null, defaultTaskFilters, now, {
+    filterTasks(index, null, allStatusFilters, now, {
       column: "updated",
       direction: "asc",
     }).tasks.map((t) => t.row.id),
     ["t1", "DATA-1", "BILL-1"],
   );
   assert.deepEqual(
-    filterTasks(index, null, defaultTaskFilters, now, {
+    filterTasks(index, null, allStatusFilters, now, {
       column: "subtasks",
       direction: "desc",
     }).tasks.map((t) => t.row.id),
     ["BILL-1", "DATA-1", "t1"],
   );
+
+  // Board helpers: column derivation, grouping, and drag-and-drop guards.
+  assert.deepEqual(boardColumnsFor([], 0), ["open", "blocked", "done"]);
+  assert.deepEqual(boardColumnsFor([], 2), ["open", "blocked", "done", "archived"]);
+  assert.deepEqual(boardColumnsFor(["done", "open"], 2), ["open", "done"]);
+
+  const grouped = groupTasksByStatus(top.tasks);
+  assert.deepEqual(
+    grouped.open.map((t) => t.row.id),
+    ["DATA-1"],
+  );
+  assert.deepEqual(
+    grouped.blocked.map((t) => t.row.id),
+    ["BILL-1"],
+  );
+  assert.deepEqual(
+    grouped.done.map((t) => t.row.id),
+    ["t1"],
+  );
+  assert.deepEqual(grouped.archived, []);
+
+  assert.equal(canDropTaskInStatus("open", "done"), true);
+  assert.equal(canDropTaskInStatus("done", "open"), true);
+  assert.equal(canDropTaskInStatus("open", "archived"), true);
+  assert.equal(canDropTaskInStatus("open", "blocked"), false);
+  assert.equal(canDropTaskInStatus("done", "done"), false);
 });
 
 test("collects hierarchical project options, filters project subtrees, and formats relative ages", () => {

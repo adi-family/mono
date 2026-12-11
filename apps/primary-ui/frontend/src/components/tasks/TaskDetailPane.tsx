@@ -24,6 +24,7 @@ import {
   Terminal,
   Trash2,
   User,
+  X,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Button, cn } from "@design-system/ui";
@@ -152,6 +153,7 @@ export function TaskDetailPane({
   busy,
   actionError,
   onBackToList,
+  onClose,
   onFocus,
   onSelectParent,
   onOpenSubtask,
@@ -172,6 +174,7 @@ export function TaskDetailPane({
   busy: boolean;
   actionError: string | null;
   onBackToList: () => void;
+  onClose?: () => void;
   onFocus: () => void;
   onSelectParent: (parentId: string) => void;
   onOpenSubtask: (subtaskId: string) => void;
@@ -436,6 +439,18 @@ export function TaskDetailPane({
               </div>
             )}
           </div>
+
+          {onClose && (
+            <button
+              type="button"
+              aria-label="Close task detail"
+              data-slot="task-detail-close"
+              onClick={onClose}
+              className="text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:ring-ring hidden size-8 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2 lg:inline-flex"
+            >
+              <X aria-hidden="true" strokeWidth={1.75} className="size-4" />
+            </button>
+          )}
         </div>
 
         <h2 className="text-foreground text-lg leading-snug font-semibold wrap-anywhere">
