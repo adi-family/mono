@@ -1,0 +1,1292 @@
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Code,
+  LoaderCircle,
+  Plus,
+  SlidersHorizontal,
+  Terminal,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { Link } from "react-router-dom";
+
+import { Badge, Button, Field, Input, Select, Switch, Textarea, cn } from "@design-system/ui";
+
+import {
+  agentDraftOf,
+  agentDraftProblem,
+  agentHref,
+  effectiveRuntime,
+  emptyAgentDraft,
+  fieldApplies,
+  hasToolToken,
+  loadMcpServers,
+  loadSettingsKnowledge,
+  loadSettingsProjects,
+  loadTools,
+  mcpServersKey,
+  moveItem,
+  projectLabel,
+  runtimeFieldsFor,
+  saveAgentBody,
+  secretKey,
+  settingsKnowledgeKey,
+  settingsProjectsKey,
+  sortKnowledgeForAgent,
+  sortSecretsForAgent,
+  toggleToolToken,
+  toolsKey,
+  type AgentBackendRow,
+  type AgentDraft,
+  type AgentDto,
+  type AgentFormField,
+  type AgentFormSpec,
+  type LlmBackend,
+  type SaveAgent,
+  type SecretRef,
+} from "../../lib/agents";
+import { formatTokens, isGroupBackend } from "../../lib/llm-backends";
+import { loadSecrets, secretsKey } from "../../lib/secrets";
+import { ComplexMultiSelect, type ComplexSelectItem } from "./ComplexMultiSelect";
+import { SystemPromptField } from "./SystemPromptField";
+
+function Section({
+  title,
+  hint,
+  children,
+}: {
+  title: string;
+  hint?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <fieldset className="min-w-0 space-y-4">
+      <legend className="text-sm font-medium">{title}</legend>
+      {hint && <p className="text-muted-foreground -mt-2 text-xs leading-relaxed">{hint}</p>}
+      {children}
+    </fieldset>
+  );
+}
+
+function Disclosure({
+  title,
+  summary,
+  hint,
+  defaultOpen = false,
+  children,
+}: {
+  title: string;
+  summary?: string;
+  hint?: ReactNode;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className="rounded-lg border">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/40"
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          {open ? (
+            <ChevronDown className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
+          )}
+          <span className="text-sm font-medium">{title}</span>
+        </span>
+        {summary && <span className="text-muted-foreground shrink-0 text-xs">{summary}</span>}
+      </button>
+      {open && (
+        <div className="space-y-4 border-t px-4 py-4">
+          {hint && <p className="text-muted-foreground text-xs leading-relaxed">{hint}</p>}
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SwitchRow({
+  label,
+  hint,
+  checked,
+  onCheckedChange,
+  slot,
+}: {
+  label: string;
+  hint?: string;
+  checked: boolean;
+  onCheckedChange: (checked: boolean) => void;
+  slot?: string;
+}) {
+  return (
+    <div
+      data-slot={slot}
+      className="flex items-start justify-between gap-4 rounded-lg border px-3.5 py-2.5"
+    >
+      <div className="min-w-0">
+        <p className="text-sm font-medium">{label}</p>
+        {hint && <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">{hint}</p>}
+      </div>
+      <Switch checked={checked} onCheckedChange={onCheckedChange} aria-label={label} />
+    </div>
+  );
+}
+
+function SchemaFieldControl({
+  field,
+  value,
+  onChange,
+}: {
+  field: AgentFormField;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  if (field.type === "checkbox") {
+    return (
+      <div className={field.wide ? "sm:col-span-2" : undefined}>
+        <SwitchRow
+          label={field.label}
+          hint={field.hint}
+          checked={value === "true"}
+          onCheckedChange={(checked) => onChange(checked ? "true" : "")}
+        />
+      </div>
+    );
+  }
+
+  if (field.type === "select") {
+    const options = [
+      ...(field.required ? [] : [{ value: "", label: field.placeholder || "Default" }]),
+      ...(field.options ?? []).map((opt) => ({ value: opt.value, label: opt.label })),
+    ];
+    return (
+      <Field
+        label={field.label}
+        hint={field.hint || undefined}
+        className={field.wide ? "sm:col-span-2" : undefined}
+      >
+        {(control) => (
+          <Select
+            {...control}
+            name={field.name}
+            options={options}
+            value={value}
+            onValueChange={onChange}
+          />
+        )}
+      </Field>
+    );
+  }
+
+  if (field.type === "textarea") {
+    return (
+      <Field label={field.label} hint={field.hint || undefined} className="sm:col-span-2">
+        {(control) => (
+          <Textarea
+            {...control}
+            name={field.name}
+            rows={4}
+            className={field.mono ? "font-mono text-xs" : undefined}
+            placeholder={field.placeholder || undefined}
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+          />
+        )}
+      </Field>
+    );
+  }
+
+  if (field.type === "tool_picker") {
+    const options = field.options ?? [];
+    return (
+      <Field label={field.label} hint={field.hint || undefined} className="sm:col-span-2">
+        {(control) => (
+          <div className="space-y-2">
+            {options.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {options.map((opt) => {
+                  const active = hasToolToken(value, opt.value);
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onChange(toggleToolToken(value, opt.value))}
+                      className={cn(
+                        "rounded-md border px-2 py-1 font-mono text-xs transition-colors",
+                        active
+                          ? "border-primary bg-primary/10 text-foreground font-medium"
+                          : "border-border text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <Input
+              {...control}
+              mono
+              name={field.name}
+              placeholder={field.placeholder || "e.g. Bash Read Edit"}
+              value={value}
+              onChange={(event) => onChange(event.target.value)}
+            />
+          </div>
+        )}
+      </Field>
+    );
+  }
+
+  return (
+    <Field
+      label={field.label}
+      hint={field.hint || undefined}
+      className={field.wide ? "sm:col-span-2" : undefined}
+    >
+      {(control) => (
+        <Input
+          {...control}
+          mono={field.mono}
+          name={field.name}
+          type={field.type === "number" || field.numeric ? "number" : "text"}
+          placeholder={field.placeholder || undefined}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      )}
+    </Field>
+  );
+}
+
+function BackendChainRow({
+  row,
+  index,
+  total,
+  known,
+  spec,
+  onMove,
+  onRemove,
+  onUpdateOverrides,
+}: {
+  row: AgentBackendRow;
+  index: number;
+  total: number;
+  known?: LlmBackend;
+  spec?: AgentFormSpec | null;
+  onMove: (to: number) => void;
+  onRemove: () => void;
+  onUpdateOverrides: (overrides: Record<string, unknown>) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const overrides = row.overrides ?? {};
+  const overrideCount = Object.keys(overrides).filter(
+    (k) => overrides[k] !== "" && overrides[k] !== null && overrides[k] !== undefined,
+  ).length;
+
+  const dialFields = useMemo(() => {
+    if (!spec || !known || isGroupBackend(known)) return [];
+    const runtime = known.runtime ?? "";
+    const provider = known.provider ?? "";
+    return spec.fields.filter((f) => f.owner === "dial" && fieldApplies(f, runtime, provider));
+  }, [spec, known]);
+
+  const overrideModel = typeof overrides.model === "string" ? overrides.model : "";
+  const effectiveModel = overrideModel || known?.model || "";
+
+  const setOverride = (key: string, value: string, numeric = false) => {
+    const next = { ...overrides };
+    const trimmed = value.trim();
+    if (!trimmed) {
+      delete next[key];
+    } else if (numeric) {
+      const parsed = Number(trimmed);
+      next[key] = Number.isFinite(parsed) ? parsed : trimmed;
+    } else {
+      next[key] = trimmed;
+    }
+    onUpdateOverrides(next);
+  };
+
+  return (
+    <li data-slot="agent-backend-row" className="rounded-lg border">
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+        <span className="text-muted-foreground w-5 text-center font-mono text-xs tabular-nums">
+          {index + 1}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-sm font-medium">{row.backend}</span>
+            {!known ? (
+              <Badge variant="warning">Not found</Badge>
+            ) : isGroupBackend(known) ? (
+              <Badge variant="muted">
+                Group · {(known.members ?? []).length}{" "}
+                {(known.members ?? []).length === 1 ? "member" : "members"}
+              </Badge>
+            ) : (
+              <span className="text-muted-foreground text-xs">
+                {[
+                  known.runtime,
+                  effectiveModel,
+                  known.context_tokens ? `${formatTokens(known.context_tokens)} ctx` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            )}
+            {known?.hold && <Badge variant="warning">{known.hold.describe}</Badge>}
+          </div>
+        </div>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            disabled={index === 0}
+            disabledReason="Already first in the chain"
+            aria-label={`Move ${row.backend} up`}
+            onClick={() => onMove(index - 1)}
+          >
+            <ArrowUp className="size-3.5" aria-hidden="true" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            disabled={index + 1 >= total}
+            disabledReason="Already last in the chain"
+            aria-label={`Move ${row.backend} down`}
+            onClick={() => onMove(index + 1)}
+          >
+            <ArrowDown className="size-3.5" aria-hidden="true" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-expanded={open}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+            Overrides{overrideCount > 0 ? ` (${overrideCount})` : ""}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={`Remove ${row.backend}`}
+            onClick={onRemove}
+          >
+            <X className="size-3.5" aria-hidden="true" />
+          </Button>
+        </div>
+      </div>
+      {open && (
+        <div className="grid gap-3 border-t bg-muted/20 p-3 sm:grid-cols-2">
+          <Field
+            label="Model override"
+            hint={
+              known?.model
+                ? `Backend default: ${known.model}`
+                : "Leave blank to use backend default."
+            }
+          >
+            {(control) => (
+              <Input
+                {...control}
+                mono
+                placeholder={known?.model || "Model id"}
+                value={overrideModel}
+                onChange={(e) => setOverride("model", e.target.value)}
+              />
+            )}
+          </Field>
+          {dialFields.map((field) => {
+            const raw = overrides[field.name];
+            const val = raw === undefined || raw === null ? "" : String(raw);
+            return (
+              <SchemaFieldControl
+                key={field.name}
+                field={field}
+                value={val}
+                onChange={(next) =>
+                  setOverride(field.name, next, field.type === "number" || field.numeric)
+                }
+              />
+            );
+          })}
+        </div>
+      )}
+    </li>
+  );
+}
+
+export function AgentEditor({
+  source,
+  spec,
+  agent,
+  allAgents,
+  llmBackends,
+  busy,
+  error,
+  onSave,
+  onDelete,
+  onRemoveSpawnRule,
+}: {
+  source?: string;
+  spec?: AgentFormSpec | null;
+  agent?: AgentDto;
+  allAgents: AgentDto[];
+  llmBackends: LlmBackend[];
+  busy: boolean;
+  error: string | null;
+  onSave: (body: SaveAgent) => Promise<void>;
+  onDelete?: () => void;
+  onRemoveSpawnRule?: (caller: string, rule: string) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<AgentDraft>(() =>
+    agent ? agentDraftOf(agent) : emptyAgentDraft(spec),
+  );
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [addBackendId, setAddBackendId] = useState("");
+  const [newSpawnRule, setNewSpawnRule] = useState("");
+
+  useEffect(() => {
+    setDraft(agent ? agentDraftOf(agent) : emptyAgentDraft(spec));
+    setValidationError(null);
+  }, [agent?.name, agent?.updated_at]);
+
+  const projectsQuery = useQuery({
+    queryKey: settingsProjectsKey(source),
+    queryFn: loadSettingsProjects(source),
+  });
+  const toolsQuery = useQuery({
+    queryKey: toolsKey(source),
+    queryFn: loadTools(source),
+  });
+  const mcpQuery = useQuery({
+    queryKey: mcpServersKey(source),
+    queryFn: loadMcpServers(source),
+  });
+  const knowledgeQuery = useQuery({
+    queryKey: settingsKnowledgeKey(source),
+    queryFn: loadSettingsKnowledge(source),
+  });
+  const secretsQuery = useQuery({
+    queryKey: secretsKey(source),
+    queryFn: loadSecrets(source),
+  });
+
+  const projects = projectsQuery.data ?? [];
+  const activeTools = (toolsQuery.data?.tools ?? []).filter((t) => !t.archived_at);
+  const mcpServers = mcpQuery.data?.servers ?? [];
+  const knowledgeBases = useMemo(
+    () => sortKnowledgeForAgent(knowledgeQuery.data?.bases ?? [], draft.project),
+    [knowledgeQuery.data?.bases, draft.project],
+  );
+  const secrets = useMemo(
+    () => sortSecretsForAgent(secretsQuery.data?.secrets ?? [], draft.project),
+    [secretsQuery.data?.secrets, draft.project],
+  );
+
+  const projectOptions = useMemo(
+    () => [
+      { value: "", label: "Global (no project)" },
+      ...projects.map((p) => ({ value: p.id, label: p.name })),
+    ],
+    [projects],
+  );
+
+  const runtime = effectiveRuntime(draft, llmBackends);
+  const provider = (draft.argumentValues.provider ?? "").trim();
+  const runtimeFields = useMemo(
+    () => runtimeFieldsFor(spec, runtime, provider),
+    [spec, runtime, provider],
+  );
+  const toolsSchemaField = useMemo(() => spec?.fields.find((f) => f.name === "tools"), [spec]);
+  const promptSchemaField = useMemo(
+    () => spec?.fields.find((f) => f.name === "system_prompt"),
+    [spec],
+  );
+
+  const availableBackends = useMemo(() => {
+    const used = new Set(draft.backends.map((r) => r.backend));
+    return llmBackends.filter((b) => !used.has(b.id));
+  }, [llmBackends, draft.backends]);
+
+  const backendPickerOptions = useMemo(
+    () => [
+      { value: "", label: availableBackends.length ? "Add an LLM backend…" : "All backends added" },
+      ...availableBackends.map((b) => ({
+        value: b.id,
+        label: b.label && b.label !== b.id ? `${b.label} (${b.id})` : b.id,
+      })),
+    ],
+    [availableBackends],
+  );
+
+  const runtimeOptions = useMemo(
+    () => [
+      { value: "", label: "Select a runtime…" },
+      ...(spec?.backends ?? []).map((b) => ({ value: b.id, label: `${b.label} (${b.id})` })),
+    ],
+    [spec],
+  );
+
+  const update = (patch: Partial<AgentDraft>) => {
+    setDraft((prev) => ({ ...prev, ...patch }));
+    setValidationError(null);
+  };
+
+  const setArg = (name: string, value: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      argumentValues: { ...prev.argumentValues, [name]: value },
+    }));
+  };
+
+  const toggleInList = (list: string[], value: string) =>
+    list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
+
+  const secretItems = useMemo<ComplexSelectItem[]>(() => {
+    const known: ComplexSelectItem[] = secrets.map((secret) => {
+      const scopeLabel = projectLabel(secret.project, projects);
+      return {
+        id: secretKey({ name: secret.name, project: secret.project ?? null }),
+        label: secret.name,
+        badge: scopeLabel,
+        group: scopeLabel,
+        description: secret.description ?? undefined,
+        keywords: [secret.name, scopeLabel, ...(secret.description ? [secret.description] : [])],
+      };
+    });
+    const knownIds = new Set(known.map((item) => item.id));
+    for (const ref of draft.secrets) {
+      const id = secretKey(ref);
+      if (!knownIds.has(id)) {
+        const scopeLabel = projectLabel(ref.project, projects);
+        known.push({ id, label: ref.name, badge: scopeLabel, group: scopeLabel });
+      }
+    }
+    return known;
+  }, [secrets, draft.secrets, projects]);
+
+  const selectedSecretIds = useMemo(
+    () => draft.secrets.map((ref) => secretKey(ref)),
+    [draft.secrets],
+  );
+
+  const toolItems = useMemo<ComplexSelectItem[]>(() => {
+    const known: ComplexSelectItem[] = activeTools.map((tool) => {
+      const label = tool.bin_name || tool.name;
+      return {
+        id: tool.id,
+        label,
+        badge: tool.system
+          ? "system"
+          : tool.project
+            ? projectLabel(tool.project, projects)
+            : undefined,
+        group: tool.system ? "System" : "Custom",
+        description: tool.description ?? undefined,
+        keywords: [
+          tool.name,
+          tool.bin_name,
+          tool.id,
+          ...(tool.system ? ["system"] : ["custom"]),
+          ...(tool.description ? [tool.description] : []),
+        ],
+      };
+    });
+    const knownIds = new Set(known.map((item) => item.id));
+    for (const id of draft.bin_tools) {
+      if (!knownIds.has(id)) {
+        known.push({ id, label: id, group: "Custom" });
+      }
+    }
+    return known;
+  }, [activeTools, draft.bin_tools, projects]);
+
+  const knowledgeItems = useMemo<ComplexSelectItem[]>(() => {
+    const known: ComplexSelectItem[] = knowledgeBases.map((base) => {
+      const group =
+        base.level === "global"
+          ? "Global"
+          : base.level === "project"
+            ? projectLabel(base.owner, projects)
+            : "Agent";
+      const badge = `${base.notes} ${base.notes === 1 ? "note" : "notes"}`;
+      return {
+        id: base.id,
+        label: base.id,
+        badge,
+        group,
+        description: base.description ?? undefined,
+        keywords: [
+          base.id,
+          base.name,
+          base.level,
+          group,
+          ...(base.description ? [base.description] : []),
+        ],
+      };
+    });
+    const knownIds = new Set(known.map((item) => item.id));
+    for (const id of draft.knowledge) {
+      if (!knownIds.has(id)) {
+        known.push({ id, label: id, group: "Other" });
+      }
+    }
+    return known;
+  }, [knowledgeBases, draft.knowledge, projects]);
+
+  const handleSecretsChange = (ids: string[]) => {
+    const next: SecretRef[] = ids.map((id) => {
+      const sep = id.indexOf("\u0001");
+      if (sep < 0) return { name: id, project: null };
+      const project = id.slice(0, sep);
+      const name = id.slice(sep + 1);
+      return { name, project: project || null };
+    });
+    update({ secrets: next });
+  };
+
+  const handleAddBackend = (id: string) => {
+    if (!id) return;
+    if (draft.backends.some((r) => r.backend === id)) return;
+    update({ backends: [...draft.backends, { backend: id }] });
+    setAddBackendId("");
+  };
+
+  const handleAddSpawnRule = () => {
+    const trimmed = newSpawnRule.trim();
+    if (!trimmed) return;
+    if (!draft.can_spawn.includes(trimmed)) {
+      update({ can_spawn: [...draft.can_spawn, trimmed] });
+    }
+    setNewSpawnRule("");
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const problem = agentDraftProblem(draft);
+    if (problem) {
+      setValidationError(problem);
+      return;
+    }
+    await onSave(saveAgentBody(draft, spec, llmBackends, agent?.name ?? null));
+  };
+
+  const hasEnvValues = Boolean(
+    draft.preludeText.trim() || draft.pathText.trim() || draft.envText.trim(),
+  );
+  const displayError = validationError ?? error;
+
+  const canSpawnMatches = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const rule of agent?.can_spawn ?? []) {
+      if (typeof rule.matches === "number") map.set(rule.rule, rule.matches);
+    }
+    return map;
+  }, [agent?.can_spawn]);
+
+  return (
+    <form
+      data-slot="agent-form"
+      aria-busy={busy}
+      noValidate
+      className="space-y-8"
+      onSubmit={(event) => void handleSubmit(event)}
+    >
+      {displayError && (
+        <div
+          role="alert"
+          className="border-destructive/40 bg-destructive/5 text-destructive rounded-lg border px-4 py-3 text-sm"
+        >
+          {displayError}
+        </div>
+      )}
+
+      {/* 1. Identity */}
+      <Section title="Agent">
+        <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2">
+          <Field
+            label="Name"
+            hint={
+              agent
+                ? "Changing the name renames this agent in place and keeps its history."
+                : "Short identifier used to address and launch this agent."
+            }
+          >
+            {(control) => (
+              <Input
+                {...control}
+                mono
+                name="name"
+                placeholder="e.g. coder"
+                value={draft.name}
+                onChange={(e) => update({ name: e.target.value })}
+              />
+            )}
+          </Field>
+
+          <Field
+            label="Project"
+            hint="Decides which project database, secrets, and knowledge bases this agent reaches."
+          >
+            {(control) => (
+              <Select
+                {...control}
+                name="project"
+                options={projectOptions}
+                value={draft.project}
+                onValueChange={(value) => update({ project: value })}
+              />
+            )}
+          </Field>
+
+          <Field
+            label="Tags"
+            hint="Comma-separated labels for filtering and grouping."
+            className="sm:col-span-2"
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="tags"
+                placeholder="e.g. coding, ops"
+                value={draft.tags}
+                onChange={(e) => update({ tags: e.target.value })}
+              />
+            )}
+          </Field>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <SwitchRow
+            label="Starred"
+            hint="Pinned near the top and always shown in the Mine filter."
+            checked={draft.starred}
+            onCheckedChange={(checked) => update({ starred: checked })}
+          />
+          <SwitchRow
+            label="Unattended"
+            hint="Runs without a human watching; the Ask tool refuses so the agent decides and states assumptions."
+            checked={draft.unattended}
+            onCheckedChange={(checked) => update({ unattended: checked })}
+          />
+        </div>
+      </Section>
+
+      {/* 2. Secrets */}
+      <Section
+        title="Secrets"
+        hint={
+          <>
+            Explicit allowlist of secrets decrypted and injected as environment variables into this
+            agent’s runs. Manage values in{" "}
+            <Link to="/settings/secrets" className="text-foreground underline underline-offset-4">
+              Secrets
+            </Link>
+            .
+          </>
+        }
+      >
+        {secrets.length === 0 && draft.secrets.length === 0 ? (
+          <p className="text-muted-foreground text-xs">No secrets stored on this machine yet.</p>
+        ) : (
+          <ComplexMultiSelect
+            slot="agent-secrets-picker"
+            title="Select secrets"
+            placeholder="No secrets attached."
+            searchPlaceholder="Search secrets by name, project, or description…"
+            emptyText="No matching secrets."
+            addLabel="Select secrets"
+            items={secretItems}
+            selectedIds={selectedSecretIds}
+            onChange={handleSecretsChange}
+          />
+        )}
+      </Section>
+
+      {/* 3. Tools & MCP */}
+      <Section
+        title="Tools & MCP servers"
+        hint="Configure code interpreters, ADI CLI tools (shimmed into PATH), and external MCP servers."
+      >
+        <div className="space-y-3">
+          <p className="text-xs font-medium text-muted-foreground">Code interpreters</p>
+          <div className="rounded-lg border px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium">Code-only mode</p>
+                <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+                  Restricts this agent to a single code interpreter tool with every other tool
+                  exposed as a function.
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Code-only mode"
+                data-slot="agent-code-only-picker"
+                data-value={draft.code_only}
+                className="bg-muted inline-flex shrink-0 items-center rounded-lg p-0.5 text-xs"
+              >
+                {(
+                  [
+                    { value: "", label: "Off", icon: Wrench },
+                    { value: "typescript", label: "TypeScript", icon: Code },
+                    { value: "python", label: "Python", icon: Terminal },
+                  ] as const
+                ).map((option) => {
+                  const Icon = option.icon;
+                  const active = draft.code_only === option.value;
+                  return (
+                    <button
+                      key={option.value || "off"}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => update({ code_only: option.value })}
+                      className={cn(
+                        "focus-visible:ring-ring/50 flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors outline-none focus-visible:ring-2",
+                        active
+                          ? "bg-background text-foreground font-medium shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+          {!draft.code_only && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <SwitchRow
+                label="PyCode"
+                hint="Enable a persistent Python interpreter tool beside Bash."
+                checked={draft.pycode}
+                onCheckedChange={(checked) => update({ pycode: checked })}
+              />
+              <SwitchRow
+                label="TsCode"
+                hint="Enable a persistent TypeScript (Bun) interpreter tool beside Bash."
+                checked={draft.tscode}
+                onCheckedChange={(checked) => update({ tscode: checked })}
+              />
+            </div>
+          )}
+        </div>
+
+        {(activeTools.length > 0 || draft.bin_tools.length > 0) && (
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-muted-foreground">ADI tools</p>
+            <ComplexMultiSelect
+              slot="agent-tools-picker"
+              title="Select ADI tools"
+              placeholder="No ADI tools attached."
+              searchPlaceholder="Search tools by name or description…"
+              emptyText="No matching tools."
+              addLabel="Select tools"
+              items={toolItems}
+              selectedIds={draft.bin_tools}
+              onChange={(nextIds) => update({ bin_tools: nextIds })}
+            />
+          </div>
+        )}
+
+        {toolsSchemaField && (
+          <div className="grid gap-4 sm:grid-cols-2">
+            <SchemaFieldControl
+              field={toolsSchemaField}
+              value={draft.argumentValues.tools ?? ""}
+              onChange={(value) => setArg("tools", value)}
+            />
+          </div>
+        )}
+
+        {mcpServers.length > 0 && (
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-muted-foreground">MCP servers</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {mcpServers.map((server) => {
+                const checked = draft.mcp.includes(server.id);
+                const missing = server.missing_secrets ?? [];
+                return (
+                  <label
+                    key={server.id}
+                    className={cn(
+                      "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-sm transition-colors",
+                      checked ? "border-primary/50 bg-primary/5" : "hover:bg-muted/40",
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      className="mt-1 accent-primary"
+                      checked={checked}
+                      onChange={() => update({ mcp: toggleInList(draft.mcp, server.id) })}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-1.5 font-mono text-xs font-medium">
+                        {server.name || server.id}
+                        {missing.length > 0 && (
+                          <Badge variant="warning">Missing {missing.length} secret(s)</Badge>
+                        )}
+                      </span>
+                      {server.description && (
+                        <span className="text-muted-foreground mt-0.5 block text-xs">
+                          {server.description}
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </Section>
+
+      {/* 4. System prompt */}
+      <Section
+        title="System prompt"
+        hint={promptSchemaField?.hint || "Standing instructions prepended to every conversation."}
+      >
+        <SystemPromptField
+          value={draft.argumentValues.system_prompt ?? ""}
+          placeholder={promptSchemaField?.placeholder}
+          source={source}
+          onChange={(next) => setArg("system_prompt", next)}
+        />
+      </Section>
+
+      {/* 5. LLM backends chain */}
+      <Section
+        title="LLM backends"
+        hint={
+          <>
+            Ordered LLM backends this agent may answer on, best first. When one hits a quota hold,
+            the run falls through to the next without losing context. Manage logins in{" "}
+            <Link
+              to="/settings/llm-backends"
+              className="text-foreground underline underline-offset-4"
+            >
+              LLM backends settings
+            </Link>
+            .
+          </>
+        }
+      >
+        {draft.backends.length === 0 ? (
+          <p className="text-muted-foreground rounded-lg border border-dashed px-4 py-3 text-sm">
+            No LLM backends in the chain yet — this agent will run on the legacy runtime configured
+            below.
+          </p>
+        ) : (
+          <ol className="space-y-2">
+            {draft.backends.map((row, index) => (
+              <BackendChainRow
+                key={`${row.backend}-${index}`}
+                row={row}
+                index={index}
+                total={draft.backends.length}
+                known={llmBackends.find((b) => b.id === row.backend)}
+                spec={spec}
+                onMove={(to) => update({ backends: moveItem(draft.backends, index, to) })}
+                onRemove={() => update({ backends: draft.backends.filter((_, i) => i !== index) })}
+                onUpdateOverrides={(overrides) =>
+                  update({
+                    backends: draft.backends.map((item, i) =>
+                      i === index ? { ...item, overrides } : item,
+                    ),
+                  })
+                }
+              />
+            ))}
+          </ol>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-56 flex-1">
+            <Select
+              aria-label="Add LLM backend"
+              options={backendPickerOptions}
+              value={addBackendId}
+              onValueChange={handleAddBackend}
+              disabled={availableBackends.length === 0}
+            />
+          </div>
+        </div>
+      </Section>
+
+      {/* 6. Runtime */}
+      <Section
+        title="Runtime"
+        hint={
+          draft.backends.length > 0
+            ? `Execution settings for ${runtime || "the first backend's runtime"}. Model and login come from the chain above.`
+            : "How this agent is executed when no LLM backend chain is configured."
+        }
+      >
+        <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2">
+          {draft.backends.length === 0 && (
+            <Field label="Runtime" className="sm:col-span-2">
+              {(control) => (
+                <Select
+                  {...control}
+                  name="backend"
+                  options={runtimeOptions}
+                  value={draft.backend}
+                  onValueChange={(value) => update({ backend: value })}
+                />
+              )}
+            </Field>
+          )}
+
+          {runtimeFields.map((field) => (
+            <SchemaFieldControl
+              key={field.name}
+              field={field}
+              value={draft.argumentValues[field.name] ?? ""}
+              onChange={(value) => setArg(field.name, value)}
+            />
+          ))}
+        </div>
+      </Section>
+
+      {/* 7. Knowledge & Dispatch */}
+      <Section title="Knowledge & task dispatch">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <SwitchRow
+            label="Own memory"
+            hint="Keep a dedicated agent memory knowledge base that this agent writes and others can read."
+            checked={draft.memory}
+            onCheckedChange={(checked) => update({ memory: checked })}
+          />
+          <SwitchRow
+            label="Task dispatch"
+            hint="Allow the dispatch tick to hand this agent ready tasks assigned to it."
+            checked={draft.dispatch}
+            onCheckedChange={(checked) => update({ dispatch: checked })}
+          />
+        </div>
+
+        {(knowledgeBases.length > 0 || draft.knowledge.length > 0) && (
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-muted-foreground">Knowledge bases</p>
+            <ComplexMultiSelect
+              slot="agent-knowledge-picker"
+              title="Select knowledge bases"
+              placeholder="No knowledge bases attached."
+              searchPlaceholder="Search knowledge bases by id, scope, or description…"
+              emptyText="No matching knowledge bases."
+              addLabel="Select knowledge bases"
+              items={knowledgeItems}
+              selectedIds={draft.knowledge}
+              onChange={(nextIds) => update({ knowledge: nextIds })}
+            />
+          </div>
+        )}
+      </Section>
+
+      {/* 8. Launching other agents */}
+      <Section
+        title="Launching other agents"
+        hint="Exact agent names, globs (e.g. dr-*), project:<id>, or * that this agent's runs are allowed to spawn."
+      >
+        <div className="space-y-2">
+          {draft.can_spawn.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {draft.can_spawn.map((rule) => {
+                const matches = canSpawnMatches.get(rule);
+                return (
+                  <span
+                    key={rule}
+                    className="inline-flex items-center gap-1.5 rounded-md border bg-muted/40 px-2.5 py-1 font-mono text-xs"
+                  >
+                    {rule}
+                    {typeof matches === "number" && (
+                      <span className="text-muted-foreground">({matches})</span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Remove rule ${rule}`}
+                      onClick={() =>
+                        update({ can_spawn: draft.can_spawn.filter((r) => r !== rule) })
+                      }
+                      className="text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              mono
+              className="max-w-xs"
+              placeholder="agent-name, prefix-*, project:id, or *"
+              value={newSpawnRule}
+              onChange={(e) => setNewSpawnRule(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleAddSpawnRule();
+                }
+              }}
+            />
+            <Button type="button" variant="outline" size="sm" onClick={handleAddSpawnRule}>
+              <Plus className="size-3.5" aria-hidden="true" />
+              Add rule
+            </Button>
+          </div>
+        </div>
+
+        {agent && (agent.spawned_by ?? []).length > 0 && (
+          <div className="space-y-2 pt-2">
+            <p className="text-xs font-medium text-muted-foreground">Can be launched by</p>
+            <ul className="divide-y rounded-lg border">
+              {(agent.spawned_by ?? []).map((entry) => (
+                <li
+                  key={`${entry.caller}:${entry.via}`}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                >
+                  <span className="flex flex-wrap items-center gap-2">
+                    <Link
+                      to={agentHref(entry.caller)}
+                      className="font-mono font-medium underline-offset-4 hover:underline"
+                    >
+                      {entry.caller}
+                    </Link>
+                    {!entry.exact && (
+                      <span className="text-muted-foreground">
+                        via <code className="font-mono">{entry.via}</code>
+                      </span>
+                    )}
+                  </span>
+                  {entry.exact && onRemoveSpawnRule && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy}
+                      disabledReason="Another action is in progress"
+                      onClick={() => void onRemoveSpawnRule(entry.caller, entry.via)}
+                    >
+                      Revoke
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </Section>
+
+      {/* 9. Run environment */}
+      <Disclosure
+        title="Run environment"
+        summary={hasEnvValues ? "Configured" : "Optional"}
+        hint="Commands run before the opening message, extra PATH directories, and literal environment variables."
+        defaultOpen={hasEnvValues}
+      >
+        <Field
+          label="Prelude commands"
+          hint="Shell commands run in order before the agent's first turn (one per line)."
+        >
+          {(control) => (
+            <Textarea
+              {...control}
+              rows={3}
+              className="font-mono text-xs"
+              placeholder="git status --short"
+              value={draft.preludeText}
+              onChange={(e) => update({ preludeText: e.target.value })}
+            />
+          )}
+        </Field>
+        <Field
+          label="Extra PATH directories"
+          hint="Prepended to PATH ahead of the machine default (one per line; ~ and $HOME expand)."
+        >
+          {(control) => (
+            <Textarea
+              {...control}
+              rows={2}
+              className="font-mono text-xs"
+              placeholder="~/.bun/bin"
+              value={draft.pathText}
+              onChange={(e) => update({ pathText: e.target.value })}
+            />
+          )}
+        </Field>
+        <Field label="Environment variables" hint="One KEY=VALUE per line. PATH is managed above.">
+          {(control) => (
+            <Textarea
+              {...control}
+              rows={3}
+              className="font-mono text-xs"
+              placeholder="RUST_LOG=info"
+              value={draft.envText}
+              onChange={(e) => update({ envText: e.target.value })}
+            />
+          )}
+        </Field>
+      </Disclosure>
+
+      {/* Unused prop guard: allAgents may be used for future autocomplete */}
+      <span className="hidden" data-agent-count={allAgents.length} />
+
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-5">
+        <div>
+          {agent && onDelete && (
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={busy}
+              disabledReason="Saving or deleting is in progress"
+              data-slot="agent-delete"
+              onClick={onDelete}
+            >
+              <Trash2 className="size-4" aria-hidden="true" />
+              Delete agent
+            </Button>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <Button asChild variant="ghost">
+            <Link to={agentHref()}>Cancel</Link>
+          </Button>
+          <Button
+            type="submit"
+            disabled={busy}
+            disabledReason="Saving is in progress"
+            data-slot="agent-save"
+          >
+            {busy && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}
+            {agent ? "Save changes" : "Create agent"}
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+}

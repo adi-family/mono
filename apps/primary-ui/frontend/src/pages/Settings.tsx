@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import {
   ArrowUpRight,
+  Bot,
   Brain,
   Gauge,
   KeyRound,
@@ -14,6 +15,7 @@ import { Link, Navigate, NavLink, useParams } from "react-router-dom";
 
 import { Button, SettingsLayout, SettingsNavItem } from "@design-system/ui";
 
+import { AgentsSettings } from "../components/settings/AgentsSettings";
 import { ControlPanelSettings } from "../components/settings/ControlPanelSettings";
 import { HomeSettings } from "../components/settings/HomeSettings";
 import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
@@ -30,6 +32,7 @@ type Section = { id: string; label: string; icon: LucideIcon; element: ReactNode
 /** The sections this page has so far. Everything else still lives in the old settings. */
 const sections: Section[] = [
   { id: "triggers", label: "Triggers", icon: Zap, element: <TriggersSettings /> },
+  { id: "agents", label: "Agents", icon: Bot, element: <AgentsSettings /> },
   { id: "secrets", label: "Secrets", icon: KeyRound, element: <SecretsSettings /> },
   {
     id: "llm-backends",

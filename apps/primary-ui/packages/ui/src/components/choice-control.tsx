@@ -57,9 +57,11 @@ export type ChoiceControlProps = Pick<
 const EMPTY_OPTIONS: readonly ChoiceOption[] = [];
 const normalize = (value: string) => value.trim().toLocaleLowerCase();
 const matches = (option: ChoiceOption, query: string) =>
-  [option.label, ...(option.keywords ?? [])].some((text) =>
-    normalize(text).includes(normalize(query)),
-  );
+  [
+    option.label,
+    ...(option.description ? [option.description] : []),
+    ...(option.keywords ?? []),
+  ].some((text) => normalize(text).includes(normalize(query)));
 
 function uniqueOptions(options: readonly ChoiceOption[]) {
   return Array.from(new Map(options.map((option) => [option.value, option])).values());
@@ -528,7 +530,14 @@ export function ChoiceControl({
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => choose(option)}
               >
-                <span className="min-w-0 flex-1 wrap-break-word">{option.label}</span>
+                <span className="min-w-0 flex-1 wrap-break-word">
+                  <span className="block">{option.label}</span>
+                  {option.description && (
+                    <span className="text-muted-foreground mt-0.5 block text-xs leading-snug">
+                      {option.description}
+                    </span>
+                  )}
+                </span>
                 {selected.some((item) => item.value === option.value) && (
                   <Check className="size-3.5 shrink-0" aria-hidden="true" />
                 )}
