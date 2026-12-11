@@ -4667,6 +4667,74 @@ pub struct FsContent {
     pub modified: Option<u64>,
 }
 
+/// Request body for `POST /api/fs/git-base` — fetch a text file's contents at a git ref (default
+/// `HEAD`) inside a git repository contained within the ADI store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitBaseRef {
+    /// The file path, relative to the store root.
+    pub path: String,
+    /// Optional git revision (e.g. `"HEAD"`, `"HEAD~1"`, `"main"`, or a commit SHA). Defaults to `"HEAD"`.
+    #[serde(default)]
+    pub git_ref: Option<String>,
+}
+
+/// `POST /api/fs/git-base` — git baseline contents for diffing a single store file against git.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitBaseContent {
+    /// The file path, relative to the store root.
+    pub path: String,
+    /// Whether the file lives inside a git repository within the ADI store.
+    pub in_git: bool,
+    /// Whether the file existed at `git_ref` (false for untracked / newly added files).
+    pub tracked: bool,
+    /// The git ref requested (e.g. `"HEAD"`).
+    pub git_ref: String,
+    /// Short commit hash that `git_ref` resolved to, when available.
+    #[serde(default)]
+    pub resolved_ref: Option<String>,
+    /// UTF-8 file contents at `git_ref` (`Some("")` when untracked, `None` when not in git).
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+/// Request body for `POST /api/fs/git-log` — list recent git commits for a file in the store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitLogRef {
+    /// The file path, relative to the store root.
+    pub path: String,
+    /// Maximum number of commits to return (default 30, capped at 100).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// One commit summary returned by `POST /api/fs/git-log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitCommit {
+    /// Full 40-character commit SHA.
+    pub sha: String,
+    /// Abbreviated commit SHA.
+    pub short_sha: String,
+    /// First line of the commit message.
+    pub subject: String,
+    /// Committer ISO-8601 timestamp.
+    pub date: String,
+}
+
+/// `POST /api/fs/git-log` — recent commits for a file (or its repo) so the UI can pick From/To refs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGitLog {
+    /// The file path, relative to the store root.
+    pub path: String,
+    /// Whether the file lives inside a git repository within the ADI store.
+    pub in_git: bool,
+    /// Current branch name, when on a branch (omitted in detached HEAD).
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Commits ordered newest-first.
+    #[serde(default)]
+    pub commits: Vec<FsGitCommit>,
+}
+
 /// Request body for saving a file in the store — `POST /api/fs/write`. Writes are atomic and
 /// create any missing parent directories within the store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  ArrowLeftRight,
   Check,
   ChevronRight,
   Code2,
@@ -11,27 +12,32 @@ import {
   Database,
   Eye,
   FileCode,
+  FileDiff,
   FileSpreadsheet,
   FileText,
   Folder,
   FolderOpen,
+  GitBranch,
   LoaderCircle,
   Redo2,
   RefreshCw,
   Save,
   SlidersHorizontal,
   Undo2,
+  X,
 } from "lucide-react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import { Button, CodeEditor, cn } from "@design-system/ui";
 
+import { DiffViewer } from "../components/file-viewers/DiffViewer";
 import { DocumentViewer } from "../components/file-viewers/DocumentViewer";
 import { MarkdownViewer } from "../components/file-viewers/MarkdownViewer";
 import { SpreadsheetViewer } from "../components/file-viewers/SpreadsheetViewer";
 import { SqliteViewer } from "../components/file-viewers/SqliteViewer";
 import { copyText } from "../lib/copy-text";
 import { decodeDocxBase64ToHtml, encodeHtmlToDocxBase64 } from "../lib/docx-codec";
+import { formatHtmlForDiff, formatWorkbookForDiff } from "../lib/file-diff";
 import {
   defaultModeForKind,
   fileKindForPath,
@@ -40,6 +46,8 @@ import {
   formatFileSize,
   fsBinaryKey,
   fsFileKey,
+  fsGitBaseKey,
+  fsGitLogKey,
   fsListKey,
   fsSqliteTablesKey,
   FsRequestError,
@@ -51,6 +59,8 @@ import {
   pathBreadcrumbs,
   readStoreFile,
   readStoreFileBinary,
+  readStoreFileGitBase,
+  readStoreFileGitLog,
   supportedModesForKind,
   writeStoreFile,
   writeStoreFileBinary,
@@ -58,6 +68,7 @@ import {
   type FileViewMode,
   type FsBinaryContent,
   type FsContent,
+  type FsGitCommit,
 } from "../lib/files";
 import { useFilesSource } from "../lib/files-source";
 import {
@@ -71,36 +82,49 @@ import { useUndoState } from "../lib/undo-history";
 
 function useRequestedPath(): {
   path: string;
+  comparePath: string | null;
+  gitRef: string | null;
   invalid: boolean;
   requestedMode: FileViewMode | null;
 } {
   const [searchParams] = useSearchParams();
   const { pathname } = useLocation();
+  const rawCompare = searchParams.get("compare");
+  const normalizedCompare = rawCompare ? normalizeFilePath(rawCompare) : "";
+  const comparePath = normalizedCompare || null;
+  const rawRef = searchParams.get("ref")?.trim();
+  const gitRef = rawRef || null;
   const rawMode = searchParams.get("mode");
   const requestedMode: FileViewMode | null =
-    rawMode === "interactive" || rawMode === "split" || rawMode === "view" || rawMode === "raw"
+    rawMode === "interactive" ||
+    rawMode === "split" ||
+    rawMode === "view" ||
+    rawMode === "raw" ||
+    rawMode === "diff"
       ? rawMode
-      : null;
+      : comparePath || gitRef
+        ? "diff"
+        : null;
 
   const fromQuery = searchParams.get("path");
   if (fromQuery !== null) {
     const normalized = normalizeFilePath(fromQuery);
     return normalized === null
-      ? { path: "", invalid: true, requestedMode }
-      : { path: normalized, invalid: false, requestedMode };
+      ? { path: "", comparePath: null, gitRef: null, invalid: true, requestedMode }
+      : { path: normalized, comparePath, gitRef, invalid: false, requestedMode };
   }
   if (pathname.startsWith("/files/")) {
     try {
       const raw = decodeURIComponent(pathname.slice("/files/".length));
       const normalized = normalizeFilePath(raw);
       return normalized === null
-        ? { path: "", invalid: true, requestedMode }
-        : { path: normalized, invalid: false, requestedMode };
+        ? { path: "", comparePath: null, gitRef: null, invalid: true, requestedMode }
+        : { path: normalized, comparePath, gitRef, invalid: false, requestedMode };
     } catch {
-      return { path: "", invalid: true, requestedMode };
+      return { path: "", comparePath: null, gitRef: null, invalid: true, requestedMode };
     }
   }
-  return { path: "", invalid: false, requestedMode };
+  return { path: "", comparePath: null, gitRef: null, invalid: false, requestedMode };
 }
 
 function isNotAFileError(error: unknown): boolean {
@@ -211,10 +235,14 @@ function DirectoryView({
 function ModeSwitcher({
   kind,
   mode,
+  showDiff = false,
+  dirty = false,
   onChange,
 }: {
   kind: FileKind;
   mode: FileViewMode;
+  showDiff?: boolean;
+  dirty?: boolean;
   onChange: (next: FileViewMode) => void;
 }) {
   const support = supportedModesForKind(kind);
@@ -224,6 +252,7 @@ function ModeSwitcher({
     enabled: boolean;
     icon: typeof Eye;
     title: string;
+    indicator?: boolean;
   }[] = [
     ...(support.interactive
       ? [
@@ -261,6 +290,18 @@ function ModeSwitcher({
       icon: Code2,
       title: support.rawReadOnly ? "Raw structure (read-only)" : "Raw text editor",
     },
+    ...(support.diff && showDiff
+      ? [
+          {
+            id: "diff" as const,
+            label: "Diff",
+            enabled: true,
+            icon: FileDiff,
+            title: dirty ? "Compare changes" : "Compare git history",
+            indicator: dirty,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -293,6 +334,13 @@ function ModeSwitcher({
           >
             <Icon aria-hidden="true" className="size-3" />
             <span className="hidden sm:inline">{item.label}</span>
+            {item.indicator && (
+              <span
+                aria-hidden="true"
+                data-slot="files-diff-indicator"
+                className="bg-warning size-1.5 shrink-0 rounded-full"
+              />
+            )}
           </button>
         );
       })}
@@ -300,9 +348,41 @@ function ModeSwitcher({
   );
 }
 
+function parseGitTargetRef(target: string): string | null {
+  return target.startsWith("git:") ? target.slice(4) : null;
+}
+
+function formatCommitOption(commit: FsGitCommit): string {
+  const subj =
+    commit.subject.length > 48 ? `${commit.subject.slice(0, 47).trimEnd()}…` : commit.subject;
+  return subj ? `${commit.short_sha} · ${subj}` : commit.short_sha;
+}
+
+function formatDiffTargetLabel(
+  target: string,
+  dirty: boolean,
+  commits: readonly FsGitCommit[],
+): string {
+  if (target === "working") return dirty ? "Working buffer (unsaved)" : "Working tree (disk)";
+  if (target === "disk") return "Saved (disk)";
+  const rev = parseGitTargetRef(target);
+  if (!rev) return target;
+  if (rev === "HEAD") {
+    const head = commits[0];
+    return head ? `HEAD (${head.short_sha})` : "HEAD";
+  }
+  const found = commits.find((c) => c.sha === rev || c.short_sha === rev);
+  return found ? `${found.short_sha}` : rev;
+}
+
 export function Files() {
   const [source] = useFilesSource();
-  const { path: activePath, invalid, requestedMode } = useRequestedPath();
+  const { path: activePath, comparePath, gitRef, invalid, requestedMode } = useRequestedPath();
+  const [diffTargets, setDiffTargets] = useState<{
+    key: string;
+    from: string;
+    to: string;
+  } | null>(null);
   const { hash } = useLocation();
   const targetLine = parseLineHash(hash);
   const editorContainerRef = useRef<HTMLDivElement>(null);
@@ -315,6 +395,10 @@ export function Files() {
   const isTextKind = !isBinaryKind && !isSqliteKind;
 
   const [modeState, setModeState] = useState<{ key: string; mode: FileViewMode }>({
+    key: "",
+    mode: "raw",
+  });
+  const [lastNonDiffMode, setLastNonDiffMode] = useState<{ key: string; mode: FileViewMode }>({
     key: "",
     mode: "raw",
   });
@@ -360,11 +444,21 @@ export function Files() {
 
   function handleModeChange(next: FileViewMode) {
     if (!support[next]) return;
+    if (next === "diff" && activeMode !== "diff") {
+      setLastNonDiffMode({ key: fileIdentity, mode: activeMode });
+    }
     setModeState({ key: fileIdentity, mode: next });
     if (fileKind === "docs" || fileKind === "docx") {
       setDocResetCounter((c) => c + 1);
     }
   }
+
+  const returnFromDiffMode: FileViewMode =
+    lastNonDiffMode.key === fileIdentity &&
+    lastNonDiffMode.mode !== "diff" &&
+    support[lastNonDiffMode.mode]
+      ? lastNonDiffMode.mode
+      : defaultModeForKind(fileKind);
 
   // Text file query
   const fileQuery = useQuery({
@@ -386,6 +480,83 @@ export function Files() {
     Boolean(activePath) &&
     ((isTextKind && fileQuery.isError && isNotAFileError(fileQuery.error)) ||
       (isBinaryKind && binaryQuery.isError && isNotAFileError(binaryQuery.error)));
+
+  // Optional base file query when comparing two files via `?compare=<path>`
+  const compareTextQuery = useQuery({
+    queryKey: fsFileKey(source, comparePath ?? ""),
+    queryFn: ({ signal }) => readStoreFile(source, comparePath ?? "", signal),
+    enabled: Boolean(comparePath) && !invalid && isTextKind && activeMode === "diff",
+    retry: false,
+  });
+
+  // Optional git baseline query for single-file git diff (default HEAD or `?ref=<rev>`)
+  const gitBaseQuery = useQuery({
+    queryKey: fsGitBaseKey(source, activePath, gitRef),
+    queryFn: ({ signal }) => readStoreFileGitBase(source, activePath, gitRef, signal),
+    enabled: Boolean(activePath) && !invalid && isTextKind && !isDirectory && !comparePath,
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const gitBase = gitBaseQuery.data?.in_git ? gitBaseQuery.data : null;
+  const hasGitChanges = Boolean(
+    gitBase && typeof gitBase.content === "string" && buffer !== gitBase.content,
+  );
+
+  // Recent git commits for the From/To diff selector (also tells us if history diff is possible)
+  const gitLogQuery = useQuery({
+    queryKey: fsGitLogKey(source, activePath),
+    queryFn: ({ signal }) => readStoreFileGitLog(source, activePath, 30, signal),
+    enabled:
+      Boolean(activePath) &&
+      !invalid &&
+      isTextKind &&
+      !isDirectory &&
+      !comparePath &&
+      Boolean(gitBase),
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const diffTargetKey = `${fileIdentity}::${gitRef ?? ""}`;
+  const defaultFromTarget = gitBase ? `git:${gitRef ?? "HEAD"}` : "disk";
+  const defaultToTarget = "working";
+  const activeFromTarget =
+    diffTargets?.key === diffTargetKey ? diffTargets.from : defaultFromTarget;
+  const activeToTarget = diffTargets?.key === diffTargetKey ? diffTargets.to : defaultToTarget;
+
+  const fromGitRef = parseGitTargetRef(activeFromTarget);
+  const toGitRef = parseGitTargetRef(activeToTarget);
+
+  const fromGitQuery = useQuery({
+    queryKey: fsGitBaseKey(source, activePath, fromGitRef),
+    queryFn: ({ signal }) => readStoreFileGitBase(source, activePath, fromGitRef, signal),
+    enabled:
+      Boolean(activePath) &&
+      !invalid &&
+      isTextKind &&
+      !isDirectory &&
+      !comparePath &&
+      activeMode === "diff" &&
+      Boolean(fromGitRef),
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const toGitQuery = useQuery({
+    queryKey: fsGitBaseKey(source, activePath, toGitRef),
+    queryFn: ({ signal }) => readStoreFileGitBase(source, activePath, toGitRef, signal),
+    enabled:
+      Boolean(activePath) &&
+      !invalid &&
+      isTextKind &&
+      !isDirectory &&
+      !comparePath &&
+      activeMode === "diff" &&
+      Boolean(toGitRef),
+    staleTime: 10_000,
+    retry: false,
+  });
 
   // Sync loaded text content into editor buffer.
   useEffect(() => {
@@ -495,6 +666,20 @@ export function Files() {
 
   const loadedSize = textLoaded?.size ?? binaryLoaded?.size ?? null;
 
+  const hasGitHistoryDiff = (gitLogQuery.data?.commits.length ?? 0) >= 2;
+  const canShowDiff =
+    support.diff &&
+    (dirty || Boolean(comparePath) || Boolean(gitRef) || hasGitChanges || hasGitHistoryDiff);
+  const diffPending = isTextKind && !comparePath && (fileQuery.isPending || gitBaseQuery.isPending);
+
+  // If the user is in Diff mode and a diff is no longer possible (e.g. after Save/Revert on a
+  // non-git file), return to the previous editor mode automatically.
+  useEffect(() => {
+    if (activeMode === "diff" && !diffPending && !canShowDiff) {
+      setModeState({ key: fileIdentity, mode: returnFromDiffMode });
+    }
+  }, [activeMode, diffPending, canShowDiff, fileIdentity, returnFromDiffMode]);
+
   // CSV / TSV workbook derived from `buffer` so interactive/view/raw stay in sync.
   const delimitedWorkbook = useMemo<WorkbookData | null>(() => {
     if (fileKind !== "csv" && fileKind !== "tsv") return null;
@@ -581,6 +766,12 @@ export function Files() {
       textHistory.reset(result.data.content);
       setDocResetCounter((c) => c + 1);
     }
+    if (!comparePath) {
+      await gitBaseQuery.refetch();
+      if (gitBase) {
+        await gitLogQuery.refetch();
+      }
+    }
   }
 
   const canUndo = isTextKind
@@ -598,7 +789,19 @@ export function Files() {
         ? docxHistory.canRedo
         : false;
   const isEditableMode =
-    !isSqliteKind && activeMode !== "view" && !(activeMode === "raw" && support.rawReadOnly);
+    !isSqliteKind &&
+    activeMode !== "view" &&
+    activeMode !== "diff" &&
+    !(activeMode === "raw" && support.rawReadOnly);
+
+  const parsedXlsxBaseline = useMemo<WorkbookData | null>(() => {
+    if (fileKind !== "xlsx" || activeMode !== "diff" || !xlsxBaseline) return null;
+    try {
+      return JSON.parse(xlsxBaseline) as WorkbookData;
+    } catch {
+      return null;
+    }
+  }, [fileKind, activeMode, xlsxBaseline]);
 
   function handleUndo() {
     if (!isEditableMode) return;
@@ -849,19 +1052,42 @@ export function Files() {
 
         {!isDirectory && (
           <div className="flex shrink-0 items-center gap-2">
-            <ModeSwitcher kind={fileKind} mode={activeMode} onChange={handleModeChange} />
+            <ModeSwitcher
+              kind={fileKind}
+              mode={activeMode}
+              showDiff={canShowDiff}
+              dirty={dirty || hasGitChanges}
+              onChange={handleModeChange}
+            />
 
-            {loadedSize !== null && (
-              <span
-                data-slot="files-status"
-                className={cn(
-                  "hidden text-xs md:inline",
-                  dirty ? "text-warning font-medium" : "text-muted-foreground",
-                )}
-              >
-                {dirty ? "Unsaved" : formatFileSize(loadedSize)}
-              </span>
-            )}
+            {loadedSize !== null &&
+              (dirty && support.diff ? (
+                <button
+                  type="button"
+                  data-slot="files-status"
+                  onClick={() =>
+                    handleModeChange(activeMode === "diff" ? returnFromDiffMode : "diff")
+                  }
+                  title={
+                    activeMode === "diff"
+                      ? "Return to editor"
+                      : "Click to view unsaved changes diff"
+                  }
+                  className="text-warning hover:underline hidden text-xs font-medium md:inline"
+                >
+                  Unsaved
+                </button>
+              ) : (
+                <span
+                  data-slot="files-status"
+                  className={cn(
+                    "hidden text-xs md:inline",
+                    dirty ? "text-warning font-medium" : "text-muted-foreground",
+                  )}
+                >
+                  {dirty ? "Unsaved" : formatFileSize(loadedSize)}
+                </span>
+              ))}
             {!isSqliteKind && (
               <div className="flex items-center gap-0.5">
                 <Button
@@ -972,6 +1198,287 @@ export function Files() {
             Retry
           </Button>
         </div>
+      ) : activeMode === "diff" && support.diff ? (
+        fileKind === "xlsx" ? (
+          <DiffViewer
+            path={activePath}
+            original={formatWorkbookForDiff(parsedXlsxBaseline)}
+            modified={formatWorkbookForDiff(xlsxWorkbook)}
+            note="Workbook sheet & row diff vs. saved XLSX on disk"
+            onRevert={
+              dirty && parsedXlsxBaseline
+                ? () => {
+                    setXlsxWorkbook(parsedXlsxBaseline);
+                  }
+                : undefined
+            }
+            onBackToEditor={() => handleModeChange(returnFromDiffMode)}
+          />
+        ) : fileKind === "docx" ? (
+          <DiffViewer
+            path={activePath}
+            original={formatHtmlForDiff(docxBaseline ?? "")}
+            modified={formatHtmlForDiff(docxHtml)}
+            note="Document HTML diff vs. saved DOCX on disk"
+            onRevert={
+              dirty && docxBaseline !== null
+                ? () => {
+                    setDocxHtml(docxBaseline);
+                    setDocResetCounter((c) => c + 1);
+                  }
+                : undefined
+            }
+            onBackToEditor={() => handleModeChange(returnFromDiffMode)}
+          />
+        ) : comparePath ? (
+          compareTextQuery.isPending ? (
+            <div className="flex flex-1 items-center justify-center p-6">
+              <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
+                <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
+                Loading comparison file…
+              </p>
+            </div>
+          ) : compareTextQuery.isError ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+              <p role="alert" className="text-destructive max-w-md text-sm">
+                Could not load comparison file <span className="font-mono">{comparePath}</span>:{" "}
+                {compareTextQuery.error.message}
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void compareTextQuery.refetch()}
+              >
+                Retry
+              </Button>
+            </div>
+          ) : (
+            <DiffViewer
+              path={activePath}
+              original={compareTextQuery.data.content}
+              modified={buffer}
+              note={`Comparing ${comparePath} → ${activePath}`}
+              originalLabel={comparePath}
+              modifiedLabel={dirty ? `${activePath} (unsaved)` : activePath}
+              headerBar={
+                <div
+                  data-slot="file-diff-range-bar"
+                  className="bg-muted/20 flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1.5 text-xs sm:px-4"
+                >
+                  <span className="text-muted-foreground font-medium">From</span>
+                  <span className="bg-background border-input max-w-[260px] truncate rounded-md border px-2 py-1 font-mono text-xs">
+                    {comparePath}
+                  </span>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="size-7"
+                    title="Swap From and To files"
+                    aria-label="Swap From and To files"
+                    onClick={() =>
+                      navigate(filesHref(comparePath, null, { compare: activePath, mode: "diff" }))
+                    }
+                  >
+                    <ArrowLeftRight aria-hidden="true" className="size-3.5" />
+                  </Button>
+                  <span className="text-muted-foreground font-medium">To</span>
+                  <span className="bg-background border-input max-w-[260px] truncate rounded-md border px-2 py-1 font-mono text-xs">
+                    {activePath}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="text-muted-foreground ml-auto h-7 px-2 text-xs"
+                    onClick={() => navigate(filesHref(activePath, null, { mode: "diff" }))}
+                    title="Exit two-file comparison"
+                  >
+                    <X aria-hidden="true" className="size-3.5" />
+                    Clear compare
+                  </Button>
+                </div>
+              }
+              onBackToEditor={() => handleModeChange(returnFromDiffMode)}
+            />
+          )
+        ) : (fromGitRef && fromGitQuery.isPending) || (toGitRef && toGitQuery.isPending) ? (
+          <div className="flex flex-1 items-center justify-center p-6">
+            <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
+              <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
+              Loading git revision…
+            </p>
+          </div>
+        ) : (fromGitRef && fromGitQuery.isError) || (toGitRef && toGitQuery.isError) ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <p role="alert" className="text-destructive max-w-md text-sm">
+              Could not load git revision:{" "}
+              {fromGitQuery.error?.message ?? toGitQuery.error?.message ?? "Unknown git error"}
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setDiffTargets({ key: diffTargetKey, from: "git:HEAD", to: "working" });
+              }}
+            >
+              Reset to HEAD → Working
+            </Button>
+          </div>
+        ) : (
+          (() => {
+            const commits = gitLogQuery.data?.commits ?? [];
+            const branch = gitLogQuery.data?.branch ?? null;
+            const selectOptions: { value: string; label: string }[] = [
+              {
+                value: "working",
+                label: dirty ? "Working buffer (unsaved)" : "Working tree (disk)",
+              },
+              ...(dirty ? [{ value: "disk", label: "Saved (disk)" }] : []),
+              ...(gitBase
+                ? [
+                    {
+                      value: "git:HEAD",
+                      label: commits[0]
+                        ? `HEAD (${commits[0].short_sha}) · ${commits[0].subject.slice(0, 42)}`
+                        : "HEAD",
+                    },
+                    ...commits.map((c) => ({
+                      value: `git:${c.sha}`,
+                      label: formatCommitOption(c),
+                    })),
+                  ]
+                : []),
+            ];
+
+            const ensureOption = (val: string) => {
+              if (!selectOptions.some((o) => o.value === val)) {
+                const rev = parseGitTargetRef(val);
+                selectOptions.push({ value: val, label: rev ? `Ref: ${rev}` : val });
+              }
+            };
+            ensureOption(activeFromTarget);
+            ensureOption(activeToTarget);
+
+            const resolveTargetText = (
+              target: string,
+              gitData: typeof fromGitQuery.data,
+            ): string => {
+              if (target === "working") return buffer;
+              if (target === "disk") return baseline?.content ?? "";
+              return gitData?.content ?? "";
+            };
+
+            const originalText = resolveTargetText(activeFromTarget, fromGitQuery.data);
+            const modifiedText = resolveTargetText(activeToTarget, toGitQuery.data);
+            const fromLabel = formatDiffTargetLabel(activeFromTarget, dirty, commits);
+            const toLabel = formatDiffTargetLabel(activeToTarget, dirty, commits);
+            const showRangeBar = Boolean(gitBase) || dirty;
+
+            return (
+              <DiffViewer
+                path={activePath}
+                original={originalText}
+                modified={modifiedText}
+                note={`${fromLabel} → ${toLabel}`}
+                originalLabel={fromLabel}
+                modifiedLabel={toLabel}
+                emptyTitle="No differences"
+                emptyDescription={`"${fromLabel}" and "${toLabel}" have identical contents for ${activePath}.`}
+                headerBar={
+                  showRangeBar ? (
+                    <div
+                      data-slot="file-diff-range-bar"
+                      className="bg-muted/20 flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1.5 text-xs sm:px-4"
+                    >
+                      {branch && (
+                        <span className="text-muted-foreground hidden items-center gap-1 font-mono text-[11px] lg:inline-flex">
+                          <GitBranch aria-hidden="true" className="size-3" />
+                          {branch}
+                        </span>
+                      )}
+                      <label className="flex min-w-0 items-center gap-1.5">
+                        <span className="text-muted-foreground shrink-0 font-medium">From</span>
+                        <select
+                          data-slot="file-diff-from"
+                          aria-label="Diff from"
+                          value={activeFromTarget}
+                          onChange={(e) =>
+                            setDiffTargets({
+                              key: diffTargetKey,
+                              from: e.target.value,
+                              to: activeToTarget,
+                            })
+                          }
+                          className="bg-background border-input focus-visible:ring-ring/50 h-7 max-w-[260px] truncate rounded-md border px-2 font-mono text-xs outline-none focus-visible:ring-2"
+                        >
+                          {selectOptions.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="size-7 shrink-0"
+                        data-slot="file-diff-swap"
+                        title="Swap From and To"
+                        aria-label="Swap From and To"
+                        onClick={() =>
+                          setDiffTargets({
+                            key: diffTargetKey,
+                            from: activeToTarget,
+                            to: activeFromTarget,
+                          })
+                        }
+                      >
+                        <ArrowLeftRight aria-hidden="true" className="size-3.5" />
+                      </Button>
+                      <label className="flex min-w-0 items-center gap-1.5">
+                        <span className="text-muted-foreground shrink-0 font-medium">To</span>
+                        <select
+                          data-slot="file-diff-to"
+                          aria-label="Diff to"
+                          value={activeToTarget}
+                          onChange={(e) =>
+                            setDiffTargets({
+                              key: diffTargetKey,
+                              from: activeFromTarget,
+                              to: e.target.value,
+                            })
+                          }
+                          className="bg-background border-input focus-visible:ring-ring/50 h-7 max-w-[260px] truncate rounded-md border px-2 font-mono text-xs outline-none focus-visible:ring-2"
+                        >
+                          {selectOptions.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  ) : undefined
+                }
+                onRevert={
+                  activeToTarget === "working" && originalText !== modifiedText
+                    ? () => {
+                        setBuffer(originalText);
+                        if (fileKind === "docs") {
+                          setDocResetCounter((c) => c + 1);
+                        }
+                      }
+                    : undefined
+                }
+                onBackToEditor={() => handleModeChange(returnFromDiffMode)}
+              />
+            );
+          })()
+        )
       ) : fileKind === "xlsx" ? (
         activeMode === "raw" ? (
           <div className="flex min-h-0 flex-1 flex-col">

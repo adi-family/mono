@@ -904,6 +904,8 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/projects/file/write") => handlers::write_file(projects, &req.body),
         ("POST", "/api/fs/list") => handlers::fs_list(projects, &req.body),
         ("POST", "/api/fs/read") => handlers::fs_read(projects, &req.body),
+        ("POST", "/api/fs/git-base") => handlers::fs_git_base(projects, &req.body),
+        ("POST", "/api/fs/git-log") => handlers::fs_git_log(projects, &req.body),
         ("POST", "/api/fs/write") => handlers::fs_write(projects, &req.body),
         ("POST", "/api/fs/create") => handlers::fs_create(projects, &req.body),
         ("POST", "/api/fs/read-binary") => handlers::fs_read_binary(projects, &req.body),

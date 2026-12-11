@@ -29,6 +29,7 @@ describe("fileKindForPath & modes", () => {
       assert.equal(supportedModesForKind(kind).split, hasSplit);
       assert.equal(supportedModesForKind(kind).view, true);
       assert.equal(supportedModesForKind(kind).raw, true);
+      assert.equal(supportedModesForKind(kind).diff, kind !== "sqlite");
     }
   });
 
@@ -38,6 +39,7 @@ describe("fileKindForPath & modes", () => {
     assert.equal(supportedModesForKind("text").interactive, false);
     assert.equal(supportedModesForKind("text").view, true);
     assert.equal(supportedModesForKind("text").raw, true);
+    assert.equal(supportedModesForKind("text").diff, true);
   });
 });
 

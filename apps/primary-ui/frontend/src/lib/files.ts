@@ -23,6 +23,29 @@ export interface FsContent {
   modified: number;
 }
 
+export interface FsGitBaseContent {
+  path: string;
+  in_git: boolean;
+  tracked: boolean;
+  git_ref: string;
+  resolved_ref?: string | null;
+  content?: string | null;
+}
+
+export interface FsGitCommit {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  date: string;
+}
+
+export interface FsGitLog {
+  path: string;
+  in_git: boolean;
+  branch?: string | null;
+  commits: FsGitCommit[];
+}
+
 export interface FsBinaryContent {
   path: string;
   base64: string;
@@ -68,13 +91,14 @@ export interface DbExecResult {
 
 export type FileKind = "xlsx" | "csv" | "tsv" | "md" | "docx" | "docs" | "sqlite" | "text";
 
-export type FileViewMode = "interactive" | "split" | "view" | "raw";
+export type FileViewMode = "interactive" | "split" | "view" | "raw" | "diff";
 
 export interface ModeSupport {
   interactive: boolean;
   split: boolean;
   view: boolean;
   raw: boolean;
+  diff: boolean;
   rawReadOnly?: boolean;
 }
 
@@ -94,6 +118,14 @@ export function fsListKey(source: string | undefined, dir: string) {
 
 export function fsFileKey(source: string | undefined, path: string) {
   return ["files", "read", source ?? "", path] as const;
+}
+
+export function fsGitBaseKey(source: string | undefined, path: string, gitRef?: string | null) {
+  return ["files", "git-base", source ?? "", path, gitRef ?? "HEAD"] as const;
+}
+
+export function fsGitLogKey(source: string | undefined, path: string) {
+  return ["files", "git-log", source ?? "", path] as const;
 }
 
 export function fsBinaryKey(source: string | undefined, path: string) {
@@ -206,21 +238,36 @@ export function fileKindForPath(path: string): FileKind {
   }
 }
 
-/** Which of the viewer modes (`interactive`, `split`, `view`, `raw`) a file kind supports. */
+/** Which of the viewer modes (`interactive`, `split`, `view`, `raw`, `diff`) a file kind supports. */
 export function supportedModesForKind(kind: FileKind): ModeSupport {
   switch (kind) {
     case "xlsx":
     case "docx":
+      return {
+        interactive: true,
+        split: false,
+        view: true,
+        raw: true,
+        diff: true,
+        rawReadOnly: true,
+      };
     case "sqlite":
-      return { interactive: true, split: false, view: true, raw: true, rawReadOnly: true };
+      return {
+        interactive: true,
+        split: false,
+        view: true,
+        raw: true,
+        diff: false,
+        rawReadOnly: true,
+      };
     case "md":
-      return { interactive: false, split: true, view: true, raw: true };
+      return { interactive: false, split: true, view: true, raw: true, diff: true };
     case "csv":
     case "tsv":
     case "docs":
-      return { interactive: true, split: true, view: true, raw: true };
+      return { interactive: true, split: true, view: true, raw: true, diff: true };
     case "text":
-      return { interactive: false, split: false, view: true, raw: true };
+      return { interactive: false, split: false, view: true, raw: true, diff: true };
   }
 }
 
@@ -285,11 +332,21 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function filesHref(path?: string | null, line?: number | null): string {
+export function filesHref(
+  path?: string | null,
+  line?: number | null,
+  options?: { mode?: FileViewMode | null; compare?: string | null; ref?: string | null },
+): string {
   const clean = path ? normalizeFilePath(path) : "";
   if (!clean) return "/files";
+  const params = new URLSearchParams({ path: clean });
+  const cleanCompare = options?.compare ? normalizeFilePath(options.compare) : "";
+  if (cleanCompare) params.set("compare", cleanCompare);
+  const cleanRef = options?.ref?.trim();
+  if (cleanRef) params.set("ref", cleanRef);
+  if (options?.mode) params.set("mode", options.mode);
   const hash = line && Number.isInteger(line) && line > 0 ? `#L${line}` : "";
-  return `/files?${new URLSearchParams({ path: clean })}${hash}`;
+  return `/files?${params}${hash}`;
 }
 
 export function parseLineHash(hash: string): number | null {
@@ -303,6 +360,9 @@ export type ParsedStoreFileLink = {
   path: string;
   source?: string;
   line?: number;
+  mode?: FileViewMode;
+  compare?: string;
+  ref?: string;
 };
 
 const STORE_ROOT_MARKER = /(?:^~\/|\/)\.(?:adi|adi-dev)\/mono\/(.+)$/;
@@ -408,23 +468,46 @@ function stripTrailingLine(raw: string): { path: string; line?: number } {
   };
 }
 
-function extractFilesRoutePath(url: URL): { path: string; line?: number } | null {
+function parseFileViewMode(raw: string | null): FileViewMode | undefined {
+  return raw === "interactive" ||
+    raw === "split" ||
+    raw === "view" ||
+    raw === "raw" ||
+    raw === "diff"
+    ? raw
+    : undefined;
+}
+
+function extractFilesRoutePath(
+  url: URL,
+): { path: string; line?: number; mode?: FileViewMode; compare?: string; ref?: string } | null {
   const pathname = url.pathname.replace(/\/+$/, "");
   const hashLine = parseLineHash(url.hash) ?? undefined;
+  const mode = parseFileViewMode(url.searchParams.get("mode"));
+  const rawCompare = url.searchParams.get("compare");
+  const compare = rawCompare ? (normalizeFilePath(rawCompare) ?? undefined) : undefined;
+  const rawRef = url.searchParams.get("ref")?.trim();
+  const ref = rawRef || undefined;
+  const extras = {
+    ...(mode ? { mode } : {}),
+    ...(compare ? { compare } : {}),
+    ...(ref ? { ref } : {}),
+  };
+
   if (pathname === "/files") {
     const param = url.searchParams.get("path");
     if (!param) return null;
     const stripped = stripTrailingLine(param);
     const normalized = normalizeFilePath(stripped.path);
     const line = hashLine ?? stripped.line;
-    return normalized ? { path: normalized, ...(line ? { line } : {}) } : null;
+    return normalized ? { path: normalized, ...(line ? { line } : {}), ...extras } : null;
   }
   if (pathname.startsWith("/files/")) {
     try {
       const stripped = stripTrailingLine(decodeURIComponent(pathname.slice("/files/".length)));
       const normalized = normalizeFilePath(stripped.path);
       const line = hashLine ?? stripped.line;
-      return normalized ? { path: normalized, ...(line ? { line } : {}) } : null;
+      return normalized ? { path: normalized, ...(line ? { line } : {}), ...extras } : null;
     } catch {
       return null;
     }
@@ -570,6 +653,28 @@ export async function readStoreFile(
   signal?: AbortSignal,
 ): Promise<FsContent> {
   return fsRequest<FsContent>(source, "/fs/read", { path }, signal);
+}
+
+/** Read a text file's git baseline (default `HEAD`) when it lives in a git repo inside the store. */
+export async function readStoreFileGitBase(
+  source: string | undefined,
+  path: string,
+  gitRef?: string | null,
+  signal?: AbortSignal,
+): Promise<FsGitBaseContent> {
+  const body: Record<string, unknown> = { path };
+  if (gitRef?.trim()) body.git_ref = gitRef.trim();
+  return fsRequest<FsGitBaseContent>(source, "/fs/git-base", body, signal);
+}
+
+/** List recent git commits touching a file (or its repo) for the diff From/To picker. */
+export async function readStoreFileGitLog(
+  source: string | undefined,
+  path: string,
+  limit = 30,
+  signal?: AbortSignal,
+): Promise<FsGitLog> {
+  return fsRequest<FsGitLog>(source, "/fs/git-log", { path, limit }, signal);
 }
 
 /** Atomically save one text file inside the ADI store. */

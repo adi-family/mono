@@ -17,7 +17,12 @@ import remarkGfm from "remark-gfm";
 
 import { Button } from "@design-system/ui";
 import { copyText } from "../lib/copy-text";
-import { detectStoreFileLink, filesHref, parseStoreFileHref } from "../lib/files";
+import {
+  detectStoreFileLink,
+  filesHref,
+  parseStoreFileHref,
+  type FileViewMode,
+} from "../lib/files";
 import { setFilesSource } from "../lib/files-source";
 import { ResourceLabel, splitResourcePath } from "./ResourceLabel";
 
@@ -27,16 +32,28 @@ const InsideLinkContext = createContext(false);
 function StoreFileChip({
   path,
   line,
+  mode,
+  compare,
+  gitRef,
   source,
   children,
 }: {
   path: string;
   line?: number;
+  mode?: FileViewMode;
+  compare?: string;
+  gitRef?: string;
   source?: string;
   children?: ReactNode;
 }) {
-  const to = filesHref(path, line);
-  const title = line ? `Open ${path} at line ${line} in Files` : `Open ${path} in Files`;
+  const to = filesHref(path, line, { mode, compare, ref: gitRef });
+  const title = compare
+    ? `Compare ${compare} against ${path} in Files`
+    : mode === "diff" || gitRef
+      ? `Open git diff for ${path}${gitRef ? ` (${gitRef})` : ""} in Files`
+      : line
+        ? `Open ${path} at line ${line} in Files`
+        : `Open ${path} in Files`;
   const onClick = () => {
     setFilesSource(source);
   };
@@ -160,6 +177,9 @@ function createComponents(source?: string): Components {
             <StoreFileChip
               path={storeLink.path}
               line={storeLink.line}
+              mode={storeLink.mode}
+              compare={storeLink.compare}
+              gitRef={storeLink.ref}
               source={storeLink.source ?? source}
             >
               {children}

@@ -59,8 +59,12 @@ describe("files path helpers", () => {
       "/files?path=projects%2Fdemo%2Fconfig.toml",
     );
     assert.equal(
-      filesHref("sessions/bb-athz-solver/1795688667713-0000.tscode.ts", 1510),
-      "/files?path=sessions%2Fbb-athz-solver%2F1795688667713-0000.tscode.ts#L1510",
+      filesHref("samples/v2.md", null, { compare: "samples/v1.md", mode: "diff" }),
+      "/files?path=samples%2Fv2.md&compare=samples%2Fv1.md&mode=diff",
+    );
+    assert.equal(
+      filesHref("projects/demo/README.md", null, { ref: "HEAD~1", mode: "diff" }),
+      "/files?path=projects%2Fdemo%2FREADME.md&ref=HEAD%7E1&mode=diff",
     );
   });
 });
@@ -129,6 +133,22 @@ describe("agent file link parsing and auto-detection", () => {
     assert.deepEqual(parseStoreFileHref("file:///Users/me/.adi/mono/agents/adi-agent.toml"), {
       path: "agents/adi-agent.toml",
     });
+    assert.deepEqual(
+      parseStoreFileHref("/files?path=samples/v2.md&compare=samples/v1.md&mode=diff"),
+      {
+        path: "samples/v2.md",
+        compare: "samples/v1.md",
+        mode: "diff",
+      },
+    );
+    assert.deepEqual(
+      parseStoreFileHref("/files?path=projects/demo/README.md&ref=HEAD~1&mode=diff"),
+      {
+        path: "projects/demo/README.md",
+        ref: "HEAD~1",
+        mode: "diff",
+      },
+    );
     assert.equal(parseStoreFileHref("/files?path=../etc/passwd"), null);
     assert.equal(parseStoreFileHref("https://example.com/files?path=agents/a.toml"), null);
     assert.equal(parseStoreFileHref("file:///Users/me/other/file.txt"), null);

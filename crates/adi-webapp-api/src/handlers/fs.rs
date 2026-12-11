@@ -6,14 +6,17 @@
 //! ADI store — projects, tasks, agents, dashboards, hive — and no further. Everything the app
 //! owns is reachable; the user's home, their keys, and the rest of the disk are not.
 
+use std::path::PathBuf;
+use std::process::Command;
+
 use adi_fs::Jail;
 use adi_projects::Projects;
 use base64::Engine as _;
 
 use crate::types::{
     DbColumnDto, DbExecResult, DbQueryResult, DbTableDto, FsBinaryContent, FsContent, FsCreate,
-    FsListing, FsRef, FsSqliteQuery, FsSqliteRef, FsSqliteSchema, FsSqliteTables, FsWrite,
-    FsWriteBinary,
+    FsGitBaseContent, FsGitBaseRef, FsGitCommit, FsGitLog, FsGitLogRef, FsListing, FsRef,
+    FsSqliteQuery, FsSqliteRef, FsSqliteSchema, FsSqliteTables, FsWrite, FsWriteBinary,
 };
 
 use super::files::{MAX_TEXT_BYTES, normalize_rel, parent_rel};
@@ -110,7 +113,257 @@ pub fn fs_create(store: &Projects, body: &[u8]) -> Response {
     }
 }
 
-/// `POST /api/fs/read-binary` — read one binary file inside the ADI store as base64.
+/// Locate the git repo root (confined inside the store jail) and repo-relative POSIX path for `rel`.
+fn resolve_store_git_file(jail: &Jail, rel: &str) -> Result<Option<(PathBuf, String)>, Response> {
+    let file_path = jail
+        .resolve_existing_file(rel)
+        .map_err(|e| Response::from(&e))?;
+    let Some(parent_dir) = file_path.parent() else {
+        return Ok(None);
+    };
+    let Ok(toplevel) = Command::new("git")
+        .arg("-C")
+        .arg(parent_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+    else {
+        return Ok(None);
+    };
+    if !toplevel.status.success() {
+        return Ok(None);
+    }
+    let raw_repo_root = String::from_utf8_lossy(&toplevel.stdout).trim().to_string();
+    let Ok(repo_root) = PathBuf::from(&raw_repo_root).canonicalize() else {
+        return Ok(None);
+    };
+    let Ok(store_root) = jail.base().canonicalize() else {
+        return Err(error(500, "could not resolve store root"));
+    };
+    if !repo_root.starts_with(&store_root) {
+        return Ok(None);
+    }
+    let Ok(rel_in_repo) = file_path.strip_prefix(&repo_root) else {
+        return Ok(None);
+    };
+    let rel_git_path = rel_in_repo
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok(Some((repo_root, rel_git_path)))
+}
+
+/// `POST /api/fs/git-base` — read a text file's git baseline (default `HEAD`) when it lives inside
+/// a git repository contained within the ADI store. Returns `in_git: false` (200) for non-git files
+/// so callers can seamlessly fall back to disk-vs-unsaved diffing.
+#[must_use]
+pub fn fs_git_base(store: &Projects, body: &[u8]) -> Response {
+    let req = require!(body, FsGitBaseRef);
+    let git_ref = req
+        .git_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD")
+        .to_string();
+
+    if git_ref.starts_with('-')
+        || git_ref.contains(':')
+        || git_ref.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return error(400, &format!("invalid git ref: {git_ref}"));
+    }
+
+    let jail = store_jail(store);
+    let norm_path = normalize_rel(&req.path);
+    let (repo_root, rel_git_path) = match resolve_store_git_file(&jail, &req.path) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return ok_json(&FsGitBaseContent {
+                path: norm_path,
+                in_git: false,
+                tracked: false,
+                git_ref,
+                resolved_ref: None,
+                content: None,
+            });
+        }
+        Err(resp) => return resp,
+    };
+
+    let rev = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args([
+            "rev-parse",
+            "--short",
+            "--verify",
+            &format!("{git_ref}^{{commit}}"),
+        ])
+        .output();
+    let resolved_ref = match rev {
+        Ok(out) if out.status.success() => {
+            let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if short.is_empty() { None } else { Some(short) }
+        }
+        _ => {
+            if git_ref == "HEAD" {
+                // Brand-new git repo with no commits yet — treat file as untracked/new.
+                return ok_json(&FsGitBaseContent {
+                    path: norm_path,
+                    in_git: true,
+                    tracked: false,
+                    git_ref,
+                    resolved_ref: None,
+                    content: Some(String::new()),
+                });
+            }
+            return error(400, &format!("unknown git ref: {git_ref}"));
+        }
+    };
+
+    let show = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["show", &format!("{git_ref}:{rel_git_path}")])
+        .output();
+    let Ok(show) = show else {
+        return error(500, "could not invoke git");
+    };
+    if !show.status.success() {
+        // File did not exist at `git_ref` (untracked or newly added).
+        return ok_json(&FsGitBaseContent {
+            path: norm_path,
+            in_git: true,
+            tracked: false,
+            git_ref,
+            resolved_ref,
+            content: Some(String::new()),
+        });
+    }
+    if show.stdout.len() as u64 > MAX_TEXT_BYTES {
+        return error(
+            413,
+            &format!(
+                "git base file too large to diff ({} bytes, max {MAX_TEXT_BYTES})",
+                show.stdout.len()
+            ),
+        );
+    }
+    let content = match String::from_utf8(show.stdout) {
+        Ok(text) => text,
+        Err(_) => {
+            return error(
+                400,
+                "git base version is binary and cannot be diffed as text",
+            );
+        }
+    };
+
+    ok_json(&FsGitBaseContent {
+        path: norm_path,
+        in_git: true,
+        tracked: true,
+        git_ref,
+        resolved_ref,
+        content: Some(content),
+    })
+}
+
+/// `POST /api/fs/git-log` — list recent commits touching a jailed file (falling back to repo commits
+/// if the file is untracked) so the diff viewer can populate From/To selectors.
+#[must_use]
+pub fn fs_git_log(store: &Projects, body: &[u8]) -> Response {
+    let req = require!(body, FsGitLogRef);
+    let limit = req.limit.unwrap_or(30).clamp(1, 100);
+    let jail = store_jail(store);
+    let norm_path = normalize_rel(&req.path);
+
+    let (repo_root, rel_git_path) = match resolve_store_git_file(&jail, &req.path) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return ok_json(&FsGitLog {
+                path: norm_path,
+                in_git: false,
+                branch: None,
+                commits: Vec::new(),
+            });
+        }
+        Err(resp) => return resp,
+    };
+
+    let branch = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|b| !b.is_empty() && b != "HEAD");
+
+    let parse_log = |raw: &[u8]| -> Vec<FsGitCommit> {
+        String::from_utf8_lossy(raw)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(4, '\x1f');
+                let sha = parts.next()?.trim().to_string();
+                let short_sha = parts.next()?.trim().to_string();
+                let subject = parts.next()?.trim().to_string();
+                let date = parts.next()?.trim().to_string();
+                if sha.is_empty() || short_sha.is_empty() {
+                    return None;
+                }
+                Some(FsGitCommit {
+                    sha,
+                    short_sha,
+                    subject,
+                    date,
+                })
+            })
+            .collect()
+    };
+
+    let limit_arg = limit.to_string();
+    let file_log = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args([
+            "log",
+            "-n",
+            &limit_arg,
+            "--format=%H%x1f%h%x1f%s%x1f%cI",
+            "--",
+            &rel_git_path,
+        ])
+        .output();
+    let mut commits = match file_log {
+        Ok(out) if out.status.success() => parse_log(&out.stdout),
+        _ => Vec::new(),
+    };
+
+    if commits.is_empty() {
+        let repo_log = Command::new("git")
+            .arg("-C")
+            .arg(&repo_root)
+            .args(["log", "-n", &limit_arg, "--format=%H%x1f%h%x1f%s%x1f%cI"])
+            .output();
+        if let Ok(out) = repo_log
+            && out.status.success()
+        {
+            commits = parse_log(&out.stdout);
+        }
+    }
+
+    ok_json(&FsGitLog {
+        path: norm_path,
+        in_git: true,
+        branch,
+        commits,
+    })
+}
+
+/// `POST /api/fs/read-binary` — one binary file's raw bytes as base64, read through the store jail.
 /// Files over [`MAX_BINARY_BYTES`] are refused.
 #[must_use]
 pub fn fs_read_binary(store: &Projects, body: &[u8]) -> Response {
@@ -361,6 +614,22 @@ impl FromBody for FsWrite {
 impl FromBody for FsCreate {
     const EXPECTED: &'static str =
         "expected JSON body { \"path\": \"…\", \"kind\": \"file\" | \"dir\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.path.trim().is_empty()
+    }
+}
+
+impl FromBody for FsGitBaseRef {
+    const EXPECTED: &'static str = "expected JSON body { \"path\": \"…\", \"git_ref\"?: \"HEAD\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.path.trim().is_empty()
+    }
+}
+
+impl FromBody for FsGitLogRef {
+    const EXPECTED: &'static str = "expected JSON body { \"path\": \"…\", \"limit\"?: 30 }";
 
     fn is_complete(&self) -> bool {
         !self.path.trim().is_empty()
