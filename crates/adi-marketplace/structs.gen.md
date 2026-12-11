@@ -4,11 +4,12 @@
 
 > Apps from a manifest you host anywhere: sources in the store config, a cached sync, and an install that clones a repository at a pinned commit without starting it.
 
-35 structs · 8 enums · 1 type alias across 13 files.
+40 structs · 9 enums · 1 type alias across 14 files.
 
 ## Index
 
 - [`src/address.rs`](#srcaddressrs) — `Address`, `ElementAddress`
+- [`src/binary.rs`](#srcbinaryrs) — `ArchiveFormat`, `PlatformArtifact`, `BinaryManifest`, `StoredBinaryManifest`, `InstalledBinary`, `Binaries`
 - [`src/bundle.rs`](#srcbundlers) — `ElementOutcome`, `BundleInstalled`, `BundleOutcome`, `LedgerElement`, `Ledger`, `ElementUpdateOutcome`, `BundleUpdated`, `ElementUninstalled`, `ServiceStarted`, `Landed`, `Relanded`, `Renames`, `BundleStatus`, `BundleInstall`, `BundleElementRow`, `Stores`
 - [`src/cache.rs`](#srccachers) — `Envelope`, `SourceState`
 - [`src/error.rs`](#srcerrorrs) — `Error`, `Result`
@@ -48,6 +49,111 @@ The third coordinate: which element, of which kind.
 pub struct ElementAddress {
     pub kind: Kind,
     pub name: Option<String>,
+}
+```
+
+---
+
+## `src/binary.rs`
+
+### enum `ArchiveFormat`
+
+Supported download payload formats.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveFormat {
+    #[serde(rename = "raw")]
+    Raw,
+    #[serde(rename = "tar.gz", alias = "tgz", alias = "tar-gz")]
+    TarGz,
+    #[serde(rename = "zip")]
+    Zip,
+}
+```
+
+### struct `PlatformArtifact`
+
+One platform's downloadable artifact inside `binaries/<name>.toml`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformArtifact {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<ArchiveFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<String>,
+}
+```
+
+### struct `BinaryManifest`
+
+Declarative binary manifest stored at `binaries/<name>.toml` in a bundle repository.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
+    #[serde(default)]
+    pub platforms: BTreeMap<String, PlatformArtifact>,
+}
+```
+
+### struct `StoredBinaryManifest`
+
+On-disk metadata persisted at `~/.adi/mono/binaries/<id>/config.toml`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBinaryManifest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub bin: String,
+    pub platform: String,
+    pub url: String,
+    pub sha256: String,
+    pub binary_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub installed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+}
+```
+
+### struct `InstalledBinary`
+
+One installed custom binary in the store.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstalledBinary {
+    pub id: String,
+    pub manifest: StoredBinaryManifest,
+}
+```
+
+### struct `Binaries`
+
+Store handle for `~/.adi/mono/binaries/`.
+
+```rust
+#[derive(Debug, Clone)]
+pub struct Binaries {
+    config: Config,
 }
 ```
 
@@ -294,6 +400,7 @@ struct Stores {
     llm_backends: adi_agents::llm::LlmBackends,
     embedding_backends: adi_embeddings::EmbeddingBackends,
     mcp_servers: adi_mcp::McpServers,
+    binaries: crate::binary::Binaries,
     secrets: adi_secrets::Secrets,
     dashboards_dir: PathBuf,
     parked_services_dir: PathBuf,
@@ -387,11 +494,11 @@ pub enum Error {
     Dirty(String),
     #[error("{0}")]
     Fetch(String),
-    #[error( "{0} publishes an element with no kind — one of agent, tool, dashboard, llm, embedding, \ service, trigger, project is required" )]
+    #[error( "{0} publishes an element with no kind — one of agent, tool, dashboard, llm, embedding, \ service, trigger, project, template, mcp, binary is required" )]
     BadElementKind(String),
     #[error( "{0} publishes an element named {1:?}, which is not a single safe path segment: {rule}", rule = adi_config::NAME_RULE )]
     BadElementName(String, String),
-    #[error( "{0:?} does not name one element of a bundle — use <marketplace>/<slug>/<kind>/<name> \ (agents, tools, dashboards, llm, embeddings, services, triggers) or \ <marketplace>/<slug>/project for the scaffold" )]
+    #[error( "{0:?} does not name one element of a bundle — use <marketplace>/<slug>/<kind>/<name> \ (agents, tools, dashboards, llm, embeddings, services, triggers, templates, mcp, binaries) \ or <marketplace>/<slug>/project for the scaffold" )]
     BadAddress(String),
     #[error("{0} carries {1} at {2} — an item may never carry Rust source or a compiled binary")]
     CarriesRust(String, String, String),
@@ -568,7 +675,7 @@ pub struct Updated {
 
 ### enum `Kind`
 
-One of the ten platform surfaces a bundle may carry an element for.
+One of the eleven platform surfaces a bundle may carry an element for.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -583,6 +690,7 @@ pub enum Kind {
     Project,
     Template,
     Mcp,
+    Binary,
 }
 ```
 

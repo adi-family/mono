@@ -50,6 +50,7 @@
 //! on that pipeline verbatim ([`BundleOutcome::Legacy`]).
 
 mod address;
+pub mod binary;
 pub mod bundle;
 mod cache;
 mod error;
@@ -64,6 +65,10 @@ pub mod sources;
 pub mod sync;
 
 pub use address::{Address, ElementAddress};
+pub use binary::{
+    ArchiveFormat, Binaries, BinaryManifest, InstalledBinary, PlatformArtifact,
+    StoredBinaryManifest,
+};
 pub use bundle::{
     BundleInstall, BundleInstalled, BundleOutcome, BundleStatus, BundleUpdated, ElementOutcome,
     ElementUninstalled, ElementUpdateOutcome, Ledger, LedgerElement, ServiceStarted,

@@ -5,15 +5,133 @@
 //! Blocking reqwest over rustls, exactly as `adi-facts`' ollama client is, so the crate stays
 //! synchronous and an async host reaches it through its blocking pool. No tokio here.
 
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
 /// How long one fetch may take, connect and body combined. A manifest or bundle that cannot
 /// arrive in half a minute is not arriving.
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The most bytes one fetch may return. Manifests are kilobytes and bundles are base64 of a few
-/// MiB, so this bounds a misbehaving host without touching a real artifact. Applied to a
-/// `file://` read too, for the same reason — a local manifest is not exempt from the bound just
-/// because nothing had to answer for it over the network.
+/// How long a custom binary download may take, connect and body combined.
+const BINARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The most bytes one manifest fetch may return.
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most bytes one custom binary download may write (256 MiB).
+pub const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Stream `url` (`https://` or `file:///`) to `dest`, enforcing `max_bytes` and verifying the
+/// downloaded bytes' SHA-256 matches `expected_sha256` (case-insensitive hex).
+///
+/// Deletes `dest` on any failure (network error, size cap exceeded, or checksum mismatch) so a
+/// caller never observes a partial or unverified file.
+///
+/// # Errors
+/// A one-line reason describing the transport, I/O, size limit, or SHA-256 mismatch failure.
+pub fn download_verified(
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    max_bytes: u64,
+) -> std::result::Result<u64, String> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    let result = match url.strip_prefix("file://") {
+        Some(path) => copy_and_hash_file(path, dest, max_bytes),
+        None => stream_and_hash_https(url, dest, max_bytes),
+    };
+    let (written, actual) = match result {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
+    };
+    if actual != expected {
+        let _ = std::fs::remove_file(dest);
+        return Err(format!(
+            "{url}: sha256 mismatch — expected {expected}, got {actual}"
+        ));
+    }
+    Ok(written)
+}
+
+fn copy_and_hash_file(
+    src_path: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> std::result::Result<(u64, String), String> {
+    let mut reader = File::open(src_path).map_err(|e| format!("file://{src_path}: {e}"))?;
+    stream_to_file(&mut reader, dest, max_bytes, &format!("file://{src_path}"))
+}
+
+fn stream_and_hash_https(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> std::result::Result<(u64, String), String> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(BINARY_TIMEOUT)
+        .build()
+        .map_err(|e| format!("building the http client: {e}"))?;
+    let mut response = client.get(url).send().map_err(|e| format!("{url}: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().unwrap_or_default();
+        let text = text.trim();
+        return Err(if text.is_empty() {
+            format!("{url}: {status}")
+        } else {
+            format!(
+                "{url}: {status}: {}",
+                text.chars().take(200).collect::<String>()
+            )
+        });
+    }
+    stream_to_file(&mut response, dest, max_bytes, url)
+}
+
+fn stream_to_file(
+    reader: &mut impl Read,
+    dest: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> std::result::Result<(u64, String), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    let mut out = File::create(dest).map_err(|e| format!("creating {}: {e}", dest.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("{label}: reading body: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(format!(
+                "{label}: download exceeded the {max_bytes} byte limit"
+            ));
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("writing {}: {e}", dest.display()))?;
+    }
+    out.flush()
+        .map_err(|e| format!("flushing {}: {e}", dest.display()))?;
+    Ok((total, hex::encode(hasher.finalize())))
+}
 
 /// GET `url` and return its body: `https://` over the network, or `file:///` straight off disk.
 ///

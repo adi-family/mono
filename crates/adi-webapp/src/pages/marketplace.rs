@@ -410,6 +410,7 @@ fn preview_kind_dir(wire: &str) -> String {
         "trigger" => "triggers",
         "template" => "templates",
         "mcp" => "mcp",
+        "binary" => "binaries",
         other => other,
     }
     .to_string()
@@ -763,11 +764,11 @@ fn assurances() -> AnyView {
     .into_any()
 }
 
-/// The ten kind directories, in the fixed order the Rust side already sorts by
+/// The eleven kind directories, in the fixed order the Rust side already sorts by
 /// (`adi_marketplace::Kind::ALL`) — repeated here rather than derived, since the wire type carries
 /// the spelling but not the enum. One order for every bundle is the whole point: the eye learns it
 /// once, and never has to re-learn it item to item.
-const KIND_ORDER: [&str; 10] = [
+const KIND_ORDER: [&str; 11] = [
     "agents",
     "tools",
     "dashboards",
@@ -778,6 +779,7 @@ const KIND_ORDER: [&str; 10] = [
     "project",
     "templates",
     "mcp",
+    "binaries",
 ];
 
 /// What one element of this kind is called, in the singular — the word on its row.
@@ -793,6 +795,7 @@ fn kind_label(kind: &str) -> &str {
         "project" => "project",
         "templates" => "dashboard template",
         "mcp" => "MCP server",
+        "binaries" => "binary",
         // A kind this build does not know: the manifest is ahead of this binary. Drawn as
         // published rather than hidden, the same tolerance the rest of the page gives it.
         other => other,
@@ -806,6 +809,7 @@ fn kind_plural(kind: &str) -> String {
         "embeddings" => "embedding backends".to_string(),
         "services" => "hive services".to_string(),
         "mcp" => "MCP servers".to_string(),
+        "binaries" => "binaries".to_string(),
         other => format!("{}s", kind_label(other)),
     }
 }
@@ -825,6 +829,7 @@ fn kind_icon(kind: &str) -> Lucide {
         "project" => Lucide::Folder,
         "templates" => Lucide::FileCode,
         "mcp" => Lucide::Plug,
+        "binaries" => Lucide::Download,
         _ => Lucide::Package,
     }
 }

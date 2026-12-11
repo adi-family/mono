@@ -580,7 +580,7 @@ pub fn install(
 fn landing_rank(kind: Kind) -> u8 {
     match kind {
         Kind::Project => 0,
-        Kind::Tool | Kind::Mcp => 1,
+        Kind::Tool | Kind::Mcp | Kind::Binary => 1,
         Kind::Llm => 2,
         Kind::Embedding => 3,
         _ => 4,
@@ -892,6 +892,12 @@ pub fn uninstall_element(
             adi_mcp::McpServers::with_config(config.clone())
                 .delete(&element.id)
                 .map_err(store_err)?;
+            None
+        }
+        Kind::Binary => {
+            crate::binary::Binaries::with_config(config.clone())
+                .remove(&element.id)
+                .map_err(Error::Store)?;
             None
         }
     };
@@ -1219,7 +1225,8 @@ fn live_missing_secrets(config: &adi_config::Config, ledger: &Ledger) -> Vec<Str
             | Kind::Service
             | Kind::Trigger
             | Kind::Project
-            | Kind::Template => {}
+            | Kind::Template
+            | Kind::Binary => {}
         }
     }
     missing.into_iter().collect()
@@ -1236,6 +1243,7 @@ struct Stores {
     llm_backends: adi_agents::llm::LlmBackends,
     embedding_backends: adi_embeddings::EmbeddingBackends,
     mcp_servers: adi_mcp::McpServers,
+    binaries: crate::binary::Binaries,
     secrets: adi_secrets::Secrets,
     dashboards_dir: PathBuf,
     parked_services_dir: PathBuf,
@@ -1258,6 +1266,7 @@ impl Stores {
             llm_backends: adi_agents::llm::LlmBackends::with_config(config.clone()),
             embedding_backends: adi_embeddings::EmbeddingBackends::with_config(config.clone()),
             mcp_servers: adi_mcp::McpServers::with_config(config.clone()),
+            binaries: crate::binary::Binaries::with_config(config.clone()),
             secrets: adi_secrets::Secrets::with_config(config.clone()),
             dashboards_dir: market.dashboards_dir(),
             parked_services_dir: services_dir(market, marketplace, slug, scope),
@@ -1322,6 +1331,7 @@ impl Stores {
                 missing_secrets,
                 may_mint,
             ),
+            Kind::Binary => land_binary(&self.binaries, root, el, project, may_mint),
         }
     }
 
@@ -1380,6 +1390,9 @@ impl Stores {
                 reland_template(&self.templates_dir, root, layout_el, ledger_el, forced)
             }
             Kind::Mcp => reland_mcp(&self.mcp_servers, root, layout_el, ledger_el, forced),
+            Kind::Binary => {
+                reland_binary(&self.binaries, root, layout_el, ledger_el, project, forced)
+            }
         }
     }
 }
@@ -2036,6 +2049,10 @@ fn refuse_reason(kind: Kind, name: &str) -> String {
              numbered suffix would attach this bundle's configuration to the wrong login"
         }
         Kind::Project => "every other kind's project field names a project by exactly this id",
+        Kind::Binary => {
+            "a sibling service or script may invoke this binary by name on PATH, and a numbered \
+             suffix would silently shadow or point at a different executable"
+        }
         _ => "landing under a different id would break a structured reference to it",
     };
     format!(
@@ -2644,6 +2661,87 @@ fn reland_tool(
         changed: fingerprint != ledger_el.fingerprint,
         note: forced_note(live_fp != ledger_el.fingerprint),
         fingerprint,
+    }
+}
+
+fn fingerprint_binary(binaries: &crate::binary::Binaries, id: &str, bin: &str) -> String {
+    fingerprint_files(&[
+        binaries.entry_dir(id).join("config.toml"),
+        binaries.exe_path(id, bin),
+    ])
+}
+
+fn land_binary(
+    binaries: &crate::binary::Binaries,
+    root: &Path,
+    el: &LayoutElement,
+    project: Option<&str>,
+    may_mint: bool,
+) -> Landed {
+    let name = el.name.clone().unwrap_or_default();
+    let text = match std::fs::read_to_string(root.join(&el.path)) {
+        Ok(t) => t,
+        Err(e) => return Landed::Failed(e.to_string()),
+    };
+    let manifest: crate::binary::BinaryManifest = match toml::from_str(&text) {
+        Ok(m) => m,
+        Err(e) => return Landed::Failed(format!("binaries/{name}.toml: {e}")),
+    };
+    match binaries.install(&name, &manifest, project, may_mint) {
+        Ok(None) => Landed::Blocked(refuse_reason(Kind::Binary, &name)),
+        Ok(Some((installed, renamed))) => {
+            let fingerprint = fingerprint_binary(binaries, &installed.id, &installed.manifest.bin);
+            Landed::Ok {
+                note: renamed.then(|| minted_note(Kind::Binary, &name, &installed.id)),
+                id: installed.id,
+                fingerprint,
+                renamed,
+            }
+        }
+        Err(e) => Landed::Failed(e),
+    }
+}
+
+fn reland_binary(
+    binaries: &crate::binary::Binaries,
+    root: &Path,
+    layout_el: &LayoutElement,
+    ledger_el: &LedgerElement,
+    project: Option<&str>,
+    forced: bool,
+) -> Relanded {
+    let existing = match binaries.get(&ledger_el.id) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return Relanded::Failed(format!(
+                "binary {} is no longer present on disk",
+                ledger_el.id
+            ));
+        }
+        Err(e) => return Relanded::Failed(e),
+    };
+    let live_fp = fingerprint_binary(binaries, &ledger_el.id, &existing.manifest.bin);
+    if live_fp != ledger_el.fingerprint && !forced {
+        return Relanded::Skipped(drift_note());
+    }
+    let text = match std::fs::read_to_string(root.join(&layout_el.path)) {
+        Ok(t) => t,
+        Err(e) => return Relanded::Failed(e.to_string()),
+    };
+    let manifest: crate::binary::BinaryManifest = match toml::from_str(&text) {
+        Ok(m) => m,
+        Err(e) => return Relanded::Failed(format!("binaries/{}.toml: {e}", ledger_el.name)),
+    };
+    match binaries.update(&ledger_el.id, &ledger_el.name, &manifest, project, forced) {
+        Ok((updated, _)) => {
+            let fingerprint = fingerprint_binary(binaries, &ledger_el.id, &updated.manifest.bin);
+            Relanded::Ok {
+                changed: fingerprint != ledger_el.fingerprint,
+                note: forced_note(live_fp != ledger_el.fingerprint),
+                fingerprint,
+            }
+        }
+        Err(e) => Relanded::Failed(e),
     }
 }
 
@@ -5602,6 +5700,122 @@ mod tests {
                 .is_dir(),
             "the clone moved with it"
         );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn custom_binary_installs_updates_detects_drift_and_uninstalls() {
+        let host = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        let artifacts = std::env::temp_dir().join(format!(
+            "adi-marketplace-bundle-bin-artifacts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&artifacts);
+        std::fs::create_dir_all(&artifacts).expect("artifacts dir");
+
+        let v1_path = artifacts.join("tool-v1");
+        let v1_bytes = b"#!/bin/sh\necho v1\n";
+        std::fs::write(&v1_path, v1_bytes).expect("v1");
+        let v1_sha = fingerprint_bytes(v1_bytes);
+
+        let v2_path = artifacts.join("tool-v2");
+        let v2_bytes = b"#!/bin/sh\necho v2\n";
+        std::fs::write(&v2_path, v2_bytes).expect("v2");
+        let v2_sha = fingerprint_bytes(v2_bytes);
+
+        let write_bin_manifest = |root: &Path, version: &str, url: &Path, sha: &str| {
+            std::fs::create_dir_all(root.join("binaries")).expect("binaries dir");
+            std::fs::write(
+                root.join("binaries").join("custom-cli.toml"),
+                format!(
+                    "name = \"Custom CLI\"\nversion = \"{version}\"\n\n[platforms.\"{host}\"]\nurl = \"file://{}\"\nsha256 = \"{sha}\"\n",
+                    url.display()
+                ),
+            )
+            .expect("write manifest");
+        };
+
+        let (market, repo, _) = fixture("binary-lifecycle", "bin-pack", |root| {
+            write_bin_manifest(root, "1.0.0", &v1_path, &v1_sha);
+        });
+
+        let installed = unwrap_bundle(
+            install(&market, "adi/bin-pack", "", false, &Scope::Global).expect("install"),
+        );
+        assert_eq!(installed.elements.len(), 1);
+        assert_eq!(installed.elements[0].kind, Kind::Binary);
+        assert_eq!(installed.elements[0].id.as_deref(), Some("custom-cli"));
+
+        let binaries = crate::binary::Binaries::with_config(market.config().clone());
+        let stored = binaries
+            .get("custom-cli")
+            .expect("read")
+            .expect("installed");
+        assert_eq!(stored.manifest.version.as_deref(), Some("1.0.0"));
+        assert!(binaries.bin_dir().join(&stored.manifest.bin).exists());
+
+        // Advance bundle to v2 and update cleanly.
+        advance(&market, "bin-pack", &repo, |root| {
+            write_bin_manifest(root, "2.0.0", &v2_path, &v2_sha);
+        });
+        let updated = update(&market, "adi", "bin-pack", &Scope::Global, &[]).expect("update");
+        assert!(updated.changed);
+        assert!(updated.elements[0].changed);
+        let stored_v2 = binaries.get("custom-cli").expect("read").expect("updated");
+        assert_eq!(stored_v2.manifest.version.as_deref(), Some("2.0.0"));
+        assert_eq!(
+            std::fs::read(binaries.exe_path("custom-cli", &stored_v2.manifest.bin)).expect("read"),
+            v2_bytes
+        );
+
+        // Tamper with the installed binary -> drift blocks update unless forced.
+        std::fs::write(
+            binaries.exe_path("custom-cli", &stored_v2.manifest.bin),
+            b"local edit",
+        )
+        .expect("edit");
+        advance(&market, "bin-pack", &repo, |root| {
+            write_bin_manifest(root, "2.0.1", &v1_path, &v1_sha);
+        });
+        let skipped = update(&market, "adi", "bin-pack", &Scope::Global, &[]).expect("update");
+        assert!(!skipped.elements[0].changed);
+        assert!(
+            skipped.elements[0]
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("edited")),
+            "{:?}",
+            skipped.elements[0].note
+        );
+
+        // Advance again and force overwrite.
+        advance(&market, "bin-pack", &repo, |root| {
+            write_bin_manifest(root, "2.0.2", &v2_path, &v2_sha);
+        });
+        let forced = update(
+            &market,
+            "adi",
+            "bin-pack",
+            &Scope::Global,
+            &[(Kind::Binary, "custom-cli")],
+        )
+        .expect("forced update");
+        assert!(forced.elements[0].changed);
+        assert_eq!(
+            std::fs::read(binaries.exe_path("custom-cli", &stored_v2.manifest.bin)).expect("read"),
+            v2_bytes
+        );
+
+        // Uninstall removes the binary, its .bin symlink, and the bundle ledger.
+        let removed =
+            uninstall_element(&market, "adi/bin-pack/binaries/custom-cli", &Scope::Global)
+                .expect("uninstall");
+        assert!(removed.bundle_removed);
+        assert!(binaries.get("custom-cli").expect("read").is_none());
+        assert!(!binaries.bin_dir().join(&stored_v2.manifest.bin).exists());
+
+        let _ = std::fs::remove_dir_all(&artifacts);
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 }

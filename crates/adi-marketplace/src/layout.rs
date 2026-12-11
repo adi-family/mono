@@ -15,6 +15,7 @@
 //! triggers/<name>.toml      # a trigger definition
 //! project/config.toml       # the bundle's own project scaffold — at most one per bundle
 //! mcp/<name>.toml           # an MCP server definition
+//! binaries/<name>.toml      # a downloadable custom binary manifest (URLs + sha256 per platform)
 //! ```
 //!
 //! **A legacy v1 app repository — `frontend/index.ts` and `backend/index.ts` at the root, no
@@ -146,7 +147,7 @@ fn element_name(kind: Kind, entry: &fs::DirEntry) -> Option<String> {
     let file_name = entry.file_name();
     let file_name = file_name.to_str()?;
     match kind {
-        Kind::Agent | Kind::Llm | Kind::Embedding | Kind::Trigger | Kind::Mcp => {
+        Kind::Agent | Kind::Llm | Kind::Embedding | Kind::Trigger | Kind::Mcp | Kind::Binary => {
             file_name.strip_suffix(".toml").map(str::to_string)
         }
         Kind::Tool => file_name
@@ -357,6 +358,8 @@ mod tests {
         std::fs::write(root.join("project").join("config.toml"), "").expect("f");
         std::fs::create_dir_all(root.join("mcp")).expect("d");
         std::fs::write(root.join("mcp").join("n8n.toml"), "").expect("f");
+        std::fs::create_dir_all(root.join("binaries")).expect("d");
+        std::fs::write(root.join("binaries").join("my-cli.toml"), "").expect("f");
         // Unrelated files beside the real entries are not elements.
         std::fs::write(root.join("agents").join("README.md"), "").expect("f");
 
@@ -378,6 +381,7 @@ mod tests {
         assert_eq!(named(Kind::Service), vec!["redis"]);
         assert_eq!(named(Kind::Trigger), vec!["nightly"]);
         assert_eq!(named(Kind::Mcp), vec!["n8n"]);
+        assert_eq!(named(Kind::Binary), vec!["my-cli"]);
         assert_eq!(
             layout
                 .elements
@@ -389,8 +393,8 @@ mod tests {
         );
         assert_eq!(
             layout.elements.len(),
-            9,
-            "the readme did not become a tenth"
+            10,
+            "the readme did not become an eleventh"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

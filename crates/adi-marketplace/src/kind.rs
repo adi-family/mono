@@ -1,6 +1,6 @@
-//! The ten kinds a bundle element may be — agents, tools, dashboards, LLM and embedding
+//! The eleven kinds a bundle element may be — agents, tools, dashboards, LLM and embedding
 //! backends, hive services, triggers, a project scaffold, a dashboard template, an MCP server
-//! definition.
+//! definition, and a downloadable custom binary.
 //!
 //! Each kind carries two spellings, and they are deliberately not the same word:
 //!
@@ -15,7 +15,7 @@ use std::fmt;
 
 use serde::de::Error as _;
 
-/// One of the ten platform surfaces a bundle may carry an element for.
+/// One of the eleven platform surfaces a bundle may carry an element for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Agent,
@@ -28,11 +28,12 @@ pub enum Kind {
     Project,
     Template,
     Mcp,
+    Binary,
 }
 
 impl Kind {
     /// Every kind, in the order the repository layout table lists them.
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Agent,
         Kind::Tool,
         Kind::Dashboard,
@@ -43,6 +44,7 @@ impl Kind {
         Kind::Project,
         Kind::Template,
         Kind::Mcp,
+        Kind::Binary,
     ];
 
     /// The word `elements[].kind` publishes.
@@ -59,6 +61,7 @@ impl Kind {
             Kind::Project => "project",
             Kind::Template => "template",
             Kind::Mcp => "mcp",
+            Kind::Binary => "binary",
         }
     }
 
@@ -77,6 +80,7 @@ impl Kind {
             Kind::Project => "project",
             Kind::Template => "templates",
             Kind::Mcp => "mcp",
+            Kind::Binary => "binaries",
         }
     }
 

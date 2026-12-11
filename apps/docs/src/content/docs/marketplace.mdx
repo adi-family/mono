@@ -137,15 +137,20 @@ embeddings/<name>.toml    # an embedding backend
 services/<name>.yaml      # one hive service
 triggers/<name>.toml      # a trigger definition
 project/config.toml       # the bundle's own project scaffold — at most one
+templates/<name>/         # a dashboard template (template.toml)
+mcp/<name>.toml           # an MCP server definition
+binaries/<name>.toml      # a downloadable custom binary (per-platform URLs + SHA-256)
 ```
 
 Each file is written in exactly the shape the store already reads elsewhere — an
 `agents/<name>.toml` is the same `AgentManifest` shape you'd hand-write for [[Agents|an agent]],
 a `services/<name>.yaml` the same `ServiceSpec` shape as [[Hive]]. There's no bundle-specific
 schema to learn beyond the directory layout itself. One rule applies to every element: **no Rust
-source and no compiled binary anywhere in the tree** — a `Cargo.toml`, a `.rs` file, or an
-ELF/Mach-O/PE binary refuses the install outright. What the store runs is a script, a config
-file, or a container it supervises; a compiled artifact isn't one of those.
+source and no compiled binary checked into git** — a `Cargo.toml`, a `.rs` file, or an
+ELF/Mach-O/PE binary committed under a kind directory refuses the install outright. To ship a
+custom binary, publish a declarative `binaries/<name>.toml` listing per-platform `https://`
+download URLs and mandatory 64-character hex `sha256` checksums; ADI downloads, verifies, unpacks
+(`raw`, `.tar.gz`, or `.zip`), and exposes it under `~/.adi/mono/binaries/.bin/` on `PATH`.
 
 Add an entry to your manifest and host it anywhere over HTTPS:
 

@@ -17,11 +17,13 @@
 //! time a tool directory is added to one of them.
 
 /// A `PATH` with the user's common tool directories prepended to the inherited one, so a runner
-/// launched under launchd's bare environment can still find `bun`, `node`, Homebrew binaries, and
-/// `docker`.
+/// launched under launchd's bare environment can still find marketplace binaries, `bun`, `node`,
+/// Homebrew binaries, and `docker`.
 #[must_use]
 pub fn augmented_path() -> String {
     let mut parts = Vec::new();
+    let binaries_bin = crate::Config::open().module("binaries").dir().join(".bin");
+    parts.push(binaries_bin.display().to_string());
     if let Ok(home) = std::env::var("HOME") {
         parts.push(format!("{home}/.bun/bin"));
         parts.push(format!("{home}/.local/bin"));

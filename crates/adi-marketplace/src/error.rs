@@ -94,7 +94,7 @@ pub enum Error {
     /// published at all.
     #[error(
         "{0} publishes an element with no kind — one of agent, tool, dashboard, llm, embedding, \
-         service, trigger, project is required"
+         service, trigger, project, template, mcp, binary is required"
     )]
     BadElementKind(String),
     /// An element's name is not one safe path segment — it doubles as the third address
@@ -107,8 +107,8 @@ pub enum Error {
     /// An address named more than a bundle, and what followed the slug was not one element of it.
     #[error(
         "{0:?} does not name one element of a bundle — use <marketplace>/<slug>/<kind>/<name> \
-         (agents, tools, dashboards, llm, embeddings, services, triggers) or \
-         <marketplace>/<slug>/project for the scaffold"
+         (agents, tools, dashboards, llm, embeddings, services, triggers, templates, mcp, binaries) \
+         or <marketplace>/<slug>/project for the scaffold"
     )]
     BadAddress(String),
     /// A bundle repository carries Rust — source or a compiled binary — under one of its kind
