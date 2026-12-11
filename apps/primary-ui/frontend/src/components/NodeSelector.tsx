@@ -5,6 +5,7 @@ import { useLocation } from "react-router-dom";
 
 import { Button, cn } from "@design-system/ui";
 
+import { useAnalyticsSource } from "../lib/analytics-source";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { appHref } from "../lib/app-api";
 import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources";
@@ -33,11 +34,22 @@ export type NodeSelection = {
 function useSelection(): NodeSelection {
   const { pathname } = useLocation();
   const { sources, toggleSource } = useChatSelection();
+  const [analyticsSource, setAnalyticsSource] = useAnalyticsSource();
   const [filesSource, setFilesSource] = useFilesSource();
   const [knowledgeSource, setKnowledgeSource] = useKnowledgeSource();
   const [marketplaceSource, setMarketplaceSource] = useMarketplaceSource();
   const [settingsSource, setSettingsSource] = useSettingsSource();
   const [tasksSource, setTasksSource] = useTasksSource();
+  if (pathname === "/analytics" || pathname.startsWith("/analytics/")) {
+    return {
+      heading: "Analytics on",
+      label: "Analytics machine",
+      multiple: false,
+      chosen: [analyticsSource],
+      isChosen: (source) => source === analyticsSource,
+      choose: setAnalyticsSource,
+    };
+  }
   if (pathname === "/files" || pathname.startsWith("/files/")) {
     return {
       heading: "Files on",

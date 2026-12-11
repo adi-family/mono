@@ -5906,6 +5906,10 @@ Which slice of the gateway journal to read — `POST /api/llm/summary` and `/api
 pub struct LlmQuery {
     #[serde(default)]
     pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]

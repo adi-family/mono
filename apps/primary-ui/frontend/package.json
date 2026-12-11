@@ -21,7 +21,7 @@
     "test:tasks": "bun test src/lib/tasks.test.ts",
     "test:knowledge": "bun test src/lib/knowledge.test.ts",
     "test:files": "bun test src/lib/files.test.ts src/lib/tabular.test.ts src/lib/undo-history.test.ts src/lib/file-diff.test.ts src/lib/pptx-codec.test.ts",
-    "test:settings": "bun test src/lib/triggers.test.ts src/lib/secrets.test.ts src/lib/llm-backends.test.ts src/lib/software.test.ts src/lib/chat-preferences.test.ts src/lib/agents.test.ts",
+    "test:settings": "bun test src/lib/triggers.test.ts src/lib/secrets.test.ts src/lib/llm-backends.test.ts src/lib/software.test.ts src/lib/chat-preferences.test.ts src/lib/agents.test.ts src/lib/analytics.test.ts",
     "test:settings:browser": "bun tests/settings.browser.mjs"
   },
   "dependencies": {

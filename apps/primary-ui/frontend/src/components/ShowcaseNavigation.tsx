@@ -1,4 +1,5 @@
 import {
+  BarChart3,
   BookOpen,
   FolderOpen,
   ListTree,
@@ -19,6 +20,7 @@ const pages = [
   { to: "/tasks", label: "Tasks", icon: ListTree },
   { to: "/knowledge", label: "Knowledge", icon: BookOpen },
   { to: "/files", label: "Files", icon: FolderOpen },
+  { to: "/analytics", label: "Analytics", icon: BarChart3 },
   { to: "/marketplace", label: "Marketplace", icon: Store },
 ];
 

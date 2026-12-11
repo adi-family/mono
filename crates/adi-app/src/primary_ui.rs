@@ -95,6 +95,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
         });
     let knowledge = document == "/knowledge";
+    let analytics = document == "/analytics";
     let files = document == "/files" || path.starts_with("/files/");
     if path == "/"
         || matches!(
@@ -110,6 +111,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
         || settings
         || tasks
         || knowledge
+        || analytics
         || files
         || path.starts_with("/chat/")
     {

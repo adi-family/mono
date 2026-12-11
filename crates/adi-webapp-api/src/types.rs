@@ -6541,9 +6541,15 @@ pub struct TestEmbeddingBackend {
 /// Every field narrows; an empty body is the default view (the last day, everything in it).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LlmQuery {
-    /// `1h` · `24h` · `7d` · `30d` · `all`. Anything else reads as the default, `24h`.
+    /// `1h` · `24h` · `7d` · `30d` · `all` · `custom`. Anything else reads as the default, `24h`.
     #[serde(default)]
     pub window: Option<String>,
+    /// Optional custom lower bound (unix milliseconds, inclusive). Overrides `window` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    /// Optional custom upper bound (unix milliseconds, inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]

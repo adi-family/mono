@@ -61,14 +61,14 @@ const BUCKETS: i64 = 30;
 #[must_use]
 pub fn llm_summary(store: &Db, body: &[u8]) -> Response {
     let query = require!(body, LlmQuery);
-    let (window, since) = resolve_window(query.window.as_deref());
+    let (window, since, until) = resolve_range(&query);
     let conn = match journal(store) {
         Ok(Some(conn)) => conn,
         Ok(None) => return ok_json(&empty_summary(window, since)),
         Err(e) => return Response::from(&e),
     };
 
-    let filter = Filter::new(&query, since);
+    let filter = Filter::new(&query, since, until);
     let limit = query.limit.unwrap_or(SUMMARY_LIMIT).clamp(1, SUMMARY_LIMIT);
     let calls = match read_calls(&conn, &filter, limit) {
         Ok(calls) => calls,
@@ -87,7 +87,7 @@ pub fn llm_summary(store: &Db, body: &[u8]) -> Response {
         providers: rollup(&calls, |c| Some(c.provider.clone())),
         models: rollup(&calls, |c| c.model.clone()),
         clients: rollup(&calls, |c| c.agent.clone()),
-        buckets: histogram(&calls, since),
+        buckets: histogram(&calls, since, until),
         known_providers: distinct(&conn, "provider").unwrap_or_default(),
         known_models: distinct(&conn, "model").unwrap_or_default(),
         total_rows,
@@ -112,8 +112,8 @@ pub fn llm_calls(store: &Db, body: &[u8]) -> Response {
         Err(e) => return Response::from(&e),
     };
 
-    let (_, since) = resolve_window(query.window.as_deref());
-    let filter = Filter::new(&query, since);
+    let (_, since, until) = resolve_range(&query);
+    let filter = Filter::new(&query, since, until);
     let limit = query.limit.unwrap_or(LIST_LIMIT).clamp(1, MAX_LIMIT);
     match (read_calls(&conn, &filter, limit), count(&conn, &filter)) {
         (Ok(calls), Ok(matched)) => ok_json(&LlmCalls { calls, matched }),
@@ -189,13 +189,17 @@ struct Filter {
 impl Filter {
     /// The clause for one query. Every field narrows; a filter with nothing set is every row in
     /// the window.
-    fn new(query: &LlmQuery, since: Option<i64>) -> Self {
+    fn new(query: &LlmQuery, since: Option<i64>, until: Option<i64>) -> Self {
         let mut clauses: Vec<String> = Vec::new();
         let mut params: Vec<Value> = Vec::new();
 
         if let Some(from) = since {
             clauses.push("started_at >= ?".to_string());
             params.push(Value::from(from));
+        }
+        if let Some(to) = until {
+            clauses.push("started_at <= ?".to_string());
+            params.push(Value::from(to));
         }
         if let Some(provider) = non_empty(query.provider.as_deref()) {
             clauses.push("provider = ?".to_string());
@@ -247,6 +251,14 @@ fn non_empty(value: Option<&str>) -> Option<String> {
 
 /// A window name and the timestamp it starts at. An unknown name reads as the default rather
 /// than failing: this is a view, and a stale bookmark should still show something.
+fn resolve_range(query: &LlmQuery) -> (String, Option<i64>, Option<i64>) {
+    if query.since.is_some() || query.until.is_some() {
+        return ("custom".to_string(), query.since, query.until);
+    }
+    let (window, since) = resolve_window(query.window.as_deref());
+    (window, since, None)
+}
+
 fn resolve_window(name: Option<&str>) -> (String, Option<i64>) {
     let name = non_empty(name).unwrap_or_else(|| "24h".to_string());
     let back_ms: Option<i64> = match name.as_str() {
@@ -463,7 +475,7 @@ fn percentile(sorted: &[i64], p: usize) -> Option<i64> {
 ///
 /// The window's own bounds set the axis, so an idle hour is a gap in the bars rather than a
 /// missing one. An unbounded window spans the calls that were actually read.
-fn histogram(calls: &[LlmCallDto], since: Option<i64>) -> Vec<LlmBucketDto> {
+fn histogram(calls: &[LlmCallDto], since: Option<i64>, until: Option<i64>) -> Vec<LlmBucketDto> {
     let Some(newest) = calls.iter().map(|c| c.started_at).max() else {
         return Vec::new();
     };
@@ -474,7 +486,7 @@ fn histogram(calls: &[LlmCallDto], since: Option<i64>) -> Vec<LlmBucketDto> {
         .unwrap_or(newest)
         .min(newest);
     let start = since.unwrap_or(oldest).min(oldest);
-    let end = now_ms().max(newest);
+    let end = until.unwrap_or_else(now_ms).max(newest);
     let span = bucket_span((end - start).max(1));
     let first = start - start.rem_euclid(span);
 

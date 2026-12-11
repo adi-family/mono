@@ -19,6 +19,7 @@ export function ShowcaseLayout() {
   const isTasks = pathname === "/tasks" || pathname.startsWith("/tasks/");
   const isKnowledge = pathname === "/knowledge" || pathname.startsWith("/knowledge/");
   const isFiles = pathname === "/files" || pathname.startsWith("/files/");
+  const isAnalytics = pathname === "/analytics" || pathname.startsWith("/analytics/");
   const isMarketplace = pathname === "/marketplace" || pathname.startsWith("/marketplace/");
   const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
   const isInterface = pathname === "/interface";
@@ -35,15 +36,17 @@ export function ShowcaseLayout() {
         ? "Knowledge"
         : isFiles
           ? "Files"
-          : isMarketplace
-            ? "Marketplace"
-            : isSettings
-              ? "Settings"
-              : pathname === "/library/agents/layout-reviewer"
-                ? "Layout reviewer"
-                : pathname === "/library"
-                  ? "Components"
-                  : "Chats";
+          : isAnalytics
+            ? "Analytics"
+            : isMarketplace
+              ? "Marketplace"
+              : isSettings
+                ? "Settings"
+                : pathname === "/library/agents/layout-reviewer"
+                  ? "Layout reviewer"
+                  : pathname === "/library"
+                    ? "Components"
+                    : "Chats";
 
   useLayoutEffect(() => {
     if (!hash) window.scrollTo(0, 0);
@@ -109,7 +112,9 @@ export function ShowcaseLayout() {
       secondaryNavigationProps={
         isInterface || isFiles ? { className: "bg-muted/50 dark:bg-background" } : undefined
       }
-      hideSecondaryNavigation={isHome || isTasks || isKnowledge || isMarketplace || isSettings}
+      hideSecondaryNavigation={
+        isHome || isTasks || isKnowledge || isAnalytics || isMarketplace || isSettings
+      }
       topbar={
         <>
           <div className="flex min-w-0 items-center gap-2">
@@ -119,6 +124,7 @@ export function ShowcaseLayout() {
               isTasks ||
               isKnowledge ||
               isFiles ||
+              isAnalytics ||
               isMarketplace ||
               isSettings
                 ? "ADI"
