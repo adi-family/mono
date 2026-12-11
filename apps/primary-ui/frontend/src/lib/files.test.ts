@@ -4,8 +4,10 @@ import { describe, test } from "node:test";
 
 import {
   ancestorDirs,
+  defaultModeForKind,
   detectStoreFileLink,
   detectStoreFilePath,
+  fileKindForPath,
   fileNameOf,
   filesHref,
   formatFileSize,
@@ -16,6 +18,7 @@ import {
   parseStoreFileHref,
   pathBreadcrumbs,
   sortFsEntries,
+  supportedModesForKind,
   type FsEntry,
 } from "./files";
 
@@ -109,6 +112,22 @@ describe("files display helpers", () => {
     assert.equal(formatFileSize(1536), "1.5 KB");
     assert.equal(formatFileSize(24 * 1024), "24 KB");
     assert.equal(formatFileSize(2 * 1024 * 1024), "2.0 MB");
+  });
+
+  test("classifies presentation files and enables interactive/view/raw/diff modes", () => {
+    assert.equal(fileKindForPath("samples/q4-review.pptx"), "pptx");
+    assert.equal(fileKindForPath("decks/launch.PPSX"), "pptx");
+    assert.equal(fileKindForPath("templates/brand.potx"), "pptx");
+    assert.equal(defaultModeForKind("pptx"), "interactive");
+    assert.deepEqual(supportedModesForKind("pptx"), {
+      interactive: true,
+      split: false,
+      view: true,
+      raw: true,
+      diff: true,
+      rawReadOnly: true,
+    });
+    assert.equal(detectStoreFilePath("samples/q4-review.pptx"), "samples/q4-review.pptx");
   });
 });
 

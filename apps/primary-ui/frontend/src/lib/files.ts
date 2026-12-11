@@ -89,7 +89,7 @@ export interface DbExecResult {
   last_insert_rowid: number;
 }
 
-export type FileKind = "xlsx" | "csv" | "tsv" | "md" | "docx" | "docs" | "sqlite" | "text";
+export type FileKind = "xlsx" | "csv" | "tsv" | "md" | "docx" | "docs" | "pptx" | "sqlite" | "text";
 
 export type FileViewMode = "interactive" | "split" | "view" | "raw" | "diff";
 
@@ -228,6 +228,10 @@ export function fileKindForPath(path: string): FileKind {
     case "docs":
     case "doc":
       return "docs";
+    case "pptx":
+    case "ppsx":
+    case "potx":
+      return "pptx";
     case "sqlite":
     case "sqlite3":
     case "db":
@@ -243,6 +247,7 @@ export function supportedModesForKind(kind: FileKind): ModeSupport {
   switch (kind) {
     case "xlsx":
     case "docx":
+    case "pptx":
       return {
         interactive: true,
         split: false,
@@ -442,6 +447,9 @@ const DETECTABLE_EXTENSIONS = new Set([
   "docx",
   "docs",
   "doc",
+  "pptx",
+  "ppsx",
+  "potx",
   "sqlite",
   "sqlite3",
   "db",

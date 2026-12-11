@@ -11,6 +11,7 @@ import {
   Folder,
   FolderOpen,
   LoaderCircle,
+  Presentation,
   RefreshCw,
 } from "lucide-react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
@@ -54,6 +55,9 @@ function FileIcon({ path }: { path: string }) {
     return (
       <FileSpreadsheet aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />
     );
+  }
+  if (kind === "pptx") {
+    return <Presentation aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />;
   }
   if (kind === "sqlite") {
     return <Database aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />;

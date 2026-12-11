@@ -20,7 +20,7 @@
     "test:marketplace:browser": "bun tests/marketplace.browser.mjs",
     "test:tasks": "bun test src/lib/tasks.test.ts",
     "test:knowledge": "bun test src/lib/knowledge.test.ts",
-    "test:files": "bun test src/lib/files.test.ts src/lib/tabular.test.ts src/lib/undo-history.test.ts src/lib/file-diff.test.ts",
+    "test:files": "bun test src/lib/files.test.ts src/lib/tabular.test.ts src/lib/undo-history.test.ts src/lib/file-diff.test.ts src/lib/pptx-codec.test.ts",
     "test:settings": "bun test src/lib/triggers.test.ts src/lib/secrets.test.ts src/lib/llm-backends.test.ts src/lib/software.test.ts src/lib/chat-preferences.test.ts",
     "test:settings:browser": "bun tests/settings.browser.mjs"
   },
@@ -31,6 +31,7 @@
     "clsx": "2.1.1",
     "docx": "^9.16.2",
     "hono": "4.13.16",
+    "jszip": "^3.10.2",
     "lucide-react": "1.63.0",
     "mammoth": "^1.13.1",
     "prism-react-renderer": "2.4.1",

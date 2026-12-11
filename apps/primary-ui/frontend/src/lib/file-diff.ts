@@ -1,3 +1,4 @@
+import type { PresentationData } from "./pptx-codec";
 import type { WorkbookData } from "./tabular";
 
 export interface DiffSegment {
@@ -420,4 +421,32 @@ export function formatHtmlForDiff(html: string): string {
     )
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/** Format a PPTX presentation into deterministic, readable slide-by-slide lines for diffing. */
+export function formatPresentationForDiff(presentation: PresentationData | null): string {
+  if (!presentation || presentation.slides.length === 0) return "";
+  const blocks: string[] = [];
+  presentation.slides.forEach((slide, slideIdx) => {
+    const lines = [`=== Slide ${slideIdx + 1} (bg: ${slide.background ?? "#ffffff"}) ===`];
+    slide.elements.forEach((el, elIdx) => {
+      if (el.kind === "text" || el.kind === "shape") {
+        const label = el.kind === "shape" ? `Shape(${el.shape})` : (el.role ?? "Text");
+        const content = el.paragraphs.map((p) => `${p.bullet ? "• " : ""}${p.text}`).join(" / ");
+        lines.push(`  [${elIdx + 1}] ${label}: ${content}`);
+      } else if (el.kind === "table") {
+        lines.push(`  [${elIdx + 1}] Table (${el.rows.length} rows):`);
+        el.rows.forEach((row, ri) => {
+          lines.push(`    ${ri + 1}: ${row.join(" | ")}`);
+        });
+      } else if (el.kind === "image") {
+        lines.push(`  [${elIdx + 1}] Image: ${el.alt ?? "embedded image"}`);
+      }
+    });
+    if (slide.notes.trim()) {
+      lines.push(`  Notes: ${slide.notes.replaceAll("\n", " ")}`);
+    }
+    blocks.push(lines.join("\n"));
+  });
+  return blocks.join("\n\n");
 }

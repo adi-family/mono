@@ -19,10 +19,12 @@ import {
   FolderOpen,
   GitBranch,
   LoaderCircle,
+  Presentation,
   Redo2,
   RefreshCw,
   Save,
   SlidersHorizontal,
+  TriangleAlert,
   Undo2,
   X,
 } from "lucide-react";
@@ -33,11 +35,16 @@ import { Button, CodeEditor, cn } from "@design-system/ui";
 import { DiffViewer } from "../components/file-viewers/DiffViewer";
 import { DocumentViewer } from "../components/file-viewers/DocumentViewer";
 import { MarkdownViewer } from "../components/file-viewers/MarkdownViewer";
+import { PresentationViewer } from "../components/file-viewers/PresentationViewer";
 import { SpreadsheetViewer } from "../components/file-viewers/SpreadsheetViewer";
 import { SqliteViewer } from "../components/file-viewers/SqliteViewer";
 import { copyText } from "../lib/copy-text";
 import { decodeDocxBase64ToHtml, encodeHtmlToDocxBase64 } from "../lib/docx-codec";
-import { formatHtmlForDiff, formatWorkbookForDiff } from "../lib/file-diff";
+import {
+  formatHtmlForDiff,
+  formatPresentationForDiff,
+  formatWorkbookForDiff,
+} from "../lib/file-diff";
 import {
   defaultModeForKind,
   fileKindForPath,
@@ -71,6 +78,12 @@ import {
   type FsGitCommit,
 } from "../lib/files";
 import { useFilesSource } from "../lib/files-source";
+import {
+  createBlankPresentation,
+  decodePptxBase64,
+  encodePresentationToPptxBase64,
+  type PresentationData,
+} from "../lib/pptx-codec";
 import {
   parseDelimited,
   parseXlsxBase64,
@@ -142,6 +155,9 @@ function EntryIcon({ path, isDir }: { path: string; isDir: boolean }) {
   const kind = fileKindForPath(path);
   if (kind === "xlsx" || kind === "csv" || kind === "tsv") {
     return <FileSpreadsheet aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />;
+  }
+  if (kind === "pptx") {
+    return <Presentation aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />;
   }
   if (kind === "sqlite") {
     return <Database aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />;
@@ -390,7 +406,7 @@ export function Files() {
   const queryClient = useQueryClient();
 
   const fileKind: FileKind = activePath ? fileKindForPath(activePath) : "text";
-  const isBinaryKind = fileKind === "xlsx" || fileKind === "docx";
+  const isBinaryKind = fileKind === "xlsx" || fileKind === "docx" || fileKind === "pptx";
   const isSqliteKind = fileKind === "sqlite";
   const isTextKind = !isBinaryKind && !isSqliteKind;
 
@@ -421,6 +437,12 @@ export function Files() {
   const [docxDecoding, setDocxDecoding] = useState(false);
   const [docxDecodeError, setDocxDecodeError] = useState<string | null>(null);
   const [docResetCounter, setDocResetCounter] = useState(0);
+  const pptxHistory = useUndoState<PresentationData | null>(null);
+  const pptxDeck = pptxHistory.value;
+  const setPptxDeck = pptxHistory.set;
+  const [pptxBaseline, setPptxBaseline] = useState<string | null>(null);
+  const [pptxDecoding, setPptxDecoding] = useState(false);
+  const [pptxDecodeError, setPptxDecodeError] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -612,6 +634,28 @@ export function Files() {
         cancelled = true;
       };
     }
+
+    if (fileKind === "pptx") {
+      let cancelled = false;
+      setPptxDecoding(true);
+      setPptxDecodeError(null);
+      void decodePptxBase64(base64)
+        .then((deck) => {
+          if (cancelled) return;
+          pptxHistory.reset(deck);
+          setPptxBaseline(JSON.stringify(deck));
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setPptxDecodeError(err instanceof Error ? err.message : "Could not decode PPTX file.");
+        })
+        .finally(() => {
+          if (!cancelled) setPptxDecoding(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
   }, [isBinaryKind, fileKind, fileIdentity, binaryQuery.data, binaryQuery.dataUpdatedAt]);
 
   // Clear local state when navigating away from a file.
@@ -623,6 +667,8 @@ export function Files() {
       setXlsxBaseline(null);
       docxHistory.reset("");
       setDocxBaseline(null);
+      pptxHistory.reset(null);
+      setPptxBaseline(null);
       setSaveError(null);
     }
   }, [activePath]);
@@ -651,6 +697,11 @@ export function Files() {
     if (fileKind === "docx") {
       return docxBaseline !== null && docxHtml !== docxBaseline;
     }
+    if (fileKind === "pptx") {
+      return (
+        Boolean(pptxDeck && pptxBaseline !== null) && JSON.stringify(pptxDeck) !== pptxBaseline
+      );
+    }
     return false;
   }, [
     isTextKind,
@@ -662,6 +713,8 @@ export function Files() {
     xlsxBaseline,
     docxHtml,
     docxBaseline,
+    pptxDeck,
+    pptxBaseline,
   ]);
 
   const loadedSize = textLoaded?.size ?? binaryLoaded?.size ?? null;
@@ -735,6 +788,11 @@ export function Files() {
         const saved: FsBinaryContent = await writeStoreFileBinary(source, activePath, base64);
         queryClient.setQueryData(fsBinaryKey(source, activePath), saved);
         setDocxBaseline(docxHtml);
+      } else if (fileKind === "pptx" && pptxDeck) {
+        const base64 = await encodePresentationToPptxBase64(pptxDeck);
+        const saved: FsBinaryContent = await writeStoreFileBinary(source, activePath, base64);
+        queryClient.setQueryData(fsBinaryKey(source, activePath), saved);
+        setPptxBaseline(JSON.stringify(pptxDeck));
       }
     } catch (cause) {
       setSaveError(cause instanceof Error ? cause.message : "Could not save file. Try again.");
@@ -780,14 +838,18 @@ export function Files() {
       ? xlsxHistory.canUndo
       : fileKind === "docx"
         ? docxHistory.canUndo
-        : false;
+        : fileKind === "pptx"
+          ? pptxHistory.canUndo
+          : false;
   const canRedo = isTextKind
     ? textHistory.canRedo
     : fileKind === "xlsx"
       ? xlsxHistory.canRedo
       : fileKind === "docx"
         ? docxHistory.canRedo
-        : false;
+        : fileKind === "pptx"
+          ? pptxHistory.canRedo
+          : false;
   const isEditableMode =
     !isSqliteKind &&
     activeMode !== "view" &&
@@ -803,11 +865,21 @@ export function Files() {
     }
   }, [fileKind, activeMode, xlsxBaseline]);
 
+  const parsedPptxBaseline = useMemo<PresentationData | null>(() => {
+    if (fileKind !== "pptx" || activeMode !== "diff" || !pptxBaseline) return null;
+    try {
+      return JSON.parse(pptxBaseline) as PresentationData;
+    } catch {
+      return null;
+    }
+  }, [fileKind, activeMode, pptxBaseline]);
+
   function handleUndo() {
     if (!isEditableMode) return;
     if (isTextKind) textHistory.undo();
     else if (fileKind === "xlsx") xlsxHistory.undo();
     else if (fileKind === "docx") docxHistory.undo();
+    else if (fileKind === "pptx") pptxHistory.undo();
   }
 
   function handleRedo() {
@@ -815,6 +887,7 @@ export function Files() {
     if (isTextKind) textHistory.redo();
     else if (fileKind === "xlsx") xlsxHistory.redo();
     else if (fileKind === "docx") docxHistory.redo();
+    else if (fileKind === "pptx") pptxHistory.redo();
   }
 
   // Cmd+S / Ctrl+S saves; Cmd+Z / Ctrl+Z undoes; Cmd+Shift+Z / Ctrl+Y redoes across all editors.
@@ -888,10 +961,12 @@ export function Files() {
     buffer,
     xlsxWorkbook,
     docxHtml,
+    pptxDeck,
     source,
     textHistory,
     xlsxHistory,
     docxHistory,
+    pptxHistory,
   ]);
 
   function openQuickPath(event: FormEvent) {
@@ -946,8 +1021,8 @@ export function Files() {
         <div className="space-y-1">
           <h2 className="text-sm font-medium">No file open</h2>
           <p className="text-muted-foreground max-w-sm text-xs leading-relaxed">
-            Pick a file from the sidebar or enter a store path below. Supports XLSX, DOCX, DOCS,
-            Markdown, CSV, TSV, SQLite, and code files.
+            Pick a file from the sidebar or enter a store path below. Supports PPTX, XLSX, DOCX,
+            DOCS, Markdown, CSV, TSV, SQLite, and code files.
           </p>
         </div>
         <form onSubmit={openQuickPath} className="w-full max-w-sm space-y-1.5">
@@ -1162,6 +1237,26 @@ export function Files() {
         )}
       </header>
 
+      {!isDirectory && isBinaryKind && (
+        <div
+          role="note"
+          data-slot="files-beta-warning"
+          className="flex shrink-0 items-center gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 sm:px-4 dark:text-amber-200"
+        >
+          <TriangleAlert
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+          />
+          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide uppercase">
+            Beta
+          </span>
+          <span className="min-w-0 flex-1">
+            {fileKind.toUpperCase()} interactive view &amp; saving is in beta — complex formatting,
+            fonts, charts, or macros may not render or round-trip identically.
+          </span>
+        </div>
+      )}
+
       {saveError && (
         <p role="alert" className="text-destructive shrink-0 border-b px-4 py-2 text-xs">
           {saveError}
@@ -1178,7 +1273,8 @@ export function Files() {
         <SqliteViewer source={source} path={activePath} mode={activeMode} />
       ) : (isTextKind && fileQuery.isPending) ||
         (isBinaryKind && binaryQuery.isPending) ||
-        docxDecoding ? (
+        docxDecoding ||
+        pptxDecoding ? (
         <div className="flex flex-1 items-center justify-center p-6">
           <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
             <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
@@ -1187,10 +1283,12 @@ export function Files() {
         </div>
       ) : (isTextKind && fileQuery.isError) ||
         (isBinaryKind && binaryQuery.isError) ||
-        docxDecodeError ? (
+        docxDecodeError ||
+        pptxDecodeError ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
           <p role="alert" className="text-destructive max-w-md text-sm">
             {docxDecodeError ??
+              pptxDecodeError ??
               (isTextKind ? fileQuery.error?.message : binaryQuery.error?.message) ??
               "Could not open file."}
           </p>
@@ -1225,6 +1323,21 @@ export function Files() {
                 ? () => {
                     setDocxHtml(docxBaseline);
                     setDocResetCounter((c) => c + 1);
+                  }
+                : undefined
+            }
+            onBackToEditor={() => handleModeChange(returnFromDiffMode)}
+          />
+        ) : fileKind === "pptx" ? (
+          <DiffViewer
+            path={activePath}
+            original={formatPresentationForDiff(parsedPptxBaseline)}
+            modified={formatPresentationForDiff(pptxDeck)}
+            note="Presentation slide diff vs. saved PPTX on disk"
+            onRevert={
+              dirty && parsedPptxBaseline
+                ? () => {
+                    setPptxDeck(parsedPptxBaseline);
                   }
                 : undefined
             }
@@ -1531,6 +1644,32 @@ export function Files() {
             resetKey={`${fileIdentity}:${docResetCounter}:${docxHistory.revision}`}
             mode={activeMode === "interactive" ? "interactive" : "view"}
             onChange={setDocxHtml}
+          />
+        )
+      ) : fileKind === "pptx" ? (
+        activeMode === "raw" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="bg-muted/30 text-muted-foreground border-b px-4 py-1.5 text-xs">
+              Binary PPTX presentation — showing read-only JSON representation. Switch to{" "}
+              <span className="text-foreground font-medium">Interactive</span> to edit slides &amp;
+              elements.
+            </div>
+            <CodeEditor
+              value={JSON.stringify(pptxDeck ?? createBlankPresentation(), null, 2)}
+              onValueChange={() => {}}
+              readOnly
+              language="json"
+              label={activePath}
+              aria-label={`Raw JSON view of ${activePath}`}
+              className="h-full max-h-none flex-1 resize-none rounded-none border-0 focus-within:ring-0"
+              style={{ height: undefined }}
+            />
+          </div>
+        ) : (
+          <PresentationViewer
+            presentation={pptxDeck ?? createBlankPresentation()}
+            mode={activeMode === "interactive" ? "interactive" : "view"}
+            onChange={setPptxDeck}
           />
         )
       ) : (fileKind === "csv" || fileKind === "tsv") && activeMode === "split" ? (
