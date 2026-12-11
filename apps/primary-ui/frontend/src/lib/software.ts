@@ -197,6 +197,8 @@ export function sourceDisplayLabel(source: string): string {
       return "Cargo";
     case "claude-local":
       return "~/.claude/local";
+    case "llama-app":
+      return "Llama.app";
     case "local":
       return "~/.local/bin";
     case "app-bundle":

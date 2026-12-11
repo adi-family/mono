@@ -487,6 +487,11 @@ impl<'a> Wire<'a> {
                 model,
                 dialect: &OPENAI,
             },
+            Some(HarnessProvider::Openrouter) => Self::OpenAi {
+                args,
+                model,
+                dialect: &OPENROUTER,
+            },
             Some(HarnessProvider::Monshoot) => Self::OpenAi {
                 args,
                 model,
@@ -496,6 +501,21 @@ impl<'a> Wire<'a> {
                 args,
                 model,
                 dialect: &ZAI,
+            },
+            Some(HarnessProvider::LlamaCpp) => Self::OpenAi {
+                args,
+                model,
+                dialect: &LLAMA_CPP,
+            },
+            Some(HarnessProvider::Uzu) => Self::OpenAi {
+                args,
+                model,
+                dialect: &UZU,
+            },
+            Some(HarnessProvider::OpenaiCompatible) => Self::OpenAi {
+                args,
+                model,
+                dialect: &OPENAI_COMPATIBLE,
             },
             Some(HarnessProvider::Gemini) => Self::Gemini { args, model },
             Some(HarnessProvider::Ollama) => Self::Ollama { args, model },
@@ -1159,6 +1179,50 @@ const ZAI: OpenAiDialect = OpenAiDialect {
     takes_thinking: true,
 };
 
+const OPENROUTER: OpenAiDialect = OpenAiDialect {
+    provider: "openrouter",
+    default_base: "https://openrouter.ai/api",
+    default_key_env: "OPENROUTER_API_KEY",
+    version: "v1",
+    max_tokens_field: "max_tokens",
+    default_max_tokens: OPENAI_DIALECT_DEFAULT_MAX_TOKENS,
+    tool_choice_none: true,
+    takes_thinking: false,
+};
+
+const LLAMA_CPP: OpenAiDialect = OpenAiDialect {
+    provider: "llama-cpp",
+    default_base: "http://127.0.0.1:8080",
+    default_key_env: "",
+    version: "v1",
+    max_tokens_field: "max_tokens",
+    default_max_tokens: OPENAI_DIALECT_DEFAULT_MAX_TOKENS,
+    tool_choice_none: true,
+    takes_thinking: false,
+};
+
+const UZU: OpenAiDialect = OpenAiDialect {
+    provider: "uzu",
+    default_base: "http://127.0.0.1:8000",
+    default_key_env: "",
+    version: "v1",
+    max_tokens_field: "max_tokens",
+    default_max_tokens: OPENAI_DIALECT_DEFAULT_MAX_TOKENS,
+    tool_choice_none: true,
+    takes_thinking: false,
+};
+
+const OPENAI_COMPATIBLE: OpenAiDialect = OpenAiDialect {
+    provider: "openai-compatible",
+    default_base: "http://127.0.0.1:8000",
+    default_key_env: "",
+    version: "v1",
+    max_tokens_field: "max_tokens",
+    default_max_tokens: OPENAI_DIALECT_DEFAULT_MAX_TOKENS,
+    tool_choice_none: true,
+    takes_thinking: false,
+};
+
 /// One round against an `OpenAI`-dialect chat-completions endpoint.
 ///
 /// Two things about the reasoning models on these providers are worth knowing before reading the
@@ -1179,7 +1243,7 @@ fn openai_round(
     calls: Calls,
     run: &RunCtx<'_>,
 ) -> Result<Reply> {
-    let key = api_key(args, dialect.default_key_env, dialect.provider)?;
+    let key = optional_api_key(args, dialect.default_key_env, dialect.provider)?;
 
     let max_tokens = args.max_tokens.unwrap_or(dialect.default_max_tokens);
     let mut body = json!({
@@ -1226,20 +1290,19 @@ fn openai_round(
 
     let base = base_url(args, dialect.default_base);
     let url = versioned_url(&base, dialect.version, "chat/completions");
-    let bearer = format!("Bearer {key}");
+    let bearer = key.as_deref().map(|k| format!("Bearer {k}"));
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref auth) = bearer {
+        headers.push(("authorization", auth.as_str()));
+    }
     let http_ctx = HttpCtx {
         provider: dialect.provider,
         model,
         messages: messages.len(),
         run,
-        secret: Some(&key),
+        secret: key.as_deref(),
     };
-    let resp = post_json(
-        &url,
-        &[("authorization", bearer.as_str())],
-        &body,
-        &http_ctx,
-    )?;
+    let resp = post_json(&url, &headers, &body, &http_ctx)?;
     let shape_error = || {
         provider_shape_error(
             dialect.provider,
@@ -1248,7 +1311,7 @@ fn openai_round(
             messages.len(),
             run,
             &resp,
-            Some(&key),
+            key.as_deref(),
         )
     };
 
@@ -1307,7 +1370,7 @@ fn openai_round(
             .get("refusal")
             .and_then(Value::as_str)
             .map(str::to_string),
-        secret: Some(key),
+        secret: key,
         endpoint: url,
     })
 }
@@ -2033,6 +2096,25 @@ fn api_key(args: &HarnessAdiArguments, default_env: &str, provider: &str) -> Res
     })
 }
 
+/// Like [`api_key`], except providers whose `default_env` is empty (local servers like `llama-cpp`
+/// and `uzu`, or keyless `openai-compatible` endpoints) succeed with `Ok(None)` when the agent does
+/// not name an `api_key_env`. If an `api_key_env` *is* configured, it must still be set.
+fn optional_api_key(
+    args: &HarnessAdiArguments,
+    default_env: &str,
+    provider: &str,
+) -> Result<Option<String>> {
+    let explicit = args
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    if explicit.is_none() && default_env.is_empty() {
+        return Ok(None);
+    }
+    api_key(args, default_env, provider).map(Some)
+}
+
 fn base_url(args: &HarnessAdiArguments, default: &str) -> String {
     args.base_url
         .as_deref()
@@ -2333,9 +2415,13 @@ mod tests {
             HarnessProvider::Anthropic,
             HarnessProvider::Openai,
             HarnessProvider::Gemini,
+            HarnessProvider::Openrouter,
             HarnessProvider::Monshoot,
             HarnessProvider::Zai,
             HarnessProvider::Ollama,
+            HarnessProvider::LlamaCpp,
+            HarnessProvider::Uzu,
+            HarnessProvider::OpenaiCompatible,
         ] {
             args.provider = Some(provider);
             assert!(
@@ -2344,6 +2430,16 @@ mod tests {
                 provider.as_str()
             );
         }
+
+        // Local/custom OpenAI-compatible providers with an empty default_key_env do not require
+        // an API key when `api_key_env` is unset.
+        let keyless = HarnessAdiArguments::default();
+        assert_eq!(optional_api_key(&keyless, "", "llama-cpp").unwrap(), None);
+        assert_eq!(optional_api_key(&keyless, "", "uzu").unwrap(), None);
+        assert_eq!(
+            optional_api_key(&keyless, "", "openai-compatible").unwrap(),
+            None
+        );
     }
 
     #[test]

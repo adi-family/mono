@@ -8,6 +8,7 @@ import dockerIcon from "../../assets/software-icons/docker.svg";
 import geminiCliIcon from "../../assets/software-icons/gemini-cli.svg";
 import ghIcon from "../../assets/software-icons/gh.svg";
 import gitIcon from "../../assets/software-icons/git.svg";
+import llamaCppIcon from "../../assets/software-icons/llama-cpp.svg";
 import nodeIcon from "../../assets/software-icons/node.svg";
 import ollamaIcon from "../../assets/software-icons/ollama.svg";
 import opencodeIcon from "../../assets/software-icons/opencode.svg";
@@ -29,6 +30,7 @@ export const BUNDLED_SOFTWARE_ICONS: Readonly<Record<string, BundledSoftwareIcon
   "gemini-cli": { src: geminiCliIcon },
   opencode: { src: opencodeIcon, monochrome: true },
   ollama: { src: ollamaIcon, monochrome: true },
+  "llama-cpp": { src: llamaCppIcon, monochrome: true },
   bun: { src: bunIcon },
   node: { src: nodeIcon },
   python: { src: pythonIcon },

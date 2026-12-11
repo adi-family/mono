@@ -2915,9 +2915,13 @@ fn agent_form_spec() -> AgentFormSpec {
         ("anthropic", "Anthropic"),
         ("openai", "OpenAI"),
         ("gemini", "Gemini"),
-        ("monshoot", "Monshoot"),
-        ("zai", "GLM (Z.ai)"),
-        ("ollama", "Ollama (local)"),
+        ("openrouter", "OpenRouter"),
+        ("monshoot", "Moonshoot"),
+        ("zai", "Z.ai"),
+        ("ollama", "Ollama"),
+        ("llama-cpp", "llama.cpp"),
+        ("uzu", "Mirai Labs"),
+        ("openai-compatible", "OpenAI compatible"),
     ]);
     provider.hint = "model provider the adi loop calls".into();
     fields.push(provider);
@@ -3189,7 +3193,13 @@ fn agent_form_spec() -> AgentFormSpec {
             "-2.0 – 2.0",
             "",
         ),
-        &["openai"],
+        &[
+            "openai",
+            "openrouter",
+            "llama-cpp",
+            "uzu",
+            "openai-compatible",
+        ],
     ));
     fields.push(for_providers(
         num_field(
@@ -3199,7 +3209,14 @@ fn agent_form_spec() -> AgentFormSpec {
             "-2.0 – 2.0",
             "",
         ),
-        &["openai", "monshoot"],
+        &[
+            "openai",
+            "openrouter",
+            "monshoot",
+            "llama-cpp",
+            "uzu",
+            "openai-compatible",
+        ],
     ));
     fields.push(for_providers(
         sel_field(
@@ -3214,7 +3231,15 @@ fn agent_form_spec() -> AgentFormSpec {
             ]),
             "structured output",
         ),
-        &["openai", "monshoot", "zai"],
+        &[
+            "openai",
+            "openrouter",
+            "monshoot",
+            "zai",
+            "llama-cpp",
+            "uzu",
+            "openai-compatible",
+        ],
     ));
 
     fields.push(for_providers(
@@ -3278,11 +3303,28 @@ fn agent_form_spec() -> AgentFormSpec {
     // a normal knob — Gemini and Ollama.
     fields.push(for_providers(
         num_field("temperature", "Temperature", &[], "0.0 – 2.0", ""),
-        &["gemini", "ollama"],
+        &[
+            "gemini",
+            "openrouter",
+            "ollama",
+            "llama-cpp",
+            "uzu",
+            "openai-compatible",
+        ],
     ));
     fields.push(for_providers(
         num_field("top_p", "Top-p", &[], "0.0 – 1.0", ""),
-        &["openai", "gemini", "monshoot", "zai", "ollama"],
+        &[
+            "openai",
+            "gemini",
+            "openrouter",
+            "monshoot",
+            "zai",
+            "ollama",
+            "llama-cpp",
+            "uzu",
+            "openai-compatible",
+        ],
     ));
     fields.push(for_providers(
         num_field("top_k", "Top-k", &[], "e.g. 40", ""),
@@ -3290,7 +3332,15 @@ fn agent_form_spec() -> AgentFormSpec {
     ));
     fields.push(for_providers(
         num_field("seed", "Seed", &[], "e.g. 42", "deterministic sampling"),
-        &["openai", "gemini", "ollama"],
+        &[
+            "openai",
+            "gemini",
+            "openrouter",
+            "ollama",
+            "llama-cpp",
+            "uzu",
+            "openai-compatible",
+        ],
     ));
 
     // ---- harness:adi shared (whatever the provider) ----

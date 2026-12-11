@@ -107,9 +107,13 @@ string_enum! {
         Anthropic => "anthropic",
         Openai => "openai",
         Gemini => "gemini",
+        Openrouter => "openrouter",
         Monshoot => "monshoot",
         Zai => "zai",
         Ollama => "ollama",
+        LlamaCpp => "llama-cpp",
+        Uzu => "uzu",
+        OpenaiCompatible => "openai-compatible",
     }
 }
 

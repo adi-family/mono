@@ -450,7 +450,9 @@ export function LlmBackendEditor({
   // - On CLI runtimes (Claude Code SDK, Antigravity, Codex, Claude CLI), the Installed Software
   //   select + Model stay up front; `settings` file override lives cleanly in Advanced settings.
   const primaryCredentialFields = credentialFields.filter(
-    (field) => field.name === "provider" || (field.name === "base_url" && provider === "ollama"),
+    (field) =>
+      field.name === "provider" ||
+      (field.name === "base_url" && Boolean(PROVIDER_KEY_DEFAULTS[provider]?.primaryBaseUrl)),
   );
   const advancedCredentialFields = credentialFields.filter(
     (field) => !primaryCredentialFields.some((primary) => primary.name === field.name),
@@ -576,14 +578,20 @@ export function LlmBackendEditor({
     // only when they are empty or still hold the previous provider's default.
     const previousProvider = getValues("provider");
     const previousEnv = getValues("apiKeyEnv").trim();
-    const previousDefaultEnv = PROVIDER_KEY_DEFAULTS[previousProvider]?.env ?? "";
+    const previousBaseUrl = getValues("baseUrl").trim();
+    const previousDefaults = PROVIDER_KEY_DEFAULTS[previousProvider];
+    const previousDefaultEnv = previousDefaults?.env ?? "";
+    const previousDefaultBaseUrl = previousDefaults?.baseUrl ?? "";
     const nextDefaults = PROVIDER_KEY_DEFAULTS[nextValue];
     setValue("provider", nextValue, { shouldDirty: true });
     if (nextDefaults && (!previousEnv || previousEnv === previousDefaultEnv)) {
       setValue("apiKeyEnv", nextDefaults.env, { shouldDirty: true });
     }
-    if (nextValue === "ollama" && !getValues("baseUrl").trim()) {
-      setValue("baseUrl", "http://localhost:11434", { shouldDirty: true });
+    if (
+      !previousBaseUrl ||
+      (previousDefaultBaseUrl && previousBaseUrl === previousDefaultBaseUrl)
+    ) {
+      setValue("baseUrl", nextDefaults?.baseUrl ?? "", { shouldDirty: true });
     }
   }
 
@@ -1015,7 +1023,7 @@ export function LlmBackendEditor({
         </div>
 
         {/* Inline Secrets status & quick API key storage for API-key runtimes */}
-        {runtime === ADI_HARNESS && provider !== "ollama" && (
+        {runtime === ADI_HARNESS && !providerDefaults?.keyless && (
           <div
             data-slot="llm-secret-helper"
             className="bg-muted/30 space-y-3 rounded-lg border px-4 py-3.5"

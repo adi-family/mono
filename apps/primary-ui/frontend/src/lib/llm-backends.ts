@@ -452,9 +452,13 @@ export const fallbackFormSpec: AgentFormSpec = {
         { value: "anthropic", label: "Anthropic" },
         { value: "openai", label: "OpenAI" },
         { value: "gemini", label: "Gemini" },
-        { value: "monshoot", label: "Monshoot" },
-        { value: "zai", label: "GLM (Z.ai)" },
-        { value: "ollama", label: "Ollama (local)" },
+        { value: "openrouter", label: "OpenRouter" },
+        { value: "monshoot", label: "Moonshoot" },
+        { value: "zai", label: "Z.ai" },
+        { value: "ollama", label: "Ollama" },
+        { value: "llama-cpp", label: "llama.cpp" },
+        { value: "uzu", label: "Mirai Labs" },
+        { value: "openai-compatible", label: "OpenAI compatible" },
       ],
       owner: "credential",
     },
@@ -696,11 +700,11 @@ export const BACKEND_SETUP_PRESETS: readonly BackendSetupPreset[] = [
   },
   {
     id: "kimi",
-    label: "Kimi (Moonshot)",
+    label: "Moonshoot",
     blurb: "ADI loop calling Moonshot's Kimi API with your key.",
     category: "api",
     suggestedId: "kimi",
-    suggestedLabel: "Kimi · Moonshot",
+    suggestedLabel: "Moonshoot",
     runtime: ADI_HARNESS,
     provider: "monshoot",
     model: "kimi-k2.6",
@@ -712,11 +716,11 @@ export const BACKEND_SETUP_PRESETS: readonly BackendSetupPreset[] = [
   },
   {
     id: "glm",
-    label: "GLM (Z.ai)",
+    label: "Z.ai",
     blurb: "ADI loop calling Z.ai's GLM API with your key.",
     category: "api",
     suggestedId: "glm",
-    suggestedLabel: "GLM · Z.ai",
+    suggestedLabel: "Z.ai",
     runtime: ADI_HARNESS,
     provider: "zai",
     model: "glm-5.2",
@@ -727,12 +731,28 @@ export const BACKEND_SETUP_PRESETS: readonly BackendSetupPreset[] = [
     limitRules: STANDARD_API_RULES,
   },
   {
+    id: "openrouter",
+    label: "OpenRouter",
+    blurb: "ADI loop calling OpenRouter's unified API with your key.",
+    category: "api",
+    suggestedId: "openrouter",
+    suggestedLabel: "OpenRouter",
+    runtime: ADI_HARNESS,
+    provider: "openrouter",
+    model: "anthropic/claude-sonnet-4.5",
+    contextTokens: 200_000,
+    apiKeyEnv: "OPENROUTER_API_KEY",
+    apiKeyPlaceholder: "sk-or-…",
+    apiKeyHint: "From openrouter.ai/keys — saved encrypted in Secrets.",
+    limitRules: STANDARD_API_RULES,
+  },
+  {
     id: "ollama",
-    label: "Ollama (local)",
+    label: "Ollama",
     blurb: "Local models served by Ollama — no API key or subscription.",
     category: "api",
     suggestedId: "ollama",
-    suggestedLabel: "Ollama · Local",
+    suggestedLabel: "Ollama",
     runtime: ADI_HARNESS,
     provider: "ollama",
     model: "qwen3:32b",
@@ -740,12 +760,62 @@ export const BACKEND_SETUP_PRESETS: readonly BackendSetupPreset[] = [
     baseUrl: "http://localhost:11434",
     limitRules: [],
   },
+  {
+    id: "llama-cpp",
+    label: "llama.cpp",
+    blurb: "Local GGUF models served by llama-server or Llama.app — no API key required.",
+    category: "api",
+    suggestedId: "llama-cpp",
+    suggestedLabel: "llama.cpp",
+    runtime: ADI_HARNESS,
+    provider: "llama-cpp",
+    model: "local",
+    contextTokens: 32_768,
+    baseUrl: "http://127.0.0.1:8080",
+    limitRules: [],
+  },
+  {
+    id: "uzu",
+    label: "Mirai Labs",
+    blurb: "Local Apple Silicon inference served by uzu — no API key required.",
+    category: "api",
+    suggestedId: "uzu",
+    suggestedLabel: "Mirai Labs",
+    runtime: ADI_HARNESS,
+    provider: "uzu",
+    model: "trymirai/Qwen3.8-27B-M",
+    contextTokens: 32_768,
+    baseUrl: "http://127.0.0.1:8000",
+    limitRules: [],
+  },
+  {
+    id: "openai-compatible",
+    label: "OpenAI compatible",
+    blurb: "Any OpenAI-compatible chat completions endpoint (vLLM, LM Studio, proxies, etc.).",
+    category: "api",
+    suggestedId: "openai-compatible",
+    suggestedLabel: "OpenAI compatible",
+    runtime: ADI_HARNESS,
+    provider: "openai-compatible",
+    model: "default",
+    contextTokens: 128_000,
+    baseUrl: "http://127.0.0.1:8000/v1",
+    limitRules: STANDARD_API_RULES,
+  },
 ];
 
-/** Default API key env var and placeholder for each `harness:adi` provider. */
+/** Default API key env var, base URL, and placeholder for each `harness:adi` provider. */
 export const PROVIDER_KEY_DEFAULTS: Record<
   string,
-  { env: string; placeholder: string; hint: string; models: string[] }
+  {
+    env: string;
+    placeholder: string;
+    hint: string;
+    models: string[];
+    baseUrl?: string;
+    keyless?: boolean;
+    primaryBaseUrl?: boolean;
+  }
 > = {
   anthropic: {
     env: "ANTHROPIC_API_KEY",
@@ -765,6 +835,17 @@ export const PROVIDER_KEY_DEFAULTS: Record<
     hint: "From aistudio.google.com.",
     models: ["gemini-2.5-pro", "gemini-2.5-flash"],
   },
+  openrouter: {
+    env: "OPENROUTER_API_KEY",
+    placeholder: "sk-or-…",
+    hint: "From openrouter.ai/keys.",
+    models: [
+      "anthropic/claude-sonnet-4.5",
+      "openai/gpt-5",
+      "google/gemini-2.5-pro",
+      "deepseek/deepseek-r1",
+    ],
+  },
   monshoot: {
     env: "MOONSHOT_API_KEY",
     placeholder: "sk-…",
@@ -782,6 +863,35 @@ export const PROVIDER_KEY_DEFAULTS: Record<
     placeholder: "",
     hint: "Local Ollama server — no API key needed.",
     models: ["qwen3:32b", "llama3.3", "deepseek-r1:32b"],
+    baseUrl: "http://localhost:11434",
+    keyless: true,
+    primaryBaseUrl: true,
+  },
+  "llama-cpp": {
+    env: "",
+    placeholder: "",
+    hint: "Local llama.cpp server (llama-server or Llama.app) — no API key needed.",
+    models: ["local"],
+    baseUrl: "http://127.0.0.1:8080",
+    keyless: true,
+    primaryBaseUrl: true,
+  },
+  uzu: {
+    env: "",
+    placeholder: "",
+    hint: "Local uzu (Mirai Labs) server — no API key needed.",
+    models: ["trymirai/Qwen3.8-27B-M"],
+    baseUrl: "http://127.0.0.1:8000",
+    keyless: true,
+    primaryBaseUrl: true,
+  },
+  "openai-compatible": {
+    env: "",
+    placeholder: "sk-…",
+    hint: "Optional API key env var for your OpenAI-compatible endpoint.",
+    models: ["default"],
+    baseUrl: "http://127.0.0.1:8000/v1",
+    primaryBaseUrl: true,
   },
 };
 

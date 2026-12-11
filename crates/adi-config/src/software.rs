@@ -133,6 +133,15 @@ const BUILTIN_CATEGORIES: &[BuiltinCategory] = &[
         extra_dirs: &["/Applications/Ollama.app/Contents/Resources"],
     },
     BuiltinCategory {
+        slug: "llama-cpp",
+        name: "llama.cpp",
+        group: "llm",
+        description: "Local LLM inference engine (`llama`, `llama-server`, `llama-cli`) for running GGUF models.",
+        binaries: &["llama", "llama-server", "llama-cli"],
+        version_args: &["--version"],
+        extra_dirs: &["~/.llama-app", "~/.local/bin"],
+    },
+    BuiltinCategory {
         slug: "bun",
         name: "Bun",
         group: "runtime",
@@ -1404,6 +1413,9 @@ fn classify_source(path: &Path, home_dir: &Path) -> (String, String) {
     if s.contains("/.claude/local/") {
         return ("claude-local".into(), "~/.claude/local".into());
     }
+    if s.contains("/.llama-app/") {
+        return ("llama-app".into(), "Llama.app".into());
+    }
     if s.contains("/.local/bin/") {
         return ("local".into(), "~/.local/bin".into());
     }
@@ -1737,5 +1749,60 @@ mod tests {
     fn normalize_slug_produces_clean_kebab_case() {
         assert_eq!(normalize_slug("Claude Code CLI"), "claude-code-cli");
         assert_eq!(normalize_slug("  my_tool/v2  "), "my-tool-v2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_llama_cpp_server_and_cli_under_llm_group() {
+        let root = scratch("llama-cpp");
+        let store = Config::with_root(root.join("store"));
+        let bin_dir = root.join("bin");
+
+        let llama = write_fake_bin(&bin_dir, "llama", "version: 1.1.0-dev (build 12970)");
+        let server = write_fake_bin(&bin_dir, "llama-server", "version: 5000 (abc1234)");
+        let cli = write_fake_bin(&bin_dir, "llama-cli", "version: 5000 (abc1234)");
+
+        let registry = SoftwareRegistry::with_config(store).with_search_dirs(vec![bin_dir]);
+        let snap = registry.snapshot().unwrap();
+
+        let cat = snap
+            .categories
+            .iter()
+            .find(|c| c.slug == "llama-cpp")
+            .expect("llama-cpp built-in category present");
+        assert_eq!(cat.name, "llama.cpp");
+        assert_eq!(cat.group, "llm");
+        assert!(cat.builtin);
+
+        let installs: Vec<_> = snap
+            .installs
+            .iter()
+            .filter(|i| i.category == "llama-cpp")
+            .collect();
+        assert_eq!(installs.len(), 3, "{installs:?}");
+        assert!(
+            installs
+                .iter()
+                .any(|i| i.path == llama.display().to_string())
+        );
+        assert!(
+            installs
+                .iter()
+                .any(|i| i.path == server.display().to_string())
+        );
+        assert!(installs.iter().any(|i| i.path == cli.display().to_string()));
+
+        // `llama` is listed first in `binaries`, so it becomes the automatic default.
+        let resolved = registry.resolve("llama-cpp").unwrap();
+        assert_eq!(resolved.path, llama.display().to_string());
+
+        let (src, label) = classify_source(
+            Path::new("/Users/alice/.llama-app/llama"),
+            Path::new("/Users/alice"),
+        );
+        assert_eq!(src, "llama-app");
+        assert_eq!(label, "Llama.app");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
