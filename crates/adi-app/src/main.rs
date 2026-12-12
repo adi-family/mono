@@ -1823,13 +1823,18 @@ mod tests {
             "/chat/old-bookmark",
             "/settings",
             "/settings/secrets/",
+            "/embed/messanger",
+            "/embed/messanger/full",
+            "/embed/messenger",
+            "/embed/messenger/full",
+            "/embed/chat",
         ] {
             assert_eq!(primary_ui::relative_path(path), Some("index.html"));
         }
         for path in [
             "/extended/settings",
             "/marketplace/apps",
-            "/embed/chat",
+            "/embed/dashboard-agent",
             "/api/health",
         ] {
             assert!(primary_ui::relative_path(path).is_none());

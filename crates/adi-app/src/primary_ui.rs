@@ -106,6 +106,11 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
                 | "/library"
                 | "/library/agents/layout-reviewer"
                 | "/chat"
+                | "/embed/messanger"
+                | "/embed/messanger/full"
+                | "/embed/messenger"
+                | "/embed/messenger/full"
+                | "/embed/chat"
         )
         || marketplace_package
         || settings

@@ -16,6 +16,9 @@ const Components = lazy(() =>
 const Interface = lazy(() =>
   import("./pages/Interface").then((module) => ({ default: module.Interface })),
 );
+const EmbedMessanger = lazy(() =>
+  import("./pages/EmbedMessanger").then((module) => ({ default: module.EmbedMessanger })),
+);
 const AgentChat = lazy(() =>
   import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })),
 );
@@ -76,6 +79,11 @@ export default function App() {
         <Routes>
           <Route path="/index.html" element={<Navigate to="/" replace />} />
           <Route path="/chat/*" element={<LegacyChatRedirect />} />
+          <Route path="/embed/messanger" element={<EmbedMessanger />} />
+          <Route path="/embed/messanger/full" element={<EmbedMessanger />} />
+          <Route path="/embed/messenger" element={<EmbedMessanger />} />
+          <Route path="/embed/messenger/full" element={<EmbedMessanger />} />
+          <Route path="/embed/chat" element={<EmbedMessanger />} />
           <Route element={<ShowcaseLayout />}>
             <Route path="/" element={<HomeEntry />} />
             <Route path="/tasks" element={<Tasks />} />

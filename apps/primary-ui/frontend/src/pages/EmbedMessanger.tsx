@@ -1,0 +1,440 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
+import {
+  ArrowLeft,
+  Bot,
+  ExternalLink,
+  LoaderCircle,
+  MessageSquarePlus,
+  Search,
+  Square,
+} from "lucide-react";
+import { Button, ChatComposer, ChatThread, cn } from "@design-system/ui";
+
+import { appChatTranscriptEntries } from "../components/AppChatTranscript";
+import {
+  getAgents,
+  getConversation,
+  getConversationIndex,
+  replyToConversation,
+  startConversation,
+  stopConversation,
+  type Agent,
+  type Conversation,
+  type ConversationRef,
+} from "../lib/app-chat";
+import { conversationAge } from "../lib/app-chat-sidebar";
+import { useChatPreferences } from "../lib/chat-preferences";
+
+function parseAgentFilter(params: URLSearchParams): string[] {
+  const raw = [
+    ...(params.get("agents")?.split(",") ?? []),
+    ...(params.get("agent")?.split(",") ?? []),
+  ];
+  const unique = Array.from(new Set(raw.map((s) => s.trim()).filter(Boolean)));
+  return unique;
+}
+
+function conversationTitle(c: Conversation): string {
+  return (c.title || c.message || c.agent || "Untitled conversation").trim();
+}
+
+export function EmbedMessanger() {
+  const [params, setParams] = useSearchParams();
+  const qc = useQueryClient();
+  const [preferences] = useChatPreferences();
+
+  const agentFilter = useMemo(() => parseAgentFilter(params), [params]);
+  const agentFilterSet = useMemo(() => new Set(agentFilter), [agentFilter]);
+
+  const initialRun = params.get("run") ?? "";
+  const initialAgent = params.get("activeAgent") ?? agentFilter[0] ?? "";
+
+  const [active, setActive] = useState<ConversationRef | null>(() =>
+    initialRun && initialAgent ? { agent: initialAgent, runId: initialRun } : null,
+  );
+  const [selectedNewAgent, setSelectedNewAgent] = useState<string>(agentFilter[0] ?? "");
+  const [search, setSearch] = useState("");
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [mobileView, setMobileView] = useState<"list" | "thread">(initialRun ? "thread" : "list");
+
+  const agentsQuery = useQuery({
+    queryKey: ["embed-agents"],
+    queryFn: ({ signal }) => getAgents(signal),
+    refetchInterval: 15_000,
+  });
+
+  const indexQuery = useQuery({
+    queryKey: ["embed-conversations"],
+    queryFn: ({ signal }) => getConversationIndex(signal, undefined, { filter: "all", limit: 80 }),
+    refetchInterval: 3_000,
+  });
+
+  const availableAgents = useMemo<Agent[]>(() => {
+    const all = agentsQuery.data ?? [];
+    if (agentFilterSet.size === 0) return all;
+    return all.filter((a) => agentFilterSet.has(a.name));
+  }, [agentsQuery.data, agentFilterSet]);
+
+  useEffect(() => {
+    if (!selectedNewAgent && availableAgents.length > 0) {
+      setSelectedNewAgent(availableAgents[0]!.name);
+    }
+  }, [availableAgents, selectedNewAgent]);
+
+  const conversations = useMemo<Conversation[]>(() => {
+    const rows = indexQuery.data?.conversations ?? [];
+    const byAgent =
+      agentFilterSet.size === 0 ? rows : rows.filter((c) => agentFilterSet.has(c.agent));
+    const q = search.trim().toLowerCase();
+    if (!q) return byAgent;
+    return byAgent.filter((c) => `${c.title} ${c.message} ${c.agent}`.toLowerCase().includes(q));
+  }, [indexQuery.data, agentFilterSet, search]);
+
+  const threadQuery = useQuery({
+    queryKey: ["embed-thread", active?.agent, active?.runId],
+    enabled: Boolean(active),
+    queryFn: ({ signal }) => getConversation(active!, signal),
+    refetchInterval: (q) => (q.state.data?.running ? 1_200 : 5_000),
+  });
+
+  const snapshot = threadQuery.data ?? null;
+  const wasRunningRef = useRef(false);
+
+  // Notify parent frame whenever an agent turn completes so host dashboards can refresh their data.
+  useEffect(() => {
+    const isRunning = Boolean(snapshot?.running);
+    if (wasRunningRef.current && !isRunning && active) {
+      try {
+        window.parent?.postMessage(
+          { type: "adi:embed:run-finished", agent: active.agent, runId: active.runId },
+          "*",
+        );
+      } catch {
+        // Ignore cross-origin postMessage restrictions if any.
+      }
+      void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
+    }
+    wasRunningRef.current = isRunning;
+  }, [snapshot?.running, active, qc]);
+
+  const openConversation = (ref: ConversationRef) => {
+    setActive(ref);
+    setSendError(null);
+    setMobileView("thread");
+    const next = new URLSearchParams(params);
+    next.set("run", ref.runId);
+    next.set("activeAgent", ref.agent);
+    setParams(next, { replace: true });
+  };
+
+  const startNewChat = () => {
+    setActive(null);
+    setSendError(null);
+    setMobileView("thread");
+    const next = new URLSearchParams(params);
+    next.delete("run");
+    next.delete("activeAgent");
+    setParams(next, { replace: true });
+  };
+
+  const targetAgent = useMemo(() => {
+    const name = active?.agent ?? selectedNewAgent;
+    return availableAgents.find((a) => a.name === name) ?? null;
+  }, [active?.agent, selectedNewAgent, availableAgents]);
+
+  const sendMessage = async () => {
+    const text = draft.trim();
+    if (!text || sending) return;
+    setSendError(null);
+    setSending(true);
+    try {
+      if (active) {
+        const updated = await replyToConversation(active, text);
+        setDraft("");
+        qc.setQueryData(["embed-thread", active.agent, active.runId], updated);
+        void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
+      } else {
+        const agentName = selectedNewAgent || availableAgents[0]?.name || agentFilter[0];
+        if (!agentName) throw new Error("No agent selected.");
+        const created = await startConversation(agentName, text);
+        setDraft("");
+        openConversation(created);
+        void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
+      }
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Failed to send message.");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleStop = async () => {
+    if (!active) return;
+    try {
+      await stopConversation(active);
+      void qc.invalidateQueries({ queryKey: ["embed-thread", active.agent, active.runId] });
+      void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
+    } catch {
+      // Best-effort stop.
+    }
+  };
+
+  const needsSetup = Boolean(targetAgent && !targetAgent.runnable);
+  const activeConversationRow = active
+    ? (conversations.find((c) => c.runId === active.runId && c.agent === active.agent) ?? null)
+    : null;
+
+  return (
+    <div className="bg-background text-foreground flex h-dvh w-full overflow-hidden">
+      {/* Left pane: Conversations list */}
+      <aside
+        className={cn(
+          "border-border bg-card/40 flex w-full shrink-0 flex-col border-r md:w-64 lg:w-72",
+          mobileView === "thread" ? "hidden md:flex" : "flex",
+        )}
+      >
+        <div className="border-border flex h-12 shrink-0 items-center justify-between gap-2 border-b px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Bot className="text-primary size-4 shrink-0" />
+            <span className="truncate text-xs font-semibold">
+              {agentFilter.length === 1 ? agentFilter[0] : "Conversations"}
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-7 gap-1 px-2 text-xs"
+            onClick={startNewChat}
+          >
+            <MessageSquarePlus className="size-3.5" />
+            New
+          </Button>
+        </div>
+
+        <div className="border-border border-b p-2">
+          <div className="relative">
+            <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search conversations…"
+              className="border-input bg-background text-foreground placeholder:text-muted-foreground focus:ring-ring w-full rounded-md border py-1.5 pr-2.5 pl-8 text-xs focus:ring-1 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-1.5">
+          {indexQuery.isLoading ? (
+            <p className="text-muted-foreground p-4 text-center text-xs">Loading conversations…</p>
+          ) : conversations.length === 0 ? (
+            <div className="space-y-2 p-4 text-center">
+              <p className="text-muted-foreground text-xs">No conversations yet.</p>
+              <Button type="button" size="sm" onClick={startNewChat} className="h-7 text-xs">
+                Start a chat
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-0.5">
+              {conversations.map((c) => {
+                const isSelected = active?.runId === c.runId && active?.agent === c.agent;
+                return (
+                  <button
+                    key={`${c.agent}:${c.runId}`}
+                    type="button"
+                    onClick={() => openConversation({ agent: c.agent, runId: c.runId })}
+                    className={cn(
+                      "w-full rounded-md px-2.5 py-2 text-left transition-colors cursor-pointer",
+                      isSelected
+                        ? "bg-accent text-foreground"
+                        : "hover:bg-accent/50 text-foreground/90",
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-medium">{conversationTitle(c)}</span>
+                      <span className="text-muted-foreground shrink-0 text-[10px]">
+                        {c.running ? (
+                          <LoaderCircle className="text-primary size-3 animate-spin" />
+                        ) : (
+                          conversationAge(c.lastActivity)
+                        )}
+                      </span>
+                    </div>
+                    {agentFilter.length !== 1 && (
+                      <div className="text-muted-foreground mt-0.5 truncate text-[10.5px]">
+                        {c.agent}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Right pane: Opened conversation or New Chat */}
+      <main
+        className={cn(
+          "flex min-w-0 flex-1 flex-col overflow-hidden",
+          mobileView === "list" ? "hidden md:flex" : "flex",
+        )}
+      >
+        {/* Thread header */}
+        <header className="border-border flex h-12 shrink-0 items-center justify-between gap-2 border-b px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="size-7 md:hidden"
+              onClick={() => setMobileView("list")}
+              aria-label="Back to conversations"
+            >
+              <ArrowLeft className="size-4" />
+            </Button>
+            <div className="min-w-0">
+              <div className="truncate text-xs font-semibold">
+                {active
+                  ? activeConversationRow
+                    ? conversationTitle(activeConversationRow)
+                    : active.agent
+                  : "New conversation"}
+              </div>
+              <div className="text-muted-foreground truncate text-[10.5px]">
+                {active?.agent ?? selectedNewAgent ?? "Select an agent"}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {snapshot?.running && (
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                className="h-7 gap-1 px-2 text-xs"
+                onClick={() => void handleStop()}
+              >
+                <Square className="size-3 fill-current" /> Stop
+              </Button>
+            )}
+            <a
+              href={
+                active
+                  ? `/interface?agent=${encodeURIComponent(active.agent)}&run=${encodeURIComponent(active.runId)}`
+                  : `/settings/agents${targetAgent ? `?agent=${encodeURIComponent(targetAgent.name)}` : ""}`
+              }
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 rounded px-2 py-1 text-[11px]"
+              title="Open in ADI Control Panel"
+            >
+              <ExternalLink className="size-3.5" />
+            </a>
+          </div>
+        </header>
+
+        {/* Thread content */}
+        {active ? (
+          snapshot ? (
+            <ChatThread className="min-h-0 flex-1 px-3 py-4 sm:px-4">
+              {appChatTranscriptEntries({
+                conversation: active,
+                snapshot,
+                conversations,
+                onOpenConversation: openConversation,
+                preferences,
+              })}
+            </ChatThread>
+          ) : (
+            <div className="flex flex-1 items-center justify-center p-6">
+              <p className="text-muted-foreground flex items-center gap-2 text-xs">
+                <LoaderCircle className="size-3.5 animate-spin" /> Loading conversation…
+              </p>
+            </div>
+          )
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <div className="bg-primary/10 text-primary flex size-10 items-center justify-center rounded-xl">
+              <Bot className="size-5" />
+            </div>
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold">
+                {targetAgent ? `Chat with ${targetAgent.name}` : "Start a new conversation"}
+              </h2>
+              <p className="text-muted-foreground max-w-xs text-xs">
+                Ask to draft an invoice, update statuses, add clients, or summarize receivables.
+              </p>
+            </div>
+            {availableAgents.length > 1 && (
+              <select
+                value={selectedNewAgent}
+                onChange={(e) => setSelectedNewAgent(e.target.value)}
+                className="border-input bg-background text-foreground rounded-md border px-2.5 py-1.5 text-xs"
+              >
+                {availableAgents.map((a) => (
+                  <option key={a.name} value={a.name}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {needsSetup && targetAgent && (
+              <div className="border-warning/40 bg-warning/10 max-w-sm rounded-lg border p-3 text-xs">
+                <p className="font-medium">This agent needs an LLM backend</p>
+                <p className="text-muted-foreground mt-1">
+                  Attach an LLM backend to <code>{targetAgent.name}</code> in ADI Settings first.
+                </p>
+                <a
+                  href={`/settings/agents?agent=${encodeURIComponent(targetAgent.name)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-primary mt-2 inline-flex items-center gap-1 font-medium underline underline-offset-2"
+                >
+                  Open Agent Settings <ExternalLink className="size-3" />
+                </a>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Composer */}
+        <div className="border-border shrink-0 border-t px-3 py-2.5 sm:px-4">
+          {sendError && (
+            <p role="alert" className="text-destructive mb-2 text-xs">
+              {sendError}
+            </p>
+          )}
+          <ChatComposer
+            value={draft}
+            onValueChange={setDraft}
+            onSend={() => void sendMessage()}
+            {...(sending
+              ? { disabled: true, disabledReason: "Sending message…" }
+              : needsSetup
+                ? {
+                    disabled: true,
+                    disabledReason: "Attach an LLM backend in ADI Settings to chat.",
+                  }
+                : !active && availableAgents.length === 0 && agentFilter.length === 0
+                  ? { disabled: true, disabledReason: "No agent available." }
+                  : { disabled: false })}
+            placeholder={
+              needsSetup
+                ? "Attach an LLM backend in ADI Settings to chat…"
+                : active
+                  ? "Reply…"
+                  : `Message ${targetAgent?.name ?? "assistant"}…`
+            }
+          />
+        </div>
+      </main>
+    </div>
+  );
+}
