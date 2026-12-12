@@ -1,11 +1,24 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUpRight, LoaderCircle, Package } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  GitBranch,
+  GitCommitHorizontal,
+  Layers,
+  LoaderCircle,
+  Package,
+} from "lucide-react";
 import { useForm } from "react-hook-form";
-import { Button, Card } from "@design-system/ui";
+import { Badge, Button, Card, cn } from "@design-system/ui";
 import { ChatMarkdown } from "../components/ChatMarkdown";
-import { CatalogImage, imageUrl } from "./Marketplace";
+import { CatalogImage, elementKindMeta, imageUrl } from "./Marketplace";
 import { sourceName } from "../lib/app-chat-sources";
 import {
   elementSpec,
@@ -368,102 +381,148 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
     >
       <Link
         to="/marketplace"
-        className="text-muted-foreground hover:text-foreground inline-flex items-center gap-2 text-sm"
+        className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5 text-sm transition-colors"
       >
         <ArrowLeft className="size-4" />
         All packages
       </Link>
-      <header className="flex flex-wrap items-start gap-5">
-        <div className="bg-muted flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-xl">
-          {icon ? (
-            <CatalogImage
-              src={icon}
-              alt=""
-              slot="marketplace-package-icon"
-              className="size-16 object-contain"
-              fallback={<Package className="size-7" />}
-            />
-          ) : (
-            <Package className="size-7" />
-          )}
-        </div>
-        <div className="min-w-0 flex-1">
-          <p className="text-muted-foreground mb-2 text-xs">
-            From {app.marketplace} ·{" "}
-            <span data-slot="marketplace-package-machine">On {sourceName(source)}</span>
-          </p>
-          <h2 className="text-3xl font-semibold tracking-tight">
-            {app.name}{" "}
-            {app.version && (
-              <span className="text-muted-foreground text-sm font-normal">v{app.version}</span>
+      <header className="from-card via-card to-muted/35 relative overflow-hidden rounded-2xl border bg-gradient-to-br p-6 sm:p-7">
+        <div
+          aria-hidden="true"
+          className="bg-primary/5 pointer-events-none absolute -top-20 -right-20 size-56 rounded-full blur-3xl"
+        />
+        <div className="relative flex flex-wrap items-start gap-5">
+          <div className="bg-muted/70 ring-border/60 flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl shadow-xs ring-1">
+            {icon ? (
+              <CatalogImage
+                src={icon}
+                alt=""
+                slot="marketplace-package-icon"
+                className="size-16 object-contain"
+                fallback={<Package className="size-7" />}
+              />
+            ) : (
+              <Package className="size-7" />
             )}
-          </h2>
-          <p className="text-muted-foreground mt-3 text-sm leading-relaxed">{app.description}</p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            {app.keywords?.map((word) => (
-              <span
-                key={word}
-                className="bg-muted text-muted-foreground rounded-md px-2 py-1 text-xs"
-              >
-                {word}
-              </span>
-            ))}
           </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-muted-foreground mb-2 flex flex-wrap items-center gap-1.5 text-xs">
+              <span>From {app.marketplace}</span>
+              <span aria-hidden="true">·</span>
+              <span data-slot="marketplace-package-machine">On {sourceName(source)}</span>
+            </p>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">
+                {app.name}{" "}
+                {app.version && (
+                  <span className="bg-muted text-muted-foreground ml-1 inline-block rounded-md px-2 py-0.5 align-middle font-mono text-xs font-normal">
+                    v{app.version}
+                  </span>
+                )}
+              </h2>
+              {installed &&
+                (app.installs.some((c) => c.outdated) ||
+                app.bundle?.installs.some((c) => c.outdated) ? (
+                  <Badge variant="warning">Update available</Badge>
+                ) : (
+                  <Badge variant="success" className="gap-1">
+                    <CheckCircle2 className="size-3" aria-hidden="true" />
+                    Installed
+                  </Badge>
+                ))}
+            </div>
+            {app.description && (
+              <p className="text-muted-foreground mt-3 max-w-3xl text-sm leading-relaxed">
+                {app.description}
+              </p>
+            )}
+            {app.keywords?.length > 0 && (
+              <div className="mt-4 flex flex-wrap gap-1.5">
+                {app.keywords.map((word) => (
+                  <span
+                    key={word}
+                    className="bg-background/80 text-muted-foreground rounded-full border px-2.5 py-0.5 text-xs"
+                  >
+                    {word}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <Button
+            {...disabled}
+            className="w-full gap-1.5 sm:w-auto"
+            data-slot="marketplace-install"
+            onClick={() => openInstall()}
+          >
+            <Download className="size-4" aria-hidden="true" />
+            {installed
+              ? "Install another copy"
+              : elements.length > 1
+                ? "Install everything"
+                : "Install"}
+          </Button>
         </div>
-        <Button
-          {...disabled}
-          className="w-full sm:w-auto"
-          data-slot="marketplace-install"
-          onClick={() => openInstall()}
-        >
-          {installed
-            ? "Install another copy"
-            : elements.length > 1
-              ? "Install everything"
-              : "Install"}
-        </Button>
       </header>
       {message && (
-        <p role="status" className="bg-muted rounded-lg border p-4 text-sm whitespace-pre-wrap">
+        <p role="status" className="bg-muted/40 rounded-xl border p-4 text-sm whitespace-pre-wrap">
           {message}
         </p>
       )}
       {error && !install && !confirmation && (
-        <p role="alert" className="text-destructive rounded-lg border p-4 text-sm">
+        <p
+          role="alert"
+          className="bg-destructive/5 border-destructive/30 text-destructive rounded-xl border p-4 text-sm"
+        >
           {error}
         </p>
       )}
       {selectedMedia && (
         <section aria-label="Gallery" data-slot="marketplace-package-gallery" className="space-y-4">
-          <figure>
-            {selectedMedia.kind === "video" &&
-            /^(https:\/\/|data:video\/)/i.test(selectedMedia.url) ? (
-              <video
-                key={selectedMedia.url}
-                src={selectedMedia.url}
-                poster={imageUrl(selectedMedia.poster)}
-                controls
-                preload="none"
-                aria-label={selectedMedia.caption ?? `${app.name} video ${selectedIndex + 1}`}
-                className="bg-muted aspect-video w-full rounded-xl border object-contain"
-              />
-            ) : (
-              imageUrl(selectedMedia.url) && (
-                <CatalogImage
+          <figure className="bg-card overflow-hidden rounded-2xl border">
+            <div className="bg-muted/30 p-2 sm:p-3">
+              {selectedMedia.kind === "video" &&
+              /^(https:\/\/|data:video\/)/i.test(selectedMedia.url) ? (
+                <video
                   key={selectedMedia.url}
                   src={selectedMedia.url}
-                  alt={selectedMedia.caption ?? `${app.name} screenshot ${selectedIndex + 1}`}
-                  slot="marketplace-package-image"
-                  className="bg-muted aspect-video w-full rounded-xl border object-contain"
+                  poster={imageUrl(selectedMedia.poster)}
+                  controls
+                  preload="none"
+                  aria-label={selectedMedia.caption ?? `${app.name} video ${selectedIndex + 1}`}
+                  className="bg-muted aspect-video w-full rounded-xl object-contain"
                 />
-              )
-            )}
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+              ) : (
+                imageUrl(selectedMedia.url) && (
+                  <CatalogImage
+                    key={selectedMedia.url}
+                    src={selectedMedia.url}
+                    alt={selectedMedia.caption ?? `${app.name} screenshot ${selectedIndex + 1}`}
+                    slot="marketplace-package-image"
+                    className="bg-muted aspect-video w-full rounded-xl object-contain"
+                  />
+                )
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3">
               <figcaption className="text-muted-foreground text-sm">
                 {selectedMedia.caption ?? `Preview ${selectedIndex + 1}`}
               </figcaption>
               {app.gallery.length > 1 && (
                 <div className="flex items-center gap-2">
+                  <div className="mr-1 hidden items-center gap-1.5 sm:flex" aria-hidden="true">
+                    {app.gallery.map((_, idx) => (
+                      <span
+                        key={idx}
+                        className={cn(
+                          "h-1.5 rounded-full transition-all",
+                          idx === selectedIndex
+                            ? "bg-foreground w-4"
+                            : "bg-muted-foreground/30 w-1.5",
+                        )}
+                      />
+                    ))}
+                  </div>
                   <Button
                     variant="outline"
                     size="sm"
@@ -472,9 +531,10 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
                       setMediaIndex((selectedIndex + app.gallery.length - 1) % app.gallery.length)
                     }
                   >
+                    <ChevronLeft className="size-3.5" aria-hidden="true" />
                     Previous
                   </Button>
-                  <span className="text-muted-foreground text-xs">
+                  <span className="text-muted-foreground text-xs tabular-nums">
                     {selectedIndex + 1} / {app.gallery.length}
                   </span>
                   <Button
@@ -484,6 +544,7 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
                     onClick={() => setMediaIndex((selectedIndex + 1) % app.gallery.length)}
                   >
                     Next
+                    <ChevronRight className="size-3.5" aria-hidden="true" />
                   </Button>
                 </div>
               )}
@@ -493,29 +554,51 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
       )}
       {elements.length > 0 && (
         <section aria-label="What's included">
-          <h3 className="mb-4 text-lg font-semibold">What’s included</h3>
-          <Card className="gap-0 p-0 shadow-none">
+          <div className="mb-4 flex items-center gap-2">
+            <Layers className="text-muted-foreground size-4" aria-hidden="true" />
+            <h3 className="text-lg font-semibold">What’s included</h3>
+            <Badge variant="muted" className="tabular-nums">
+              {elements.length}
+            </Badge>
+          </div>
+          <Card className="gap-0 overflow-hidden rounded-2xl p-0 shadow-none">
             <ul className="divide-y">
-              {elements.map((element) => (
-                <li key={elementSpec(element)} className="flex flex-wrap items-center gap-3 p-4">
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium">{element.name}</p>
-                    <p className="text-muted-foreground mt-1 text-xs">{element.kind}</p>
-                    {element.description && (
-                      <p className="text-muted-foreground mt-2 text-sm">{element.description}</p>
-                    )}
-                  </div>
-                  <Button
-                    {...disabled}
-                    variant="outline"
-                    size="sm"
-                    aria-label={`Install ${element.name}`}
-                    onClick={() => openInstall(elementSpec(element))}
+              {elements.map((element) => {
+                const meta = elementKindMeta(element.kind);
+                const KindIcon = meta.Icon;
+                return (
+                  <li
+                    key={elementSpec(element)}
+                    className="hover:bg-muted/20 flex flex-wrap items-center gap-3.5 p-4 transition-colors"
                   >
-                    Install
-                  </Button>
-                </li>
-              ))}
+                    <span className="bg-muted/70 text-muted-foreground flex size-9 shrink-0 items-center justify-center rounded-lg border">
+                      <KindIcon className="size-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="font-mono text-sm font-medium">{element.name}</p>
+                        <Badge variant="muted" className="text-[11px]">
+                          {element.kind}
+                        </Badge>
+                      </div>
+                      {element.description && (
+                        <p className="text-muted-foreground mt-1 text-sm leading-relaxed">
+                          {element.description}
+                        </p>
+                      )}
+                    </div>
+                    <Button
+                      {...disabled}
+                      variant="outline"
+                      size="sm"
+                      aria-label={`Install ${element.name}`}
+                      onClick={() => openInstall(elementSpec(element))}
+                    >
+                      Install
+                    </Button>
+                  </li>
+                );
+              })}
             </ul>
           </Card>
         </section>
@@ -704,9 +787,10 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
                   )}
                 </div>
                 {copy.missing_secrets.length > 0 && (
-                  <p className="text-destructive text-sm">
-                    Missing secrets: {copy.missing_secrets.join(", ")}
-                  </p>
+                  <div className="bg-destructive/5 border-destructive/30 text-destructive flex items-start gap-2 rounded-lg border px-3 py-2 text-sm">
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                    <span>Missing secrets: {copy.missing_secrets.join(", ")}</span>
+                  </div>
                 )}
                 <ul className="divide-y">
                   {legacyDashboards.map((dash) => {
@@ -919,21 +1003,40 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
       {app.readme && (
         <section aria-label="About this package">
           <h3 className="mb-4 text-lg font-semibold">About this package</h3>
-          <ChatMarkdown>{app.readme}</ChatMarkdown>
+          <div className="bg-card rounded-2xl border p-6 sm:p-8">
+            <ChatMarkdown>{app.readme}</ChatMarkdown>
+          </div>
         </section>
       )}
-      <section aria-label="Repository" className="space-y-2 border-t pt-6 text-sm">
-        <h3 className="font-semibold">Repository</h3>
-        <a
-          href={app.repo.replace(/\.git$/, "")}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-muted-foreground inline-flex items-center gap-1 break-all underline underline-offset-4"
-        >
-          {app.repo.replace(/\.git$/, "")} <ArrowUpRight className="size-3.5 shrink-0" />
-        </a>
-        <p className="text-muted-foreground break-all font-mono text-xs">Commit: {app.commit}</p>
-        {app.branch && <p className="text-muted-foreground text-xs">Branch: {app.branch}</p>}
+      <section
+        aria-label="Repository"
+        className="bg-muted/20 flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-5 py-4 text-sm"
+      >
+        <div className="min-w-0 space-y-1">
+          <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+            Repository
+          </h3>
+          <a
+            href={app.repo.replace(/\.git$/, "")}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-foreground inline-flex items-center gap-1 break-all font-medium underline underline-offset-4"
+          >
+            {app.repo.replace(/\.git$/, "")} <ArrowUpRight className="size-3.5 shrink-0" />
+          </a>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {app.branch && (
+            <span className="bg-background text-muted-foreground inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono">
+              <GitBranch className="size-3" aria-hidden="true" />
+              Branch: {app.branch}
+            </span>
+          )}
+          <span className="bg-background text-muted-foreground inline-flex items-center gap-1 break-all rounded-md border px-2 py-1 font-mono">
+            <GitCommitHorizontal className="size-3 shrink-0" aria-hidden="true" />
+            Commit: {app.commit}
+          </span>
+        </div>
       </section>
       {install && (
         <Dialog title={`Install ${app.name} on ${machine}`} busy={busy} onClose={closeInstall}>
