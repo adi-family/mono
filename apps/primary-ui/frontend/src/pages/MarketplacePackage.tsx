@@ -1043,7 +1043,7 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
         <section aria-label="About this package">
           <h3 className="mb-4 text-lg font-semibold">About this package</h3>
           <div className="bg-card rounded-2xl border p-6 sm:p-8">
-            <ChatMarkdown>{app.readme}</ChatMarkdown>
+            <ChatMarkdown linkStoreFiles={false}>{app.readme}</ChatMarkdown>
           </div>
         </section>
       )}

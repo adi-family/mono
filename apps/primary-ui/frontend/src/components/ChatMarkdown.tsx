@@ -153,11 +153,12 @@ function InlineCode({
   node: _node,
   children,
   source,
+  linkStoreFiles = true,
   ...props
-}: ComponentProps<"code"> & ExtraProps & { source?: string }) {
+}: ComponentProps<"code"> & ExtraProps & { source?: string; linkStoreFiles?: boolean }) {
   const insidePre = useContext(InsidePreContext);
   const insideLink = useContext(InsideLinkContext);
-  if (!insidePre && !insideLink && typeof children === "string") {
+  if (linkStoreFiles && !insidePre && !insideLink && typeof children === "string") {
     const detected = detectStoreFileLink(children);
     if (detected) {
       return <StoreFileChip path={detected.path} line={detected.line} source={source} />;
@@ -166,11 +167,11 @@ function InlineCode({
   return <code {...props}>{children}</code>;
 }
 
-function createComponents(source?: string): Components {
+function createComponents(source?: string, linkStoreFiles = true): Components {
   return {
     a: ({ node: _node, href, children, className, ...props }) => {
       if (!href) return <span>{children}</span>;
-      const storeLink = parseStoreFileHref(href);
+      const storeLink = linkStoreFiles ? parseStoreFileHref(href) : null;
       if (storeLink) {
         return (
           <InsideLinkContext.Provider value={true}>
@@ -202,7 +203,7 @@ function createComponents(source?: string): Components {
       );
     },
     pre: CodeBlock,
-    code: (props) => <InlineCode {...props} source={source} />,
+    code: (props) => <InlineCode {...props} source={source} linkStoreFiles={linkStoreFiles} />,
     // Sideways overscroll stays inside the table; a vertical wheel turn must still reach the transcript.
     table: ({ node: _node, ...props }) => (
       <div
@@ -224,13 +225,19 @@ function createComponents(source?: string): Components {
 export const ChatMarkdown = memo(function ChatMarkdown({
   children,
   source,
+  linkStoreFiles = true,
 }: {
   children: string;
   /** Paired machine petname when this message came from a remote node, or undefined for this machine. */
   source?: string;
+  /** Turn inline store file paths and `/files` links into interactive store file chips. Defaults to true. */
+  linkStoreFiles?: boolean;
 }) {
   const id = useId();
-  const components = useMemo(() => createComponents(source), [source]);
+  const components = useMemo(
+    () => createComponents(source, linkStoreFiles),
+    [source, linkStoreFiles],
+  );
   return (
     <div
       data-slot="chat-markdown"
