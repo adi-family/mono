@@ -35,12 +35,20 @@ import { conversationKey, sourceKey } from "./app-chat-sources";
 import { useChatThread } from "./app-chat-thread";
 import { reportEvent } from "./event-log";
 
+export interface HiddenChatUndo {
+  id: number;
+  ref: ConversationRef;
+  title: string;
+  wasActive: boolean;
+}
+
 interface ChatEdit<F extends keyof ChatOverlay> {
   ref: ConversationRef;
   field: F;
   value: NonNullable<ChatOverlay[F]>;
   write: () => Promise<void>;
   failure: string;
+  onAccepted?: () => void;
 }
 
 function useListState() {
@@ -55,6 +63,7 @@ function useListState() {
     agentResults,
     activeAgentsPending,
     isCurrentSelection,
+    openConversation,
     newConversationOn,
   } = useChatSelection();
   const { snapshot } = useChatThread();
@@ -63,8 +72,11 @@ function useListState() {
   const [projectMore, setProjectMore] = useState<Record<string, Record<string, number>>>({});
   const [overlays, setOverlays] = useState<ChatOverlays>({});
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [hiddenUndoStack, setHiddenUndoStack] = useState<HiddenChatUndo[]>([]);
+  const [undoingHide, setUndoingHide] = useState(false);
   const [remembered, setRemembered] = useState<ReadonlyMap<string, Conversation>>(() => new Map());
   const pendingEdits = useRef(new Set<string>());
+  const nextUndoId = useRef(0);
 
   const indexResults = useQueries({
     queries: sourceList.map((source) => {
@@ -178,10 +190,11 @@ function useListState() {
     value,
     write,
     failure,
-  }: ChatEdit<F>) {
+    onAccepted,
+  }: ChatEdit<F>): Promise<boolean> {
     const key = conversationKey(ref);
     const editKey = `${key}:${field}`;
-    if (pendingEdits.current.has(editKey)) return;
+    if (pendingEdits.current.has(editKey)) return false;
     pendingEdits.current.add(editKey);
     const overlay = { [field]: value } as ChatOverlay;
     setMutationError(null);
@@ -191,6 +204,7 @@ function useListState() {
       // A chat hidden while hidden chats are listed keeps its row, so it stays open too.
       if (overlay.hidden && !includeHidden && isCurrentSelection(key))
         newConversationOn(ref.source, ref.agent);
+      onAccepted?.();
       // Update inactive filter/group caches too. A failed follow-up read must not
       // roll back a write the server has already accepted.
       client.setQueriesData<ConversationIndex>(
@@ -198,6 +212,7 @@ function useListState() {
         (index) => index && patchIndex(index, key, overlay),
       );
       await client.invalidateQueries({ queryKey: chatQueryKeys.allIndexes });
+      return true;
     } catch (error) {
       setMutationError(`${failure} ${errorText(error)}`);
       reportEvent({
@@ -206,16 +221,17 @@ function useListState() {
         source: ref.source,
         message: `${failure} ${errorText(error)}`,
       });
+      return false;
     } finally {
       setOverlays((current) => clearOverlayField(current, key, field));
       pendingEdits.current.delete(editKey);
     }
   }
 
-  function renameChat(ref: ConversationRef, title: string) {
+  async function renameChat(ref: ConversationRef, title: string) {
     const defaultTitle =
       previewText(remembered.get(conversationKey(ref))?.message) || "Untitled chat";
-    return editChat({
+    await editChat({
       ref,
       field: "title",
       value: title.trim() || defaultTitle,
@@ -225,18 +241,61 @@ function useListState() {
   }
 
   /** Hides a chat, or with `hidden` false brings a hidden one back. */
-  function hideChat(ref: ConversationRef, hidden = true) {
-    return editChat({
+  async function hideChat(ref: ConversationRef, hidden = true) {
+    const key = conversationKey(ref);
+    const title =
+      conversations.find((item) => conversationKey(item) === key)?.title ??
+      remembered.get(key)?.title ??
+      "Untitled chat";
+    const wasActive = hidden && !includeHidden && isCurrentSelection(key);
+    await editChat({
       ref,
       field: "hidden",
       value: hidden,
       write: () => hideConversation(ref, hidden),
       failure: hidden ? "Could not hide this chat." : "Could not unhide this chat.",
+      onAccepted: () => {
+        if (hidden) {
+          const entry: HiddenChatUndo = {
+            id: ++nextUndoId.current,
+            ref: { agent: ref.agent, runId: ref.runId, source: ref.source },
+            title,
+            wasActive,
+          };
+          setHiddenUndoStack((current) => [
+            ...current.filter((item) => conversationKey(item.ref) !== key),
+            entry,
+          ]);
+        } else {
+          setHiddenUndoStack((current) =>
+            current.filter((item) => conversationKey(item.ref) !== key),
+          );
+        }
+      },
     });
   }
 
-  function starChat(ref: ConversationRef, starred: boolean) {
-    return editChat({
+  async function undoHideChat() {
+    const entry = hiddenUndoStack[hiddenUndoStack.length - 1];
+    if (!entry || undoingHide) return;
+    setUndoingHide(true);
+    setHiddenUndoStack((current) => current.filter((item) => item.id !== entry.id));
+    try {
+      const ok = await editChat({
+        ref: entry.ref,
+        field: "hidden",
+        value: false,
+        write: () => hideConversation(entry.ref, false),
+        failure: "Could not unhide this chat.",
+      });
+      if (ok && entry.wasActive) openConversation(entry.ref);
+    } finally {
+      setUndoingHide(false);
+    }
+  }
+
+  async function starChat(ref: ConversationRef, starred: boolean) {
+    await editChat({
       ref,
       field: "starred",
       value: starred,
@@ -251,12 +310,17 @@ function useListState() {
     loadMore,
     renameChat,
     hideChat,
+    undoHideChat,
     starChat,
     isLoading: activeAgentsPending || indexResults.some((result) => result.isPending),
     /** Whether any selected machine is failing to answer; the messages themselves are in the event log. */
     indexFailing: sourceStates.some((state) => state.error),
     mutationError,
     dismissMutationError: () => setMutationError(null),
+    hiddenUndo: hiddenUndoStack[hiddenUndoStack.length - 1] ?? null,
+    hiddenUndoCount: hiddenUndoStack.length,
+    undoingHide,
+    dismissHiddenUndo: () => setHiddenUndoStack([]),
   };
 }
 

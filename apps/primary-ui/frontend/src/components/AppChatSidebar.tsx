@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, EyeOff, Filter, Plus, Search, Star } from "lucide-react";
+import { Check, ChevronDown, Eye, EyeOff, Filter, Plus, Search, Star } from "lucide-react";
 
 import { Button, cn } from "@design-system/ui";
 
@@ -309,7 +309,7 @@ export function AppChatSidebar() {
                             ? "Awaiting"
                             : null;
                       return (
-                        <li key={conversationHref(conversation)}>
+                        <li key={conversationHref(conversation)} className="group relative">
                           <a
                             onContextMenu={(event) => {
                               event.preventDefault();
@@ -346,14 +346,14 @@ export function AppChatSidebar() {
                             aria-current={isActive ? "page" : undefined}
                             title={conversation.title}
                             className={cn(
-                              "focus-visible:ring-ring block rounded-md px-2 py-1.5 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset",
+                              "focus-visible:ring-ring block rounded-md px-2 py-1.5 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset group-hover:pr-8 group-focus-within:pr-8",
                               isActive
                                 ? "bg-foreground/8 text-foreground"
-                                : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                                : "text-muted-foreground group-hover:bg-foreground/5 group-hover:text-foreground",
                               conversation.hidden &&
                                 !isActive &&
                                 !conversation.pendingQuestion &&
-                                "opacity-60 hover:opacity-100 focus-visible:opacity-100",
+                                "opacity-60 group-hover:opacity-100 focus-visible:opacity-100",
                             )}
                             onClick={(event) => {
                               if (
@@ -428,6 +428,32 @@ export function AppChatSidebar() {
                             </span>
                             {status && <span className="sr-only">{status}</span>}
                           </a>
+                          <button
+                            type="button"
+                            data-slot="app-conversation-hide"
+                            data-source={conversation.source ?? ""}
+                            data-agent={conversation.agent}
+                            data-run={conversation.runId}
+                            aria-label={
+                              conversation.hidden
+                                ? `Unhide ${conversation.title}`
+                                : `Hide ${conversation.title}`
+                            }
+                            title={conversation.hidden ? "Unhide chat" : "Hide chat"}
+                            className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring pointer-events-none absolute top-1/2 right-1 flex size-6 -translate-y-1/2 items-center justify-center rounded-md opacity-0 outline-none transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:ring-2"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setContextTarget(null);
+                              setFilterMenuOpen(false);
+                              void hideChat(conversation, !conversation.hidden);
+                            }}
+                          >
+                            {conversation.hidden ? (
+                              <Eye aria-hidden="true" className="size-3.5" />
+                            ) : (
+                              <EyeOff aria-hidden="true" className="size-3.5" />
+                            )}
+                          </button>
                         </li>
                       );
                     })}

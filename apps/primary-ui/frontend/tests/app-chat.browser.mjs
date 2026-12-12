@@ -283,8 +283,8 @@ async function intercept({ requestId, request }) {
     }
     if (request.method === "POST" && path === "/api/app/agents/run/hide") {
       if (failNextHide) { failNextHide = false; await fulfill(requestId, {ok:false,error:"Fixture hide refused"}); return; }
-      assert.equal(body.hidden, true);
-      hiddenRuns.add(`${body.name}:${body.run_id}`);
+      const id = `${body.name}:${body.run_id}`;
+      if (body.hidden) hiddenRuns.add(id); else hiddenRuns.delete(id);
       await fulfill(requestId, {ok:true}); return;
     }
     if (request.method === "POST" && path === "/api/app/agents/run/star") {
@@ -1650,6 +1650,33 @@ try {
     assert.equal(await pages(), tabsBefore, "the row did not open in a new tab");
     hiddenRuns.clear();
     await until(() => evaluate(`!!${q(listLink(other))}`), "fixture chat restored", 12000);
+  });
+
+  await check("hover hide button hides a chat and the bottom notice can undo it", async () => {
+    const hideBtn = (ref) => `[data-slot="app-conversation-hide"][data-agent="${ref.agent}"][data-run="${ref.runId}"]`;
+    await evaluate(`${q(listLink(other))}.scrollIntoView({block:'center'})`);
+    assert.equal(await evaluate(`getComputedStyle(${q(hideBtn(other))}).opacity`), "0", "hide button is hidden before hover");
+    const rowPoint = await evaluate(`(() => { const r=${q(listLink(other))}.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", ...rowPoint });
+    await until(() => evaluate(`getComputedStyle(${q(hideBtn(other))}).opacity === '1'`), "hide button appears on hover");
+    await click(hideBtn(other));
+    await until(() => evaluate(`!${q(listLink(other))}`), "hover-hidden chat leaves the list");
+    await until(() => evaluate(`document.querySelector('[data-slot="chat-hide-notice"]')?.textContent.includes('Another conversation')`), "bottom undo notification shows hidden chat title");
+    await click('[data-slot="chat-hide-undo"]');
+    await until(() => evaluate(`!document.querySelector('[data-slot="chat-hide-notice"]')`), "undo dismisses the notification");
+    await until(() => evaluate(`!!${q(listLink(other))}`), "undo restores the hidden chat");
+    assert.equal(hiddenRuns.has(idOf(other)), false, "unhide reached the machine");
+
+    // Hiding the active chat and clicking Undo restores and re-opens it.
+    await evaluate(`${q(listLink(main))}.scrollIntoView({block:'center'})`);
+    const activePoint = await evaluate(`(() => { const r=${q(listLink(main))}.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", ...activePoint });
+    await until(() => evaluate(`getComputedStyle(${q(hideBtn(main))}).opacity === '1'`), "active hide button appears on hover");
+    await click(hideBtn(main));
+    await until(() => evaluate(`!${q(listLink(main))} && !new URL(location.href).searchParams.has('run')`), "hiding active chat opens blank chat");
+    await until(() => evaluate(`document.querySelector('[data-slot="chat-hide-notice"]')?.textContent.includes('Design the chat')`), "undo notice shows active chat title");
+    await click('[data-slot="chat-hide-undo"]');
+    await until(() => evaluate(`!!${q(listLink(main))} && ${q(listLink(main))}.getAttribute('aria-current')==='page'`), "undo restores and re-opens active chat");
   });
 
   await check("failed stars roll back and report the error outside the menu", async () => {
