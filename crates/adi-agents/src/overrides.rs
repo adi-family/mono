@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::StoredAgent;
+use crate::llm::backend::CREDENTIAL_KEYS;
 
 /// What one run replaces in its agent's definition.
 ///
@@ -67,6 +68,12 @@ impl RunOverrides {
         }
         let mut patched = agent.clone();
         for (key, value) in &self.arguments {
+            // A run may not repoint its login any more than a row may (`chain::resolve_row`).
+            // Dropped here as well as refused at launch ([`Self::credential_key`]), because this
+            // is also what re-applies a session record written before that refusal existed.
+            if CREDENTIAL_KEYS.contains(&key.as_str()) {
+                continue;
+            }
             // An empty string is "unset it", not "set it to nothing": the engines read a blank
             // `--model ''` as a value and refuse it, and the whole point of this state is to get
             // back to the engine's own default.
@@ -83,6 +90,20 @@ impl RunOverrides {
             patched.manifest.unattended = unattended;
         }
         Cow::Owned(patched)
+    }
+
+    /// The first argument here that names the login rather than a dial, if any.
+    ///
+    /// `api_key_env` is the one that matters most: a `harness:claude-sdk` run reveals the secret
+    /// it names from the global store, so a launch allowed to set it could hand itself any secret
+    /// on the machine. The other three decide where a credential is *sent*, which is the same
+    /// hole from the other side.
+    #[must_use]
+    pub fn credential_key(&self) -> Option<&str> {
+        self.arguments
+            .keys()
+            .map(String::as_str)
+            .find(|key| CREDENTIAL_KEYS.contains(key))
     }
 
     /// Read `key=value` pairs as a person types them on a command line.
@@ -208,6 +229,49 @@ mod tests {
         assert_eq!(
             agent.manifest.arguments.get("model"),
             Some(&serde_json::json!("sonnet"))
+        );
+    }
+
+    #[test]
+    fn a_credential_key_is_named_and_never_applied() {
+        let mut agent = agent_with("sonnet");
+        agent
+            .manifest
+            .arguments
+            .insert("api_key_env".to_string(), serde_json::json!("WORK_TOKEN"));
+        let overrides = RunOverrides::parse_pairs(&[
+            "api_key_env=GITHUB_TOKEN".to_string(),
+            "base_url=http://elsewhere".to_string(),
+            "model=opus".to_string(),
+        ])
+        .expect("pairs parse");
+        assert_eq!(overrides.credential_key(), Some("api_key_env"));
+        let run = overrides.apply(&agent);
+        assert_eq!(
+            run.manifest.arguments.get("api_key_env"),
+            Some(&serde_json::json!("WORK_TOKEN")),
+            "the backend's own login survives"
+        );
+        assert!(!run.manifest.arguments.contains_key("base_url"));
+        assert_eq!(
+            run.manifest.arguments.get("model"),
+            Some(&serde_json::json!("opus")),
+            "the dials beside it still apply"
+        );
+        // Unsetting one is the same repointing: it would drop a pinned login for the ambient one.
+        let unset = RunOverrides::parse_pairs(&["api_key_env=".to_string()]).expect("pairs parse");
+        assert!(
+            unset
+                .apply(&agent)
+                .manifest
+                .arguments
+                .contains_key("api_key_env")
+        );
+        assert_eq!(
+            RunOverrides::parse_pairs(&["model=opus".to_string()])
+                .expect("pairs parse")
+                .credential_key(),
+            None
         );
     }
 

@@ -7,6 +7,7 @@ import {
   BACKEND_SETUP_PRESETS,
   CLAUDE_CANONICAL_MODELS,
   CUSTOM_MODEL_SENTINEL,
+  apiKeyEnvRole,
   applyBackendPreset,
   buildDialParams,
   cliModelSelectOptions,
@@ -22,6 +23,7 @@ import {
   fieldsFor,
   filterBackends,
   formatTokens,
+  inlineSecretToStore,
   isGroupBackend,
   llmBackendHref,
   llmBackendsKey,
@@ -282,6 +284,32 @@ test("saveBody strips unread credentials, empty limit rules, and sets rename_fro
     olderSpec,
   );
   assert.equal(bodyWithOlderSpec.api_key_env, "CLAUDE_OAUTH_WORK");
+});
+
+test("api_key_env names a different secret on each runtime that reads it", () => {
+  assert.equal(apiKeyEnvRole(ADI_HARNESS), "api-key");
+  assert.equal(apiKeyEnvRole("harness:claude-sdk"), "oauth-token");
+  assert.equal(apiKeyEnvRole("process:claude"), null);
+  assert.equal(apiKeyEnvRole(""), null);
+});
+
+test("a pasted value is never stored over a secret that already exists", () => {
+  const stored = new Set(["CLAUDE_CODE_OAUTH_TOKEN"]);
+  assert.deepEqual(
+    inlineSecretToStore({ apiKeyEnv: " NEW_TOKEN ", inlineApiKey: "sk-new" }, stored),
+    { name: "NEW_TOKEN", value: "sk-new" },
+  );
+  // Typed under another name, then the picker moved onto a stored one: the paste field is hidden
+  // by then, so the value must not follow the name.
+  assert.equal(
+    inlineSecretToStore({ apiKeyEnv: "CLAUDE_CODE_OAUTH_TOKEN", inlineApiKey: "sk-new" }, stored),
+    undefined,
+  );
+  assert.equal(
+    inlineSecretToStore({ apiKeyEnv: "NEW_TOKEN", inlineApiKey: "" }, stored),
+    undefined,
+  );
+  assert.equal(inlineSecretToStore({ apiKeyEnv: "", inlineApiKey: "sk-new" }, stored), undefined);
 });
 
 test("group saveBody omits single-backend fields and preserves member order", () => {

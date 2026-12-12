@@ -268,10 +268,9 @@ fn ask(
                 })
                 .unwrap_or_default();
             if let Some((key, value)) = credential.env {
-                if matches!(manifest.runtime, Backend::HarnessClaudeSdk)
-                    && key != "CLAUDE_CODE_OAUTH_TOKEN"
+                if matches!(manifest.runtime, Backend::HarnessClaudeSdk) && key != CLAUDE_LOGIN_ENV
                 {
-                    env.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value.clone()));
+                    env.push((CLAUDE_LOGIN_ENV.to_string(), value.clone()));
                 }
                 env.push((key, value));
             }
@@ -370,11 +369,26 @@ fn ask(
 /// arguments already carry it (a `--settings` file), `Some((name, value))` when a secret needs to
 /// ride into the child's environment under the name its vendor CLI reads.
 #[derive(Debug)]
-struct Credential {
+pub(crate) struct Credential {
     /// What to tell a human this test used — see [`TestResult::credential`].
-    description: String,
-    env: Option<(String, String)>,
+    pub(crate) description: String,
+    pub(crate) env: Option<(String, String)>,
 }
+
+impl Credential {
+    /// A value the caller already holds under `name` — an attached secret, a lease, a CLI
+    /// install's own environment — which outranks the global store in [`resolve_login`].
+    pub(crate) fn held(name: &str, value: String) -> Self {
+        Self {
+            description: format!("{name} already in the environment"),
+            env: Some((name.to_string(), value)),
+        }
+    }
+}
+
+/// The variable the `claude` CLI reads its login from. Whatever name a backend's `api_key_env`
+/// stores the token under, this is the name it has to reach the child as.
+pub(crate) const CLAUDE_LOGIN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// The environment variable a vendor CLI reads for its login when a backend names no credential of
 /// its own — the *only* other place a run's credential can come from, so this is also the name
@@ -415,25 +429,41 @@ fn resolve_credential(
     manifest: &LlmBackendManifest,
     asker: Option<Asker<'_>>,
 ) -> std::result::Result<Credential, String> {
-    if let Some(settings) = manifest
-        .settings
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    resolve_login(
+        config,
+        &manifest.runtime,
+        manifest.settings.as_deref(),
+        manifest.api_key_env.as_deref(),
+        &|name| asker_credential(config, asker, name),
+    )
+}
+
+/// The one reading of a vendor-CLI backend's login fields, shared by the test, the model probe
+/// ([`super::models`]) and a real run (`Agents::spec_in`). They used to read the fields
+/// separately and drifted: a backend listed models and passed its test on a token no run was
+/// ever handed.
+///
+/// `held` answers for a value the caller already has under a name — the asker's lease for a test,
+/// the attached and leased secrets for a run — and outranks the global store.
+///
+/// # Errors
+/// See [`resolve_credential`]: a named `api_key_env` nothing answers to.
+pub(crate) fn resolve_login(
+    config: &Config,
+    runtime: &Backend,
+    settings: Option<&str>,
+    api_key_env: Option<&str>,
+    held: &dyn Fn(&str) -> Option<Credential>,
+) -> std::result::Result<Credential, String> {
+    if let Some(settings) = settings.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(Credential {
             description: format!("settings file {settings}"),
             env: None,
         });
     }
     let secrets = Secrets::with_config(config.clone());
-    if let Some(name) = manifest
-        .api_key_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(credential) = asker_credential(config, asker, name) {
+    if let Some(name) = api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(credential) = held(name) {
             return Ok(credential);
         }
         return match secrets.reveal(None, name) {
@@ -447,9 +477,9 @@ fn resolve_credential(
             )),
         };
     }
-    match ambient_credential_env(&manifest.runtime) {
+    match ambient_credential_env(runtime) {
         Some(name) => {
-            if let Some(credential) = asker_credential(config, asker, name) {
+            if let Some(credential) = held(name) {
                 return Ok(credential);
             }
             match secrets.reveal(None, name) {
@@ -458,16 +488,13 @@ fn resolve_credential(
                     env: Some((name.to_string(), value)),
                 }),
                 _ => Ok(Credential {
-                    description: format!(
-                        "ambient {} login (no {name} secret set)",
-                        manifest.runtime
-                    ),
+                    description: format!("ambient {runtime} login (no {name} secret set)"),
                     env: None,
                 }),
             }
         }
         None => Ok(Credential {
-            description: format!("ambient {} login", manifest.runtime),
+            description: format!("ambient {runtime} login"),
             env: None,
         }),
     }

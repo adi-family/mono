@@ -1230,6 +1230,50 @@ try {
     await until(async () => /ANTHROPIC_WORK_KEY stored in Secrets/.test(await text('[data-slot="llm-secret-status"]') ?? ""), "custom secret saves inline and flips to stored");
   });
 
+  await check("a pasted key follows the name it was typed under, and a runtime switch never turns an API key into the OAuth token", async () => {
+    await navigate("/settings/llm-backends?new=1", '[data-slot="llm-backend-presets"]');
+    await click('[data-slot="llm-backend-presets"] [data-preset="anthropic-api"]');
+    const trigger = '[data-slot="llm-secret-trigger"]';
+    const dialog = '[data-slot="llm-secret-dialog"]';
+    const search = '[data-slot="llm-secret-search"]';
+    const pick = async (name) => {
+      await click(trigger);
+      await until(() => evaluate(`${q(dialog)}?.open === true`), "secret picker opens");
+      await value(search, name);
+    };
+    await until(() => evaluate(`!!${q(llmField("inlineApiKey"))}`), "the paste field shows for a name with no secret behind it");
+    await value(llmField("inlineApiKey"), "sk-typed-for-another-name");
+
+    // Moving onto a stored secret hides the paste field; what was typed must not ride along.
+    await pick("openai");
+    await until(() => evaluate(`!!${q('[data-secret-option="OPENAI_API_KEY"]')}`), "search filters to OPENAI_API_KEY");
+    await click('[data-secret-option="OPENAI_API_KEY"]');
+    await until(async () => /OPENAI_API_KEY stored in Secrets/.test(await text('[data-slot="llm-secret-status"]') ?? ""), "the stored secret is selected");
+    const before = mutations.length;
+    await click('[data-slot="llm-backend-save"]');
+    await until(() => lastMutation()?.path === "/api/llm/backends/save" && mutations.length > before, "the backend saves");
+    assert.deepEqual(mutations.slice(before).map((m) => m.path), ["/api/llm/backends/save"], "no secret is written on the way");
+    assert.equal(lastMutation().body.api_key_env, "OPENAI_API_KEY");
+
+    // And back on a name nothing is stored under, the field starts empty rather than refilled.
+    await navigate("/settings/llm-backends?new=1", '[data-slot="llm-backend-presets"]');
+    await click('[data-slot="llm-backend-presets"] [data-preset="anthropic-api"]');
+    await until(() => evaluate(`!!${q(llmField("inlineApiKey"))}`), "the paste field shows again");
+    await value(llmField("inlineApiKey"), "sk-typed-for-another-name");
+    await pick("ANTHROPIC_WORK_TWO");
+    await until(() => evaluate(`!!${q('[data-slot="llm-secret-use-custom"]')}`), "custom secret name option appears");
+    await click('[data-slot="llm-secret-use-custom"]');
+    await until(async () => /ANTHROPIC_WORK_TWO not in Secrets yet/.test(await text('[data-slot="llm-secret-status"]') ?? ""), "the custom name is selected");
+    assert.equal(await evaluate(`${q(llmField("inlineApiKey"))}.value`), "", "a renamed secret starts with an empty value");
+
+    // The same field names the claude CLI's OAuth token on the SDK runtime: the API key's name is dropped, not reinterpreted.
+    await click('[data-slot="llm-advanced-section"] > button');
+    await until(() => evaluate(`!!${q(llmField("runtime"))}`), "runtime select is reachable in Advanced settings");
+    await value(llmField("runtime"), "harness:claude-sdk");
+    await until(async () => (await text('[data-slot="llm-secret-status"]')) === "Automatic", "the OAuth token falls back to Automatic");
+    assert.equal(await evaluate(`${q(llmField("apiKeyEnv"))}.value`), "");
+  });
+
   await check("Claude Code SDK, Codex, and Antigravity offer Installed Software select with collapsed Advanced settings", async () => {
     await navigate("/settings/llm-backends?new=1", '[data-slot="llm-backend-presets"]');
 

@@ -176,6 +176,20 @@ export const CLAUDE_SDK_HARNESS = "harness:claude-sdk";
 export const CREDENTIAL_FIELDS = ["settings", "provider", "base_url", "api_key_env"] as const;
 export type CredentialFieldName = (typeof CREDENTIAL_FIELDS)[number];
 
+/**
+ * What `api_key_env` names on a runtime. The one field holds two different secrets: the provider's
+ * API key on `harness:adi`, and the `claude` CLI's OAuth token on `harness:claude-sdk`. No other
+ * runtime reads it. A name chosen for one role must never be carried into the other — an API key
+ * handed to the CLI as its OAuth token replaces the local login with a credential it cannot use.
+ */
+export type ApiKeyEnvRole = "api-key" | "oauth-token";
+
+export function apiKeyEnvRole(runtime: string): ApiKeyEnvRole | null {
+  if (runtime === ADI_HARNESS) return "api-key";
+  if (runtime === CLAUDE_SDK_HARNESS) return "oauth-token";
+  return null;
+}
+
 export type RuntimeSoftwareCategory = {
   slug: string;
   label: string;
@@ -1349,6 +1363,22 @@ export function saveBody(
       : null,
     ...(renaming ? { rename_from: editingId } : {}),
   };
+}
+
+/**
+ * The pasted value a save should store in Secrets, and the name to store it under.
+ *
+ * Never for a name that is already stored. The paste field is only shown for a name with nothing
+ * behind it, so a value still held when the name points at a stored secret was typed for a
+ * different name, and writing it would replace a secret other backends rely on.
+ */
+export function inlineSecretToStore(
+  draft: Pick<LlmBackendDraft, "apiKeyEnv" | "inlineApiKey">,
+  storedNames: ReadonlySet<string>,
+): { name: string; value: string } | undefined {
+  const name = draft.apiKeyEnv.trim();
+  if (!name || !draft.inlineApiKey || storedNames.has(name)) return undefined;
+  return { name, value: draft.inlineApiKey };
 }
 
 // ---- Display, sorting & filtering ----------------------------------------------------------

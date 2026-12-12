@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
@@ -21,6 +21,7 @@ import { Badge, Button, Field, Input, Select, Switch, Textarea, cn } from "@desi
 
 import {
   ADI_HARNESS,
+  apiKeyEnvRole,
   CLAUDE_SDK_HARNESS,
   BACKEND_SETUP_PRESETS,
   CONTEXT_PRESETS,
@@ -47,6 +48,7 @@ import {
   loadLlmBackendModels,
   modelSuggestionsFor,
   moveMember,
+  inlineSecretToStore,
   saveBody,
   sharedCredentialBackends,
   softwareCategoryForRuntime,
@@ -359,6 +361,12 @@ export function LlmBackendEditor({
   const draft = watch();
   const problem = errors.root?.validate?.message ?? null;
 
+  // Which secret the current `apiKeyEnv` was chosen as — an API key or an OAuth token. Kept
+  // across a detour through a runtime that reads neither, so switching away and back loses
+  // nothing, while arriving at a role it was not chosen for clears the name instead of
+  // reinterpreting it.
+  const secretRole = useRef(apiKeyEnvRole(defaultValues.runtime.trim()));
+
   useEffect(() => {
     const subscription = watch(() => {
       clearErrors("root");
@@ -387,6 +395,13 @@ export function LlmBackendEditor({
   const providerDefaults = provider ? PROVIDER_KEY_DEFAULTS[provider] : undefined;
   const showSecretSelect = runtime === ADI_HARNESS && !providerDefaults?.keyless;
   const showClaudeOauthSelect = runtime === CLAUDE_SDK_HARNESS;
+  const storedSecretNames = useMemo(
+    () =>
+      new Set(
+        (secretsQuery.data?.secrets ?? []).filter((item) => !item.project).map((item) => item.name),
+      ),
+    [secretsQuery.data],
+  );
   const softwareCategory = softwareCategoryForRuntime(runtime);
   const softwareChoices = softwareCategory
     ? softwareInstallChoices(softwareQuery.data, softwareCategory.slug, draft.software)
@@ -518,6 +533,7 @@ export function LlmBackendEditor({
   function pickPreset(preset: BackendSetupPreset) {
     const next = applyBackendPreset(getValues(), preset, existingIds, autoIdentity);
     reset(next);
+    secretRole.current = apiKeyEnvRole(next.runtime);
     setActivePreset(preset.id);
     setAutoModel(true);
     setForceCustomModel(false);
@@ -529,6 +545,15 @@ export function LlmBackendEditor({
     const previousCategory = softwareCategoryForRuntime(getValues("runtime"))?.slug ?? null;
     const nextCategory = softwareCategoryForRuntime(nextRuntime)?.slug ?? null;
     setValue("runtime", nextRuntime, { shouldDirty: true });
+    const nextRole = apiKeyEnvRole(nextRuntime);
+    if (nextRole) {
+      if (secretRole.current !== nextRole) {
+        setValue("apiKeyEnv", "", { shouldDirty: true });
+        setValue("inlineApiKey", "");
+        setSecretFeedback(null);
+      }
+      secretRole.current = nextRole;
+    }
     if (previousCategory !== nextCategory) {
       setValue("software", "", { shouldDirty: true });
       setForceCustomModel(false);
@@ -559,6 +584,15 @@ export function LlmBackendEditor({
     }
   }
 
+  // A pasted value belongs to the name it was typed under. The paste field disappears as soon as
+  // the name points at a stored secret, so a value left behind would be saved, unseen, over it.
+  function renameSecret(nextName: string) {
+    if (nextName.trim() !== getValues("apiKeyEnv").trim()) {
+      setValue("inlineApiKey", "");
+    }
+    setValue("apiKeyEnv", nextName, { shouldDirty: true });
+  }
+
   function handleCredentialChange(name: CredentialFieldName, nextValue: string) {
     setSecretFeedback(null);
     onClearTest();
@@ -571,7 +605,7 @@ export function LlmBackendEditor({
       return;
     }
     if (name === "api_key_env") {
-      setValue("apiKeyEnv", nextValue, { shouldDirty: true });
+      renameSecret(nextValue);
       return;
     }
     // Changing `provider` on `harness:adi` smartly updates default `api_key_env` / `base_url`
@@ -585,7 +619,7 @@ export function LlmBackendEditor({
     const nextDefaults = PROVIDER_KEY_DEFAULTS[nextValue];
     setValue("provider", nextValue, { shouldDirty: true });
     if (nextDefaults && (!previousEnv || previousEnv === previousDefaultEnv)) {
-      setValue("apiKeyEnv", nextDefaults.env, { shouldDirty: true });
+      renameSecret(nextDefaults.env);
     }
     if (
       !previousBaseUrl ||
@@ -677,11 +711,10 @@ export function LlmBackendEditor({
       noValidate
       className="space-y-8"
       onSubmit={handleSubmit(async (values) => {
-        const inlineSecret =
-          values.inlineApiKey && values.apiKeyEnv.trim()
-            ? { name: values.apiKeyEnv.trim(), value: values.inlineApiKey }
-            : undefined;
-        await onSave(saveBody(values, spec, backend?.id), inlineSecret);
+        await onSave(
+          saveBody(values, spec, backend?.id),
+          inlineSecretToStore(values, storedSecretNames),
+        );
       })}
     >
       {/* Guided quick-start presets for setting up a new single backend */}

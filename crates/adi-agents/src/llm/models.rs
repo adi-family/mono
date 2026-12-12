@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::backend::Backend;
 use crate::backends::{ResolvedCli, resolve_cli_software};
+use crate::llm::ondemand::{CLAUDE_LOGIN_ENV, Credential, resolve_login};
 
 /// Hard ceiling on waiting for an SDK/CLI model-list probe so an interactive or broken binary
 /// never stalls the settings form.
@@ -133,35 +134,26 @@ pub fn list_backend_models(
         })
         .unwrap_or_default();
 
-    // Resolve the selected OAuth token / API key secret for Claude CLI probes so model
-    // discovery runs against the same account the backend is configured to use.
+    // The same login a run on this backend is handed, read by the same function — so a model list
+    // never comes from an account no run will be on.
     if matches!(
         runtime,
         Backend::HarnessClaudeSdk | Backend::ProcessClaude | Backend::PtyClaude
-    ) && settings_clean.is_empty()
-    {
-        let secrets = adi_secrets::Secrets::with_config(config.clone());
-        if !api_key_env_clean.is_empty() {
-            match secrets.reveal(None, api_key_env_clean) {
-                Ok(Some(value)) => {
-                    extra_env.retain(|(k, _)| k != "CLAUDE_CODE_OAUTH_TOKEN");
-                    extra_env.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value.clone()));
-                    if api_key_env_clean != "CLAUDE_CODE_OAUTH_TOKEN" {
-                        extra_env.push((api_key_env_clean.to_string(), value));
-                    }
-                }
-                _ => {
-                    return fallback_claude(Some(format!(
-                        "Secret {api_key_env_clean} is not stored in Global Secrets."
-                    )));
+    ) {
+        let held = |name: &str| {
+            extra_env
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| Credential::held(name, value.clone()))
+        };
+        match resolve_login(config, runtime, settings, api_key_env, &held) {
+            Ok(login) => {
+                if let Some((_, value)) = login.env {
+                    extra_env.retain(|(key, _)| key != CLAUDE_LOGIN_ENV);
+                    extra_env.push((CLAUDE_LOGIN_ENV.to_string(), value));
                 }
             }
-        } else if !extra_env
-            .iter()
-            .any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN")
-            && let Ok(Some(value)) = secrets.reveal(None, "CLAUDE_CODE_OAUTH_TOKEN")
-        {
-            extra_env.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value));
+            Err(why) => return fallback_claude(Some(format!("This backend {why}"))),
         }
     }
 

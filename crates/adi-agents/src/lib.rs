@@ -1605,6 +1605,12 @@ impl Agents {
         // spec, backend, cap. Applied before the cap check for the reason it is applied before the
         // spec: an override that only reached half the launch would be a run configured two ways.
         let overrides = overrides.filter(|o| !o.is_empty());
+        if let Some(key) = overrides.and_then(RunOverrides::credential_key) {
+            return Err(Error::Arguments(format!(
+                "a run cannot override `{key}`, which names the login — \
+                 a different credential means a different backend"
+            )));
+        }
         let on_backend = match chain.as_ref().and_then(llm::PinnedChain::current) {
             Some(row) => std::borrow::Cow::Owned(row.apply(&stored)),
             None => std::borrow::Cow::Borrowed(&stored),
@@ -1657,7 +1663,7 @@ impl Agents {
             &agent,
             workspace::resolve(&self.config, &agent.manifest, working_dir),
             lease.as_ref(),
-        );
+        )?;
         spec.credential = chain
             .as_ref()
             .and_then(llm::PinnedChain::current)
@@ -2824,7 +2830,7 @@ impl Agents {
             agent,
             session_dir(&self.config, record),
             record.lease.as_ref(),
-        );
+        )?;
         spec.credential = record
             .chain
             .as_ref()
@@ -3153,7 +3159,7 @@ impl Agents {
     /// The spec a *fresh* run starts with. `run_dir` is this launch's own working directory, for a
     /// caller pointing one agent at a different target each run; `None` leaves the manifest and the
     /// agent's project to decide (see [`workspace::resolve`] for the full precedence).
-    fn launch_spec(&self, agent: &StoredAgent, run_dir: Option<&str>) -> RunSpec {
+    fn launch_spec(&self, agent: &StoredAgent, run_dir: Option<&str>) -> Result<RunSpec> {
         self.spec_in(
             agent,
             workspace::resolve(&self.config, &agent.manifest, run_dir),
@@ -3175,7 +3181,48 @@ impl Agents {
     /// turn resumed from inside a different ambient process (a reply typed by a person, a trigger)
     /// is answered by that process's own caller, not whichever launched the session originally.
     fn inherited_strip(&self) -> Vec<String> {
-        awaits::caller().map_or_else(Vec::new, |caller| self.secret_names_of(&caller.agent))
+        awaits::caller().map_or_else(Vec::new, |caller| {
+            let mut names = self.secret_names_of(&caller.agent);
+            names.extend(self.backend_login_names_of(&caller.agent, &caller.conv));
+            names
+        })
+    }
+
+    /// The login variables [`spec_in`](Self::spec_in) put in conversation `conv`'s environment on
+    /// its backend's behalf — the other half of [`inherited_strip`](Self::inherited_strip).
+    ///
+    /// A backend's token is attached to no agent, so [`secret_names_of`](Self::secret_names_of)
+    /// never lists it, and without this a run launched from inside another would start on its
+    /// caller's account with the token readable in its shell. A caller whose token came from its
+    /// own surroundings rather than from here (no pin, no global secret) answers nothing: that is
+    /// the machine's login, and a nested run inheriting it is the ordinary case.
+    fn backend_login_names_of(&self, agent: &str, conv: &str) -> Vec<String> {
+        let Some(record) = self.sessions().get(agent, conv) else {
+            return Vec::new();
+        };
+        let Some(row) = record.chain.as_ref().and_then(llm::PinnedChain::current) else {
+            return Vec::new();
+        };
+        if !matches!(row.runtime, Backend::HarnessClaudeSdk) {
+            return Vec::new();
+        }
+        let argument = |key: &str| row.arguments.get(key).and_then(serde_json::Value::as_str);
+        let supplied = llm::ondemand::resolve_login(
+            &self.config,
+            &row.runtime,
+            argument("settings"),
+            argument("api_key_env"),
+            &|_| None,
+        );
+        match supplied {
+            Ok(llm::ondemand::Credential { env: None, .. }) => Vec::new(),
+            Ok(llm::ondemand::Credential {
+                env: Some((name, _)),
+                ..
+            }) => login_names(&name),
+            // An unresolvable pin is stripped too: the name is still one a value could sit under.
+            Err(_) => login_names(argument("api_key_env").unwrap_or_default()),
+        }
     }
 
     /// `Some(lease.user)` when `name` — the one env var that decides a backend's `credential()`
@@ -3264,7 +3311,17 @@ impl Agents {
     /// system prompt, a system message, or nowhere at all for an engine whose "system prompt" is
     /// really its opening user turn — is a fact about the engine, and the runner is the only layer
     /// that knows it.
-    fn spec_in(&self, agent: &StoredAgent, cwd: PathBuf, lease: Option<&LeaseRef>) -> RunSpec {
+    ///
+    /// # Errors
+    /// [`Error::Launch`] when the agent's `harness:claude-sdk` backend names a login secret that
+    /// nothing answers to. Refused rather than run: the `claude` CLI would fall back to whatever
+    /// login the machine has, which is a run on an account the backend was pinned to avoid.
+    fn spec_in(
+        &self,
+        agent: &StoredAgent,
+        cwd: PathBuf,
+        lease: Option<&LeaseRef>,
+    ) -> Result<RunSpec> {
         let tools = adi_tools::Tools::with_config(self.config.clone());
         let knowledge = knowledge::resolve(&self.config, agent);
         let bin_tools = with_spawn_tool(
@@ -3286,32 +3343,34 @@ impl Agents {
             &agent.manifest.secrets,
             self.lease_values(),
         );
-        // When a `harness:claude-sdk` backend pins an explicit OAuth token secret via
-        // `api_key_env`, resolve it (preferring any already-attached/leased value, then Global
-        // Secrets) and expose it to the `claude` CLI under `CLAUDE_CODE_OAUTH_TOKEN`.
-        if matches!(agent.manifest.backend, Some(Backend::HarnessClaudeSdk))
-            && let Some(oauth_env) = agent
-                .manifest
-                .arguments
-                .get("api_key_env")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-        {
-            let value = env
-                .iter()
-                .rev()
-                .find(|(k, _)| k == oauth_env)
-                .map(|(_, v)| v.clone())
-                .or_else(|| {
-                    adi_secrets::Secrets::with_config(self.config.clone())
-                        .reveal(None, oauth_env)
-                        .ok()
-                        .flatten()
-                });
-            if let Some(value) = value {
-                env.retain(|(k, _)| k != "CLAUDE_CODE_OAUTH_TOKEN");
-                env.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value));
+        // The `claude` CLI's login for a `harness:claude-sdk` backend, read by the same function
+        // as that backend's test and model probe. An attached or leased value of the name wins
+        // over the global store, so an agent's own secret still decides when it carries one.
+        if matches!(agent.manifest.backend, Some(Backend::HarnessClaudeSdk)) {
+            let argument = |key: &str| {
+                agent
+                    .manifest
+                    .arguments
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+            };
+            let held = |name: &str| {
+                env.iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| llm::ondemand::Credential::held(name, value.clone()))
+            };
+            let login = llm::ondemand::resolve_login(
+                &self.config,
+                &Backend::HarnessClaudeSdk,
+                argument("settings"),
+                argument("api_key_env"),
+                &held,
+            )
+            .map_err(|why| Error::Launch(format!("`{}`'s LLM backend {why}", agent.name)))?;
+            if let Some((_, value)) = login.env {
+                env.retain(|(key, _)| key != llm::ondemand::CLAUDE_LOGIN_ENV);
+                env.push((llm::ondemand::CLAUDE_LOGIN_ENV.to_string(), value));
             }
         }
         // Point the run at its scope's shared database (a project agent gets that project's), so
@@ -3359,7 +3418,7 @@ impl Agents {
             Some(spawn::block(&agent.manifest.can_spawn)).filter(|note| !note.trim().is_empty());
         let mcp_servers =
             mcp_servers::resolve(&self.config, &agent.manifest.mcp, &agent.manifest.secrets);
-        RunSpec {
+        Ok(RunSpec {
             credential: None,
             cwd,
             path: run_path,
@@ -3383,7 +3442,7 @@ impl Agents {
             code: agent.manifest.code_tools(),
             cli,
             image_paths: Vec::new(),
-        }
+        })
     }
 
     #[must_use]
@@ -4154,7 +4213,7 @@ impl Agents {
             .get(name)?
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
         let runner = HumanRunner::new();
-        let mut spec = self.launch_spec(&agent, None);
+        let mut spec = self.launch_spec(&agent, None)?;
         let store = self.sessions();
         let record = store.create_as(
             &agent.name,
@@ -4868,6 +4927,16 @@ fn session_capabilities(record: &SessionRecord) -> BackendCapabilities {
     )
 }
 
+/// The names a backend login can sit under in a run's environment: the variable the `claude` CLI
+/// reads, and the secret's own name when it is a different one.
+fn login_names(name: &str) -> Vec<String> {
+    let mut names = vec![llm::ondemand::CLAUDE_LOGIN_ENV.to_string()];
+    if !name.trim().is_empty() && name != llm::ondemand::CLAUDE_LOGIN_ENV {
+        names.push(name.to_string());
+    }
+    names
+}
+
 /// Resolve an agent's attached-secret allowlist into `(env-var, value)` pairs for a run. Only the
 /// listed secrets are decrypted — nothing is inherited from a scope for merely existing. A global
 /// attachment resolves ahead of a project-scoped one, so a project secret overrides a global of
@@ -5456,12 +5525,12 @@ mod tests {
             .create("solver", Backend::ProcessClaude, "/tmp/work", "go")
             .expect("create");
 
-        let mut opening = store.launch_spec(&agent, None);
+        let mut opening = store.launch_spec(&agent, None).expect("spec resolves");
         pin_tool_help(&sessions, "solver", &record.id, &mut opening);
         let opened_with = opening.tool_help.clone().expect("a section was rendered");
         assert!(opened_with.contains("adi-tasks"), "{opened_with}");
 
-        let mut later = store.launch_spec(&agent, None);
+        let mut later = store.launch_spec(&agent, None).expect("spec resolves");
         later.tools.clear();
         pin_tool_help(&sessions, "solver", &record.id, &mut later);
         assert_eq!(later.tool_help.as_deref(), Some(opened_with.as_str()));
@@ -5469,7 +5538,7 @@ mod tests {
         let next = sessions
             .create("solver", Backend::ProcessClaude, "/tmp/work", "again")
             .expect("create");
-        let mut second_run = store.launch_spec(&agent, None);
+        let mut second_run = store.launch_spec(&agent, None).expect("spec resolves");
         second_run.tools.clear();
         pin_tool_help(&sessions, "solver", &next.id, &mut second_run);
         assert_eq!(
@@ -5498,7 +5567,7 @@ mod tests {
             &record.id,
             Some("Always run the test suite first."),
         );
-        let mut opening = store.launch_spec(&agent, None);
+        let mut opening = store.launch_spec(&agent, None).expect("spec resolves");
         pin_owner_instructions(&sessions, "solver", &record.id, &mut opening);
         assert_eq!(
             opening.system_prompt.as_deref(),
@@ -5514,14 +5583,14 @@ mod tests {
             &record.id,
             Some("Something else entirely."),
         );
-        let mut later = store.launch_spec(&agent, None);
+        let mut later = store.launch_spec(&agent, None).expect("spec resolves");
         pin_owner_instructions(&sessions, "solver", &record.id, &mut later);
         assert_eq!(later.system_prompt, opening.system_prompt);
 
         let plain = sessions
             .create("solver", Backend::ProcessClaude, "/tmp/work", "again")
             .expect("create");
-        let mut untouched = store.launch_spec(&agent, None);
+        let mut untouched = store.launch_spec(&agent, None).expect("spec resolves");
         pin_owner_instructions(&sessions, "solver", &plain.id, &mut untouched);
         assert_eq!(
             untouched.system_prompt.as_deref(),
@@ -6073,6 +6142,250 @@ mod tests {
         assert!(store.secret_names_of("no-such-agent").is_empty());
     }
 
+    /// A `harness:claude-sdk` agent as a pinned backend row would leave it, for the login tests
+    /// below: the row's connection facts sit in `arguments`, which is all `spec_in` reads.
+    fn claude_sdk_agent(store: &Agents, name: &str, arguments: &[(&str, &str)]) -> StoredAgent {
+        store.save(name, spec("harness:claude-sdk")).expect("save");
+        let mut agent = store.get(name).expect("get").expect("present");
+        for (key, value) in arguments {
+            agent
+                .manifest
+                .arguments
+                .insert((*key).to_string(), serde_json::json!(value));
+        }
+        agent
+    }
+
+    fn login_of(spec: &RunSpec) -> Option<&str> {
+        spec.env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == llm::ondemand::CLAUDE_LOGIN_ENV)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn a_pinned_login_reaches_the_claude_cli_under_the_name_it_reads() {
+        let store = scratch("pinned-login");
+        adi_secrets::Secrets::with_config(store.config().clone())
+            .set(None, "WORK_TOKEN", "sk-work", None)
+            .expect("set");
+        let agent = claude_sdk_agent(&store, "worker", &[("api_key_env", "WORK_TOKEN")]);
+
+        let spec = store
+            .spec_in(&agent, PathBuf::from("/tmp"), None)
+            .expect("spec resolves");
+
+        assert_eq!(login_of(&spec), Some("sk-work"));
+    }
+
+    /// The `claude` CLI falls back to the machine's own login when it is handed no token, so a
+    /// pin whose secret is gone has to stop the run — otherwise it proceeds on exactly the account
+    /// the pin was there to keep it off.
+    #[test]
+    fn a_pinned_login_nothing_answers_to_refuses_the_run() {
+        let store = scratch("pinned-login-missing");
+        let agent = claude_sdk_agent(&store, "worker", &[("api_key_env", "WORK_TOKEN")]);
+
+        let err = store
+            .spec_in(&agent, PathBuf::from("/tmp"), None)
+            .expect_err("a run with no login to give is refused");
+
+        assert!(matches!(err, Error::Launch(_)), "{err:?}");
+        assert!(err.to_string().contains("WORK_TOKEN"), "{err}");
+    }
+
+    /// The model probe and the test already read "Automatic" as the global secret when there is
+    /// one; a run that did not was a backend that listed models and then answered "not logged in".
+    #[test]
+    fn an_unpinned_backend_runs_on_the_global_login_secret_when_one_is_stored() {
+        let store = scratch("ambient-login");
+        let agent = claude_sdk_agent(&store, "worker", &[]);
+        assert_eq!(
+            login_of(
+                &store
+                    .spec_in(&agent, PathBuf::from("/tmp"), None)
+                    .expect("spec resolves")
+            ),
+            None,
+            "nothing stored, so the CLI's own login decides"
+        );
+
+        adi_secrets::Secrets::with_config(store.config().clone())
+            .set(None, llm::ondemand::CLAUDE_LOGIN_ENV, "sk-global", None)
+            .expect("set");
+        assert_eq!(
+            login_of(
+                &store
+                    .spec_in(&agent, PathBuf::from("/tmp"), None)
+                    .expect("spec resolves")
+            ),
+            Some("sk-global")
+        );
+    }
+
+    #[test]
+    fn a_settings_file_is_the_whole_login() {
+        let store = scratch("settings-login");
+        adi_secrets::Secrets::with_config(store.config().clone())
+            .set(None, llm::ondemand::CLAUDE_LOGIN_ENV, "sk-global", None)
+            .expect("set");
+        // A name no secret answers to, beside a settings file: not refused, because the file is
+        // what logs this backend in and the name is never read.
+        let agent = claude_sdk_agent(
+            &store,
+            "worker",
+            &[
+                ("settings", "~/.claude/work.json"),
+                ("api_key_env", "WORK_TOKEN"),
+            ],
+        );
+
+        let spec = store
+            .spec_in(&agent, PathBuf::from("/tmp"), None)
+            .expect("spec resolves");
+
+        assert_eq!(login_of(&spec), None);
+    }
+
+    #[test]
+    fn an_attached_secret_outranks_the_global_one_of_the_same_name() {
+        let store = scratch("attached-login");
+        let secrets = adi_secrets::Secrets::with_config(store.config().clone());
+        secrets
+            .set(None, "WORK_TOKEN", "sk-global", None)
+            .expect("set");
+        secrets
+            .set(Some("proj"), "WORK_TOKEN", "sk-project", None)
+            .expect("set");
+        let mut agent = claude_sdk_agent(&store, "worker", &[("api_key_env", "WORK_TOKEN")]);
+        agent.manifest.secrets = vec![SecretAttachment {
+            project: Some("proj".into()),
+            name: "WORK_TOKEN".into(),
+        }];
+
+        let spec = store
+            .spec_in(&agent, PathBuf::from("/tmp"), None)
+            .expect("spec resolves");
+
+        assert_eq!(login_of(&spec), Some("sk-project"));
+    }
+
+    /// A launch may not name its own login: `api_key_env` on a `harness:claude-sdk` run is read
+    /// straight out of the global store, so this is the line between a dial and any secret on the
+    /// machine.
+    #[test]
+    fn a_launch_overriding_a_credential_key_is_refused() {
+        let store = scratch("override-credential");
+        adi_secrets::Secrets::with_config(store.config().clone())
+            .set(None, "GITHUB_TOKEN", "ghp-not-yours", None)
+            .expect("set");
+        store
+            .save("worker", spec("harness:claude-sdk"))
+            .expect("save");
+        let mut overrides = RunOverrides::default();
+        overrides
+            .arguments
+            .insert("api_key_env".to_string(), serde_json::json!("GITHUB_TOKEN"));
+
+        let err = store
+            .launch(
+                "worker",
+                "work the task",
+                &LaunchOptions {
+                    overrides: Some(&overrides),
+                    ..LaunchOptions::default()
+                },
+            )
+            .expect_err("a credential override is refused");
+
+        assert!(matches!(err, Error::Arguments(_)), "{err:?}");
+        assert!(err.to_string().contains("api_key_env"), "{err}");
+        assert!(
+            store.sessions().list("worker").is_empty(),
+            "refused before a session exists"
+        );
+    }
+
+    /// The other half of `inherited_strip`: a backend's token is attached to no agent, so only
+    /// the caller's pinned row can say it is in the caller's environment.
+    #[test]
+    fn a_callers_backend_login_is_stripped_from_what_a_nested_run_inherits() {
+        let store = scratch("caller-backend-login");
+        adi_secrets::Secrets::with_config(store.config().clone())
+            .set(None, "WORK_TOKEN", "sk-work", None)
+            .expect("set");
+        let backends = llm::LlmBackends::with_config(store.config.clone());
+        backends
+            .save(
+                "work",
+                llm::LlmBackendManifest {
+                    runtime: "harness:claude-sdk".into(),
+                    model: "opus".into(),
+                    api_key_env: Some("WORK_TOKEN".into()),
+                    ..llm::LlmBackendManifest::default()
+                },
+            )
+            .expect("save the pinned backend");
+        backends
+            .save(
+                "local",
+                llm::LlmBackendManifest {
+                    runtime: "harness:claude-sdk".into(),
+                    model: "opus".into(),
+                    ..llm::LlmBackendManifest::default()
+                },
+            )
+            .expect("save the unpinned backend");
+        let conversation_on = |agent: &str, backend: &str| {
+            let mut manifest = spec("harness:claude-sdk");
+            manifest.backends = vec![llm::AgentBackendEntry::new(backend)];
+            store.save(agent, manifest).expect("save");
+            let stored = store.get(agent).expect("get").expect("present");
+            let chain = chain_for(&store.config, &stored, None, None)
+                .expect("chain")
+                .expect("rows");
+            let sessions = store.sessions();
+            let record = sessions
+                .create_as(
+                    agent,
+                    Backend::HarnessClaudeSdk,
+                    None,
+                    std::env::temp_dir(),
+                    "hi",
+                    "",
+                )
+                .expect("create");
+            sessions
+                .pin_chain(agent, &record.id, &chain)
+                .expect("pin the chain");
+            record.id
+        };
+
+        let pinned = conversation_on("pinned", "work");
+        assert_eq!(
+            store.backend_login_names_of("pinned", &pinned),
+            vec![
+                llm::ondemand::CLAUDE_LOGIN_ENV.to_string(),
+                "WORK_TOKEN".to_string()
+            ]
+        );
+
+        // No pin and no global secret: whatever token that run has came from the machine, and a
+        // nested run keeps inheriting it.
+        let unpinned = conversation_on("unpinned", "local");
+        assert!(
+            store
+                .backend_login_names_of("unpinned", &unpinned)
+                .is_empty()
+        );
+        assert!(
+            store
+                .backend_login_names_of("pinned", "no-such-run")
+                .is_empty()
+        );
+    }
+
     #[test]
     fn a_declared_run_environment_reaches_the_launch_context() {
         let store = scratch("declared-run-env");
@@ -6097,7 +6410,7 @@ mod tests {
         let agent = store.save("solver", m).expect("save");
         let agent = store.get(&agent.name).expect("get").expect("present");
 
-        let spec = store.launch_spec(&agent, None);
+        let spec = store.launch_spec(&agent, None).expect("spec resolves");
         let env: std::collections::BTreeMap<_, _> = spec.env.into_iter().collect();
         assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("development"));
         assert_eq!(env.get("SHARED").map(String::as_str), Some("from-env"));
@@ -7291,7 +7604,9 @@ mod tests {
         let run = sessions
             .create("watcher", Backend::HarnessAdi, "/tmp", "go")
             .expect("create");
-        let mut spec = store.spec_in(&agent, PathBuf::from("/tmp"), None);
+        let mut spec = store
+            .spec_in(&agent, PathBuf::from("/tmp"), None)
+            .expect("spec resolves");
         spec.env.clear();
         name_conversation(&mut spec, &run.id);
 
@@ -7332,7 +7647,9 @@ mod tests {
         );
         let capability = spec.env[1].1.clone();
 
-        let mut spec2 = store.spec_in(&agent, PathBuf::from("/tmp"), None);
+        let mut spec2 = store
+            .spec_in(&agent, PathBuf::from("/tmp"), None)
+            .expect("spec resolves");
         spec2.env.clear();
         name_conversation(&mut spec2, &run.id);
         store.apply_lease_capability(&mut spec2, &sessions, "watcher", &run.id);
@@ -7502,7 +7819,9 @@ mod tests {
             sessions
                 .set_lease("worker", &record.id, &lease)
                 .expect("set lease");
-            let spec = store.spec_in(&agent, PathBuf::from("/tmp"), Some(&lease));
+            let spec = store
+                .spec_in(&agent, PathBuf::from("/tmp"), Some(&lease))
+                .expect("spec resolves");
             let session = sessions.session("worker", &record.id);
             let script = if extra_sleep {
                 format!("echo \"{label}=$NAME\"; sleep 30")
@@ -7575,7 +7894,9 @@ mod tests {
         sessions
             .set_lease("worker", &record_c.id, &lease)
             .expect("set lease");
-        let spec_c = store_after.spec_in(&agent, PathBuf::from("/tmp"), Some(&lease));
+        let spec_c = store_after
+            .spec_in(&agent, PathBuf::from("/tmp"), Some(&lease))
+            .expect("spec resolves");
         let session_c = sessions.session("worker", &record_c.id);
         let child_c = backends::detached::spawn_child(
             &sessions.agent_dir("worker"),
@@ -7716,7 +8037,9 @@ mod tests {
                 .lease_capability("worker", &record.id)
                 .expect("mint")
                 .expect("a leased session always gets one");
-            let mut spec = store.spec_in(&agent, PathBuf::from("/tmp"), Some(lease));
+            let mut spec = store
+                .spec_in(&agent, PathBuf::from("/tmp"), Some(lease))
+                .expect("spec resolves");
             spec.env.push((lease::CAP_ENV.to_string(), cap.clone()));
             let session = sessions.session("worker", &record.id);
             let child = backends::detached::spawn_child(
@@ -8095,7 +8418,9 @@ mod tests {
         store.save("solver", manifest).expect("save");
         let agent = store.get("solver").expect("read back").expect("the agent");
 
-        let spec = store.spec_in(&agent, store.config.root().to_path_buf(), None);
+        let spec = store
+            .spec_in(&agent, store.config.root().to_path_buf(), None)
+            .expect("spec resolves");
 
         let memory: adi_knowledge::BaseId = "agent:solver/memory".parse().expect("id");
         assert!(
@@ -8153,7 +8478,9 @@ mod tests {
             vec!["sys-tasks".into()],
         );
 
-        let spec = store.spec_in(&agent, store.config.root().to_path_buf(), None);
+        let spec = store
+            .spec_in(&agent, store.config.root().to_path_buf(), None)
+            .expect("spec resolves");
 
         assert!(spec.knowledge_note.is_none());
         assert!(
@@ -8185,7 +8512,9 @@ mod tests {
         let id = tool_answering_llm_help(&store, "greet", "Usage: greet <name>");
         let agent = agent_with_tools(&store, "helper", "harness:claude-sdk", vec![id]);
 
-        let spec = store.spec_in(&agent, store.config.root().to_path_buf(), None);
+        let spec = store
+            .spec_in(&agent, store.config.root().to_path_buf(), None)
+            .expect("spec resolves");
 
         assert_eq!(
             spec.system_prompt.as_deref(),
@@ -8219,7 +8548,9 @@ mod tests {
         let store = scratch("workspace-block");
         let agent = agent_with_tools(&store, "bare", "harness:claude-sdk", Vec::new());
 
-        let spec = store.spec_in(&agent, store.config.root().to_path_buf(), None);
+        let spec = store
+            .spec_in(&agent, store.config.root().to_path_buf(), None)
+            .expect("spec resolves");
         let note = spec.workspace_note.expect("the location is stated");
 
         assert!(note.contains("# Where you are"), "{note}");
@@ -8234,7 +8565,9 @@ mod tests {
     fn the_spec_carries_the_directory_the_run_actually_gets() {
         let store = scratch("workspace-block-run-dir");
         let agent = agent_with_tools(&store, "passive", "harness:claude-sdk", Vec::new());
-        let spec = store.launch_spec(&agent, Some("/targets/crescendo-ai"));
+        let spec = store
+            .launch_spec(&agent, Some("/targets/crescendo-ai"))
+            .expect("spec resolves");
 
         assert_eq!(spec.cwd, std::path::Path::new("/targets/crescendo-ai"));
         assert!(
@@ -8256,7 +8589,7 @@ mod tests {
         let id = tool_answering_llm_help(&store, "greet", "Usage: greet <name>");
         let agent = agent_with_tools(&store, "helper", "harness:claude-sdk", vec![id]);
 
-        let spec = store.launch_spec(&agent, None);
+        let spec = store.launch_spec(&agent, None).expect("spec resolves");
         assert_eq!(
             spec.system_prompt.as_deref(),
             Some("You are a careful operator."),
@@ -8275,7 +8608,13 @@ mod tests {
         );
 
         let bare = agent_with_tools(&store, "bare", "harness:claude-sdk", Vec::new());
-        assert!(store.launch_spec(&bare, None).tools.is_empty());
+        assert!(
+            store
+                .launch_spec(&bare, None)
+                .expect("spec resolves")
+                .tools
+                .is_empty()
+        );
     }
 
     /// An engine that cannot be started — the failed spawn, without a spawn.
@@ -10339,7 +10678,9 @@ mod tests {
         let id = tool_answering_llm_help(&store, "greet", "Usage: greet <name>");
         let agent = agent_with_tools(&store, "coder", "pty:codex", vec![id]);
 
-        let spec = store.spec_in(&agent, store.config.root().to_path_buf(), None);
+        let spec = store
+            .spec_in(&agent, store.config.root().to_path_buf(), None)
+            .expect("spec resolves");
         assert_eq!(
             spec.system_prompt.as_deref(),
             Some("You are a careful operator.")
@@ -10362,7 +10703,9 @@ mod tests {
             "harness:claude-sdk",
             vec!["no-such-tool".into()],
         );
-        let spec = store.spec_in(&agent, store.config.root().to_path_buf(), None);
+        let spec = store
+            .spec_in(&agent, store.config.root().to_path_buf(), None)
+            .expect("spec resolves");
         assert!(spec.tools.is_empty(), "{:?}", spec.tools);
     }
 
@@ -10542,7 +10885,7 @@ mod tests {
 
         let sessions = store.sessions();
         let record = sessions.get("reviewer", &run_id).expect("the record");
-        let mut real = store.launch_spec(&agent, None);
+        let mut real = store.launch_spec(&agent, None).expect("spec resolves");
         pin_tool_help(&sessions, "reviewer", &run_id, &mut real);
         real.cwd = record.cwd.clone();
         let expected = runner::prompt::compose(&real, None).expect("a prompt");
