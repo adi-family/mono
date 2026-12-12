@@ -15,6 +15,9 @@ import SwiftUI
 enum HomeScreenLink {
     /// The scheme declared in `Info.plist`.
     static let scheme = "adifleet"
+    /// The shared ADI deep-link scheme (`adi://marketplace/install?...`), opened on a paired
+    /// machine's `app` service.
+    static let appScheme = "adi"
 
     /// The link that opens `service` on `node`.
     ///
@@ -51,6 +54,46 @@ enum HomeScreenLink {
             return nil
         }
         return (node, service)
+    }
+
+    /// Translate a shared `adi://` deep link (such as `adi://marketplace/install?source=...&slug=...`)
+    /// into the path+query to open on a paired node's `app` service, plus an optional `node` petname
+    /// if the link named one.
+    static func parseAppLink(_ url: URL) -> (node: String?, path: String)? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == appScheme
+        else {
+            return nil
+        }
+
+        let host = components.percentEncodedHost ?? ""
+        let rawPath = components.percentEncodedPath
+        let routePath: String
+        if !host.isEmpty {
+            routePath = "/\(host)\(rawPath)"
+        } else if !rawPath.isEmpty {
+            routePath = rawPath.hasPrefix("/") ? rawPath : "/\(rawPath)"
+        } else {
+            routePath = "/"
+        }
+
+        if routePath.split(separator: "/").contains("..") {
+            return nil
+        }
+
+        var pathWithQuery = routePath
+        if let query = components.percentEncodedQuery, !query.isEmpty {
+            pathWithQuery += "?\(query)"
+        }
+        if let fragment = components.percentEncodedFragment, !fragment.isEmpty {
+            pathWithQuery += "#\(fragment)"
+        }
+
+        let node = components.queryItems?
+            .first { $0.name == "node" }?
+            .value?
+            .trimmingCharacters(in: .whitespaces)
+        return (node?.isEmpty == false ? node : nil, pathWithQuery)
     }
 }
 

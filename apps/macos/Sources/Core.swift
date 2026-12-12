@@ -48,6 +48,40 @@ enum Core {
         URL(string: "https://app.\(domain)/") ?? URL(string: "https://app.adi/")!
     }
 
+    /// Translate a custom-scheme deep link (`adi://marketplace/install?...` — or `adi-dev://...`
+    /// on a dev build) into the equivalent control panel URL (`https://app.<domain>/...`).
+    /// Preserves percent-encoded query strings verbatim so embedded HTTPS URLs stay intact.
+    static func panelURL(forDeepLink url: URL) -> URL? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == domain.lowercased() else {
+            return nil
+        }
+
+        let host = components.percentEncodedHost ?? ""
+        let rawPath = components.percentEncodedPath
+        let routePath: String
+        if !host.isEmpty {
+            routePath = "/\(host)\(rawPath)"
+        } else if !rawPath.isEmpty {
+            routePath = rawPath.hasPrefix("/") ? rawPath : "/\(rawPath)"
+        } else {
+            routePath = "/"
+        }
+
+        if routePath.split(separator: "/").contains("..") {
+            return nil
+        }
+
+        var target = URLComponents()
+        target.scheme = "https"
+        target.host = "app.\(domain)"
+        target.percentEncodedPath = routePath
+        target.percentEncodedQuery = components.percentEncodedQuery
+        target.percentEncodedFragment = components.percentEncodedFragment
+        return target.url
+    }
+
     /// The front door's certificate authority, `~/<ADI_DIR>/mono/dns/tls/ca.pem` — `adi-hive`
     /// writes it beside the `hive-frontdoor.yaml` it serves from. `ADIDir` is stamped by build.sh
     /// with the flavour's store directory, so a dev bundle pins the dev install's CA and not the

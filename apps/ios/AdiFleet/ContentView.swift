@@ -14,6 +14,8 @@ struct ContentView: View {
     @State private var path: [Route] = []
     @State private var sharing: ShareTarget?
     @State private var showingLog = false
+    /// An `adi://` deep link waiting for the user to pick which paired machine to open it on.
+    @State private var pickingNodeFor: PendingLink?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -57,6 +59,26 @@ struct ContentView: View {
             .sheet(item: $sharing) { target in
                 HomeScreenLinkSheet(node: target.node, service: target.service, title: target.title)
             }
+            .confirmationDialog(
+                "Choose a machine",
+                isPresented: .init(
+                    get: { pickingNodeFor != nil },
+                    set: { if !$0 { pickingNodeFor = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = pickingNodeFor {
+                    ForEach(model.nodes) { node in
+                        Button(node.petname) {
+                            pickingNodeFor = nil
+                            push(node: node, service: target.service, path: target.path)
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) { pickingNodeFor = nil }
+            } message: {
+                Text("Select which paired machine should open this ADI link.")
+            }
             .alert(
                 "Something went wrong",
                 isPresented: .init(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })
@@ -85,9 +107,28 @@ struct ContentView: View {
     /// shortcut kept from an unpaired machine starting to work again after re-pairing is kinder
     /// than an alert about a name the person did not type.
     private func open(_ link: PendingLink) {
-        guard let node = model.nodes.first(where: { $0.petname == link.node }) else { return }
+        if let petname = link.node {
+            guard let node = model.nodes.first(where: { $0.petname == petname }) else { return }
+            pending = nil
+            push(node: node, service: link.service, path: link.path)
+            return
+        }
+        guard !model.nodes.isEmpty else { return }
         pending = nil
-        path = [Route(node: node, service: link.service, share: !model.granted(link.service, on: node))]
+        if model.nodes.count == 1, let only = model.nodes.first {
+            push(node: only, service: link.service, path: link.path)
+        } else {
+            pickingNodeFor = link
+        }
+    }
+
+    private func push(node: Node, service: String, path targetPath: String) {
+        path = [Route(
+            node: node,
+            service: service,
+            share: !model.granted(service, on: node),
+            path: targetPath
+        )]
     }
 
     /// Nothing paired yet: the one icon size reserved for an empty state (§9), a section title,
@@ -179,7 +220,13 @@ struct ContentView: View {
         .scrollContentBackground(.hidden)
         .navigationDestination(for: Route.self) { route in
             if let service = route.service {
-                ServiceView(node: route.node, service: service, share: route.share, model: model)
+                ServiceView(
+                    node: route.node,
+                    service: service,
+                    share: route.share,
+                    path: route.path,
+                    model: model
+                )
             } else {
                 AnyServiceView(node: route.node, model: model)
             }
@@ -316,6 +363,7 @@ private struct Route: Hashable {
     let node: Node
     let service: String?
     var share = false
+    var path = "/"
 }
 
 /// What a "Add to Home Screen…" tap is about. `Identifiable` so one `.sheet(item:)` serves every

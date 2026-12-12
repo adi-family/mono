@@ -106,9 +106,13 @@ struct RootView: View {
         // Here rather than on the fleet screen: a tab that has never been shown has no view to
         // receive the link, and a shortcut tapped from a cold start is exactly that case.
         .onOpenURL { url in
-            guard let target = HomeScreenLink.parse(url) else { return }
-            link = PendingLink(node: target.node, service: target.service)
-            tab = .fleet
+            if let target = HomeScreenLink.parse(url) {
+                link = PendingLink(node: target.node, service: target.service)
+                tab = .fleet
+            } else if let target = HomeScreenLink.parseAppLink(url) {
+                link = PendingLink(node: target.node, service: "app", path: target.path)
+                tab = .fleet
+            }
         }
     }
 }
@@ -119,10 +123,11 @@ private struct Retry: Equatable {
     let unreachable: Set<String>
 }
 
-/// A Home Screen shortcut's target, held until the node it names is known.
+/// A Home Screen shortcut or `adi://` deep link's target, held until the target node is known.
 struct PendingLink: Equatable {
-    let node: String
+    let node: String?
     let service: String
+    var path: String = "/"
 }
 
 extension Lucide {

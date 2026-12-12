@@ -27,6 +27,10 @@ const Marketplace = lazy(() =>
   import("./pages/Marketplace").then((module) => ({ default: module.Marketplace })),
 );
 
+const MarketplaceInstall = lazy(() =>
+  import("./pages/MarketplaceInstall").then((module) => ({ default: module.MarketplaceInstall })),
+);
+
 const MarketplacePackage = lazy(() =>
   import("./pages/MarketplacePackage").then((module) => ({ default: module.MarketplacePackage })),
 );
@@ -93,6 +97,7 @@ export default function App() {
             <Route path="/files/*" element={<Files />} />
             <Route path="/analytics" element={<Analytics />} />
             <Route path="/marketplace" element={<Marketplace />} />
+            <Route path="/marketplace/install" element={<MarketplaceInstall />} />
             <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/settings/:section" element={<Settings />} />

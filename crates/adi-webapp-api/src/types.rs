@@ -5633,6 +5633,16 @@ pub struct UpdateMarketplaceBundle {
     pub project: Option<String>,
 }
 
+/// `POST /api/marketplace/sources/add` — register a new marketplace manifest source and
+/// optionally sync it right away so its catalog is immediately browsable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddMarketplaceSource {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub sync: bool,
+}
+
 /// What a marketplace mutation answers with: the fresh state, and the one line that says what
 /// happened — the line the CLI prints, so both doors say the same thing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -12,10 +12,10 @@ use adi_config::Config;
 use adi_marketplace::{Kind, Marketplace};
 
 use crate::types::{
-    InstallMarketplaceApp, MarketplaceApp, MarketplaceBundleElement, MarketplaceBundleInstall,
-    MarketplaceBundleStatus, MarketplaceDone, MarketplaceElementPreview, MarketplaceInstall,
-    MarketplaceMedia, MarketplaceMediaKind, MarketplaceSource, MarketplaceState,
-    StartMarketplaceApp, StartMarketplaceService, UninstallMarketplaceElement,
+    AddMarketplaceSource, InstallMarketplaceApp, MarketplaceApp, MarketplaceBundleElement,
+    MarketplaceBundleInstall, MarketplaceBundleStatus, MarketplaceDone, MarketplaceElementPreview,
+    MarketplaceInstall, MarketplaceMedia, MarketplaceMediaKind, MarketplaceSource,
+    MarketplaceState, StartMarketplaceApp, StartMarketplaceService, UninstallMarketplaceElement,
     UpdateMarketplaceApp, UpdateMarketplaceBundle,
 };
 
@@ -164,6 +164,37 @@ fn bundle_element(e: adi_marketplace::bundle::BundleElementRow) -> MarketplaceBu
 #[must_use]
 pub fn marketplace(cfg: &Config) -> Response {
     ok_json(&state(&Marketplace::with_config(cfg.clone())))
+}
+
+/// `POST /api/marketplace/sources/add` — register a new marketplace source by local name and
+/// manifest URL, optionally syncing it immediately. If `sync` is requested and the initial fetch
+/// fails with no cached listing, the newly added source is rolled back so the caller can fix the
+/// URL or retry without hitting a duplicate-name conflict.
+#[must_use]
+pub fn add_marketplace_source(cfg: &Config, body: &[u8]) -> Response {
+    let req: AddMarketplaceSource = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(e) => return error(400, &format!("invalid request body: {e}")),
+    };
+    let source = match adi_marketplace::sources::add(cfg, &req.name, &req.url) {
+        Ok(source) => source,
+        Err(e) => return refusal(&e),
+    };
+    let market = Marketplace::with_config(cfg.clone());
+    let message = if req.sync {
+        let result = adi_marketplace::sync::sync_source(&market, &source);
+        if !result.has_listing() {
+            let _ = adi_marketplace::sources::remove(cfg, &source.name);
+            return error(502, &result.summary());
+        }
+        result.summary()
+    } else {
+        format!("added marketplace {} ({})", source.name, source.url)
+    };
+    ok_json(&MarketplaceDone {
+        state: state(&market),
+        message,
+    })
 }
 
 /// `POST /api/marketplace/sync` — fetch every source, then answer with the fresh state and one
@@ -1336,6 +1367,79 @@ mod tests {
                 .status,
             404
         );
+        let _ = std::fs::remove_dir_all(cfg.root());
+    }
+
+    #[test]
+    fn add_marketplace_source_validates_syncs_and_rolls_back_on_fetch_failure() {
+        let cfg = store("add-source");
+        let manifest_path = cfg.root().join("sample-marketplace.json");
+        std::fs::create_dir_all(cfg.root()).expect("dir");
+        std::fs::write(
+            &manifest_path,
+            r#"{
+              "name": "Sample",
+              "bundles": [
+                {
+                  "slug": "hello",
+                  "name": "Hello",
+                  "repo": "https://example.com/hello.git",
+                  "commit": "0123456789abcdef0123456789abcdef01234567"
+                }
+              ]
+            }"#,
+        )
+        .expect("write manifest");
+        let file_url = format!("file://{}", manifest_path.display());
+
+        // Rejects insecure http://
+        let bad = add_marketplace_source(
+            &cfg,
+            br#"{"name":"bad","url":"http://insecure.example/m.json","sync":false}"#,
+        );
+        assert_eq!(bad.status, 400, "{}", bad.body);
+
+        // Rolls back when initial sync fails so retries don't hit 409 Duplicate
+        let missing_url = format!("file://{}/missing.json", cfg.root().display());
+        let failed = add_marketplace_source(
+            &cfg,
+            format!(r#"{{"name":"broken","url":"{missing_url}","sync":true}}"#).as_bytes(),
+        );
+        assert_eq!(failed.status, 502, "{}", failed.body);
+        assert!(
+            !adi_marketplace::sources::list(&cfg)
+                .expect("list")
+                .iter()
+                .any(|s| s.name == "broken"),
+            "failed initial sync should roll back the newly added source"
+        );
+
+        // Adds and syncs a valid manifest
+        let ok = add_marketplace_source(
+            &cfg,
+            format!(r#"{{"name":"partner","url":"{file_url}","sync":true}}"#).as_bytes(),
+        );
+        assert_eq!(ok.status, 200, "{}", ok.body);
+        let done: MarketplaceDone = serde_json::from_str(&ok.body).expect("done");
+        assert!(
+            done.state.sources.iter().any(|s| s.name == "partner"),
+            "partner source present"
+        );
+        assert!(
+            done.state
+                .apps
+                .iter()
+                .any(|a| a.marketplace == "partner" && a.slug == "hello"),
+            "synced app present in returned state"
+        );
+
+        // Duplicate name returns 409
+        let dup = add_marketplace_source(
+            &cfg,
+            format!(r#"{{"name":"partner","url":"{file_url}","sync":false}}"#).as_bytes(),
+        );
+        assert_eq!(dup.status, 409, "{}", dup.body);
+
         let _ = std::fs::remove_dir_all(cfg.root());
     }
 }

@@ -269,8 +269,9 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
   const key = marketplaceKey(source);
   const machine = source ?? "this machine";
   const [search, setSearch] = useSearchParams();
+  const initialElement = search.get("element")?.trim() || undefined;
   const [install, setInstall] = useState<{ element?: string; project?: string } | null>(
-    search.get("install") === "1" ? {} : null,
+    search.get("install") === "1" ? { element: initialElement } : null,
   );
   const [mediaIndex, setMediaIndex] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -337,9 +338,10 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
 
   function closeInstall() {
     setInstall(null);
-    if (search.has("install")) {
+    if (search.has("install") || search.has("element")) {
       const next = new URLSearchParams(search);
       next.delete("install");
+      next.delete("element");
       setSearch(next, { replace: true });
     }
   }

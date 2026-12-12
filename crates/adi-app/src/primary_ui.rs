@@ -103,6 +103,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
             "/index.html"
                 | "/interface"
                 | "/marketplace"
+                | "/marketplace/install"
                 | "/library"
                 | "/library/agents/layout-reviewer"
                 | "/chat"
@@ -195,6 +196,8 @@ mod tests {
             "/interface/",
             "/marketplace",
             "/marketplace/",
+            "/marketplace/install",
+            "/marketplace/install/",
             "/marketplace/adi/reviewer",
             "/marketplace/vendor/app/",
             "/library",

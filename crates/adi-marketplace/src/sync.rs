@@ -85,6 +85,12 @@ pub fn sync(market: &Marketplace) -> Result<Vec<SyncResult>> {
     sync_with(market, fetch::get)
 }
 
+/// Sync a single configured source over HTTPS (or `file:///`) and cache its manifest.
+#[must_use]
+pub fn sync_source(market: &Marketplace, source: &Source) -> SyncResult {
+    sync_one(market.config(), source, &fetch::get)
+}
+
 /// Sync every source through a caller-supplied fetch — the seam the tests drive, so the
 /// degrade-to-stale contract is pinned without a network.
 ///

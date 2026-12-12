@@ -1297,6 +1297,9 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             handlers::delete_dashboard_icon(projects.config(), id)
         }
         ("GET", "/api/marketplace") => handlers::marketplace(projects.config()),
+        ("POST", "/api/marketplace/sources/add") => {
+            handlers::add_marketplace_source(projects.config(), &req.body)
+        }
         ("POST", "/api/marketplace/sync") => handlers::sync_marketplace(projects.config()),
         ("POST", "/api/marketplace/install") => {
             handlers::install_marketplace_app(projects.config(), &req.body)

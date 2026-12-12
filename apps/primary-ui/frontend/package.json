@@ -16,7 +16,7 @@
     "test:chat:browser": "bun tests/app-chat.browser.mjs",
     "preview": "vite preview",
     "test:chat:sources": "bun tests/app-chat-sources.browser.mjs",
-    "test:marketplace": "bun test src/lib/marketplace.test.ts",
+    "test:marketplace": "bun test src/lib/marketplace.test.ts src/lib/marketplace-install-link.test.ts",
     "test:marketplace:browser": "bun tests/marketplace.browser.mjs",
     "test:tasks": "bun test src/lib/tasks.test.ts",
     "test:knowledge": "bun test src/lib/knowledge.test.ts",

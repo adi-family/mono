@@ -239,5 +239,57 @@ publish at least one raster screenshot (`.png`, `.webp` or `.jpg`, ideally 16:9 
 the first `gallery` item, with a descriptive `alt`. Entries published before 2026-12-12 stay listed
 as they are until their next release.
 
+### Install links (linking from any marketplace website)
+
+Any marketplace page — the official [ADI Store](https://withadi.dev/store/), a third-party site,
+or a project README — can wire its **Install** button into ADI using one standardized handoff URL.
+Two mirrored forms carry the exact same path and query string:
+
+- **Open in the ADI app:** `adi://marketplace/install?<params>`
+- **Open in the browser:** `https://app.adi/marketplace/install?<params>` (plain `http://app.adi/...` works too)
+
+| parameter | required | what it is |
+| --- | --- | --- |
+| `source` | recommended | The `https://` URL of the marketplace's `marketplace.json` manifest (or `file:///` in local development). Omit only when targeting the built-in official `store` or an already-configured local marketplace name. |
+| `slug` | optional | The bundle slug to install (for example `crm-suite`). Leave out for an **Add marketplace** button that only registers the marketplace. |
+| `name` | optional | Suggested local name for the marketplace when the user doesn't have it yet (for example `acme`). Derived from the manifest URL if omitted, and automatically suffixed (`acme-2`) if that local name is already taken by another URL. |
+| `element` | optional | A single `<kind>/<name>` element inside the bundle (for example `agents/sales-bot` or `dashboards/crm`) to preselect in the install dialog. |
+| `marketplace` | optional | Shorthand local marketplace name when `source` is omitted (defaults to `store`). |
+
+When a user clicks the link:
+
+1. **Check the marketplace.** ADI looks up `source` against the machine's configured marketplaces by
+   manifest URL (so if the user already added that marketplace under a different local name, ADI
+   reuses it without adding a duplicate).
+2. **Propose adding if missing.** If the marketplace isn't added yet, ADI shows its manifest URL and
+   asks the user to confirm adding and syncing it — a link never silently mutates the machine's
+   sources.
+3. **Propose installing the package.** Once the marketplace is present and synced, ADI opens the
+   package page with the **Install** dialog ready for the selected `slug` (and optional `element`).
+   Nothing is cloned or started until the user confirms.
+
+Examples:
+
+```text
+# Install a bundle from any third-party marketplace (app deep link)
+adi://marketplace/install?source=https%3A%2F%2Facme.dev%2Fmarketplace.json&name=acme&slug=crm-suite
+
+# Same action directly in the browser
+https://app.adi/marketplace/install?source=https%3A%2F%2Facme.dev%2Fmarketplace.json&name=acme&slug=crm-suite
+
+# Install one element from a bundle
+adi://marketplace/install?source=https%3A%2F%2Facme.dev%2Fmarketplace.json&slug=crm-suite&element=agents%2Fsales-bot
+
+# Add a marketplace without selecting a specific package
+adi://marketplace/install?source=https%3A%2F%2Facme.dev%2Fmarketplace.json&name=acme
+
+# Official ADI Store shorthand (defaults to the built-in `store` marketplace)
+adi://marketplace/install?slug=crm-suite
+```
+
+On a public marketplace page, link the primary button to `adi://marketplace/install?...` and offer
+a secondary link to `https://app.adi/marketplace/install?...` for users browsing ADI in a regular
+browser.
+
 See [[Building a marketplace bundle]] to package two agents and a dashboard, publish the bundle,
 and update two installs independently.

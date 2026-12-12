@@ -64,6 +64,22 @@
             </dict>
         </dict>
     </dict>
+    <!-- Custom URL scheme so external marketplace pages and links (`adi://marketplace/install?...`)
+         open straight into this app's control panel (`https://app.<domain>/...`). Restamped per
+         flavour by build.sh (`adi-dev` for dev builds) so release and dev never collide. -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>family.adi.ADI.link</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>adi</string>
+            </array>
+        </dict>
+    </array>
     <!-- Where the "Open an Issue" button goes. NOT restamped per flavour: a dev build's bugs
          belong in the same tracker as a release build's. The canonical value is the workspace
          Cargo.toml's `repository` — change the two together. -->

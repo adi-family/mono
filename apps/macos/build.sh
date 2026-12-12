@@ -148,6 +148,13 @@ plutil -replace NSAppTransportSecurity -json "{
         }
     }
 }" "$APP/Contents/Info.plist"
+plutil -replace CFBundleURLTypes -json "[
+    {
+        \"CFBundleURLName\": \"$ADI_BUNDLE_ID.link\",
+        \"CFBundleTypeRole\": \"Viewer\",
+        \"CFBundleURLSchemes\": [\"$ADI_DOMAIN\"]
+    }
+]" "$APP/Contents/Info.plist"
 # App icon (Info.plist references it via CFBundleIconFile = ADI). Regenerate with
 # `build.sh --regen-icon`.
 [ -f "$ICNS" ] && cp "$ICNS" "$APP/Contents/Resources/$APP_NAME.icns"
