@@ -549,6 +549,45 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
                 </div>
               )}
             </div>
+            {app.gallery.length > 1 && (
+              <div
+                aria-label="Gallery thumbnails"
+                className="bg-muted/20 flex gap-2.5 overflow-x-auto border-t px-4 py-3"
+              >
+                {app.gallery.map((item, idx) => {
+                  const thumbSrc = imageUrl(item.kind === "video" ? item.poster : item.url);
+                  const active = idx === selectedIndex;
+                  return (
+                    <button
+                      key={`${item.url}-${idx}`}
+                      type="button"
+                      aria-label={item.caption ?? `Preview ${idx + 1}`}
+                      aria-current={active ? "true" : undefined}
+                      onClick={() => setMediaIndex(idx)}
+                      className={cn(
+                        "bg-muted relative aspect-video w-32 shrink-0 overflow-hidden rounded-lg border transition-all focus-visible:ring-2 focus-visible:outline-none",
+                        active
+                          ? "border-primary ring-primary/30 ring-2 opacity-100"
+                          : "border-border/70 opacity-65 hover:opacity-100",
+                      )}
+                    >
+                      {thumbSrc ? (
+                        <img
+                          src={thumbSrc}
+                          alt=""
+                          loading="lazy"
+                          className="size-full object-cover"
+                        />
+                      ) : (
+                        <span className="text-muted-foreground grid size-full place-items-center text-[11px]">
+                          Preview {idx + 1}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </figure>
         </section>
       )}
