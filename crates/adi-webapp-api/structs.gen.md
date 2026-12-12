@@ -4866,6 +4866,10 @@ pub struct MarketplaceInstall {
     #[serde(default)]
     pub host: Option<String>,
     pub outdated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
 }
 ```
 

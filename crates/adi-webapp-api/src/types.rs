@@ -5528,6 +5528,12 @@ pub struct MarketplaceInstall {
     pub host: Option<String>,
     /// Whether the manifest now pins a different commit than this copy stands at.
     pub outdated: bool,
+    /// The project this copy is filed under, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The display name of [`Self::project`], if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
 }
 
 /// `POST /api/marketplace/install` — which entry, what to call the copy, and whether to start it.

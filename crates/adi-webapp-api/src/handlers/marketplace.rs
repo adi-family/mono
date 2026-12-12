@@ -87,13 +87,23 @@ pub fn state(market: &Marketplace) -> MarketplaceState {
                     installs: a
                         .installs
                         .into_iter()
-                        .map(|i| MarketplaceInstall {
-                            id: i.id,
-                            name: i.name,
-                            commit: i.commit,
-                            started: i.started,
-                            host: i.host,
-                            outdated: i.outdated,
+                        .map(|i| {
+                            let project_name = i.project.as_ref().and_then(|id| {
+                                projects
+                                    .iter()
+                                    .find(|p| p.id == *id)
+                                    .map(|p| p.manifest.name.clone())
+                            });
+                            MarketplaceInstall {
+                                id: i.id,
+                                name: i.name,
+                                commit: i.commit,
+                                started: i.started,
+                                host: i.host,
+                                outdated: i.outdated,
+                                project: i.project,
+                                project_name,
+                            }
                         })
                         .collect(),
                     elements,

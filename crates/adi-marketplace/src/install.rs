@@ -147,6 +147,9 @@ pub struct AppInstall {
     pub host: Option<String>,
     /// Whether the manifest now pins a different commit than this copy stands at.
     pub outdated: bool,
+    /// The project this dashboard is filed under, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// What an install answers with.
@@ -254,13 +257,17 @@ pub fn cached_apps(config: &Config) -> Vec<CachedApp> {
                 .filter(|(_, _, record)| {
                     record.marketplace == source.name && record.slug == entry.slug
                 })
-                .map(|(id, dir, record)| AppInstall {
-                    id: id.clone(),
-                    name: read_manifest(dir).name.unwrap_or_else(|| id.clone()),
-                    commit: record.commit.clone(),
-                    started: is_started(dir),
-                    host: declared_host(dir),
-                    outdated: record.commit.to_ascii_lowercase() != pin,
+                .map(|(id, dir, record)| {
+                    let manifest = read_manifest(dir);
+                    AppInstall {
+                        id: id.clone(),
+                        name: manifest.name.unwrap_or_else(|| id.clone()),
+                        commit: record.commit.clone(),
+                        started: is_started(dir),
+                        host: declared_host(dir),
+                        outdated: record.commit.to_ascii_lowercase() != pin,
+                        project: manifest.project,
+                    }
                 })
                 .collect();
             // Read through the accessors rather than off the fields: an icon left blank is no

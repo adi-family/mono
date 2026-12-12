@@ -46,6 +46,8 @@ export type MarketplaceApp = {
     started: boolean;
     outdated: boolean;
     commit: string;
+    project?: string | null;
+    project_name?: string | null;
   }[];
   bundle?: { declared: number; elements: MarketplaceElement[]; installs: BundleInstall[] } | null;
 };

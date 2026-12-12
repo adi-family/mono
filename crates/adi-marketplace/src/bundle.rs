@@ -362,6 +362,9 @@ pub fn install(
     let tree = layout::read_layout(&clone_dir, &entry.slug)?;
 
     if tree.legacy {
+        if addr.element.is_some() {
+            return Err(Error::UnknownElement(spec.to_string()));
+        }
         // Decision #6: this shape keeps v1's mechanism verbatim. `crate::install::install` clones
         // its own copy under `dashboards/<id>/`, so the permanent clone this function just made at
         // `marketplace/bundles/…` is not what a legacy bundle uses — removed rather than left to
@@ -1679,10 +1682,18 @@ fn ensure_clone(
     if dest.join(".git").is_dir() {
         let commit = git::head(dest)
             .ok_or_else(|| Error::Git(format!("{} is not a working clone", dest.display())))?;
-        return Ok(git::Pin {
-            commit,
-            branch: git::branch(dest).unwrap_or_default(),
-        });
+        let target = entry.pin();
+        if commit.eq_ignore_ascii_case(&target) {
+            return Ok(git::Pin {
+                commit,
+                branch: git::branch(dest).unwrap_or_default(),
+            });
+        }
+        // Advance a stale clone onto the manifest's current pin (for example, when a bundle
+        // upgraded from a legacy v1 dashboard to a v2 multi-element bundle or gained new elements).
+        let pin = git::move_to(dest, &target, entry.branch(), false).map_err(Error::Git)?;
+        layout::scan_for_rust(dest, &entry.slug)?;
+        return Ok(pin);
     }
     let staging = market
         .config()

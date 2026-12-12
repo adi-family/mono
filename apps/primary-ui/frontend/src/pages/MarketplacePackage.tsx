@@ -79,6 +79,7 @@ function MarketplaceInstallForm({
   machine,
   legacy,
   element,
+  defaultProject,
   busy,
   error,
   projects,
@@ -89,6 +90,7 @@ function MarketplaceInstallForm({
   machine: string;
   legacy: boolean;
   element?: string;
+  defaultProject?: string;
   busy: boolean;
   error: string | null;
   projects: UseQueryResult<MarketplaceProjectsData>;
@@ -97,9 +99,9 @@ function MarketplaceInstallForm({
 }) {
   const { register, handleSubmit, watch } = useForm<MarketplaceInstallValues>({
     defaultValues: {
-      destination: "new",
+      destination: defaultProject ? "existing" : "new",
       projectName: app.elements.find((item) => item.kind === "project")?.name ?? app.name,
-      project: "",
+      project: defaultProject ?? "",
       name: app.name,
       start: true,
     },
@@ -162,6 +164,14 @@ function MarketplaceInstallForm({
                 <option value="">
                   {projects.isPending ? "Loading projects…" : "Choose a project"}
                 </option>
+                {defaultProject &&
+                  !projects.data?.projects.some(
+                    (item) => !item.archived_at && item.id === defaultProject,
+                  ) && (
+                    <option key={defaultProject} value={defaultProject}>
+                      {defaultProject}
+                    </option>
+                  )}
                 {projects.data?.projects
                   .filter((item) => !item.archived_at)
                   .map((item) => (
@@ -240,7 +250,7 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
   const key = marketplaceKey(source);
   const machine = source ?? "this machine";
   const [search, setSearch] = useSearchParams();
-  const [install, setInstall] = useState<{ element?: string } | null>(
+  const [install, setInstall] = useState<{ element?: string; project?: string } | null>(
     search.get("install") === "1" ? {} : null,
   );
   const [mediaIndex, setMediaIndex] = useState(0);
@@ -279,6 +289,28 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
   const selectedIndex = Math.min(mediaIndex, Math.max(0, app.gallery.length - 1));
   const selectedMedia = app.gallery[selectedIndex];
   const installed = app.installs.length > 0 || !!app.bundle?.installs.length;
+  const installedProjects = Array.from(
+    new Map([
+      ...(app.bundle?.installs ?? [])
+        .filter((copy): copy is typeof copy & { project: string } => !!copy.project)
+        .map((copy) => [copy.project, copy.project_name ?? copy.project] as const),
+      ...app.installs
+        .filter((copy): copy is typeof copy & { project: string } => !!copy.project)
+        .map((copy) => [copy.project, copy.project_name ?? copy.project] as const),
+    ]).entries(),
+  ).map(([id, name]) => ({ id, name }));
+
+  function missingElementsFor(project: string | null | undefined, alreadySpecs: Set<string>) {
+    const bundleSpecs = new Set(
+      (app.bundle?.installs ?? [])
+        .filter((b) => (b.project ?? null) === (project ?? null))
+        .flatMap((b) => b.elements.map(elementSpec)),
+    );
+    return elements.filter((el) => {
+      const spec = elementSpec(el);
+      return spec !== "project" && !alreadySpecs.has(spec) && !bundleSpecs.has(spec);
+    });
+  }
 
   useEffect(() => {
     document.title = `${app.name} — Marketplace — ADI`;
@@ -292,9 +324,10 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
       setSearch(next, { replace: true });
     }
   }
-  function openInstall(element?: string) {
+  function openInstall(element?: string, project?: string) {
     setError(null);
-    setInstall({ element });
+    const defaultProject = project ?? (element ? installedProjects[0]?.id : undefined);
+    setInstall({ element, project: defaultProject });
   }
   async function act(path: string, body: unknown): Promise<boolean> {
     if (pending.current) return false;
@@ -496,221 +529,391 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
           <h3 className="text-lg font-semibold">
             {source ? `Installed on ${source}` : "Installed here"}
           </h3>
-          {app.installs.map((copy) => {
-            const href = installHref(copy.host, source);
-            return (
-              <Card key={copy.id} className="gap-4 p-5 shadow-none">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h4 className="text-sm font-semibold">{copy.name}</h4>
-                    <p className="text-muted-foreground mt-1 text-xs">
-                      {copy.id} · {copy.started ? "Started" : "Not started"} ·{" "}
-                      {copy.commit.slice(0, 9)}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {copy.started && href ? (
-                      <Button asChild variant="outline" size="sm">
-                        <a href={href} target="_blank" rel="noopener noreferrer">
-                          Open <ArrowUpRight className="size-3.5" />
-                        </a>
-                      </Button>
-                    ) : (
-                      !copy.started && (
-                        <Button
-                          {...disabled}
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void act("start", { id: copy.id })}
-                        >
-                          Start
-                        </Button>
-                      )
-                    )}
-                    {copy.outdated && (
-                      <>
-                        <Button
-                          {...disabled}
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void act("update", { id: copy.id, force: false })}
-                        >
-                          Update
-                        </Button>
-                        <Button
-                          {...disabled}
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            setError(null);
-                            setConfirmation({
-                              title: "Force update",
-                              description: `Reset ${copy.name} to the published commit? Local changes and commits will be lost.`,
-                              path: "update",
-                              body: { id: copy.id, force: true },
-                            });
-                          }}
-                        >
-                          Force update…
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              </Card>
+          {(() => {
+            const bundleProjects = new Set(
+              (app.bundle?.installs ?? []).map((b) => b.project).filter((p): p is string => !!p),
             );
-          })}
-          {app.bundle?.installs.map((copy) => (
-            <Card key={copy.project ?? "global"} className="gap-4 p-5 shadow-none">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h4 className="text-sm font-semibold">
-                    {copy.project_name ?? copy.project ?? "Globally"}
-                  </h4>
-                  <p className="text-muted-foreground mt-1 text-xs">
-                    {copy.elements.length} elements · {copy.commit.slice(0, 9)}
-                  </p>
-                </div>
-                {copy.outdated && (
-                  <Button
-                    {...disabled}
-                    variant="outline"
-                    size="sm"
-                    onClick={() =>
-                      void act("bundle/update", {
-                        ...address,
-                        project: copy.project ?? null,
-                        force: [],
-                      })
-                    }
-                  >
-                    Update
-                  </Button>
-                )}
-              </div>
-              {copy.missing_secrets.length > 0 && (
-                <p className="text-destructive text-sm">
-                  Missing secrets: {copy.missing_secrets.join(", ")}
-                </p>
-              )}
-              <ul className="divide-y">
-                {copy.elements.map((element) => {
-                  const dashboard = dashboardOf(element);
-                  const dashboardHref =
-                    dashboard && dashboard.archived_at == null
-                      ? installHref(dashboard.host, source)
-                      : null;
-                  const started = dashboard ? dashboard.archived_at == null : element.started;
-                  return (
-                    <li
-                      key={elementSpec(element)}
-                      className="flex flex-wrap items-center justify-between gap-3 py-3"
-                    >
+            return app.installs
+              .filter((copy) => !copy.project || !bundleProjects.has(copy.project))
+              .map((copy) => {
+                const href = installHref(copy.host, source);
+                const missing = missingElementsFor(
+                  copy.project,
+                  new Set([`dashboards/${app.slug}`, `dashboards/${copy.id}`]),
+                );
+                return (
+                  <Card key={copy.id} className="gap-4 p-5 shadow-none">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
-                        <p className="text-sm font-medium">{element.name}</p>
+                        <h4 className="text-sm font-semibold">{copy.name}</h4>
                         <p className="text-muted-foreground mt-1 text-xs">
-                          {element.id ?? elementSpec(element)}
-                          {started === null || started === undefined
-                            ? ""
-                            : started
-                              ? " · Started"
-                              : " · Not started"}
+                          {copy.id}
+                          {copy.project
+                            ? ` · Project: ${copy.project_name ?? copy.project}`
+                            : ""} · {copy.started ? "Started" : "Not started"} ·{" "}
+                          {copy.commit.slice(0, 9)}
                         </p>
                       </div>
                       <div className="flex flex-wrap gap-2">
-                        {element.kind === "services" && !element.started && (
-                          <Button
-                            {...disabled}
-                            variant="outline"
-                            size="sm"
-                            onClick={() =>
-                              void act("start-service", {
-                                ...address,
-                                name: element.name,
-                                project: copy.project ?? null,
-                              })
-                            }
-                          >
-                            Start
+                        {copy.started && href ? (
+                          <Button asChild variant="outline" size="sm">
+                            <a href={href} target="_blank" rel="noopener noreferrer">
+                              Open <ArrowUpRight className="size-3.5" />
+                            </a>
                           </Button>
-                        )}
-                        {dashboard &&
-                          element.id &&
-                          (dashboard.archived_at == null ? (
-                            dashboardHref && (
-                              <Button asChild variant="outline" size="sm">
-                                <a
-                                  href={dashboardHref}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  aria-label={`Open ${element.name}`}
-                                >
-                                  Open <ArrowUpRight className="size-3.5" />
-                                </a>
-                              </Button>
-                            )
-                          ) : (
+                        ) : (
+                          !copy.started && (
                             <Button
                               {...disabled}
                               variant="outline"
                               size="sm"
-                              aria-label={`Start ${element.name}`}
-                              onClick={() => void act("start", { id: element.id })}
+                              onClick={() => void act("start", { id: copy.id })}
                             >
                               Start
                             </Button>
-                          ))}
+                          )
+                        )}
                         {copy.outdated && (
+                          <>
+                            <Button
+                              {...disabled}
+                              variant="outline"
+                              size="sm"
+                              onClick={() => void act("update", { id: copy.id, force: false })}
+                            >
+                              Update
+                            </Button>
+                            <Button
+                              {...disabled}
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => {
+                                setError(null);
+                                setConfirmation({
+                                  title: "Force update",
+                                  description: `Reset ${copy.name} to the published commit? Local changes and commits will be lost.`,
+                                  path: "update",
+                                  body: { id: copy.id, force: true },
+                                });
+                              }}
+                            >
+                              Force update…
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    {missing.length > 0 && (
+                      <div className="border-t pt-4">
+                        <p className="text-muted-foreground mb-2 text-xs font-medium">
+                          Not installed in {copy.project_name ?? copy.project ?? "this copy"} yet
+                        </p>
+                        <ul className="divide-y">
+                          {missing.map((el) => {
+                            const spec = elementSpec(el);
+                            return (
+                              <li
+                                key={spec}
+                                className="flex flex-wrap items-center justify-between gap-3 py-2.5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-sm font-medium">{el.name}</p>
+                                  <p className="text-muted-foreground text-xs">{el.kind}</p>
+                                </div>
+                                <Button
+                                  {...disabled}
+                                  variant="outline"
+                                  size="sm"
+                                  aria-label={`Install ${el.name} into ${copy.project_name ?? copy.project ?? "this copy"}`}
+                                  onClick={() => {
+                                    if (copy.project) {
+                                      void act("install", {
+                                        ...address,
+                                        element: spec,
+                                        name: "",
+                                        start: true,
+                                        project: copy.project,
+                                        new_project: null,
+                                      });
+                                    } else {
+                                      openInstall(spec);
+                                    }
+                                  }}
+                                >
+                                  {copy.project
+                                    ? `Add to ${copy.project_name ?? copy.project}`
+                                    : "Install"}
+                                </Button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                  </Card>
+                );
+              });
+          })()}
+          {app.bundle?.installs.map((copy) => {
+            const legacyDashboards = copy.project
+              ? app.installs.filter(
+                  (d) =>
+                    d.project === copy.project &&
+                    !copy.elements.some((e) => e.kind === "dashboards" && e.id === d.id),
+                )
+              : [];
+            const totalElements = copy.elements.length + legacyDashboards.length;
+            const missing = missingElementsFor(
+              copy.project,
+              new Set([
+                ...copy.elements.map(elementSpec),
+                ...legacyDashboards.flatMap((d) => [
+                  `dashboards/${app.slug}`,
+                  `dashboards/${d.id}`,
+                ]),
+              ]),
+            );
+            const scopeLabel = copy.project_name ?? copy.project ?? "global scope";
+            return (
+              <Card key={copy.project ?? "global"} className="gap-4 p-5 shadow-none">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-sm font-semibold">
+                      {copy.project_name ?? copy.project ?? "Globally"}
+                    </h4>
+                    <p className="text-muted-foreground mt-1 text-xs">
+                      {totalElements} {totalElements === 1 ? "element" : "elements"} ·{" "}
+                      {copy.commit.slice(0, 9)}
+                    </p>
+                  </div>
+                  {copy.outdated && (
+                    <Button
+                      {...disabled}
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        void act("bundle/update", {
+                          ...address,
+                          project: copy.project ?? null,
+                          force: [],
+                        })
+                      }
+                    >
+                      Update
+                    </Button>
+                  )}
+                </div>
+                {copy.missing_secrets.length > 0 && (
+                  <p className="text-destructive text-sm">
+                    Missing secrets: {copy.missing_secrets.join(", ")}
+                  </p>
+                )}
+                <ul className="divide-y">
+                  {legacyDashboards.map((dash) => {
+                    const href = installHref(dash.host, source);
+                    return (
+                      <li
+                        key={`legacy-${dash.id}`}
+                        className="flex flex-wrap items-center justify-between gap-3 py-3"
+                      >
+                        <div>
+                          <p className="text-sm font-medium">{dash.name}</p>
+                          <p className="text-muted-foreground mt-1 text-xs">
+                            {dash.id} · {dash.started ? "Started" : "Not started"}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {dash.started && href ? (
+                            <Button asChild variant="outline" size="sm">
+                              <a href={href} target="_blank" rel="noopener noreferrer">
+                                Open <ArrowUpRight className="size-3.5" />
+                              </a>
+                            </Button>
+                          ) : (
+                            !dash.started && (
+                              <Button
+                                {...disabled}
+                                variant="outline"
+                                size="sm"
+                                onClick={() => void act("start", { id: dash.id })}
+                              >
+                                Start
+                              </Button>
+                            )
+                          )}
+                          {dash.outdated && (
+                            <Button
+                              {...disabled}
+                              variant="outline"
+                              size="sm"
+                              onClick={() => void act("update", { id: dash.id, force: false })}
+                            >
+                              Update
+                            </Button>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                  {copy.elements.map((element) => {
+                    const dashboard = dashboardOf(element);
+                    const dashboardHref =
+                      dashboard && dashboard.archived_at == null
+                        ? installHref(dashboard.host, source)
+                        : null;
+                    const started = dashboard ? dashboard.archived_at == null : element.started;
+                    return (
+                      <li
+                        key={elementSpec(element)}
+                        className="flex flex-wrap items-center justify-between gap-3 py-3"
+                      >
+                        <div>
+                          <p className="text-sm font-medium">{element.name}</p>
+                          <p className="text-muted-foreground mt-1 text-xs">
+                            {element.id ?? elementSpec(element)}
+                            {started === null || started === undefined
+                              ? ""
+                              : started
+                                ? " · Started"
+                                : " · Not started"}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {element.kind === "services" && !element.started && (
+                            <Button
+                              {...disabled}
+                              variant="outline"
+                              size="sm"
+                              onClick={() =>
+                                void act("start-service", {
+                                  ...address,
+                                  name: element.name,
+                                  project: copy.project ?? null,
+                                })
+                              }
+                            >
+                              Start
+                            </Button>
+                          )}
+                          {dashboard &&
+                            element.id &&
+                            (dashboard.archived_at == null ? (
+                              dashboardHref && (
+                                <Button asChild variant="outline" size="sm">
+                                  <a
+                                    href={dashboardHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    aria-label={`Open ${element.name}`}
+                                  >
+                                    Open <ArrowUpRight className="size-3.5" />
+                                  </a>
+                                </Button>
+                              )
+                            ) : (
+                              <Button
+                                {...disabled}
+                                variant="outline"
+                                size="sm"
+                                aria-label={`Start ${element.name}`}
+                                onClick={() => void act("start", { id: element.id })}
+                              >
+                                Start
+                              </Button>
+                            ))}
+                          {copy.outdated && (
+                            <Button
+                              {...disabled}
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Force update ${element.name}`}
+                              onClick={() => {
+                                setError(null);
+                                setConfirmation({
+                                  title: "Force update",
+                                  description: `Overwrite local changes to ${elementSpec(element)} in ${copy.project_name ?? copy.project ?? "global scope"}?`,
+                                  path: "bundle/update",
+                                  body: {
+                                    ...address,
+                                    project: copy.project ?? null,
+                                    force: [elementSpec(element)],
+                                  },
+                                });
+                              }}
+                            >
+                              Force update…
+                            </Button>
+                          )}
                           <Button
                             {...disabled}
                             variant="ghost"
                             size="sm"
-                            aria-label={`Force update ${element.name}`}
+                            aria-label={`Uninstall ${element.name}`}
                             onClick={() => {
                               setError(null);
                               setConfirmation({
-                                title: "Force update",
-                                description: `Overwrite local changes to ${elementSpec(element)} in ${copy.project_name ?? copy.project ?? "global scope"}?`,
-                                path: "bundle/update",
+                                title: "Uninstall element",
+                                description: `Uninstall ${elementSpec(element)} from ${copy.project_name ?? copy.project ?? "global scope"}? Other elements and copies remain installed.`,
+                                path: "uninstall",
                                 body: {
                                   ...address,
                                   project: copy.project ?? null,
-                                  force: [elementSpec(element)],
+                                  element: elementSpec(element),
                                 },
                               });
                             }}
                           >
-                            Force update…
+                            Uninstall…
                           </Button>
-                        )}
-                        <Button
-                          {...disabled}
-                          variant="ghost"
-                          size="sm"
-                          aria-label={`Uninstall ${element.name}`}
-                          onClick={() => {
-                            setError(null);
-                            setConfirmation({
-                              title: "Uninstall element",
-                              description: `Uninstall ${elementSpec(element)} from ${copy.project_name ?? copy.project ?? "global scope"}? Other elements and copies remain installed.`,
-                              path: "uninstall",
-                              body: {
-                                ...address,
-                                project: copy.project ?? null,
-                                element: elementSpec(element),
-                              },
-                            });
-                          }}
-                        >
-                          Uninstall…
-                        </Button>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </Card>
-          ))}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {missing.length > 0 && (
+                  <div className="border-t pt-4">
+                    <p className="text-muted-foreground mb-2 text-xs font-medium">
+                      Not installed in {scopeLabel} yet
+                    </p>
+                    <ul className="divide-y">
+                      {missing.map((el) => {
+                        const spec = elementSpec(el);
+                        return (
+                          <li
+                            key={spec}
+                            className="flex flex-wrap items-center justify-between gap-3 py-2.5"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-medium">{el.name}</p>
+                              <p className="text-muted-foreground text-xs">{el.kind}</p>
+                            </div>
+                            <Button
+                              {...disabled}
+                              variant="outline"
+                              size="sm"
+                              aria-label={`Add ${el.name} to ${scopeLabel}`}
+                              onClick={() =>
+                                void act("install", {
+                                  ...address,
+                                  element: spec,
+                                  name: "",
+                                  start: true,
+                                  project: copy.project ?? null,
+                                  new_project: null,
+                                })
+                              }
+                            >
+                              Add to {scopeLabel}
+                            </Button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+              </Card>
+            );
+          })}
         </section>
       )}
       {app.readme && (
@@ -739,6 +942,7 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
             machine={machine}
             legacy={legacy}
             element={install.element}
+            defaultProject={install.project}
             busy={busy}
             error={error}
             projects={projects}
