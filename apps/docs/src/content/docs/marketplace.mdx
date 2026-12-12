@@ -95,11 +95,13 @@ adi-mono marketplace update adi/crm-suite --project sales-crm
 adi-mono marketplace update adi/crm-suite --project sales-crm --force-element agents/sales-bot
 ```
 
-Update is a **fast-forward**, applied per element. An element you haven't touched moves onto the
-new pin. An element whose live copy no longer matches what was last installed — you edited it —
-is left alone and reported, not overwritten; `--force-element <kind>/<name>` overwrites that one
-element anyway, losing your edit. Your own commits on top of an install are never walked over
-without you saying so.
+Update **commits any uncommitted local changes and fast-forwards or rebases them onto the new
+pin**, applied per element. An element you haven't touched moves straight onto the new pin; an edit
+that doesn't overlap what the publisher changed survives the update. If the rebase conflicts, it is
+aborted and the temporary commit is undone so your working tree is left as it was, and the conflict
+is reported (you can ask the ADI agent to carry your changes over). `--force-element <kind>/<name>`
+resets and overwrites that one element anyway, discarding your edit. Your own work on top of an
+install is never silently walked over without you saying so.
 
 ## Uninstall
 
@@ -177,9 +179,17 @@ Add an entry to your manifest and host it anywhere over HTTPS:
 `repo` and `commit` are the two fields that matter: `commit` is a full 40-hex hash, checked with
 `git rev-parse HEAD` after you've pushed. `elements` is an optional preview — what a listing shows
 before anyone's cloned anything — and it's advisory, not binding: what actually installs is read
-off the pinned commit's own tree. Shipping a new version is one line, changing `commit` (and
-`version`, for readers); nothing on anyone else's machine moves until they run `update`
+off the pinned commit's own tree. Nothing on anyone else's machine moves until they run `update`
 themselves.
+
+When shipping a new version, update:
+
+1. `commit` (the new 40-character hash) and `version`.
+2. `released` (`YYYY-MM-DD`) — this updates the page's publication date, `dateModified`, and
+   `sitemap.xml` `<lastmod>`.
+3. `changelog` — prepend an entry for the new release.
+4. Any commit-pinned `icon` or `gallery` URLs whose files changed (and make sure they are
+   `https://` URLs, not `data:` URIs).
 
 ### What a listing shows
 
@@ -190,21 +200,22 @@ so the second group costs a machine nothing.
 
 | field | what it is |
 | --- | --- |
-| `summary` | The description in one line, for a listing row. |
+| `description` | Full one-to-two sentence description shown on the item's own page and used as its meta description (aim for ~120–155 characters so search results don't truncate it). |
+| `summary` | Short one-line form of `description` for a listing card. Optional — left out, the card clips `description` to one line. |
 | `icon` | The bundle's mark. |
-| `keywords` | A word or two each, most important first. A keyword two bundles share becomes a tag page in the Store. |
+| `keywords` | A word or two each, **broad category first** (for example `game`, `automation`, `developer`), then specific terms. The first keyword drives the Store breadcrumb and category; any keyword two bundles share becomes a `/store/tag/<keyword>/` page. |
 | `readme` | The long form, in Markdown. |
-| `gallery` | Pictures and clips: `{ "url", "caption", "alt", "kind", "poster" }`, in the order shown. |
+| `gallery` | Pictures and clips: `{ "url", "caption", "alt", "kind", "poster" }`, in the order shown. `url` is required; `kind` is `"image"` or `"video"` (inferred from the file extension if omitted); `alt` describes the picture for image search and screen readers; `poster` is the still image for a video clip. |
 | `version` | The label a person recognizes a release by. |
 
 | Store-only field | what it is |
 | --- | --- |
-| `tagline` | What it is, as a short noun phrase — "Falling-blocks puzzle game". It goes in the page's title. |
+| `tagline` | What it is, as a short noun phrase (~3–6 words) — "Falling-blocks puzzle game". It goes in the page's `<title>`. |
 | `features` | What it does: a list of plain one-line sentences. |
 | `usage` | How it's used once running, in Markdown — the controls, a prompt to try. |
-| `requirements` | What it needs beyond ADI, one line each: a key, a model, a port. |
+| `requirements` | What it needs beyond ADI, one line each: a key, a model, a port (or an OS restriction if it doesn't run on all of macOS, Linux and Windows). |
 | `faq` | A list of `{ "q", "a" }`. Printed ahead of the Store's own answers about price, accounts and updates. |
-| `license` | The bundle's own licence, as you name it: `MIT`. |
+| `license` | The bundle's own licence, preferably as an SPDX identifier: `MIT`, `Apache-2.0`, `GPL-3.0`. |
 | `publisher` | `{ "name", "url" }`. Left out, the Store names the repository's owner. |
 | `released` | The day this version was published, `YYYY-MM-DD`. |
 | `changelog` | Releases, newest first: `{ "version", "date", "notes": [...] }`. |
@@ -212,17 +223,21 @@ so the second group costs a machine nothing.
 A block with nothing to say is left off the page, so publish the fields you have words for and
 skip the rest.
 
-**Pictures are `https://` URLs.** The installer still accepts an icon or a gallery picture carried
-inline as a `data:` URI, but the Store refuses one on any version published after 2026-12-12: a
-`data:` URI can't be a share image and is in no image index. Commit the files to the bundle's
-repository and point at them through the commit you pin, so the picture and the code it shows
-can never disagree:
+**Pictures are `https://` URLs — and use a raster image for `gallery`.** The installer still
+accepts an icon or a gallery picture carried inline as a `data:` URI, but the Store refuses one on
+any version published after 2026-12-12: a `data:` URI can't be a share image and is in no image
+index. Commit the files to the bundle's repository and point at them through the commit you pin, so
+the picture and the code it shows can never disagree:
 
 ```text
 https://raw.githubusercontent.com/you/crm-suite/9f2c1d4e5a6b7c8d9e0f1a2b3c4d5e6f70819a2b/assets/icon.svg
+https://raw.githubusercontent.com/you/crm-suite/9f2c1d4e5a6b7c8d9e0f1a2b3c4d5e6f70819a2b/assets/screenshot-1.png
 ```
 
-Entries published before that date stay listed as they are until their next release.
+An `.svg` is fine for `icon`, but social cards (`og:image`) and most link previews ignore SVG — so
+publish at least one raster screenshot (`.png`, `.webp` or `.jpg`, ideally 16:9 or `1200×630`) as
+the first `gallery` item, with a descriptive `alt`. Entries published before 2026-12-12 stay listed
+as they are until their next release.
 
 See [[Building a marketplace bundle]] to package two agents and a dashboard, publish the bundle,
 and update two installs independently.
