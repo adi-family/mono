@@ -181,5 +181,48 @@ off the pinned commit's own tree. Shipping a new version is one line, changing `
 `version`, for readers); nothing on anyone else's machine moves until they run `update`
 themselves.
 
+### What a listing shows
+
+Everything else in an entry is display text, and every field of it is optional. The first group is
+read by the control panel and by the [ADI Store](https://withadi.dev/store/); the second only by
+the Store, which builds an item's public page from it. The installer ignores what it doesn't know,
+so the second group costs a machine nothing.
+
+| field | what it is |
+| --- | --- |
+| `summary` | The description in one line, for a listing row. |
+| `icon` | The bundle's mark. |
+| `keywords` | A word or two each, most important first. A keyword two bundles share becomes a tag page in the Store. |
+| `readme` | The long form, in Markdown. |
+| `gallery` | Pictures and clips: `{ "url", "caption", "alt", "kind", "poster" }`, in the order shown. |
+| `version` | The label a person recognizes a release by. |
+
+| Store-only field | what it is |
+| --- | --- |
+| `tagline` | What it is, as a short noun phrase — "Falling-blocks puzzle game". It goes in the page's title. |
+| `features` | What it does: a list of plain one-line sentences. |
+| `usage` | How it's used once running, in Markdown — the controls, a prompt to try. |
+| `requirements` | What it needs beyond ADI, one line each: a key, a model, a port. |
+| `faq` | A list of `{ "q", "a" }`. Printed ahead of the Store's own answers about price, accounts and updates. |
+| `license` | The bundle's own licence, as you name it: `MIT`. |
+| `publisher` | `{ "name", "url" }`. Left out, the Store names the repository's owner. |
+| `released` | The day this version was published, `YYYY-MM-DD`. |
+| `changelog` | Releases, newest first: `{ "version", "date", "notes": [...] }`. |
+
+A block with nothing to say is left off the page, so publish the fields you have words for and
+skip the rest.
+
+**Pictures are `https://` URLs.** The installer still accepts an icon or a gallery picture carried
+inline as a `data:` URI, but the Store refuses one on any version published after 2026-12-12: a
+`data:` URI can't be a share image and is in no image index. Commit the files to the bundle's
+repository and point at them through the commit you pin, so the picture and the code it shows
+can never disagree:
+
+```text
+https://raw.githubusercontent.com/you/crm-suite/9f2c1d4e5a6b7c8d9e0f1a2b3c4d5e6f70819a2b/assets/icon.svg
+```
+
+Entries published before that date stay listed as they are until their next release.
+
 See [[Building a marketplace bundle]] to package two agents and a dashboard, publish the bundle,
 and update two installs independently.
