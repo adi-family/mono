@@ -144,7 +144,7 @@ const llmFormSpec = {
   fields: [
     { name: "settings", label: "Settings file", type: "text", placeholder: "~/.claude/settings.json", backend_ids: ["harness:claude-sdk", "process:antigravity"], mono: true, wide: true, owner: "credential" },
     { name: "provider", label: "Provider", type: "select", backend_ids: ["harness:adi"], options: [{ value: "", label: "— pick a provider —" }, { value: "anthropic", label: "Anthropic" }, { value: "openai", label: "OpenAI" }, { value: "gemini", label: "Gemini" }, { value: "openrouter", label: "OpenRouter" }, { value: "monshoot", label: "Moonshoot" }, { value: "zai", label: "Z.ai" }, { value: "ollama", label: "Ollama" }, { value: "llama-cpp", label: "llama.cpp" }, { value: "uzu", label: "Mirai Labs" }, { value: "openai-compatible", label: "OpenAI compatible" }], owner: "credential" },
-    { name: "api_key_env", label: "API key env", type: "text", placeholder: "OPENAI_API_KEY", backend_ids: ["harness:adi"], mono: true, owner: "credential" },
+    { name: "api_key_env", label: "API key env", type: "text", placeholder: "OPENAI_API_KEY", backend_ids: ["harness:adi", "harness:claude-sdk"], mono: true, owner: "credential" },
     { name: "base_url", label: "Base URL", type: "text", placeholder: "provider endpoint override", backend_ids: ["harness:adi"], mono: true, wide: true, owner: "credential" },
     { name: "effort", label: "Effort", type: "select", backend_ids: ["harness:claude-sdk"], providers: ["anthropic"], options: [{ value: "", label: "— default —" }, { value: "low", label: "low" }, { value: "high", label: "high" }], owner: "dial" },
     { name: "max_tokens", label: "Max output tokens", type: "number", backend_ids: ["harness:adi"], numeric: true, owner: "dial" },
@@ -494,7 +494,7 @@ try {
     const old = await evaluate(`(() => {const a=${q('[data-slot="settings-old-ui"]')};return {tag:a.tagName,href:a.href,text:a.textContent.trim()};})()`);
     assert.deepEqual([old.tag, old.text], ["A", "Old UI settings"]);
     assert.equal(new URL(old.href).pathname, "/extended/settings", "the old settings stay one click away");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Secrets", null, "/settings/secrets"], ["LLM backends", null, "/settings/llm-backends"], ["Installed software", null, "/settings/software"], ["Preferences", null, "/settings/preferences"]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Agents", null, "/settings/agents"], ["Secrets", null, "/settings/secrets"], ["LLM backends", null, "/settings/llm-backends"], ["Installed software", null, "/settings/software"], ["Preferences", null, "/settings/preferences"], ["Home desktop", null, "/settings/home"], ["Control panel", null, "/settings/control-panel"]]);
     assert.deepEqual(await rowNames(), ["deploy-hook", "rewards-watch", "task-events"]);
     assert.equal((await text('[data-slot="triggers-count"]')).trim(), "3 triggers · 1 running");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-status"]'),badge=>[badge.dataset.status,badge.textContent])`), [["listening", "Listening"], ["running", "Running"], ["disabled", "Disabled"]]);
@@ -832,7 +832,7 @@ try {
   await check("Secrets lists names, scopes and sign-ins, and never a value", async () => {
     await navigate("/settings/secrets", secretRow("OPENAI_API_KEY"));
     assert.equal(await evaluate("document.title"), "Secrets — Settings — ADI");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Secrets", "page"], ["LLM backends", null], ["Installed software", null], ["Preferences", null]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Agents", null], ["Secrets", "page"], ["LLM backends", null], ["Installed software", null], ["Preferences", null], ["Home desktop", null], ["Control panel", null]]);
     // Global first, then project by project, each by name.
     assert.deepEqual(await secretRows(), ["global/API_KEY", "global/GMAIL_TOKEN", "global/OPENAI_API_KEY", "project-one/DEPLOY_KEY", "project-two/API_KEY"]);
     assert.equal((await text('[data-slot="secrets-count"]')).trim(), "5 secrets");
@@ -1193,13 +1193,57 @@ try {
     assert.equal(lastMutation().body.limit_rules.length, 3);
   });
 
+  await check("API key secret field lets users pick an existing secret or enter a custom secret name", async () => {
+    await navigate("/settings/llm-backends?new=1", '[data-slot="llm-backend-presets"]');
+    await click('[data-slot="llm-backend-presets"] [data-preset="anthropic-api"]');
+    const trigger = '[data-slot="llm-secret-trigger"]';
+    const dialog = '[data-slot="llm-secret-dialog"]';
+    const search = '[data-slot="llm-secret-search"]';
+    await until(() => evaluate(`!!${q(trigger)}`), "secret modal trigger renders");
+    assert.equal((await text(trigger))?.trim(), "ANTHROPIC_API_KEY");
+    assert.match(await text('[data-slot="llm-secret-status"]'), /ANTHROPIC_API_KEY not in Secrets yet/);
+    assert.match(
+      await text('[data-slot="llm-secret-helper"]'),
+      /Paste the key here to store it encrypted as ANTHROPIC_API_KEY in Global Secrets\./,
+    );
+    assert.doesNotMatch(await text('[data-slot="llm-secret-helper"]'), /written into the backend file|console\.anthropic\.com/);
+
+    // Open the searchable secret modal and pick an existing Global Secret.
+    await click(trigger);
+    await until(() => evaluate(`${q(dialog)}?.open === true`), "secret picker modal opens");
+    await value(search, "openai");
+    await until(() => evaluate(`!!${q('[data-secret-option="OPENAI_API_KEY"]')}`), "search filters to OPENAI_API_KEY");
+    await click('[data-secret-option="OPENAI_API_KEY"]');
+    await until(async () => /OPENAI_API_KEY stored in Secrets/.test(await text('[data-slot="llm-secret-status"]') ?? ""), "selecting an existing secret marks it stored");
+    assert.equal(await evaluate(`!!${q(llmField("inlineApiKey"))}`), false, "inline key input hides once a stored secret is selected");
+
+    // Open the modal again, type a custom secret name, pick it, and store it inline.
+    await click(trigger);
+    await until(() => evaluate(`${q(dialog)}?.open === true`), "secret picker modal reopens");
+    await value(search, "ANTHROPIC_WORK_KEY");
+    await until(() => evaluate(`!!${q('[data-slot="llm-secret-use-custom"]')}`), "custom secret name option appears");
+    await click('[data-slot="llm-secret-use-custom"]');
+    await until(async () => /ANTHROPIC_WORK_KEY not in Secrets yet/.test(await text('[data-slot="llm-secret-status"]') ?? ""), "status tracks the custom secret name");
+    assert.equal((await text(trigger))?.trim(), "ANTHROPIC_WORK_KEY");
+    await value(llmField("inlineApiKey"), "sk-ant-work-123");
+    await click('[data-slot="llm-save-secret-now"]');
+    await until(async () => /ANTHROPIC_WORK_KEY stored in Secrets/.test(await text('[data-slot="llm-secret-status"]') ?? ""), "custom secret saves inline and flips to stored");
+  });
+
   await check("Claude Code SDK, Codex, and Antigravity offer Installed Software select with collapsed Advanced settings", async () => {
     await navigate("/settings/llm-backends?new=1", '[data-slot="llm-backend-presets"]');
 
-    // Claude Code SDK: easy setup shows Installed Software select, live SDK model select (default opus), and collapsed Advanced settings.
+    // Claude Code SDK: easy setup shows OAuth token env selector (Automatic by default) above Installed Software select, live SDK model select (default opus), and collapsed Advanced settings.
     await click('[data-slot="llm-backend-presets"] [data-preset="claude-sdk"]');
     await until(() => evaluate(`!!${q(llmField("software"))}`), "Claude Code CLI select renders");
     await until(async () => /From SDK · 5 models/.test(await text('[data-slot="llm-models-source"]') ?? ""), "live Claude SDK models load");
+    assert.equal(await text('[data-slot="llm-secret-status"]'), "Automatic", "Claude Code SDK OAuth token defaults to Automatic");
+    assert.equal((await text('[data-slot="llm-secret-trigger"]'))?.trim(), "Automatic");
+    assert.equal(
+      await evaluate(`!!(${q('[data-slot="llm-secret-helper"]')}.compareDocumentPosition(${q(llmField("software"))}) & Node.DOCUMENT_POSITION_FOLLOWING)`),
+      true,
+      "OAuth token env selector appears above Claude Code CLI",
+    );
     assert.equal(await evaluate(`${q(llmField("id"))}.value`), "claude-sdk");
     assert.equal(await evaluate(`${q(llmField("model"))}.value`), "opus", "Claude Code SDK defaults to opus");
     const claudeModelOpts = await evaluate(`Array.from(${q(llmField("model"))}.options, o => o.value)`);
@@ -1229,9 +1273,13 @@ try {
     await until(async () => /Add path manually/.test(await text('[data-slot="llm-software-manage"]') ?? ""), "missing Antigravity offers Add path manually");
     assert.equal(await evaluate(`${q('[data-slot="llm-software-manage"]')}.getAttribute('href')`), "/settings/software?new=1&category=antigravity");
 
-    // Back to Claude Code SDK, pick mythos + custom software, open Advanced settings, and save.
+    // Back to Claude Code SDK, pick OAuth token env + mythos + custom software, open Advanced settings, and save.
     await click('[data-slot="llm-backend-presets"] [data-preset="claude-sdk"]');
     await until(async () => /From SDK · 5 models/.test(await text('[data-slot="llm-models-source"]') ?? ""), "Claude SDK models ready");
+    await click('[data-slot="llm-secret-trigger"]');
+    await until(() => evaluate(`!!${q('[data-slot="llm-secret-dialog"]')}`), "OAuth token modal opens");
+    await click('[data-slot="llm-secret-dialog"] [data-secret-option="CLAUDE_CODE_OAUTH_TOKEN"]');
+    await until(async () => /CLAUDE_CODE_OAUTH_TOKEN/.test(await text('[data-slot="llm-secret-status"]') ?? ""), "selected OAuth token env updates status");
     await value(llmField("software"), "manual:claude-code:work");
     await value(llmField("model"), "mythos");
     await click('[data-slot="llm-advanced-section"] > button');
@@ -1245,6 +1293,7 @@ try {
     assert.equal(lastMutation().body.runtime, "harness:claude-sdk");
     assert.equal(lastMutation().body.model, "mythos");
     assert.equal(lastMutation().body.software, "manual:claude-code:work");
+    assert.equal(lastMutation().body.api_key_env, "CLAUDE_CODE_OAUTH_TOKEN");
   });
 
   await check("Fallback groups live in their own list, have a dedicated form, and delete cleanly", async () => {

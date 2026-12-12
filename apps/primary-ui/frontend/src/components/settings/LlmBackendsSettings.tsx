@@ -329,7 +329,12 @@ function LlmBackendRow({ backend, actions }: { backend: LlmBackend; actions: Llm
             {label}
           </Link>
           {hasSeparateLabel && (
-            <code className="text-muted-foreground font-mono text-xs">{backend.id}</code>
+            <Link
+              to={llmBackendHref(backend.id)}
+              className="text-muted-foreground hover:text-foreground focus-visible:ring-ring rounded-sm font-mono text-xs underline-offset-4 outline-none hover:underline focus-visible:ring-2"
+            >
+              {backend.id}
+            </Link>
           )}
           <StatusBadge backend={backend} />
         </div>
@@ -401,13 +406,32 @@ function FallbackGroupRow({ group }: { group: LlmBackend }) {
             {label}
           </Link>
           {hasSeparateLabel && (
-            <code className="text-muted-foreground font-mono text-xs">{group.id}</code>
+            <Link
+              to={llmBackendHref(group.id)}
+              className="text-muted-foreground hover:text-foreground focus-visible:ring-ring rounded-sm font-mono text-xs underline-offset-4 outline-none hover:underline focus-visible:ring-2"
+            >
+              {group.id}
+            </Link>
           )}
           <StatusBadge backend={group} />
         </div>
 
         <p className="text-muted-foreground mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-          <span className="font-mono">{members.length ? members.join(" → ") : "No members"}</span>
+          <span className="font-mono">
+            {members.length
+              ? members.map((memberId, index) => (
+                  <span key={`${memberId}-${index}`}>
+                    {index > 0 ? " → " : ""}
+                    <Link
+                      to={llmBackendHref(memberId)}
+                      className="hover:text-foreground focus-visible:ring-ring rounded-sm underline-offset-4 outline-none hover:underline focus-visible:ring-2"
+                    >
+                      {memberId}
+                    </Link>
+                  </span>
+                ))
+              : "No members"}
+          </span>
           <UsedByMeta usedBy={usedBy} />
         </p>
       </div>

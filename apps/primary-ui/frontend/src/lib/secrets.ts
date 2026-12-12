@@ -308,3 +308,63 @@ export function oauthSecretBody(
     scope: token.scope,
   };
 }
+
+export const CUSTOM_SECRET_SENTINEL = "__custom__";
+
+function shortSecretDescription(description?: string | null): string | null {
+  const trimmed = description?.trim();
+  if (!trimmed) return null;
+  return trimmed.length > 48 ? `${trimmed.slice(0, 47).trimEnd()}…` : trimmed;
+}
+
+/**
+ * Build `<Select>` options for choosing a Global Secret (with an optional suggested/default name
+ * and a `Custom secret name…` option for entering any custom environment variable name).
+ */
+export function secretSelectOptions(
+  secrets: readonly Secret[],
+  currentName: string,
+  suggestedName?: string,
+): {
+  options: { value: string; label: string }[];
+  storedNames: Set<string>;
+  knownNames: Set<string>;
+  isStored: boolean;
+  isCustom: boolean;
+} {
+  const globalSecrets = [...secrets]
+    .filter((item) => !item.project)
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const storedNames = new Set(globalSecrets.map((item) => item.name));
+  const knownNames = new Set(storedNames);
+  const suggested = suggestedName?.trim() || "";
+  if (suggested) knownNames.add(suggested);
+
+  const options: { value: string; label: string }[] = [{ value: "", label: "— Select a secret —" }];
+
+  if (suggested) {
+    options.push({
+      value: suggested,
+      label: storedNames.has(suggested)
+        ? `${suggested} · Default`
+        : `${suggested} · Default (not in Secrets yet)`,
+    });
+  }
+
+  for (const item of globalSecrets) {
+    if (item.name === suggested) continue;
+    const desc = shortSecretDescription(item.description);
+    options.push({
+      value: item.name,
+      label: desc ? `${item.name} — ${desc}` : item.name,
+    });
+  }
+
+  options.push({ value: CUSTOM_SECRET_SENTINEL, label: "Custom secret name…" });
+
+  const trimmed = currentName.trim();
+  const isStored = !!trimmed && storedNames.has(trimmed);
+  const isCustom = !!trimmed && !knownNames.has(trimmed);
+  return { options, storedNames, knownNames, isStored, isCustom };
+}

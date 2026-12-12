@@ -5,10 +5,7 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
-  Eye,
-  EyeOff,
   FlaskConical,
-  KeyRound,
   LoaderCircle,
   Plus,
   RefreshCw,
@@ -24,6 +21,7 @@ import { Badge, Button, Field, Input, Select, Switch, Textarea, cn } from "@desi
 
 import {
   ADI_HARNESS,
+  CLAUDE_SDK_HARNESS,
   BACKEND_SETUP_PRESETS,
   CONTEXT_PRESETS,
   CREDENTIAL_FIELDS,
@@ -63,6 +61,7 @@ import {
   type TestResult,
 } from "../../lib/llm-backends";
 import { loadSecrets, secretNameProblem, secretsKey, type SecretsState } from "../../lib/secrets";
+import { SecretSelectField } from "./SecretSelectField";
 import { settingsRequest } from "../../lib/settings-api";
 import {
   SOFTWARE_STALE_TIME_MS,
@@ -323,7 +322,6 @@ export function LlmBackendEditor({
   const [forceCustomModel, setForceCustomModel] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [activePreset, setActivePreset] = useState<string | null>(null);
-  const [showKey, setShowKey] = useState(false);
   const [savingSecret, setSavingSecret] = useState(false);
   const [secretFeedback, setSecretFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(
     null,
@@ -384,27 +382,24 @@ export function LlmBackendEditor({
     staleTime: SOFTWARE_STALE_TIME_MS,
     retry: false,
   });
-  const globalSecrets = (secretsQuery.data?.secrets ?? []).filter((item) => !item.project);
-  const apiKeyEnv = draft.apiKeyEnv.trim();
-  const hasStoredSecret = !!apiKeyEnv && globalSecrets.some((item) => item.name === apiKeyEnv);
-  const keyLikeSecrets = globalSecrets
-    .filter((item) => /(?:KEY|TOKEN|SECRET)$/i.test(item.name))
-    .map((item) => item.name)
-    .slice(0, 6);
-
   const runtime = draft.runtime.trim();
   const provider = draft.provider.trim();
+  const providerDefaults = provider ? PROVIDER_KEY_DEFAULTS[provider] : undefined;
+  const showSecretSelect = runtime === ADI_HARNESS && !providerDefaults?.keyless;
+  const showClaudeOauthSelect = runtime === CLAUDE_SDK_HARNESS;
   const softwareCategory = softwareCategoryForRuntime(runtime);
   const softwareChoices = softwareCategory
     ? softwareInstallChoices(softwareQuery.data, softwareCategory.slug, draft.software)
     : null;
 
   // Query the installed SDK/CLI (Claude Code, Codex, Antigravity) for live available models.
+  const modelsApiKeyEnv = showClaudeOauthSelect ? draft.apiKeyEnv.trim() : "";
   const modelsQueryKey = llmBackendModelsKey(
     source,
     runtime,
     draft.software.trim(),
     draft.settings.trim(),
+    modelsApiKeyEnv,
   );
   const modelsQuery = useQuery({
     queryKey: modelsQueryKey,
@@ -412,6 +407,7 @@ export function LlmBackendEditor({
       runtime,
       software: draft.software.trim(),
       settings: draft.settings.trim(),
+      apiKeyEnv: modelsApiKeyEnv,
     }),
     enabled: !!softwareCategory,
     staleTime: 60_000,
@@ -444,9 +440,9 @@ export function LlmBackendEditor({
     (draft.extraDials.trim() ? 1 : 0);
 
   // Split login fields into what is essential up front vs what belongs in Advanced settings:
-  // - On `harness:adi`, `provider` (and `base_url` for local Ollama) stay up front; `api_key_env`
-  //   and endpoint `base_url` overrides live in Advanced (the API key helper card still surfaces
-  //   the active `api_key_env` right below Provider).
+  // - On `harness:adi`, `provider` (and `base_url` for local Ollama) stay up front, and
+  //   `api_key_env` is handled directly up front by `SecretSelectField` (unless keyless);
+  //   endpoint `base_url` overrides live in Advanced.
   // - On CLI runtimes (Claude Code SDK, Antigravity, Codex, Claude CLI), the Installed Software
   //   select + Model stay up front; `settings` file override lives cleanly in Advanced settings.
   const primaryCredentialFields = credentialFields.filter(
@@ -455,7 +451,9 @@ export function LlmBackendEditor({
       (field.name === "base_url" && Boolean(PROVIDER_KEY_DEFAULTS[provider]?.primaryBaseUrl)),
   );
   const advancedCredentialFields = credentialFields.filter(
-    (field) => !primaryCredentialFields.some((primary) => primary.name === field.name),
+    (field) =>
+      !primaryCredentialFields.some((primary) => primary.name === field.name) &&
+      !((showSecretSelect || showClaudeOauthSelect) && field.name === "api_key_env"),
   );
 
   const parsedContext = Number.parseInt(draft.contextTokens.trim(), 10);
@@ -483,7 +481,9 @@ export function LlmBackendEditor({
   const advancedSummary = advancedSummaryParts.join(" · ");
 
   const unreadCredentials = CREDENTIAL_FIELDS.filter(
-    (name) => !credentialFields.some((field) => field.name === name),
+    (name) =>
+      !credentialFields.some((field) => field.name === name) &&
+      !(showClaudeOauthSelect && name === "api_key_env"),
   ).filter((name) => {
     const value =
       name === "settings"
@@ -514,7 +514,6 @@ export function LlmBackendEditor({
     !backend || !!draft.inlineApiKey || JSON.stringify(currentBody) !== JSON.stringify(initialBody);
 
   const selectedPreset = BACKEND_SETUP_PRESETS.find((item) => item.id === activePreset);
-  const providerDefaults = provider ? PROVIDER_KEY_DEFAULTS[provider] : undefined;
 
   function pickPreset(preset: BackendSetupPreset) {
     const next = applyBackendPreset(getValues(), preset, existingIds, autoIdentity);
@@ -549,6 +548,7 @@ export function LlmBackendEditor({
         runtime,
         software: getValues("software").trim(),
         settings: getValues("settings").trim(),
+        apiKeyEnv: showClaudeOauthSelect ? getValues("apiKeyEnv").trim() : "",
         refresh: true,
       })({ signal: controller.signal });
       queryClient.setQueryData(modelsQueryKey, fresh);
@@ -611,7 +611,10 @@ export function LlmBackendEditor({
       return;
     }
     if (!keyValue) {
-      setSecretFeedback({ tone: "err", text: "Paste the API key first." });
+      setSecretFeedback({
+        tone: "err",
+        text: showClaudeOauthSelect ? "Paste the OAuth token first." : "Paste the API key first.",
+      });
       return;
     }
     setSavingSecret(true);
@@ -621,10 +624,13 @@ export function LlmBackendEditor({
         name: envName,
         project: null,
         value: keyValue,
-        description: `API key for ${getValues("label").trim() || getValues("id").trim() || "LLM backend"}`,
+        description: `${showClaudeOauthSelect ? "OAuth token" : "API key"} for ${getValues("label").trim() || getValues("id").trim() || "LLM backend"}`,
       });
       await queryClient.cancelQueries({ queryKey: secretsKey(source) });
       queryClient.setQueryData(secretsKey(source), fresh);
+      if (showClaudeOauthSelect) {
+        void queryClient.invalidateQueries({ queryKey: modelsQueryKey });
+      }
       setValue("inlineApiKey", "");
       setSecretFeedback({
         tone: "ok",
@@ -812,6 +818,31 @@ export function LlmBackendEditor({
                 />
               )}
             </Field>
+          )}
+
+          {/* OAuth token env selector for Claude Code SDK (Automatic by default) */}
+          {showClaudeOauthSelect && (
+            <SecretSelectField
+              className="sm:col-span-2"
+              label="OAuth token env"
+              fieldName="apiKeyEnv"
+              inlineFieldName="inlineApiKey"
+              slotPrefix="llm-secret"
+              saveButtonSlot="llm-save-secret-now"
+              secrets={secretsQuery.data?.secrets ?? []}
+              value={draft.apiKeyEnv}
+              onChange={(next) => handleCredentialChange("api_key_env", next)}
+              suggestedName="CLAUDE_CODE_OAUTH_TOKEN"
+              emptyOptionLabel="Automatic"
+              emptyOptionDescription="Use your local Claude Code login or global CLAUDE_CODE_OAUTH_TOKEN secret."
+              valueLabel="OAuth token"
+              inlineValue={draft.inlineApiKey}
+              onInlineValueChange={(next) => setValue("inlineApiKey", next, { shouldDirty: true })}
+              valuePlaceholder="sk-ant-oat01-…"
+              onSaveInlineSecret={saveInlineSecretNow}
+              savingSecret={savingSecret}
+              feedback={secretFeedback}
+            />
           )}
 
           {/* Installed CLI installation picker for Claude Code SDK / Claude CLI / Codex / Antigravity */}
@@ -1022,140 +1053,41 @@ export function LlmBackendEditor({
             ))}
         </div>
 
-        {/* Inline Secrets status & quick API key storage for API-key runtimes */}
-        {runtime === ADI_HARNESS && !providerDefaults?.keyless && (
-          <div
-            data-slot="llm-secret-helper"
-            className="bg-muted/30 space-y-3 rounded-lg border px-4 py-3.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2 text-sm">
-                <KeyRound className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
-                <span className="font-medium">API key secret</span>
-                {apiKeyEnv ? (
-                  hasStoredSecret ? (
-                    <Badge variant="success" data-slot="llm-secret-status">
-                      {apiKeyEnv} stored in Secrets
-                    </Badge>
-                  ) : (
-                    <Badge variant="warning" data-slot="llm-secret-status">
-                      {apiKeyEnv} not in Secrets yet
-                    </Badge>
-                  )
-                ) : (
-                  <span className="text-muted-foreground text-xs">
-                    Pick a provider above, or set a custom API key variable in Advanced settings.
-                  </span>
-                )}
-              </div>
-              <Link
-                to="/settings/secrets"
-                className="text-muted-foreground hover:text-foreground text-xs underline underline-offset-4"
-              >
-                Manage Secrets
-              </Link>
-            </div>
-
-            {!apiKeyEnv && keyLikeSecrets.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-muted-foreground text-xs">Existing keys:</span>
-                {keyLikeSecrets.map((name) => (
-                  <button
-                    key={name}
-                    type="button"
-                    className="bg-background hover:bg-accent rounded-md border px-2 py-0.5 font-mono text-xs transition-colors"
-                    onClick={() => handleCredentialChange("api_key_env", name)}
-                  >
-                    {name}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {apiKeyEnv && !hasStoredSecret && (
-              <div className="space-y-2">
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  Paste the key here to store it encrypted as{" "}
-                  <code className="font-mono">{apiKeyEnv}</code> in Global Secrets (it is never
-                  written into the backend file).
-                  {providerDefaults?.hint ? ` ${providerDefaults.hint}` : ""}
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="min-w-52 flex-1">
-                    <Input
-                      mono
-                      type={showKey ? "text" : "password"}
-                      aria-label={`API key value for ${apiKeyEnv}`}
-                      autoComplete="off"
-                      spellCheck={false}
-                      data-1p-ignore=""
-                      data-lpignore="true"
-                      placeholder={providerDefaults?.placeholder || "Paste API key…"}
-                      {...register("inlineApiKey")}
-                    />
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    aria-label={showKey ? "Hide API key" : "Show API key"}
-                    aria-pressed={showKey}
-                    onClick={() => setShowKey((current) => !current)}
-                  >
-                    {showKey ? (
-                      <EyeOff className="size-4" aria-hidden="true" />
-                    ) : (
-                      <Eye className="size-4" aria-hidden="true" />
-                    )}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    data-slot="llm-save-secret-now"
-                    disabled={savingSecret || !draft.inlineApiKey}
-                    disabledReason={
-                      savingSecret ? "Storing secret…" : "Paste an API key to store it in Secrets."
-                    }
-                    onClick={() => void saveInlineSecretNow()}
-                  >
-                    {savingSecret && (
-                      <LoaderCircle
-                        className="size-3.5 motion-safe:animate-spin"
-                        aria-hidden="true"
-                      />
-                    )}
-                    Save to Secrets
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {secretFeedback && (
-              <p
-                role={secretFeedback.tone === "err" ? "alert" : "status"}
-                className={cn(
-                  "text-xs",
-                  secretFeedback.tone === "err" ? "text-destructive" : "text-muted-foreground",
-                )}
-              >
-                {secretFeedback.text}
-              </p>
-            )}
-          </div>
+        {/* Inline Secrets selector & quick API key storage for API-key runtimes */}
+        {showSecretSelect && (
+          <SecretSelectField
+            label="API key secret"
+            fieldName="apiKeyEnv"
+            inlineFieldName="inlineApiKey"
+            slotPrefix="llm-secret"
+            saveButtonSlot="llm-save-secret-now"
+            secrets={secretsQuery.data?.secrets ?? []}
+            value={draft.apiKeyEnv}
+            onChange={(next) => handleCredentialChange("api_key_env", next)}
+            suggestedName={providerDefaults?.env}
+            inlineValue={draft.inlineApiKey}
+            onInlineValueChange={(next) => setValue("inlineApiKey", next, { shouldDirty: true })}
+            valuePlaceholder={providerDefaults?.placeholder || "Paste API key…"}
+            onSaveInlineSecret={saveInlineSecretNow}
+            savingSecret={savingSecret}
+            feedback={secretFeedback}
+          />
         )}
 
-        {runtime && softwareCategory && !draft.settings.trim() && (
-          <p
-            data-slot="llm-login-ambient"
-            className="text-muted-foreground text-xs leading-relaxed"
-          >
-            Uses your local {softwareCategory.label} login.
-            {credentialFields.some((f) => f.name === "settings")
-              ? " Point to a separate settings file in Advanced settings to isolate accounts."
-              : ""}
-          </p>
-        )}
+        {runtime &&
+          softwareCategory &&
+          !draft.settings.trim() &&
+          !(showClaudeOauthSelect && draft.apiKeyEnv.trim()) && (
+            <p
+              data-slot="llm-login-ambient"
+              className="text-muted-foreground text-xs leading-relaxed"
+            >
+              Uses your local {softwareCategory.label} login.
+              {credentialFields.some((f) => f.name === "settings")
+                ? " Point to a separate settings file in Advanced settings to isolate accounts."
+                : ""}
+            </p>
+          )}
 
         {unreadCredentials.length > 0 && (
           <p className="text-muted-foreground text-xs leading-relaxed">
@@ -1180,7 +1112,12 @@ export function LlmBackendEditor({
             {sharedWith.slice(0, 4).map((item, index) => (
               <span key={item.id}>
                 {index > 0 ? ", " : ""}
-                <code className="font-mono">{item.id}</code>
+                <Link
+                  to={llmBackendHref(item.id)}
+                  className="text-foreground focus-visible:ring-ring rounded-sm font-mono underline-offset-4 outline-none hover:underline focus-visible:ring-2"
+                >
+                  {item.id}
+                </Link>
               </span>
             ))}
             {sharedWith.length > 4 ? ` and ${sharedWith.length - 4} more` : ""} — a login-wide hold
@@ -1824,7 +1761,16 @@ export function LlmGroupEditor({
                     {index + 1}.
                   </span>
                   <div className="min-w-0 flex-1">
-                    <span className="font-mono font-medium">{memberId}</span>
+                    {known ? (
+                      <Link
+                        to={llmBackendHref(memberId)}
+                        className="focus-visible:ring-ring rounded-sm font-mono font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-2"
+                      >
+                        {memberId}
+                      </Link>
+                    ) : (
+                      <span className="font-mono font-medium">{memberId}</span>
+                    )}
                     {known ? (
                       <span className="text-muted-foreground ml-2 text-xs">
                         {known.kind === "group"

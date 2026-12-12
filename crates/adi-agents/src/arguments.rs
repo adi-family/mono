@@ -480,6 +480,10 @@ pub struct HarnessClaudeSdkArguments {
     /// Optional Installed Software entry id selecting which `claude` CLI binary to run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software: Option<String>,
+    /// Optional Global Secret / environment variable name holding the OAuth token for
+    /// `CLAUDE_CODE_OAUTH_TOKEN`. Absent or empty uses automatic login resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 /// Arguments accepted by the `harness:adi` backend — ADI's own answering loop. `provider` selects

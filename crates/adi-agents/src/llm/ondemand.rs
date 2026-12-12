@@ -267,7 +267,14 @@ fn ask(
                         .collect()
                 })
                 .unwrap_or_default();
-            env.extend(credential.env);
+            if let Some((key, value)) = credential.env {
+                if matches!(manifest.runtime, Backend::HarnessClaudeSdk)
+                    && key != "CLAUDE_CODE_OAUTH_TOKEN"
+                {
+                    env.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value.clone()));
+                }
+                env.push((key, value));
+            }
             let outcome = run_with_env(&argv, &env).and_then(|output| {
                 if output.status.success() {
                     Ok(())

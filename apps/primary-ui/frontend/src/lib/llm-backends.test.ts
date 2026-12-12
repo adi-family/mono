@@ -133,7 +133,7 @@ test("query keys and URLs encode backend ids and creation options", () => {
 test("schema filtering matches runtimes, executors, and harness:adi providers", () => {
   assert.deepEqual(
     fieldsFor(sampleSpec, "credential", "harness:claude-sdk", "").map((f) => f.name),
-    ["settings"],
+    ["settings", "api_key_env"],
   );
   assert.deepEqual(
     fieldsFor(sampleSpec, "credential", ADI_HARNESS, "zai").map((f) => f.name),
@@ -234,7 +234,7 @@ test("saveBody strips unread credentials, empty limit rules, and sets rename_fro
       settings: "~/.claude/settings.json",
       provider: "openai",
       baseUrl: "https://api.openai.com/v1",
-      apiKeyEnv: "OPENAI_API_KEY",
+      apiKeyEnv: "CLAUDE_CODE_OAUTH_TOKEN",
       dials: { effort: "high" },
       rules: [
         {
@@ -259,10 +259,29 @@ test("saveBody strips unread credentials, empty limit rules, and sets rename_fro
   assert.equal(body.settings, "~/.claude/settings.json");
   assert.equal(body.provider, "");
   assert.equal(body.base_url, "");
-  assert.equal(body.api_key_env, "");
+  assert.equal(body.api_key_env, "CLAUDE_CODE_OAUTH_TOKEN");
   assert.deepEqual(body.params, { effort: "high" });
   assert.equal(body.limit_rules.length, 1);
   assert.deepEqual(body.probe, { model: "haiku", prompt: "ok" });
+
+  // Even when a remote/older server's form spec only lists `harness:adi` for `api_key_env`,
+  // `harness:claude-sdk` still preserves its selected OAuth token env.
+  const olderSpec = {
+    ...sampleSpec,
+    fields: sampleSpec.fields.map((f) =>
+      f.name === "api_key_env" ? { ...f, backend_ids: [ADI_HARNESS] } : f,
+    ),
+  };
+  const bodyWithOlderSpec = saveBody(
+    {
+      ...emptyDraft,
+      id: "claude-main",
+      runtime: "harness:claude-sdk",
+      apiKeyEnv: "CLAUDE_OAUTH_WORK",
+    },
+    olderSpec,
+  );
+  assert.equal(bodyWithOlderSpec.api_key_env, "CLAUDE_OAUTH_WORK");
 });
 
 test("group saveBody omits single-backend fields and preserves member order", () => {

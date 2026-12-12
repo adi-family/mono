@@ -313,11 +313,13 @@ pub fn list_llm_backend_models(store: &Agents, body: &[u8]) -> Response {
     let runtime = Backend::from(req.runtime.trim());
     let software = blank_to_none(&req.software);
     let settings = blank_to_none(&req.settings);
+    let api_key_env = blank_to_none(&req.api_key_env);
     let result = adi_agents::llm::list_backend_models(
         store.config(),
         &runtime,
         software.as_deref(),
         settings.as_deref(),
+        api_key_env.as_deref(),
         req.refresh,
     );
     ok_json(&BackendModelsDto {

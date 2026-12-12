@@ -5752,6 +5752,8 @@ pub struct ListBackendModelsRequest {
     #[serde(default)]
     pub settings: String,
     #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
     pub refresh: bool,
 }
 ```

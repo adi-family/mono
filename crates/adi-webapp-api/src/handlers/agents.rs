@@ -3382,7 +3382,7 @@ fn agent_form_spec() -> AgentFormSpec {
         "api_key_env",
         "API key env",
         AgentFormFieldKind::Text,
-        &[ADI_HARNESS],
+        &[ADI_HARNESS, "harness:claude-sdk"],
     );
     api_key_env.placeholder = "OPENAI_API_KEY".into();
     api_key_env.hint = "environment variable read for the chosen provider".into();

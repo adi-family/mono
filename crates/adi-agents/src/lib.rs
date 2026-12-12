@@ -3286,6 +3286,34 @@ impl Agents {
             &agent.manifest.secrets,
             self.lease_values(),
         );
+        // When a `harness:claude-sdk` backend pins an explicit OAuth token secret via
+        // `api_key_env`, resolve it (preferring any already-attached/leased value, then Global
+        // Secrets) and expose it to the `claude` CLI under `CLAUDE_CODE_OAUTH_TOKEN`.
+        if matches!(agent.manifest.backend, Some(Backend::HarnessClaudeSdk))
+            && let Some(oauth_env) = agent
+                .manifest
+                .arguments
+                .get("api_key_env")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        {
+            let value = env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == oauth_env)
+                .map(|(_, v)| v.clone())
+                .or_else(|| {
+                    adi_secrets::Secrets::with_config(self.config.clone())
+                        .reveal(None, oauth_env)
+                        .ok()
+                        .flatten()
+                });
+            if let Some(value) = value {
+                env.retain(|(k, _)| k != "CLAUDE_CODE_OAUTH_TOKEN");
+                env.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value));
+            }
+        }
         // Point the run at its scope's shared database (a project agent gets that project's), so
         // `adi-db` in its shell and `import … from "@adi/db"` in its `ts` code both resolve without
         // the agent being told where the file is. Secrets are listed first, so a secret named

@@ -172,6 +172,7 @@ export type AgentFormSpec = {
 };
 
 export const ADI_HARNESS = "harness:adi";
+export const CLAUDE_SDK_HARNESS = "harness:claude-sdk";
 export const CREDENTIAL_FIELDS = ["settings", "provider", "base_url", "api_key_env"] as const;
 export type CredentialFieldName = (typeof CREDENTIAL_FIELDS)[number];
 
@@ -273,7 +274,8 @@ export const llmBackendModelsKey = (
   runtime: string,
   software: string,
   settings: string,
-) => ["settings-llm-backend-models", source ?? "", runtime, software, settings] as const;
+  apiKeyEnv = "",
+) => ["settings-llm-backend-models", source ?? "", runtime, software, settings, apiKeyEnv] as const;
 
 export const loadLlmBackends =
   (source?: string) =>
@@ -283,7 +285,13 @@ export const loadLlmBackends =
 export const loadLlmBackendModels =
   (
     source: string | undefined,
-    params: { runtime: string; software: string; settings: string; refresh?: boolean },
+    params: {
+      runtime: string;
+      software: string;
+      settings: string;
+      apiKeyEnv?: string;
+      refresh?: boolean;
+    },
   ) =>
   ({ signal }: { signal: AbortSignal }) =>
     settingsRequest<BackendModelsResponse>(
@@ -293,6 +301,7 @@ export const loadLlmBackendModels =
         runtime: params.runtime,
         software: params.software,
         settings: params.settings,
+        api_key_env: params.apiKeyEnv ?? "",
         refresh: !!params.refresh,
       },
       signal,
@@ -468,7 +477,7 @@ export const fallbackFormSpec: AgentFormSpec = {
       type: "text",
       placeholder: "OPENAI_API_KEY",
       hint: "environment variable read for the chosen provider",
-      backend_ids: [ADI_HARNESS],
+      backend_ids: [ADI_HARNESS, CLAUDE_SDK_HARNESS],
       mono: true,
       owner: "credential",
     },
@@ -1317,7 +1326,10 @@ export function saveBody(
     settings: login("settings", draft.settings),
     provider: login("provider", draft.provider),
     base_url: login("base_url", draft.baseUrl),
-    api_key_env: login("api_key_env", draft.apiKeyEnv),
+    api_key_env:
+      runtime === CLAUDE_SDK_HARNESS
+        ? draft.apiKeyEnv.trim()
+        : login("api_key_env", draft.apiKeyEnv),
     software: softwareCategoryForRuntime(runtime) ? draft.software.trim() : "",
     params: params.ok ? params.value : {},
     limit_rules: draft.rules

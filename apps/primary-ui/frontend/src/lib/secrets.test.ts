@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  CUSTOM_SECRET_SENTINEL,
   expiryText,
   filterSecrets,
   newSecretHref,
@@ -20,6 +21,7 @@ import {
   secretNameProblem,
   secretRef,
   secretScopes,
+  secretSelectOptions,
   secretsKey,
   sortSecrets,
   takeOAuth,
@@ -278,4 +280,46 @@ test("a returning sign-in is a token, a provider error, or nothing to do with OA
     ).provider,
     "github",
   );
+});
+
+test("secretSelectOptions lists global secrets, suggested default, and custom option", () => {
+  const list = [
+    secret("OPENAI_API_KEY", undefined, { description: "Work OpenAI" }),
+    secret("PROJECT_ONLY", "p-one"),
+    secret("ANTHROPIC_WORK"),
+  ];
+
+  // Unstored suggested default appears first, followed by global secrets (project secrets excluded) and Custom.
+  const withMissingDefault = secretSelectOptions(list, "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY");
+  assert.deepEqual(
+    withMissingDefault.options.map((o) => o.value),
+    ["", "ANTHROPIC_API_KEY", "ANTHROPIC_WORK", "OPENAI_API_KEY", CUSTOM_SECRET_SENTINEL],
+  );
+  assert.equal(
+    withMissingDefault.options[1].label,
+    "ANTHROPIC_API_KEY · Default (not in Secrets yet)",
+  );
+  assert.equal(withMissingDefault.options[3].label, "OPENAI_API_KEY — Work OpenAI");
+  assert.equal(withMissingDefault.isStored, false);
+  assert.equal(withMissingDefault.isCustom, false);
+
+  // Selecting an existing stored secret marks isStored = true and isCustom = false.
+  const pickedStored = secretSelectOptions(list, "ANTHROPIC_WORK", "ANTHROPIC_API_KEY");
+  assert.equal(pickedStored.isStored, true);
+  assert.equal(pickedStored.isCustom, false);
+
+  // Stored suggested default is labeled as Default without "(not in Secrets yet)" and not duplicated.
+  const withStoredDefault = secretSelectOptions(list, "OPENAI_API_KEY", "OPENAI_API_KEY");
+  assert.deepEqual(
+    withStoredDefault.options.map((o) => o.value),
+    ["", "OPENAI_API_KEY", "ANTHROPIC_WORK", CUSTOM_SECRET_SENTINEL],
+  );
+  assert.equal(withStoredDefault.options[1].label, "OPENAI_API_KEY · Default");
+  assert.equal(withStoredDefault.isStored, true);
+  assert.equal(withStoredDefault.isCustom, false);
+
+  // An unknown non-default name flags isCustom = true so the custom name input is shown.
+  const custom = secretSelectOptions(list, "MY_CUSTOM_KEY", "ANTHROPIC_API_KEY");
+  assert.equal(custom.isStored, false);
+  assert.equal(custom.isCustom, true);
 });

@@ -65,6 +65,7 @@ struct CacheKey {
     program: String,
     leading_args: Vec<String>,
     settings: String,
+    api_key_env: String,
 }
 
 fn cache() -> &'static Mutex<HashMap<CacheKey, (Instant, BackendModels)>> {
@@ -80,9 +81,11 @@ pub fn list_backend_models(
     runtime: &Backend,
     software: Option<&str>,
     settings: Option<&str>,
+    api_key_env: Option<&str>,
     refresh: bool,
 ) -> BackendModels {
     let settings_clean = settings.map(str::trim).unwrap_or_default();
+    let api_key_env_clean = api_key_env.map(str::trim).unwrap_or_default();
     let path_env = adi_config::augmented_path();
     let cli = resolve_cli_software(config, runtime, software, Some(&path_env));
 
@@ -109,6 +112,7 @@ pub fn list_backend_models(
         program: program.clone(),
         leading_args: leading_args.clone(),
         settings: settings_clean.to_string(),
+        api_key_env: api_key_env_clean.to_string(),
     };
 
     if !refresh
@@ -119,7 +123,7 @@ pub fn list_backend_models(
         return cached.clone();
     }
 
-    let extra_env: Vec<(String, String)> = cli
+    let mut extra_env: Vec<(String, String)> = cli
         .as_ref()
         .map(|c: &ResolvedCli| {
             c.extra_env
@@ -128,6 +132,38 @@ pub fn list_backend_models(
                 .collect()
         })
         .unwrap_or_default();
+
+    // Resolve the selected OAuth token / API key secret for Claude CLI probes so model
+    // discovery runs against the same account the backend is configured to use.
+    if matches!(
+        runtime,
+        Backend::HarnessClaudeSdk | Backend::ProcessClaude | Backend::PtyClaude
+    ) && settings_clean.is_empty()
+    {
+        let secrets = adi_secrets::Secrets::with_config(config.clone());
+        if !api_key_env_clean.is_empty() {
+            match secrets.reveal(None, api_key_env_clean) {
+                Ok(Some(value)) => {
+                    extra_env.retain(|(k, _)| k != "CLAUDE_CODE_OAUTH_TOKEN");
+                    extra_env.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value.clone()));
+                    if api_key_env_clean != "CLAUDE_CODE_OAUTH_TOKEN" {
+                        extra_env.push((api_key_env_clean.to_string(), value));
+                    }
+                }
+                _ => {
+                    return fallback_claude(Some(format!(
+                        "Secret {api_key_env_clean} is not stored in Global Secrets."
+                    )));
+                }
+            }
+        } else if !extra_env
+            .iter()
+            .any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN")
+            && let Ok(Some(value)) = secrets.reveal(None, "CLAUDE_CODE_OAUTH_TOKEN")
+        {
+            extra_env.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), value));
+        }
+    }
 
     let result = match runtime {
         Backend::HarnessClaudeSdk | Backend::ProcessClaude | Backend::PtyClaude => {

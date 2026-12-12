@@ -568,6 +568,8 @@ pub struct HarnessClaudeSdkArguments {
     pub settings: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 ```
 
@@ -2542,6 +2544,7 @@ struct CacheKey {
     program: String,
     leading_args: Vec<String>,
     settings: String,
+    api_key_env: String,
 }
 ```
 

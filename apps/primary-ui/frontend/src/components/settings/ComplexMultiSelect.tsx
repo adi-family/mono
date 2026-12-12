@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Plus, Search, X } from "lucide-react";
+import { Check, Pencil, Plus, Search, X } from "lucide-react";
 
 import { Badge, Button, Input, cn } from "@design-system/ui";
 
@@ -259,8 +259,8 @@ function PickerModal({
 
 /**
  * Modal-backed multiselect for complex items with badges, scopes, and multi-line descriptions.
- * Displays selected items as removable chips inline and opens a searchable, filterable modal
- * for browsing and toggling selections.
+ * Displays a compact 3-line monospace preview card (matching SystemPromptField) and opens a
+ * searchable, filterable modal for browsing and toggling selections.
  */
 export function ComplexMultiSelect({
   title,
@@ -268,6 +268,7 @@ export function ComplexMultiSelect({
   searchPlaceholder,
   emptyText = "No matching items.",
   addLabel = "Select…",
+  editLabel = "Manage",
   items,
   selectedIds,
   onChange,
@@ -278,6 +279,7 @@ export function ComplexMultiSelect({
   searchPlaceholder: string;
   emptyText?: string;
   addLabel?: string;
+  editLabel?: string;
   items: ComplexSelectItem[];
   selectedIds: string[];
   onChange: (nextIds: string[]) => void;
@@ -288,6 +290,23 @@ export function ComplexMultiSelect({
   const itemMap = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
+  const previewText = useMemo(
+    () => selectedIds.map((id) => itemMap.get(id)?.label ?? id).join(", "),
+    [selectedIds, itemMap],
+  );
+
+  const statsText = useMemo(() => {
+    const count = selectedIds.length;
+    const total = items.length;
+    const base = total >= count ? `${count} of ${total} selected` : `${count} selected`;
+    const groups = new Set<string>();
+    for (const id of selectedIds) {
+      const group = itemMap.get(id)?.group;
+      if (group) groups.add(group);
+    }
+    return groups.size > 1 ? `${base} · ${groups.size} groups` : base;
+  }, [selectedIds, items.length, itemMap]);
+
   const toggle = (id: string) => {
     if (selectedSet.has(id)) {
       onChange(selectedIds.filter((existing) => existing !== id));
@@ -297,42 +316,33 @@ export function ComplexMultiSelect({
   };
 
   return (
-    <div data-slot={slot} className="space-y-2">
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-background px-3 py-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-          {selectedIds.length === 0 ? (
-            <span className="text-muted-foreground text-xs">{placeholder}</span>
+    <div data-slot={slot}>
+      <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border bg-background px-3.5 py-3">
+        <div className="min-w-0 flex-1">
+          {selectedIds.length > 0 ? (
+            <>
+              <p className="text-foreground line-clamp-3 font-mono text-xs leading-relaxed break-words">
+                {previewText}
+              </p>
+              <p className="text-muted-foreground mt-2 text-xs tabular-nums">{statsText}</p>
+            </>
           ) : (
-            selectedIds.map((id) => {
-              const item = itemMap.get(id);
-              const label = item?.label ?? id;
-              return (
-                <span
-                  key={id}
-                  title={item?.description}
-                  className="bg-muted/60 inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs"
-                >
-                  <span className="truncate font-mono font-medium">{label}</span>
-                  {item?.badge && (
-                    <span className="text-muted-foreground shrink-0 text-[11px]">{item.badge}</span>
-                  )}
-                  <button
-                    type="button"
-                    aria-label={`Remove ${label}`}
-                    onClick={() => toggle(id)}
-                    className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer"
-                  >
-                    <X className="size-3" aria-hidden="true" />
-                  </button>
-                </span>
-              );
-            })
+            <p className="text-muted-foreground py-0.5 text-xs">{placeholder}</p>
           )}
         </div>
 
         <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
-          <Plus className="size-3.5" aria-hidden="true" />
-          {selectedIds.length > 0 ? `Manage (${selectedIds.length})` : addLabel}
+          {selectedIds.length > 0 ? (
+            <>
+              <Pencil className="size-3.5" aria-hidden="true" />
+              {editLabel}
+            </>
+          ) : (
+            <>
+              <Plus className="size-3.5" aria-hidden="true" />
+              {addLabel}
+            </>
+          )}
         </Button>
       </div>
 
