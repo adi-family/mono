@@ -28,8 +28,8 @@ use adi_config::Config;
 const SOURCES_FILE: &str = "sources.toml";
 
 /// The name the official marketplace is added under, and therefore the first half of every
-/// address into it: `store/crm-suite`. It is the word the ADI Store's own pages print.
-pub const OFFICIAL_NAME: &str = "store";
+/// address into it: `adi/crm-suite`. It is the word the ADI Store's own pages print.
+pub const OFFICIAL_NAME: &str = "adi";
 
 /// Where the official manifest is published. One file in a public repository — the same shape
 /// every other source has, so the official one is not a special case anywhere but here.
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(list(&cfg).expect("list"), vec![official()]);
         assert_eq!(
             official().name,
-            "store",
+            "adi",
             "the word every address into it starts with"
         );
         assert!(!configured(&cfg), "and nothing has been written to say so");
@@ -216,7 +216,7 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(names, vec!["store".to_string(), "other".to_string()]);
+        assert_eq!(names, vec!["adi".to_string(), "other".to_string()]);
         let _ = std::fs::remove_dir_all(cfg.root());
     }
 
@@ -224,13 +224,13 @@ mod tests {
     #[test]
     fn removing_the_official_marketplace_is_final() {
         let cfg = config("final");
-        assert!(remove(&cfg, "store").expect("remove"));
+        assert!(remove(&cfg, "adi").expect("remove"));
         assert!(
             list(&cfg).expect("list").is_empty(),
             "it does not come back on the next read"
         );
         assert!(
-            !remove(&cfg, "store").expect("remove again"),
+            !remove(&cfg, "adi").expect("remove again"),
             "and it is not there to remove twice"
         );
         let _ = std::fs::remove_dir_all(cfg.root());
@@ -249,12 +249,12 @@ mod tests {
     #[test]
     fn the_store_writes_the_documented_shape() {
         let cfg = config("shape");
-        add(&cfg, "adi", URL).expect("add");
+        add(&cfg, "partner", URL).expect("add");
         let raw =
             std::fs::read_to_string(cfg.module(MODULE).file::<SourcesFile>(SOURCES_FILE).path())
                 .expect("read");
         assert!(raw.contains("[[marketplaces]]"), "{raw}");
-        assert!(raw.contains("name = \"adi\""), "{raw}");
+        assert!(raw.contains("name = \"partner\""), "{raw}");
         assert!(raw.contains(&format!("url = \"{URL}\"")), "{raw}");
         let _ = std::fs::remove_dir_all(cfg.root());
     }
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn add_validates_the_name_the_url_and_duplicates() {
         let cfg = config("validate");
-        add(&cfg, "adi", URL).expect("add");
+        add(&cfg, "partner", URL).expect("add");
 
         for bad in ["", ".", "..", "a/b", "with space"] {
             assert!(
@@ -286,7 +286,7 @@ mod tests {
         // A local manifest, mid-development — the same carve-out `repo` gets.
         add(&cfg, "local", "file:///tmp/sample/marketplace.json").expect("file:// admitted");
         assert!(matches!(
-            add(&cfg, "adi", "https://other.example/m.json"),
+            add(&cfg, "partner", "https://other.example/m.json"),
             Err(Error::Duplicate(_))
         ));
         // The same URL under a second name is a second view of one manifest, not a conflict.
@@ -297,14 +297,14 @@ mod tests {
     #[test]
     fn remove_drops_the_source_and_its_cache_and_reports_a_miss() {
         let cfg = config("remove");
-        add(&cfg, "adi", URL).expect("add");
+        add(&cfg, "partner", URL).expect("add");
         // A cache file exactly where a sync leaves one — `cache/<name>.json`, not `<name>.json`.
         // Seeded through the same helper the reader uses, because a test that spells the path
         // itself is a test that can agree with a bug: this one passed for months while `remove`
         // deleted a file nothing ever wrote, leaving the real cache standing.
         crate::cache::write(
             &cfg,
-            "adi",
+            "partner",
             &crate::cache::Envelope {
                 url: URL.to_string(),
                 fetched_at: Some(1),
@@ -315,12 +315,12 @@ mod tests {
         .expect("cache");
         assert!(
             cfg.module(MODULE)
-                .raw_path(&crate::cache::cache_path("adi"))
+                .raw_path(&crate::cache::cache_path("partner"))
                 .exists(),
             "precondition: the cache is on disk"
         );
 
-        assert!(remove(&cfg, "adi").expect("remove"));
+        assert!(remove(&cfg, "partner").expect("remove"));
         assert_eq!(
             list(&cfg).expect("list"),
             vec![official()],
@@ -328,11 +328,11 @@ mod tests {
         );
         assert!(
             !cfg.module(MODULE)
-                .raw_path(&crate::cache::cache_path("adi"))
+                .raw_path(&crate::cache::cache_path("partner"))
                 .exists(),
             "a removed marketplace leaves no listing behind"
         );
-        assert!(!remove(&cfg, "adi").expect("remove again"));
+        assert!(!remove(&cfg, "partner").expect("remove again"));
         let _ = std::fs::remove_dir_all(cfg.root());
     }
 }

@@ -39,7 +39,7 @@ adi-mono marketplace apps
 ```
 
 `add` takes a name and a URL and writes them to `~/.adi/mono/marketplace/sources.toml`; the
-official marketplace is there by default, under the name `store`. `sync` is the only command that
+official marketplace is there by default, under the name `adi`. `sync` is the only command that
 touches the network on the listing side — it fetches every source's manifest and caches it under
 `marketplace/cache/<name>.json`. `install` reads the cached manifest entry, not a fresh fetch of
 it: the bundle you saw when you last synced is the bundle you get, even if the manifest has since
@@ -250,11 +250,11 @@ Two mirrored forms carry the exact same path and query string:
 
 | parameter | required | what it is |
 | --- | --- | --- |
-| `source` | recommended | The `https://` URL of the marketplace's `marketplace.json` manifest (or `file:///` in local development). Omit only when targeting the built-in official `store` or an already-configured local marketplace name. |
+| `source` | recommended | The `https://` URL of the marketplace's `marketplace.json` manifest (or `file:///` in local development). Omit only when targeting the built-in official `adi` marketplace or an already-configured local marketplace name. |
 | `slug` | optional | The bundle slug to install (for example `crm-suite`). Leave out for an **Add marketplace** button that only registers the marketplace. |
 | `name` | optional | Suggested local name for the marketplace when the user doesn't have it yet (for example `acme`). Derived from the manifest URL if omitted, and automatically suffixed (`acme-2`) if that local name is already taken by another URL. |
 | `element` | optional | A single `<kind>/<name>` element inside the bundle (for example `agents/sales-bot` or `dashboards/crm`) to preselect in the install dialog. |
-| `marketplace` | optional | Shorthand local marketplace name when `source` is omitted (defaults to `store`). |
+| `marketplace` | optional | Shorthand local marketplace name when `source` is omitted (defaults to `adi`). |
 
 When a user clicks the link:
 
@@ -283,13 +283,16 @@ adi://marketplace/install?source=https%3A%2F%2Facme.dev%2Fmarketplace.json&slug=
 # Add a marketplace without selecting a specific package
 adi://marketplace/install?source=https%3A%2F%2Facme.dev%2Fmarketplace.json&name=acme
 
-# Official ADI Store shorthand (defaults to the built-in `store` marketplace)
+# Official ADI Store shorthand (defaults to the built-in `adi` marketplace)
 adi://marketplace/install?slug=crm-suite
 ```
 
-On a public marketplace page, link the primary button to `adi://marketplace/install?...` and offer
-a secondary link to `https://app.adi/marketplace/install?...` for users browsing ADI in a regular
-browser.
+On a public marketplace page, set the button's `href` to the browser panel URL
+(`http://app.adi/marketplace/install?...`) and attach the `adi://marketplace/install?...` deep link
+in a click handler that attempts `adi://` first and falls back to `href` after ~700ms if the page
+remains focused and visible. That way updated macOS/iOS ADI apps open directly, while older apps,
+Linux, Windows, and browser-only setups fall back to the local panel automatically instead of doing
+nothing on an unregistered protocol.
 
 See [[Building a marketplace bundle]] to package two agents and a dashboard, publish the bundle,
 and update two installs independently.

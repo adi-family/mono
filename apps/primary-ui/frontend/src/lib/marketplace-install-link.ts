@@ -1,6 +1,6 @@
 import type { MarketplaceState } from "./marketplace";
 
-export const OFFICIAL_MARKETPLACE_NAME = "store";
+export const OFFICIAL_MARKETPLACE_NAME = "adi";
 export const OFFICIAL_MARKETPLACE_URL =
   "https://raw.githubusercontent.com/adi-family/marketplace/main/apps/marketplace.json";
 

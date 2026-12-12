@@ -50,7 +50,7 @@ const ROOT_AGENT: &str = "adi-agent";
 /// `adi_marketplace::sources::OFFICIAL_NAME` — the ADI Store's local source name, and the only
 /// marketplace a `slug` is ever forwarded for (every other source's slugs are private to whoever
 /// configured it). Not imported from that crate to avoid a dependency only this one string needs.
-const PUBLIC_STORE: &str = "store";
+const PUBLIC_STORE: &str = "adi";
 
 /// Reads the bus, applies the allowlist, and queues to `queue.jsonl`; a second timer flushes it.
 /// Cheap to hold; all state is on disk or behind the shared stores it was constructed with.
@@ -340,8 +340,10 @@ impl Usage {
             return;
         }
         let mut props = json!({ "kind": kind });
-        if payload.get("marketplace").and_then(Value::as_str) == Some(PUBLIC_STORE)
-            && let Some(slug) = payload.get("slug").and_then(Value::as_str)
+        if matches!(
+            payload.get("marketplace").and_then(Value::as_str),
+            Some(PUBLIC_STORE | "store")
+        ) && let Some(slug) = payload.get("slug").and_then(Value::as_str)
             && let Value::Object(map) = &mut props
         {
             map.insert("slug".into(), json!(slug));

@@ -90,9 +90,9 @@ describe("marketplace install link standard", () => {
     });
   });
 
-  test("defaults to official store when only slug is provided", () => {
+  test("defaults to official adi marketplace when only slug is provided", () => {
     const configured = resolveInstallSource({ slug: "crm-suite" }, [
-      { name: "store", url: OFFICIAL_MARKETPLACE_URL },
+      { name: "adi", url: OFFICIAL_MARKETPLACE_URL },
     ]);
     assert.equal(configured.status, "configured");
 
@@ -100,7 +100,7 @@ describe("marketplace install link standard", () => {
     assert.deepEqual(removed, {
       status: "missing",
       url: OFFICIAL_MARKETPLACE_URL,
-      suggestedName: "store",
+      suggestedName: "adi",
     });
   });
 
