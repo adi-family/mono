@@ -724,7 +724,8 @@ pub fn update(
         .branch()
         .or(ledger.branch.as_deref())
         .map(str::to_string);
-    let pin = git::move_to(&clone_dir, &to, branch.as_deref(), false).map_err(Error::Git)?;
+    let pin = git::move_to(&clone_dir, &to, branch.as_deref(), false)
+        .map_err(|e| Error::Git(e.to_string()))?;
 
     if pin.commit.eq_ignore_ascii_case(&from) {
         // Nothing moved, so nothing was re-read from the tree: every element answers exactly as

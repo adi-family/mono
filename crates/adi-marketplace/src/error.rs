@@ -87,6 +87,13 @@ pub enum Error {
          onto the pin and lose them"
     )]
     Dirty(String),
+    /// An update could not rebase local changes cleanly onto the new pin because of a merge
+    /// conflict.
+    #[error(
+        "{0} has local changes that conflict with the update — ask your ADI agent to update the \
+         application to save your changes, or force the update to reset onto the pin and lose them"
+    )]
+    MergeConflict(String),
     /// Nothing could be fetched.
     #[error("{0}")]
     Fetch(String),

@@ -608,12 +608,9 @@ pub fn update(market: &Marketplace, id: &str, force: bool) -> Result<Updated> {
         });
     }
     // The generated entry points come back under git's eye for the move — they are the pin's, not
-    // the panel's, while a merge is walking the tree — and go back to being ignored after it.
+    // the panel's, while a merge or rebase is walking the tree — and go back to being ignored after
+    // it.
     git::unignore_generated(&dir);
-    if !force && git::dirty(&dir) {
-        git::ignore_generated(&dir);
-        return Err(Error::Dirty(id.to_string()));
-    }
 
     let branch = entry
         .branch()
@@ -621,7 +618,10 @@ pub fn update(market: &Marketplace, id: &str, force: bool) -> Result<Updated> {
         .map(str::to_string);
     let pin = git::move_to(&dir, &to, branch.as_deref(), force);
     git::ignore_generated(&dir);
-    let pin = pin.map_err(Error::Git)?;
+    let pin = pin.map_err(|e| match e {
+        git::MoveError::Conflict(_) => Error::MergeConflict(id.to_string()),
+        git::MoveError::Git(msg) => Error::Git(msg),
+    })?;
 
     record.commit.clone_from(&pin.commit);
     record.branch = Some(pin.branch);
@@ -877,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn an_update_will_not_walk_over_uncommitted_work() {
+    fn an_update_will_not_walk_over_conflicting_uncommitted_work() {
         let (market, _first, second) = fixture("dirty");
         install(&market, "adi/crm", "CRM", false).expect("install");
         let dir = market.dashboards_dir().join("crm");
@@ -887,13 +887,44 @@ mod tests {
         let repo = git::remote(&dir).expect("remote");
         synced(&market, &repo, &second);
         let err = update(&market, "crm", false).expect_err("refused");
-        assert!(matches!(err, Error::Dirty(_)), "{err}");
+        assert!(matches!(err, Error::MergeConflict(_)), "{err}");
+        assert!(
+            err.to_string().contains("ADI agent"),
+            "conflict message should suggest asking the ADI agent: {err}"
+        );
         assert_eq!(std::fs::read_to_string(&panel).expect("panel"), "mine\n");
+        assert!(
+            git::dirty(&dir),
+            "auto-commit should be rolled back on conflict"
+        );
 
         // Forcing is the deliberate second ask.
         let done = update(&market, "crm", true).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(done.to, second);
         assert_eq!(std::fs::read_to_string(&panel).expect("panel"), "v2\n");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn an_update_commits_and_rebases_non_conflicting_uncommitted_work() {
+        let (market, _first, second) = fixture("dirty-rebase");
+        install(&market, "adi/crm", "CRM", false).expect("install");
+        let dir = market.dashboards_dir().join("crm");
+        let extra = dir.join("custom-note.txt");
+        std::fs::write(&extra, "keep me\n").expect("edit");
+
+        let repo = git::remote(&dir).expect("remote");
+        synced(&market, &repo, &second);
+        let done = update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
+        assert!(done.changed);
+        assert_eq!(done.to, second);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("frontend").join("modules").join("contacts.ts"))
+                .expect("upstream"),
+            "v2\n"
+        );
+        assert_eq!(std::fs::read_to_string(&extra).expect("local"), "keep me\n");
+        assert_eq!(read_record(&dir).expect("record").commit, second);
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 

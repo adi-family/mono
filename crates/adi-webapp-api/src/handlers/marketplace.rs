@@ -599,7 +599,11 @@ fn refusal(e: &adi_marketplace::Error) -> Response {
         // A destination that is not a project here is the same class of wrong as an app that is
         // not in the listing: the name is fine, this machine simply has nothing under it.
         | E::UnknownProject(_) => 404,
-        E::NotSynced(_) | E::Duplicate(_) | E::Dirty(_) | E::EmbeddingInUse(_) => 409,
+        E::NotSynced(_)
+        | E::Duplicate(_)
+        | E::Dirty(_)
+        | E::MergeConflict(_)
+        | E::EmbeddingInUse(_) => 409,
         // Everything about the ask itself was malformed — including a per-kind store's own
         // refusal (`E::Store`), carried verbatim: every reason it can fire (a hive.yaml that is
         // not a mapping, a service already parked under this key, a project rename with no API to
@@ -912,6 +916,7 @@ mod tests {
         use adi_marketplace::Error as E;
         let status = |e: &E| refusal(e).status;
         assert_eq!(status(&E::Dirty("crm".into())), 409);
+        assert_eq!(status(&E::MergeConflict("crm".into())), 409);
         assert_eq!(status(&E::UnknownSource("x".into())), 404);
         assert_eq!(
             status(&E::UnknownApp("adi".into(), "crm".into(), "nosh".into())),

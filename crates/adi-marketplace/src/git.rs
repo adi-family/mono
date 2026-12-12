@@ -132,52 +132,152 @@ pub fn clone_pinned(
     pin_to(dest, commit, branch, false)
 }
 
-/// Move an already-cloned app onto `commit`: fetch, then fast-forward the branch to the pin.
+/// Why [`move_to`] could not move a working copy onto a pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveError {
+    /// Local changes conflicted with the new pin during rebase (the rebase was aborted and any
+    /// auto-committed work was restored).
+    Conflict(String),
+    /// Any other git or network failure.
+    Git(String),
+}
+
+impl std::fmt::Display for MoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(msg) | Self::Git(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Move an already-cloned app onto `commit`: fetch, then fast-forward or rebase local changes onto
+/// the pin.
 ///
-/// **Fast-forward, not reset.** An operator's own commits on top of the app are the point of it
-/// being a clone; an update that silently discarded them would make editing an installed app a
-/// trap. A branch that cannot fast-forward says so, and `force` — the deliberate second ask — is
-/// what resets onto the pin and throws local work away.
+/// **Rebase, not reset.** An operator's own edits and commits on top of the app are the point of
+/// it being a clone; an update that silently discarded them would make editing an installed app a
+/// trap. Uncommitted changes are committed first and rebased onto the new pin; if the rebase hits
+/// a merge conflict, it is aborted (and any temporary commit is undone) so the working tree is
+/// left untouched. `force` — the deliberate second ask — resets onto the pin and throws local work
+/// away.
 ///
 /// # Errors
-/// A sentence for a fetch that failed, a commit the remote does not carry, a branch that has
-/// diverged from the pin (without `force`), or a checkout that ended somewhere else.
+/// [`MoveError::Conflict`] when rebasing local changes onto `commit` hits a merge conflict, or
+/// [`MoveError::Git`] for a fetch that failed, a commit the remote does not carry, or a checkout
+/// that ended somewhere else.
 pub fn move_to(
     dir: &Path,
     commit: &str,
     branch: Option<&str>,
     force: bool,
-) -> std::result::Result<Pin, String> {
+) -> std::result::Result<Pin, MoveError> {
     if is_flag(commit) || branch.is_some_and(is_flag) {
-        return Err(format!("{commit} is not a commit"));
+        return Err(MoveError::Git(format!("{commit} is not a commit")));
     }
     // Best-effort: a fetch that fails still leaves an update possible when the pin is already
     // here, which is the offline case — the manifest was synced while the network was up.
     let fetched = run(Some(dir), &["fetch", "--quiet", "origin"]);
     if !have_commit(dir, commit) {
-        fetch_commit(dir, commit).map_err(|e| match fetched.as_ref().err() {
-            // Two failures in a row are one story: the fetch that could not reach the remote is
-            // usually *why* the pin is missing, and reporting only the second sends the reader
-            // looking at the manifest instead of at the network.
-            Some(first) => format!("{first}; {e}"),
-            None => e,
+        fetch_commit(dir, commit).map_err(|e| {
+            MoveError::Git(match fetched.as_ref().err() {
+                // Two failures in a row are one story: the fetch that could not reach the remote is
+                // usually *why* the pin is missing, and reporting only the second sends the reader
+                // looking at the manifest instead of at the network.
+                Some(first) => format!("{first}; {e}"),
+                None => e,
+            })
         })?;
     }
     if force {
-        return pin_to(dir, commit, branch, true);
+        return pin_to(dir, commit, branch, true).map_err(MoveError::Git);
     }
-    let head = head(dir).unwrap_or_default();
-    if head == commit.to_ascii_lowercase() {
-        return current_pin(dir, commit);
+    let wanted = commit.to_ascii_lowercase();
+    let is_dirty = dirty(dir);
+    if !is_dirty && head(dir).as_deref() == Some(wanted.as_str()) {
+        return current_pin(dir, commit).map_err(MoveError::Git);
     }
-    run(Some(dir), &["merge", "--ff-only", "--quiet", commit]).map_err(|_| {
-        format!(
-            "this copy cannot fast-forward onto {}: it carries commits the pin does not. Merge or \
-             rebase it yourself, or force the update to reset onto the pin and lose them.",
-            short(commit)
-        )
-    })?;
-    current_pin(dir, commit)
+
+    let mut auto_committed = false;
+    if is_dirty {
+        commit_local_changes(dir, commit).map_err(MoveError::Git)?;
+        auto_committed = true;
+    }
+
+    if run(Some(dir), &["merge", "--ff-only", "--quiet", commit]).is_ok()
+        && is_ancestor(dir, commit, "HEAD")
+    {
+        return Ok(Pin {
+            commit: wanted,
+            branch: self::branch(dir).unwrap_or_default(),
+        });
+    }
+
+    let mut rebase_args = identity_fallback_args(dir);
+    rebase_args.extend(["rebase", "--quiet", commit]);
+    match run(Some(dir), &rebase_args) {
+        Ok(_) if is_ancestor(dir, commit, "HEAD") => Ok(Pin {
+            commit: wanted,
+            branch: self::branch(dir).unwrap_or_default(),
+        }),
+        Ok(_) => {
+            let _ = run(Some(dir), &["rebase", "--abort"]);
+            if auto_committed {
+                let _ = run(Some(dir), &["reset", "--mixed", "HEAD~1"]);
+            }
+            Err(MoveError::Git(format!(
+                "the rebase did not land on the pinned {}",
+                short(commit)
+            )))
+        }
+        Err(rebase_err) => {
+            let _ = run(Some(dir), &["rebase", "--abort"]);
+            if auto_committed {
+                let _ = run(Some(dir), &["reset", "--mixed", "HEAD~1"]);
+            }
+            Err(MoveError::Conflict(format!(
+                "local changes conflict with {} — ask your ADI agent to update the application to \
+                 save your changes, or force the update to reset onto the pin and lose them \
+                 ({rebase_err})",
+                short(commit)
+            )))
+        }
+    }
+}
+
+/// Git `-c` flags providing a fallback committer identity when the repository and user config do
+/// not set `user.name` or `user.email`.
+fn identity_fallback_args(dir: &Path) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    let has_name = run(Some(dir), &["config", "user.name"]).is_ok_and(|s| !s.trim().is_empty());
+    let has_email = run(Some(dir), &["config", "user.email"]).is_ok_and(|s| !s.trim().is_empty());
+    if !has_name {
+        args.extend(["-c", "user.name=ADI"]);
+    }
+    if !has_email {
+        args.extend(["-c", "user.email=adi@local"]);
+    }
+    args
+}
+
+/// Stage and commit uncommitted work so it can be rebased cleanly onto `target_commit`.
+fn commit_local_changes(dir: &Path, target_commit: &str) -> std::result::Result<(), String> {
+    run(Some(dir), &["add", "-A"])?;
+    let msg = format!(
+        "Local changes before marketplace update to {}",
+        short(target_commit)
+    );
+    let mut args = identity_fallback_args(dir);
+    args.extend(["commit", "--quiet", "-m", &msg]);
+    run(Some(dir), &args)?;
+    Ok(())
+}
+
+/// Whether `ancestor` is in the commit history of `descendant`.
+fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    run(
+        Some(dir),
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .is_ok()
 }
 
 /// Put the working tree on `commit`, on the branch it should sit on, and prove it landed there.
@@ -490,7 +590,11 @@ mod tests {
         }
 
         let err = move_to(&dest, &second, None, false).expect_err("refused");
-        assert!(err.contains("fast-forward"), "{err}");
+        assert!(matches!(err, MoveError::Conflict(_)), "{err}");
+        assert!(
+            err.to_string().contains("ADI agent"),
+            "conflict message should suggest asking the ADI agent: {err}"
+        );
         assert_eq!(
             std::fs::read_to_string(dest.join("app.ts")).expect("tree"),
             "// mine\n",
@@ -504,6 +608,31 @@ mod tests {
             std::fs::read_to_string(dest.join("app.ts")).expect("tree"),
             "// v2\n"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_conflicting_local_work_rebases_cleanly_onto_the_new_pin() {
+        let root = scratch("rebase-ok");
+        let (repo, first, second) = upstream(&root);
+        let dest = root.join("app");
+        clone_pinned(&repo, &first, None, &dest).expect("clone");
+
+        // An untracked local file that does not conflict with upstream's change to `app.ts`.
+        std::fs::write(dest.join("notes.txt"), "my custom notes\n").expect("write");
+        assert!(dirty(&dest));
+
+        let pin = move_to(&dest, &second, None, false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pin.commit, second);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("app.ts")).expect("upstream change landed"),
+            "// v2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("notes.txt")).expect("local file survived"),
+            "my custom notes\n"
+        );
+        assert!(is_ancestor(&dest, &second, "HEAD"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
