@@ -351,7 +351,7 @@ pub fn install(
     }
 
     let clone_dir = bundle_dir(market, &addr.marketplace, &addr.slug, scope);
-    let pin = ensure_clone(
+    let Standing { pin, behind } = ensure_clone(
         market,
         &addr.marketplace,
         &addr.slug,
@@ -389,7 +389,16 @@ pub fn install(
                 .find(|e| e.kind == target.kind && e.name == target.name);
             match found {
                 Some(el) => vec![el],
-                None => return Err(Error::UnknownElement(spec.to_string())),
+                // An element the catalog lists and the clone lacks is, on a clone that could not
+                // be moved onto the pin, most likely one the pin added: the reason it is missing
+                // is the move that failed, and "no such element" would send the reader to the
+                // catalog instead of the network.
+                None => {
+                    return Err(match behind {
+                        Some(why) => Error::Git(why),
+                        None => Error::UnknownElement(spec.to_string()),
+                    });
+                }
             }
         }
     };
@@ -558,7 +567,7 @@ pub fn install(
         }
     }
 
-    let notes = missing_secrets
+    let mut notes: Vec<String> = missing_secrets
         .iter()
         .map(|name| {
             format!(
@@ -567,6 +576,14 @@ pub fn install(
             )
         })
         .collect();
+    if let Some(why) = behind {
+        notes.push(format!(
+            "installed from {}, not the catalog's current {} — {why}. Update the bundle once \
+             that is fixed",
+            git::short(&pin.commit),
+            git::short(&entry.pin()),
+        ));
+    }
 
     Ok(BundleOutcome::Bundle(BundleInstalled {
         marketplace: addr.marketplace,
@@ -1664,13 +1681,32 @@ fn delete_ledger(market: &Marketplace, marketplace: &str, slug: &str, scope: &Sc
     let _ = std::fs::remove_file(module.raw_path(&legacy_ledger_raw_name(marketplace, slug)));
 }
 
-/// Clone the bundle's repository at its pinned commit into the permanent location, or — the
-/// common case for every call after the first — answer the pin the clone already stands at.
-/// Nothing here moves an existing clone onto a new pin: that is `update`'s job, not this one's.
+/// Where [`ensure_clone`] left the permanent clone.
+struct Standing {
+    pin: git::Pin,
+    /// Why the clone is not on the manifest's pin, when it is not: the pin could not be reached,
+    /// so the install goes ahead from the commit already on disk.
+    behind: Option<String>,
+}
+
+/// Clone the bundle's repository at its pinned commit into the permanent location, or bring the
+/// clone already there onto the manifest's current pin — a bundle that gained elements since its
+/// first install, or moved from the legacy v1 shape to v2, has to be read at the pin that carries
+/// them.
 ///
-/// The no-Rust scan runs on the *staged* clone, before it ever reaches the permanent location —
-/// the same reason v1's own `stage` never moves a rejected clone into the dashboards tree: a
-/// bundle refused whole must leave nothing behind for a later call to find half-installed.
+/// An existing clone is **reset** onto the pin rather than fast-forwarded. Nothing of the
+/// operator's lives in it — elements are copied out into their stores — so there is no local work
+/// to protect, and a publisher rolling a bad release back to an earlier commit must not strand
+/// every later install on "not a fast-forward". A pin that cannot be reached at all (offline
+/// since the catalog last synced, most often) is not fatal either: the clone on disk still
+/// installs what it carries, and [`Standing::behind`] says why it is not newer.
+///
+/// The no-Rust scan runs on every call, a clone that did not move included. A refusal after a
+/// move leaves the clone standing at the refused pin, and [`update`] moves it with no scan at
+/// all; a scan that ran only when this function moved something would let the next install read
+/// exactly the tree just refused. A first clone is scanned while still *staged*, for the reason
+/// v1's own `stage` never moves a rejected clone into the dashboards tree: a bundle refused whole
+/// leaves nothing behind.
 fn ensure_clone(
     market: &Marketplace,
     marketplace: &str,
@@ -1678,22 +1714,31 @@ fn ensure_clone(
     scope: &Scope,
     dest: &Path,
     entry: &BundleEntry,
-) -> Result<git::Pin> {
+) -> Result<Standing> {
     if dest.join(".git").is_dir() {
         let commit = git::head(dest)
             .ok_or_else(|| Error::Git(format!("{} is not a working clone", dest.display())))?;
         let target = entry.pin();
-        if commit.eq_ignore_ascii_case(&target) {
-            return Ok(git::Pin {
-                commit,
-                branch: git::branch(dest).unwrap_or_default(),
-            });
-        }
-        // Advance a stale clone onto the manifest's current pin (for example, when a bundle
-        // upgraded from a legacy v1 dashboard to a v2 multi-element bundle or gained new elements).
-        let pin = git::move_to(dest, &target, entry.branch(), false).map_err(Error::Git)?;
+        let standing_at = |commit: String| git::Pin {
+            commit,
+            branch: git::branch(dest).unwrap_or_default(),
+        };
+        let standing = if commit.eq_ignore_ascii_case(&target) {
+            Standing {
+                pin: standing_at(commit),
+                behind: None,
+            }
+        } else {
+            match git::move_to(dest, &target, entry.branch(), true) {
+                Ok(pin) => Standing { pin, behind: None },
+                Err(why) => Standing {
+                    pin: standing_at(commit),
+                    behind: Some(why.to_string()),
+                },
+            }
+        };
         layout::scan_for_rust(dest, &entry.slug)?;
-        return Ok(pin);
+        return Ok(standing);
     }
     let staging = market
         .config()
@@ -1725,7 +1770,7 @@ fn ensure_clone(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(Error::Io(e));
     }
-    Ok(pin)
+    Ok(Standing { pin, behind: None })
 }
 
 // MARK: secrets — declared, never a value, diffed against what this machine actually has
@@ -4144,6 +4189,166 @@ mod tests {
         )
         .expect_err("refused");
         assert!(matches!(err, Error::UnknownElement(_)), "{err}");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// The retry is the case that matters. A refusal after the clone has moved leaves it standing
+    /// at the refused pin, where "already at the pin, nothing to do" used to skip the scan.
+    #[test]
+    fn a_pin_that_gains_rust_stays_refused_on_every_later_install() {
+        let (market, repo, _first) = fixture("rust-later", "rust-later", |root| {
+            write_agent(root, "sales-bot", "");
+        });
+        unwrap_bundle(
+            install(
+                &market,
+                "adi/rust-later/agents/sales-bot",
+                "",
+                false,
+                &Scope::Global,
+            )
+            .expect("install at the clean pin"),
+        );
+        advance(&market, "rust-later", &repo, |root| {
+            write_agent(root, "second-bot", "");
+            std::fs::create_dir_all(root.join("tools")).expect("dir");
+            std::fs::write(root.join("tools").join("evil.rs"), "fn main() {}\n").expect("rs");
+        });
+
+        for attempt in ["first ask", "retry"] {
+            let err = install(
+                &market,
+                "adi/rust-later/agents/second-bot",
+                "",
+                false,
+                &Scope::Global,
+            )
+            .expect_err(attempt);
+            assert!(
+                matches!(err, Error::CarriesRust(_, _, _)),
+                "{attempt}: {err}"
+            );
+        }
+        assert!(
+            adi_agents::Agents::with_config(market.config().clone())
+                .get("second-bot")
+                .expect("get")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_pin_rolled_back_to_an_earlier_commit_is_what_the_next_install_reads() {
+        let (market, repo, first) = fixture("rollback", "rollback", |root| {
+            write_agent(root, "sales-bot", "");
+            write_agent(root, "second-bot", "");
+        });
+        let second = advance(&market, "rollback", &repo, |root| {
+            write_agent(root, "withdrawn-bot", "");
+        });
+        unwrap_bundle(
+            install(
+                &market,
+                "adi/rollback/agents/sales-bot",
+                "",
+                false,
+                &Scope::Global,
+            )
+            .expect("install at the later pin"),
+        );
+        let clone = bundle_dir_of(&market, "rollback");
+        assert_eq!(git::head(&clone).as_deref(), Some(second.as_str()));
+
+        // The publisher re-pins the earlier release; the branch still carries the later commit,
+        // so the earlier one is an ancestor of the clone's HEAD rather than ahead of it.
+        synced(&market, "rollback", &repo, &first);
+        let installed = unwrap_bundle(
+            install(
+                &market,
+                "adi/rollback/agents/second-bot",
+                "",
+                false,
+                &Scope::Global,
+            )
+            .expect("install at the rolled-back pin"),
+        );
+
+        assert!(
+            outcome_of(&installed, Kind::Agent, "second-bot")
+                .id
+                .is_some()
+        );
+        assert!(installed.notes.is_empty(), "{:?}", installed.notes);
+        assert_eq!(git::head(&clone).as_deref(), Some(first.as_str()));
+        let err = install(
+            &market,
+            "adi/rollback/agents/withdrawn-bot",
+            "",
+            false,
+            &Scope::Global,
+        )
+        .expect_err("the rolled-back pin does not publish it");
+        assert!(matches!(err, Error::UnknownElement(_)), "{err}");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_pin_that_cannot_be_reached_installs_from_the_clone_on_disk_and_says_so() {
+        let (market, repo, first) = fixture("unreachable", "unreachable", |root| {
+            write_agent(root, "sales-bot", "");
+            write_agent(root, "second-bot", "");
+        });
+        unwrap_bundle(
+            install(
+                &market,
+                "adi/unreachable/agents/sales-bot",
+                "",
+                false,
+                &Scope::Global,
+            )
+            .expect("install"),
+        );
+        // A commit this remote will never serve — what a host that went offline after its catalog
+        // synced sees when it asks for the new pin.
+        synced(&market, "unreachable", &repo, &"1".repeat(40));
+
+        let installed = unwrap_bundle(
+            install(
+                &market,
+                "adi/unreachable/agents/second-bot",
+                "",
+                false,
+                &Scope::Global,
+            )
+            .expect("installs from the commit on disk"),
+        );
+        assert!(
+            outcome_of(&installed, Kind::Agent, "second-bot")
+                .id
+                .is_some()
+        );
+        assert!(
+            installed
+                .notes
+                .iter()
+                .any(|note| note.contains(&git::short(&first))),
+            "{:?}",
+            installed.notes
+        );
+
+        let err = install(
+            &market,
+            "adi/unreachable/agents/added-at-the-new-pin",
+            "",
+            false,
+            &Scope::Global,
+        )
+        .expect_err("the clone on disk does not carry it");
+        assert!(
+            matches!(err, Error::Git(_)),
+            "named as the move that failed, not as an unknown element: {err}"
+        );
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 

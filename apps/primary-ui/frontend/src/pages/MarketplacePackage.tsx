@@ -168,10 +168,16 @@ function MarketplaceInstallForm({
           <>
             <label className="block space-y-2 text-sm">
               <span>Project</span>
+              {/* Controlled on purpose. The project list loads only once this dialog is open, and
+                  when it arrives the stand-in option for `defaultProject` is replaced by the real
+                  one: an uncontrolled select falls back to "Choose a project" at that point while
+                  the form still holds the id, so the button stays enabled and the browser's own
+                  required-field prompt blocks the submit. */}
               <select
                 aria-label="Project"
                 required
                 {...register("project", { required: true })}
+                value={project}
                 className={inputClass}
               >
                 <option value="">
@@ -842,7 +848,8 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
                         <div>
                           <p className="text-sm font-medium">{dash.name}</p>
                           <p className="text-muted-foreground mt-1 text-xs">
-                            {dash.id} · {dash.started ? "Started" : "Not started"}
+                            {dash.id} · {dash.started ? "Started" : "Not started"} ·{" "}
+                            {dash.commit.slice(0, 9)}
                           </p>
                         </div>
                         <div className="flex flex-wrap gap-2">
@@ -865,14 +872,36 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
                             )
                           )}
                           {dash.outdated && (
-                            <Button
-                              {...disabled}
-                              variant="outline"
-                              size="sm"
-                              onClick={() => void act("update", { id: dash.id, force: false })}
-                            >
-                              Update
-                            </Button>
+                            <>
+                              <Button
+                                {...disabled}
+                                variant="outline"
+                                size="sm"
+                                aria-label={`Update ${dash.name}`}
+                                onClick={() => void act("update", { id: dash.id, force: false })}
+                              >
+                                Update
+                              </Button>
+                              {/* A copy folded into this card has no card of its own, so this is
+                                  the only place its way out of a refused update can live. */}
+                              <Button
+                                {...disabled}
+                                variant="ghost"
+                                size="sm"
+                                aria-label={`Force update ${dash.name}`}
+                                onClick={() => {
+                                  setError(null);
+                                  setConfirmation({
+                                    title: "Force update",
+                                    description: `Reset ${dash.name} to the published commit? Local changes and commits will be lost.`,
+                                    path: "update",
+                                    body: { id: dash.id, force: true },
+                                  });
+                                }}
+                              >
+                                Force update…
+                              </Button>
+                            </>
                           )}
                         </div>
                       </li>

@@ -2598,9 +2598,9 @@ A credential a test resolved, and what to inject for it: `None` when the backend
 
 ```rust
 #[derive(Debug)]
-struct Credential {
-    description: String,
-    env: Option<(String, String)>,
+pub(crate) struct Credential {
+    pub(crate) description: String,
+    pub(crate) env: Option<(String, String)>,
 }
 ```
 

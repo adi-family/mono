@@ -4,16 +4,16 @@
 
 > Apps from a manifest you host anywhere: sources in the store config, a cached sync, and an install that clones a repository at a pinned commit without starting it.
 
-40 structs · 9 enums · 1 type alias across 14 files.
+41 structs · 10 enums · 1 type alias across 14 files.
 
 ## Index
 
 - [`src/address.rs`](#srcaddressrs) — `Address`, `ElementAddress`
 - [`src/binary.rs`](#srcbinaryrs) — `ArchiveFormat`, `PlatformArtifact`, `BinaryManifest`, `StoredBinaryManifest`, `InstalledBinary`, `Binaries`
-- [`src/bundle.rs`](#srcbundlers) — `ElementOutcome`, `BundleInstalled`, `BundleOutcome`, `LedgerElement`, `Ledger`, `ElementUpdateOutcome`, `BundleUpdated`, `ElementUninstalled`, `ServiceStarted`, `Landed`, `Relanded`, `Renames`, `BundleStatus`, `BundleInstall`, `BundleElementRow`, `Stores`
+- [`src/bundle.rs`](#srcbundlers) — `ElementOutcome`, `BundleInstalled`, `BundleOutcome`, `LedgerElement`, `Ledger`, `ElementUpdateOutcome`, `BundleUpdated`, `ElementUninstalled`, `ServiceStarted`, `Landed`, `Relanded`, `Renames`, `BundleStatus`, `BundleInstall`, `BundleElementRow`, `Stores`, `Standing`
 - [`src/cache.rs`](#srccachers) — `Envelope`, `SourceState`
 - [`src/error.rs`](#srcerrorrs) — `Error`, `Result`
-- [`src/git.rs`](#srcgitrs) — `Pin`
+- [`src/git.rs`](#srcgitrs) — `Pin`, `MoveError`
 - [`src/install.rs`](#srcinstallrs) — `InstallRecord`, `CachedApp`, `AppMedia`, `AppInstall`, `Installed`, `Started`, `Updated`
 - [`src/kind.rs`](#srckindrs) — `Kind`
 - [`src/layout.rs`](#srclayoutrs) — `Layout`, `LayoutElement`
@@ -408,6 +408,17 @@ struct Stores {
 }
 ```
 
+### struct `Standing`
+
+Where `ensure_clone` left the permanent clone.
+
+```rust
+struct Standing {
+    pin: git::Pin,
+    behind: Option<String>,
+}
+```
+
 ---
 
 ## `src/cache.rs`
@@ -492,6 +503,8 @@ pub enum Error {
     NotInstalled(String),
     #[error( "{0} has uncommitted changes — commit or stash them first, or force the update to reset \ onto the pin and lose them" )]
     Dirty(String),
+    #[error( "{0} has local changes that conflict with the update — ask your ADI agent to update the \ application to save your changes, or force the update to reset onto the pin and lose them" )]
+    MergeConflict(String),
     #[error("{0}")]
     Fetch(String),
     #[error( "{0} publishes an element with no kind — one of agent, tool, dashboard, llm, embedding, \ service, trigger, project, template, mcp, binary is required" )]
@@ -544,6 +557,18 @@ Where a working copy stands: the commit checked out, and the branch it is on.
 pub struct Pin {
     pub commit: String,
     pub branch: String,
+}
+```
+
+### enum `MoveError`
+
+Why `move_to` could not move a working copy onto a pin.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveError {
+    Conflict(String),
+    Git(String),
 }
 ```
 

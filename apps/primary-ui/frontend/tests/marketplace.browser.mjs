@@ -40,7 +40,7 @@ async function until(fn, description, timeout = 20000) {
 const pixel = "data:image/svg+xml;base64," + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><rect width="100" height="60" fill="red"/></svg>').toString("base64");
 const fixture = { sources: [{name:"custom",url:"https://example.test/manifest.json"}], apps: [
   {marketplace:"custom",slug:"legacy",name:"Legacy App",description:"Dashboard package with a description that runs past one line.",summary:"One line for the card",version:"1.0",repo:"https://github.com/example/legacy.git",commit:"a".repeat(40),keywords:[],gallery:[{url:pixel,kind:"image",caption:"Preview"},{url:pixel,kind:"image",caption:"Second preview"}],elements:[],installs:[{id:"legacy-copy",name:"My copy",started:false,outdated:true,commit:"b".repeat(40)}],bundle:null},
-  {marketplace:"custom",slug:"bundle",name:"Worker Bundle",description:"A scoped bundle",version:"1.0",repo:"https://github.com/example/bundle.git",commit:"a".repeat(40),keywords:[],gallery:[],elements:[{kind:"service",name:"worker"},{kind:"dashboard",name:"board"}],installs:[],bundle:{declared:2,elements:[{kind:"services",name:"worker",description:"Background service"},{kind:"dashboards",name:"board",description:"The board"}],installs:[{project:"project-one",project_name:"One",commit:"b".repeat(40),outdated:true,missing_secrets:["API_TOKEN"],elements:[{kind:"services",name:"worker",id:"worker",started:false}]},{project:"project-two",project_name:"Two",commit:"b".repeat(40),outdated:true,missing_secrets:[],elements:[{kind:"services",name:"worker",id:"worker",started:false},{kind:"dashboards",name:"board",id:"board"}]}]}}
+  {marketplace:"custom",slug:"bundle",name:"Worker Bundle",description:"A scoped bundle",version:"1.0",repo:"https://github.com/example/bundle.git",commit:"a".repeat(40),keywords:[],gallery:[],elements:[{kind:"service",name:"worker"},{kind:"dashboard",name:"board"}],installs:[{id:"old-board",name:"Old board",project:"project-two",project_name:"Two",started:true,outdated:true,commit:"d".repeat(40)}],bundle:{declared:2,elements:[{kind:"services",name:"worker",description:"Background service"},{kind:"dashboards",name:"board",description:"The board"}],installs:[{project:"project-one",project_name:"One",commit:"b".repeat(40),outdated:true,missing_secrets:["API_TOKEN"],elements:[{kind:"services",name:"worker",id:"worker",started:false}]},{project:"project-two",project_name:"Two",commit:"b".repeat(40),outdated:true,missing_secrets:[],elements:[{kind:"services",name:"worker",id:"worker",started:false},{kind:"dashboards",name:"board",id:"board"}]}]}}
 ]};
 // The bundle's dashboard element is a row in this machine's Dashboards registry: archived until started.
 let boardStarted=false;
@@ -228,6 +228,27 @@ try {
     await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
     await until(()=>evaluate(`!${q('[data-slot="marketplace-install-form"]')}`),'Escape closes install');
     assert.equal(mutations.length,count);
+  });
+  await check("A preselected project survives the project list loading",async()=>{
+    // A fresh document, so the project list is fetched only once the dialog is open — the moment
+    // the select used to fall back to its placeholder while the form still held the project.
+    await packagePage('bundle');
+    await click('button[aria-label="Install worker"]');
+    await until(()=>evaluate(`!!${q('[data-slot="marketplace-install-form"]')}`),'install form opens');
+    await until(()=>evaluate(`document.querySelectorAll('select[aria-label="Project"] option').length===3`),'projects load');
+    assert.equal(await evaluate(`${q('select[aria-label="Project"]')}.value`),'project-one','the preselected project is still selected');
+    await submitInstall();
+    assert.equal(mutations.at(-1).body.project,'project-one');assert.equal(mutations.at(-1).body.element,'services/worker');
+  });
+  await check("A legacy copy folded into a bundle card keeps its commit and its force update",async()=>{
+    // "Old board" is a v1 copy in a project that also holds a bundle install, so it has no card of its own.
+    assert.match(await evaluate(`${q('button[aria-label="Force update Old board"]')}.closest('li').textContent`),/old-board · Started · d{9}/);
+    await click('button[aria-label="Update Old board"]');
+    await until(()=>mutations.at(-1)?.path==='/api/marketplace/update','legacy update request');
+    assert.deepEqual(mutations.at(-1).body,{id:'old-board',force:false});
+    await until(()=>evaluate(`!${q('[data-slot="marketplace-install"]')}.disabled`),'update settles');
+    await click('button[aria-label="Force update Old board"]');await confirmation();
+    assert.deepEqual(mutations.at(-1),{path:'/api/marketplace/update',body:{id:'old-board',force:true}});
   });
   await check("Start and safe update call existing APIs",async()=>{
     await packagePage('legacy');
