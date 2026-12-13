@@ -134,6 +134,64 @@ pub struct BundleEntry {
     /// Absent is legal — an old-shape publisher, or one who has not written a preview yet — and installs exactly as the tree reads, without one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<Element>,
+    /// Primary Store category slug (e.g. `"news"`, `"finance"`, `"games"`). Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Optional additional category slugs. Display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// Short noun phrase describing what the bundle is. Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    /// Bullet points of what the bundle does. Display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// How the bundle is used once running, in Markdown. Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    /// What the bundle needs beyond ADI itself. Display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    /// Publisher-supplied FAQ entries. Display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faq: Vec<Question>,
+    /// Software licence (e.g. `"MIT"`). Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Publisher identity (name + optional https URL). Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<Publisher>,
+    /// Publication date of the listed version (`YYYY-MM-DD`). Display only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    /// Release history, newest first. Display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changelog: Vec<Release>,
+}
+
+/// One publisher FAQ entry in a bundle's listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub q: String,
+    pub a: String,
+}
+
+/// One release entry in a bundle's changelog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Publisher metadata on a bundle's listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publisher {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// One element a bundle's manifest previews.
@@ -210,6 +268,9 @@ pub struct Media {
     /// on a clip, since a video with no poster is a black rectangle until somebody presses play.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster: Option<String>,
+    /// Accessible description of what the picture shows. Falls back to `caption` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
 }
 
 /// What a gallery entry is.
@@ -264,6 +325,15 @@ impl Media {
             .as_deref()
             .map(str::trim)
             .filter(|caption| !caption.is_empty())
+    }
+
+    /// Accessible description, if the entry publishes one.
+    #[must_use]
+    pub fn alt(&self) -> Option<&str> {
+        self.alt
+            .as_deref()
+            .map(str::trim)
+            .filter(|alt| !alt.is_empty())
     }
 }
 

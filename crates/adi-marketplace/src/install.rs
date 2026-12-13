@@ -120,6 +120,39 @@ pub struct CachedApp {
     pub branch: Option<String>,
     /// Every copy of this app installed here — empty when there is none.
     pub installs: Vec<AppInstall>,
+    /// Primary Store category slug, when published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Additional Store category slugs, when published.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// Short noun phrase describing what the bundle is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    /// Bullet points of what the bundle does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// How the bundle is used once running, in Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    /// What the bundle needs beyond ADI itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    /// Publisher-supplied FAQ entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faq: Vec<crate::manifest::Question>,
+    /// Software licence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Publisher identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<crate::manifest::Publisher>,
+    /// Publication date of the listed version (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    /// Release history, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changelog: Vec<crate::manifest::Release>,
 }
 
 /// One picture or clip of an app, as a listing hands it on: the kind resolved once here, so no
@@ -130,6 +163,8 @@ pub struct AppMedia {
     pub kind: MediaKind,
     pub caption: Option<String>,
     pub poster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
 }
 
 /// One installed copy of an app.
@@ -283,6 +318,7 @@ pub fn cached_apps(config: &Config) -> Vec<CachedApp> {
                     kind: media.kind(),
                     caption: media.caption().map(str::to_string),
                     poster: media.poster().map(str::to_string),
+                    alt: media.alt().map(str::to_string),
                 })
                 .collect();
             apps.push(CachedApp {
@@ -300,6 +336,17 @@ pub fn cached_apps(config: &Config) -> Vec<CachedApp> {
                 commit: pin,
                 branch: entry.branch,
                 installs,
+                category: entry.category,
+                categories: entry.categories,
+                tagline: entry.tagline,
+                features: entry.features,
+                usage: entry.usage,
+                requirements: entry.requirements,
+                faq: entry.faq,
+                license: entry.license,
+                publisher: entry.publisher,
+                released: entry.released,
+                changelog: entry.changelog,
             });
         }
     }

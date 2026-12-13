@@ -1,0 +1,1251 @@
+/* ADI Store design system scoped to the in-app Marketplace (`/marketplace` and `/marketplace/:m/:s`).
+   Mirrors `adi-store/src/styles/global.css` + `design/tokens.css` for both light and dark modes
+   without leaking any styles outside `.adi-store`. */
+
+.adi-store {
+  /* Light mode tokens (matches design/tokens.css .light) */
+  --st-bg-side: #f4f3f0;
+  --st-bg: #fbfaf8;
+  --st-bg-hover: #f1efeb;
+  --st-bg-raise: #ffffff;
+  --st-bg-active: #ebe8e2;
+  --st-line: rgba(0, 0, 0, 0.08);
+  --st-line-strong: rgba(0, 0, 0, 0.14);
+  --st-ink: #17150f;
+  --st-ink-2: #55514a;
+  --st-ink-3: #8c8780;
+  --st-code: #3d3a34;
+  --st-code-bg: rgba(0, 0, 0, 0.06);
+  --st-accent: #d6431c;
+  --st-accent-hover: #c23a15;
+  --st-on-accent: #ffffff;
+  --st-ok: #4cb77a;
+  --st-warn: #e0a84b;
+  --st-err: #e25c5c;
+  --st-ok-soft: rgba(76, 183, 122, 0.14);
+  --st-warn-soft: rgba(224, 168, 75, 0.16);
+  --st-err-soft: rgba(226, 92, 92, 0.12);
+  --st-chip: rgba(0, 0, 0, 0.06);
+  --st-chip-hover: rgba(0, 0, 0, 0.1);
+  --st-btn: rgba(0, 0, 0, 0.06);
+  --st-btn-hover: rgba(0, 0, 0, 0.1);
+  --st-focus: var(--st-accent);
+
+  --st-r-sm: 4px;
+  --st-r: 6px;
+  --st-r-lg: 10px;
+  --st-r-pill: 999px;
+  --st-transition: 120ms ease;
+
+  --st-s1: 4px;
+  --st-s2: 8px;
+  --st-s3: 12px;
+  --st-s4: 16px;
+  --st-s6: 24px;
+  --st-s8: 32px;
+  --st-s12: 48px;
+  --st-s16: 64px;
+
+  --st-fs-ui: 14px;
+  --st-fs-ui-sm: 13.5px;
+  --st-fs-small: 13px;
+  --st-fs-label: 12px;
+  --st-fs-mono: 12.5px;
+  --st-container: 1200px;
+
+  background: var(--st-bg);
+  color: var(--st-ink);
+  font-size: var(--st-fs-ui);
+  line-height: 1.5;
+  font-feature-settings: "tnum";
+  min-height: 100%;
+}
+
+.dark .adi-store {
+  /* Dark mode tokens (matches design/tokens.css :root) */
+  --st-bg-side: #101010;
+  --st-bg: #161616;
+  --st-bg-hover: #1b1b1b;
+  --st-bg-raise: #1e1e1e;
+  --st-bg-active: #232323;
+  --st-line: rgba(255, 255, 255, 0.07);
+  --st-line-strong: rgba(255, 255, 255, 0.13);
+  --st-ink: #eceae6;
+  --st-ink-2: #a9a6a0;
+  --st-ink-3: #6f6c67;
+  --st-code: #d6d3cd;
+  --st-code-bg: rgba(255, 255, 255, 0.07);
+  --st-accent: #e8532a;
+  --st-accent-hover: #f05f35;
+  --st-on-accent: #ffffff;
+  --st-ok-soft: rgba(76, 183, 122, 0.12);
+  --st-warn-soft: rgba(224, 168, 75, 0.12);
+  --st-err-soft: rgba(226, 92, 92, 0.12);
+  --st-chip: rgba(255, 255, 255, 0.07);
+  --st-chip-hover: rgba(255, 255, 255, 0.11);
+  --st-btn: rgba(255, 255, 255, 0.08);
+  --st-btn-hover: rgba(255, 255, 255, 0.12);
+  --st-focus: var(--st-ink-2);
+}
+
+.adi-store code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--st-fs-mono);
+  color: var(--st-code);
+  background: var(--st-code-bg);
+  padding: 1px 5px;
+  border-radius: var(--st-r-sm);
+}
+
+.adi-store .st-c {
+  width: min(var(--st-container), 100% - 48px);
+  margin-inline: auto;
+}
+
+.adi-store .st-link {
+  color: var(--st-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--st-line-strong);
+  text-underline-offset: 3px;
+}
+
+.adi-store .st-link:hover {
+  text-decoration-color: var(--st-ink-2);
+}
+
+/* ---- flat store buttons (override global 3D glass sheen inside .adi-store) ---- */
+.adi-store .st-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--st-s2);
+  padding: 7px 14px;
+  border: 0;
+  border-radius: var(--st-r);
+  background: var(--st-btn);
+  color: var(--st-ink);
+  font-size: var(--st-fs-ui-sm);
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: none;
+  box-shadow: none;
+  transition: background var(--st-transition);
+}
+
+.adi-store .st-btn::after {
+  display: none !important;
+}
+
+.adi-store .st-btn:hover:not(:disabled) {
+  background: var(--st-btn-hover);
+}
+
+.adi-store .st-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.adi-store .st-btn code {
+  padding: 0;
+  background: none;
+  color: var(--st-ink-2);
+}
+
+.adi-store .st-btn-sm {
+  padding: 5px 11px;
+  font-size: var(--st-fs-small);
+}
+
+.adi-store .st-btn-ghost {
+  background: transparent;
+  color: var(--st-ink-2);
+}
+
+.adi-store .st-btn-ghost:hover:not(:disabled) {
+  background: var(--st-btn);
+  color: var(--st-ink);
+}
+
+/* The page's one orange. */
+.adi-store .st-btn-primary {
+  background: var(--st-accent);
+  color: var(--st-on-accent);
+}
+
+.adi-store .st-btn-primary:hover:not(:disabled) {
+  background: var(--st-accent-hover);
+}
+
+.adi-store .st-btn-cta {
+  gap: var(--st-s3);
+  padding: 10px var(--st-s4) 10px var(--st-s3);
+  text-align: left;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.adi-store .st-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--st-r);
+  background: transparent;
+  color: var(--st-ink-2);
+  cursor: pointer;
+  box-shadow: none;
+  transition: background var(--st-transition);
+}
+
+.adi-store .st-icon-btn::after {
+  display: none !important;
+}
+
+.adi-store .st-icon-btn:hover {
+  background: var(--st-btn);
+  color: var(--st-ink);
+}
+
+/* ---- pills, dots, tags ---- */
+.adi-store .st-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: var(--st-r-pill);
+  background: var(--st-ok-soft);
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-label);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.adi-store .st-pill-warn {
+  background: var(--st-warn-soft);
+}
+
+.adi-store .st-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--st-ink-3);
+  flex: none;
+}
+
+.adi-store .st-dot-ok {
+  background: var(--st-ok);
+}
+
+.adi-store .st-dot-warn {
+  background: var(--st-warn);
+}
+
+.adi-store .st-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--st-s2);
+}
+
+.adi-store .st-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: var(--st-r-pill);
+  background: var(--st-chip);
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-label);
+  white-space: nowrap;
+}
+
+/* ---- notices ---- */
+.adi-store .st-notice {
+  padding: var(--st-s3) var(--st-s4);
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-raise);
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-ui);
+  white-space: pre-wrap;
+}
+
+.adi-store .st-notice-err {
+  border-color: rgba(226, 92, 92, 0.35);
+  background: var(--st-err-soft);
+  color: var(--st-err);
+}
+
+/* ---- breadcrumb ---- */
+.adi-store .st-crumbs {
+  display: flex;
+  align-items: center;
+  gap: var(--st-s3);
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-ui-sm);
+}
+
+.adi-store .st-crumbs-back {
+  display: inline-flex;
+  align-items: center;
+  margin-left: -4px;
+  padding: 4px;
+  border-radius: var(--st-r);
+  color: var(--st-ink-2);
+}
+
+.adi-store .st-crumbs-back:hover {
+  background: var(--st-btn);
+  color: var(--st-ink);
+}
+
+.adi-store .st-crumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--st-s1) var(--st-s3);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.adi-store .st-crumbs li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--st-s3);
+}
+
+.adi-store .st-crumbs li + li::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-top: 1.5px solid var(--st-ink-3);
+  border-right: 1.5px solid var(--st-ink-3);
+  transform: rotate(45deg);
+}
+
+.adi-store .st-crumbs a:hover {
+  color: var(--st-ink);
+}
+
+.adi-store .st-crumbs [aria-current] {
+  color: var(--st-ink);
+  font-weight: 500;
+}
+
+/* ---- front page / catalog ---- */
+.adi-store .st-front {
+  padding-block: var(--st-s8) var(--st-s16);
+}
+
+.adi-store .st-front > * + * {
+  margin-top: var(--st-s6);
+}
+
+.adi-store .st-intro h1 {
+  font-size: clamp(24px, 3vw, 30px);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--st-ink);
+}
+
+.adi-store .st-intro .st-lede {
+  max-width: 78ch;
+  margin-top: var(--st-s2);
+  color: var(--st-ink-2);
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.adi-store .st-surface {
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-raise);
+}
+
+/* Lead: featured bundle + how it works */
+.adi-store .st-lead {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+  gap: var(--st-s4);
+}
+
+.adi-store .st-feature {
+  padding: var(--st-s4);
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-raise);
+}
+
+.adi-store .st-feature-label {
+  margin-bottom: var(--st-s3);
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-label);
+}
+
+.adi-store .st-feature-body {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--st-s4);
+}
+
+.adi-store .st-feature-shot {
+  flex: 0 0 232px;
+  overflow: hidden;
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r);
+  background: var(--st-bg-side);
+}
+
+.adi-store .st-feature-shot img {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  object-position: top left;
+  display: block;
+}
+
+.adi-store .st-feature-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.adi-store .st-feature-title {
+  display: flex;
+  align-items: center;
+  gap: var(--st-s3);
+}
+
+.adi-store .st-feature-title h2 {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--st-ink);
+}
+
+.adi-store .st-feature-title h2 a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.adi-store .st-feature-tag {
+  align-self: flex-start;
+  margin-left: auto;
+}
+
+.adi-store .st-feature-desc {
+  max-width: 72ch;
+  margin-top: var(--st-s3);
+  color: var(--st-ink-2);
+}
+
+.adi-store .st-feature-act {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--st-s2);
+  margin-top: var(--st-s4);
+}
+
+.adi-store .st-how {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: var(--st-s6);
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-side);
+}
+
+.adi-store .st-how h2 {
+  margin-bottom: var(--st-s2);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--st-ink);
+}
+
+.adi-store .st-how p {
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-ui-sm);
+}
+
+/* Filter chips + search bar */
+.adi-store .st-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--st-s3);
+}
+
+.adi-store .st-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--st-s2);
+}
+
+.adi-store .st-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px var(--st-s3);
+  border: 1px solid var(--st-line-strong);
+  border-radius: var(--st-r-pill);
+  background: transparent;
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-small);
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background var(--st-transition), color var(--st-transition);
+}
+
+.adi-store .st-chip::after {
+  display: none !important;
+}
+
+.adi-store .st-chip:hover {
+  background: var(--st-bg-hover);
+  color: var(--st-ink);
+}
+
+.adi-store .st-chip.is-on {
+  border-color: var(--st-ink);
+  background: var(--st-ink);
+  color: var(--st-bg);
+  font-weight: 500;
+}
+
+.adi-store .st-search {
+  position: relative;
+  flex: 0 1 300px;
+  width: 100%;
+  min-width: 220px;
+}
+
+.adi-store .st-search-ic {
+  position: absolute;
+  top: 50%;
+  left: var(--st-s3);
+  transform: translateY(-50%);
+  color: var(--st-ink-3);
+  pointer-events: none;
+}
+
+.adi-store .st-search input {
+  width: 100%;
+  padding: 7px 32px 7px 34px;
+  border: 1px solid var(--st-line-strong);
+  border-radius: var(--st-r);
+  background: var(--st-bg-raise);
+  color: var(--st-ink);
+  font-size: var(--st-fs-ui);
+  outline: none;
+}
+
+.adi-store .st-search input:focus-visible {
+  outline: 2px solid var(--st-focus);
+  outline-offset: 1px;
+}
+
+.adi-store .st-search input::placeholder {
+  color: var(--st-ink-3);
+}
+
+.adi-store .st-search-clear {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--st-ink-3);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 2px;
+}
+
+.adi-store .st-search-clear:hover {
+  color: var(--st-ink);
+}
+
+.adi-store .st-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--st-s3);
+}
+
+.adi-store .st-count {
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-small);
+}
+
+/* Shelf grid & Store cards */
+.adi-store .st-shelf {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(264px, 1fr));
+  gap: var(--st-s4);
+}
+
+.adi-store .st-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-raise);
+  overflow: hidden;
+  transition: background var(--st-transition), border-color var(--st-transition);
+}
+
+.adi-store .st-card:hover {
+  border-color: var(--st-line-strong);
+  background: var(--st-bg-hover);
+}
+
+.adi-store .st-card-link {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--st-s3);
+  padding: var(--st-s4);
+  color: inherit;
+  text-decoration: none;
+}
+
+.adi-store .st-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--st-s3);
+}
+
+.adi-store .st-app-icon {
+  flex: none;
+  border-radius: var(--st-r-lg);
+  object-fit: contain;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--st-bg-active);
+  color: var(--st-ink-3);
+}
+
+.adi-store .st-card-id {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.adi-store .st-card-name {
+  overflow: hidden;
+  color: var(--st-ink);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.adi-store .st-card-by {
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-small);
+}
+
+.adi-store .st-card-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-ui-sm);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+.adi-store .st-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--st-s2);
+  margin-top: auto;
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-small);
+}
+
+/* ---- item detail page ---- */
+.adi-store .st-band {
+  border-bottom: 1px solid var(--st-line);
+  background: var(--st-bg-side);
+}
+
+.adi-store .st-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--st-s12);
+  padding-block: var(--st-s6) var(--st-s12);
+}
+
+.adi-store .st-hero-solo {
+  grid-template-columns: minmax(0, 760px);
+}
+
+.adi-store .st-item-head {
+  display: flex;
+  align-items: center;
+  gap: var(--st-s6);
+  margin-top: var(--st-s6);
+}
+
+.adi-store .st-item-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--st-s2) var(--st-s4);
+}
+
+.adi-store .st-item-title h1 {
+  font-size: clamp(26px, 3.4vw, 34px);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--st-ink);
+}
+
+.adi-store .st-byline {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: var(--st-s2);
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-ui);
+}
+
+.adi-store .st-byline span + span::before,
+.adi-store .st-trust li + li::before {
+  content: "·";
+  margin-inline: var(--st-s2);
+  color: var(--st-ink-3);
+}
+
+.adi-store .st-byline a:hover {
+  color: var(--st-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.adi-store .st-item-lede {
+  max-width: 60ch;
+  margin-top: var(--st-s6);
+  color: var(--st-ink);
+  font-size: 16.5px;
+  line-height: 1.55;
+}
+
+.adi-store .st-cta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: var(--st-s3);
+  margin-top: var(--st-s6);
+}
+
+.adi-store .st-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--st-s2);
+  margin-top: var(--st-s4);
+}
+
+.adi-store .st-trust {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: var(--st-s6);
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-small);
+  list-style: none;
+  padding: 0;
+}
+
+/* Gallery */
+.adi-store .st-gallery {
+  min-width: 0;
+}
+
+.adi-store .st-stage {
+  overflow: hidden;
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-raise);
+}
+
+.adi-store .st-stage img,
+.adi-store .st-stage video {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 58vh;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+}
+
+.adi-store .st-gallery-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--st-s2);
+  min-height: 40px;
+  margin-top: var(--st-s3);
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-small);
+}
+
+.adi-store .st-gallery-caption {
+  flex: 1;
+  min-width: 0;
+  padding-top: 4px;
+}
+
+.adi-store .st-gallery-counter {
+  padding-top: 5px;
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-label);
+  white-space: nowrap;
+}
+
+.adi-store .st-thumbs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  gap: var(--st-s2);
+  margin-top: var(--st-s2);
+}
+
+.adi-store .st-thumb {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  padding: 0;
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r);
+  background: var(--st-bg-raise);
+  aspect-ratio: 16 / 10;
+  opacity: 0.72;
+  cursor: pointer;
+  box-shadow: none;
+  transition: opacity var(--st-transition);
+}
+
+.adi-store .st-thumb::after {
+  display: none !important;
+}
+
+.adi-store .st-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+  display: block;
+}
+
+.adi-store .st-thumb:hover {
+  opacity: 1;
+}
+
+.adi-store .st-thumb.is-on {
+  border-color: var(--st-ink-2);
+  outline: 1px solid var(--st-ink-2);
+  opacity: 1;
+}
+
+.adi-store .st-thumb-play {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--st-ink);
+}
+
+/* Detail body + right sidebar */
+.adi-store .st-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  align-items: start;
+  gap: var(--st-s12);
+  padding-block: var(--st-s12);
+}
+
+.adi-store .st-detail-main > section + section {
+  margin-top: var(--st-s12);
+}
+
+.adi-store .st-detail-main > section > h2,
+.adi-store .st-detail-main > section > h3 {
+  margin-bottom: var(--st-s4);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--st-ink);
+}
+
+/* Parts ("What's inside") */
+.adi-store .st-parts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
+  gap: var(--st-s4);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.adi-store .st-part {
+  display: flex;
+  flex-direction: column;
+  gap: var(--st-s2);
+  padding: var(--st-s4);
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-raise);
+}
+
+.adi-store .st-part-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--st-s2);
+}
+
+.adi-store .st-part-kind {
+  color: var(--st-ink);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.adi-store .st-part-desc {
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-ui-sm);
+}
+
+.adi-store .st-part-act {
+  margin-top: auto;
+  padding-top: var(--st-s2);
+}
+
+/* Installed copies (in-app management cards in Store style) */
+.adi-store .st-installed-card {
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-raise);
+  padding: var(--st-s4);
+}
+
+.adi-store .st-installed-card + .st-installed-card {
+  margin-top: var(--st-s4);
+}
+
+.adi-store .st-installed-list {
+  margin-top: var(--st-s3);
+  border-top: 1px solid var(--st-line);
+}
+
+.adi-store .st-installed-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--st-s3);
+  padding-block: var(--st-s3);
+}
+
+.adi-store .st-installed-row + .st-installed-row {
+  border-top: 1px solid var(--st-line);
+}
+
+/* How installing works */
+.adi-store .st-points {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--st-s6) var(--st-s8);
+}
+
+.adi-store .st-point {
+  display: flex;
+  gap: var(--st-s3);
+}
+
+.adi-store .st-point h3 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--st-ink);
+}
+
+.adi-store .st-point p {
+  margin-top: var(--st-s1);
+  color: var(--st-ink-2);
+}
+
+/* Features & requirements & Q&A */
+.adi-store .st-checks {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.adi-store .st-checks li {
+  display: flex;
+  gap: var(--st-s3);
+  max-width: 76ch;
+  color: var(--st-ink-2);
+}
+
+.adi-store .st-checks li + li {
+  margin-top: var(--st-s2);
+}
+
+.adi-store .st-bullets {
+  max-width: 76ch;
+  padding-left: 20px;
+  color: var(--st-ink-2);
+  list-style: disc;
+}
+
+.adi-store .st-bullets li + li {
+  margin-top: var(--st-s1);
+}
+
+.adi-store .st-qa > div + div {
+  margin-top: var(--st-s6);
+}
+
+.adi-store .st-qa h3 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--st-ink);
+}
+
+.adi-store .st-qa p {
+  max-width: 76ch;
+  margin-top: var(--st-s1);
+  color: var(--st-ink-2);
+}
+
+/* Prose wrapper over ChatMarkdown */
+.adi-store .st-prose {
+  max-width: 76ch;
+  color: var(--st-ink-2);
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+.adi-store .st-prose .chat-markdown :where(h1, h2, h3, h4) {
+  color: var(--st-ink);
+}
+
+.adi-store .st-prose .chat-markdown strong {
+  color: var(--st-ink);
+}
+
+.adi-store .st-prose .chat-markdown pre {
+  background: var(--st-bg-raise);
+  border-color: var(--st-line);
+  border-radius: var(--st-r-lg);
+}
+
+.adi-store .st-prose .chat-markdown th {
+  border: 0;
+  border-bottom: 1px solid var(--st-line-strong);
+  background: transparent;
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-label);
+  font-weight: 400;
+  padding: 9px var(--st-s4) 9px 0;
+}
+
+.adi-store .st-prose .chat-markdown td {
+  border: 0;
+  border-bottom: 1px solid var(--st-line);
+  padding: 9px var(--st-s4) 9px 0;
+}
+
+/* Details sidebar */
+.adi-store .st-detail-side {
+  display: grid;
+  gap: var(--st-s4);
+}
+
+@media (min-width: 1001px) {
+  .adi-store .st-detail-side {
+    position: sticky;
+    top: var(--st-s6);
+  }
+}
+
+.adi-store .st-panel {
+  padding: var(--st-s4);
+  border: 1px solid var(--st-line);
+  border-radius: var(--st-r-lg);
+  background: var(--st-bg-raise);
+}
+
+.adi-store .st-panel h2 {
+  margin-bottom: var(--st-s2);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--st-ink);
+}
+
+.adi-store .st-kv > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--st-s4);
+  padding-block: 6px;
+  font-size: var(--st-fs-small);
+}
+
+.adi-store .st-kv dt {
+  color: var(--st-ink-3);
+  white-space: nowrap;
+}
+
+.adi-store .st-kv dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--st-s1) var(--st-s2);
+  min-width: 0;
+  color: var(--st-ink-2);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.adi-store .st-kv a:hover {
+  color: var(--st-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.adi-store .st-panel-note {
+  margin-top: var(--st-s2);
+  padding-top: var(--st-s3);
+  border-top: 1px solid var(--st-line);
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-label);
+}
+
+.adi-store .st-panel-note code {
+  display: block;
+  margin-top: var(--st-s1);
+  padding: 0;
+  background: none;
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-label);
+  word-break: break-all;
+}
+
+.adi-store .st-releases {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.adi-store .st-releases li + li {
+  margin-top: var(--st-s3);
+  padding-top: var(--st-s3);
+  border-top: 1px solid var(--st-line);
+}
+
+.adi-store .st-release-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--st-s2);
+  font-size: var(--st-fs-small);
+}
+
+.adi-store .st-release-latest {
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-label);
+}
+
+.adi-store .st-release-head time {
+  margin-left: auto;
+  color: var(--st-ink-3);
+  font-size: var(--st-fs-label);
+}
+
+.adi-store .st-release-note {
+  margin-top: var(--st-s1);
+  color: var(--st-ink-2);
+  font-size: var(--st-fs-small);
+}
+
+/* More from the marketplace */
+.adi-store .st-more {
+  padding-block: var(--st-s12) var(--st-s16);
+  border-top: 1px solid var(--st-line);
+}
+
+.adi-store .st-more h2 {
+  margin-bottom: var(--st-s4);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--st-ink);
+}
+
+/* Responsive breakpoints */
+@media (max-width: 1000px) {
+  .adi-store .st-hero,
+  .adi-store .st-detail,
+  .adi-store .st-lead {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .adi-store .st-hero,
+  .adi-store .st-detail {
+    gap: var(--st-s8);
+  }
+}
+
+@media (max-width: 680px) {
+  .adi-store .st-c {
+    width: min(var(--st-container), 100% - 32px);
+  }
+
+  .adi-store .st-front {
+    padding-block: var(--st-s6) var(--st-s12);
+  }
+
+  .adi-store .st-feature-body {
+    flex-direction: column;
+  }
+
+  .adi-store .st-feature-shot {
+    flex-basis: auto;
+    width: 100%;
+  }
+
+  .adi-store .st-feature-title {
+    flex-wrap: wrap;
+  }
+
+  .adi-store .st-feature-tag {
+    margin-left: 0;
+  }
+
+  .adi-store .st-item-head {
+    align-items: flex-start;
+    gap: var(--st-s4);
+  }
+
+  .adi-store .st-points {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -5,36 +5,53 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowUpRight,
-  CheckCircle2,
+  Box,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Code,
   Download,
-  GitBranch,
   GitCommitHorizontal,
-  Layers,
   LoaderCircle,
+  Lock,
   Package,
+  Play,
 } from "lucide-react";
 import { useForm } from "react-hook-form";
-import { Badge, Button, Card, cn } from "@design-system/ui";
+import { Button, cn } from "@design-system/ui";
 import { ChatMarkdown } from "../components/ChatMarkdown";
 import { CatalogImage, elementKindMeta, imageUrl } from "./Marketplace";
 import { sourceName } from "../lib/app-chat-sources";
 import {
+  appCategories,
+  arrivalCopy,
+  categoryTitle,
+  contentsPhrase,
   elementSpec,
+  formatDay,
   hasDashboardElements,
   installHref,
   loadDashboards,
   loadMarketplace,
   marketplaceDashboardsKey,
   marketplaceKey,
+  marketplacePath,
   marketplaceProjectsKey,
   marketplaceRequest,
+  publisherOf,
+  readmeBody,
+  relatedApps,
+  repoShort,
+  shortCommit,
+  sourceLinks,
+  storeQuestions,
+  whatPhrase,
   type MarketplaceApp,
   type MarketplaceElement,
   type MarketplaceState,
 } from "../lib/marketplace";
 import { useMarketplaceSource } from "../lib/marketplace-source";
+import "../styles/marketplace-store.css";
 
 const inputClass =
   "border-input bg-background focus-visible:ring-ring h-10 w-full rounded-md border px-3 text-sm outline-none focus-visible:ring-2";
@@ -264,7 +281,78 @@ function MarketplaceInstallForm({
   );
 }
 
-function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) {
+/** Render inline backtick code spans and **bold** inside Store copy. */
+function InlineText({ text }: { text: string }) {
+  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  return (
+    <>
+      {parts.map((part, idx) =>
+        part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+          <code key={idx}>{part.slice(1, -1)}</code>
+        ) : part.startsWith("**") && part.endsWith("**") && part.length > 4 ? (
+          <strong key={idx} className="font-semibold text-[var(--st-ink)]">
+            {part.slice(2, -2)}
+          </strong>
+        ) : (
+          <span key={idx}>{part}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+function RelatedCard({ item }: { item: MarketplaceApp }) {
+  const href = marketplacePath(item);
+  const icon = imageUrl(item.icon);
+  const who = publisherOf(item);
+  const els = item.bundle?.elements.length ? item.bundle.elements : item.elements;
+  const carried = contentsPhrase(els);
+  const summary = item.summary?.trim() || item.description?.trim() || "";
+  const primaryKind = els[0]?.kind ?? "dashboard";
+  const { Icon } = elementKindMeta(primaryKind);
+  const fallbackIcon = <Icon className="size-5" aria-hidden="true" />;
+
+  return (
+    <div className="st-card">
+      <Link to={href} className="st-card-link">
+        <span className="st-card-head">
+          <span className="st-app-icon size-10">
+            {icon ? (
+              <CatalogImage
+                key={icon}
+                src={icon}
+                alt=""
+                slot="marketplace-related-icon"
+                className="size-10 object-contain"
+                fallback={fallbackIcon}
+              />
+            ) : (
+              fallbackIcon
+            )}
+          </span>
+          <span className="st-card-id">
+            <span className="st-card-name">{item.name}</span>
+            {who && <span className="st-card-by">by {who.name}</span>}
+          </span>
+        </span>
+        {summary && <span className="st-card-desc">{summary}</span>}
+        <span className="st-card-foot">
+          <span>{carried ? carried.charAt(0).toUpperCase() + carried.slice(1) : "Bundle"}</span>
+        </span>
+      </Link>
+    </div>
+  );
+}
+
+function PackagePage({
+  app,
+  allApps,
+  source,
+}: {
+  app: MarketplaceApp;
+  allApps: MarketplaceApp[];
+  source?: string;
+}) {
   const cache = useQueryClient();
   const key = marketplaceKey(source);
   const machine = source ?? "this machine";
@@ -306,9 +394,12 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
   const address = { marketplace: app.marketplace, slug: app.slug };
   const elements = app.bundle?.elements.length ? app.bundle.elements : app.elements;
   const icon = imageUrl(app.icon);
+  const hasGallery = app.gallery.length > 0;
   const selectedIndex = Math.min(mediaIndex, Math.max(0, app.gallery.length - 1));
   const selectedMedia = app.gallery[selectedIndex];
   const installed = app.installs.length > 0 || !!app.bundle?.installs.length;
+  const hasOutdated =
+    app.installs.some((c) => c.outdated) || !!app.bundle?.installs.some((c) => c.outdated);
   const installedProjects = Array.from(
     new Map([
       ...(app.bundle?.installs ?? [])
@@ -319,6 +410,24 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
         .map((copy) => [copy.project, copy.project_name ?? copy.project] as const),
     ]).entries(),
   ).map(([id, name]) => ({ id, name }));
+
+  const categories = appCategories(app);
+  const primaryCategory = categories[0];
+  const who = publisherOf(app);
+  const phrase = whatPhrase(app);
+  const links = sourceLinks(app);
+  const pin = shortCommit(app.commit);
+  const readme = readmeBody(app);
+  const features = (app.features ?? []).map((s) => s.trim()).filter(Boolean);
+  const requirements = (app.requirements ?? []).map((s) => s.trim()).filter(Boolean);
+  const usage = app.usage?.trim() || undefined;
+  const changelog = (app.changelog ?? []).filter((r) => r.version?.trim());
+  const released =
+    app.released?.trim() ||
+    changelog.find((r) => r.version.trim() === app.version?.trim())?.date?.trim() ||
+    undefined;
+  const faq = storeQuestions(app);
+  const others = relatedApps(app, allApps, 4);
 
   function missingElementsFor(project: string | null | undefined, alreadySpecs: Set<string>) {
     const bundleSpecs = new Set(
@@ -382,732 +491,958 @@ function PackagePage({ app, source }: { app: MarketplaceApp; source?: string }) 
   };
 
   return (
-    <main
-      data-slot="marketplace-package"
-      aria-label={app.name}
-      className="mx-auto w-full max-w-5xl space-y-8 py-5 sm:px-4 sm:py-8 lg:px-6"
-    >
-      <Link
-        to="/marketplace"
-        className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5 text-sm transition-colors"
-      >
-        <ArrowLeft className="size-4" />
-        All packages
-      </Link>
-      <header className="from-card via-card to-muted/35 relative overflow-hidden rounded-2xl border bg-gradient-to-br p-6 sm:p-7">
-        <div
-          aria-hidden="true"
-          className="bg-primary/5 pointer-events-none absolute -top-20 -right-20 size-56 rounded-full blur-3xl"
-        />
-        <div className="relative flex flex-wrap items-start gap-5">
-          <div className="bg-muted/70 ring-border/60 flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl shadow-xs ring-1">
-            {icon ? (
-              <CatalogImage
-                src={icon}
-                alt=""
-                slot="marketplace-package-icon"
-                className="size-16 object-contain"
-                fallback={<Package className="size-7" />}
-              />
-            ) : (
-              <Package className="size-7" />
-            )}
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="text-muted-foreground mb-2 flex flex-wrap items-center gap-1.5 text-xs">
-              <span>From {app.marketplace}</span>
-              <span aria-hidden="true">·</span>
-              <span data-slot="marketplace-package-machine">On {sourceName(source)}</span>
-            </p>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">
-                {app.name}{" "}
-                {app.version && (
-                  <span className="bg-muted text-muted-foreground ml-1 inline-block rounded-md px-2 py-0.5 align-middle font-mono text-xs font-normal">
-                    v{app.version}
-                  </span>
-                )}
-              </h2>
-              {installed &&
-                (app.installs.some((c) => c.outdated) ||
-                app.bundle?.installs.some((c) => c.outdated) ? (
-                  <Badge variant="warning">Update available</Badge>
-                ) : (
-                  <Badge variant="success" className="gap-1">
-                    <CheckCircle2 className="size-3" aria-hidden="true" />
-                    Installed
-                  </Badge>
-                ))}
-            </div>
-            {app.description && (
-              <p className="text-muted-foreground mt-3 max-w-3xl text-sm leading-relaxed">
-                {app.description}
-              </p>
-            )}
-            {app.keywords?.length > 0 && (
-              <div className="mt-4 flex flex-wrap gap-1.5">
-                {app.keywords.map((word) => (
-                  <span
-                    key={word}
-                    className="bg-background/80 text-muted-foreground rounded-full border px-2.5 py-0.5 text-xs"
-                  >
-                    {word}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-          <Button
-            {...disabled}
-            className="w-full gap-1.5 sm:w-auto"
-            data-slot="marketplace-install"
-            onClick={() => openInstall()}
-          >
-            <Download className="size-4" aria-hidden="true" />
-            {installed
-              ? "Install another copy"
-              : elements.length > 1
-                ? "Install everything"
-                : "Install"}
-          </Button>
-        </div>
-      </header>
-      {message && (
-        <p role="status" className="bg-muted/40 rounded-xl border p-4 text-sm whitespace-pre-wrap">
-          {message}
-        </p>
-      )}
-      {error && !install && !confirmation && (
-        <p
-          role="alert"
-          className="bg-destructive/5 border-destructive/30 text-destructive rounded-xl border p-4 text-sm"
-        >
-          {error}
-        </p>
-      )}
-      {selectedMedia && (
-        <section aria-label="Gallery" data-slot="marketplace-package-gallery" className="space-y-4">
-          <figure className="bg-card overflow-hidden rounded-2xl border">
-            <div className="bg-muted/30 p-2 sm:p-3">
-              {selectedMedia.kind === "video" &&
-              /^(https:\/\/|data:video\/)/i.test(selectedMedia.url) ? (
-                <video
-                  key={selectedMedia.url}
-                  src={selectedMedia.url}
-                  poster={imageUrl(selectedMedia.poster)}
-                  controls
-                  preload="none"
-                  aria-label={selectedMedia.caption ?? `${app.name} video ${selectedIndex + 1}`}
-                  className="bg-muted aspect-video w-full rounded-xl object-contain"
-                />
-              ) : (
-                imageUrl(selectedMedia.url) && (
-                  <CatalogImage
-                    key={selectedMedia.url}
-                    src={selectedMedia.url}
-                    alt={selectedMedia.caption ?? `${app.name} screenshot ${selectedIndex + 1}`}
-                    slot="marketplace-package-image"
-                    className="bg-muted aspect-video w-full rounded-xl object-contain"
-                  />
-                )
-              )}
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3">
-              <figcaption className="text-muted-foreground text-sm">
-                {selectedMedia.caption ?? `Preview ${selectedIndex + 1}`}
-              </figcaption>
-              {app.gallery.length > 1 && (
-                <div className="flex items-center gap-2">
-                  <div className="mr-1 hidden items-center gap-1.5 sm:flex" aria-hidden="true">
-                    {app.gallery.map((_, idx) => (
-                      <span
-                        key={idx}
-                        className={cn(
-                          "h-1.5 rounded-full transition-all",
-                          idx === selectedIndex
-                            ? "bg-foreground w-4"
-                            : "bg-muted-foreground/30 w-1.5",
-                        )}
-                      />
-                    ))}
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    aria-label="Previous preview"
-                    onClick={() =>
-                      setMediaIndex((selectedIndex + app.gallery.length - 1) % app.gallery.length)
-                    }
-                  >
-                    <ChevronLeft className="size-3.5" aria-hidden="true" />
-                    Previous
-                  </Button>
-                  <span className="text-muted-foreground text-xs tabular-nums">
-                    {selectedIndex + 1} / {app.gallery.length}
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    aria-label="Next preview"
-                    onClick={() => setMediaIndex((selectedIndex + 1) % app.gallery.length)}
-                  >
-                    Next
-                    <ChevronRight className="size-3.5" aria-hidden="true" />
-                  </Button>
-                </div>
-              )}
-            </div>
-            {app.gallery.length > 1 && (
-              <div
-                aria-label="Gallery thumbnails"
-                className="bg-muted/20 flex gap-2.5 overflow-x-auto border-t px-4 py-3"
-              >
-                {app.gallery.map((item, idx) => {
-                  const thumbSrc = imageUrl(item.kind === "video" ? item.poster : item.url);
-                  const active = idx === selectedIndex;
-                  return (
-                    <button
-                      key={`${item.url}-${idx}`}
-                      type="button"
-                      aria-label={item.caption ?? `Preview ${idx + 1}`}
-                      aria-current={active ? "true" : undefined}
-                      onClick={() => setMediaIndex(idx)}
-                      className={cn(
-                        "bg-muted relative aspect-video w-32 shrink-0 overflow-hidden rounded-lg border transition-all focus-visible:ring-2 focus-visible:outline-none",
-                        active
-                          ? "border-primary ring-primary/30 ring-2 opacity-100"
-                          : "border-border/70 opacity-65 hover:opacity-100",
-                      )}
-                    >
-                      {thumbSrc ? (
-                        <img
-                          src={thumbSrc}
-                          alt=""
-                          loading="lazy"
-                          className="size-full object-cover"
-                        />
-                      ) : (
-                        <span className="text-muted-foreground grid size-full place-items-center text-[11px]">
-                          Preview {idx + 1}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </figure>
-        </section>
-      )}
-      {elements.length > 0 && (
-        <section aria-label="What's included">
-          <div className="mb-4 flex items-center gap-2">
-            <Layers className="text-muted-foreground size-4" aria-hidden="true" />
-            <h3 className="text-lg font-semibold">What’s included</h3>
-            <Badge variant="muted" className="tabular-nums">
-              {elements.length}
-            </Badge>
-          </div>
-          <Card className="gap-0 overflow-hidden rounded-2xl p-0 shadow-none">
-            <ul className="divide-y">
-              {elements.map((element) => {
-                const meta = elementKindMeta(element.kind);
-                const KindIcon = meta.Icon;
-                return (
-                  <li
-                    key={elementSpec(element)}
-                    className="hover:bg-muted/20 flex flex-wrap items-center gap-3.5 p-4 transition-colors"
-                  >
-                    <span className="bg-muted/70 text-muted-foreground flex size-9 shrink-0 items-center justify-center rounded-lg border">
-                      <KindIcon className="size-4" aria-hidden="true" />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="font-mono text-sm font-medium">{element.name}</p>
-                        <Badge variant="muted" className="text-[11px]">
-                          {element.kind}
-                        </Badge>
-                      </div>
-                      {element.description && (
-                        <p className="text-muted-foreground mt-1 text-sm leading-relaxed">
-                          {element.description}
-                        </p>
-                      )}
-                    </div>
-                    <Button
-                      {...disabled}
-                      variant="outline"
-                      size="sm"
-                      aria-label={`Install ${element.name}`}
-                      onClick={() => openInstall(elementSpec(element))}
-                    >
-                      Install
-                    </Button>
+    <main data-slot="marketplace-package" aria-label={app.name} className="adi-store w-full">
+      {/* Top hero band on dimmer surface — decision + gallery side-by-side */}
+      <div className="st-band">
+        <div className={cn("st-c st-hero", !hasGallery && "st-hero-solo")}>
+          <div>
+            <nav className="st-crumbs" aria-label="Breadcrumb">
+              <Link className="st-crumbs-back" to="/marketplace" aria-label="All packages">
+                <ArrowLeft className="size-4" aria-hidden="true" />
+              </Link>
+              <ol>
+                <li>
+                  <Link to="/marketplace">Marketplace</Link>
+                </li>
+                {primaryCategory && (
+                  <li>
+                    <Link to={`/marketplace?category=${encodeURIComponent(primaryCategory)}`}>
+                      {categoryTitle(primaryCategory)}
+                    </Link>
                   </li>
-                );
-              })}
+                )}
+                <li aria-current="page">{app.name}</li>
+              </ol>
+            </nav>
+
+            <header className="st-item-head">
+              <span className="st-app-icon size-16 sm:size-[88px]">
+                {icon ? (
+                  <CatalogImage
+                    src={icon}
+                    alt=""
+                    slot="marketplace-package-icon"
+                    className="size-16 object-contain sm:size-[88px]"
+                    fallback={<Package className="size-8" aria-hidden="true" />}
+                  />
+                ) : (
+                  <Package className="size-8" aria-hidden="true" />
+                )}
+              </span>
+              <div className="min-w-0">
+                <div className="st-item-title">
+                  <h1>{app.name}</h1>
+                  {installed &&
+                    (hasOutdated ? (
+                      <span className="st-pill st-pill-warn">
+                        <span className="st-dot st-dot-warn" />
+                        Update available
+                      </span>
+                    ) : (
+                      <span className="st-pill">
+                        <span className="st-dot st-dot-ok" />
+                        Installed
+                      </span>
+                    ))}
+                </div>
+                <p className="st-byline">
+                  {who && (
+                    <span>
+                      by{" "}
+                      {who.url ? (
+                        <a href={who.url} target="_blank" rel="noopener noreferrer">
+                          {who.name}
+                        </a>
+                      ) : (
+                        who.name
+                      )}
+                    </span>
+                  )}
+                  {phrase && <span>{phrase}</span>}
+                  {app.version && <span>Version {app.version}</span>}
+                  <span data-slot="marketplace-package-machine">On {sourceName(source)}</span>
+                </p>
+              </div>
+            </header>
+
+            {app.description && <p className="st-item-lede">{app.description}</p>}
+
+            <div className="st-cta">
+              <button
+                type="button"
+                disabled={busy}
+                className="st-btn st-btn-primary st-btn-cta"
+                data-slot="marketplace-install"
+                onClick={() => openInstall()}
+              >
+                <Download className="size-5 shrink-0" aria-hidden="true" />
+                <span>
+                  {installed
+                    ? "Install another copy"
+                    : elements.length > 1
+                      ? "Install everything"
+                      : "Install"}
+                </span>
+              </button>
+            </div>
+
+            <div className="st-actions">
+              {links.tree && (
+                <a className="st-btn" href={links.tree} target="_blank" rel="noopener noreferrer">
+                  <Code className="size-4" aria-hidden="true" />
+                  Inspect code
+                </a>
+              )}
+              {links.commit && (
+                <a className="st-btn" href={links.commit} target="_blank" rel="noopener noreferrer">
+                  <GitCommitHorizontal className="size-4" aria-hidden="true" />
+                  Source <code>{pin}</code>
+                </a>
+              )}
+            </div>
+
+            <ul className="st-trust">
+              <li>No account</li>
+              <li>Free to install</li>
+              <li>Runs on your machine</li>
+              <li>Pinned to one commit</li>
             </ul>
-          </Card>
-        </section>
+          </div>
+
+          {selectedMedia && (
+            <section
+              aria-label="Gallery"
+              data-slot="marketplace-package-gallery"
+              className="st-gallery"
+            >
+              <figure>
+                <div className="st-stage">
+                  {selectedMedia.kind === "video" &&
+                  /^(https:\/\/|data:video\/)/i.test(selectedMedia.url) ? (
+                    <video
+                      key={selectedMedia.url}
+                      src={selectedMedia.url}
+                      poster={imageUrl(selectedMedia.poster)}
+                      controls
+                      preload="none"
+                      aria-label={
+                        selectedMedia.alt ??
+                        selectedMedia.caption ??
+                        `${app.name} video ${selectedIndex + 1}`
+                      }
+                    />
+                  ) : (
+                    imageUrl(selectedMedia.url) && (
+                      <CatalogImage
+                        key={selectedMedia.url}
+                        src={selectedMedia.url}
+                        alt={
+                          selectedMedia.alt ??
+                          selectedMedia.caption ??
+                          `${app.name} screenshot ${selectedIndex + 1}`
+                        }
+                        slot="marketplace-package-image"
+                        className="w-full object-contain"
+                      />
+                    )
+                  )}
+                </div>
+
+                <div className="st-gallery-foot">
+                  <figcaption className="st-gallery-caption">
+                    {selectedMedia.caption ?? `Preview ${selectedIndex + 1}`}
+                  </figcaption>
+                  {app.gallery.length > 1 && (
+                    <>
+                      <span className="st-gallery-counter">
+                        {selectedIndex + 1} of {app.gallery.length}
+                      </span>
+                      <button
+                        type="button"
+                        className="st-icon-btn"
+                        aria-label="Previous preview"
+                        onClick={() =>
+                          setMediaIndex(
+                            (selectedIndex + app.gallery.length - 1) % app.gallery.length,
+                          )
+                        }
+                      >
+                        <ChevronLeft className="size-4" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="st-icon-btn"
+                        aria-label="Next preview"
+                        onClick={() => setMediaIndex((selectedIndex + 1) % app.gallery.length)}
+                      >
+                        <ChevronRight className="size-4" aria-hidden="true" />
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {app.gallery.length > 1 && (
+                  <div className="st-thumbs" aria-label="Gallery thumbnails">
+                    {app.gallery.map((item, idx) => {
+                      const isVid = item.kind === "video";
+                      const thumbSrc = imageUrl(isVid ? item.poster : item.url);
+                      const active = idx === selectedIndex;
+                      return (
+                        <button
+                          key={`${item.url}-${idx}`}
+                          type="button"
+                          aria-label={item.caption ?? `Preview ${idx + 1}`}
+                          aria-current={active ? "true" : undefined}
+                          onClick={() => setMediaIndex(idx)}
+                          className={cn("st-thumb", active && "is-on")}
+                        >
+                          {thumbSrc && <img src={thumbSrc} alt="" loading="lazy" />}
+                          {isVid && (
+                            <span className="st-thumb-play">
+                              <Play className="size-3.5" aria-hidden="true" />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </figure>
+            </section>
+          )}
+        </div>
+      </div>
+
+      {(message || (error && !install && !confirmation)) && (
+        <div className="st-c pt-6 space-y-3">
+          {message && (
+            <p role="status" className="st-notice">
+              {message}
+            </p>
+          )}
+          {error && !install && !confirmation && (
+            <p role="alert" className="st-notice st-notice-err">
+              {error}
+            </p>
+          )}
+        </div>
       )}
-      {installed && (
-        <section
-          aria-label={source ? `Installed on ${source}` : "Installed here"}
-          data-slot="marketplace-installed"
-          className="space-y-4"
-        >
-          <h3 className="text-lg font-semibold">
-            {source ? `Installed on ${source}` : "Installed here"}
-          </h3>
-          {(() => {
-            const bundleProjects = new Set(
-              (app.bundle?.installs ?? []).map((b) => b.project).filter((p): p is string => !!p),
-            );
-            return app.installs
-              .filter((copy) => !copy.project || !bundleProjects.has(copy.project))
-              .map((copy) => {
-                const href = installHref(copy.host, source);
+
+      {/* Detail body + right Details sidebar */}
+      <div className="st-c st-detail">
+        <div className="st-detail-main">
+          {installed && (
+            <section
+              aria-label={source ? `Installed on ${source}` : "Installed here"}
+              data-slot="marketplace-installed"
+            >
+              <h3>{source ? `Installed on ${source}` : "Installed here"}</h3>
+              {(() => {
+                const bundleProjects = new Set(
+                  (app.bundle?.installs ?? [])
+                    .map((b) => b.project)
+                    .filter((p): p is string => !!p),
+                );
+                return app.installs
+                  .filter((copy) => !copy.project || !bundleProjects.has(copy.project))
+                  .map((copy) => {
+                    const href = installHref(copy.host, source);
+                    const missing = missingElementsFor(
+                      copy.project,
+                      new Set([`dashboards/${app.slug}`, `dashboards/${copy.id}`]),
+                    );
+                    return (
+                      <div key={copy.id} className="st-installed-card">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <h4 className="text-[15px] font-semibold">{copy.name}</h4>
+                            <p className="mt-1 text-[13px] text-[var(--st-ink-3)]">
+                              {copy.id}
+                              {copy.project
+                                ? ` · Project: ${copy.project_name ?? copy.project}`
+                                : ""}{" "}
+                              · {copy.started ? "Started" : "Not started"} ·{" "}
+                              {copy.commit.slice(0, 9)}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {copy.started && href ? (
+                              <a
+                                className="st-btn st-btn-sm"
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                Open <ArrowUpRight className="size-3.5" />
+                              </a>
+                            ) : (
+                              !copy.started && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  className="st-btn st-btn-sm"
+                                  onClick={() => void act("start", { id: copy.id })}
+                                >
+                                  Start
+                                </button>
+                              )
+                            )}
+                            {copy.outdated && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  className="st-btn st-btn-sm"
+                                  onClick={() => void act("update", { id: copy.id, force: false })}
+                                >
+                                  Update
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  className="st-btn st-btn-sm st-btn-ghost"
+                                  onClick={() => {
+                                    setError(null);
+                                    setConfirmation({
+                                      title: "Force update",
+                                      description: `Reset ${copy.name} to the published commit? Local changes and commits will be lost.`,
+                                      path: "update",
+                                      body: { id: copy.id, force: true },
+                                    });
+                                  }}
+                                >
+                                  Force update…
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        {missing.length > 0 && (
+                          <div className="st-installed-list pt-3">
+                            <p className="mb-2 text-[12px] text-[var(--st-ink-3)]">
+                              Not installed in {copy.project_name ?? copy.project ?? "this copy"}{" "}
+                              yet
+                            </p>
+                            <ul>
+                              {missing.map((el) => {
+                                const spec = elementSpec(el);
+                                return (
+                                  <li key={spec} className="st-installed-row">
+                                    <div className="min-w-0 flex-1">
+                                      <p className="text-sm font-medium">{el.name}</p>
+                                      <p className="text-[12px] text-[var(--st-ink-3)]">
+                                        {el.kind}
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      className="st-btn st-btn-sm"
+                                      aria-label={`Install ${el.name} into ${copy.project_name ?? copy.project ?? "this copy"}`}
+                                      onClick={() => {
+                                        if (copy.project) {
+                                          void act("install", {
+                                            ...address,
+                                            element: spec,
+                                            name: "",
+                                            start: true,
+                                            project: copy.project,
+                                            new_project: null,
+                                          });
+                                        } else {
+                                          openInstall(spec);
+                                        }
+                                      }}
+                                    >
+                                      {copy.project
+                                        ? `Add to ${copy.project_name ?? copy.project}`
+                                        : "Install"}
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  });
+              })()}
+              {app.bundle?.installs.map((copy) => {
+                const legacyDashboards = copy.project
+                  ? app.installs.filter(
+                      (d) =>
+                        d.project === copy.project &&
+                        !copy.elements.some((e) => e.kind === "dashboards" && e.id === d.id),
+                    )
+                  : [];
+                const totalElements = copy.elements.length + legacyDashboards.length;
                 const missing = missingElementsFor(
                   copy.project,
-                  new Set([`dashboards/${app.slug}`, `dashboards/${copy.id}`]),
+                  new Set([
+                    ...copy.elements.map(elementSpec),
+                    ...legacyDashboards.flatMap((d) => [
+                      `dashboards/${app.slug}`,
+                      `dashboards/${d.id}`,
+                    ]),
+                  ]),
                 );
+                const scopeLabel = copy.project_name ?? copy.project ?? "global scope";
                 return (
-                  <Card key={copy.id} className="gap-4 p-5 shadow-none">
+                  <div key={copy.project ?? "global"} className="st-installed-card">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
-                        <h4 className="text-sm font-semibold">{copy.name}</h4>
-                        <p className="text-muted-foreground mt-1 text-xs">
-                          {copy.id}
-                          {copy.project
-                            ? ` · Project: ${copy.project_name ?? copy.project}`
-                            : ""} · {copy.started ? "Started" : "Not started"} ·{" "}
+                        <h4 className="text-[15px] font-semibold">
+                          {copy.project_name ?? copy.project ?? "Globally"}
+                        </h4>
+                        <p className="mt-1 text-[13px] text-[var(--st-ink-3)]">
+                          {totalElements} {totalElements === 1 ? "element" : "elements"} ·{" "}
                           {copy.commit.slice(0, 9)}
                         </p>
                       </div>
-                      <div className="flex flex-wrap gap-2">
-                        {copy.started && href ? (
-                          <Button asChild variant="outline" size="sm">
-                            <a href={href} target="_blank" rel="noopener noreferrer">
-                              Open <ArrowUpRight className="size-3.5" />
-                            </a>
-                          </Button>
-                        ) : (
-                          !copy.started && (
-                            <Button
-                              {...disabled}
-                              variant="outline"
-                              size="sm"
-                              onClick={() => void act("start", { id: copy.id })}
-                            >
-                              Start
-                            </Button>
-                          )
-                        )}
-                        {copy.outdated && (
-                          <>
-                            <Button
-                              {...disabled}
-                              variant="outline"
-                              size="sm"
-                              onClick={() => void act("update", { id: copy.id, force: false })}
-                            >
-                              Update
-                            </Button>
-                            <Button
-                              {...disabled}
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => {
-                                setError(null);
-                                setConfirmation({
-                                  title: "Force update",
-                                  description: `Reset ${copy.name} to the published commit? Local changes and commits will be lost.`,
-                                  path: "update",
-                                  body: { id: copy.id, force: true },
-                                });
-                              }}
-                            >
-                              Force update…
-                            </Button>
-                          </>
-                        )}
-                      </div>
+                      {copy.outdated && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className="st-btn st-btn-sm"
+                          onClick={() =>
+                            void act("bundle/update", {
+                              ...address,
+                              project: copy.project ?? null,
+                              force: [],
+                            })
+                          }
+                        >
+                          Update
+                        </button>
+                      )}
                     </div>
+                    {copy.missing_secrets.length > 0 && (
+                      <div className="st-notice st-notice-err mt-3 flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                        <span>Missing secrets: {copy.missing_secrets.join(", ")}</span>
+                      </div>
+                    )}
+                    <ul className="st-installed-list">
+                      {legacyDashboards.map((dash) => {
+                        const href = installHref(dash.host, source);
+                        return (
+                          <li key={`legacy-${dash.id}`} className="st-installed-row">
+                            <div>
+                              <p className="text-sm font-medium">{dash.name}</p>
+                              <p className="mt-0.5 text-[12px] text-[var(--st-ink-3)]">
+                                {dash.id} · {dash.started ? "Started" : "Not started"} ·{" "}
+                                {dash.commit.slice(0, 9)}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {dash.started && href ? (
+                                <a
+                                  className="st-btn st-btn-sm"
+                                  href={href}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  Open <ArrowUpRight className="size-3.5" />
+                                </a>
+                              ) : (
+                                !dash.started && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    className="st-btn st-btn-sm"
+                                    onClick={() => void act("start", { id: dash.id })}
+                                  >
+                                    Start
+                                  </button>
+                                )
+                              )}
+                              {dash.outdated && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    className="st-btn st-btn-sm"
+                                    aria-label={`Update ${dash.name}`}
+                                    onClick={() =>
+                                      void act("update", { id: dash.id, force: false })
+                                    }
+                                  >
+                                    Update
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    className="st-btn st-btn-sm st-btn-ghost"
+                                    aria-label={`Force update ${dash.name}`}
+                                    onClick={() => {
+                                      setError(null);
+                                      setConfirmation({
+                                        title: "Force update",
+                                        description: `Reset ${dash.name} to the published commit? Local changes and commits will be lost.`,
+                                        path: "update",
+                                        body: { id: dash.id, force: true },
+                                      });
+                                    }}
+                                  >
+                                    Force update…
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
+                      {copy.elements.map((element) => {
+                        const dashboard = dashboardOf(element);
+                        const dashboardHref =
+                          dashboard && dashboard.archived_at == null
+                            ? installHref(dashboard.host, source)
+                            : null;
+                        const started = dashboard ? dashboard.archived_at == null : element.started;
+                        return (
+                          <li key={elementSpec(element)} className="st-installed-row">
+                            <div>
+                              <p className="text-sm font-medium">{element.name}</p>
+                              <p className="mt-0.5 text-[12px] text-[var(--st-ink-3)]">
+                                {element.id ?? elementSpec(element)}
+                                {started === null || started === undefined
+                                  ? ""
+                                  : started
+                                    ? " · Started"
+                                    : " · Not started"}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {element.kind === "services" && !element.started && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  className="st-btn st-btn-sm"
+                                  onClick={() =>
+                                    void act("start-service", {
+                                      ...address,
+                                      name: element.name,
+                                      project: copy.project ?? null,
+                                    })
+                                  }
+                                >
+                                  Start
+                                </button>
+                              )}
+                              {dashboard &&
+                                element.id &&
+                                (dashboard.archived_at == null ? (
+                                  dashboardHref && (
+                                    <a
+                                      className="st-btn st-btn-sm"
+                                      href={dashboardHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      aria-label={`Open ${element.name}`}
+                                    >
+                                      Open <ArrowUpRight className="size-3.5" />
+                                    </a>
+                                  )
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    className="st-btn st-btn-sm"
+                                    aria-label={`Start ${element.name}`}
+                                    onClick={() => void act("start", { id: element.id })}
+                                  >
+                                    Start
+                                  </button>
+                                ))}
+                              {copy.outdated && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  className="st-btn st-btn-sm st-btn-ghost"
+                                  aria-label={`Force update ${element.name}`}
+                                  onClick={() => {
+                                    setError(null);
+                                    setConfirmation({
+                                      title: "Force update",
+                                      description: `Overwrite local changes to ${elementSpec(element)} in ${copy.project_name ?? copy.project ?? "global scope"}?`,
+                                      path: "bundle/update",
+                                      body: {
+                                        ...address,
+                                        project: copy.project ?? null,
+                                        force: [elementSpec(element)],
+                                      },
+                                    });
+                                  }}
+                                >
+                                  Force update…
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busy}
+                                className="st-btn st-btn-sm st-btn-ghost"
+                                aria-label={`Uninstall ${element.name}`}
+                                onClick={() => {
+                                  setError(null);
+                                  setConfirmation({
+                                    title: "Uninstall element",
+                                    description: `Uninstall ${elementSpec(element)} from ${copy.project_name ?? copy.project ?? "global scope"}? Other elements and copies remain installed.`,
+                                    path: "uninstall",
+                                    body: {
+                                      ...address,
+                                      project: copy.project ?? null,
+                                      element: elementSpec(element),
+                                    },
+                                  });
+                                }}
+                              >
+                                Uninstall…
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
                     {missing.length > 0 && (
-                      <div className="border-t pt-4">
-                        <p className="text-muted-foreground mb-2 text-xs font-medium">
-                          Not installed in {copy.project_name ?? copy.project ?? "this copy"} yet
+                      <div className="st-installed-list pt-3">
+                        <p className="mb-2 text-[12px] text-[var(--st-ink-3)]">
+                          Not installed in {scopeLabel} yet
                         </p>
-                        <ul className="divide-y">
+                        <ul>
                           {missing.map((el) => {
                             const spec = elementSpec(el);
                             return (
-                              <li
-                                key={spec}
-                                className="flex flex-wrap items-center justify-between gap-3 py-2.5"
-                              >
+                              <li key={spec} className="st-installed-row">
                                 <div className="min-w-0 flex-1">
                                   <p className="text-sm font-medium">{el.name}</p>
-                                  <p className="text-muted-foreground text-xs">{el.kind}</p>
+                                  <p className="text-[12px] text-[var(--st-ink-3)]">{el.kind}</p>
                                 </div>
-                                <Button
-                                  {...disabled}
-                                  variant="outline"
-                                  size="sm"
-                                  aria-label={`Install ${el.name} into ${copy.project_name ?? copy.project ?? "this copy"}`}
-                                  onClick={() => {
-                                    if (copy.project) {
-                                      void act("install", {
-                                        ...address,
-                                        element: spec,
-                                        name: "",
-                                        start: true,
-                                        project: copy.project,
-                                        new_project: null,
-                                      });
-                                    } else {
-                                      openInstall(spec);
-                                    }
-                                  }}
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  className="st-btn st-btn-sm"
+                                  aria-label={`Add ${el.name} to ${scopeLabel}`}
+                                  onClick={() =>
+                                    void act("install", {
+                                      ...address,
+                                      element: spec,
+                                      name: "",
+                                      start: true,
+                                      project: copy.project ?? null,
+                                      new_project: null,
+                                    })
+                                  }
                                 >
-                                  {copy.project
-                                    ? `Add to ${copy.project_name ?? copy.project}`
-                                    : "Install"}
-                                </Button>
+                                  Add to {scopeLabel}
+                                </button>
                               </li>
                             );
                           })}
                         </ul>
                       </div>
                     )}
-                  </Card>
+                  </div>
                 );
-              });
-          })()}
-          {app.bundle?.installs.map((copy) => {
-            const legacyDashboards = copy.project
-              ? app.installs.filter(
-                  (d) =>
-                    d.project === copy.project &&
-                    !copy.elements.some((e) => e.kind === "dashboards" && e.id === d.id),
-                )
-              : [];
-            const totalElements = copy.elements.length + legacyDashboards.length;
-            const missing = missingElementsFor(
-              copy.project,
-              new Set([
-                ...copy.elements.map(elementSpec),
-                ...legacyDashboards.flatMap((d) => [
-                  `dashboards/${app.slug}`,
-                  `dashboards/${d.id}`,
-                ]),
-              ]),
-            );
-            const scopeLabel = copy.project_name ?? copy.project ?? "global scope";
-            return (
-              <Card key={copy.project ?? "global"} className="gap-4 p-5 shadow-none">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h4 className="text-sm font-semibold">
-                      {copy.project_name ?? copy.project ?? "Globally"}
-                    </h4>
-                    <p className="text-muted-foreground mt-1 text-xs">
-                      {totalElements} {totalElements === 1 ? "element" : "elements"} ·{" "}
-                      {copy.commit.slice(0, 9)}
-                    </p>
-                  </div>
-                  {copy.outdated && (
-                    <Button
-                      {...disabled}
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        void act("bundle/update", {
-                          ...address,
-                          project: copy.project ?? null,
-                          force: [],
-                        })
-                      }
-                    >
-                      Update
-                    </Button>
-                  )}
-                </div>
-                {copy.missing_secrets.length > 0 && (
-                  <div className="bg-destructive/5 border-destructive/30 text-destructive flex items-start gap-2 rounded-lg border px-3 py-2 text-sm">
-                    <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                    <span>Missing secrets: {copy.missing_secrets.join(", ")}</span>
-                  </div>
-                )}
-                <ul className="divide-y">
-                  {legacyDashboards.map((dash) => {
-                    const href = installHref(dash.host, source);
-                    return (
-                      <li
-                        key={`legacy-${dash.id}`}
-                        className="flex flex-wrap items-center justify-between gap-3 py-3"
-                      >
-                        <div>
-                          <p className="text-sm font-medium">{dash.name}</p>
-                          <p className="text-muted-foreground mt-1 text-xs">
-                            {dash.id} · {dash.started ? "Started" : "Not started"} ·{" "}
-                            {dash.commit.slice(0, 9)}
-                          </p>
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          {dash.started && href ? (
-                            <Button asChild variant="outline" size="sm">
-                              <a href={href} target="_blank" rel="noopener noreferrer">
-                                Open <ArrowUpRight className="size-3.5" />
-                              </a>
-                            </Button>
-                          ) : (
-                            !dash.started && (
-                              <Button
-                                {...disabled}
-                                variant="outline"
-                                size="sm"
-                                onClick={() => void act("start", { id: dash.id })}
-                              >
-                                Start
-                              </Button>
-                            )
-                          )}
-                          {dash.outdated && (
-                            <>
-                              <Button
-                                {...disabled}
-                                variant="outline"
-                                size="sm"
-                                aria-label={`Update ${dash.name}`}
-                                onClick={() => void act("update", { id: dash.id, force: false })}
-                              >
-                                Update
-                              </Button>
-                              {/* A copy folded into this card has no card of its own, so this is
-                                  the only place its way out of a refused update can live. */}
-                              <Button
-                                {...disabled}
-                                variant="ghost"
-                                size="sm"
-                                aria-label={`Force update ${dash.name}`}
-                                onClick={() => {
-                                  setError(null);
-                                  setConfirmation({
-                                    title: "Force update",
-                                    description: `Reset ${dash.name} to the published commit? Local changes and commits will be lost.`,
-                                    path: "update",
-                                    body: { id: dash.id, force: true },
-                                  });
-                                }}
-                              >
-                                Force update…
-                              </Button>
-                            </>
-                          )}
-                        </div>
-                      </li>
-                    );
-                  })}
-                  {copy.elements.map((element) => {
-                    const dashboard = dashboardOf(element);
-                    const dashboardHref =
-                      dashboard && dashboard.archived_at == null
-                        ? installHref(dashboard.host, source)
-                        : null;
-                    const started = dashboard ? dashboard.archived_at == null : element.started;
-                    return (
-                      <li
-                        key={elementSpec(element)}
-                        className="flex flex-wrap items-center justify-between gap-3 py-3"
-                      >
-                        <div>
-                          <p className="text-sm font-medium">{element.name}</p>
-                          <p className="text-muted-foreground mt-1 text-xs">
-                            {element.id ?? elementSpec(element)}
-                            {started === null || started === undefined
-                              ? ""
-                              : started
-                                ? " · Started"
-                                : " · Not started"}
-                          </p>
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          {element.kind === "services" && !element.started && (
-                            <Button
-                              {...disabled}
-                              variant="outline"
-                              size="sm"
-                              onClick={() =>
-                                void act("start-service", {
-                                  ...address,
-                                  name: element.name,
-                                  project: copy.project ?? null,
-                                })
-                              }
-                            >
-                              Start
-                            </Button>
-                          )}
-                          {dashboard &&
-                            element.id &&
-                            (dashboard.archived_at == null ? (
-                              dashboardHref && (
-                                <Button asChild variant="outline" size="sm">
-                                  <a
-                                    href={dashboardHref}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    aria-label={`Open ${element.name}`}
-                                  >
-                                    Open <ArrowUpRight className="size-3.5" />
-                                  </a>
-                                </Button>
-                              )
-                            ) : (
-                              <Button
-                                {...disabled}
-                                variant="outline"
-                                size="sm"
-                                aria-label={`Start ${element.name}`}
-                                onClick={() => void act("start", { id: element.id })}
-                              >
-                                Start
-                              </Button>
-                            ))}
-                          {copy.outdated && (
-                            <Button
-                              {...disabled}
-                              variant="ghost"
-                              size="sm"
-                              aria-label={`Force update ${element.name}`}
-                              onClick={() => {
-                                setError(null);
-                                setConfirmation({
-                                  title: "Force update",
-                                  description: `Overwrite local changes to ${elementSpec(element)} in ${copy.project_name ?? copy.project ?? "global scope"}?`,
-                                  path: "bundle/update",
-                                  body: {
-                                    ...address,
-                                    project: copy.project ?? null,
-                                    force: [elementSpec(element)],
-                                  },
-                                });
-                              }}
-                            >
-                              Force update…
-                            </Button>
-                          )}
-                          <Button
-                            {...disabled}
-                            variant="ghost"
-                            size="sm"
-                            aria-label={`Uninstall ${element.name}`}
-                            onClick={() => {
-                              setError(null);
-                              setConfirmation({
-                                title: "Uninstall element",
-                                description: `Uninstall ${elementSpec(element)} from ${copy.project_name ?? copy.project ?? "global scope"}? Other elements and copies remain installed.`,
-                                path: "uninstall",
-                                body: {
-                                  ...address,
-                                  project: copy.project ?? null,
-                                  element: elementSpec(element),
-                                },
-                              });
-                            }}
-                          >
-                            Uninstall…
-                          </Button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-                {missing.length > 0 && (
-                  <div className="border-t pt-4">
-                    <p className="text-muted-foreground mb-2 text-xs font-medium">
-                      Not installed in {scopeLabel} yet
-                    </p>
-                    <ul className="divide-y">
-                      {missing.map((el) => {
-                        const spec = elementSpec(el);
-                        return (
-                          <li
-                            key={spec}
-                            className="flex flex-wrap items-center justify-between gap-3 py-2.5"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <p className="text-sm font-medium">{el.name}</p>
-                              <p className="text-muted-foreground text-xs">{el.kind}</p>
-                            </div>
-                            <Button
-                              {...disabled}
-                              variant="outline"
-                              size="sm"
-                              aria-label={`Add ${el.name} to ${scopeLabel}`}
-                              onClick={() =>
-                                void act("install", {
-                                  ...address,
-                                  element: spec,
-                                  name: "",
-                                  start: true,
-                                  project: copy.project ?? null,
-                                  new_project: null,
-                                })
-                              }
-                            >
-                              Add to {scopeLabel}
-                            </Button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                )}
-              </Card>
-            );
-          })}
-        </section>
-      )}
-      {app.readme && (
-        <section aria-label="About this package">
-          <h3 className="mb-4 text-lg font-semibold">About this package</h3>
-          <div className="bg-card rounded-2xl border p-6 sm:p-8">
-            <ChatMarkdown linkStoreFiles={false}>{app.readme}</ChatMarkdown>
-          </div>
-        </section>
-      )}
-      <section
-        aria-label="Repository"
-        className="bg-muted/20 flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-5 py-4 text-sm"
-      >
-        <div className="min-w-0 space-y-1">
-          <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-            Repository
-          </h3>
-          <a
-            href={app.repo.replace(/\.git$/, "")}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-foreground inline-flex items-center gap-1 break-all font-medium underline underline-offset-4"
-          >
-            {app.repo.replace(/\.git$/, "")} <ArrowUpRight className="size-3.5 shrink-0" />
-          </a>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {app.branch && (
-            <span className="bg-background text-muted-foreground inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono">
-              <GitBranch className="size-3" aria-hidden="true" />
-              Branch: {app.branch}
-            </span>
+              })}
+            </section>
           )}
-          <span className="bg-background text-muted-foreground inline-flex items-center gap-1 break-all rounded-md border px-2 py-1 font-mono">
-            <GitCommitHorizontal className="size-3 shrink-0" aria-hidden="true" />
-            Commit: {app.commit}
-          </span>
+
+          {elements.length > 0 && (
+            <section aria-label="What's inside">
+              <h2>What’s inside</h2>
+              <ul className="st-parts">
+                {elements.map((element) => {
+                  const meta = elementKindMeta(element.kind);
+                  const KindIcon = meta.Icon;
+                  return (
+                    <li key={elementSpec(element)} className="st-part">
+                      <p className="st-part-head">
+                        <KindIcon
+                          className="size-4 shrink-0 text-[var(--st-ink-2)]"
+                          aria-hidden="true"
+                        />
+                        <span className="st-part-kind">{meta.label}</span>
+                        <code>{element.name}</code>
+                      </p>
+                      {element.description && (
+                        <p className="st-part-desc">
+                          <InlineText text={element.description} />
+                        </p>
+                      )}
+                      <div className="st-part-act">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className="st-btn st-btn-sm"
+                          aria-label={`Install ${element.name}`}
+                          onClick={() => openInstall(elementSpec(element))}
+                        >
+                          Install
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
+
+          <section aria-label="How installing works">
+            <h2>How installing works</h2>
+            <div className="st-points">
+              <div className="st-point">
+                <Box className="mt-0.5 size-5 shrink-0 text-[var(--st-ink-2)]" aria-hidden="true" />
+                <div>
+                  <h3>Cloned onto your machine</h3>
+                  <p>
+                    Installing is a git clone; nothing is hosted elsewhere and there is no account.{" "}
+                    <InlineText text={arrivalCopy(elements)} />
+                  </p>
+                </div>
+              </div>
+              <div className="st-point">
+                <Lock
+                  className="mt-0.5 size-5 shrink-0 text-[var(--st-ink-2)]"
+                  aria-hidden="true"
+                />
+                <div>
+                  <h3>
+                    Locked to commit <code>{pin}</code>
+                  </h3>
+                  <p>
+                    What you read here is what arrives. A later push to the repository changes
+                    nothing on your machine until you run an update.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {features.length > 0 && (
+            <section aria-label="What it does">
+              <h2>What it does</h2>
+              <ul className="st-checks">
+                {features.map((point, idx) => (
+                  <li key={idx}>
+                    <Check
+                      className="mt-1 size-4 shrink-0 text-[var(--st-ink-3)]"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      <InlineText text={point} />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {usage && (
+            <section aria-label="How to use it">
+              <h2>How to use it</h2>
+              <div className="st-prose">
+                <ChatMarkdown linkStoreFiles={false}>{usage}</ChatMarkdown>
+              </div>
+            </section>
+          )}
+
+          {requirements.length > 0 && (
+            <section aria-label="What it needs">
+              <h2>What it needs</h2>
+              <ul className="st-bullets">
+                {requirements.map((point, idx) => (
+                  <li key={idx}>
+                    <InlineText text={point} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {readme && (
+            <section aria-label="About">
+              <h2>About</h2>
+              <div className="st-prose">
+                <ChatMarkdown linkStoreFiles={false}>{readme}</ChatMarkdown>
+              </div>
+            </section>
+          )}
+
+          <section aria-label="Questions">
+            <h2>Questions</h2>
+            <div className="st-qa">
+              {faq.map(({ q, a }, idx) => (
+                <div key={idx}>
+                  <h3>
+                    <InlineText text={q} />
+                  </h3>
+                  <p>
+                    <InlineText text={a} />
+                  </p>
+                </div>
+              ))}
+            </div>
+          </section>
         </div>
-      </section>
+
+        <aside className="st-detail-side" aria-label="Details">
+          <section className="st-panel">
+            <h2>Details</h2>
+            <dl className="st-kv">
+              {categories.length > 0 && (
+                <div>
+                  <dt>{categories.length === 1 ? "Category" : "Categories"}</dt>
+                  <dd>
+                    {categories.map((cat, idx) => (
+                      <span key={cat}>
+                        <Link to={`/marketplace?category=${encodeURIComponent(cat)}`}>
+                          {categoryTitle(cat)}
+                        </Link>
+                        {idx < categories.length - 1 && ","}
+                      </span>
+                    ))}
+                  </dd>
+                </div>
+              )}
+              {who && (
+                <div>
+                  <dt>Publisher</dt>
+                  <dd>
+                    {who.url ? (
+                      <a href={who.url} target="_blank" rel="noopener noreferrer">
+                        {who.name}
+                      </a>
+                    ) : (
+                      who.name
+                    )}
+                  </dd>
+                </div>
+              )}
+              {app.version && (
+                <div>
+                  <dt>Version</dt>
+                  <dd>
+                    <code>{app.version}</code>
+                  </dd>
+                </div>
+              )}
+              <div>
+                <dt>Pinned commit</dt>
+                <dd>
+                  {links.commit ? (
+                    <a href={links.commit} target="_blank" rel="noopener noreferrer">
+                      <code>{pin}</code>
+                    </a>
+                  ) : (
+                    <code>{pin}</code>
+                  )}
+                </dd>
+              </div>
+              {app.branch && (
+                <div>
+                  <dt>Branch</dt>
+                  <dd>
+                    <code>{app.branch}</code>
+                  </dd>
+                </div>
+              )}
+              {released && (
+                <div>
+                  <dt>Released</dt>
+                  <dd>
+                    <time dateTime={released}>{formatDay(released)}</time>
+                  </dd>
+                </div>
+              )}
+              {app.license?.trim() && (
+                <div>
+                  <dt>Licence</dt>
+                  <dd>{app.license.trim()}</dd>
+                </div>
+              )}
+              <div>
+                <dt>Address</dt>
+                <dd>
+                  <code>
+                    {app.marketplace}/{app.slug}
+                  </code>
+                </dd>
+              </div>
+              <div>
+                <dt>Repository</dt>
+                <dd>
+                  {app.repo.startsWith("https://") ? (
+                    <a
+                      href={app.repo.replace(/\.git$/, "")}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {repoShort(app.repo)}
+                    </a>
+                  ) : (
+                    <code>{repoShort(app.repo)}</code>
+                  )}
+                </dd>
+              </div>
+            </dl>
+            <p className="st-panel-note">
+              Full commit <code>{app.commit}</code>
+            </p>
+          </section>
+
+          {changelog.length > 0 && (
+            <section className="st-panel">
+              <h2>Recent releases</h2>
+              <ul className="st-releases">
+                {changelog.map((release, idx) => (
+                  <li key={`${release.version}-${idx}`}>
+                    <p className="st-release-head">
+                      <code>{release.version}</code>
+                      {idx === 0 && release.version.trim() === app.version?.trim() && (
+                        <span className="st-release-latest">Latest</span>
+                      )}
+                      {release.date && (
+                        <time dateTime={release.date}>{formatDay(release.date)}</time>
+                      )}
+                    </p>
+                    {(release.notes ?? []).map((note, noteIdx) => (
+                      <p key={noteIdx} className="st-release-note">
+                        <InlineText text={note} />
+                      </p>
+                    ))}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {app.keywords?.length > 0 && (
+            <section className="st-panel">
+              <h2>Tags</h2>
+              <p className="st-tags">
+                {app.keywords.map((word) => (
+                  <span key={word} className="st-tag">
+                    {word}
+                  </span>
+                ))}
+              </p>
+            </section>
+          )}
+        </aside>
+      </div>
+
+      {others.length > 0 && (
+        <div className="st-c st-more">
+          <h2>More from the marketplace</h2>
+          <div className="st-shelf">
+            {others.map((item) => (
+              <RelatedCard key={`${item.marketplace}/${item.slug}`} item={item} />
+            ))}
+          </div>
+        </div>
+      )}
+
       {install && (
         <Dialog title={`Install ${app.name} on ${machine}`} busy={busy} onClose={closeInstall}>
           <MarketplaceInstallForm
@@ -1173,9 +1508,8 @@ export function MarketplacePackage() {
     staleTime: 30000,
     refetchInterval: 30000,
   });
-  const app = catalog.data?.apps.find(
-    (item) => item.marketplace === marketplace && item.slug === slug,
-  );
+  const apps = catalog.data?.apps ?? [];
+  const app = apps.find((item) => item.marketplace === marketplace && item.slug === slug);
   if (catalog.isPending)
     return (
       <p role="status" className="p-6 text-sm">
@@ -1204,5 +1538,12 @@ export function MarketplacePackage() {
         </Link>
       </main>
     );
-  return <PackagePage key={`${source ?? ""}/${marketplace}/${slug}`} app={app} source={source} />;
+  return (
+    <PackagePage
+      key={`${source ?? ""}/${marketplace}/${slug}`}
+      app={app}
+      allApps={apps}
+      source={source}
+    />
+  );
 }

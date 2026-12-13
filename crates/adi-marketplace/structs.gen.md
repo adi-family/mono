@@ -4,7 +4,7 @@
 
 > Apps from a manifest you host anywhere: sources in the store config, a cached sync, and an install that clones a repository at a pinned commit without starting it.
 
-41 structs · 10 enums · 1 type alias across 14 files.
+44 structs · 10 enums · 1 type alias across 14 files.
 
 ## Index
 
@@ -18,7 +18,7 @@
 - [`src/kind.rs`](#srckindrs) — `Kind`
 - [`src/layout.rs`](#srclayoutrs) — `Layout`, `LayoutElement`
 - [`src/lib.rs`](#srclibrs) — `Marketplace`
-- [`src/manifest.rs`](#srcmanifestrs) — `MarketplaceManifest`, `BundleEntry`, `Element`, `Media`, `MediaKind`
+- [`src/manifest.rs`](#srcmanifestrs) — `MarketplaceManifest`, `BundleEntry`, `Question`, `Release`, `Publisher`, `Element`, `Media`, `MediaKind`
 - [`src/scope.rs`](#srcscopers) — `Scope`
 - [`src/sources.rs`](#srcsourcesrs) — `Source`, `SourcesFile`
 - [`src/sync.rs`](#srcsyncrs) — `SyncResult`, `SyncStatus`
@@ -618,6 +618,28 @@ pub struct CachedApp {
     pub commit: String,
     pub branch: Option<String>,
     pub installs: Vec<AppInstall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faq: Vec<crate::manifest::Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<crate::manifest::Publisher>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changelog: Vec<crate::manifest::Release>,
 }
 ```
 
@@ -632,6 +654,8 @@ pub struct AppMedia {
     pub kind: MediaKind,
     pub caption: Option<String>,
     pub poster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
 }
 ```
 
@@ -812,6 +836,68 @@ pub struct BundleEntry {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<Element>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faq: Vec<Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<Publisher>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changelog: Vec<Release>,
+}
+```
+
+### struct `Question`
+
+One publisher FAQ entry in a bundle's listing.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub q: String,
+    pub a: String,
+}
+```
+
+### struct `Release`
+
+One release entry in a bundle's changelog.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+```
+
+### struct `Publisher`
+
+Publisher metadata on a bundle's listing.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publisher {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 ```
 
@@ -843,6 +929,8 @@ pub struct Media {
     pub caption: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
 }
 ```
 

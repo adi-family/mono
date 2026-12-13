@@ -14,8 +14,9 @@ use adi_marketplace::{Kind, Marketplace};
 use crate::types::{
     AddMarketplaceSource, InstallMarketplaceApp, MarketplaceApp, MarketplaceBundleElement,
     MarketplaceBundleInstall, MarketplaceBundleStatus, MarketplaceDone, MarketplaceElementPreview,
-    MarketplaceInstall, MarketplaceMedia, MarketplaceMediaKind, MarketplaceSource,
-    MarketplaceState, StartMarketplaceApp, StartMarketplaceService, UninstallMarketplaceElement,
+    MarketplaceInstall, MarketplaceMedia, MarketplaceMediaKind, MarketplacePublisher,
+    MarketplaceQuestion, MarketplaceRelease, MarketplaceSource, MarketplaceState,
+    StartMarketplaceApp, StartMarketplaceService, UninstallMarketplaceElement,
     UpdateMarketplaceApp, UpdateMarketplaceBundle,
 };
 
@@ -108,6 +109,32 @@ pub fn state(market: &Marketplace) -> MarketplaceState {
                         .collect(),
                     elements,
                     bundle,
+                    category: a.category,
+                    categories: a.categories,
+                    tagline: a.tagline,
+                    features: a.features,
+                    usage: a.usage,
+                    requirements: a.requirements,
+                    faq: a
+                        .faq
+                        .into_iter()
+                        .map(|q| MarketplaceQuestion { q: q.q, a: q.a })
+                        .collect(),
+                    license: a.license,
+                    publisher: a.publisher.map(|p| MarketplacePublisher {
+                        name: p.name,
+                        url: p.url,
+                    }),
+                    released: a.released,
+                    changelog: a
+                        .changelog
+                        .into_iter()
+                        .map(|r| MarketplaceRelease {
+                            version: r.version,
+                            date: r.date,
+                            notes: r.notes,
+                        })
+                        .collect(),
                 }
             })
             .collect(),
@@ -611,6 +638,7 @@ fn media(m: adi_marketplace::AppMedia) -> MarketplaceMedia {
         },
         caption: m.caption,
         poster: m.poster,
+        alt: m.alt,
     }
 }
 

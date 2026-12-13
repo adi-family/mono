@@ -5411,6 +5411,64 @@ pub struct MarketplaceApp {
     /// or for one nothing has been installed from yet.
     #[serde(default)]
     pub bundle: Option<MarketplaceBundleStatus>,
+    /// Primary Store category slug (e.g. `"news"`, `"finance"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Additional Store category slugs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// Short noun phrase describing what the bundle is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    /// Bullet points of what the bundle does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// How the bundle is used once running, in Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    /// What the bundle needs beyond ADI itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    /// Publisher-supplied FAQ entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faq: Vec<MarketplaceQuestion>,
+    /// Software licence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Publisher identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<MarketplacePublisher>,
+    /// Publication date of the listed version (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<String>,
+    /// Release history, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changelog: Vec<MarketplaceRelease>,
+}
+
+/// One publisher FAQ entry on a marketplace listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceQuestion {
+    pub q: String,
+    pub a: String,
+}
+
+/// One release entry in a marketplace listing's changelog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplaceRelease {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Publisher identity on a marketplace listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplacePublisher {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// One element the manifest's preview names, before anything is cloned.
@@ -5501,6 +5559,9 @@ pub struct MarketplaceMedia {
     /// The still a clip shows before it is played.
     #[serde(default)]
     pub poster: Option<String>,
+    /// Accessible description of what the picture shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
 }
 
 /// Whether a gallery entry is drawn as a picture or given a player.

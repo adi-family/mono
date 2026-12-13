@@ -1,37 +1,40 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowUpRight,
   Bot,
-  CheckCircle2,
+  Box,
+  Download,
   FolderKanban,
   LayoutGrid,
   LoaderCircle,
   Package,
+  Plug,
   RefreshCw,
   Search,
   Server,
-  Sparkles,
   Wrench,
   X,
 } from "lucide-react";
-import { Badge, Button, Card, cn } from "@design-system/ui";
-import { Link } from "react-router-dom";
+import { cn } from "@design-system/ui";
+import { Link, useSearchParams } from "react-router-dom";
 import {
+  appCategories,
+  categoryTitle,
+  contentsPhrase,
   loadMarketplace,
   marketplaceKey,
   marketplacePath,
   marketplaceRequest,
+  publisherOf,
+  STORE_CATEGORIES,
   type MarketplaceApp,
-  type MarketplaceElement,
   type MarketplaceState,
 } from "../lib/marketplace";
 import { useMarketplaceSource } from "../lib/marketplace-source";
+import "../styles/marketplace-store.css";
 
-const categories = ["All", "Agents", "Tools", "Dashboards", "Services"] as const;
-type Category = (typeof categories)[number];
-type Listing = MarketplaceApp;
-const kinds: Record<Category, string | undefined> = {
+const componentFilters = ["All", "Agents", "Tools", "Dashboards", "Services"] as const;
+const componentKinds: Record<string, string | undefined> = {
   All: undefined,
   Agents: "agent",
   Tools: "tool",
@@ -97,6 +100,8 @@ export function elementKindMeta(kind: string): {
       return { label: "Service", Icon: Server };
     case "project":
       return { label: "Project", Icon: FolderKanban };
+    case "mcp":
+      return { label: "MCP server", Icon: Plug };
     case "dashboard":
       return { label: "Dashboard", Icon: LayoutGrid };
     default:
@@ -107,7 +112,7 @@ export function elementKindMeta(kind: string): {
   }
 }
 
-function appInstallSummary(item: Listing): {
+function appInstallSummary(item: MarketplaceApp): {
   installed: boolean;
   outdated: boolean;
   copies: number;
@@ -122,106 +127,141 @@ function appInstallSummary(item: Listing): {
   return { installed, outdated, copies };
 }
 
-function uniqueElementKinds(elements: MarketplaceElement[] | undefined): string[] {
-  if (!elements?.length) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const el of elements) {
-    const normalized = normalizeElementKind(el.kind);
-    if (!normalized || normalized === "project" || seen.has(normalized)) continue;
-    seen.add(normalized);
-    out.push(normalized);
-  }
-  return out;
-}
-
-function ListingCard({ item }: { item: Listing }) {
+function ListingCard({ item }: { item: MarketplaceApp }) {
   const href = marketplacePath(item);
   const allElements = item.bundle?.elements?.length ? item.bundle.elements : item.elements;
-  const elementKinds = uniqueElementKinds(allElements);
-  const primaryKind = elementKinds[0] ?? "dashboard";
+  const primaryKind = allElements[0]?.kind ?? "dashboard";
   const { Icon } = elementKindMeta(primaryKind);
   const icon = imageUrl(item.icon);
   const fallbackIcon = <Icon className="size-5" aria-hidden="true" />;
-  // Summary beside the icon: the publisher's summary when there is one, else the description.
   const line = item.summary?.trim() || item.description?.trim() || "";
   const status = appInstallSummary(item);
+  const who = publisherOf(item);
+  const carried = contentsPhrase(allElements);
 
-  // The card is a summary and the whole of it is one single link into the package page;
-  // version, gallery, tags, elements and install details live on the package page.
+  // The whole card is one single link into the package page — no buttons, no nested anchors,
+  // and version lives on the package page.
   return (
-    <Card className="group hover:border-foreground/25 hover:bg-accent/20 flex flex-col gap-0 overflow-hidden rounded-xl p-0 shadow-none transition-all duration-150 hover:shadow-sm">
-      <Link
-        to={href}
-        data-slot="marketplace-package-link"
-        className="focus-visible:ring-ring flex flex-1 flex-col gap-3.5 rounded-[inherit] p-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:outline-none"
-      >
-        <div className="flex items-start gap-3.5">
-          <span className="bg-muted/70 text-foreground ring-border/60 flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-xl ring-1">
+    <div data-slot="card" className="st-card">
+      <Link to={href} data-slot="marketplace-package-link" className="st-card-link">
+        <span className="st-card-head">
+          <span className="st-app-icon size-10">
             {icon ? (
               <CatalogImage
                 key={icon}
                 src={icon}
                 alt=""
                 slot="marketplace-icon"
-                className="size-12 object-contain"
+                className="size-10 object-contain"
                 fallback={fallbackIcon}
               />
             ) : (
               fallbackIcon
             )}
           </span>
-          <div className="min-w-0 flex-1 pt-0.5">
-            <div className="flex items-start justify-between gap-2">
-              <h3 className="truncate font-semibold tracking-tight">{item.name}</h3>
-              <ArrowUpRight
-                className="text-muted-foreground/60 group-hover:text-foreground mt-0.5 size-4 shrink-0 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-                aria-hidden="true"
-              />
+          <span className="st-card-id">
+            <span className="st-card-name">{item.name}</span>
+            {who && <span className="st-card-by">by {who.name}</span>}
+          </span>
+        </span>
+        {line && (
+          <span
+            data-slot="marketplace-summary"
+            title={item.description?.trim() || line}
+            className="st-card-desc"
+          >
+            {line}
+          </span>
+        )}
+        <span className="st-card-foot">
+          <span>{carried ? carried.charAt(0).toUpperCase() + carried.slice(1) : "Bundle"}</span>
+          {status.outdated ? (
+            <span className="st-pill st-pill-warn">
+              <span className="st-dot st-dot-warn" />
+              Update available
+            </span>
+          ) : status.installed ? (
+            <span className="st-pill">
+              <span className="st-dot st-dot-ok" />
+              Installed
+            </span>
+          ) : null}
+        </span>
+      </Link>
+    </div>
+  );
+}
+
+function FeaturedLead({ item }: { item: MarketplaceApp }) {
+  const href = marketplacePath(item);
+  const firstMedia = item.gallery?.[0];
+  const coverUrl = firstMedia
+    ? imageUrl(firstMedia.kind === "video" ? firstMedia.poster : firstMedia.url)
+    : undefined;
+  const who = publisherOf(item);
+  const icon = imageUrl(item.icon);
+  const els = item.bundle?.elements?.length ? item.bundle.elements : item.elements;
+  const carried = contentsPhrase(els);
+  const desc = item.summary?.trim() || item.description?.trim() || "";
+
+  return (
+    <section className="st-lead" aria-label="Featured bundle">
+      <div className="st-feature">
+        <p className="st-feature-label">Featured bundle</p>
+        <div className="st-feature-body">
+          {coverUrl && (
+            <Link className="st-feature-shot" to={href} tabIndex={-1} aria-hidden="true">
+              <img src={coverUrl} alt="" decoding="async" referrerPolicy="no-referrer" />
+            </Link>
+          )}
+          <div className="st-feature-text">
+            <div className="st-feature-title">
+              <span className="st-app-icon size-10">
+                {icon ? (
+                  <CatalogImage
+                    src={icon}
+                    alt=""
+                    slot="marketplace-featured-icon"
+                    className="size-10 object-contain"
+                    fallback={<Package className="size-5" aria-hidden="true" />}
+                  />
+                ) : (
+                  <Package className="size-5" aria-hidden="true" />
+                )}
+              </span>
+              <div className="min-w-0">
+                <h2>
+                  <Link to={href}>{item.name}</Link>
+                </h2>
+                {who && <p className="st-card-by">by {who.name}</p>}
+              </div>
+              <span className="st-tag st-feature-tag">
+                <Box className="size-3.5" aria-hidden="true" />
+                {carried ? carried.charAt(0).toUpperCase() + carried.slice(1) : "Bundle"} · pinned
+                commit
+              </span>
             </div>
-            {line && (
-              <p
-                data-slot="marketplace-summary"
-                title={item.description?.trim() || line}
-                className="text-muted-foreground mt-1 line-clamp-2 text-sm leading-relaxed"
-              >
-                {line}
-              </p>
-            )}
+            {desc && <p className="st-feature-desc">{desc}</p>}
+            <p className="st-feature-act">
+              <Link className="st-btn st-btn-primary" to={`${href}?install=1`}>
+                <Download className="size-4" aria-hidden="true" />
+                Install in ADI
+              </Link>
+              <Link className="st-btn" to={href}>
+                View details
+              </Link>
+            </p>
           </div>
         </div>
-
-        {(elementKinds.length > 0 || status.installed) && (
-          <div className="border-border/50 mt-auto flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {elementKinds.map((kind) => {
-                const meta = elementKindMeta(kind);
-                const KindIcon = meta.Icon;
-                return (
-                  <span
-                    key={kind}
-                    className="bg-muted/70 text-muted-foreground inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium"
-                  >
-                    <KindIcon className="size-3" aria-hidden="true" />
-                    {meta.label}
-                  </span>
-                );
-              })}
-            </div>
-            {status.outdated ? (
-              <Badge variant="warning" className="text-[11px]">
-                Update available
-              </Badge>
-            ) : status.installed ? (
-              <Badge variant="success" className="gap-1 text-[11px]">
-                <CheckCircle2 className="size-3" aria-hidden="true" />
-                Installed
-              </Badge>
-            ) : null}
-          </div>
-        )}
-      </Link>
-    </Card>
+      </div>
+      <div className="st-how">
+        <h2>How it works</h2>
+        <p>
+          Every item is a git repository pinned to one exact commit. Installing clones it onto your
+          machine, where you can read every file — and start or stop it from your own panel.
+        </p>
+      </div>
+    </section>
   );
 }
 
@@ -235,8 +275,11 @@ function Catalog({ source }: { source?: string }) {
   const cache = useQueryClient();
   const key = marketplaceKey(source);
   const machine = source ?? "this machine";
+  const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState("");
-  const [category, setCategory] = useState<Category>("All");
+  const [selectedFilter, setSelectedFilter] = useState<string>(
+    () => searchParams.get("category")?.trim().toLowerCase() || "All",
+  );
   const [onlyInstalled, setOnlyInstalled] = useState(false);
   const catalog = useQuery({
     queryKey: key,
@@ -262,246 +305,226 @@ function Catalog({ source }: { source?: string }) {
 
   const allApps = catalog.data?.apps ?? [];
   const installedCount = allApps.filter((item) => appInstallSummary(item).installed).length;
-  const outdatedCount = allApps.filter((item) => appInstallSummary(item).outdated).length;
 
-  const matchesCategory = (item: Listing, cat: Category) => {
-    const wanted = kinds[cat];
+  // Prefer Store categories when the catalog publishes them; otherwise fall back to component kinds.
+  const presentCategories = STORE_CATEGORIES.filter((cat) =>
+    allApps.some((app) => appCategories(app).includes(cat.slug)),
+  );
+  const useStoreCategories = presentCategories.length > 0;
+
+  const selectFilter = (next: string) => {
+    setSelectedFilter(next);
+    const params = new URLSearchParams(searchParams);
+    if (next === "All" || !useStoreCategories) {
+      params.delete("category");
+    } else {
+      params.set("category", next);
+    }
+    setSearchParams(params, { replace: true });
+  };
+
+  const matchesFilter = (item: MarketplaceApp, filter: string) => {
+    if (filter === "All") return true;
+    if (useStoreCategories) {
+      return appCategories(item).includes(filter);
+    }
+    const wanted = componentKinds[filter];
     if (!wanted) return true;
     const els = item.bundle?.elements?.length ? item.bundle.elements : item.elements;
     return Boolean(els?.some((element) => normalizeElementKind(element.kind) === wanted));
   };
 
   const items = allApps.filter((item) => {
-    if (!matchesCategory(item, category)) return false;
+    if (!matchesFilter(item, selectedFilter)) return false;
     if (onlyInstalled && !appInstallSummary(item).installed) return false;
     const q = search.trim().toLowerCase();
     if (!q) return true;
-    return `${item.name} ${item.summary ?? ""} ${item.description ?? ""} ${item.keywords?.join(" ") ?? ""} ${item.elements?.map((element) => element.name).join(" ") ?? ""}`
+    const cats = appCategories(item).flatMap((slug) => [slug, categoryTitle(slug)]);
+    return `${item.name} ${item.slug} ${item.summary ?? ""} ${item.description ?? ""} ${item.tagline ?? ""} ${cats.join(" ")} ${item.keywords?.join(" ") ?? ""} ${item.elements?.map((element) => element.name).join(" ") ?? ""}`
       .toLowerCase()
       .includes(q);
   });
 
+  // Pick a featured bundle (with a gallery) when browsing the full catalog with 3+ items.
+  const featured =
+    !search.trim() && selectedFilter === "All" && !onlyInstalled && allApps.length > 2
+      ? (allApps.find((app) => app.gallery?.length > 0) ?? allApps[0])
+      : undefined;
+
   return (
-    <main
-      aria-label="Marketplace"
-      className="mx-auto w-full max-w-7xl py-5 sm:px-4 sm:py-8 lg:px-6 lg:py-10"
-    >
-      {/* Hero banner */}
-      <header className="from-card via-card to-muted/40 relative mb-8 overflow-hidden rounded-2xl border bg-gradient-to-br p-6 sm:p-8">
-        <div
-          aria-hidden="true"
-          className="bg-primary/5 pointer-events-none absolute -top-20 -right-20 size-64 rounded-full blur-3xl"
-        />
-        <div className="relative flex flex-wrap items-end justify-between gap-6">
-          <div className="min-w-0 max-w-2xl">
-            <p className="bg-muted/80 text-muted-foreground mb-3 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium tracking-wide">
-              <Package className="size-3.5" aria-hidden="true" /> ADI COLLECTION
-            </p>
-            <h2 className="text-3xl font-semibold tracking-tight sm:text-4xl">
-              Make ADI your own.
-            </h2>
-            <p className="text-muted-foreground mt-3 text-sm leading-relaxed">
-              Discover agents, tools, and apps for your workspace. Pick a package, explore what’s
-              inside, and install it on {machine}.
-            </p>
-          </div>
-          {catalog.data && (
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div className="bg-background/80 rounded-xl border px-3.5 py-2 text-center backdrop-blur-xs">
-                <p className="text-lg leading-none font-semibold tabular-nums">{allApps.length}</p>
-                <p className="text-muted-foreground mt-1 text-[11px]">Available</p>
-              </div>
-              <div className="bg-background/80 rounded-xl border px-3.5 py-2 text-center backdrop-blur-xs">
-                <p className="text-lg leading-none font-semibold tabular-nums">{installedCount}</p>
-                <p className="text-muted-foreground mt-1 text-[11px]">Installed</p>
-              </div>
-              {outdatedCount > 0 && (
-                <div className="bg-warning/10 border-warning/30 rounded-xl border px-3.5 py-2 text-center">
-                  <p className="text-warning-foreground text-lg leading-none font-semibold tabular-nums">
-                    {outdatedCount}
-                  </p>
-                  <p className="text-muted-foreground mt-1 text-[11px]">Updates</p>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </header>
+    <main aria-label="Marketplace" className="adi-store w-full">
+      <div className="st-c st-front">
+        <section className="st-intro">
+          <h1>Install things other people built — pinned to a commit you can read.</h1>
+          <p className="st-lede">
+            Bundles of dashboards, agents, tools and services for ADI, each a git repository pinned
+            to one commit. Pick a package, explore what’s inside, and install it on {machine}.
+          </p>
+        </section>
 
-      {/* Filter bar */}
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label="Package category"
-            className="bg-muted/40 inline-flex flex-wrap gap-1 rounded-xl border p-1"
-          >
-            {categories.map((value) => {
-              const count = allApps.filter((item) => matchesCategory(item, value)).length;
-              const active = category === value;
-              return (
-                <Button
-                  key={value}
-                  variant="ghost"
-                  size="sm"
-                  aria-pressed={active}
-                  className={cn(
-                    "h-8 rounded-lg px-3 text-xs",
-                    active
-                      ? "bg-background text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                  onClick={() => setCategory(value)}
-                >
-                  {value}
-                  {catalog.data && value !== "All" && count > 0 && (
-                    <span className="text-muted-foreground ml-1 tabular-nums">{count}</span>
-                  )}
-                </Button>
-              );
-            })}
-          </div>
-          {installedCount > 0 && (
-            <Button
-              variant="outline"
-              size="sm"
-              aria-pressed={onlyInstalled}
-              className={cn(
-                "h-9 gap-1.5 rounded-xl text-xs",
-                onlyInstalled && "border-foreground/30 bg-accent text-accent-foreground",
-              )}
-              onClick={() => setOnlyInstalled((prev) => !prev)}
-            >
-              <Sparkles className="size-3.5" aria-hidden="true" />
-              Installed ({installedCount})
-            </Button>
-          )}
-        </div>
-        <div className="bg-background/80 focus-within:ring-ring flex w-full items-center gap-2 rounded-xl border px-3 focus-within:ring-2 sm:w-72">
-          <Search className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
-          <input
-            aria-label="Search marketplace"
-            placeholder="Search marketplace…"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            className="placeholder:text-muted-foreground h-9 w-full min-w-0 bg-transparent text-sm outline-none"
-          />
-          {search && (
+        {featured && <FeaturedLead item={featured} />}
+
+        {/* Filter chips + search */}
+        <div className="st-controls">
+          <div className="st-chips" role="group" aria-label="Package category">
             <button
-              aria-label="Clear search"
-              className="focus-visible:ring-ring rounded-sm focus-visible:ring-2"
-              onClick={() => setSearch("")}
+              type="button"
+              aria-pressed={selectedFilter === "All"}
+              className={cn("st-chip", selectedFilter === "All" && "is-on")}
+              onClick={() => selectFilter("All")}
             >
-              <X className="text-muted-foreground size-4" />
+              All
             </button>
-          )}
+            {useStoreCategories
+              ? presentCategories.map((cat) => (
+                  <button
+                    key={cat.slug}
+                    type="button"
+                    aria-pressed={selectedFilter === cat.slug}
+                    className={cn("st-chip", selectedFilter === cat.slug && "is-on")}
+                    onClick={() => selectFilter(cat.slug)}
+                  >
+                    {cat.title}
+                  </button>
+                ))
+              : componentFilters.slice(1).map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={selectedFilter === value}
+                    className={cn("st-chip", selectedFilter === value && "is-on")}
+                    onClick={() => selectFilter(value)}
+                  >
+                    {value}
+                  </button>
+                ))}
+            {installedCount > 0 && (
+              <button
+                type="button"
+                aria-pressed={onlyInstalled}
+                className={cn("st-chip", onlyInstalled && "is-on")}
+                onClick={() => setOnlyInstalled((prev) => !prev)}
+              >
+                Installed ({installedCount})
+              </button>
+            )}
+          </div>
+
+          <div className="st-search">
+            <Search className="st-search-ic size-4" aria-hidden="true" />
+            <input
+              aria-label="Search marketplace"
+              placeholder="Search marketplace…"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+            {search && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                className="st-search-clear"
+                onClick={() => setSearch("")}
+              >
+                <X className="size-4" />
+              </button>
+            )}
+          </div>
         </div>
-      </div>
 
-      {/* One row: how many packages match on the left, the catalog refresh on the right. */}
-      <div className="mb-5 flex items-center justify-between gap-3">
-        {catalog.data ? (
-          <p role="status" data-slot="marketplace-count" className="text-muted-foreground text-xs">
-            {items.length} {items.length === 1 ? "package" : "packages"}
-          </p>
-        ) : (
-          <span aria-hidden="true" />
-        )}
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={sync.isPending}
-          disabledReason="The marketplace catalog is being refreshed."
-          onClick={() => sync.mutate()}
-        >
-          <RefreshCw
-            className={cn("size-3.5", sync.isPending && "motion-safe:animate-spin")}
-            aria-hidden="true"
-          />
-          {sync.isPending ? "Refreshing…" : "Refresh catalog"}
-        </Button>
-      </div>
-
-      {sync.isError && (
-        <p
-          role="alert"
-          className="bg-destructive/5 border-destructive/30 text-destructive mb-4 rounded-xl border px-4 py-3 text-sm"
-        >
-          {sync.error.message}
-        </p>
-      )}
-      {sync.isSuccess && (
-        <p
-          role="status"
-          className="bg-muted/40 text-muted-foreground mb-4 rounded-xl border px-4 py-3 text-sm whitespace-pre-wrap"
-        >
-          {sync.data.message}
-        </p>
-      )}
-      {catalog.data?.sources
-        .filter((entry) => entry.error)
-        .map((entry) => (
-          <p
-            key={entry.name}
-            role="alert"
-            className="bg-destructive/5 border-destructive/30 text-destructive mb-4 rounded-xl border px-4 py-3 text-sm"
+        {/* One row: how many packages match on the left, catalog refresh on the right. */}
+        <div className="st-meta-row">
+          {catalog.data ? (
+            <p role="status" data-slot="marketplace-count" className="st-count">
+              {items.length} {items.length === 1 ? "package" : "packages"}
+            </p>
+          ) : (
+            <span aria-hidden="true" />
+          )}
+          <button
+            type="button"
+            className="st-btn st-btn-sm"
+            disabled={sync.isPending}
+            onClick={() => sync.mutate()}
           >
-            {entry.name}: {entry.error}. Showing the last cached catalog.
-          </p>
-        ))}
+            <RefreshCw
+              className={cn("size-3.5", sync.isPending && "motion-safe:animate-spin")}
+              aria-hidden="true"
+            />
+            {sync.isPending ? "Refreshing…" : "Refresh catalog"}
+          </button>
+        </div>
 
-      {catalog.isPending ? (
-        <div className="space-y-4">
-          <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
-            <LoaderCircle className="size-4 motion-safe:animate-spin" /> Loading packages…
+        {sync.isError && (
+          <p role="alert" className="st-notice st-notice-err">
+            {sync.error.message}
           </p>
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-hidden="true">
-            {Array.from({ length: 6 }).map((_, idx) => (
-              <div key={idx} className="bg-card h-36 animate-pulse rounded-xl border p-5">
-                <div className="flex items-start gap-3.5">
-                  <div className="bg-muted size-12 rounded-xl" />
-                  <div className="flex-1 space-y-2 pt-1">
-                    <div className="bg-muted h-4 w-1/2 rounded" />
-                    <div className="bg-muted/70 h-3 w-full rounded" />
-                    <div className="bg-muted/70 h-3 w-3/4 rounded" />
+        )}
+        {sync.isSuccess && (
+          <p role="status" className="st-notice">
+            {sync.data.message}
+          </p>
+        )}
+        {catalog.data?.sources
+          .filter((entry) => entry.error)
+          .map((entry) => (
+            <p key={entry.name} role="alert" className="st-notice st-notice-err">
+              {entry.name}: {entry.error}. Showing the last cached catalog.
+            </p>
+          ))}
+
+        {catalog.isPending ? (
+          <div className="space-y-4">
+            <p role="status" className="flex items-center gap-2 text-sm text-[var(--st-ink-2)]">
+              <LoaderCircle className="size-4 motion-safe:animate-spin" /> Loading packages…
+            </p>
+            <div className="st-shelf" aria-hidden="true">
+              {Array.from({ length: 6 }).map((_, idx) => (
+                <div key={idx} className="st-card h-36 animate-pulse p-4">
+                  <div className="flex items-start gap-3">
+                    <div className="size-10 rounded-lg bg-[var(--st-bg-active)]" />
+                    <div className="flex-1 space-y-2 pt-1">
+                      <div className="h-4 w-1/2 rounded bg-[var(--st-bg-active)]" />
+                      <div className="h-3 w-full rounded bg-[var(--st-bg-active)]" />
+                      <div className="h-3 w-3/4 rounded bg-[var(--st-bg-active)]" />
+                    </div>
                   </div>
                 </div>
-              </div>
+              ))}
+            </div>
+          </div>
+        ) : catalog.isError ? (
+          <div role="alert" className="st-panel">
+            <p className="font-medium">Couldn’t load the marketplace on {machine}.</p>
+            <p className="mt-1 text-sm text-[var(--st-ink-2)]">{catalog.error.message}</p>
+            <button type="button" className="st-btn mt-4" onClick={() => void catalog.refetch()}>
+              Try again
+            </button>
+          </div>
+        ) : items.length ? (
+          <div className="st-shelf">
+            {items.map((item) => (
+              <ListingCard key={`${item.marketplace}/${item.slug}`} item={item} />
             ))}
           </div>
-        </div>
-      ) : catalog.isError ? (
-        <div role="alert" className="bg-card rounded-2xl border p-6">
-          <p className="font-medium">Couldn’t load the marketplace on {machine}.</p>
-          <p className="text-muted-foreground mt-1 text-sm">{catalog.error.message}</p>
-          <Button variant="outline" className="mt-4" onClick={() => void catalog.refetch()}>
-            Try again
-          </Button>
-        </div>
-      ) : items.length ? (
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {items.map((item) => (
-            <ListingCard key={`${item.marketplace}/${item.slug}`} item={item} />
-          ))}
-        </div>
-      ) : (
-        <div className="bg-muted/15 rounded-2xl border border-dashed py-16 text-center">
-          <Search className="text-muted-foreground mx-auto mb-4 size-6" />
-          <h3 className="font-medium">No packages found</h3>
-          <p className="text-muted-foreground mt-2 text-sm">Try another search or category.</p>
-          <Button
-            variant="outline"
-            className="mt-5"
-            onClick={() => {
-              setSearch("");
-              setCategory("All");
-              setOnlyInstalled(false);
-            }}
-          >
-            Reset filters
-          </Button>
-        </div>
-      )}
+        ) : (
+          <div className="st-panel py-12 text-center">
+            <Search className="mx-auto mb-3 size-6 text-[var(--st-ink-3)]" />
+            <h3 className="font-medium">No packages found</h3>
+            <p className="mt-1 text-sm text-[var(--st-ink-2)]">Try another search or category.</p>
+            <button
+              type="button"
+              className="st-btn mt-4"
+              onClick={() => {
+                setSearch("");
+                selectFilter("All");
+                setOnlyInstalled(false);
+              }}
+            >
+              Reset filters
+            </button>
+          </div>
+        )}
+      </div>
     </main>
   );
 }
