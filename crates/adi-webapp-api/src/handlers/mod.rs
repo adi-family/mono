@@ -62,6 +62,8 @@ mod usage;
 /// Bus events `dashboards`/`marketplace`/`fleet` publish for `adi-usage` to pick up
 /// (ADI-MONO-157). Internal plumbing, not an endpoint of its own — nothing re-exports it.
 mod usage_events;
+/// Per-user client-specific configuration (`GET|PUT|POST /api/user/me/config`).
+mod user_config;
 mod voice;
 mod workflows;
 mod workspaces;
@@ -97,6 +99,7 @@ pub use tools::*;
 pub use triggers::*;
 pub use update::*;
 pub use usage::*;
+pub use user_config::*;
 pub use voice::*;
 pub use workflows::*;
 pub use workspaces::*;

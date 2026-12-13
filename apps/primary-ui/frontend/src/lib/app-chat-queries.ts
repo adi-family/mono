@@ -25,6 +25,7 @@ const threadKey = (ref: ConversationRef) =>
 export const chatQueryKeys = {
   all: chatRoot,
   fleet: [...chatRoot, "fleet"] as const,
+  userConfig: [...chatRoot, "user-config"] as const,
   voice: [...chatRoot, "voice"] as const,
   agents: (source?: string) => [...chatRoot, "agents", sourceKey(source)] as const,
   allIndexes: [...chatRoot, "conversations"] as const,

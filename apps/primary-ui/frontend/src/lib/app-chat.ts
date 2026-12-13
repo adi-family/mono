@@ -21,6 +21,15 @@ export interface FleetNode {
   locked: boolean;
 }
 
+export interface UserConfig {
+  featured_agents: string[];
+}
+
+/** Stable identifier for an agent in `UserConfig.featured_agents`. */
+export function agentFeatureId(name: string, source?: string): string {
+  return source ? `${source}:${name}` : name;
+}
+
 export interface AgentCapabilities {
   answerable?: boolean;
   interactive?: boolean;
@@ -502,6 +511,40 @@ export async function getFleetNodes(signal?: AbortSignal): Promise<FleetNode[]> 
 
 export function savedFleetNodes(storage?: Storage): Saved<FleetNode[]> | undefined {
   return readSaved(savedFleetKey, fromSaved(fleetNodesOf), storage);
+}
+
+const savedUserConfigKey = "adi.saved.user-config.v1";
+
+function userConfigOf(data: JsonObject): UserConfig {
+  const list = Array.isArray(data.featured_agents) ? data.featured_agents : [];
+  const seen = new Set<string>();
+  const featured_agents: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    featured_agents.push(trimmed);
+  }
+  return { featured_agents };
+}
+
+export async function getUserConfig(signal?: AbortSignal): Promise<UserConfig> {
+  const config = userConfigOf(await request("/user/me/config", signal));
+  writeSaved(savedUserConfigKey, { featured_agents: config.featured_agents });
+  return config;
+}
+
+export async function saveUserConfig(config: UserConfig): Promise<UserConfig> {
+  const payload = { featured_agents: config.featured_agents };
+  writeSaved(savedUserConfigKey, payload);
+  const saved = userConfigOf(await request("/user/me/config", undefined, payload));
+  writeSaved(savedUserConfigKey, { featured_agents: saved.featured_agents });
+  return saved;
+}
+
+export function savedUserConfig(storage?: Storage): Saved<UserConfig> | undefined {
+  return readSaved(savedUserConfigKey, fromSaved(userConfigOf), storage);
 }
 
 const agentFields = [

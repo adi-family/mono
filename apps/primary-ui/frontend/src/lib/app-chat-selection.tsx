@@ -8,17 +8,22 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useLocalStorageState } from "@design-system/ui";
 
 import {
+  agentFeatureId,
   getAgents,
   getFleetNodes,
+  getUserConfig,
+  saveUserConfig,
   savedAgents,
   savedFleetNodes,
+  savedUserConfig,
   type Agent,
   type ConversationRef,
+  type UserConfig,
 } from "./app-chat";
 import { errorText } from "./app-chat-errors";
 import {
@@ -62,6 +67,7 @@ function useSelectionState() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const [params] = useSearchParams();
+  const queryClient = useQueryClient();
   const enabled = pathname === chatRoute;
   const routeSource = routeNode(params.get("node"));
   const invalidSource = params.has("node") && !routeSource;
@@ -109,6 +115,19 @@ function useSelectionState() {
   useEffect(() => {
     if (fleetError) reportEvent({ level: "error", area: "Fleet", message: fleetError });
   }, [fleetError]);
+  const userConfigQuery = useQuery({
+    queryKey: chatQueryKeys.userConfig,
+    queryFn: ({ signal }) => getUserConfig(signal),
+    retry: false,
+    initialData: () => savedUserConfig()?.data,
+    initialDataUpdatedAt: () => savedUserConfig()?.savedAt,
+  });
+  const featuredAgents = useMemo(
+    () => userConfigQuery.data?.featured_agents ?? [],
+    [userConfigQuery.data],
+  );
+  const featuredSet = useMemo(() => new Set(featuredAgents), [featuredAgents]);
+  const hasUserConfig = userConfigQuery.data !== undefined;
   const agentResults = useQueries({
     queries: sourceList.map((source) => ({
       queryKey: chatQueryKeys.agents(source),
@@ -123,9 +142,18 @@ function useSelectionState() {
   });
   const { overrides, setOverride } = usePersonalOverrides();
   const agentsBySource = agentResults.map((result) =>
-    (result.data ?? noAgents).map((item) =>
-      applyOverrides(item, overrides, entityOverrideKey("agent", item.name, item.source)),
-    ),
+    (result.data ?? noAgents).map((item) => {
+      const overridden = applyOverrides(
+        item,
+        overrides,
+        entityOverrideKey("agent", item.name, item.source),
+      );
+      if (!hasUserConfig) return overridden;
+      return {
+        ...overridden,
+        starred: featuredSet.has(agentFeatureId(item.name, item.source)),
+      };
+    }),
   );
   const activeSourceIndex = sourceList.indexOf(activeSource);
   const agents = agentsBySource[activeSourceIndex] ?? noAgents;
@@ -205,6 +233,26 @@ function useSelectionState() {
     setLastLaunchedAgent(launched);
   }
 
+  function updateFeaturedAgents(next: string[]) {
+    const deduped = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
+    const optimistic: UserConfig = { featured_agents: deduped };
+    queryClient.setQueryData(chatQueryKeys.userConfig, optimistic);
+    void saveUserConfig(optimistic)
+      .then((saved) => {
+        queryClient.setQueryData(chatQueryKeys.userConfig, saved);
+      })
+      .catch(() => {});
+  }
+
+  function toggleFeaturedAgent(item: Pick<Agent, "name" | "source">) {
+    const id = agentFeatureId(item.name, item.source);
+    const current =
+      queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig)?.featured_agents ??
+      featuredAgents;
+    const next = current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id];
+    updateFeaturedAgents(next);
+  }
+
   return {
     enabled,
     invalidSource,
@@ -221,6 +269,9 @@ function useSelectionState() {
     fleetNodes: fleetQuery.data ?? [],
     fleetLoading: fleetQuery.isPending,
     fleetError,
+    featuredAgents,
+    toggleFeaturedAgent,
+    updateFeaturedAgents,
     agents,
     agentsBySource,
     agentResults,

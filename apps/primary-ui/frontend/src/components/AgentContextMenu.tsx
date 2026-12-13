@@ -13,7 +13,7 @@ export function AgentContextMenu({
   target: AgentContextTarget;
   onClose: () => void;
 }) {
-  const { setAgentOverride } = useChatSelection();
+  const { setAgentOverride, toggleFeaturedAgent } = useChatSelection();
   const element = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: target.x, top: target.y });
   const [renaming, setRenaming] = useState(false);
@@ -132,12 +132,8 @@ export function AgentContextMenu({
             type="button"
             className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none"
             onClick={() => {
-              try {
-                setAgentOverride(target.agent, "starred", !target.agent.starred);
-                close();
-              } catch {
-                setError("Could not save this preference. Check browser storage and try again.");
-              }
+              toggleFeaturedAgent(target.agent);
+              close();
             }}
           >
             <Star aria-hidden="true" className="size-3.5" />

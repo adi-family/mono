@@ -26,7 +26,7 @@ export function FindAgentDialog({
   anchor: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
 }) {
-  const { newChatAgents, sources, agentsLoading, newConversationOn, setAgentOverride } =
+  const { newChatAgents, sources, agentsLoading, newConversationOn, toggleFeaturedAgent } =
     useChatSelection();
   const [query, setQuery] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -161,7 +161,7 @@ export function FindAgentDialog({
                           : "text-muted-foreground hover:text-foreground",
                       )}
                       onClick={() => {
-                        setAgentOverride(item, "starred", !item.starred);
+                        toggleFeaturedAgent(item);
                       }}
                     >
                       <Star

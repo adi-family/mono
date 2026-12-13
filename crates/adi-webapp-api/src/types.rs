@@ -3463,6 +3463,17 @@ pub struct AllAgentRuns {
     pub groups: Vec<RunGroup>,
 }
 
+/// `GET /api/user/me/config` & `PUT|POST /api/user/me/config` — the caller's client-specific
+/// configuration stored on the server under the caller's user scope (`local` for a direct caller
+/// on this machine, or the mesh user id for a paired user).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserConfig {
+    /// Agents featured/starred in this user's Chats view, in display order.
+    /// Local agents are named `"<agent>"`; paired-node agents are named `"<node>:<agent>"`.
+    #[serde(default)]
+    pub featured_agents: Vec<String>,
+}
+
 /// One band of the sessions rail — see [`AllAgentRuns::groups`]. Under `?group=project`, a band
 /// lists the agents filed under that project; under `?group=agent`, a band represents a single
 /// agent with its own pre-cut session total.

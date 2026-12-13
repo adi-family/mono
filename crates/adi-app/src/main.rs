@@ -1101,6 +1101,15 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ),
         ("GET", "/api/secrets/policy") => handlers::secrets_policy(secrets),
         ("POST", "/api/secrets/policy") => handlers::set_secrets_policy(secrets, &req.body),
+        ("GET", "/api/user/me/config") => handlers::user_config(
+            agents.config(),
+            user_scope(projects, fleet_sender(req)).as_deref(),
+        ),
+        ("PUT" | "POST", "/api/user/me/config") => handlers::save_user_config(
+            agents.config(),
+            &req.body,
+            user_scope(projects, fleet_sender(req)).as_deref(),
+        ),
         ("GET", "/api/leases/session") => leases::session(
             lease_session,
             user_scope(projects, fleet_sender(req)).as_deref(),
