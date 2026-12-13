@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ChevronDown,
   ChevronRight,
+  ChevronsUpDown,
   Code,
   LoaderCircle,
   Plus,
@@ -62,10 +64,12 @@ import {
   llmBackendModelsKey,
   loadLlmBackendModels,
   modelSuggestionsFor,
+  newLlmBackendHref,
   softwareCategoryForRuntime,
 } from "../../lib/llm-backends";
 import { loadSecrets, secretsKey } from "../../lib/secrets";
 import { ComplexMultiSelect, type ComplexSelectItem } from "./ComplexMultiSelect";
+import { LlmBackendPickerModal } from "./LlmBackendPicker";
 import { SystemPromptField } from "./SystemPromptField";
 
 function Section({
@@ -606,6 +610,7 @@ export function AgentEditor({
   agent,
   allAgents,
   llmBackends,
+  llmBackendsLoaded = true,
   busy,
   error,
   onSave,
@@ -617,6 +622,7 @@ export function AgentEditor({
   agent?: AgentDto;
   allAgents: AgentDto[];
   llmBackends: LlmBackend[];
+  llmBackendsLoaded?: boolean;
   busy: boolean;
   error: string | null;
   onSave: (body: SaveAgent) => Promise<void>;
@@ -627,7 +633,7 @@ export function AgentEditor({
     agent ? agentDraftOf(agent) : emptyAgentDraft(spec),
   );
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [addBackendId, setAddBackendId] = useState("");
+  const [backendPickerOpen, setBackendPickerOpen] = useState(false);
   const [newSpawnRule, setNewSpawnRule] = useState("");
 
   useEffect(() => {
@@ -688,21 +694,24 @@ export function AgentEditor({
     [spec],
   );
 
+  const hasNoLlmBackends = useMemo(
+    () => llmBackendsLoaded && llmBackends.every((b) => isGroupBackend(b)),
+    [llmBackendsLoaded, llmBackends],
+  );
+
+  const knownBackendIds = useMemo(() => new Set(llmBackends.map((b) => b.id)), [llmBackends]);
+  const hasValidChainedBackend = draft.backends.some((row) => knownBackendIds.has(row.backend));
+  const hasLegacyRuntime = draft.backends.length === 0 && draft.backend.trim().length > 0;
+  const agentMissingLlmBackend =
+    llmBackendsLoaded &&
+    !hasNoLlmBackends &&
+    !hasValidChainedBackend &&
+    (!hasLegacyRuntime || agent?.runnable === false);
+
   const availableBackends = useMemo(() => {
     const used = new Set(draft.backends.map((r) => r.backend));
     return llmBackends.filter((b) => !used.has(b.id));
   }, [llmBackends, draft.backends]);
-
-  const backendPickerOptions = useMemo(
-    () => [
-      { value: "", label: availableBackends.length ? "Add an LLM backend…" : "All backends added" },
-      ...availableBackends.map((b) => ({
-        value: b.id,
-        label: b.label && b.label !== b.id ? `${b.label} (${b.id})` : b.id,
-      })),
-    ],
-    [availableBackends],
-  );
 
   const runtimeOptions = useMemo(
     () => [
@@ -830,11 +839,13 @@ export function AgentEditor({
     update({ secrets: next });
   };
 
-  const handleAddBackend = (id: string) => {
+  const handleToggleBackend = (id: string) => {
     if (!id) return;
-    if (draft.backends.some((r) => r.backend === id)) return;
-    update({ backends: [...draft.backends, { backend: id }] });
-    setAddBackendId("");
+    if (draft.backends.some((r) => r.backend === id)) {
+      update({ backends: draft.backends.filter((r) => r.backend !== id) });
+    } else {
+      update({ backends: [...draft.backends, { backend: id }] });
+    }
   };
 
   const handleAddSpawnRule = () => {
@@ -877,12 +888,88 @@ export function AgentEditor({
       className="space-y-8"
       onSubmit={(event) => void handleSubmit(event)}
     >
+      <div
+        data-slot="agent-actions-bar"
+        className="bg-card/95 sticky top-0 z-20 -mx-5 -mt-5 flex flex-wrap items-center justify-between gap-3 rounded-t-xl border-b px-5 py-3 backdrop-blur-sm sm:-mx-6 sm:-mt-6 sm:px-6"
+      >
+        <div>
+          {agent && onDelete && (
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={busy}
+              disabledReason="Saving or deleting is in progress"
+              data-slot="agent-delete"
+              onClick={onDelete}
+            >
+              <Trash2 className="size-4" aria-hidden="true" />
+              Delete agent
+            </Button>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <Button asChild variant="ghost" size="sm">
+            <Link to={agentHref()}>Cancel</Link>
+          </Button>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={busy}
+            disabledReason="Saving is in progress"
+            data-slot="agent-save"
+          >
+            {busy && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}
+            {agent ? "Save changes" : "Create agent"}
+          </Button>
+        </div>
+      </div>
+
       {displayError && (
         <div
           role="alert"
           className="border-destructive/40 bg-destructive/5 text-destructive rounded-lg border px-4 py-3 text-sm"
         >
           {displayError}
+        </div>
+      )}
+
+      {agentMissingLlmBackend && (
+        <div
+          role="alert"
+          data-slot="agent-missing-llm-backend-banner"
+          className="border-warning/40 bg-warning/10 space-y-3 rounded-xl border px-4 py-3.5"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="text-warning mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <div className="min-w-0 space-y-1">
+              <p className="text-sm font-medium">
+                No LLM backend configured — this agent will not work
+              </p>
+              <p className="text-muted-foreground text-xs leading-relaxed">
+                {draft.backends.length > 0
+                  ? "The LLM backend listed on this agent is not configured on this machine, so it cannot run or answer messages. Pick an available backend below and save to fix it."
+                  : "This agent has no LLM backend assigned, so it cannot run or answer messages. Pick a backend below (or create a new one) and save to fix it."}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pl-7">
+            <Button
+              type="button"
+              size="sm"
+              data-slot="agent-quick-add-backend"
+              onClick={() => setBackendPickerOpen(true)}
+            >
+              <Plus className="size-3.5" aria-hidden="true" />
+              Select LLM backend
+            </Button>
+            <Button asChild size="sm" variant="outline" className="shrink-0">
+              <Link to={newLlmBackendHref()}>
+                <Plus className="size-3.5" aria-hidden="true" />
+                New LLM backend
+              </Link>
+            </Button>
+          </div>
         </div>
       )}
 
@@ -1171,12 +1258,7 @@ export function AgentEditor({
           </>
         }
       >
-        {draft.backends.length === 0 ? (
-          <p className="text-muted-foreground rounded-lg border border-dashed px-4 py-3 text-sm">
-            No LLM backends in the chain yet — this agent will run on the legacy runtime configured
-            below.
-          </p>
-        ) : (
+        {draft.backends.length > 0 && (
           <ol className="space-y-2">
             {draft.backends.map((row, index) => (
               <BackendChainRow
@@ -1201,17 +1283,77 @@ export function AgentEditor({
           </ol>
         )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="min-w-56 flex-1">
-            <Select
-              aria-label="Add LLM backend"
-              options={backendPickerOptions}
-              value={addBackendId}
-              onValueChange={handleAddBackend}
-              disabled={availableBackends.length === 0}
-            />
+        {hasNoLlmBackends ? (
+          <div
+            role="alert"
+            data-slot="agent-editor-no-llm-backends"
+            className="border-warning/40 bg-warning/10 flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <AlertTriangle className="text-warning mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <p className="text-xs leading-relaxed">
+                <span className="font-medium">No LLM backends are set up yet.</span> This agent will
+                not work until you configure at least one LLM backend and add it here.
+              </p>
+            </div>
+            <Button asChild size="sm" variant="outline" className="shrink-0">
+              <Link to={newLlmBackendHref()}>
+                <Plus className="size-3.5" aria-hidden="true" />
+                Set up LLM backend
+              </Link>
+            </Button>
           </div>
-        </div>
+        ) : (
+          <>
+            {agentMissingLlmBackend ? (
+              <div
+                role="alert"
+                data-slot="agent-editor-missing-llm-backend"
+                className="border-warning/40 bg-warning/10 flex items-start gap-2.5 rounded-lg border px-4 py-3 text-xs leading-relaxed"
+              >
+                <AlertTriangle className="text-warning mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <p>
+                  <span className="font-medium">No working LLM backend in the chain.</span> Pick an
+                  LLM backend below and save so this agent can run.
+                </p>
+              </div>
+            ) : (
+              draft.backends.length === 0 && (
+                <p className="text-muted-foreground rounded-lg border border-dashed px-4 py-3 text-sm">
+                  No LLM backends in the chain yet — this agent will run on the legacy runtime
+                  configured below.
+                </p>
+              )
+            )}
+
+            <button
+              type="button"
+              data-slot="agent-add-backend-trigger"
+              disabled={!llmBackendsLoaded}
+              onClick={() => setBackendPickerOpen(true)}
+              className={cn(
+                "border-input bg-background hover:bg-muted/40 focus-visible:ring-ring/50 flex h-9 w-full cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 text-left text-sm shadow-2xs transition-colors outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50",
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Plus className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
+                <span className="text-muted-foreground truncate">
+                  {!llmBackendsLoaded
+                    ? "Loading LLM backends…"
+                    : draft.backends.length === 0
+                      ? `Select LLM backend… (${llmBackends.length} available)`
+                      : availableBackends.length > 0
+                        ? `Add another LLM backend… (${availableBackends.length} more available)`
+                        : `Manage LLM backends (${draft.backends.length} in chain)`}
+                </span>
+              </span>
+              <ChevronsUpDown
+                className="text-muted-foreground size-4 shrink-0 opacity-70"
+                aria-hidden="true"
+              />
+            </button>
+          </>
+        )}
       </Section>
 
       {/* 6. Runtime */}
@@ -1433,40 +1575,17 @@ export function AgentEditor({
         </Field>
       </Disclosure>
 
+      {backendPickerOpen && (
+        <LlmBackendPickerModal
+          backends={llmBackends}
+          selectedIds={draft.backends.map((r) => r.backend)}
+          onToggle={handleToggleBackend}
+          onClose={() => setBackendPickerOpen(false)}
+        />
+      )}
+
       {/* Unused prop guard: allAgents may be used for future autocomplete */}
       <span className="hidden" data-agent-count={allAgents.length} />
-
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-5">
-        <div>
-          {agent && onDelete && (
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={busy}
-              disabledReason="Saving or deleting is in progress"
-              data-slot="agent-delete"
-              onClick={onDelete}
-            >
-              <Trash2 className="size-4" aria-hidden="true" />
-              Delete agent
-            </Button>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          <Button asChild variant="ghost">
-            <Link to={agentHref()}>Cancel</Link>
-          </Button>
-          <Button
-            type="submit"
-            disabled={busy}
-            disabledReason="Saving is in progress"
-            data-slot="agent-save"
-          >
-            {busy && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}
-            {agent ? "Save changes" : "Create agent"}
-          </Button>
-        </div>
-      </div>
     </form>
   );
 }

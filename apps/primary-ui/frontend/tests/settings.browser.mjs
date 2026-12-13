@@ -177,9 +177,10 @@ const llmStateOf = (source) => {
   const entry = machineLlmBackends[source ?? ""];
   return entry ? { ...entry, backends: entry.backends.map((b) => ({ ...b })) } : null;
 };
+let fixtureAgents = [];
 async function llmBackendsAnswer(request, path, source) {
   const entry = machineLlmBackends[source ?? ""];
-  if (request.method === "GET" && path === "/api/agents") return { status: 200, data: { agents: [], form: llmFormSpec } };
+  if (request.method === "GET" && path === "/api/agents") return { status: 200, data: { agents: fixtureAgents, form: llmFormSpec } };
   if (request.method === "GET" && path === "/api/llm/backends") return entry ? { status: 200, data: llmStateOf(source) } : { status: 502, data: { error: "node not paired" } };
   if (request.method !== "POST" || (!path.startsWith("/api/llm/"))) return null;
   const body = JSON.parse(request.postData ?? "null");
@@ -1420,6 +1421,102 @@ try {
     await click('[data-slot="confirm-dialog-confirm"]');
     await until(() => evaluate(`!${q('[data-slot="software-category"][data-category="aider-cli"]')}`), "manual entry and unused custom category removed");
     assert.equal(lastMutation().path, "/api/software/delete");
+  });
+
+  await check("Agents settings warns when no LLM backend is configured and links straight to setup", async () => {
+    const savedBackends = machineLlmBackends[""].backends;
+    machineLlmBackends[""].backends = [];
+    try {
+      await navigate("/settings/agents", '[data-slot="agents-no-llm-backend-banner"]');
+      assert.match(
+        await text('[data-slot="agents-no-llm-backend-banner"]'),
+        /No LLM backend configured.*will not work/s,
+      );
+      assert.equal(
+        await evaluate(`${q('[data-slot="agents-setup-llm-backend"]')}.getAttribute('href')`),
+        "/settings/llm-backends?new=1",
+      );
+
+      await navigate("/settings/agents?new=1", '[data-slot="agent-editor-no-llm-backends"]');
+      assert.match(
+        await text('[data-slot="agents-no-llm-backend-banner"]'),
+        /this agent will not work yet/,
+      );
+      assert.match(
+        await text('[data-slot="agent-editor-no-llm-backends"]'),
+        /No LLM backends are set up yet/,
+      );
+      assert.equal(
+        await evaluate(`!!${q('[data-slot="agent-add-backend-trigger"]')}`),
+        false,
+        "does not render the backend picker trigger when none exist",
+      );
+
+      await click('[data-slot="agents-setup-llm-backend"]');
+      await until(
+        () =>
+          evaluate(
+            `location.pathname==='/settings/llm-backends' && location.search==='?new=1' && !!${q('[data-slot="llm-backend-presets"]')}`,
+          ),
+        "setup CTA opens the new LLM backend quick-setup form",
+      );
+    } finally {
+      machineLlmBackends[""].backends = savedBackends;
+    }
+
+    await navigate("/settings/agents", '[data-slot="agents-machine-controls"]');
+    await until(
+      () => evaluate(`!${q('[data-slot="agents-no-llm-backend-banner"]')}`),
+      "warning banner disappears once LLM backends exist",
+    );
+
+    // An existing agent with no LLM backend shows a warning badge in the list and a quick-fix
+    // banner at the top of its editor.
+    fixtureAgents = [
+      {
+        name: "no-backend-demo",
+        backend: "",
+        arguments: {},
+        executor: "",
+        tags: [],
+        starred: true,
+        backends: [],
+        runnable: false,
+        created_at: now - 1000,
+        updated_at: now - 1000,
+      },
+    ];
+    try {
+      await navigate("/settings/agents", '[data-slot="agent-needs-backend"]');
+      assert.match(await text('[data-slot="agent-needs-backend"]'), /Needs LLM backend/);
+      await navigate("/settings/agents?agent=no-backend-demo", '[data-slot="agent-missing-llm-backend-banner"]');
+      assert.match(
+        await text('[data-slot="agent-missing-llm-backend-banner"]'),
+        /No LLM backend configured — this agent will not work/,
+      );
+      assert.match(
+        await text('[data-slot="agent-editor-missing-llm-backend"]'),
+        /No working LLM backend in the chain/,
+      );
+      await click('[data-slot="agent-quick-add-backend"]');
+      await until(
+        () => evaluate(`${q('[data-slot="llm-backend-picker-dialog"]')}?.open === true`),
+        "LLM backend picker modal opens",
+      );
+      await value('[data-slot="llm-backend-picker-search"]', "opus");
+      await until(
+        () => evaluate(`!!${q('[data-llm-backend-option="anthropic"]')}`),
+        "search filters to anthropic backend",
+      );
+      await click('[data-llm-backend-option="anthropic"]');
+      await click('[data-slot="llm-backend-picker-done"]');
+      await until(
+        () => evaluate(`!${q('[data-slot="agent-missing-llm-backend-banner"]')}`),
+        "picking a backend from the modal clears the warning",
+      );
+    } finally {
+      fixtureAgents = [];
+    }
   });
 
   await check("phone width keeps the page, the form and the dialog inside the viewport", async () => {

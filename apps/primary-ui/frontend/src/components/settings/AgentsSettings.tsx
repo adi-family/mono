@@ -1,6 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { ArrowLeft, Bot, Check, LoaderCircle, Plus, Search, Star, Trash2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Bot,
+  Check,
+  LoaderCircle,
+  Plus,
+  Search,
+  Star,
+  Trash2,
+  X,
+} from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { Badge, Button, Card, Input, Select, SettingsSection, Switch, cn } from "@design-system/ui";
@@ -25,7 +36,12 @@ import {
   type SaveAgent,
 } from "../../lib/agents";
 import { sourceName } from "../../lib/app-chat-sources";
-import { llmBackendsKey, loadLlmBackends } from "../../lib/llm-backends";
+import {
+  isGroupBackend,
+  llmBackendsKey,
+  loadLlmBackends,
+  newLlmBackendHref,
+} from "../../lib/llm-backends";
 import { useSettingsSource } from "../../lib/settings-source";
 import { AgentAvatar } from "../AgentAvatar";
 import { chatQueryKeys } from "../../lib/app-chat-queries";
@@ -111,6 +127,44 @@ function useAgentActions(source?: string) {
 }
 type AgentActions = ReturnType<typeof useAgentActions>;
 
+function NoLlmBackendBanner({
+  machine,
+  inEditor = false,
+}: {
+  machine: string;
+  inEditor?: boolean;
+}) {
+  return (
+    <div
+      role="alert"
+      data-slot="agents-no-llm-backend-banner"
+      className="border-warning/40 bg-warning/10 flex flex-wrap items-start justify-between gap-4 rounded-xl border px-4 py-3.5"
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-3">
+        <AlertTriangle className="text-warning mt-0.5 size-4 shrink-0" aria-hidden="true" />
+        <div className="min-w-0 space-y-1">
+          <p className="text-sm font-medium">
+            {inEditor
+              ? "No LLM backend configured — this agent will not work yet"
+              : "No LLM backend configured"}
+          </p>
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            {inEditor
+              ? `There are no LLM backends set up on ${machine}. Without one, this agent cannot run or answer messages. You can still edit and save its settings, then add a backend once one is ready.`
+              : `Agents on ${machine} will not work until at least one LLM backend is set up. Connect a CLI subscription (Claude Code, Codex, Antigravity) or an API provider (Anthropic, OpenAI, Gemini, Ollama, etc.) first.`}
+          </p>
+        </div>
+      </div>
+      <Button asChild size="sm" className="shrink-0">
+        <Link to={newLlmBackendHref()} data-slot="agents-setup-llm-backend">
+          <Plus className="size-3.5" aria-hidden="true" />
+          Set up LLM backend
+        </Link>
+      </Button>
+    </div>
+  );
+}
+
 function LoadProblem({ machine, query }: { machine: string; query: UseQueryResult<AgentsState> }) {
   return (
     <div role="alert" className="rounded-xl border p-6">
@@ -172,6 +226,11 @@ function AgentRow({
           <Badge data-slot="agent-status" variant={statusVariant[status.tone]}>
             {status.label}
           </Badge>
+          {agent.runnable === false && (
+            <Badge variant="warning" data-slot="agent-needs-backend">
+              Needs LLM backend
+            </Badge>
+          )}
           {agent.dispatch && <Badge variant="muted">Dispatch</Badge>}
           {agent.unattended && <Badge variant="muted">Unattended</Badge>}
           {agent.memory && <Badge variant="muted">Memory</Badge>}
@@ -423,6 +482,10 @@ export function AgentsSettings() {
   const state = agentsQuery.data;
   const agents = state?.agents ?? [];
   const projects = projectsQuery.data ?? [];
+  const llmBackends = llmBackendsQuery.data?.backends ?? [];
+  const llmBackendsLoaded = llmBackendsQuery.isSuccess;
+  const hasNoLlmBackends =
+    llmBackendsLoaded && llmBackends.every((backend) => isGroupBackend(backend));
 
   const filteredAgents = useMemo(
     () => filterAgents(agents, queryText, ownerFilter, projectFilter),
@@ -495,11 +558,12 @@ export function AgentsSettings() {
             </Button>
           </div>
         ) : (
-          <Card className="p-5 sm:p-6">
+          <div className="space-y-4">
+            {hasNoLlmBackends && <NoLlmBackendBanner machine={machine} inEditor />}
             {actions.notice && (
               <div
                 role="status"
-                className="mb-5 flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
+                className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
               >
                 <span className="flex items-center gap-2">
                   <Check className="size-4 shrink-0" aria-hidden="true" />
@@ -515,32 +579,34 @@ export function AgentsSettings() {
                 </button>
               </div>
             )}
-
-            <AgentEditor
-              source={source}
-              spec={state?.form}
-              agent={editingAgent}
-              allAgents={agents}
-              llmBackends={llmBackendsQuery.data?.backends ?? []}
-              busy={actions.busy !== null}
-              error={actions.error}
-              onSave={async (body) => {
-                const res = await actions.save(body);
-                if (res) {
-                  actions.announce(
-                    isNew ? `Created agent “${body.name}”.` : `Saved changes to “${body.name}”.`,
-                    true,
-                  );
-                  navigate(agentHref(body.name), { replace: true });
-                }
-              }}
-              onDelete={editingAgent ? () => setConfirmDelete(editingAgent) : undefined}
-              onRemoveSpawnRule={async (caller, rule) => {
-                const res = await actions.setSpawnRule(caller, rule, false);
-                if (res) actions.announce(`Revoked spawn permission from “${caller}”.`);
-              }}
-            />
-          </Card>
+            <Card className="p-5 sm:p-6">
+              <AgentEditor
+                source={source}
+                spec={state?.form}
+                agent={editingAgent}
+                allAgents={agents}
+                llmBackends={llmBackends}
+                llmBackendsLoaded={llmBackendsLoaded}
+                busy={actions.busy !== null}
+                error={actions.error}
+                onSave={async (body) => {
+                  const res = await actions.save(body);
+                  if (res) {
+                    actions.announce(
+                      isNew ? `Created agent “${body.name}”.` : `Saved changes to “${body.name}”.`,
+                      true,
+                    );
+                    navigate(agentHref(body.name), { replace: true });
+                  }
+                }}
+                onDelete={editingAgent ? () => setConfirmDelete(editingAgent) : undefined}
+                onRemoveSpawnRule={async (caller, rule) => {
+                  const res = await actions.setSpawnRule(caller, rule, false);
+                  if (res) actions.announce(`Revoked spawn permission from “${caller}”.`);
+                }}
+              />
+            </Card>
+          </div>
         )}
 
         {confirmDelete && (
@@ -618,6 +684,7 @@ export function AgentsSettings() {
         <LoadProblem machine={machine} query={agentsQuery} />
       ) : state ? (
         <div className="space-y-6">
+          {hasNoLlmBackends && <NoLlmBackendBanner machine={machine} />}
           <MachineControls state={state} projects={projects} actions={actions} />
 
           {/* Filter toolbar */}
