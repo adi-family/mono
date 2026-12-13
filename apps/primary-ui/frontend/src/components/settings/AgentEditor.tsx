@@ -21,7 +21,7 @@ import { Link } from "react-router-dom";
 
 import { Badge, Button, Field, Input, Select, Switch, Textarea, cn } from "@design-system/ui";
 
-import { AgentAvatarPicker } from "../AgentAvatarPicker";
+import { AgentAvatarButton } from "../AgentAvatarPicker";
 import {
   agentDraftOf,
   agentDraftProblem,
@@ -975,14 +975,19 @@ export function AgentEditor({
 
       {/* 1. Identity */}
       <Section title="Agent">
-        <div className="border-border/70 border-b pb-4">
-          <div className="mb-2 text-xs font-medium">Avatar</div>
-          <AgentAvatarPicker
+        <div className="border-border/70 flex items-center gap-4 border-b pb-4">
+          <AgentAvatarButton
             value={draft.avatar}
             source={source}
             disabled={busy}
             onChange={(avatar) => update({ avatar })}
           />
+          <div className="min-w-0">
+            <p className="text-sm font-medium">Avatar</p>
+            <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+              Click the avatar to pick a picture, upload a custom image, or reset to default.
+            </p>
+          </div>
         </div>
 
         <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2">

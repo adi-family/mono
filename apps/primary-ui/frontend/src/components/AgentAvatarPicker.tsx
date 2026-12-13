@@ -1,5 +1,5 @@
-import { useRef, useState } from "react";
-import { Check, LoaderCircle, RotateCcw, Upload, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Camera, Check, LoaderCircle, RotateCcw, Upload, X } from "lucide-react";
 import { Button, cn } from "@design-system/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { AgentAvatar } from "./AgentAvatar";
@@ -160,6 +160,120 @@ export function AgentAvatarPicker({
         </p>
       )}
     </div>
+  );
+}
+
+export function AgentAvatarButton({
+  value,
+  source,
+  disabled,
+  size = "xl",
+  onChange,
+}: {
+  value: string;
+  source?: string;
+  disabled?: boolean;
+  size?: "md" | "lg" | "xl";
+  onChange: (next: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const dialog = dialogRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog?.showModal();
+    return () => {
+      dialog?.close();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, [open]);
+
+  const currentLabel = value
+    ? (predefinedAvatarLabel(value) ?? (value.startsWith("upload:") ? "Custom image" : "Custom"))
+    : "Default icon";
+
+  return (
+    <>
+      <button
+        type="button"
+        data-slot="agent-avatar-trigger"
+        aria-label={`Change avatar (${currentLabel})`}
+        title={`Change avatar (${currentLabel})`}
+        disabled={disabled}
+        onClick={() => setOpen(true)}
+        className="group focus-visible:ring-ring relative inline-flex shrink-0 cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <AgentAvatar
+          avatar={value || null}
+          source={source}
+          size={size}
+          className="transition-all group-hover:brightness-90 group-hover:ring-2 group-hover:ring-primary/40"
+        />
+        <span
+          aria-hidden="true"
+          className="bg-background text-foreground border-border group-hover:border-primary/60 group-hover:text-primary absolute right-0 bottom-0 flex size-7 items-center justify-center rounded-full border shadow-sm transition-colors"
+        >
+          <Camera className="size-3.5" />
+        </span>
+      </button>
+
+      {open && (
+        <dialog
+          ref={dialogRef}
+          data-slot="agent-avatar-picker-dialog"
+          aria-label="Choose agent avatar"
+          onCancel={(event) => {
+            event.preventDefault();
+            setOpen(false);
+          }}
+          onClick={(event) => {
+            if (event.target === dialogRef.current) setOpen(false);
+          }}
+          className="bg-popover text-popover-foreground fixed top-1/2 left-1/2 m-0 flex max-h-[85dvh] w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border p-0 shadow-xl backdrop:bg-black/50"
+        >
+          <div className="flex items-center justify-between gap-3 border-b px-5 py-4">
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold">Choose avatar</h2>
+              <p className="text-muted-foreground mt-0.5 text-xs">
+                Pick a preset picture, upload a custom image, or reset to the default icon.
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Close"
+              onClick={() => setOpen(false)}
+            >
+              <X className="size-4" aria-hidden="true" />
+            </Button>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+            <AgentAvatarPicker
+              value={value}
+              source={source}
+              disabled={disabled}
+              compact
+              onChange={onChange}
+            />
+          </div>
+
+          <div className="flex items-center justify-end border-t px-5 py-3">
+            <Button
+              type="button"
+              size="sm"
+              data-slot="agent-avatar-picker-done"
+              onClick={() => setOpen(false)}
+            >
+              Done
+            </Button>
+          </div>
+        </dialog>
+      )}
+    </>
   );
 }
 
