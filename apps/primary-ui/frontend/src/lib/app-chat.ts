@@ -47,6 +47,7 @@ export interface Agent {
   source?: string;
   starred?: boolean;
   project?: string;
+  avatar?: string;
   createdBy?: string;
   runnable?: boolean;
   running: boolean;
@@ -552,6 +553,7 @@ const agentFields = [
   "running",
   "starred",
   "project",
+  "avatar",
   "created_by",
   "runnable",
   "backend",
@@ -567,6 +569,7 @@ function agentsOf(data: JsonObject, source?: string): Agent[] {
       starred: agent.starred === true,
       ...(source === undefined ? {} : { source }),
       ...(typeof agent.project === "string" ? { project: agent.project } : {}),
+      ...(typeof agent.avatar === "string" && agent.avatar ? { avatar: agent.avatar } : {}),
       ...(typeof agent.created_by === "string" ? { createdBy: agent.created_by } : {}),
       ...(typeof agent.runnable === "boolean" ? { runnable: agent.runnable } : {}),
       ...(typeof agent.backend === "string" ? { backend: agent.backend } : {}),

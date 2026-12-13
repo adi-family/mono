@@ -452,6 +452,23 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
     }
 
     if req.method == "GET"
+        && let Some(file) = req.route_path().strip_prefix("/api/agents/avatar/")
+    {
+        return serve_agent_avatar(&mut stream, &app.agents, file).await;
+    }
+
+    if req.method == "GET"
+        && let Some((node, rest)) = viewer::split_node_path(&req.path)
+        && rest
+            .split('?')
+            .next()
+            .unwrap_or(rest)
+            .starts_with("/api/agents/avatar/")
+    {
+        return serve_remote_agent_avatar(&mut stream, &app.secrets, node, rest).await;
+    }
+
+    if req.method == "GET"
         && let Some(id) = dashboard_icon_id(req.route_path())
     {
         let immutable = req.path.contains("?v=") || req.path.contains("&v=");
@@ -1198,6 +1215,12 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             req.header("x-adi-filename").unwrap_or_default(),
             &req.body,
         ),
+        ("POST", "/api/agents/avatar") => {
+            handlers::upload_agent_avatar(agents, req.header("content-type"), &req.body)
+        }
+        ("POST", "/api/agents/avatar/set") => {
+            handlers::set_agent_avatar(agents, &req.body, fleet_sender(req))
+        }
         // The question ID prevents an old tab from answering a replacement question.
         ("POST", "/api/agents/run/answer") => handlers::answer_run(agents, &req.body),
         ("GET", "/api/agents/questions") => handlers::pending_questions(agents),
@@ -1561,6 +1584,41 @@ async fn serve_remote_dashboard_icon(
     }
 }
 
+/// Uploaded agent avatars are content-addressed (`<hash>.<ext>`), so they are immutable.
+async fn serve_agent_avatar(
+    stream: &mut TcpStream,
+    agents: &Agents,
+    file: &str,
+) -> anyhow::Result<()> {
+    let Some(avatar) = handlers::agent_avatar_bytes(agents, file) else {
+        return http::write_json(stream, 404, r#"{"ok":false,"error":"no such avatar"}"#).await;
+    };
+    http::write_icon(stream, avatar.content_type, true, &avatar.bytes).await
+}
+
+/// Stream a paired node's uploaded agent avatar through `/api/node/<node>/api/agents/avatar/<file>`.
+async fn serve_remote_agent_avatar(
+    stream: &mut TcpStream,
+    secrets: &adi_secrets::Secrets,
+    node: &str,
+    rest: &str,
+) -> anyhow::Result<()> {
+    match viewer::proxy_bytes(secrets, node, rest).await {
+        Ok((content_type, bytes)) => {
+            let Some(canonical) = handlers::canonical_avatar_content_type(&content_type) else {
+                return http::write_json(
+                    stream,
+                    502,
+                    r#"{"ok":false,"error":"remote node returned non-image avatar"}"#,
+                )
+                .await;
+            };
+            http::write_icon(stream, canonical, true, &bytes).await
+        }
+        Err(response) => http::write_json(stream, response.status, &response.body).await,
+    }
+}
+
 /// Attachments are immutable; their random IDs also serve as cache keys.
 async fn serve_attachment(stream: &mut TcpStream, agents: &Agents, id: &str) -> anyhow::Result<()> {
     let Some((media_type, bytes)) = handlers::attachment_bytes(agents, id) else {
@@ -1797,6 +1855,8 @@ fn content_type(path: &str) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("ico") => "image/x-icon",
         Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("jpg" | "jpeg") => "image/jpeg",
         Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     }

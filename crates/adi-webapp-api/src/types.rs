@@ -1662,6 +1662,12 @@ pub struct AgentDto {
     /// The project this agent is filed under (its id), or `None` for a global agent.
     #[serde(default)]
     pub project: Option<String>,
+    /// Optional agent avatar: `preset:<id>` or `upload:<hash>.<ext>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    /// Resolved API URL for an uploaded avatar (`/api/agents/avatar/<hash>.<ext>`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
     /// The ids of the adi **tools** enabled for this agent (its per-tool checkboxes). Each becomes
     /// a shim in the agent's own `.bin` at launch. Named `bin_tools` to stay distinct from the LLM
     /// `--allowed-tools` in `arguments.tools`.
@@ -1933,6 +1939,10 @@ pub struct SaveAgent {
     /// something a request *said*, never something it failed to mention.
     #[serde(default)]
     pub project: Option<String>,
+    /// Optional agent avatar (`preset:<id>` or `upload:<hash>.<ext>`). **Omit to keep whatever
+    /// the agent already has**; send an empty string to clear back to the default icon.
+    #[serde(default)]
+    pub avatar: Option<String>,
     /// The ids of the adi **tools** enabled for this agent (its per-tool checkboxes). Each becomes
     /// a shim in the agent's own `.bin` at launch. Named `bin_tools` to stay distinct from the LLM
     /// `--allowed-tools`. **Omit to keep whatever the agent already has**, exactly as for `path`
@@ -2031,6 +2041,15 @@ pub struct SaveAgent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRef {
     pub name: String,
+}
+
+/// Request body for `POST /api/agents/avatar/set` — update an existing agent's avatar without
+/// rewriting its other fields. Send `avatar: ""` or `null` to clear back to the default icon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAgentAvatar {
+    pub name: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 /// `POST /api/agents/run` request: the agent to launch and its initial task. The agent is only a

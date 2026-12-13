@@ -27,6 +27,8 @@ import {
 import { sourceName } from "../../lib/app-chat-sources";
 import { llmBackendsKey, loadLlmBackends } from "../../lib/llm-backends";
 import { useSettingsSource } from "../../lib/settings-source";
+import { AgentAvatar } from "../AgentAvatar";
+import { chatQueryKeys } from "../../lib/app-chat-queries";
 import { AgentEditor } from "./AgentEditor";
 import { ConfirmDialog } from "./ConfirmDialog";
 
@@ -62,6 +64,7 @@ function useAgentActions(source?: string) {
       const state = await settingsRequest<AgentsState>(source, path, body);
       await cache.cancelQueries({ queryKey: key });
       cache.setQueryData(key, state);
+      void cache.invalidateQueries({ queryKey: chatQueryKeys.agents(source) });
       return state;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The request failed. Try again.");
@@ -124,6 +127,7 @@ function LoadProblem({ machine, query }: { machine: string; query: UseQueryResul
 
 function AgentRow({
   agent,
+  source,
   spec,
   llmBackends,
   projects,
@@ -131,6 +135,7 @@ function AgentRow({
   onAskDelete,
 }: {
   agent: AgentDto;
+  source?: string;
   spec: AgentsState["form"];
   llmBackends: ReturnType<
     typeof useQuery<Awaited<ReturnType<ReturnType<typeof loadLlmBackends>>>>
@@ -152,6 +157,7 @@ function AgentRow({
       data-agent={agent.name}
       className="flex flex-wrap items-center gap-x-4 gap-y-2.5 p-4"
     >
+      <AgentAvatar avatar={agent.avatar} source={source} size="lg" />
       <div className="min-w-0 flex-1 basis-72">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <Link
@@ -706,6 +712,7 @@ export function AgentsSettings() {
                   <AgentRow
                     key={agent.name}
                     agent={agent}
+                    source={source}
                     spec={state.form}
                     llmBackends={llmBackendsQuery.data}
                     projects={projects}

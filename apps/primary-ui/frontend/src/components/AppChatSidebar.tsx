@@ -9,7 +9,6 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
-  Bot,
   Check,
   ChevronDown,
   Eye,
@@ -45,6 +44,7 @@ import {
 import { conversationHref } from "../lib/app-chat-transcript";
 import { setEventLogOpen } from "../lib/event-log";
 
+import { AgentAvatar } from "./AgentAvatar";
 import { AgentContextMenu, type AgentContextTarget } from "./AgentContextMenu";
 import { ChatContextMenu, type ChatContextTarget } from "./ChatContextMenu";
 import { FindAgentDialog } from "./FindAgentDialog";
@@ -219,6 +219,7 @@ export function AppChatSidebar() {
     activeSource,
     sources,
     newChatAgents,
+    agentsLoading,
     featuredAgents,
     updateFeaturedAgents,
     filter,
@@ -273,11 +274,18 @@ export function AppChatSidebar() {
       : JSON.stringify([id.slice(0, sep), id.slice(sep + 1)]);
   });
   const effectiveAgentOrder = agentOrder.length > 0 ? agentOrder : featuredSectionOrder;
-  const sections = conversationSections(conversations, sourceStates, group, query, {
-    agents: newChatAgents,
-    filter,
-    agentOrder: agentDrag ? agentDrag.previewOrder : effectiveAgentOrder,
-  });
+  const noStarredAgents =
+    group === "agent" &&
+    filter === "starred" &&
+    !agentsLoading &&
+    !newChatAgents.some((item) => item.starred);
+  const sections = noStarredAgents
+    ? []
+    : conversationSections(conversations, sourceStates, group, query, {
+        agents: newChatAgents,
+        filter,
+        agentOrder: agentDrag ? agentDrag.previewOrder : effectiveAgentOrder,
+      });
   const draggedSection = agentDrag
     ? sections.find((section) => section.key === agentDrag.key)
     : undefined;
@@ -380,6 +388,12 @@ export function AppChatSidebar() {
   const closeFilterMenu = (restoreFocus = true) => {
     if (restoreFocus) filterRef.current?.focus();
     setFilterMenuOpen(false);
+  };
+  const openFindAgent = () => {
+    setFilterMenuOpen(false);
+    setContextTarget(null);
+    setAgentContextTarget(null);
+    setFindAgentOpen(true);
   };
 
   return (
@@ -608,13 +622,11 @@ export function AppChatSidebar() {
                             }
                           }}
                         >
-                          <span
-                            data-slot="app-agent-avatar"
-                            aria-hidden="true"
-                            className="border-border/70 bg-foreground/8 flex size-5 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400"
-                          >
-                            <Bot className="size-3.5" />
-                          </span>
+                          <AgentAvatar
+                            avatar={agentMeta.record?.avatar}
+                            source={agentMeta.source}
+                            size="xs"
+                          />
                           <span className="min-w-0 flex-1">
                             <span className="flex min-w-0 items-center gap-1.5">
                               <span
@@ -971,17 +983,30 @@ export function AppChatSidebar() {
               className="text-muted-foreground px-2 py-3 text-xs leading-relaxed"
               role={isLoading ? "status" : undefined}
             >
-              {isLoading && conversations.length === 0
-                ? "Loading conversations…"
-                : query.trim()
-                  ? "No conversations match your search."
-                  : indexFailing
-                    ? "Conversations are unavailable."
-                    : filter === "starred" && group === "agent"
-                      ? "No starred agents yet."
-                      : filter === "all"
-                        ? "No conversations yet. Start a new chat."
-                        : "No sessions match this filter."}
+              {isLoading && conversations.length === 0 ? (
+                "Loading conversations…"
+              ) : query.trim() ? (
+                "No conversations match your search."
+              ) : indexFailing ? (
+                "Conversations are unavailable."
+              ) : filter === "starred" && group === "agent" ? (
+                <>
+                  No agents starred yet,{" "}
+                  <button
+                    type="button"
+                    data-slot="app-empty-find-agent"
+                    className="text-foreground focus-visible:ring-ring rounded underline underline-offset-4 outline-none focus-visible:ring-2"
+                    onClick={openFindAgent}
+                  >
+                    find an agent
+                  </button>
+                  .
+                </>
+              ) : filter === "all" ? (
+                "No conversations yet. Start a new chat."
+              ) : (
+                "No sessions match this filter."
+              )}
               {!isLoading && !query.trim() && indexFailing && (
                 <span className="mt-1 flex flex-wrap gap-x-3">
                   <button
@@ -1018,13 +1043,13 @@ export function AppChatSidebar() {
             ref={findAgentRef}
             type="button"
             data-slot="app-find-agent"
-            className="text-muted-foreground hover:bg-foreground/5 hover:text-foreground focus-visible:ring-ring flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset"
-            onClick={() => {
-              setFilterMenuOpen(false);
-              setContextTarget(null);
-              setAgentContextTarget(null);
-              setFindAgentOpen(true);
-            }}
+            className={cn(
+              "focus-visible:ring-ring flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset",
+              noStarredAgents
+                ? "bg-amber-500/12 text-foreground ring-2 ring-amber-500/60 hover:bg-amber-500/18"
+                : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+            )}
+            onClick={openFindAgent}
           >
             <Search aria-hidden="true" className="size-3.5 shrink-0" />
             <span>Find agent</span>
@@ -1072,9 +1097,11 @@ export function AppChatSidebar() {
                 (collapsed[`${group}:${filter}:${draggedSection.key}`] ?? true) && "-rotate-90",
               )}
             />
-            <span className="border-border/70 bg-foreground/8 flex size-5 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400">
-              <Bot className="size-3.5" />
-            </span>
+            <AgentAvatar
+              avatar={draggedSection.agent.record?.avatar}
+              source={draggedSection.agent.source}
+              size="xs"
+            />
             <span className="min-w-0 flex-1">
               <span className="flex min-w-0 items-center gap-1.5">
                 <span

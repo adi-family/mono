@@ -1,12 +1,15 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 
 import {
   attachmentUrl,
   getConversation,
   replyToConversation,
+  snapshotPageSize,
   startConversation,
   uploadImage,
+  type AgentAttachment,
   type AgentPeek,
   type AgentTurn,
   type ConversationRef,
@@ -15,7 +18,7 @@ import {
 import { errorText, useScopedErrors } from "./app-chat-errors";
 import { useChatList } from "./app-chat-list";
 import { confirmsReply, latestTurnSeq, selectionKeyOf } from "./app-chat-model";
-import { chatRoute, invalidSourceMessage } from "./app-chat-queries";
+import { chatQueryKeys, chatRoute, invalidSourceMessage } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
 import { useChatThread } from "./app-chat-thread";
 import { conversationHref } from "./app-chat-transcript";
@@ -25,6 +28,16 @@ type ImageUpload =
   | { status: "ready"; attachmentId: string; mediaType: string; url: string }
   | { status: "failed"; error: string };
 export type DraftImage = { id: string; name: string } & ImageUpload;
+
+export interface OptimisticSend {
+  key: string;
+  agent: string;
+  source?: string;
+  text: string;
+  images: DraftImage[];
+  mode: "regular" | "asap";
+  isNewThread: boolean;
+}
 
 const maxImagesPerMessage = 6;
 const tooManyImagesMessage = "Attach up to six files per message.";
@@ -75,11 +88,14 @@ function useComposerState() {
   } = useChatSelection();
   const { snapshot, adoptResponse, refresh, rewindTo } = useChatThread();
   const { conversations, sourceStates } = useChatList();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const pendingDraftRef = useRef<string | null>(null);
   const [imageDrafts, setImageDrafts] = useState<Record<string, DraftImage[]>>({});
+  const [pendingSends, setPendingSends] = useState<Record<string, OptimisticSend>>({});
   const imageErrors = useScopedErrors();
+  const sendErrors = useScopedErrors();
   // Uploads settle outside React's update cycle and need the newest list synchronously.
   const imageDraftsRef = useRef(imageDrafts);
   const nextImageId = useRef(0);
@@ -134,49 +150,123 @@ function useComposerState() {
     if (!message.trim() && !images.length) throw new Error("Write a message or attach a file.");
 
     const submittedDraft = drafts[key] ?? "";
+    const targetActive = active;
+    const targetAgent = agent;
+    const targetSource = activeSource;
+    const baselineSeq = latestTurnSeq(snapshot?.saved ? undefined : snapshot);
+    const optimisticAttachments: AgentAttachment[] = images.flatMap((image) =>
+      image.status === "ready"
+        ? [{ id: image.attachmentId, name: image.name, media_type: image.mediaType, size: 0 }]
+        : [],
+    );
+
+    sendErrors.dismiss(key);
     sending.current.add(key);
-    try {
-      if (active) {
-        // A saved page says nothing reliable about what the conversation holds now, so a send
-        // that fails over one is reported as it is instead of being looked for in a re-read.
-        adoptResponse(
-          await deliverReply(
-            active,
-            message,
-            { attachments, mode },
-            latestTurnSeq(snapshot?.saved ? undefined : snapshot),
-          ),
-        );
-        setDrafts((current) =>
-          current[key] === submittedDraft ? { ...current, [key]: "" } : current,
-        );
-      } else {
-        const created = await startConversation(agent, message, {
-          source: activeSource,
-          attachments,
+    setDrafts((current) => (current[key] === submittedDraft ? { ...current, [key]: "" } : current));
+    updateImages(key, (current) =>
+      current.filter((image) => !images.some((submitted) => submitted.id === image.id)),
+    );
+    setPendingSends((current) => ({
+      ...current,
+      [key]: {
+        key,
+        agent: targetAgent,
+        source: targetSource,
+        text: message,
+        images,
+        mode,
+        isNewThread: !targetActive,
+      },
+    }));
+
+    // Run the network launch/reply in the background so the chat opens and shows the user's
+    // message immediately instead of blocking the composer on "Sending message…".
+    void (async () => {
+      try {
+        if (targetActive) {
+          adoptResponse(
+            await deliverReply(targetActive, message, { attachments, mode }, baselineSeq),
+          );
+        } else {
+          const created = await startConversation(targetAgent, message, {
+            source: targetSource,
+            attachments,
+          });
+          recordLaunch({
+            agent: created.agent,
+            ...(created.source ? { source: created.source } : {}),
+          });
+          const now = Date.now();
+          const optimisticPeek: AgentPeek = {
+            name: created.agent,
+            run_id: created.runId,
+            running: true,
+            answerable: true,
+            interactive: false,
+            caps: {},
+            cwd: "",
+            output: "",
+            turns: [
+              {
+                role: "user",
+                text: message,
+                seq: 1,
+                at: now,
+                pending: false,
+                queued: false,
+                images: optimisticAttachments,
+                steps: [],
+              },
+              {
+                role: "assistant",
+                text: "",
+                seq: 2,
+                at: now,
+                pending: true,
+                queued: false,
+                images: [],
+                steps: [],
+              },
+            ],
+            total_turns: 2,
+            state: "running",
+            awaits: [],
+          };
+          queryClient.setQueryData(
+            chatQueryKeys.snapshot(created, snapshotPageSize),
+            optimisticPeek,
+          );
+          const createdKey = selectionKeyOf(created, created.agent, created.source);
+          setDrafts((current) => ({
+            ...current,
+            [key]: "",
+            [createdKey]: current[key] === submittedDraft ? "" : (current[key] ?? ""),
+          }));
+          if (isCurrentSelection(key)) openConversation(created);
+        }
+        setPendingSends((current) => {
+          if (!(key in current)) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
         });
-        recordLaunch({
-          agent: created.agent,
-          ...(created.source ? { source: created.source } : {}),
+        void refresh();
+      } catch (error) {
+        setPendingSends((current) => {
+          if (!(key in current)) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
         });
-        const createdKey = selectionKeyOf(created, created.agent, created.source);
-        setDrafts((current) => ({
-          ...current,
-          [key]: "",
-          [createdKey]: current[key] === submittedDraft ? "" : (current[key] ?? ""),
-        }));
-        if (isCurrentSelection(key)) openConversation(created);
+        setDrafts((current) => (current[key] ? current : { ...current, [key]: submittedDraft }));
+        if (images.length) {
+          updateImages(key, (current) => (current.length ? current : images));
+        }
+        sendErrors.report(key, errorText(error));
+      } finally {
+        sending.current.delete(key);
       }
-      updateImages(key, (current) =>
-        current.filter((image) => !images.some((submitted) => submitted.id === image.id)),
-      );
-      void refresh();
-    } catch (error) {
-      setDrafts((current) => (current[key] ? current : { ...current, [key]: submittedDraft }));
-      throw error;
-    } finally {
-      sending.current.delete(key);
-    }
+    })();
   }
 
   /**
@@ -257,6 +347,8 @@ function useComposerState() {
       })),
     images: imageDrafts[selectionKey] ?? [],
     imageError: imageErrors.message(selectionKey),
+    pendingSend: pendingSends[selectionKey] ?? null,
+    sendError: sendErrors.message(selectionKey),
     addImages,
     removeImage: (id: string) =>
       updateImages(selectionKey, (images) => images.filter((image) => image.id !== id)),

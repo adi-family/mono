@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Pencil, Star } from "lucide-react";
+import { ImageIcon, Pencil, Star } from "lucide-react";
 import { useForm } from "react-hook-form";
 import type { Agent } from "../lib/app-chat";
 import { useChatSelection } from "../lib/app-chat-selection";
+import { AgentAvatarDialog } from "./AgentAvatarPicker";
 
 export type AgentContextTarget = { agent: Agent; x: number; y: number; trigger: HTMLElement };
 export function AgentContextMenu({
@@ -17,6 +18,7 @@ export function AgentContextMenu({
   const element = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: target.x, top: target.y });
   const [renaming, setRenaming] = useState(false);
+  const [pickingAvatar, setPickingAvatar] = useState(false);
   const { register, handleSubmit, reset } = useForm<{ name: string }>({
     defaultValues: { name: target.agent.displayName ?? target.agent.name },
   });
@@ -39,6 +41,7 @@ export function AgentContextMenu({
     } else element.current?.querySelector("button")?.focus();
   }, [target, renaming]);
   useEffect(() => {
+    if (pickingAvatar) return;
     function outside(event: PointerEvent) {
       if (event.target instanceof Node && !element.current?.contains(event.target)) close(false);
     }
@@ -54,6 +57,18 @@ export function AgentContextMenu({
       window.removeEventListener("resize", dismiss);
     };
   });
+  if (pickingAvatar) {
+    return createPortal(
+      <AgentAvatarDialog
+        agentName={target.agent.name}
+        displayName={target.agent.displayName ?? target.agent.name}
+        initialAvatar={target.agent.avatar}
+        source={target.agent.source}
+        onClose={() => close()}
+      />,
+      document.body,
+    );
+  }
   return createPortal(
     <div
       ref={element}
@@ -152,9 +167,25 @@ export function AgentContextMenu({
             <Pencil aria-hidden="true" className="size-3.5" />
             Rename for me
           </button>
+          <div className="bg-border my-1 h-px" role="separator" />
+          <button
+            role="menuitem"
+            type="button"
+            className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none"
+            onClick={() => {
+              setError("");
+              setPickingAvatar(true);
+            }}
+          >
+            <ImageIcon aria-hidden="true" className="size-3.5" />
+            <span className="flex-1">Change avatar</span>
+            <span className="text-muted-foreground text-[10px]">All users</span>
+          </button>
         </>
       )}
-      <p className="text-muted-foreground px-2 py-1 text-xs">Only affects this browser.</p>
+      <p className="text-muted-foreground px-2 py-1 text-xs">
+        Star and rename only affect you; avatar syncs to everyone.
+      </p>
       {error && (
         <p role="alert" className="text-destructive px-2 py-1 text-xs">
           {error}

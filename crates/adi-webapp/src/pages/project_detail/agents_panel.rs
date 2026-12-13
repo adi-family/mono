@@ -86,6 +86,7 @@ pub(crate) fn agents_panel(
                     tags: None,
                     starred: None,
                     project: Some(id),
+                    avatar: None,
                     bin_tools: None,
                     mcp: None,
                     prelude: None,

@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Bot, Search, Star, X } from "lucide-react";
+import { Search, Star, X } from "lucide-react";
 
 import { Button, cn } from "@design-system/ui";
 
+import { AgentAvatar } from "./AgentAvatar";
 import type { Agent } from "../lib/app-chat";
 import { isLaunchable } from "../lib/app-chat-model";
 import { useChatSelection } from "../lib/app-chat-selection";
@@ -131,12 +132,7 @@ export function FindAgentDialog({
                         close(false);
                       }}
                     >
-                      <span
-                        aria-hidden="true"
-                        className="border-border/70 bg-foreground/8 flex size-7 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400"
-                      >
-                        <Bot className="size-4" />
-                      </span>
+                      <AgentAvatar avatar={item.avatar} source={item.source} size="md" />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-xs font-semibold leading-5">
                           {label}
@@ -183,6 +179,10 @@ export function FindAgentDialog({
             </p>
           )}
         </div>
+        <p className="border-border text-muted-foreground flex items-center gap-1.5 border-t px-3 py-2 text-[11px]">
+          <Star aria-hidden="true" className="size-3 shrink-0" />
+          <span>Star agents to show them in the sidebar.</span>
+        </p>
       </div>
     </div>,
     document.body,

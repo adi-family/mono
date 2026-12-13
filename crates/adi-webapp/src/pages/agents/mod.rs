@@ -303,6 +303,7 @@ pub(crate) fn agent_detail_view(state: State, form: AgentsForm, route: RwSignal<
                     tags: Some(tags.get().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
                     starred: Some(starred.get()),
                     project: Some(project.get()),
+                    avatar: None,
                     // The adi tools ticked on for this agent — its own `.bin` at launch. This is
                     // the form that owns the checkboxes, so it states the set even when empty.
                     bin_tools: Some(form.bin_tools.get().into_iter().collect()),

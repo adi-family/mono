@@ -1,0 +1,258 @@
+import { useRef, useState } from "react";
+import { Check, LoaderCircle, RotateCcw, Upload, X } from "lucide-react";
+import { Button, cn } from "@design-system/ui";
+import { useQueryClient } from "@tanstack/react-query";
+import { AgentAvatar } from "./AgentAvatar";
+import {
+  PREDEFINED_AGENT_AVATARS,
+  predefinedAvatarLabel,
+  setAgentAvatar,
+  uploadAgentAvatar,
+} from "../lib/agent-avatars";
+import { agentsKey } from "../lib/agents";
+import { chatQueryKeys } from "../lib/app-chat-queries";
+
+export function AgentAvatarPicker({
+  value,
+  source,
+  disabled,
+  onChange,
+  compact = false,
+}: {
+  value: string;
+  source?: string;
+  disabled?: boolean;
+  onChange: (next: string) => void;
+  compact?: boolean;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState("");
+
+  const currentLabel = value
+    ? (predefinedAvatarLabel(value) ?? (value.startsWith("upload:") ? "Custom image" : "Custom"))
+    : "Default icon";
+
+  async function handleFile(file: File | undefined) {
+    if (!file) return;
+    setError("");
+    setUploading(true);
+    try {
+      const uploaded = await uploadAgentAvatar(file, source);
+      onChange(uploaded.avatar);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not upload image.");
+    } finally {
+      setUploading(false);
+      if (inputRef.current) inputRef.current.value = "";
+    }
+  }
+
+  return (
+    <div data-slot="agent-avatar-picker" className="space-y-3">
+      <div className="flex flex-wrap items-center gap-3">
+        <AgentAvatar avatar={value || null} source={source} size={compact ? "lg" : "xl"} />
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="text-sm font-medium">{currentLabel}</div>
+          <p className="text-muted-foreground text-xs">
+            Stored on the server and synced to everyone who views this agent.
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <input
+              ref={inputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="sr-only"
+              onChange={(e) => {
+                void handleFile(e.target.files?.[0]);
+              }}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={Boolean(disabled || uploading)}
+              disabledReason={uploading ? "Uploading avatar image…" : "Saving changes…"}
+              onClick={() => inputRef.current?.click()}
+            >
+              {uploading ? (
+                <LoaderCircle className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
+              ) : (
+                <Upload className="size-3.5" aria-hidden="true" />
+              )}
+              {uploading ? "Uploading…" : "Upload image"}
+            </Button>
+            {value && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={Boolean(disabled || uploading)}
+                disabledReason={uploading ? "Uploading avatar image…" : "Saving changes…"}
+                onClick={() => {
+                  setError("");
+                  onChange("");
+                }}
+              >
+                <RotateCcw className="size-3.5" aria-hidden="true" />
+                Reset
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div
+        role="radiogroup"
+        aria-label="Predefined agent avatars"
+        className={cn(
+          "grid gap-2",
+          compact ? "grid-cols-5 sm:grid-cols-7" : "grid-cols-5 sm:grid-cols-7 md:grid-cols-9",
+        )}
+      >
+        {PREDEFINED_AGENT_AVATARS.map((preset) => {
+          const selected = value === preset.value;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              aria-label={preset.label}
+              title={preset.label}
+              disabled={disabled || uploading}
+              data-slot="agent-avatar-preset"
+              data-preset={preset.id}
+              onClick={() => {
+                setError("");
+                onChange(preset.value);
+              }}
+              className={cn(
+                "focus-visible:ring-ring relative aspect-square overflow-hidden rounded-full border bg-white p-0.5 transition-all outline-none focus-visible:ring-2",
+                selected
+                  ? "border-primary ring-primary/40 ring-2"
+                  : "border-border/70 hover:border-foreground/40 hover:scale-[1.03]",
+              )}
+            >
+              <img
+                src={preset.src}
+                alt={preset.label}
+                loading="lazy"
+                decoding="async"
+                className="size-full rounded-full object-cover"
+              />
+              {selected && (
+                <span
+                  aria-hidden="true"
+                  className="bg-primary text-primary-foreground absolute right-0 bottom-0 flex size-4 items-center justify-center rounded-full shadow-xs"
+                >
+                  <Check className="size-2.5 stroke-[3]" />
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {error && (
+        <p role="alert" className="text-destructive text-xs">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function AgentAvatarDialog({
+  agentName,
+  displayName,
+  initialAvatar,
+  source,
+  onClose,
+}: {
+  agentName: string;
+  displayName: string;
+  initialAvatar?: string | null;
+  source?: string;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [draft, setDraft] = useState(initialAvatar ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save(nextValue: string) {
+    setDraft(nextValue);
+    setError("");
+    setSaving(true);
+    try {
+      await setAgentAvatar(agentName, nextValue || null, source);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: chatQueryKeys.agents(source) }),
+        queryClient.invalidateQueries({ queryKey: agentsKey(source) }),
+      ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save avatar.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Avatar for ${displayName}`}
+      data-slot="agent-avatar-dialog"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onClose();
+        }
+      }}
+    >
+      <div className="bg-popover text-popover-foreground border-border w-full max-w-md rounded-xl border p-4 shadow-lg">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h2 className="truncate text-sm font-semibold">Avatar for {displayName}</h2>
+          </div>
+          <Button type="button" variant="ghost" size="icon" aria-label="Close" onClick={onClose}>
+            <X className="size-4" />
+          </Button>
+        </div>
+
+        <AgentAvatarPicker
+          value={draft}
+          source={source}
+          disabled={saving}
+          compact
+          onChange={(next) => {
+            void save(next);
+          }}
+        />
+
+        {error && (
+          <p role="alert" className="text-destructive mt-2 text-xs">
+            {error}
+          </p>
+        )}
+
+        <div className="mt-4 flex items-center justify-end gap-2">
+          {saving && (
+            <span className="text-muted-foreground mr-auto flex items-center gap-1.5 text-xs">
+              <LoaderCircle className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
+              Saving…
+            </span>
+          )}
+          <Button type="button" variant="outline" size="sm" onClick={onClose}>
+            Done
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}

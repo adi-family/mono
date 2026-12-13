@@ -231,6 +231,7 @@ fn submit_setup(state: State, form: MetaForm) {
         tags: None,
         starred: None,
         project: None,
+        avatar: None,
         bin_tools,
         mcp: None,
         // As `path` and `env` below: this form doesn't edit the pre-run commands, so `None`

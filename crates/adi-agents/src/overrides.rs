@@ -179,6 +179,7 @@ mod tests {
                 tags: Vec::new(),
                 starred: false,
                 project: None,
+                avatar: None,
                 bin_tools: Vec::new(),
                 mcp: Vec::new(),
                 prelude: Vec::new(),

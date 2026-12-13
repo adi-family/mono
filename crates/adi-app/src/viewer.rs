@@ -294,7 +294,7 @@ pub(crate) async fn proxy(
     // Periodic reads use a shorter timeout than user-initiated writes.
     let answered = match method {
         "GET" => node::get(node, path, &auth, LIST_TIMEOUT).await,
-        "POST" if path == "/api/agents/attachment" => {
+        "POST" if path == "/api/agents/attachment" || path == "/api/agents/avatar" => {
             node::post_bytes(
                 node,
                 path,

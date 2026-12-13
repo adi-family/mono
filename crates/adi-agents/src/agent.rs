@@ -154,6 +154,11 @@ pub struct AgentManifest<Args> {
     pub starred: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Optional agent avatar: either `preset:<id>` or `upload:<hash>.<ext>`.
+    /// Declared ahead of `backends` and `secrets` because TOML plain keys cannot follow
+    /// `[[array-of-tables]]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// The ids of the adi **tools** enabled for this agent (its per-tool checkboxes). Each becomes
     /// a shim in the agent's own `.bin` (see `adi_tools::Tools::sync_agent_bin`), materialized on
     /// its PATH at launch. Empty = no tools. Named `bin_tools` to stay distinct from the LLM
@@ -386,6 +391,7 @@ impl<Args> AgentManifest<Args> {
             tags: self.tags.clone(),
             starred: self.starred,
             project: self.project.clone(),
+            avatar: self.avatar.clone(),
             bin_tools: self.bin_tools.clone(),
             mcp: self.mcp.clone(),
             prelude: self.prelude.clone(),

@@ -1,11 +1,14 @@
 import { useState } from "react";
+import { ChevronRight, MessageSquare, Star } from "lucide-react";
+import { Select, cn } from "@design-system/ui";
+import { AgentAvatar } from "./AgentAvatar";
 import { AgentContextMenu, type AgentContextTarget } from "./AgentContextMenu";
 import { entityOverrideKey } from "../lib/personal-overrides";
-import { Star } from "lucide-react";
-import { Select, cn } from "@design-system/ui";
+import { useChatList } from "../lib/app-chat-list";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { isLaunchable } from "../lib/app-chat-model";
-import { selectedSources, sourceName } from "../lib/app-chat-sources";
+import { conversationAge } from "../lib/app-chat-sidebar";
+import { conversationKey, selectedSources, sourceName } from "../lib/app-chat-sources";
 
 export function NewChatSetup() {
   const {
@@ -15,27 +18,147 @@ export function NewChatSetup() {
     activeSource,
     sources,
     group,
+    openConversation,
     newConversationOn,
     newConversation,
     agentsLoading,
     personalAgentOverrides,
   } = useChatSelection();
+  const { conversations } = useChatList();
   const [contextTarget, setContextTarget] = useState<AgentContextTarget | null>(null);
   if (group === "agent") {
     const selected = agents.find((item) => item.name === agent);
     const selectedLabel = selected?.displayName ?? agent;
+    const agentThreads = selected
+      ? conversations.filter(
+          (item) => item.agent === selected.name && item.source === selected.source && !item.hidden,
+        )
+      : [];
+    const priorityOf = (item: (typeof agentThreads)[number]) =>
+      item.pendingQuestion ? 0 : item.running ? 1 : item.awaiting ? 2 : 3;
+    const recentThreads = [...agentThreads]
+      .sort((a, b) => priorityOf(a) - priorityOf(b) || b.lastActivity - a.lastActivity)
+      .filter((item, index) => index < 5 || priorityOf(item) < 3);
     return (
       <section
         data-slot="app-chat-agent"
-        aria-label="Start a chat"
-        className="mx-auto w-full max-w-md space-y-1.5 text-center"
+        aria-label="Start a thread"
+        className="mx-auto flex w-full max-w-xl flex-col items-center space-y-5 text-center"
       >
-        <h2 className="text-lg font-semibold">Start a chat</h2>
-        <p className="text-muted-foreground text-sm">
-          {selectedLabel
-            ? `Write your first message to ${selectedLabel} below.`
-            : "Choose an agent from the sidebar, then write your first message below."}
-        </p>
+        <div className="flex flex-col items-center space-y-2">
+          {selected && <AgentAvatar avatar={selected.avatar} source={selected.source} size="xl" />}
+          <h2 className="text-lg font-semibold">
+            {selectedLabel ? selectedLabel : "Start a thread"}
+          </h2>
+          <p className="text-muted-foreground text-sm">
+            {selectedLabel
+              ? recentThreads.length > 0
+                ? "Write a message below to start a new thread, or continue a recent thread."
+                : `Write a message below to start a new thread with ${selectedLabel}.`
+              : "Choose an agent from the sidebar, then write a message below to start a thread."}
+          </p>
+        </div>
+
+        {recentThreads.length > 0 && (
+          <div data-slot="agent-recent-threads" className="w-full space-y-2 text-left">
+            <div className="flex items-center justify-between px-1">
+              <h3 className="text-muted-foreground text-xs font-medium">Recent threads</h3>
+              <span className="text-muted-foreground text-[11px]">
+                {recentThreads.length} {recentThreads.length === 1 ? "thread" : "threads"}
+              </span>
+            </div>
+            <ul className="border-border/80 bg-card/40 divide-border/60 divide-y overflow-hidden rounded-xl border">
+              {recentThreads.map((thread) => {
+                const age = conversationAge(thread.lastActivity);
+                const title = thread.title.trim() || "Untitled thread";
+                const snippet = thread.message.trim();
+                const showSnippet = snippet.length > 0 && snippet !== title;
+                return (
+                  <li key={conversationKey(thread)}>
+                    <button
+                      type="button"
+                      data-slot="agent-recent-thread"
+                      data-run-id={thread.runId}
+                      className="hover:bg-accent/70 focus-visible:ring-ring flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset"
+                      onClick={() => openConversation(thread)}
+                    >
+                      <span className="flex size-5 shrink-0 items-center justify-center">
+                        {thread.pendingQuestion ? (
+                          <span
+                            className="size-2 rounded-full bg-orange-500"
+                            title="Waiting for answer"
+                            aria-label="Waiting for answer"
+                          />
+                        ) : thread.running ? (
+                          <span
+                            className="size-2 animate-pulse rounded-full bg-blue-500"
+                            title="Active"
+                            aria-label="Active"
+                          />
+                        ) : thread.awaiting ? (
+                          <span
+                            className="size-2 rounded-full bg-amber-500"
+                            title="Waiting"
+                            aria-label="Waiting"
+                          />
+                        ) : (
+                          <MessageSquare
+                            aria-hidden="true"
+                            className="text-muted-foreground size-3.5"
+                          />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span className="text-foreground min-w-0 flex-1 truncate text-sm font-medium">
+                            {title}
+                          </span>
+                          {thread.pendingQuestion ? (
+                            <span className="shrink-0 rounded-full bg-orange-500/15 px-1.5 py-0.5 text-[10px] font-medium text-orange-600 dark:text-orange-400">
+                              Waiting for answer
+                            </span>
+                          ) : thread.running ? (
+                            <span className="shrink-0 rounded-full bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
+                              Active
+                            </span>
+                          ) : thread.awaiting ? (
+                            <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                              Waiting
+                            </span>
+                          ) : null}
+                          {thread.starred && (
+                            <Star
+                              aria-label="Starred thread"
+                              className="size-3 shrink-0 fill-amber-400 text-amber-500"
+                            />
+                          )}
+                        </span>
+                        {showSnippet && (
+                          <span className="text-muted-foreground mt-0.5 block truncate text-xs">
+                            {snippet}
+                          </span>
+                        )}
+                      </span>
+                      {age && (
+                        <time
+                          className="text-muted-foreground shrink-0 text-[11px]"
+                          dateTime={new Date(thread.lastActivity).toISOString()}
+                          title={new Date(thread.lastActivity).toLocaleString()}
+                        >
+                          {age}
+                        </time>
+                      )}
+                      <ChevronRight
+                        aria-hidden="true"
+                        className="text-muted-foreground/70 size-3.5 shrink-0"
+                      />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
       </section>
     );
   }
@@ -135,13 +258,19 @@ export function NewChatSetup() {
                   if (isLaunchable(item)) newConversationOn(item.source, item.name);
                 }}
               >
-                <Star
-                  aria-hidden="true"
-                  className="text-muted-foreground mt-0.5 size-3.5 shrink-0 fill-current"
+                <AgentAvatar
+                  avatar={item.avatar}
+                  source={item.source}
+                  size="md"
+                  className="mt-0.5"
                 />
-                <span className="min-w-0">
-                  <span className="block wrap-break-word text-sm font-medium">
-                    {item.displayName ?? item.name}
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5 text-sm font-medium">
+                    <span className="min-w-0 wrap-break-word">{item.displayName ?? item.name}</span>
+                    <Star
+                      aria-hidden="true"
+                      className="text-muted-foreground size-3 shrink-0 fill-current"
+                    />
                   </span>
                   <span className="text-muted-foreground block text-xs">
                     {sourceName(item.source)}

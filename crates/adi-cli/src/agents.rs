@@ -708,6 +708,7 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
                     clean(project).map(Some),
                     old.map(|m| m.project.clone()),
                 ),
+                avatar: old.and_then(|m| m.avatar.clone()),
                 bin_tools: kept(
                     no_tool,
                     stated(tools, clean_tags),

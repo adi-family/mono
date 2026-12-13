@@ -644,36 +644,54 @@ impl Tools {
         };
         let deadline = std::time::Instant::now() + help::TOTAL_BUDGET;
         let tools_dir = self.dir();
-        let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for tool in tools
+        let candidates: Vec<_> = tools
             .iter()
             .filter(|t| !t.is_archived() && enabled.contains(&t.id))
-        {
-            let name = tool.bin_name();
-            // The same first-wins rule the shims are written under: a colliding second tool has no
-            // shim, so telling the agent about it would name something it can't run.
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let script = self.script_path_of(tool);
-            let text = help::text(
-                &tools_dir,
-                tool,
-                &script,
-                |args| {
-                    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-                    run::command(tool, &script, &args, self.config.root(), &self.config).ok()
-                },
-                deadline,
-            );
-            out.push(ToolHelp {
-                name,
-                description: tool.manifest.description.clone(),
-                help: text,
-            });
+            .filter_map(|tool| {
+                let name = tool.bin_name();
+                // The same first-wins rule the shims are written under: a colliding second tool has
+                // no shim, so telling the agent about it would name something it can't run.
+                seen.insert(name.clone())
+                    .then(|| (tool, name, self.script_path_of(tool)))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
         }
-        out
+        // Probe uncached tools concurrently so cold-cache launches pay max(tool) instead of
+        // sum(tools). Cache files are per-tool (`tools/.help/<id>`), so probes never collide.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = candidates
+                .into_iter()
+                .map(|(tool, name, script)| {
+                    let tools_dir = &tools_dir;
+                    let config = &self.config;
+                    scope.spawn(move || {
+                        let text = help::text(
+                            tools_dir,
+                            tool,
+                            &script,
+                            |args| {
+                                let args: Vec<String> =
+                                    args.iter().map(ToString::to_string).collect();
+                                run::command(tool, &script, &args, config.root(), config).ok()
+                            },
+                            deadline,
+                        );
+                        ToolHelp {
+                            name,
+                            description: tool.manifest.description.clone(),
+                            help: text,
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        })
     }
 
     /// Rebuild `dir` from scratch with one shim per tool in `tools` (assumed already filtered and

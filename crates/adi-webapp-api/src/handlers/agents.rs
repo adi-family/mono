@@ -23,9 +23,10 @@ use crate::types::{
     AgentToolStatus, AgentTurn, AgentTurnMetrics, AgentsState, AllAgentRuns, AnswerRun,
     CanSpawnRuleDto, CloseGoal, GoalsOf, HideRun, IgnoreAwait, PendingAsk, PendingAsks,
     ProjectRunLimit, PromptsOf, QueueMode, RenameRun, ReplyToRun, ReviewRun, RewindConversation,
-    RunAgent, RunGroup, RunRef, RunState, RunSteps, SaveAgent, SecretRef, SetAutoTitle, SetGoal,
-    SetRunLimit, SetSpawnPolicy, SimulateAgent, SimulateTurn, SpawnRefusalDto, SpawnRuleEdit,
-    SpawnedByDto, StarRun, TranscriptView, TurnMarker, UnqueueFromRun,
+    RunAgent, RunGroup, RunRef, RunState, RunSteps, SaveAgent, SecretRef, SetAgentAvatar,
+    SetAutoTitle, SetGoal, SetRunLimit, SetSpawnPolicy, SimulateAgent, SimulateTurn,
+    SpawnRefusalDto, SpawnRuleEdit, SpawnedByDto, StarRun, TranscriptView, TurnMarker,
+    UnqueueFromRun,
 };
 
 use super::response::{FromBody, Response, clean, error, ok_json, parse_body};
@@ -447,7 +448,7 @@ fn run_agent_as(
     let lease = lease_for(store, &agent.manifest, user);
     // `force` is the human's "run it anyway" after a refusal — the only way past the concurrency
     // limit, and never something an automatic launch sends.
-    let launch = store.launch(
+    let launch = store.launch_async(
         name,
         message,
         &adi_agents::LaunchOptions {
@@ -2297,6 +2298,14 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
             Err(e) => return error(400, &e),
         },
     };
+    let avatar = match req.avatar.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(None),
+        Some(raw) => match adi_agents::avatar::validate_avatar_value(raw) {
+            Ok(valid) => Some(Some(valid)),
+            Err(e) => return error(400, &e.to_string()),
+        },
+    };
     let name = req.name.trim().to_string();
     // The ownership check is against whichever name this save is editing *before* any rename —
     // `from` when this save also renames the agent, else `name` itself — and it runs before the
@@ -2356,6 +2365,10 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
         project: match req.project {
             Some(project) => clean(Some(project)),
             None => stored.as_ref().and_then(|m| m.project.clone()),
+        },
+        avatar: match avatar {
+            Some(value) => value,
+            None => stored.as_ref().and_then(|m| m.avatar.clone()),
         },
         // The adi tools enabled for this agent (its per-tool checkboxes) — each becomes a shim in
         // the agent's own `.bin` at launch. Trimmed and de-blanked; order + dedup left to the store.
@@ -2790,6 +2803,7 @@ fn agent_dto(
         .collect();
     let backend_caps = agent_caps(&agent);
     let m = agent.manifest;
+    let avatar_url = m.avatar.as_deref().and_then(adi_agents::avatar::avatar_url);
     AgentDto {
         name: agent.name,
         backend: m.runtime().to_string(),
@@ -2798,6 +2812,8 @@ fn agent_dto(
         tags: m.tags,
         starred: m.starred,
         project: m.project,
+        avatar: m.avatar,
+        avatar_url,
         bin_tools: m.bin_tools,
         mcp: m.mcp,
         prelude: m.prelude,
@@ -3973,6 +3989,81 @@ impl FromBody for SaveAgent {
 
     // The runtime is no longer part of what makes a save complete: since v3 an agent with a
     // backend chain takes it from the head of that chain, and one without keeps whatever it has.
+    fn is_complete(&self) -> bool {
+        !self.name.trim().is_empty()
+    }
+}
+
+/// `POST /api/agents/avatar` — store an uploaded custom avatar image under
+/// `~/.adi/mono/agents/avatars/<hash>.<ext>` and return `{ ok, avatar, avatar_url }`.
+#[must_use]
+pub fn upload_agent_avatar(store: &Agents, content_type: Option<&str>, body: &[u8]) -> Response {
+    let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) else {
+        return error(400, "missing Content-Type header for avatar image");
+    };
+    match store.store_avatar(ct, body) {
+        Ok((avatar, avatar_url)) => ok_json(&serde_json::json!({
+            "ok": true,
+            "avatar": avatar,
+            "avatar_url": avatar_url,
+        })),
+        Err(adi_agents::AvatarError::TooLarge(n)) => {
+            error(413, &format!("avatar image is too large ({n} bytes)"))
+        }
+        Err(
+            e @ (adi_agents::AvatarError::UnsupportedType(_)
+            | adi_agents::AvatarError::InvalidImage(_)
+            | adi_agents::AvatarError::Empty
+            | adi_agents::AvatarError::InvalidValue(_)),
+        ) => error(400, &e.to_string()),
+        Err(adi_agents::AvatarError::Io(e)) => error(500, &format!("failed to save avatar: {e}")),
+    }
+}
+
+/// `POST /api/agents/avatar/set` — set or clear an existing agent's avatar and return the fresh
+/// [`AgentsState`].
+#[must_use]
+pub fn set_agent_avatar(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) -> Response {
+    let req = require!(body, SetAgentAvatar);
+    let name = req.name.trim();
+    let avatar = match req.avatar.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match adi_agents::avatar::validate_avatar_value(raw) {
+            Ok(valid) => Some(valid),
+            Err(e) => return error(400, &e.to_string()),
+        },
+    };
+    let existing = match store.get(name) {
+        Ok(Some(agent)) => agent.manifest,
+        Ok(None) => return error(404, &format!("no such agent: {name}")),
+        Err(e) => return Response::from(&e),
+    };
+    if let Some(refusal) = member_agent_refusal(store, Some(&existing), sender) {
+        return refusal;
+    }
+    let mut updated = existing;
+    updated.avatar = avatar;
+    if let Err(e) = store.save(name, updated) {
+        return Response::from(&e);
+    }
+    agents(store)
+}
+
+/// Read the raw bytes of an uploaded agent avatar for `GET /api/agents/avatar/<file>`.
+#[must_use]
+pub fn agent_avatar_bytes(store: &Agents, filename: &str) -> Option<adi_agents::AvatarBytes> {
+    store.read_avatar(filename)
+}
+
+/// Canonical raster MIME type for a proxied remote agent avatar (`png`, `jpeg`, `webp`, `gif`).
+#[must_use]
+pub fn canonical_avatar_content_type(content_type: &str) -> Option<&'static str> {
+    adi_agents::avatar::ext_for_content_type(content_type).map(|(_, mime)| mime)
+}
+
+impl FromBody for SetAgentAvatar {
+    const EXPECTED: &'static str = "expected JSON body { \"name\": \"…\", \"avatar\"?: \"…\" }";
+
     fn is_complete(&self) -> bool {
         !self.name.trim().is_empty()
     }

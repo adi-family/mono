@@ -31,6 +31,7 @@ mod agent;
 pub mod analytics;
 pub mod arguments;
 mod auto_title;
+pub mod avatar;
 pub mod awaits;
 mod backend;
 mod backends;
@@ -75,6 +76,7 @@ pub use agent::{
     StoredAgent, StoredAgentManifest, UNVERSIONED, contains_json_null,
 };
 pub use auto_title::AutoTitleSettings;
+pub use avatar::{AvatarBytes, AvatarError, MAX_AVATAR_BYTES};
 pub use backend::Backend;
 /// A tool as a model is told about it — see [`Agents::simulated_tools`].
 pub use backends::harness::tools::{CodeTools, ToolDeclaration};
@@ -521,9 +523,41 @@ impl Agents {
         &self.config
     }
 
+    fn clone_handle(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            lease_values: self.lease_values.clone(),
+            lease_url: self.lease_url.clone(),
+        }
+    }
+
     #[must_use]
     pub fn dir(&self) -> PathBuf {
         self.config.module(AGENTS_MODULE).dir().to_path_buf()
+    }
+
+    /// Directory holding uploaded custom agent avatars (`~/.adi/mono/agents/avatars`).
+    #[must_use]
+    pub fn avatars_dir(&self) -> PathBuf {
+        self.dir().join("avatars")
+    }
+
+    /// Validate and store an uploaded avatar image, returning `(avatar_value, avatar_url)`.
+    ///
+    /// # Errors
+    /// Returns [`AvatarError`] if the image is invalid or cannot be written.
+    pub fn store_avatar(
+        &self,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<(String, String), AvatarError> {
+        avatar::store_avatar(&self.avatars_dir(), content_type, bytes)
+    }
+
+    /// Read a stored uploaded avatar image by filename (`<hash>.<ext>`).
+    #[must_use]
+    pub fn read_avatar(&self, filename: &str) -> Option<AvatarBytes> {
+        avatar::read_avatar(&self.avatars_dir(), filename)
     }
 
     fn agent_file(&self, name: &str) -> ConfigFile<StoredAgentManifest> {
@@ -1520,6 +1554,28 @@ impl Agents {
         self.launch_run(name, message, options, &images)
     }
 
+    /// Launch a headless run asynchronously: runs fast validation, creates the session and opening
+    /// user turn, marks it launching, and returns immediately with `run_id` while tool-help
+    /// capture, `.bin` sync, prelude commands, process spawn, and pruning run on a background
+    /// thread. Terminal (PTY) runs fall back to [`Self::launch`].
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`], validation, policy, cap, or session-creation errors.
+    pub fn launch_async(
+        &self,
+        name: &str,
+        message: &str,
+        options: &LaunchOptions<'_>,
+    ) -> Result<Launch> {
+        if !options.image_ids.is_empty()
+            && !crate::progress::capabilities(&self.backend_of(name, options)?).images
+        {
+            return Err(images_unsupported());
+        }
+        let images = self.sessions().resolve_attachments(options.image_ids);
+        self.launch_run_async(name, message, options, &images)
+    }
+
     /// The backend a launch of `name` would really answer on — the first row of its chain, or its
     /// manifest's own `backend` when it lists none.
     ///
@@ -1868,6 +1924,294 @@ impl Agents {
             );
         }
         Ok(launch)
+    }
+
+    /// Fast-return counterpart to [`Self::launch_run`] for HTTP/UI launches: performs synchronous
+    /// validation, creates the session + opening user turn, marks it launching, and returns
+    /// `run_id` immediately while `spec_in`, `pre_run`, `runner.send`, and `prune_old` finish on
+    /// a background thread.
+    fn launch_run_async(
+        &self,
+        name: &str,
+        message: &str,
+        options: &LaunchOptions<'_>,
+        images: &[store::Attachment],
+    ) -> Result<Launch> {
+        let LaunchOptions {
+            working_dir,
+            force,
+            pre_run,
+            launched_by,
+            overrides,
+            owner_instructions,
+            markers,
+            start_at,
+            only,
+            ref lease,
+            ref caller,
+            ..
+        } = *options;
+        let stored = self
+            .get(name)?
+            .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        let chain = chain_for(&self.config, &stored, start_at, only)?;
+        let overrides = overrides.filter(|o| !o.is_empty());
+        if let Some(key) = overrides.and_then(RunOverrides::credential_key) {
+            return Err(Error::Arguments(format!(
+                "a run cannot override `{key}`, which names the login — \
+                 a different credential means a different backend"
+            )));
+        }
+        let on_backend = match chain.as_ref().and_then(llm::PinnedChain::current) {
+            Some(row) => std::borrow::Cow::Owned(row.apply(&stored)),
+            None => std::borrow::Cow::Borrowed(&stored),
+        };
+        let agent = match overrides {
+            Some(overrides) => overrides.apply(&on_backend).into_owned(),
+            None => on_backend.into_owned(),
+        };
+        if overrides.is_some() {
+            arguments::validate_builtin(&agent.manifest)?;
+        }
+        let spawn_refusal = launched_by
+            .and_then(|by| by.strip_prefix(launcher::AGENT_PREFIX))
+            .filter(|caller| {
+                !self.get(caller).ok().flatten().is_some_and(|c| {
+                    spawn::allows(
+                        &c.manifest.can_spawn,
+                        &agent.name,
+                        agent.manifest.project.as_deref(),
+                    )
+                })
+            })
+            .map(str::to_string);
+        if let Some(caller) = &spawn_refusal
+            && self.limits().spawn_policy.is_enforce()
+        {
+            self.emit_spawn_refused(caller, &agent.name, "", true);
+            return Err(Error::SpawnNotAllowed {
+                caller: caller.clone(),
+                target: agent.name.clone(),
+            });
+        }
+        if !force && let Some(full) = self.full_cap_for(&agent, &self.limits(), &self.run_load()) {
+            return Err(full);
+        }
+        let runner = Self::runner_of_agent(&agent)?;
+        if runner.as_terminal().is_some() {
+            return self.launch_run(name, message, options, images);
+        }
+        if let Some(lease::Readiness::Fail { names, .. }) = lease.as_ref().map(|l| {
+            lease::readiness(
+                Some(l),
+                &self.config,
+                &agent.manifest.secrets,
+                self.lease_values(),
+            )
+        }) {
+            return Err(Error::Unsupported(format!(
+                "{} isn't unlocked on this server",
+                names.join(", ")
+            )));
+        }
+        let cwd = workspace::resolve(&self.config, &agent.manifest, working_dir);
+        let precheck = RunSpec {
+            credential: None,
+            cwd: cwd.clone(),
+            path: String::new(),
+            env: Vec::new(),
+            inherited_strip: Vec::new(),
+            arguments: agent.manifest.arguments_value(),
+            tools: Vec::new(),
+            tool_help: None,
+            system_prompt: None,
+            workspace_note: None,
+            knowledge_note: None,
+            spawn_note: None,
+            marker_note: None,
+            mcp_servers: mcp_servers::resolve(
+                &self.config,
+                &agent.manifest.mcp,
+                &agent.manifest.secrets,
+            ),
+            code: agent.manifest.code_tools(),
+            cli: None,
+            image_paths: Vec::new(),
+        };
+        runner.check(&precheck)?;
+
+        let store = self.sessions();
+        let record = store.create_as(
+            &agent.name,
+            agent.manifest.runtime().clone(),
+            None,
+            &cwd,
+            message,
+            launched_by.unwrap_or_default(),
+        )?;
+        store.mark_launching(&agent.name, &record.id)?;
+        if let Some(caller) = &spawn_refusal {
+            self.emit_spawn_refused(caller, &agent.name, &record.id, false);
+        }
+        if capabilities(agent.manifest.runtime()).answerable {
+            auto_title::spawn(
+                self.config.clone(),
+                agent.name.clone(),
+                record.id.clone(),
+                message.to_string(),
+            );
+        }
+        if let Some(overrides) = overrides {
+            store.set_overrides(&agent.name, &record.id, overrides)?;
+        }
+        if let Some(lease) = lease {
+            store.set_lease(&agent.name, &record.id, lease)?;
+        }
+        if let Some(chain) = &chain {
+            store.pin_chain(&agent.name, &record.id, chain)?;
+        }
+        freeze_owner_instructions(&store, &agent.name, &record.id, owner_instructions);
+        let session = store.session(&agent.name, &record.id);
+        let launch_result = Launch::Process {
+            command: agent.manifest.runtime().to_string(),
+            pid: 0,
+            log: session.log_path().to_path_buf(),
+            run_id: record.id.clone(),
+        };
+
+        if let Some(lease::Readiness::Wait { user, names }) = lease.as_ref().map(|l| {
+            lease::readiness(
+                Some(l),
+                &self.config,
+                &agent.manifest.secrets,
+                self.lease_values(),
+            )
+        }) {
+            store.clear_launching(&agent.name, &record.id)?;
+            store.enqueue(
+                &agent.name,
+                &record.id,
+                message,
+                images,
+                markers,
+                QueueMode::Regular,
+            )?;
+            self.note_waiting_on_unlock(&store, &agent.name, &record.id, &user, &names);
+            return Ok(launch_result);
+        }
+
+        // Record the opening user turn immediately so `peek` sees the message before the
+        // background thread finishes tool-help capture, prelude commands, and process spawn.
+        let mut turn = store::user_turn_with(message, images.to_vec());
+        turn.markers = markers.to_vec();
+        store.append_turn(&agent.name, &record.id, turn)?;
+
+        let bg_agents = self.clone_handle();
+        let bg_run_id = record.id.clone();
+        let bg_message = message.to_string();
+        let bg_images = images.to_vec();
+        let bg_pre_run = pre_run.to_vec();
+        let bg_markers = markers.to_vec();
+        let bg_lease = lease.clone();
+        let bg_caller = caller.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("adi-launch-{}", record.id))
+            .spawn(move || {
+                let store = bg_agents.sessions();
+                let mut spec = match bg_agents.spec_in(&agent, cwd, bg_lease.as_ref()) {
+                    Ok(spec) => spec,
+                    Err(e) => {
+                        bg_agents.note_launch_failure(&store, &agent.name, &bg_run_id, &e);
+                        return;
+                    }
+                };
+                spec.credential = chain
+                    .as_ref()
+                    .and_then(llm::PinnedChain::current)
+                    .map(|row| {
+                        let qualifier = row.credential_env_name().and_then(|name| {
+                            bg_agents.credential_qualifier(
+                                name,
+                                bg_lease.as_ref(),
+                                &agent.manifest.secrets,
+                            )
+                        });
+                        llm::chain::qualify_credential(&row.credential, qualifier.as_deref())
+                    });
+                if let Some(row) = chain.as_ref().and_then(llm::PinnedChain::current)
+                    && matches!(row.runtime, Backend::ProcessCodex | Backend::PtyCodex)
+                    && let Err(e) = backends::codex_home::prepare(
+                        &bg_agents.config,
+                        &row.backend,
+                        &mut spec.env,
+                    )
+                {
+                    bg_agents.note_launch_failure(&store, &agent.name, &bg_run_id, &e);
+                    return;
+                }
+                pin_tool_help(&store, &agent.name, &bg_run_id, &mut spec);
+                pin_owner_instructions(&store, &agent.name, &bg_run_id, &mut spec);
+                name_conversation(&mut spec, &bg_run_id);
+                bg_agents.apply_lease_capability(&mut spec, &store, &agent.name, &bg_run_id);
+                let (ran, dropped) = bg_agents.pre_run(&agent, &spec, &bg_run_id, &bg_pre_run);
+                spec.image_paths = bg_images
+                    .iter()
+                    .filter(|a| store::is_image(&a.media_type))
+                    .map(|a| store.attachment_path(a))
+                    .collect();
+                let engine_message = with_prelude(
+                    &for_engine(
+                        runner.as_ref(),
+                        &store,
+                        &bg_markers,
+                        &bg_message,
+                        &bg_images,
+                    ),
+                    &ran,
+                    dropped,
+                );
+                if bg_agents
+                    .send_or_note_failure(
+                        runner.as_ref(),
+                        &spec,
+                        &store,
+                        &agent.name,
+                        &bg_run_id,
+                        &engine_message,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                let session = store.session(&agent.name, &bg_run_id);
+                let launch = launch_of(&agent, runner.as_ref(), &session);
+                let event = AgentRunStarted::of(&agent.name, &engine_message, &launch);
+                let _ = bg_agents.with_event(|| {
+                    store.prune_old(&agent.name, |record| Self::session_is_alive(&store, record));
+                    Ok(((), Some(event)))
+                });
+                if let Some(who) = bg_caller {
+                    let metadata = match &launch {
+                        Launch::Process { run_id, .. } => serde_json::json!({
+                            "agent": agent.name,
+                            "run_id": run_id,
+                        }),
+                        Launch::Pty { session, .. } => serde_json::json!({
+                            "agent": agent.name,
+                            "session": session,
+                        }),
+                    };
+                    let _ = bg_agents.push_event(
+                        &who.agent,
+                        &who.conv,
+                        format!("Agent {} started", agent.name),
+                        "agent.started",
+                        metadata,
+                    );
+                }
+            });
+
+        Ok(launch_result)
     }
 
     /// Really run this launch's opening commands, and report what they produced plus how many were
@@ -2917,7 +3261,13 @@ impl Agents {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
+        self.note_launch_failure(store, agent, run_id, &error);
+        Err(error)
+    }
 
+    /// Clear `launching`, append an error assistant turn, and record a `LAUNCH_FAILED` outcome.
+    fn note_launch_failure(&self, store: &SessionStore, agent: &str, run_id: &str, error: &Error) {
+        let _ = store.clear_launching(agent, run_id);
         let text = format!("The run could not start: {error}");
         let _ = store.append_turn(
             agent,
@@ -2952,7 +3302,6 @@ impl Agents {
             });
             Ok(((), event))
         });
-        Err(error)
     }
 
     /// Announce once that a turn has parked waiting on a lease's unlock
@@ -4239,7 +4588,6 @@ impl Agents {
         })?;
         Ok(launch)
     }
-
     /// The system prompt a simulated run was composed with — the string the model would receive.
     ///
     /// Read out of what the run froze at its first turn rather than composed again here, for two

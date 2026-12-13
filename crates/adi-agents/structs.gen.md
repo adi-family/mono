@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-183 structs · 53 enums · 5 type aliases across 69 files.
+184 structs · 54 enums · 5 type aliases across 70 files.
 
 ## Index
 
@@ -13,6 +13,7 @@
 - [`src/analytics/suffix.rs`](#srcanalyticssuffixrs) — `RawRepeat`
 - [`src/arguments.rs`](#srcargumentsrs) — `PtyClaudeArguments`, `ProcessClaudeArguments`, `PtyCodexArguments`, `ProcessCodexArguments`, `PtyAntigravityArguments`, `ProcessAntigravityArguments`, `HarnessClaudeSdkArguments`, `HarnessAdiArguments`, `AgentSummaryArguments`, `Boolish`, `U64ish`, `F64ish`
 - [`src/auto_title.rs`](#srcauto_titlers) — `AutoTitleSettings`
+- [`src/avatar.rs`](#srcavatarrs) — `AvatarBytes`, `AvatarError`
 - [`src/awaits.rs`](#srcawaitsrs) — `Await`, `LastCheck`, `Cause`, `Woken`, `Retired`, `Awaits`, `Scheduler`, `Request`, `Caller`, `Change`, `Pulse`, `CheckOutcome`
 - [`src/backend.rs`](#srcbackendrs) — `Backend`
 - [`src/backends/adi_events.rs`](#srcbackendsadi_eventsrs) — `Sink`
@@ -143,6 +144,8 @@ pub struct AgentManifest<Args> {
     pub starred: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bin_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -692,6 +695,38 @@ Whether `spawn` does anything at all. Lives beside `RunLimits` — a `sessions/a
 #[serde(default)]
 pub struct AutoTitleSettings {
     pub enabled: bool,
+}
+```
+
+---
+
+## `src/avatar.rs`
+
+### struct `AvatarBytes`
+
+Raw bytes of a stored uploaded avatar, ready to serve over HTTP.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvatarBytes {
+    pub bytes: Vec<u8>,
+    pub content_type: &'static str,
+}
+```
+
+### enum `AvatarError`
+
+Errors returned by avatar upload or manifest validation.
+
+```rust
+#[derive(Debug)]
+pub enum AvatarError {
+    UnsupportedType(String),
+    InvalidImage(&'static str),
+    Empty,
+    TooLarge(usize),
+    InvalidValue(String),
+    Io(std::io::Error),
 }
 ```
 

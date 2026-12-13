@@ -71,6 +71,8 @@ export type AgentDto = {
   tags?: string[];
   starred?: boolean;
   project?: string | null;
+  avatar?: string | null;
+  avatar_url?: string | null;
   bin_tools?: string[];
   mcp?: string[];
   prelude?: string[];
@@ -114,6 +116,7 @@ export type SaveAgent = {
   tags: string[];
   starred: boolean;
   project: string;
+  avatar: string;
   bin_tools: string[];
   mcp: string[];
   prelude: string[];
@@ -356,6 +359,7 @@ export type AgentDraft = {
   name: string;
   backend: string;
   project: string;
+  avatar: string;
   tags: string;
   starred: boolean;
   unattended: boolean;
@@ -432,6 +436,7 @@ export function emptyAgentDraft(spec?: AgentFormSpec | null, defaultProject = ""
     name: "",
     backend: defaultBackend,
     project: defaultProject,
+    avatar: "",
     tags: "",
     starred: false,
     unattended: false,
@@ -465,6 +470,7 @@ export function agentDraftOf(agent: AgentDto): AgentDraft {
     name: agent.name,
     backend: agent.backend,
     project: agent.project ?? "",
+    avatar: agent.avatar ?? "",
     tags: (agent.tags ?? []).join(", "),
     starred: Boolean(agent.starred),
     unattended: Boolean(agent.unattended),
@@ -642,6 +648,7 @@ export function saveAgentBody(
     tags: parseTags(draft.tags),
     starred: draft.starred,
     project: draft.project.trim(),
+    avatar: draft.avatar.trim(),
     bin_tools: draft.bin_tools,
     mcp: draft.mcp,
     prelude: parseLines(draft.preludeText),
