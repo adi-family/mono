@@ -20,6 +20,14 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.56.0 — 2026-12-13
+
+### Added
+
+- **Agent avatars & onboarding guide**: customizable agent avatars (predefined presets and custom image uploads synced across clients), a clickable avatar picker modal in Agent Settings, and a no-starred-agents onboarding guide in the Chats sidebar.
+- **Active threads & agent status**: resized agent avatars, added an **Active threads** section, and surfaced **Idle** status on agent cards.
+- **Agent Settings UX**: clear warning banners and `Needs LLM backend` badges when no LLM backend is configured (on the machine or on an individual agent), a searchable modal **LLM backend picker** with runtime/group filters and chain-order badges, and a sticky top action bar (`Delete agent` / `Cancel` / `Save changes`).
+
 ## 1.55.0 — 2026-12-13
 
 ### Added
