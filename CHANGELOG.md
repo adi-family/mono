@@ -20,6 +20,22 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.55.0 — 2026-12-13
+
+### Added
+
+- **Agent-centric Chats sidebar**: groups conversations by agent with native server-side per-agent pagination (`?group=agent`, loading 3 newest chats plus all active/waiting chats per agent), collapsed-by-default agent cards with orange (needs answer) and blue (running/waiting) count badges, compact circular robot avatars, right-side machine hover popover, pointer-based drag-and-drop reordering, a **Find agent** dialog, minimal new-chat prompt in agent mode, hover hide with undo notice, and server-stored per-user featured agent config (`GET/PUT/POST /api/user/me/config`).
+- **Chromeless messenger embed route**: `/embed/messanger/full?agents=...` for embedding multi-agent chat directly.
+- **Analytics page & Tasks board view**: new **Analytics** sidebar page with token usage and global time range filtering, plus a Kanban board view on the **Tasks** page.
+- **Settings & LLM providers**: new **Agents** section in Settings with modal pickers, prompt editor, Claude SDK OAuth token env selector, and per-backend model override; added `llama.cpp` to Installed software and support for OpenRouter, `llama.cpp`, Mirai Labs, and OpenAI-compatible LLM providers.
+- **Files workspace additions**: interactive PPTX presentation viewer, Office beta warning, and git diff view (`From`/`To` selectors) in the file editor.
+- **Marketplace Store upgrades**: adopted the ADI Store layout with full Store listing fields, clickable gallery thumbnail strip, downloadable custom binaries element kind, standardized install deep-link handoff across web/macOS/iOS, `adi` as the default official marketplace name, and clean rebase-based bundle updates.
+
+### Fixed
+
+- **Claude SDK login resolution**: resolved credentials in one place and refused credential overrides.
+- **Marketplace & link polish**: reset/advance stale bundle clones on element install, disabled file-path auto-linking in package READMEs, preserved current URL scheme on Open/home links, and vendored SheetJS 0.20.3 for XLSX support.
+
 ## 1.54.1 — 2026-12-10
 
 ### Changed
