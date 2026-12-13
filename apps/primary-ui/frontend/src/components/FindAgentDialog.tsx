@@ -17,6 +17,7 @@ function agentSubtitle(agent: Agent, multipleSources: boolean): string {
   if (agent.caps?.answerable === false) parts.push("Read only");
   else if (agent.runnable === false) parts.push("Unavailable");
   else if (agent.running) parts.push("Running");
+  else parts.push("Idle");
   return parts.join(" · ");
 }
 

@@ -28,6 +28,7 @@ import { useChatList } from "../lib/app-chat-list";
 import { agentLoadMoreSize, agentPageSize } from "../lib/app-chat-queries";
 import { useChatThread } from "../lib/app-chat-thread";
 import {
+  activeThreadConversations,
   conversationAge,
   conversationFilters,
   conversationGroups,
@@ -202,10 +203,9 @@ function agentStatusDotClass(status: AgentSectionStatus): string {
       return "bg-amber-500";
     case "running":
       return "bg-emerald-500 motion-safe:animate-pulse";
-    case "active":
-      return "bg-emerald-500";
     case "awaiting":
       return "bg-blue-500";
+    case "active":
     case "read-only":
     case "unavailable":
       return "bg-muted-foreground/50";
@@ -236,6 +236,7 @@ export function AppChatSidebar() {
   const [agentContextTarget, setAgentContextTarget] = useState<AgentContextTarget | null>(null);
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [activeThreadsCollapsed, setActiveThreadsCollapsed] = useState(false);
   const [visibleCounts, setVisibleCounts] = useState<Record<string, number>>({});
   const [agentOrder, setAgentOrder] = useLocalStorageState<string[]>(
     agentOrderPreferenceKey,
@@ -286,11 +287,16 @@ export function AppChatSidebar() {
         filter,
         agentOrder: agentDrag ? agentDrag.previewOrder : effectiveAgentOrder,
       });
+  const activeThreads =
+    group === "agent" && !noStarredAgents
+      ? activeThreadConversations(conversations, query, now)
+      : [];
   const draggedSection = agentDrag
     ? sections.find((section) => section.key === agentDrag.key)
     : undefined;
   const count = sections.reduce((total, section) => total + section.conversations.length, 0);
-  const hasVisibleContent = group === "agent" ? sections.length > 0 : count > 0;
+  const hasVisibleContent =
+    group === "agent" ? sections.length > 0 || activeThreads.length > 0 : count > 0;
   const sourceCount = Number(sources.local) + sources.nodes.length;
 
   function beginAgentDrag(event: ReactPointerEvent<HTMLElement>, sectionKey: string) {
@@ -978,6 +984,196 @@ export function AppChatSidebar() {
               </section>
             );
           })}
+          {activeThreads.length > 0 && (
+            <section
+              data-slot="app-active-threads"
+              aria-label="Active threads"
+              className="border-border/60 mt-3 border-t pt-2.5"
+            >
+              <h3 className="mb-1">
+                <button
+                  type="button"
+                  data-slot="app-active-threads-toggle"
+                  aria-expanded={!activeThreadsCollapsed}
+                  className="text-muted-foreground hover:text-foreground focus-visible:ring-ring flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[11px] font-medium outline-none focus-visible:ring-2"
+                  onClick={() => setActiveThreadsCollapsed((current) => !current)}
+                >
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={cn(
+                      "size-3 shrink-0 transition-transform",
+                      activeThreadsCollapsed && "-rotate-90",
+                    )}
+                  />
+                  <span className="min-w-0 flex-1 truncate">Active threads</span>
+                  <span className="shrink-0 tabular-nums">{activeThreads.length}</span>
+                </button>
+              </h3>
+              {!activeThreadsCollapsed && (
+                <ul className="space-y-0.5">
+                  {activeThreads.map((conversation) => {
+                    const isActive = sameConversation(conversation, active);
+                    const age = conversationAge(conversation.lastActivity, now);
+                    const hideLabel = conversation.hidden ? "Unhide chat" : "Hide chat";
+                    const statusLabel = conversation.pendingQuestion
+                      ? "Waiting for answer"
+                      : conversation.running
+                        ? "Running"
+                        : conversation.awaiting
+                          ? "Waiting"
+                          : null;
+                    return (
+                      <li
+                        key={`active:${conversationHref(conversation)}`}
+                        className="group relative"
+                      >
+                        <a
+                          onContextMenu={(event) => {
+                            event.preventDefault();
+                            setFilterMenuOpen(false);
+                            setAgentContextTarget(null);
+                            setContextTarget({
+                              conversation,
+                              x: event.clientX,
+                              y: event.clientY,
+                              trigger: event.currentTarget,
+                            });
+                          }}
+                          onKeyDown={(event) => {
+                            if (
+                              event.key === "ContextMenu" ||
+                              (event.shiftKey && event.key === "F10")
+                            ) {
+                              event.preventDefault();
+                              setFilterMenuOpen(false);
+                              setAgentContextTarget(null);
+                              const bounds = event.currentTarget.getBoundingClientRect();
+                              setContextTarget({
+                                conversation,
+                                x: bounds.left,
+                                y: bounds.bottom,
+                                trigger: event.currentTarget,
+                              });
+                            }
+                          }}
+                          href={conversationHref(conversation)}
+                          data-slot="app-active-thread-link"
+                          data-source={conversation.source ?? ""}
+                          data-agent={conversation.agent}
+                          data-run={conversation.runId}
+                          aria-current={isActive ? "page" : undefined}
+                          title={conversation.title}
+                          className={cn(
+                            "focus-visible:ring-ring block rounded-md px-2 py-1.5 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset group-hover:pr-8 group-focus-within:pr-8",
+                            isActive
+                              ? "bg-foreground/8 text-foreground"
+                              : "text-muted-foreground group-hover:bg-foreground/5 group-hover:text-foreground",
+                          )}
+                          onClick={(event) => {
+                            if (
+                              event.defaultPrevented ||
+                              event.button !== 0 ||
+                              event.metaKey ||
+                              event.ctrlKey ||
+                              event.shiftKey ||
+                              event.altKey
+                            )
+                              return;
+                            event.preventDefault();
+                            openConversation(conversation);
+                          }}
+                          onAuxClick={(event) => {
+                            if (event.button !== 1) return;
+                            event.preventDefault();
+                            setContextTarget(null);
+                            setAgentContextTarget(null);
+                            setFilterMenuOpen(false);
+                            void hideChat(conversation);
+                          }}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "size-2 shrink-0 rounded-full",
+                                conversation.pendingQuestion
+                                  ? "bg-amber-500"
+                                  : conversation.running
+                                    ? "bg-emerald-500 motion-safe:animate-pulse"
+                                    : conversation.awaiting
+                                      ? "bg-blue-500"
+                                      : "bg-muted-foreground/50",
+                              )}
+                            />
+                            <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
+                              {conversation.title}
+                            </span>
+                            {conversation.pendingQuestion && (
+                              <span
+                                aria-hidden="true"
+                                className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-amber-500 text-[10px] font-semibold text-white"
+                              >
+                                1
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-2 pl-4 text-[11px] leading-4">
+                            <span className="min-w-0 flex-1 truncate">
+                              {conversation.agentDisplayName ?? conversation.agent}
+                              {sourceCount > 1 && (
+                                <span data-slot="app-conversation-machine">
+                                  {" "}
+                                  · {conversation.source ?? "This machine"}
+                                </span>
+                              )}
+                              {statusLabel && (
+                                <>
+                                  {" · "}
+                                  {statusLabel}
+                                </>
+                              )}
+                            </span>
+                            {age && (
+                              <time
+                                data-slot="app-conversation-time"
+                                className="shrink-0 text-[10px] transition-opacity group-hover:opacity-0 group-focus-within:opacity-0"
+                                dateTime={new Date(conversation.lastActivity).toISOString()}
+                                title={`Last activity: ${new Date(conversation.lastActivity).toLocaleString()}`}
+                                aria-label={`Last activity: ${age}`}
+                              >
+                                {age}
+                              </time>
+                            )}
+                          </span>
+                        </a>
+                        <button
+                          type="button"
+                          data-slot="app-conversation-hide"
+                          aria-label={hideLabel}
+                          title={hideLabel}
+                          className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring absolute top-1/2 right-1.5 flex size-6 -translate-y-1/2 items-center justify-center rounded opacity-0 outline-none transition-opacity group-hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2"
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setContextTarget(null);
+                            setAgentContextTarget(null);
+                            setFilterMenuOpen(false);
+                            void hideChat(conversation);
+                          }}
+                        >
+                          {conversation.hidden ? (
+                            <Eye aria-hidden="true" className="size-3.5" />
+                          ) : (
+                            <EyeOff aria-hidden="true" className="size-3.5" />
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          )}
           {!hasVisibleContent && (
             <p
               className="text-muted-foreground px-2 py-3 text-xs leading-relaxed"

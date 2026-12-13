@@ -6,11 +6,11 @@ import { resolveAgentAvatarUrl } from "../lib/agent-avatars";
 type AvatarSize = "xs" | "sm" | "md" | "lg" | "xl";
 
 const SIZE_CLASSES: Record<AvatarSize, { box: string; icon: string }> = {
-  xs: { box: "size-5", icon: "size-3.5" },
-  sm: { box: "size-6", icon: "size-3.5" },
-  md: { box: "size-7", icon: "size-4" },
-  lg: { box: "size-10", icon: "size-5" },
-  xl: { box: "size-14", icon: "size-7" },
+  xs: { box: "size-8", icon: "size-4" },
+  sm: { box: "size-9", icon: "size-4.5" },
+  md: { box: "size-10", icon: "size-5" },
+  lg: { box: "size-14", icon: "size-7" },
+  xl: { box: "size-20", icon: "size-10" },
 };
 
 export function AgentAvatar({

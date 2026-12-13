@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 
 import type { Agent, Conversation } from "./app-chat";
 import {
+  activeThreadConversations,
   conversationAge,
   conversationSections,
   matchesConversationFilter,
@@ -260,10 +261,10 @@ test("agent groups separate same-named agents across machines and include idle l
   );
   assert.equal(new Set(sections.map((section) => section.key)).size, 4);
   assert.equal(sections[0].agent?.status, "active");
-  assert.equal(sections[0].agent?.statusLabel, "");
+  assert.equal(sections[0].agent?.statusLabel, "Idle");
   assert.equal(sections[0].agent?.launchable, true);
   assert.equal(sections[2].agent?.status, "active");
-  assert.equal(sections[2].agent?.statusLabel, "");
+  assert.equal(sections[2].agent?.statusLabel, "Idle");
   assert.equal(sections[3].agent?.status, "read-only");
   assert.equal(sections[3].agent?.launchable, false);
 });
@@ -379,5 +380,34 @@ test("agent groups respect persisted drag-and-drop order while keeping unordered
   assert.deepEqual(
     sections.map((section) => section.agent?.name),
     ["gamma", "alpha", "beta"],
+  );
+});
+
+test("activeThreadConversations returns running, waiting, and recently finished (<=20m) chats ordered by urgency and search", () => {
+  const now = Date.UTC(2026, 11, 13, 6, 45, 0);
+  const rows = [
+    conversation("old-finished", { lastActivity: now - 25 * 60_000 }),
+    conversation("recent-finished", { lastActivity: now - 10 * 60_000, agent: "support" }),
+    conversation("awaiting", { awaiting: true, lastActivity: now - 40 * 60_000, agent: "ops" }),
+    conversation("running-old", { running: true, lastActivity: now - 50 * 60_000, agent: "ops" }),
+    conversation("running-new", {
+      running: true,
+      lastActivity: now - 5 * 60_000,
+      agent: "support",
+    }),
+    conversation("question", {
+      pendingQuestion: true,
+      lastActivity: now - 60 * 60_000,
+      agent: "support",
+    }),
+  ];
+
+  assert.deepEqual(
+    activeThreadConversations(rows, "", now).map((item) => item.runId),
+    ["question", "running-new", "running-old", "awaiting", "recent-finished"],
+  );
+  assert.deepEqual(
+    activeThreadConversations(rows, "support", now).map((item) => item.runId),
+    ["question", "running-new", "recent-finished"],
   );
 });

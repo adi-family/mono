@@ -131,6 +131,39 @@ function sorted(conversations: Conversation[]): Conversation[] {
   );
 }
 
+export const ACTIVE_THREAD_RECENT_MS = 20 * 60 * 1000;
+
+/** Running, waiting, and recently finished (within 20m) chats matching the current search, ordered by urgency then recency. */
+export function activeThreadConversations(
+  conversations: Conversation[],
+  query: string,
+  now = Date.now(),
+): Conversation[] {
+  const search = query.trim().toLocaleLowerCase();
+  const cutoff = now - ACTIVE_THREAD_RECENT_MS;
+  return sorted(
+    conversations.filter((conversation) => {
+      const isActive =
+        conversation.pendingQuestion ||
+        conversation.running ||
+        conversation.awaiting ||
+        (Number.isFinite(conversation.lastActivity) && conversation.lastActivity >= cutoff);
+      if (!isActive) return false;
+      if (!search) return true;
+      return [
+        conversation.title,
+        conversation.agent,
+        conversation.agentDisplayName ?? "",
+        conversation.source ?? "This machine",
+        conversation.projectName ?? conversation.project ?? "",
+      ]
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(search);
+    }),
+  );
+}
+
 function agentIsLaunchable(agent: Agent | undefined): boolean {
   return Boolean(agent && agent.runnable !== false && agent.caps?.answerable !== false);
 }
@@ -148,7 +181,7 @@ function agentStatus(
     return { status: "awaiting", statusLabel: "Awaiting" };
   if (record?.caps?.answerable === false) return { status: "read-only", statusLabel: "Read only" };
   if (!launchable) return { status: "unavailable", statusLabel: "Unavailable" };
-  return { status: "active", statusLabel: "" };
+  return { status: "active", statusLabel: "Idle" };
 }
 
 function agentSectionPriority(section: ConversationSection): number {
