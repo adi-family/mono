@@ -20,6 +20,16 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.57.0 — 2026-12-13
+
+### Added
+
+- **MCP OAuth 2.1**: global and per-agent OAuth 2.1 support for MCP servers, plus an interactive chat login flow when an agent needs MCP authorization.
+
+### Fixed
+
+- **Load more in grouped chat lists**: percent-decode HTTP query parameters (`%3A`, `%2C`, `+`) on the server so per-agent and per-project **Load more** requests (`group_more`) load older conversations instead of being silently dropped.
+
 ## 1.56.0 — 2026-12-13
 
 ### Added
