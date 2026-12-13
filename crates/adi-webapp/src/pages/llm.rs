@@ -137,6 +137,8 @@ impl LlmConsole {
         let some = |s: String| (!s.is_empty()).then_some(s);
         LlmQuery {
             window: some(self.window.get()),
+            since: None,
+            until: None,
             provider: some(self.provider.get()),
             model: some(self.model.get()),
             errors: self.errors.get(),
