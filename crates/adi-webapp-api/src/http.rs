@@ -1,6 +1,7 @@
 //! HTTP/1.1 request parsing and responses for the API and SPA.
 //! Responses use `Connection: close`; each connection serves one request.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -31,14 +32,14 @@ impl Request {
         self.path.split('?').next().unwrap_or(&self.path)
     }
 
-    /// First raw value for an exact query name; no percent-decoding.
-    /// A parameter without `=` has an empty value.
+    /// First value for an exact query name, with `application/x-www-form-urlencoded`
+    /// percent-decoding (`%XX` and `+` → space). A parameter without `=` has an empty value.
     #[must_use]
-    pub fn query_param(&self, name: &str) -> Option<&str> {
+    pub fn query_param(&self, name: &str) -> Option<Cow<'_, str>> {
         let query = self.path.split_once('?').map(|(_, q)| q)?;
         query.split('&').find_map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (key == name).then_some(value)
+            (key == name).then(|| decode_query_value(value))
         })
     }
 
@@ -59,6 +60,49 @@ impl Request {
                 .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
         });
         upgrade && connection
+    }
+}
+
+fn decode_query_value(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('%') && !raw.contains('+') {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Cow::Owned(
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -436,12 +480,33 @@ mod tests {
     #[test]
     fn query_param_reads_one_value_out_of_the_query() {
         let req = bare("POST", "/api/voice/transcribe?engine=openai&x=1");
-        assert_eq!(req.query_param("engine"), Some("openai"));
-        assert_eq!(req.query_param("x"), Some("1"));
+        assert_eq!(req.query_param("engine").as_deref(), Some("openai"));
+        assert_eq!(req.query_param("x").as_deref(), Some("1"));
         assert_eq!(req.query_param("nope"), None);
-        assert_eq!(bare("GET", "/a?flag").query_param("flag"), Some(""));
+        assert_eq!(
+            bare("GET", "/a?flag").query_param("flag").as_deref(),
+            Some("")
+        );
         assert_eq!(bare("GET", "/a").query_param("engine"), None);
         assert_eq!(bare("GET", "/a?engineer=1").query_param("engine"), None);
+    }
+
+    #[test]
+    fn query_param_percent_decodes_values() {
+        let req = bare(
+            "GET",
+            "/api/agents/runs/all?group=agent&group_limit=3&group_more=adi-agent%3A10%2Cother%3A20",
+        );
+        assert_eq!(
+            req.query_param("group_more").as_deref(),
+            Some("adi-agent:10,other:20")
+        );
+        assert_eq!(
+            bare("GET", "/a?q=hello+world%21%20%ZZ")
+                .query_param("q")
+                .as_deref(),
+            Some("hello world! %ZZ")
+        );
     }
 
     #[test]

@@ -1022,7 +1022,7 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             tasks,
             agents,
             events,
-            req.query_param("id").unwrap_or_default(),
+            req.query_param("id").as_deref().unwrap_or_default(),
         ),
         ("POST", "/api/tasks/create") => handlers::create_task(tasks, &req.body),
         ("POST", "/api/tasks/update") => handlers::update_task(tasks, &req.body),
@@ -1168,6 +1168,7 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/voice/transcribe") => handlers::transcribe(
             secrets,
             req.query_param("engine")
+                .as_deref()
                 .unwrap_or(handlers::BROWSER_ENGINE),
             req.header("content-type").unwrap_or("audio/webm"),
             &req.body,
@@ -1200,12 +1201,13 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             req.query_param("limit").and_then(|n| n.parse().ok()),
             req.query_param("hidden").and_then(|v| v.parse().ok()),
             req.query_param("filter")
+                .as_deref()
                 .and_then(handlers::RunFilter::from_query),
             handlers::ProjectGrouping::from_query(
                 projects,
-                req.query_param("group"),
-                req.query_param("group_limit"),
-                req.query_param("group_more"),
+                req.query_param("group").as_deref(),
+                req.query_param("group_limit").as_deref(),
+                req.query_param("group_more").as_deref(),
             ),
             fleet_sender(req),
         ),
