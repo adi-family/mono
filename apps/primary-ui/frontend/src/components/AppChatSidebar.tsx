@@ -250,6 +250,12 @@ export function AppChatSidebar() {
   } | null>(null);
   const sectionRefs = useRef(new Map<string, HTMLElement>());
   const suppressClickKeyRef = useRef<string | null>(null);
+  const [hoveredAgent, setHoveredAgent] = useState<{
+    key: string;
+    machine: string;
+    left: number;
+    top: number;
+  } | null>(null);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [findAgentOpen, setFindAgentOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
@@ -284,6 +290,7 @@ export function AppChatSidebar() {
     setFilterMenuOpen(false);
     setContextTarget(null);
     setAgentContextTarget(null);
+    setHoveredAgent(null);
     const bounds = event.currentTarget.getBoundingClientRect();
     const startClientX = event.clientX;
     const startClientY = event.clientY;
@@ -459,14 +466,13 @@ export function AppChatSidebar() {
                   conversation.pendingQuestion ||
                   conversation.running ||
                   conversation.awaiting ||
-                  conversation.starred ||
-                  sameConversation(conversation, active);
+                  conversation.starred;
                 if (held) return true;
                 if (regularShown < localLimit) {
                   regularShown += 1;
                   return true;
                 }
-                return false;
+                return sameConversation(conversation, active);
               });
             })();
             const hiddenCount = Math.max(
@@ -514,6 +520,21 @@ export function AppChatSidebar() {
                           canDragAgent && "cursor-grab select-none active:cursor-grabbing",
                           isSelectedAgent && "bg-foreground/6",
                         )}
+                        onMouseEnter={(event) => {
+                          if (agentDrag) return;
+                          const bounds = event.currentTarget.getBoundingClientRect();
+                          setHoveredAgent({
+                            key: section.key,
+                            machine: sourceName(agentMeta.source),
+                            left: bounds.right + 8,
+                            top: bounds.top + bounds.height / 2,
+                          });
+                        }}
+                        onMouseLeave={() => {
+                          setHoveredAgent((current) =>
+                            current?.key === section.key ? null : current,
+                          );
+                        }}
                         onPointerDown={(event) => {
                           if (canDragAgent) beginAgentDrag(event, section.key);
                         }}
@@ -590,14 +611,19 @@ export function AppChatSidebar() {
                           <span
                             data-slot="app-agent-avatar"
                             aria-hidden="true"
-                            className="border-border/70 bg-foreground/8 flex size-7 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400"
+                            className="border-border/70 bg-foreground/8 flex size-5 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400"
                           >
-                            <Bot className="size-4" />
+                            <Bot className="size-3.5" />
                           </span>
                           <span className="min-w-0 flex-1">
                             <span className="flex min-w-0 items-center gap-1.5">
                               <span
-                                className="text-foreground min-w-0 flex-1 truncate text-[13px] font-semibold leading-5"
+                                className={cn(
+                                  "text-foreground min-w-0 flex-1 truncate text-[13px] leading-5",
+                                  agentMeta.attentionCount > 0 || agentMeta.activeCount > 0
+                                    ? "font-semibold"
+                                    : "font-normal",
+                                )}
                                 title={agentMeta.displayName}
                               >
                                 {agentMeta.displayName}
@@ -627,27 +653,19 @@ export function AppChatSidebar() {
                                 </span>
                               )}
                             </span>
-                            {(agentMeta.statusLabel || sourceCount > 1) && (
+                            {agentMeta.statusLabel && (
                               <span
                                 data-slot="app-agent-status"
                                 className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4"
                               >
-                                {agentMeta.statusLabel && (
-                                  <span
-                                    aria-hidden="true"
-                                    className={cn(
-                                      "size-2 shrink-0 rounded-full",
-                                      agentStatusDotClass(agentMeta.status),
-                                    )}
-                                  />
-                                )}
-                                <span className="truncate">
-                                  {agentMeta.statusLabel}
-                                  {sourceCount > 1 &&
-                                    (agentMeta.statusLabel
-                                      ? ` · ${sourceName(agentMeta.source)}`
-                                      : sourceName(agentMeta.source))}
-                                </span>
+                                <span
+                                  aria-hidden="true"
+                                  className={cn(
+                                    "size-2 shrink-0 rounded-full",
+                                    agentStatusDotClass(agentMeta.status),
+                                  )}
+                                />
+                                <span className="truncate">{agentMeta.statusLabel}</span>
                               </span>
                             )}
                           </span>
@@ -682,7 +700,7 @@ export function AppChatSidebar() {
                   hidden={isCollapsed || isDragging}
                   className={cn(
                     agentMeta
-                      ? "border-border/60 mt-1 ml-3.5 border-l pl-2.5"
+                      ? "border-border/60 ml-3.5 border-l pl-2.5"
                       : section.label && "border-border/60 ml-2 border-l pl-2",
                   )}
                 >
@@ -1054,12 +1072,19 @@ export function AppChatSidebar() {
                 (collapsed[`${group}:${filter}:${draggedSection.key}`] ?? true) && "-rotate-90",
               )}
             />
-            <span className="border-border/70 bg-foreground/8 flex size-7 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400">
-              <Bot className="size-4" />
+            <span className="border-border/70 bg-foreground/8 flex size-5 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400">
+              <Bot className="size-3.5" />
             </span>
             <span className="min-w-0 flex-1">
               <span className="flex min-w-0 items-center gap-1.5">
-                <span className="text-foreground min-w-0 flex-1 truncate text-[13px] font-semibold leading-5">
+                <span
+                  className={cn(
+                    "text-foreground min-w-0 flex-1 truncate text-[13px] leading-5",
+                    draggedSection.agent.attentionCount > 0 || draggedSection.agent.activeCount > 0
+                      ? "font-semibold"
+                      : "font-normal",
+                  )}
+                >
                   {draggedSection.agent.displayName}
                 </span>
                 {(draggedSection.agent.attentionCount > 0 ||
@@ -1078,26 +1103,31 @@ export function AppChatSidebar() {
                   </span>
                 )}
               </span>
-              {(draggedSection.agent.statusLabel || sourceCount > 1) && (
+              {draggedSection.agent.statusLabel && (
                 <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
-                  {draggedSection.agent.statusLabel && (
-                    <span
-                      className={cn(
-                        "size-2 shrink-0 rounded-full",
-                        agentStatusDotClass(draggedSection.agent.status),
-                      )}
-                    />
-                  )}
-                  <span className="truncate">
-                    {draggedSection.agent.statusLabel}
-                    {sourceCount > 1 &&
-                      (draggedSection.agent.statusLabel
-                        ? ` · ${sourceName(draggedSection.agent.source)}`
-                        : sourceName(draggedSection.agent.source))}
-                  </span>
+                  <span
+                    className={cn(
+                      "size-2 shrink-0 rounded-full",
+                      agentStatusDotClass(draggedSection.agent.status),
+                    )}
+                  />
+                  <span className="truncate">{draggedSection.agent.statusLabel}</span>
                 </span>
               )}
             </span>
+          </div>,
+          document.body,
+        )}
+      {hoveredAgent &&
+        !agentDrag &&
+        createPortal(
+          <div
+            role="tooltip"
+            data-slot="app-agent-machine-popover"
+            style={{ left: hoveredAgent.left, top: hoveredAgent.top }}
+            className="bg-popover text-popover-foreground border-border pointer-events-none fixed z-50 -translate-y-1/2 rounded-md border px-2.5 py-1 text-xs font-medium whitespace-nowrap shadow-md"
+          >
+            {hoveredAgent.machine}
           </div>,
           document.body,
         )}
