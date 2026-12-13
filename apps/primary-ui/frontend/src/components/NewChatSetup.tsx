@@ -14,12 +14,31 @@ export function NewChatSetup() {
     agent,
     activeSource,
     sources,
+    group,
     newConversationOn,
     newConversation,
     agentsLoading,
     personalAgentOverrides,
   } = useChatSelection();
   const [contextTarget, setContextTarget] = useState<AgentContextTarget | null>(null);
+  if (group === "agent") {
+    const selected = agents.find((item) => item.name === agent);
+    const selectedLabel = selected?.displayName ?? agent;
+    return (
+      <section
+        data-slot="app-chat-agent"
+        aria-label="Start a chat"
+        className="mx-auto w-full max-w-md space-y-1.5 text-center"
+      >
+        <h2 className="text-lg font-semibold">Start a chat</h2>
+        <p className="text-muted-foreground text-sm">
+          {selectedLabel
+            ? `Write your first message to ${selectedLabel} below.`
+            : "Choose an agent from the sidebar, then write your first message below."}
+        </p>
+      </section>
+    );
+  }
   const personalUnstarred = newChatAgents.filter(
     (item) =>
       personalAgentOverrides[entityOverrideKey("agent", item.name, item.source)]?.starred === false,
