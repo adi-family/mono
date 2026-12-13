@@ -566,6 +566,38 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         },
     },
     ToolSpec {
+        name: "McpAuth",
+        description: "Request the user to sign in via OAuth 2.1 to a remote HTTP MCP server \
+             (per-agent override by default, or global), then **end your turn**. This registers \
+             an await on login that immediately displays a Sign in button in the chat UI and \
+             wakes this conversation automatically as soon as the user finishes signing in — with \
+             the new Bearer token injected into the MCP server on the next turn.\n\nCall this \
+             whenever a remote MCP server (such as `producthunt`) refuses a tool call because \
+             authentication is missing or expired, instead of telling the user to run CLI \
+             commands manually.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": {
+                        "type": "string",
+                        "description": "The registered MCP server id to sign in to (e.g. `producthunt`)."
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "Short explanation shown on the login card and handed back to you when woken (e.g. `Sign in to Product Hunt to check your connected account`)."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["agent", "global"],
+                        "description": "Whether to sign in for this agent only (`agent`, default) or as the machine-wide default (`global`)."
+                    }
+                },
+                "required": ["server"],
+            })
+        },
+    },
+    ToolSpec {
         name: "Report",
         description: "Hand whoever launched you an interim report, on purpose, without waiting \
              for the run itself to end. Reach for this at a natural checkpoint — \"phase 1 done, \
@@ -825,6 +857,7 @@ fn plain(name: &str, input: &Value, ctx: &Ctx<'_>) -> Option<std::result::Result
         "Grep" => grep(input, ctx.cwd),
         "Await" => await_wake(input, ctx),
         "Ask" => ask(input, ctx),
+        "McpAuth" => mcp_auth(input, ctx),
         "Report" => report(input, ctx),
         _ => return None,
     })
@@ -1208,6 +1241,83 @@ fn grep(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
 /// Register a wake for this conversation. The turn is not interrupted: the model gets its
 /// confirmation back as a tool result and goes on to finish its answer, which is what makes
 /// "subscribe, then wrap up what I was doing" expressible at all.
+fn mcp_auth(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
+    let server_id = arg_str(input, "server")?.trim();
+    let scope = input
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("agent");
+    if scope != "agent" && scope != "global" {
+        return Err(format!(
+            "`scope` must be \"agent\" or \"global\", got {scope:?}"
+        ));
+    }
+
+    let store = adi_mcp::McpServers::with_config(ctx.awaits.config().clone());
+    let server = store
+        .get(server_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no registered MCP server named {server_id:?}"))?;
+    if !matches!(server.manifest.transport, adi_mcp::Transport::Http { .. }) {
+        return Err(format!(
+            "MCP server {server_id:?} uses stdio transport; OAuth login only applies to HTTP servers"
+        ));
+    }
+
+    let target_agent = (scope == "agent").then(|| ctx.agent.to_string());
+    let display_name = server.display_name().to_string();
+    let note = input
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Sign in to {display_name} to continue."));
+
+    let mut when = std::collections::BTreeMap::new();
+    when.insert("server".to_string(), server.id.clone());
+    if let Some(ref agent) = target_agent {
+        when.insert("agent".to_string(), agent.clone());
+    } else {
+        when.insert("scope".to_string(), "global".to_string());
+    }
+
+    let req = Request {
+        note,
+        events: vec![adi_mcp::OAUTH_CONNECTED_EVENT.to_string()],
+        when,
+        after_seconds: None,
+        every_seconds: None,
+        check: None,
+        expires_in_seconds: Some(3600),
+        cwd: ctx.cwd.display().to_string(),
+        baseline_seq: None,
+    };
+    let meta = awaits::AwaitMcpAuth {
+        server: server.id.clone(),
+        agent: target_agent.clone(),
+        server_name: Some(display_name.clone()),
+    };
+    let registered = awaits::register_mcp_auth(&ctx.awaits, ctx.agent, ctx.conv, &req, meta)
+        .map_err(|e| e.to_string())?;
+    let scope_desc = target_agent
+        .as_deref()
+        .map_or_else(|| "global".to_string(), |a| format!("agent '{a}'"));
+    Ok(format!(
+        "registered OAuth login await {} for MCP server '{}' ({}). A Sign in button is now shown \
+         in the chat UI. Finish this turn and wait — you will be woken automatically once the \
+         user completes sign-in.{}",
+        registered.id,
+        display_name,
+        scope_desc,
+        ctx.awaits
+            .scheduler()
+            .warning(adi_config::now_unix())
+            .unwrap_or_default()
+    ))
+}
+
 fn await_wake(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
     let dropping = string_list(input, "ignore");
     if !dropping.is_empty() {

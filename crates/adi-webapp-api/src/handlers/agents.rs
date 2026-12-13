@@ -1972,6 +1972,14 @@ fn agent_await(a: &adi_agents::awaits::Await) -> AgentAwait {
         check: a.check.clone(),
         expires_at: a.expires_at,
         created_at: a.created_at,
+        mcp_auth: a
+            .mcp_auth
+            .as_ref()
+            .map(|m| crate::types::AgentAwaitMcpAuth {
+                server: m.server.clone(),
+                agent: m.agent.clone(),
+                server_name: m.server_name.clone(),
+            }),
     }
 }
 

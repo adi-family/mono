@@ -83,6 +83,26 @@ pub(crate) enum McpCommand {
     /// Permanently delete a server definition. An agent that still names it in its own `mcp` list
     /// is not followed here — it is the same dangling-id tolerance a deleted tool already gets.
     Rm { id: String },
+    /// Sign in to a remote HTTP MCP server using OAuth 2.1 (PKCE + DCR).
+    /// Omit `--agent` for the global default; pass `--agent <name>` for a per-agent override.
+    Login {
+        id: String,
+        /// Optional agent name for a per-agent OAuth override (omit for global default).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Print the authorization URL instead of opening it in the default browser.
+        #[arg(long)]
+        no_open: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear stored OAuth credentials for an MCP server (global default or `--agent` override).
+    Logout {
+        id: String,
+        /// Optional agent name whose per-agent override should be cleared (omit for global).
+        #[arg(long)]
+        agent: Option<String>,
+    },
     /// Help written for a language model rather than for a person. Bare `llm` prints it too.
     Llm(crate::llm_help::LlmHelp),
 }
@@ -103,7 +123,7 @@ pub(crate) fn run_mcp(adi: Adi, command: McpCommand) -> Result<(), String> {
                 println!("No MCP servers registered.");
             } else {
                 for server in &servers {
-                    print_server(server);
+                    print_server(&store, server);
                 }
             }
         }
@@ -115,7 +135,7 @@ pub(crate) fn run_mcp(adi: Adi, command: McpCommand) -> Result<(), String> {
             if json {
                 print_json(&server);
             } else {
-                print_server(&server);
+                print_server(&store, &server);
             }
         }
         McpCommand::Save {
@@ -149,7 +169,7 @@ pub(crate) fn run_mcp(adi: Adi, command: McpCommand) -> Result<(), String> {
                     server.display_name(),
                     server.id
                 );
-                print_server(&server);
+                print_server(&store, &server);
             }
         }
         McpCommand::Rm { id } => {
@@ -157,6 +177,48 @@ pub(crate) fn run_mcp(adi: Adi, command: McpCommand) -> Result<(), String> {
                 println!("Deleted mcp server {id}.");
             } else {
                 println!("No such mcp server: {id}.");
+            }
+        }
+        McpCommand::Login {
+            id,
+            agent,
+            no_open,
+            json,
+        } => {
+            let scope_label = agent
+                .as_deref()
+                .map_or_else(|| "global".to_string(), |a| format!("agent {a}"));
+            let status = store
+                .login_oauth_blocking(&id, agent.as_deref(), |url| {
+                    if !json {
+                        println!("Open this URL to sign in to {id} ({scope_label}):\n  {url}\n");
+                        println!("Waiting for browser callback...");
+                    }
+                    if !no_open {
+                        open_browser(url);
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&status);
+            } else {
+                println!("Signed in to {id} ({scope_label}).");
+                if let Some(scope) = &status.scope {
+                    println!("  scope: {scope}");
+                }
+            }
+        }
+        McpCommand::Logout { id, agent } => {
+            let scope_label = agent
+                .as_deref()
+                .map_or_else(|| "global".to_string(), |a| format!("agent {a}"));
+            if store
+                .delete_oauth(&id, agent.as_deref())
+                .map_err(|e| e.to_string())?
+            {
+                println!("Signed out of mcp server {id} ({scope_label}).");
+            } else {
+                println!("No OAuth session stored for {id} ({scope_label}).");
             }
         }
     }
@@ -244,7 +306,7 @@ fn render_value(value: &McpValue) -> String {
     }
 }
 
-fn print_server(server: &McpServer) {
+fn print_server(store: &adi_core::McpServers, server: &McpServer) {
     let project = server.manifest.project.as_deref().unwrap_or("global");
     println!(
         "{} — {project} [{}]",
@@ -259,6 +321,16 @@ fn print_server(server: &McpServer) {
             println!("  url: {url}");
             for (name, value) in headers {
                 println!("  header: {name}={}", render_value(value));
+            }
+            if let Ok(Some(oauth)) = store.oauth_status(&server.id, None)
+                && oauth.connected
+            {
+                println!("  oauth: connected (global)");
+            }
+            if let Ok(agents) = store.oauth_agents(&server.id)
+                && !agents.is_empty()
+            {
+                println!("  oauth agent overrides: {}", agents.join(", "));
             }
         }
         McpTransport::Stdio { command, args, env } => {
@@ -292,6 +364,17 @@ fn print_server(server: &McpServer) {
             );
         }
     }
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "start", "", url])
+        .spawn();
 }
 
 fn transport_label(transport: &McpTransport) -> &'static str {

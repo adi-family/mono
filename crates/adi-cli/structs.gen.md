@@ -1417,6 +1417,20 @@ pub(crate) enum McpCommand {
     Rm {
         id: String,
     },
+    Login {
+        id: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        no_open: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Logout {
+        id: String,
+        #[arg(long)]
+        agent: Option<String>,
+    },
     Llm(crate::llm_help::LlmHelp),
 }
 ```

@@ -154,15 +154,34 @@ export type ToolsState = {
   bin_dir: string;
 };
 
+export type McpOAuthStatusDto = {
+  connected: boolean;
+  source: "global" | "agent";
+  expires_at?: number | null;
+  has_refresh?: boolean;
+  scope?: string | null;
+};
+
+export type McpTransportDto =
+  | { kind: "http"; url: string; headers?: Record<string, unknown> }
+  | { kind: "stdio"; command: string; args?: string[]; env?: Record<string, unknown> };
+
 export type McpServerDto = {
   id: string;
   name: string;
   description?: string | null;
   project?: string | null;
+  transport?: McpTransportDto;
   required_secrets?: string[];
   missing_secrets?: string[];
+  oauth?: McpOAuthStatusDto | null;
   created_at: number;
   updated_at: number;
+};
+
+export type McpOAuthStarted = {
+  authorize_url: string;
+  redirect_uri: string;
 };
 
 export type McpServersState = {
@@ -173,7 +192,8 @@ export type McpServersState = {
 
 export const agentsKey = (source?: string) => ["settings-agents", source ?? ""] as const;
 export const toolsKey = (source?: string) => ["settings-tools", source ?? ""] as const;
-export const mcpServersKey = (source?: string) => ["settings-mcp", source ?? ""] as const;
+export const mcpServersKey = (source?: string, agent?: string) =>
+  ["settings-mcp", source ?? "", agent ?? ""] as const;
 export const settingsKnowledgeKey = (source?: string) =>
   ["settings-knowledge", source ?? ""] as const;
 
@@ -188,9 +208,35 @@ export const loadTools =
     settingsRequest<ToolsState>(source, "/tools", undefined, signal);
 
 export const loadMcpServers =
-  (source?: string) =>
-  ({ signal }: { signal: AbortSignal }) =>
-    settingsRequest<McpServersState>(source, "/mcp", undefined, signal);
+  (source?: string, agent?: string) =>
+  ({ signal }: { signal: AbortSignal }) => {
+    const query = agent ? `?${new URLSearchParams({ agent })}` : "";
+    return settingsRequest<McpServersState>(source, `/mcp${query}`, undefined, signal);
+  };
+
+export function startMcpOAuth(
+  id: string,
+  agent?: string,
+  source?: string,
+): Promise<McpOAuthStarted> {
+  return settingsRequest<McpOAuthStarted>(
+    source,
+    "/mcp/oauth/start",
+    agent ? { id, agent } : { id },
+  );
+}
+
+export function disconnectMcpOAuth(
+  id: string,
+  agent?: string,
+  source?: string,
+): Promise<McpServersState> {
+  return settingsRequest<McpServersState>(
+    source,
+    "/mcp/oauth/disconnect",
+    agent ? { id, agent } : { id },
+  );
+}
 
 export const loadSettingsKnowledge =
   (source?: string) =>

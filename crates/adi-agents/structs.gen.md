@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-184 structs · 54 enums · 5 type aliases across 70 files.
+185 structs · 54 enums · 5 type aliases across 70 files.
 
 ## Index
 
@@ -14,7 +14,7 @@
 - [`src/arguments.rs`](#srcargumentsrs) — `PtyClaudeArguments`, `ProcessClaudeArguments`, `PtyCodexArguments`, `ProcessCodexArguments`, `PtyAntigravityArguments`, `ProcessAntigravityArguments`, `HarnessClaudeSdkArguments`, `HarnessAdiArguments`, `AgentSummaryArguments`, `Boolish`, `U64ish`, `F64ish`
 - [`src/auto_title.rs`](#srcauto_titlers) — `AutoTitleSettings`
 - [`src/avatar.rs`](#srcavatarrs) — `AvatarBytes`, `AvatarError`
-- [`src/awaits.rs`](#srcawaitsrs) — `Await`, `LastCheck`, `Cause`, `Woken`, `Retired`, `Awaits`, `Scheduler`, `Request`, `Caller`, `Change`, `Pulse`, `CheckOutcome`
+- [`src/awaits.rs`](#srcawaitsrs) — `Await`, `AwaitMcpAuth`, `LastCheck`, `Cause`, `Woken`, `Retired`, `Awaits`, `Scheduler`, `Request`, `Caller`, `Change`, `Pulse`, `CheckOutcome`
 - [`src/backend.rs`](#srcbackendrs) — `Backend`
 - [`src/backends/adi_events.rs`](#srcbackendsadi_eventsrs) — `Sink`
 - [`src/backends/code_only.rs`](#srcbackendscode_onlyrs) — `Door`
@@ -772,6 +772,23 @@ pub struct Await {
     pub broken: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<LastCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_auth: Option<AwaitMcpAuth>,
+}
+```
+
+### struct `AwaitMcpAuth`
+
+Metadata attached to an `Await` created by the `McpAuth` tool so the UI can render a one-click Sign in button for the right MCP server and scope (per-agent override or global).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitMcpAuth {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
 }
 ```
 

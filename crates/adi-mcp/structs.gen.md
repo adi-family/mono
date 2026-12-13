@@ -4,12 +4,13 @@
 
 > MCP (Model Context Protocol) server definitions an ADI agent may be given: global or filed under a project, one TOML manifest per server under ~/.adi/mono/mcp. Pure library — no transport is spoken here, only the definitions and secret-reference resolution an agent's launch reads.
 
-3 structs · 3 enums · 1 type alias across 3 files.
+11 structs · 4 enums · 1 type alias across 4 files.
 
 ## Index
 
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/lib.rs`](#srclibrs) — `Manifest`, `McpServer`, `McpServers`
+- [`src/oauth.rs`](#srcoauthrs) — `OAuthScope`, `OAuthStatus`, `StartedOAuthFlow`, `OAuthCredentials`, `ProtectedResourceMeta`, `AuthServerMeta`, `DcrResponse`, `TokenResponse`, `PreparedFlow`
 - [`src/transport.rs`](#srctransportrs) — `Value`, `Transport`
 
 ---
@@ -34,6 +35,7 @@ pub enum Error {
     Config(adi_config::Error),
     InvalidId(String),
     NotFound(String),
+    OAuth(String),
 }
 ```
 
@@ -82,6 +84,161 @@ The MCP server registry: lists, reads, and edits the per-server manifests under 
 #[derive(Debug, Clone)]
 pub struct McpServers {
     config: Config,
+}
+```
+
+---
+
+## `src/oauth.rs`
+
+### enum `OAuthScope`
+
+Where an effective OAuth session came from: `"agent"` (a per-agent override) or `"global"` (the machine-wide default inherited by agents without an override).
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OAuthScope {
+    Global,
+    Agent,
+}
+```
+
+### struct `OAuthStatus`
+
+Non-secret summary of a server's stored OAuth connection, safe to expose over HTTP APIs and CLI.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthStatus {
+    pub connected: bool,
+    pub source: OAuthScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub has_refresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+}
+```
+
+### struct `StartedOAuthFlow`
+
+Returned immediately by `McpServers::start_oauth_flow` while a background loopback listener waits for the browser redirect.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartedOAuthFlow {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub state: String,
+}
+```
+
+### struct `OAuthCredentials`
+
+Stored OAuth credentials for one MCP server (`<mcp_dir>/<id>.oauth.json`).
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OAuthCredentials {
+    access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<String>,
+    token_endpoint: String,
+    authorization_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
+    resource: String,
+    #[serde(default)]
+    updated_at: u64,
+}
+```
+
+### struct `ProtectedResourceMeta`
+
+```rust
+#[derive(Debug, Deserialize)]
+struct ProtectedResourceMeta {
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    authorization_servers: Vec<String>,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
+}
+```
+
+### struct `AuthServerMeta`
+
+```rust
+#[derive(Debug, Deserialize)]
+struct AuthServerMeta {
+    #[serde(default)]
+    issuer: Option<String>,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    #[serde(default)]
+    registration_endpoint: Option<String>,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
+}
+```
+
+### struct `DcrResponse`
+
+```rust
+#[derive(Debug, Deserialize)]
+struct DcrResponse {
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+```
+
+### struct `TokenResponse`
+
+```rust
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+```
+
+### struct `PreparedFlow`
+
+```rust
+struct PreparedFlow {
+    id: String,
+    agent: Option<String>,
+    display_name: String,
+    listener: TcpListener,
+    authorize_url: String,
+    redirect_uri: String,
+    state: String,
+    code_verifier: String,
+    client_id: String,
+    client_secret: Option<String>,
+    token_endpoint: String,
+    authorization_endpoint: String,
+    issuer: Option<String>,
+    resource: String,
+    default_scope: Option<String>,
 }
 ```
 

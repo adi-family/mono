@@ -245,6 +245,21 @@ pub struct Await {
     /// pending instead of only that it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<LastCheck>,
+    /// When set, this await is waiting for the user to complete an MCP OAuth 2.1 login, and the
+    /// chat UI renders a direct Sign in button for `(server, agent)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_auth: Option<AwaitMcpAuth>,
+}
+
+/// Metadata attached to an [`Await`] created by the `McpAuth` tool so the UI can render a
+/// one-click Sign in button for the right MCP server and scope (per-agent override or global).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitMcpAuth {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
 }
 
 /// The most recent "not yet" from an await's check.
@@ -822,6 +837,27 @@ pub struct Request {
 /// [`Error::Arguments`] for a request that can never fire or a conversation over the cap, or
 /// [`Error::Config`] if the record can't be written.
 pub fn register(store: &Awaits, agent: &str, conv: &str, req: &Request) -> Result<Await> {
+    register_inner(store, agent, conv, req, None)
+}
+
+/// Register an await that is waiting for the user to complete an MCP OAuth 2.1 login.
+pub fn register_mcp_auth(
+    store: &Awaits,
+    agent: &str,
+    conv: &str,
+    req: &Request,
+    mcp_auth: AwaitMcpAuth,
+) -> Result<Await> {
+    register_inner(store, agent, conv, req, Some(mcp_auth))
+}
+
+fn register_inner(
+    store: &Awaits,
+    agent: &str,
+    conv: &str,
+    req: &Request,
+    mcp_auth: Option<AwaitMcpAuth>,
+) -> Result<Await> {
     let now = now_unix();
     // A poll's first look is one interval away: `every_seconds` alone means "look every minute",
     // not "look right now and then every minute".
@@ -901,6 +937,7 @@ pub fn register(store: &Awaits, agent: &str, conv: &str, req: &Request) -> Resul
         fails: 0,
         broken: 0,
         last_check: None,
+        mcp_auth,
     };
     store.save(&record)?;
     // Best-effort: the await is registered either way, and a conversation that cannot take the row
@@ -1915,6 +1952,7 @@ mod tests {
             fails: 0,
             broken: 0,
             last_check: None,
+            mcp_auth: None,
         };
         assert!(!a.wants(AgentRunFinished::NAME, "not json at all"));
         assert!(!a.wants(AgentRunFinished::NAME, "[]"));
@@ -2445,6 +2483,7 @@ mod tests {
             fails: 0,
             broken: 0,
             last_check: None,
+            mcp_auth: None,
         };
         let outcome = run_check(&a, "sleep 30", Cause::Timer, 200);
         assert!(!outcome.passed, "a killed check must never wake a run");
@@ -2475,6 +2514,7 @@ mod tests {
             fails: 0,
             broken: 0,
             last_check: None,
+            mcp_auth: None,
         };
         let text = wake_message(
             &a,

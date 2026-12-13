@@ -843,6 +843,8 @@ fn member_blocked(method: &str, path: &str, body: &[u8], petname: &str) -> Optio
                     | "/api/secrets/remove"
                     | "/api/secrets/refresh"
                     | "/api/secrets/policy"
+                    | "/api/mcp/oauth/start"
+                    | "/api/mcp/oauth/disconnect"
             ))
         || (method == "POST" && path == "/api/agents/limit")
         || (method == "POST" && path == "/api/hive/create");
@@ -1039,9 +1041,13 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/tools/script/write") => handlers::write_tool_script(tools, &req.body),
         ("POST", "/api/tools/run") => handlers::run_tool(tools, projects, &req.body),
 
-        ("GET", "/api/mcp") => handlers::mcp_servers(mcp),
+        ("GET", "/api/mcp") => {
+            handlers::mcp_servers_for_agent(mcp, req.query_param("agent").as_deref())
+        }
         ("POST", "/api/mcp/save") => handlers::save_mcp_server(mcp, &req.body),
         ("POST", "/api/mcp/remove") => handlers::remove_mcp_server(mcp, &req.body),
+        ("POST", "/api/mcp/oauth/start") => handlers::start_mcp_oauth(mcp, &req.body),
+        ("POST", "/api/mcp/oauth/disconnect") => handlers::disconnect_mcp_oauth(mcp, &req.body),
 
         // `query` uses a read-only connection; writes go through `exec`.
         ("GET", "/api/db") => handlers::db_state(db),

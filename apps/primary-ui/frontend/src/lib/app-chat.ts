@@ -171,11 +171,18 @@ export interface AgentAsk {
   deadline?: number | null;
 }
 
+export interface AgentAwaitMcpAuth {
+  server: string;
+  agent?: string | null;
+  serverName?: string | null;
+}
+
 export interface AgentAwait {
   id: string;
   note: string;
   summary: string;
   check?: string;
+  mcpAuth?: AgentAwaitMcpAuth | null;
 }
 
 /** The server caps failure references, but the per-tool totals cover the whole chat. */
@@ -418,11 +425,21 @@ function markerOf(value: unknown): TurnMarker {
 
 function awaitOf(value: unknown): AgentAwait {
   const item = object(value);
+  const rawAuth = item.mcp_auth ? object(item.mcp_auth) : null;
+  const mcpAuth: AgentAwaitMcpAuth | undefined =
+    rawAuth && text(rawAuth.server)
+      ? {
+          server: text(rawAuth.server),
+          agent: typeof rawAuth.agent === "string" ? rawAuth.agent : null,
+          serverName: typeof rawAuth.server_name === "string" ? rawAuth.server_name : null,
+        }
+      : undefined;
   return {
     id: text(item.id),
     note: text(item.note),
     summary: text(item.summary),
     ...(typeof item.check === "string" ? { check: item.check } : {}),
+    ...(mcpAuth ? { mcpAuth } : {}),
   };
 }
 

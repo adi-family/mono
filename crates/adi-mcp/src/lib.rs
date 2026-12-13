@@ -36,9 +36,11 @@
 //! ```
 
 mod error;
+mod oauth;
 mod transport;
 
 pub use error::{Error, Result};
+pub use oauth::{OAUTH_CONNECTED_EVENT, OAuthScope, OAuthStatus, StartedOAuthFlow};
 pub use transport::{BEARER_PREFIX, Transport, Value};
 
 use serde::{Deserialize, Serialize};
@@ -247,6 +249,7 @@ impl McpServers {
     /// [`Error::InvalidId`] for an unsafe id, or [`Error::Config`] on a removal failure.
     pub fn delete(&self, id: &str) -> Result<bool> {
         validate_id(id)?;
+        self.delete_all_oauth_for_server(id);
         Ok(self.module().remove_manifest(id)?)
     }
 

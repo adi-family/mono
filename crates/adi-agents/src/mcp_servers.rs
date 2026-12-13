@@ -77,6 +77,7 @@ impl ResolvedHeader {
 #[must_use]
 pub fn resolve(
     config: &Config,
+    agent: &str,
     ids: &[String],
     secrets: &[SecretAttachment],
 ) -> Vec<ResolvedMcpServer> {
@@ -95,7 +96,21 @@ pub fn resolve(
     ids.iter()
         .filter_map(|id| {
             let server = store.get(id).ok().flatten()?;
-            let transport = resolve_transport(&server.manifest.transport, &lookup)?;
+            let mut transport = resolve_transport(&server.manifest.transport, &lookup)?;
+            if let ResolvedTransport::Http { headers, .. } = &mut transport {
+                let has_auth = headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"));
+                if !has_auth && let Some(token) = store.resolve_oauth_token(&server.id, agent) {
+                    headers.insert(
+                        "Authorization".to_string(),
+                        ResolvedHeader::Prefixed {
+                            prefix: adi_mcp::BEARER_PREFIX.to_string(),
+                            raw: token,
+                        },
+                    );
+                }
+            }
             Some(ResolvedMcpServer {
                 id: server.id,
                 transport,
@@ -201,7 +216,7 @@ mod tests {
             )
             .expect("save");
 
-        let resolved = resolve(&config, &["n8n".to_string()], &[]);
+        let resolved = resolve(&config, "test-agent", &["n8n".to_string()], &[]);
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, "n8n");
     }
@@ -229,11 +244,16 @@ mod tests {
             .expect("save");
 
         // Not attached: dropped whole, even though the secret exists on this machine.
-        let resolved = resolve(&config, &["n8n".to_string()], &[]);
+        let resolved = resolve(&config, "test-agent", &["n8n".to_string()], &[]);
         assert!(resolved.is_empty());
 
         // Attached: resolves, and the header carries the real value, never the name.
-        let resolved = resolve(&config, &["n8n".to_string()], &[attachment("N8N_TOKEN")]);
+        let resolved = resolve(
+            &config,
+            "test-agent",
+            &["n8n".to_string()],
+            &[attachment("N8N_TOKEN")],
+        );
         assert_eq!(resolved.len(), 1);
         let ResolvedTransport::Http { headers, .. } = &resolved[0].transport else {
             panic!("http");
@@ -266,7 +286,12 @@ mod tests {
             )
             .expect("save");
 
-        let resolved = resolve(&config, &["n8n".to_string()], &[attachment("N8N_TOKEN")]);
+        let resolved = resolve(
+            &config,
+            "test-agent",
+            &["n8n".to_string()],
+            &[attachment("N8N_TOKEN")],
+        );
         let ResolvedTransport::Http { headers, .. } = &resolved[0].transport else {
             panic!("http");
         };
@@ -305,14 +330,19 @@ mod tests {
             .expect("save");
 
         // Attached, but never set anywhere — still drops whole, never a header with no value.
-        let resolved = resolve(&config, &["n8n".to_string()], &[attachment("N8N_TOKEN")]);
+        let resolved = resolve(
+            &config,
+            "test-agent",
+            &["n8n".to_string()],
+            &[attachment("N8N_TOKEN")],
+        );
         assert!(resolved.is_empty());
     }
 
     #[test]
     fn a_dangling_id_is_skipped_like_a_dangling_bin_tool() {
         let config = scratch("dangling");
-        let resolved = resolve(&config, &["no-such-server".to_string()], &[]);
+        let resolved = resolve(&config, "test-agent", &["no-such-server".to_string()], &[]);
         assert!(resolved.is_empty());
     }
 
@@ -335,7 +365,12 @@ mod tests {
                 )
                 .expect("save");
         }
-        let resolved = resolve(&config, &["b".to_string(), "a".to_string()], &[]);
+        let resolved = resolve(
+            &config,
+            "test-agent",
+            &["b".to_string(), "a".to_string()],
+            &[],
+        );
         assert_eq!(
             resolved.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["b", "a"]

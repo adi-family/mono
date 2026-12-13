@@ -26,6 +26,7 @@ import {
   agentDraftOf,
   agentDraftProblem,
   agentHref,
+  disconnectMcpOAuth,
   effectiveRuntime,
   emptyAgentDraft,
   fieldApplies,
@@ -43,6 +44,7 @@ import {
   settingsKnowledgeKey,
   settingsProjectsKey,
   sortKnowledgeForAgent,
+  startMcpOAuth,
   sortSecretsForAgent,
   toggleToolToken,
   toolsKey,
@@ -649,9 +651,10 @@ export function AgentEditor({
     queryKey: toolsKey(source),
     queryFn: loadTools(source),
   });
+  const savedAgentName = agent?.name;
   const mcpQuery = useQuery({
-    queryKey: mcpServersKey(source),
-    queryFn: loadMcpServers(source),
+    queryKey: mcpServersKey(source, savedAgentName),
+    queryFn: loadMcpServers(source, savedAgentName),
   });
   const knowledgeQuery = useQuery({
     queryKey: settingsKnowledgeKey(source),
@@ -665,6 +668,45 @@ export function AgentEditor({
   const projects = projectsQuery.data ?? [];
   const activeTools = (toolsQuery.data?.tools ?? []).filter((t) => !t.archived_at);
   const mcpServers = mcpQuery.data?.servers ?? [];
+  const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+
+  async function handleMcpSignIn(serverId: string, agentTarget?: string) {
+    setOauthBusyId(serverId);
+    setOauthError(null);
+    const expectSource = agentTarget ? "agent" : "global";
+    try {
+      const started = await startMcpOAuth(serverId, agentTarget, source);
+      window.open(started.authorize_url, "_blank", "noopener");
+      // Poll briefly so the badge updates once the loopback callback lands.
+      let tries = 0;
+      const timer = window.setInterval(async () => {
+        tries += 1;
+        const res = await mcpQuery.refetch();
+        const found = res.data?.servers.find((s) => s.id === serverId);
+        if ((found?.oauth?.connected && found.oauth.source === expectSource) || tries >= 60) {
+          window.clearInterval(timer);
+          setOauthBusyId((cur) => (cur === serverId ? null : cur));
+        }
+      }, 2000);
+    } catch (e) {
+      setOauthError(e instanceof Error ? e.message : String(e));
+      setOauthBusyId(null);
+    }
+  }
+
+  async function handleMcpDisconnect(serverId: string, agentTarget?: string) {
+    setOauthBusyId(serverId);
+    setOauthError(null);
+    try {
+      await disconnectMcpOAuth(serverId, agentTarget, source);
+      await mcpQuery.refetch();
+    } catch (e) {
+      setOauthError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setOauthBusyId(null);
+    }
+  }
   const knowledgeBases = useMemo(
     () => sortKnowledgeForAgent(knowledgeQuery.data?.bases ?? [], draft.project),
     [knowledgeQuery.data?.bases, draft.project],
@@ -1194,10 +1236,18 @@ export function AgentEditor({
         {mcpServers.length > 0 && (
           <div className="space-y-2">
             <p className="text-xs font-medium text-muted-foreground">MCP servers</p>
+            {oauthError && <p className="text-xs text-destructive">{oauthError}</p>}
             <div className="grid gap-2 sm:grid-cols-2">
               {mcpServers.map((server) => {
                 const checked = draft.mcp.includes(server.id);
                 const missing = server.missing_secrets ?? [];
+                const isHttpNoSecret =
+                  server.transport?.kind === "http" && (server.required_secrets ?? []).length === 0;
+                const oauthConnected = Boolean(server.oauth?.connected);
+                const oauthSource = server.oauth?.source;
+                const isAgentOverride = oauthConnected && oauthSource === "agent";
+                const isGlobalInherited = oauthConnected && oauthSource === "global";
+                const busy = oauthBusyId === server.id;
                 return (
                   <label
                     key={server.id}
@@ -1217,6 +1267,84 @@ export function AgentEditor({
                         {server.name || server.id}
                         {missing.length > 0 && (
                           <Badge variant="warning">Missing {missing.length} secret(s)</Badge>
+                        )}
+                        {isAgentOverride && <Badge variant="success">Connected (agent)</Badge>}
+                        {isGlobalInherited && <Badge variant="success">Connected (global)</Badge>}
+                        {(isHttpNoSecret || oauthConnected) && (
+                          <span className="ml-auto flex items-center gap-1">
+                            {isAgentOverride && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  void handleMcpDisconnect(server.id, savedAgentName);
+                                }}
+                                className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                              >
+                                {busy ? "Removing…" : "Clear override"}
+                              </button>
+                            )}
+                            {isGlobalInherited && savedAgentName && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  void handleMcpSignIn(server.id, savedAgentName);
+                                }}
+                                className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                              >
+                                {busy ? "Waiting…" : "Override"}
+                              </button>
+                            )}
+                            {isGlobalInherited && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  void handleMcpDisconnect(server.id, undefined);
+                                }}
+                                className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-muted-foreground hover:bg-muted disabled:opacity-50"
+                              >
+                                Disconnect
+                              </button>
+                            )}
+                            {!oauthConnected && (
+                              <>
+                                {savedAgentName && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      void handleMcpSignIn(server.id, savedAgentName);
+                                    }}
+                                    className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                                  >
+                                    {busy ? "Waiting…" : "Sign in (agent)"}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void handleMcpSignIn(server.id, undefined);
+                                  }}
+                                  className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-muted-foreground hover:bg-muted disabled:opacity-50"
+                                >
+                                  {busy ? "Waiting…" : "Global"}
+                                </button>
+                              </>
+                            )}
+                          </span>
                         )}
                       </span>
                       {server.description && (

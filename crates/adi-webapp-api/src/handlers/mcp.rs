@@ -11,18 +11,30 @@ use adi_mcp::{Error as McpStoreError, Manifest, McpServers, Transport, Value};
 use adi_secrets::Secrets;
 
 use crate::types::{
-    McpServerDto, McpServerRef, McpServersState, McpTransportDto, McpValueDto, SaveMcpServer,
+    McpOAuthRef, McpOAuthStarted, McpOAuthStatusDto, McpServerDto, McpServerRef, McpServersState,
+    McpTransportDto, McpValueDto, SaveMcpServer,
 };
 
 use super::response::{FromBody, Response, error, mutate, ok_json};
 
-/// `GET /api/mcp` — every registered server, with its own secret requirements read fresh.
+/// `GET /api/mcp` — every registered server, with its own secret requirements read fresh and
+/// optional per-agent OAuth connection status when `agent` is named.
 #[must_use]
 pub fn mcp_servers(store: &McpServers) -> Response {
+    mcp_servers_for_agent(store, None)
+}
+
+/// `GET /api/mcp?agent=<name>` — every registered server with OAuth status resolved for `agent`.
+#[must_use]
+pub fn mcp_servers_for_agent(store: &McpServers, agent: Option<&str>) -> Response {
     let secrets = Secrets::with_config(store.config().clone());
+    let agent = agent.map(str::trim).filter(|a| !a.is_empty());
     match store.list() {
         Ok(list) => ok_json(&McpServersState {
-            servers: list.into_iter().map(|s| server_dto(s, &secrets)).collect(),
+            servers: list
+                .into_iter()
+                .map(|s| server_dto(store, s, &secrets, agent))
+                .collect(),
         }),
         Err(e) => Response::from(&e),
     }
@@ -59,10 +71,58 @@ pub fn remove_mcp_server(store: &McpServers, body: &[u8]) -> Response {
     )
 }
 
+/// `POST /api/mcp/oauth/start` — discover OAuth 2.1 metadata, register a loopback client via DCR,
+/// start a background callback listener (global when `agent` is omitted, per-agent override when
+/// set), and return the `authorize_url`.
+#[must_use]
+pub fn start_mcp_oauth(store: &McpServers, body: &[u8]) -> Response {
+    let req: McpOAuthRef = match super::response::require(body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let agent = req
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    match store.start_oauth_flow(req.id.trim(), agent) {
+        Ok(started) => ok_json(&McpOAuthStarted {
+            authorize_url: started.authorize_url,
+            redirect_uri: started.redirect_uri,
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// `POST /api/mcp/oauth/disconnect` — clear stored OAuth credentials (global or per-agent
+/// override) and return the refreshed server list.
+#[must_use]
+pub fn disconnect_mcp_oauth(store: &McpServers, body: &[u8]) -> Response {
+    let req: McpOAuthRef = match super::response::require(body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let agent = req
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_string);
+    match store.delete_oauth(req.id.trim(), agent.as_deref()) {
+        Ok(_) => mcp_servers_for_agent(store, agent.as_deref()),
+        Err(e) => Response::from(&e),
+    }
+}
+
 /// One server's definition, with its secret requirements resolved against this machine's own
 /// store — global plus this server's own project scope, the same precedence
 /// `adi_secrets::Secrets::resolve` already gives a run.
-fn server_dto(server: adi_mcp::McpServer, secrets: &Secrets) -> McpServerDto {
+fn server_dto(
+    store: &McpServers,
+    server: adi_mcp::McpServer,
+    secrets: &Secrets,
+    agent: Option<&str>,
+) -> McpServerDto {
     let required = server.manifest.transport.required_secrets();
     let set = secrets
         .resolve(server.manifest.project.as_deref())
@@ -72,6 +132,20 @@ fn server_dto(server: adi_mcp::McpServer, secrets: &Secrets) -> McpServerDto {
         .filter(|name| !set.contains_key(name.as_str()))
         .cloned()
         .collect();
+    let oauth = store
+        .oauth_status(&server.id, agent)
+        .ok()
+        .flatten()
+        .map(|s| McpOAuthStatusDto {
+            connected: s.connected,
+            source: match s.source {
+                adi_mcp::OAuthScope::Global => "global".to_string(),
+                adi_mcp::OAuthScope::Agent => "agent".to_string(),
+            },
+            expires_at: s.expires_at,
+            has_refresh: s.has_refresh,
+            scope: s.scope,
+        });
     McpServerDto {
         id: server.id,
         name: server.manifest.name,
@@ -80,6 +154,7 @@ fn server_dto(server: adi_mcp::McpServer, secrets: &Secrets) -> McpServerDto {
         transport: to_dto(server.manifest.transport),
         required_secrets: required.into_iter().collect(),
         missing_secrets: missing,
+        oauth,
         created_at: server.manifest.created_at,
         updated_at: server.manifest.updated_at,
     }
@@ -143,6 +218,7 @@ impl From<&McpStoreError> for Response {
         let status = match e {
             McpStoreError::InvalidId(_) => 400,
             McpStoreError::NotFound(_) => 404,
+            McpStoreError::OAuth(_) => 502,
             McpStoreError::Config(_) => 500,
         };
         error(status, &e.to_string())
@@ -160,6 +236,14 @@ impl FromBody for SaveMcpServer {
 
 impl FromBody for McpServerRef {
     const EXPECTED: &'static str = "expected JSON body { \"id\": \"…\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.id.trim().is_empty()
+    }
+}
+
+impl FromBody for McpOAuthRef {
+    const EXPECTED: &'static str = "expected JSON body { \"id\": \"…\", \"agent\"?: \"…\" }";
 
     fn is_complete(&self) -> bool {
         !self.id.trim().is_empty()

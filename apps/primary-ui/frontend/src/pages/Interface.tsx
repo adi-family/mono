@@ -22,7 +22,8 @@ import { NewChatSetup } from "../components/NewChatSetup";
 import { ChatTitle } from "../components/ChatTitle";
 
 import { AppChatAttachments, appChatTranscriptEntries } from "../components/AppChatTranscript";
-import { queuedTurns, type AgentAsk, type AgentTurn } from "../lib/app-chat";
+import { queuedTurns, type AgentAsk, type AgentAwait, type AgentTurn } from "../lib/app-chat";
+import { startMcpOAuth } from "../lib/agents";
 import { useChatComposer } from "../lib/app-chat-composer";
 import { useChatList } from "../lib/app-chat-list";
 import { useChatSelection } from "../lib/app-chat-selection";
@@ -34,6 +35,94 @@ import { useChatPreferences } from "../lib/chat-preferences";
 type PendingQuestionValues = {
   answers: { selected: string[]; text: string }[];
 };
+
+function PendingMcpAuth({
+  item,
+  source,
+  cancelling,
+  onCancel,
+}: {
+  item: AgentAwait;
+  source?: string;
+  cancelling: boolean;
+  onCancel: () => void;
+}) {
+  const auth = item.mcpAuth;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!auth) return null;
+
+  const label = auth.serverName?.trim() || auth.server;
+  const scopeLabel = auth.agent ? `for ${auth.agent}` : "global";
+
+  async function handleSignIn() {
+    if (!auth) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const started = await startMcpOAuth(auth.server, auth.agent ?? undefined, source);
+      window.open(started.authorize_url, "_blank", "noopener");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div
+      data-slot="chat-mcp-auth"
+      className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/30 bg-primary/5 px-3.5 py-2.5 text-sm"
+    >
+      <div className="min-w-0 flex-1">
+        <p className="font-medium text-foreground">
+          Sign in to {label}{" "}
+          <span className="text-muted-foreground font-normal text-xs">({scopeLabel})</span>
+        </p>
+        {item.note.trim() && (
+          <p className="text-muted-foreground mt-0.5 text-xs">{item.note.trim()}</p>
+        )}
+        {error && (
+          <p role="alert" className="text-destructive mt-1 text-xs">
+            {error}
+          </p>
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy || cancelling}
+          disabledReason={
+            cancelling ? "Cancelling login request." : "Waiting for sign-in to finish."
+          }
+          onClick={() => void handleSignIn()}
+        >
+          {busy ? (
+            <>
+              <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+              Waiting for sign-in…
+            </>
+          ) : (
+            <>
+              <ExternalLink aria-hidden="true" className="size-3.5" />
+              Sign in to {label}
+            </>
+          )}
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          disabled={cancelling}
+          disabledReason="Cancelling login request."
+          onClick={onCancel}
+        >
+          Cancel
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 function PendingQuestion({
   ask,
@@ -671,13 +760,30 @@ export function Interface() {
         ref={composerArea}
         className="mx-auto w-full max-w-4xl shrink-0 px-3 pb-3 pt-2 sm:px-4 sm:pb-4"
       >
+        {(snapshot?.awaits ?? [])
+          .filter((item) => Boolean(item.mcpAuth))
+          .map((item) => (
+            <PendingMcpAuth
+              key={item.id}
+              item={item}
+              source={activeSource}
+              cancelling={cancellingWaits.includes(item.id)}
+              onCancel={() => {
+                void cancelWaiting(item.id);
+              }}
+            />
+          ))}
         <ChatWaitingStatus
           className="mb-2"
-          items={(snapshot?.awaits ?? []).map((item) => ({
-            id: item.id,
-            label:
-              item.note.trim() || item.summary.trim() || "Waiting for a background task to finish.",
-          }))}
+          items={(snapshot?.awaits ?? [])
+            .filter((item) => !item.mcpAuth)
+            .map((item) => ({
+              id: item.id,
+              label:
+                item.note.trim() ||
+                item.summary.trim() ||
+                "Waiting for a background task to finish.",
+            }))}
           onCancel={(id) => {
             void cancelWaiting(id);
           }}

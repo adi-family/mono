@@ -1397,6 +1397,28 @@ pub enum McpTransportDto {
     },
 }
 
+/// Non-secret summary of a remote HTTP MCP server's effective OAuth 2.1 connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthStatusDto {
+    pub connected: bool,
+    /// `"agent"` for a per-agent override, or `"global"` for the inherited machine-wide default.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub has_refresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// Response from `POST /api/mcp/oauth/start`: the browser authorization URL to open while the
+/// local loopback listener waits for the redirect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthStarted {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+}
+
 /// One registered MCP server definition, as `GET /api/mcp` and every mutation below answer it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerDto {
@@ -1419,6 +1441,9 @@ pub struct McpServerDto {
     /// is still missing.
     #[serde(default)]
     pub missing_secrets: Vec<String>,
+    /// OAuth 2.1 connection status when the user has signed in to this HTTP MCP server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthStatusDto>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -1450,6 +1475,16 @@ pub struct SaveMcpServer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerRef {
     pub id: String,
+}
+
+/// Request body naming a server and optional agent — `POST /api/mcp/oauth/start` and
+/// `POST /api/mcp/oauth/disconnect`. Omit `agent` for the global default; set `agent` for a
+/// per-agent override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthRef {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 // ---- agents (AgentDef definitions under ~/.adi/mono/agents) --------------------------
@@ -2520,6 +2555,16 @@ pub struct AgentGoals {
 ///
 /// Mirrors `adi_agents::awaits::Await`, minus the parts only the worker needs (`cwd`, the raw
 /// `when` filter): what a reader wants is what it is waiting for and when it gives up.
+/// OAuth login action metadata attached to an [`AgentAwait`] created by `McpAuth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAwaitMcpAuth {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAwait {
     /// The await's id — what `POST /api/agents/await/ignore` names to drop it.
@@ -2551,6 +2596,10 @@ pub struct AgentAwait {
     /// When it was registered, as Unix seconds.
     #[serde(default)]
     pub created_at: u64,
+    /// Present when this await is waiting for an MCP OAuth 2.1 login so the UI can show a Sign in
+    /// button directly in the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_auth: Option<AgentAwaitMcpAuth>,
 }
 
 /// `POST /api/agents/await/ignore` request — drop one pending await of one conversation.

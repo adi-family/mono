@@ -16,6 +16,8 @@ pub enum Error {
     InvalidId(String),
     /// No server with this id is registered.
     NotFound(String),
+    /// An OAuth discovery, registration, authorization, or token exchange step failed.
+    OAuth(String),
 }
 
 impl fmt::Display for Error {
@@ -26,6 +28,7 @@ impl fmt::Display for Error {
                 write!(f, "invalid mcp server id {id:?}: {}", adi_config::NAME_RULE)
             }
             Self::NotFound(id) => write!(f, "no such mcp server: {id}"),
+            Self::OAuth(msg) => write!(f, "mcp oauth error: {msg}"),
         }
     }
 }
@@ -34,7 +37,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Config(e) => Some(e),
-            Self::InvalidId(_) | Self::NotFound(_) => None,
+            Self::InvalidId(_) | Self::NotFound(_) | Self::OAuth(_) => None,
         }
     }
 }

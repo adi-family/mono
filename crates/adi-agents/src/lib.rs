@@ -2031,6 +2031,7 @@ impl Agents {
             marker_note: None,
             mcp_servers: mcp_servers::resolve(
                 &self.config,
+                &agent.name,
                 &agent.manifest.mcp,
                 &agent.manifest.secrets,
             ),
@@ -3447,7 +3448,12 @@ impl Agents {
         if !agent.manifest.code_tools().only {
             return Vec::new();
         }
-        mcp_servers::resolve(&self.config, &agent.manifest.mcp, &agent.manifest.secrets)
+        mcp_servers::resolve(
+            &self.config,
+            &agent.name,
+            &agent.manifest.mcp,
+            &agent.manifest.secrets,
+        )
     }
 
     /// Serve this conversation's ADI tools to a Claude engine over MCP, until the engine's CLI
@@ -3765,8 +3771,12 @@ impl Agents {
             Some(knowledge::block(&knowledge)).filter(|note| !note.trim().is_empty());
         let spawn_note =
             Some(spawn::block(&agent.manifest.can_spawn)).filter(|note| !note.trim().is_empty());
-        let mcp_servers =
-            mcp_servers::resolve(&self.config, &agent.manifest.mcp, &agent.manifest.secrets);
+        let mcp_servers = mcp_servers::resolve(
+            &self.config,
+            &agent.name,
+            &agent.manifest.mcp,
+            &agent.manifest.secrets,
+        );
         Ok(RunSpec {
             credential: None,
             cwd,

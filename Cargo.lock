@@ -441,9 +441,16 @@ name = "adi-mcp"
 version = "0.1.0"
 dependencies = [
  "adi-config",
+ "adi-events",
  "adi-secrets",
+ "base64 0.22.1",
+ "hex",
+ "rand 0.10.2",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "toml",
 ]
 

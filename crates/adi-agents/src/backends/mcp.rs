@@ -79,7 +79,7 @@ const DEFAULT_PROTOCOL: &str = "2025-11-25";
 ///
 /// The most an agent is served, not what every agent is: the two code tools are in here and still
 /// reach only an agent whose definition switched them on (see [`served_tools`]).
-const SERVED: &[&str] = &["Bash", "PyCode", "TsCode", "Await", "Ask"];
+const SERVED: &[&str] = &["Bash", "PyCode", "TsCode", "Await", "Ask", "McpAuth"];
 
 /// The `--mcp-config` value that gives a Claude engine ADI's own tools: this binary, re-entered as
 /// a stdio MCP server scoped to one conversation (see the module docs).
@@ -726,7 +726,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["Bash", "Await", "Ask"],
+            ["Bash", "Await", "Ask", "McpAuth"],
             "the file tools stay the CLI's own, and a code tool nobody switched on is not there"
         );
 
@@ -762,8 +762,11 @@ mod tests {
             typescript: true,
             ..CodeTools::default()
         };
-        assert_eq!(names(python), ["Bash", "PyCode", "Await", "Ask"]);
-        assert_eq!(names(typescript), ["Bash", "TsCode", "Await", "Ask"]);
+        assert_eq!(names(python), ["Bash", "PyCode", "Await", "Ask", "McpAuth"]);
+        assert_eq!(
+            names(typescript),
+            ["Bash", "TsCode", "Await", "Ask", "McpAuth"]
+        );
         assert_eq!(names(CodeTools::BOTH), SERVED);
 
         let call = |name: &str| {
@@ -1117,7 +1120,8 @@ mod tests {
             )
             .expect("save definition");
 
-        let resolved = crate::mcp_servers::resolve(&store_config, &["echo".to_string()], &[]);
+        let resolved =
+            crate::mcp_servers::resolve(&store_config, "test-agent", &["echo".to_string()], &[]);
         assert_eq!(
             resolved.len(),
             1,
