@@ -2,11 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import type { Conversation } from "./app-chat";
+import type { Agent, Conversation } from "./app-chat";
 import {
   conversationAge,
   conversationSections,
   matchesConversationFilter,
+  reorderAgentKeys,
   type SidebarSourceState,
 } from "./app-chat-sidebar";
 
@@ -214,4 +215,169 @@ test("pagination counts fetched rows before active exemptions and compatibility 
       "client filtering must not promise another page of already fetched rows",
     );
   }
+});
+
+function agent(name: string, values: Partial<Agent> = {}): Agent {
+  return {
+    name,
+    running: false,
+    runnable: true,
+    ...values,
+  };
+}
+
+test("agent groups separate same-named agents across machines and include idle launchable agents", () => {
+  const localAgent = agent("support", { displayName: "Customer Support Agent", starred: true });
+  const remoteAgent = agent("support", { source: "studio", displayName: "Studio Support" });
+  const idleAgent = agent("devops", { displayName: "DevOps & SRE Agent" });
+  const readOnlyAgent = agent("observer", { caps: { answerable: false } });
+  const localChat = conversation("c1", {
+    agent: "support",
+    agentDisplayName: "Customer Support Agent",
+    lastActivity: 200,
+  });
+  const remoteChat = conversation("c2", {
+    agent: "support",
+    source: "studio",
+    agentDisplayName: "Studio Support",
+    lastActivity: 100,
+  });
+  const sections = conversationSections(
+    [localChat, remoteChat],
+    [state(undefined, [localChat]), state("studio", [remoteChat])],
+    "agent",
+    "",
+    { agents: [localAgent, remoteAgent, idleAgent, readOnlyAgent] },
+  );
+  assert.deepEqual(
+    sections.map((section) => [section.label, section.agent?.source, section.conversations.length]),
+    [
+      ["Customer Support Agent", undefined, 1],
+      ["Studio Support", "studio", 1],
+      ["DevOps & SRE Agent", undefined, 0],
+      ["observer", undefined, 0],
+    ],
+  );
+  assert.equal(new Set(sections.map((section) => section.key)).size, 4);
+  assert.equal(sections[0].agent?.status, "active");
+  assert.equal(sections[0].agent?.statusLabel, "");
+  assert.equal(sections[0].agent?.launchable, true);
+  assert.equal(sections[2].agent?.status, "active");
+  assert.equal(sections[2].agent?.statusLabel, "");
+  assert.equal(sections[3].agent?.status, "read-only");
+  assert.equal(sections[3].agent?.launchable, false);
+});
+
+test("agent groups prioritize needs-answer, running, awaiting, recent chats, then starred idle agents", () => {
+  const agents = [
+    agent("idle-z", { displayName: "Zeta" }),
+    agent("idle-starred", { displayName: "Starred Idle", starred: true }),
+    agent("recent", { displayName: "Recent" }),
+    agent("awaiting", { displayName: "Awaiting" }),
+    agent("running", { displayName: "Running", running: true }),
+    agent("question", { displayName: "Question" }),
+  ];
+  const rows = [
+    conversation("r1", { agent: "recent", lastActivity: 500 }),
+    conversation("r2", { agent: "awaiting", awaiting: true, lastActivity: 200 }),
+    conversation("r3", { agent: "question", pendingQuestion: true, lastActivity: 100 }),
+  ];
+  const sections = conversationSections(rows, [state(undefined, rows)], "agent", "", { agents });
+  assert.deepEqual(
+    sections.map((section) => [
+      section.agent?.name,
+      section.agent?.status,
+      section.agent?.attentionCount,
+      section.agent?.activeCount,
+    ]),
+    [
+      ["question", "needs-answer", 1, 0],
+      ["running", "running", 0, 0],
+      ["awaiting", "awaiting", 0, 1],
+      ["recent", "active", 0, 0],
+      ["idle-starred", "active", 0, 0],
+      ["idle-z", "active", 0, 0],
+    ],
+  );
+});
+
+test("agent groups respect starred filter and search across both agent names and chat titles", () => {
+  const agents = [
+    agent("support", { displayName: "Customer Support Agent", starred: true }),
+    agent("devops", { displayName: "DevOps & SRE Agent", starred: false }),
+  ];
+  const chat = conversation("refund", {
+    agent: "support",
+    title: "Refund request - David L.",
+    lastActivity: 100,
+  });
+  const starredOnly = conversationSections([chat], [state(undefined, [chat])], "agent", "", {
+    agents,
+    filter: "starred",
+  });
+  assert.deepEqual(
+    starredOnly.map((section) => section.agent?.name),
+    ["support"],
+  );
+
+  const byAgentName = conversationSections([chat], [state(undefined, [chat])], "agent", "devops", {
+    agents,
+  });
+  assert.deepEqual(
+    byAgentName.map((section) => section.agent?.name),
+    ["devops"],
+  );
+
+  const byChatTitle = conversationSections([chat], [state(undefined, [chat])], "agent", "refund", {
+    agents,
+  });
+  assert.deepEqual(
+    byChatTitle.map((section) => [section.agent?.name, section.conversations.length]),
+    [["support", 1]],
+  );
+
+  assert.deepEqual(
+    conversationSections([chat], [state(undefined, [chat])], "agent", "no-match", { agents }),
+    [],
+  );
+});
+
+test("agent groups carry native server per-agent pagination totals without leaking across agents", () => {
+  const agents = [agent("busy"), agent("quiet")];
+  const busyChat = conversation("b1", { agent: "busy", lastActivity: 200 });
+  const quietChat = conversation("q1", { agent: "quiet", lastActivity: 100 });
+  const source = state(undefined, [busyChat, quietChat], {
+    total: 12,
+    loaded: 2,
+    groups: [
+      { agent: "busy", label: "busy", conversations: [busyChat], total: 10, loaded: 1 },
+      { agent: "quiet", label: "quiet", conversations: [quietChat], total: 2, loaded: 1 },
+    ],
+  });
+  const sections = conversationSections([busyChat, quietChat], [source], "agent", "", { agents });
+  assert.deepEqual(
+    sections.map((section) => [section.agent?.name, section.pages]),
+    [
+      ["busy", [{ source: undefined, agent: "busy", total: 10, loaded: 1 }]],
+      ["quiet", [{ source: undefined, agent: "quiet", total: 2, loaded: 1 }]],
+    ],
+  );
+});
+
+test("agent groups respect persisted drag-and-drop order while keeping unordered agents after", () => {
+  const keys = ["a", "b", "c"];
+  assert.deepEqual(reorderAgentKeys(keys, "c", "a", "before"), ["c", "a", "b"]);
+  assert.deepEqual(reorderAgentKeys(keys, "a", "b", "after"), ["b", "a", "c"]);
+  assert.deepEqual(reorderAgentKeys(keys, "b", "b", "before"), ["a", "b", "c"]);
+
+  const agents = [agent("alpha"), agent("beta"), agent("gamma")];
+  const order = [JSON.stringify(["", "gamma"]), JSON.stringify(["", "alpha"])];
+  const sections = conversationSections([], [state(undefined, [])], "agent", "", {
+    agents,
+    agentOrder: order,
+  });
+  assert.deepEqual(
+    sections.map((section) => section.agent?.name),
+    ["gamma", "alpha", "beta"],
+  );
 });

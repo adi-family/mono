@@ -15,6 +15,8 @@ export const busyThreadPollMs = 1_000;
 
 export const indexPageSize = 100;
 export const projectPageSize = 3;
+export const agentPageSize = 3;
+export const agentLoadMoreSize = 10;
 
 const chatRoot = ["app-chat"] as const;
 const threadKey = (ref: ConversationRef) =>

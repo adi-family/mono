@@ -70,13 +70,14 @@ export interface ConversationIndexOptions {
   hidden?: boolean | "include";
   filter?: "all" | "starred" | "mine" | "me";
   limit?: number;
-  group?: "project";
+  group?: "project" | "agent";
   groupLimit?: number;
   groupMore?: Record<string, number>;
 }
 
 export interface ConversationGroup {
   project?: string;
+  agent?: string;
   label: string;
   conversations: Conversation[];
   total: number;
@@ -556,6 +557,7 @@ function conversationIndexOf(data: JsonObject, source?: string): ConversationInd
     const group = object(value);
     return {
       ...(typeof group.project === "string" ? { project: group.project } : {}),
+      ...(typeof group.agent === "string" ? { agent: group.agent } : {}),
       label: text(group.label),
       agents: new Set(
         (Array.isArray(group.agents) ? group.agents : []).filter(
@@ -570,7 +572,7 @@ function conversationIndexOf(data: JsonObject, source?: string): ConversationInd
       const agent = object(value);
       const agentName = requiredText(agent.name);
       const agentCaps = caps(agent.caps);
-      const project = groupData.find((group) => group.agents.has(agentName));
+      const project = groupData.find((group) => !group.agent && group.agents.has(agentName));
       return array(agent.runs).map((value): Conversation => {
         const run = object(value);
         // A historical session keeps its own backend even if the agent definition changed.
@@ -637,7 +639,11 @@ function keptIndex(data: JsonObject): JsonObject {
   return {
     ...kept(data, ["total", "asking_user"]),
     ...(Array.isArray(data.groups)
-      ? { groups: data.groups.map((group) => kept(group, ["project", "label", "agents", "total"])) }
+      ? {
+          groups: data.groups.map((group) =>
+            kept(group, ["project", "agent", "label", "agents", "total"]),
+          ),
+        }
       : {}),
     agents: array(data.agents).map((value) => {
       const agent = object(value);
@@ -668,7 +674,7 @@ const savedIndexId = (source: string | undefined, options: ConversationIndexOpti
     options.group ?? "flat",
     ...(includesHidden(options) ? ["hidden"] : []),
   ]);
-/** A view a page can open with: a first page of the list, with no project expanded further. */
+/** A view a page can open with: a first page of the list, with no group expanded further. */
 function isFirstPage(options: ConversationIndexOptions): boolean {
   return (
     options.hidden !== true &&
@@ -691,13 +697,13 @@ export async function getConversationIndex(
   if (options.hidden !== true || options.limit !== undefined)
     params.set("limit", String(options.limit ?? 100));
   if (options.filter && options.filter !== "all") params.set("filter", options.filter);
-  if (options.group === "project") {
-    params.set("group", "project");
+  if (options.group === "project" || options.group === "agent") {
+    params.set("group", options.group);
     params.set("group_limit", String(options.groupLimit ?? 3));
     const more = Object.entries(options.groupMore ?? {})
       .filter(([, count]) => Number.isSafeInteger(count) && count > 0)
       .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-      .map(([project, count]) => `${project}:${count}`)
+      .map(([key, count]) => `${key}:${count}`)
       .join(",");
     if (more) params.set("group_more", more);
   }

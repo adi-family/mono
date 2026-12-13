@@ -1,5 +1,5 @@
-import type { Conversation, ConversationRef } from "./app-chat";
-import { sameConversation } from "./app-chat-sources";
+import type { Agent, Conversation, ConversationRef } from "./app-chat";
+import { sameConversation, sourceKey } from "./app-chat-sources";
 
 export const conversationFilters = [
   { value: "all", label: "All sessions" },
@@ -9,9 +9,10 @@ export const conversationFilters = [
 ] as const;
 
 export const conversationGroups = [
-  { value: "flat", label: "Disabled" },
-  { value: "machine", label: "Machine" },
+  { value: "agent", label: "Agent" },
   { value: "project", label: "Project" },
+  { value: "machine", label: "Machine" },
+  { value: "flat", label: "Disabled" },
 ] as const;
 
 export type ConversationFilter = (typeof conversationFilters)[number]["value"];
@@ -37,6 +38,7 @@ export interface SidebarSourceState {
   loaded?: number;
   groups?: {
     project?: string;
+    agent?: string;
     label: string;
     conversations: Conversation[];
     total: number;
@@ -49,8 +51,25 @@ export interface SidebarSourceState {
 interface SidebarPage {
   source?: string;
   project?: string;
+  agent?: string;
   total: number;
   loaded: number;
+}
+
+export type AgentSectionStatus =
+  "needs-answer" | "running" | "awaiting" | "active" | "read-only" | "unavailable";
+
+export interface AgentSectionMeta {
+  name: string;
+  displayName: string;
+  source?: string;
+  starred: boolean;
+  launchable: boolean;
+  status: AgentSectionStatus;
+  statusLabel: string;
+  attentionCount: number;
+  activeCount: number;
+  record?: Agent;
 }
 
 export interface ConversationSection {
@@ -58,6 +77,28 @@ export interface ConversationSection {
   label?: string;
   conversations: Conversation[];
   pages: SidebarPage[];
+  agent?: AgentSectionMeta;
+}
+
+export interface ConversationSectionsOptions {
+  agents?: Agent[];
+  filter?: ConversationFilter;
+  agentOrder?: string[];
+}
+
+export function reorderAgentKeys(
+  currentKeys: readonly string[],
+  draggedKey: string,
+  targetKey: string,
+  position: "before" | "after",
+): string[] {
+  if (draggedKey === targetKey) return [...currentKeys];
+  const without = currentKeys.filter((key) => key !== draggedKey);
+  const targetIndex = without.indexOf(targetKey);
+  if (targetIndex === -1) return [...currentKeys];
+  const insertAt = position === "before" ? targetIndex : targetIndex + 1;
+  without.splice(insertAt, 0, draggedKey);
+  return without;
 }
 
 /** Mirror the server over the open conversation, whose history is fetched separately. */
@@ -90,12 +131,43 @@ function sorted(conversations: Conversation[]): Conversation[] {
   );
 }
 
+function agentIsLaunchable(agent: Agent | undefined): boolean {
+  return Boolean(agent && agent.runnable !== false && agent.caps?.answerable !== false);
+}
+
+function agentStatus(
+  record: Agent | undefined,
+  conversations: Conversation[],
+  attentionCount: number,
+  launchable: boolean,
+): { status: AgentSectionStatus; statusLabel: string } {
+  if (attentionCount > 0) return { status: "needs-answer", statusLabel: "Needs answer" };
+  if (record?.running || conversations.some((conversation) => conversation.running))
+    return { status: "running", statusLabel: "Running" };
+  if (conversations.some((conversation) => conversation.awaiting))
+    return { status: "awaiting", statusLabel: "Awaiting" };
+  if (record?.caps?.answerable === false) return { status: "read-only", statusLabel: "Read only" };
+  if (!launchable) return { status: "unavailable", statusLabel: "Unavailable" };
+  return { status: "active", statusLabel: "" };
+}
+
+function agentSectionPriority(section: ConversationSection): number {
+  const status = section.agent?.status;
+  if (status === "needs-answer") return 0;
+  if (status === "running") return 1;
+  if (status === "awaiting") return 2;
+  if (section.conversations.length > 0) return 3;
+  if (section.agent?.starred) return 4;
+  return 5;
+}
+
 /** Project headings come from each source's index, including its own display names. */
 export function conversationSections(
   conversations: Conversation[],
   sources: SidebarSourceState[],
   group: ConversationGroup,
   query: string,
+  options: ConversationSectionsOptions = {},
 ): ConversationSection[] {
   const search = query.trim().toLocaleLowerCase();
   const projectFor = (conversation: Conversation) =>
@@ -113,6 +185,7 @@ export function conversationSections(
     [
       conversation.title,
       conversation.agent,
+      conversation.agentDisplayName ?? "",
       conversation.source ?? "This machine",
       projectLabel(conversation),
     ]
@@ -128,6 +201,129 @@ export function conversationSections(
 
   if (group === "flat") {
     return [{ key: "all", conversations: visible, pages }];
+  }
+  if (group === "agent") {
+    const agentGroupPages = new Map<string, SidebarPage>();
+    for (const source of sources) {
+      for (const serverGroup of source.groups ?? []) {
+        const agentName = serverGroup.agent;
+        if (!agentName) continue;
+        agentGroupPages.set(JSON.stringify([sourceKey(source.source), agentName]), {
+          source: source.source,
+          agent: agentName,
+          total: serverGroup.total,
+          loaded: serverGroup.loaded ?? serverGroup.conversations.length,
+        });
+      }
+    }
+    const entries = new Map<
+      string,
+      {
+        key: string;
+        name: string;
+        displayName: string;
+        source?: string;
+        starred: boolean;
+        record?: Agent;
+        conversations: Conversation[];
+      }
+    >();
+    const filter = options.filter ?? "all";
+    for (const agent of options.agents ?? []) {
+      if (filter === "starred" && !agent.starred) continue;
+      const key = JSON.stringify([sourceKey(agent.source), agent.name]);
+      entries.set(key, {
+        key,
+        name: agent.name,
+        displayName: agent.displayName ?? agent.name,
+        source: agent.source,
+        starred: Boolean(agent.starred),
+        record: agent,
+        conversations: [],
+      });
+    }
+    for (const conversation of visible) {
+      const key = JSON.stringify([sourceKey(conversation.source), conversation.agent]);
+      const existing = entries.get(key);
+      if (existing) {
+        existing.conversations.push(conversation);
+      } else {
+        entries.set(key, {
+          key,
+          name: conversation.agent,
+          displayName: conversation.agentDisplayName ?? conversation.agent,
+          source: conversation.source,
+          starred: Boolean(conversation.agentStarred),
+          conversations: [conversation],
+        });
+      }
+    }
+    const agentMatchesSearch = (entry: {
+      name: string;
+      displayName: string;
+      source?: string;
+      record?: Agent;
+    }) =>
+      !search ||
+      [entry.displayName, entry.name, entry.source ?? "This machine", entry.record?.project ?? ""]
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(search);
+
+    const sections: ConversationSection[] = [];
+    for (const entry of entries.values()) {
+      if (search && entry.conversations.length === 0 && !agentMatchesSearch(entry)) continue;
+      const ordered = sorted(entry.conversations);
+      const attentionCount = ordered.filter((conversation) => conversation.pendingQuestion).length;
+      const activeCount = ordered.filter(
+        (conversation) =>
+          !conversation.pendingQuestion && (conversation.running || conversation.awaiting),
+      ).length;
+      const launchable = agentIsLaunchable(entry.record);
+      const { status, statusLabel } = agentStatus(
+        entry.record,
+        ordered,
+        attentionCount,
+        launchable,
+      );
+      const agentPage = agentGroupPages.get(entry.key);
+      sections.push({
+        key: entry.key,
+        label: entry.displayName,
+        conversations: ordered,
+        pages: agentPage ? [agentPage] : [],
+        agent: {
+          name: entry.name,
+          displayName: entry.displayName,
+          source: entry.source,
+          starred: entry.starred,
+          launchable,
+          status,
+          statusLabel,
+          attentionCount,
+          activeCount,
+          record: entry.record,
+        },
+      });
+    }
+    const orderIndex = new Map<string, number>(
+      (options.agentOrder ?? []).map((key, index) => [key, index]),
+    );
+    return sections.sort((left, right) => {
+      const leftOrder = orderIndex.get(left.key);
+      const rightOrder = orderIndex.get(right.key);
+      if (leftOrder !== undefined && rightOrder !== undefined) return leftOrder - rightOrder;
+      if (leftOrder !== undefined) return -1;
+      if (rightOrder !== undefined) return 1;
+      const priorityDiff = agentSectionPriority(left) - agentSectionPriority(right);
+      if (priorityDiff !== 0) return priorityDiff;
+      const leftLatest = left.conversations[0]?.lastActivity ?? 0;
+      const rightLatest = right.conversations[0]?.lastActivity ?? 0;
+      if (leftLatest !== rightLatest) return rightLatest - leftLatest;
+      const nameDiff = (left.label ?? "").localeCompare(right.label ?? "");
+      if (nameDiff !== 0) return nameDiff;
+      return sourceKey(left.agent?.source).localeCompare(sourceKey(right.agent?.source));
+    });
   }
   if (group === "machine") {
     return sources

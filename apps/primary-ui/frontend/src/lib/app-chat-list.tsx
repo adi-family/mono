@@ -24,6 +24,8 @@ import {
   type ChatOverlays,
 } from "./app-chat-model";
 import {
+  agentLoadMoreSize,
+  agentPageSize,
   chatQueryKeys,
   indexPageSize,
   indexPollMs,
@@ -70,6 +72,7 @@ function useListState() {
   const client = useQueryClient();
   const [indexLimits, setIndexLimits] = useState<Record<string, number>>({});
   const [projectMore, setProjectMore] = useState<Record<string, Record<string, number>>>({});
+  const [agentMore, setAgentMore] = useState<Record<string, Record<string, number>>>({});
   const [overlays, setOverlays] = useState<ChatOverlays>({});
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [hiddenUndoStack, setHiddenUndoStack] = useState<HiddenChatUndo[]>([]);
@@ -82,22 +85,29 @@ function useListState() {
     queries: sourceList.map((source) => {
       const key = sourceKey(source);
       const limit = indexLimits[key] ?? indexPageSize;
+      // Agent starring is client-side (including personal overrides), so don't let the server drop
+      // chats belonging to locally starred agents.
+      const serverFilter = filter === "starred" ? "all" : filter;
+      const groupMoreForSource =
+        group === "project" ? projectMore[key] : group === "agent" ? agentMore[key] : undefined;
       const options: ConversationIndexOptions = {
-        filter,
+        filter: serverFilter,
         limit,
         ...(includeHidden ? { hidden: "include" as const } : {}),
         ...(group === "project"
           ? { group: "project" as const, groupLimit: projectPageSize, groupMore: projectMore[key] }
-          : {}),
+          : group === "agent"
+            ? { group: "agent" as const, groupLimit: agentPageSize, groupMore: agentMore[key] }
+            : {}),
       };
       return {
         queryKey: chatQueryKeys.index(
           source,
-          filter,
+          serverFilter,
           includeHidden,
           group,
           limit,
-          projectMore[key] ?? {},
+          groupMoreForSource ?? {},
         ),
         queryFn: ({ signal }: { signal: AbortSignal }) =>
           getConversationIndex(signal, source, options),
@@ -167,18 +177,25 @@ function useListState() {
     previousErrors.current = new Map(entries);
   }, [errorSignature]);
 
-  function loadMore(source?: string, project?: string) {
+  function loadMore(source?: string, groupKey?: string) {
     const key = sourceKey(source);
-    if (project === undefined) {
+    if (groupKey === undefined) {
       setIndexLimits((current) => ({
         ...current,
         [key]: (current[key] ?? indexPageSize) + indexPageSize,
       }));
       return;
     }
+    if (group === "agent") {
+      setAgentMore((current) => ({
+        ...current,
+        [key]: { ...current[key], [groupKey]: (current[key]?.[groupKey] ?? 0) + agentLoadMoreSize },
+      }));
+      return;
+    }
     setProjectMore((current) => ({
       ...current,
-      [key]: { ...current[key], [project]: (current[key]?.[project] ?? 0) + projectPageSize },
+      [key]: { ...current[key], [groupKey]: (current[key]?.[groupKey] ?? 0) + projectPageSize },
     }));
   }
 

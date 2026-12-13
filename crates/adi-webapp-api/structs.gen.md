@@ -4,11 +4,11 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-395 structs · 24 enums · 1 type alias across 14 files.
+395 structs · 25 enums · 1 type alias across 14 files.
 
 ## Index
 
-- [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `RunFilter`, `ProjectGrouping`, `Waiting`, `Awaiting`
+- [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `RunFilter`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
 - [`src/handlers/fleet.rs`](#srchandlersfleetrs) — `DroppedSources`, `DroppedSource`
 - [`src/handlers/guides.rs`](#srchandlersguidesrs) — `Guide`, `Shipped`
 - [`src/handlers/knowledge.rs`](#srchandlersknowledgers) — `EditNote`
@@ -64,12 +64,25 @@ pub enum RunFilter {
 }
 ```
 
+### enum `RunGroupKind`
+
+Which server-side band `?group=` asked for.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunGroupKind {
+    Project,
+    Agent,
+}
+```
+
 ### struct `ProjectGrouping`
 
-The rail's `?group=project` request: the project registry the headings are named from, and — when `group_limit` is sent — a page **per project** instead of one page across the whole index, so a project with only old sessions still shows its newest few rather than none at all.
+The rail's `?group=project` or `?group=agent` request: the project registry headings are named from, and — when `group_limit` is sent — a page **per group** instead of one page across the whole index, so a quiet project or agent still shows its newest few rather than none at all.
 
 ```rust
 pub struct ProjectGrouping<'a> {
+    pub kind: RunGroupKind,
     pub projects: &'a adi_projects::Projects,
     pub per_group: Option<usize>,
     pub more: BTreeMap<String, usize>,
@@ -3030,13 +3043,15 @@ pub struct AllAgentRuns {
 
 ### struct `RunGroup`
 
-One project's band of the sessions rail — see `AllAgentRuns::groups`. A session belongs to the project its agent is filed under, so a band is a list of agents rather than of runs.
+One band of the sessions rail — see `AllAgentRuns::groups`. Under `?group=project`, a band lists the agents filed under that project; under `?group=agent`, a band represents a single agent with its own pre-cut session total.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub label: String,
     pub agents: Vec<String>,
     #[serde(default)]

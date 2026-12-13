@@ -1502,19 +1502,27 @@ pub fn all_agent_runs(
             // population that was actually asked for, not the whole store.
             let total = runs.iter().map(|a| a.runs.len()).sum();
             let groups = match group {
-                Some(grouping) => {
-                    let names = project_names(grouping.projects);
-                    let (cut, groups) = project_groups(
-                        &agents,
-                        runs,
-                        &names,
-                        grouping.per_group,
-                        &grouping.more,
-                        limit,
-                    );
-                    runs = cut;
-                    groups
-                }
+                Some(grouping) => match grouping.kind {
+                    RunGroupKind::Project => {
+                        let names = project_names(grouping.projects);
+                        let (cut, groups) = project_groups(
+                            &agents,
+                            runs,
+                            &names,
+                            grouping.per_group,
+                            &grouping.more,
+                            limit,
+                        );
+                        runs = cut;
+                        groups
+                    }
+                    RunGroupKind::Agent => {
+                        let (cut, groups) =
+                            agent_groups(runs, grouping.per_group, &grouping.more, limit);
+                        runs = cut;
+                        groups
+                    }
+                },
                 None => {
                     if let Some(limit) = limit {
                         runs = newest(runs, limit);
@@ -1533,15 +1541,24 @@ pub fn all_agent_runs(
     }
 }
 
-/// The rail's `?group=project` request: the project registry the headings are named from, and —
-/// when `group_limit` is sent — a page **per project** instead of one page across the whole index,
-/// so a project with only old sessions still shows its newest few rather than none at all.
+/// Which server-side band `?group=` asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunGroupKind {
+    /// Group agents by their manifest's project (`?group=project`).
+    Project,
+    /// One band per agent with its own page and total (`?group=agent`).
+    Agent,
+}
+
+/// The rail's `?group=project` or `?group=agent` request: the project registry headings are named
+/// from, and — when `group_limit` is sent — a page **per group** instead of one page across the
+/// whole index, so a quiet project or agent still shows its newest few rather than none at all.
 ///
-/// `more` is each project's own Load more, `group_more=<key>:<n>,…`: how many sessions past
-/// `per_group` that project has asked for. The key is the project id, or [`NO_PROJECT_KEY`] for
-/// agents in no project — ids are a single path segment of letters, digits, `.`, `-` and `_`, so
-/// neither `:` nor `,` nor `~` can occur in one.
+/// `more` is each group's own Load more, `group_more=<key>:<n>,…`: how many sessions past
+/// `per_group` that group has asked for. Under `?group=project`, the key is the project id or
+/// [`NO_PROJECT_KEY`] for agents in no project; under `?group=agent`, the key is the agent name.
 pub struct ProjectGrouping<'a> {
+    pub kind: RunGroupKind,
     pub projects: &'a adi_projects::Projects,
     pub per_group: Option<usize>,
     pub more: BTreeMap<String, usize>,
@@ -1551,9 +1568,9 @@ pub struct ProjectGrouping<'a> {
 pub const NO_PROJECT_KEY: &str = "~";
 
 impl<'a> ProjectGrouping<'a> {
-    /// Parse the query: `None` unless `group=project`. A malformed `group_limit` or `group_more`
-    /// entry is dropped rather than refused, the same fail-open reading [`RunFilter::from_query`]
-    /// gives a stray value.
+    /// Parse the query: `None` unless `group=project` or `group=agent`. A malformed `group_limit`
+    /// or `group_more` entry is dropped rather than refused, the same fail-open reading
+    /// [`RunFilter::from_query`] gives a stray value.
     #[must_use]
     pub fn from_query(
         projects: &'a adi_projects::Projects,
@@ -1561,7 +1578,13 @@ impl<'a> ProjectGrouping<'a> {
         per_group: Option<&str>,
         more: Option<&str>,
     ) -> Option<Self> {
-        (group == Some("project")).then(|| Self {
+        let kind = match group {
+            Some("project") => RunGroupKind::Project,
+            Some("agent") => RunGroupKind::Agent,
+            _ => return None,
+        };
+        Some(Self {
+            kind,
             projects,
             per_group: per_group.and_then(|n| n.parse().ok()),
             more: more
@@ -1666,10 +1689,51 @@ fn project_groups(
             },
             total: totals.get(&project).copied().unwrap_or(0),
             project: project.map(str::to_string),
+            agent: None,
             agents,
         })
         .collect();
     groups.sort_by_cached_key(|g| (g.project.is_none(), g.label.to_lowercase()));
+    (runs, groups)
+}
+
+/// The `?group=agent` cut and bands: one band per agent, each paged independently with
+/// `per_group + more[agent]`, so an agent whose chats are older than a busier agent's still shows
+/// its newest page and knows its exact pre-cut `total` for native per-agent Load more.
+fn agent_groups(
+    runs: Vec<AgentRuns>,
+    per_group: Option<usize>,
+    more: &BTreeMap<String, usize>,
+    limit: Option<usize>,
+) -> (Vec<AgentRuns>, Vec<RunGroup>) {
+    let totals: std::collections::HashMap<String, usize> = runs
+        .iter()
+        .map(|ar| (ar.name.clone(), ar.runs.len()))
+        .collect();
+    let runs = match per_group {
+        Some(per_group) => runs
+            .into_iter()
+            .flat_map(|ar| {
+                let extra = more.get(&ar.name).copied().unwrap_or(0);
+                newest(vec![ar], per_group.saturating_add(extra))
+            })
+            .collect(),
+        None => match limit {
+            Some(limit) => newest(runs, limit),
+            None => runs,
+        },
+    };
+    let groups: Vec<RunGroup> = runs
+        .iter()
+        .filter(|ar| ar.interactive || !ar.runs.is_empty())
+        .map(|ar| RunGroup {
+            project: None,
+            agent: Some(ar.name.clone()),
+            label: ar.name.clone(),
+            agents: vec![ar.name.clone()],
+            total: totals.get(&ar.name).copied().unwrap_or(0),
+        })
+        .collect();
     (runs, groups)
 }
 
@@ -5333,10 +5397,59 @@ mod tests {
             Some("adi:10,~:20,junk,x:y"),
         )
         .expect("grouped");
+        assert_eq!(g.kind, RunGroupKind::Project);
         assert_eq!(g.per_group, Some(3));
         assert_eq!(
             g.more.into_iter().collect::<Vec<_>>(),
             [("adi".to_string(), 10), ("~".to_string(), 20)]
+        );
+
+        let a = ProjectGrouping::from_query(
+            &projects,
+            Some("agent"),
+            Some("5"),
+            Some("support:5,devops:10"),
+        )
+        .expect("agent grouped");
+        assert_eq!(a.kind, RunGroupKind::Agent);
+        assert_eq!(a.per_group, Some(5));
+        assert_eq!(
+            a.more.into_iter().collect::<Vec<_>>(),
+            [("devops".to_string(), 10), ("support".to_string(), 5)]
+        );
+    }
+
+    /// `?group=agent`: each agent gets its own newest page and pre-cut total, and `group_more`
+    /// widens only the named agent without affecting siblings.
+    #[test]
+    fn agent_groups_page_each_agent_independently() {
+        let runs = vec![
+            listing("busy", &[900, 800, 700, 600, 500, 400]),
+            listing("quiet", &[50, 40, 30, 20]),
+        ];
+
+        let (cut, groups) = agent_groups(runs.clone(), Some(2), &BTreeMap::new(), Some(2));
+        assert_eq!(
+            kept(&cut),
+            ["busy-900", "busy-800", "quiet-50", "quiet-40"],
+            "two newest per agent, even when quiet is older than busy",
+        );
+        let summary: Vec<(Option<&str>, &str, usize)> = groups
+            .iter()
+            .map(|g| (g.agent.as_deref(), g.label.as_str(), g.total))
+            .collect();
+        assert_eq!(
+            summary,
+            [(Some("busy"), "busy", 6), (Some("quiet"), "quiet", 4)]
+        );
+
+        let more: BTreeMap<String, usize> = [("quiet".to_string(), 2)].into_iter().collect();
+        let (cut, _) = agent_groups(runs, Some(2), &more, None);
+        assert_eq!(
+            cut.iter()
+                .map(|a| (a.name.as_str(), a.runs.len()))
+                .collect::<Vec<_>>(),
+            [("busy", 2), ("quiet", 4)]
         );
     }
 

@@ -81,12 +81,12 @@ function useSelectionState() {
         : storedSources,
     [enabled, storedSources, routeSource],
   );
-  const [filter, setFilter] = useState<ChatFilter>("me");
+  const [filter, setFilter] = useState<ChatFilter>("starred");
   // Like the filter it starts off on every visit: hidden chats are looked up, not lived with.
   const [includeHidden, setIncludeHidden] = useState(false);
   const [group, setGroup] = useLocalStorageState<ChatGroup>(
     groupPreferenceKey,
-    "machine",
+    "agent",
     groupStorageCodec,
   );
   const sourceList = useMemo(() => selectedSources(sources), [sources]);

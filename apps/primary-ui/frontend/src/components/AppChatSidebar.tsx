@@ -1,23 +1,52 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Eye, EyeOff, Filter, Plus, Search, Star } from "lucide-react";
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  Eye,
+  EyeOff,
+  Filter,
+  MessageCircle,
+  Plus,
+  Search,
+  Star,
+} from "lucide-react";
 
-import { Button, cn } from "@design-system/ui";
+import { Button, cn, useLocalStorageState } from "@design-system/ui";
 
 import { useChatSelection } from "../lib/app-chat-selection";
 import { useChatList } from "../lib/app-chat-list";
+import { agentLoadMoreSize, agentPageSize } from "../lib/app-chat-queries";
 import { useChatThread } from "../lib/app-chat-thread";
 import {
   conversationAge,
   conversationFilters,
   conversationGroups,
   conversationSections,
+  reorderAgentKeys,
+  type AgentSectionStatus,
 } from "../lib/app-chat-sidebar";
-import { sameConversation } from "../lib/app-chat-sources";
+import {
+  agentOrderPreferenceKey,
+  agentOrderStorageCodec,
+  sameConversation,
+  sourceName,
+} from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { setEventLogOpen } from "../lib/event-log";
 
+import { AgentContextMenu, type AgentContextTarget } from "./AgentContextMenu";
 import { ChatContextMenu, type ChatContextTarget } from "./ChatContextMenu";
+import { FindAgentDialog } from "./FindAgentDialog";
 import { NodeSelector } from "./NodeSelector";
 
 const menuItemClass =
@@ -166,27 +195,168 @@ function FilterMenu({
   );
 }
 
+function agentStatusDotClass(status: AgentSectionStatus): string {
+  switch (status) {
+    case "needs-answer":
+      return "bg-amber-500";
+    case "running":
+      return "bg-emerald-500 motion-safe:animate-pulse";
+    case "active":
+      return "bg-emerald-500";
+    case "awaiting":
+      return "bg-blue-500";
+    case "read-only":
+    case "unavailable":
+      return "bg-muted-foreground/50";
+  }
+}
+
 export function AppChatSidebar() {
-  const { active, sources, filter, includeHidden, group, openConversation, newConversation } =
-    useChatSelection();
+  const {
+    active,
+    agent: selectedAgent,
+    activeSource,
+    sources,
+    newChatAgents,
+    filter,
+    includeHidden,
+    group,
+    openConversation,
+    newConversation,
+    newConversationOn,
+  } = useChatSelection();
   const { conversations, isLoading, indexFailing, sourceStates, loadMore, hideChat } =
     useChatList();
   const { refresh } = useChatThread();
   const [contextTarget, setContextTarget] = useState<ChatContextTarget | null>(null);
+  const [agentContextTarget, setAgentContextTarget] = useState<AgentContextTarget | null>(null);
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [visibleCounts, setVisibleCounts] = useState<Record<string, number>>({});
+  const [agentOrder, setAgentOrder] = useLocalStorageState<string[]>(
+    agentOrderPreferenceKey,
+    [],
+    agentOrderStorageCodec,
+  );
+  const [agentDrag, setAgentDrag] = useState<{
+    key: string;
+    rect: { left: number; top: number; width: number; height: number };
+    dx: number;
+    dy: number;
+    previewOrder: string[];
+  } | null>(null);
+  const sectionRefs = useRef(new Map<string, HTMLElement>());
+  const suppressClickKeyRef = useRef<string | null>(null);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [findAgentOpen, setFindAgentOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
   const filterRef = useRef<HTMLButtonElement>(null);
+  const findAgentRef = useRef<HTMLButtonElement>(null);
   const navigationId = useId();
-  const sections = conversationSections(conversations, sourceStates, group, query);
+  const sections = conversationSections(conversations, sourceStates, group, query, {
+    agents: newChatAgents,
+    filter,
+    agentOrder: agentDrag ? agentDrag.previewOrder : agentOrder,
+  });
+  const draggedSection = agentDrag
+    ? sections.find((section) => section.key === agentDrag.key)
+    : undefined;
   const count = sections.reduce((total, section) => total + section.conversations.length, 0);
+  const hasVisibleContent = group === "agent" ? sections.length > 0 : count > 0;
   const sourceCount = Number(sources.local) + sources.nodes.length;
+
+  function beginAgentDrag(event: ReactPointerEvent<HTMLButtonElement>, sectionKey: string) {
+    if (event.button !== 0 || query.trim() || sections.length <= 1) return;
+    setFilterMenuOpen(false);
+    setContextTarget(null);
+    setAgentContextTarget(null);
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const startClientX = event.clientX;
+    const startClientY = event.clientY;
+    let moved = false;
+    let currentOrder = sections.map((section) => section.key);
+
+    const handleMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startClientX;
+      const dy = moveEvent.clientY - startClientY;
+      if (!moved && Math.hypot(dx, dy) < 6) return;
+      moved = true;
+
+      // Reorder live whenever the pointer crosses another agent section's vertical midpoint.
+      const pointerY = moveEvent.clientY;
+      for (const candidateKey of currentOrder) {
+        if (candidateKey === sectionKey) continue;
+        const element = sectionRefs.current.get(candidateKey);
+        if (!element) continue;
+        const rect = element.getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        const draggedIndex = currentOrder.indexOf(sectionKey);
+        const candidateIndex = currentOrder.indexOf(candidateKey);
+        if (draggedIndex < candidateIndex && pointerY > midY) {
+          currentOrder = reorderAgentKeys(currentOrder, sectionKey, candidateKey, "after");
+          break;
+        }
+        if (draggedIndex > candidateIndex && pointerY < midY) {
+          currentOrder = reorderAgentKeys(currentOrder, sectionKey, candidateKey, "before");
+          break;
+        }
+      }
+
+      setAgentDrag({
+        key: sectionKey,
+        rect: {
+          left: bounds.left,
+          top: bounds.top,
+          width: bounds.width,
+          height: bounds.height,
+        },
+        dx,
+        dy,
+        previewOrder: currentOrder,
+      });
+    };
+
+    const finish = (commit: boolean) => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleCancel);
+      setAgentDrag(null);
+      if (moved) {
+        suppressClickKeyRef.current = sectionKey;
+        window.setTimeout(() => {
+          if (suppressClickKeyRef.current === sectionKey) suppressClickKeyRef.current = null;
+        }, 0);
+        if (commit) {
+          const hiddenOrder = agentOrder.filter((key) => !currentOrder.includes(key));
+          setAgentOrder([...currentOrder, ...hiddenOrder]);
+        }
+      }
+    };
+
+    const handleUp = () => finish(true);
+    const handleCancel = () => finish(false);
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleCancel);
+  }
+  const serverUnloadedSources =
+    group === "agent" && !query.trim()
+      ? sourceStates.filter(
+          (source) =>
+            !source.groups?.some((entry) => entry.agent) &&
+            source.total > (source.loaded ?? source.conversations.length),
+        )
+      : [];
+  const serverRemaining = serverUnloadedSources.reduce(
+    (total, source) =>
+      total + Math.max(0, source.total - (source.loaded ?? source.conversations.length)),
+    0,
+  );
   const filterLabel = conversationFilters.find((option) => option.value === filter)?.label;
   const currentFilter = includeHidden ? `${filterLabel}, including hidden` : filterLabel;
   const closeFilterMenu = (restoreFocus = true) => {
@@ -253,52 +423,233 @@ export function AppChatSidebar() {
         >
           {sections.map((section) => {
             const sectionKey = `${group}:${filter}:${section.key}`;
-            const isCollapsed = !query.trim() && !!collapsed[sectionKey];
-            const visibleCount =
-              group === "machine" && !query.trim()
+            const agentMeta = section.agent;
+            const isSelectedAgent =
+              agentMeta !== undefined &&
+              (active
+                ? active.agent === agentMeta.name && active.source === agentMeta.source
+                : selectedAgent === agentMeta.name && activeSource === agentMeta.source);
+            const isComposingForAgent = agentMeta !== undefined && !active && isSelectedAgent;
+            const defaultCollapsed = agentMeta !== undefined;
+            const isCollapsed = !query.trim() && (collapsed[sectionKey] ?? defaultCollapsed);
+            const isNativeAgentPaged = agentMeta !== undefined && section.pages.length > 0;
+            const localLimit =
+              group === "machine"
                 ? (visibleCounts[sectionKey] ?? 5)
-                : section.conversations.length;
-            const hiddenCount = Math.max(0, section.conversations.length - visibleCount);
+                : group === "agent" && !isNativeAgentPaged
+                  ? (visibleCounts[sectionKey] ?? agentPageSize)
+                  : undefined;
+            const visibleConversations = (() => {
+              if (query.trim() || localLimit === undefined) return section.conversations;
+              if (group === "machine") return section.conversations.slice(0, localLimit);
+              let regularShown = 0;
+              return section.conversations.filter((conversation) => {
+                const held =
+                  conversation.pendingQuestion ||
+                  conversation.running ||
+                  conversation.awaiting ||
+                  conversation.starred ||
+                  sameConversation(conversation, active);
+                if (held) return true;
+                if (regularShown < localLimit) {
+                  regularShown += 1;
+                  return true;
+                }
+                return false;
+              });
+            })();
+            const hiddenCount = Math.max(
+              0,
+              section.conversations.length - visibleConversations.length,
+            );
             const remaining =
               hiddenCount +
               section.pages.reduce(
                 (total, page) => total + Math.max(0, page.total - page.loaded),
                 0,
               );
+            const isDragging = agentMeta !== undefined && agentDrag?.key === section.key;
+            const canDragAgent = agentMeta !== undefined && !query.trim() && sections.length > 1;
             return (
               <section
                 key={section.key}
+                ref={(node) => {
+                  if (node) sectionRefs.current.set(section.key, node);
+                  else sectionRefs.current.delete(section.key);
+                }}
                 data-slot="app-conversation-group"
-                className="mb-2 last:mb-0"
+                data-agent={agentMeta?.name}
+                data-source={agentMeta ? (agentMeta.source ?? "") : undefined}
+                className={cn(
+                  "relative transition-transform duration-150 ease-out",
+                  agentMeta ? "mb-2.5 last:mb-0" : "mb-2 last:mb-0",
+                )}
                 aria-label={section.label}
               >
-                {section.label && (
-                  <h3 className="mb-1">
-                    <button
-                      type="button"
-                      data-slot="app-conversation-group-toggle"
-                      aria-expanded={!isCollapsed}
-                      className="text-foreground/80 hover:bg-foreground/5 focus-visible:ring-ring flex w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-1.5 text-left text-[11px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-inset"
-                      onClick={() =>
-                        setCollapsed((current) => ({ ...current, [sectionKey]: !isCollapsed }))
-                      }
-                    >
-                      <ChevronDown
+                {section.label && agentMeta ? (
+                  <h3 className="mb-0.5">
+                    {isDragging ? (
+                      <div
+                        data-slot="app-agent-drop-slot"
                         aria-hidden="true"
-                        className={cn("size-3.5 shrink-0", isCollapsed && "-rotate-90")}
+                        style={{ height: agentDrag.rect.height }}
+                        className="border-ring/50 bg-muted/40 rounded-lg border-2 border-dashed transition-all duration-100"
                       />
-                      <span className="min-w-0 truncate" title={section.label}>
-                        {section.label}
-                      </span>
-                    </button>
+                    ) : (
+                      <button
+                        type="button"
+                        draggable={false}
+                        data-slot="app-conversation-group-toggle"
+                        aria-expanded={!isCollapsed}
+                        className={cn(
+                          "hover:bg-foreground/5 focus-visible:ring-ring flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset",
+                          canDragAgent && "cursor-grab select-none active:cursor-grabbing",
+                          isSelectedAgent && "bg-foreground/6",
+                        )}
+                        onPointerDown={(event) => {
+                          if (canDragAgent) beginAgentDrag(event, section.key);
+                        }}
+                        onClick={() => {
+                          if (suppressClickKeyRef.current === section.key) return;
+                          setCollapsed((current) => ({ ...current, [sectionKey]: !isCollapsed }));
+                        }}
+                        onContextMenu={(event) => {
+                          if (!agentMeta.record) return;
+                          event.preventDefault();
+                          setFilterMenuOpen(false);
+                          setContextTarget(null);
+                          setAgentContextTarget({
+                            agent: agentMeta.record,
+                            x: event.clientX,
+                            y: event.clientY,
+                            trigger: event.currentTarget,
+                          });
+                        }}
+                        onKeyDown={(event) => {
+                          if (
+                            agentMeta.record &&
+                            (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))
+                          ) {
+                            event.preventDefault();
+                            setFilterMenuOpen(false);
+                            setContextTarget(null);
+                            const bounds = event.currentTarget.getBoundingClientRect();
+                            setAgentContextTarget({
+                              agent: agentMeta.record,
+                              x: bounds.left,
+                              y: bounds.bottom,
+                              trigger: event.currentTarget,
+                            });
+                          }
+                        }}
+                      >
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={cn(
+                            "text-muted-foreground size-3.5 shrink-0 transition-transform",
+                            isCollapsed && "-rotate-90",
+                          )}
+                        />
+                        <span
+                          data-slot="app-agent-avatar"
+                          aria-hidden="true"
+                          className="border-border/70 bg-foreground/8 flex size-7 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400"
+                        >
+                          <Bot className="size-4" />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className="text-foreground min-w-0 flex-1 truncate text-[13px] font-semibold leading-5"
+                              title={agentMeta.displayName}
+                            >
+                              {agentMeta.displayName}
+                            </span>
+                            {(agentMeta.attentionCount > 0 || agentMeta.activeCount > 0) && (
+                              <span className="flex shrink-0 items-center gap-1">
+                                {agentMeta.attentionCount > 0 && (
+                                  <span
+                                    data-slot="app-agent-attention-badge"
+                                    className="flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-orange-500 px-1 text-[10px] font-semibold text-white"
+                                    title={`${agentMeta.attentionCount} needing answer`}
+                                    aria-label={`${agentMeta.attentionCount} needing answer`}
+                                  >
+                                    {agentMeta.attentionCount}
+                                  </span>
+                                )}
+                                {agentMeta.activeCount > 0 && (
+                                  <span
+                                    data-slot="app-agent-active-badge"
+                                    className="flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-blue-500 px-1 text-[10px] font-semibold text-white"
+                                    title={`${agentMeta.activeCount} running or waiting`}
+                                    aria-label={`${agentMeta.activeCount} running or waiting`}
+                                  >
+                                    {agentMeta.activeCount}
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </span>
+                          {(agentMeta.statusLabel || sourceCount > 1) && (
+                            <span
+                              data-slot="app-agent-status"
+                              className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4"
+                            >
+                              {agentMeta.statusLabel && (
+                                <span
+                                  aria-hidden="true"
+                                  className={cn(
+                                    "size-2 shrink-0 rounded-full",
+                                    agentStatusDotClass(agentMeta.status),
+                                  )}
+                                />
+                              )}
+                              <span className="truncate">
+                                {agentMeta.statusLabel}
+                                {sourceCount > 1 &&
+                                  (agentMeta.statusLabel
+                                    ? ` · ${sourceName(agentMeta.source)}`
+                                    : sourceName(agentMeta.source))}
+                              </span>
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    )}
                   </h3>
+                ) : (
+                  section.label && (
+                    <h3 className="mb-1">
+                      <button
+                        type="button"
+                        data-slot="app-conversation-group-toggle"
+                        aria-expanded={!isCollapsed}
+                        className="text-foreground/80 hover:bg-foreground/5 focus-visible:ring-ring flex w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-1.5 text-left text-[11px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-inset"
+                        onClick={() =>
+                          setCollapsed((current) => ({ ...current, [sectionKey]: !isCollapsed }))
+                        }
+                      >
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={cn("size-3.5 shrink-0", isCollapsed && "-rotate-90")}
+                        />
+                        <span className="min-w-0 truncate" title={section.label}>
+                          {section.label}
+                        </span>
+                      </button>
+                    </h3>
+                  )
                 )}
                 <div
-                  hidden={isCollapsed}
-                  className={cn(section.label && "border-border/60 ml-2 border-l pl-2")}
+                  hidden={isCollapsed || isDragging}
+                  className={cn(
+                    agentMeta
+                      ? "border-border/60 mt-1 ml-3.5 border-l pl-2.5"
+                      : section.label && "border-border/60 ml-2 border-l pl-2",
+                  )}
                 >
                   <ul className="space-y-0.5">
-                    {section.conversations.slice(0, visibleCount).map((conversation) => {
+                    {visibleConversations.map((conversation) => {
                       const isActive = sameConversation(conversation, active);
                       const age = conversationAge(conversation.lastActivity, now);
                       const status = conversation.pendingQuestion
@@ -314,6 +665,7 @@ export function AppChatSidebar() {
                             onContextMenu={(event) => {
                               event.preventDefault();
                               setFilterMenuOpen(false);
+                              setAgentContextTarget(null);
                               setContextTarget({
                                 conversation,
                                 x: event.clientX,
@@ -328,6 +680,7 @@ export function AppChatSidebar() {
                               ) {
                                 event.preventDefault();
                                 setFilterMenuOpen(false);
+                                setAgentContextTarget(null);
                                 const bounds = event.currentTarget.getBoundingClientRect();
                                 setContextTarget({
                                   conversation,
@@ -373,59 +726,113 @@ export function AppChatSidebar() {
                               if (event.button !== 1) return;
                               event.preventDefault();
                               setContextTarget(null);
+                              setAgentContextTarget(null);
                               setFilterMenuOpen(false);
                               void hideChat(conversation);
                             }}
                           >
-                            <span className="flex min-w-0 items-center gap-2">
-                              <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
-                                {conversation.title}
-                              </span>
-                              {conversation.hidden && (
-                                <EyeOff aria-label="Hidden chat" className="size-3 shrink-0" />
-                              )}
-                              {conversation.starred && (
-                                <Star
-                                  aria-label="Starred chat"
-                                  className="size-3 shrink-0 fill-current"
-                                />
-                              )}
-                              {status && (
-                                <span
-                                  className={cn(
-                                    "size-1.5 shrink-0 rounded-full",
-                                    conversation.pendingQuestion
-                                      ? "bg-amber-600 dark:bg-amber-400"
-                                      : conversation.running
-                                        ? "bg-blue-600 dark:bg-blue-400"
-                                        : "bg-foreground/50",
-                                  )}
+                            {agentMeta ? (
+                              <span className="flex min-w-0 items-center gap-2">
+                                <MessageCircle
                                   aria-hidden="true"
+                                  className="size-3.5 shrink-0 opacity-75"
                                 />
-                              )}
-                            </span>
-                            <span className="text-muted-foreground flex min-w-0 items-center gap-2 text-[11px] leading-4">
-                              <span className="min-w-0 flex-1 truncate">
-                                {conversation.agentDisplayName ?? conversation.agent}
-                                {sourceCount > 1 && group !== "machine" && (
-                                  <span data-slot="app-conversation-machine">
-                                    {" "}
-                                    · {conversation.source ?? "This machine"}
+                                <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
+                                  {conversation.title}
+                                </span>
+                                {conversation.hidden && (
+                                  <EyeOff aria-label="Hidden chat" className="size-3 shrink-0" />
+                                )}
+                                {conversation.starred && (
+                                  <Star
+                                    aria-label="Starred chat"
+                                    className="size-3 shrink-0 fill-current"
+                                  />
+                                )}
+                                {conversation.pendingQuestion ? (
+                                  <span
+                                    aria-hidden="true"
+                                    className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-blue-500 text-[10px] font-semibold text-white"
+                                  >
+                                    1
                                   </span>
+                                ) : status ? (
+                                  <span
+                                    className={cn(
+                                      "size-1.5 shrink-0 rounded-full",
+                                      conversation.running
+                                        ? "bg-blue-600 motion-safe:animate-pulse dark:bg-blue-400"
+                                        : "bg-foreground/50",
+                                    )}
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  age && (
+                                    <time
+                                      data-slot="app-conversation-time"
+                                      className="text-muted-foreground shrink-0 text-[10px] transition-opacity group-hover:opacity-0 group-focus-within:opacity-0"
+                                      dateTime={new Date(conversation.lastActivity).toISOString()}
+                                      title={`Last activity: ${new Date(conversation.lastActivity).toLocaleString()}`}
+                                      aria-label={`Last activity: ${age}`}
+                                    >
+                                      {age}
+                                    </time>
+                                  )
                                 )}
                               </span>
-                              {age && (
-                                <time
-                                  data-slot="app-conversation-time"
-                                  className="shrink-0"
-                                  dateTime={new Date(conversation.lastActivity).toISOString()}
-                                  title={`Last activity: ${new Date(conversation.lastActivity).toLocaleString()}`}
-                                  aria-label={`Last activity: ${age}`}
-                                >
-                                  {age}
-                                </time>
-                              )}
-                            </span>
+                            ) : (
+                              <>
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
+                                    {conversation.title}
+                                  </span>
+                                  {conversation.hidden && (
+                                    <EyeOff aria-label="Hidden chat" className="size-3 shrink-0" />
+                                  )}
+                                  {conversation.starred && (
+                                    <Star
+                                      aria-label="Starred chat"
+                                      className="size-3 shrink-0 fill-current"
+                                    />
+                                  )}
+                                  {status && (
+                                    <span
+                                      className={cn(
+                                        "size-1.5 shrink-0 rounded-full",
+                                        conversation.pendingQuestion
+                                          ? "bg-amber-600 dark:bg-amber-400"
+                                          : conversation.running
+                                            ? "bg-blue-600 dark:bg-blue-400"
+                                            : "bg-foreground/50",
+                                      )}
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                </span>
+                                <span className="text-muted-foreground flex min-w-0 items-center gap-2 text-[11px] leading-4">
+                                  <span className="min-w-0 flex-1 truncate">
+                                    {conversation.agentDisplayName ?? conversation.agent}
+                                    {sourceCount > 1 && group !== "machine" && (
+                                      <span data-slot="app-conversation-machine">
+                                        {" "}
+                                        · {conversation.source ?? "This machine"}
+                                      </span>
+                                    )}
+                                  </span>
+                                  {age && (
+                                    <time
+                                      data-slot="app-conversation-time"
+                                      className="shrink-0"
+                                      dateTime={new Date(conversation.lastActivity).toISOString()}
+                                      title={`Last activity: ${new Date(conversation.lastActivity).toLocaleString()}`}
+                                      aria-label={`Last activity: ${age}`}
+                                    >
+                                      {age}
+                                    </time>
+                                  )}
+                                </span>
+                              </>
+                            )}
                             {status && <span className="sr-only">{status}</span>}
                           </a>
                           <button
@@ -444,6 +851,7 @@ export function AppChatSidebar() {
                             onClick={(event) => {
                               event.stopPropagation();
                               setContextTarget(null);
+                              setAgentContextTarget(null);
                               setFilterMenuOpen(false);
                               void hideChat(conversation, !conversation.hidden);
                             }}
@@ -464,25 +872,57 @@ export function AppChatSidebar() {
                       className="text-muted-foreground focus-visible:ring-ring hover:text-foreground mt-1 rounded px-2 py-1.5 text-left text-[11px] outline-none focus-visible:ring-2"
                       data-slot="app-conversation-group-more"
                       onClick={() => {
-                        if (group === "machine")
+                        if (localLimit !== undefined && hiddenCount > 0)
                           setVisibleCounts((current) => ({
                             ...current,
-                            [sectionKey]: visibleCount + 5,
+                            [sectionKey]: localLimit + (group === "agent" ? agentLoadMoreSize : 5),
                           }));
                         if (hiddenCount === 0)
                           section.pages.forEach((page) => {
-                            if (page.total > page.loaded) loadMore(page.source, page.project);
+                            if (page.total > page.loaded)
+                              loadMore(page.source, page.agent ?? page.project);
                           });
                       }}
                     >
                       Load more · {remaining} older
                     </button>
                   )}
+                  {agentMeta?.launchable && (
+                    <button
+                      type="button"
+                      data-slot="app-agent-new-chat"
+                      data-agent={agentMeta.name}
+                      data-source={agentMeta.source ?? ""}
+                      aria-current={isComposingForAgent ? "page" : undefined}
+                      className={cn(
+                        "focus-visible:ring-ring mt-0.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset",
+                        isComposingForAgent
+                          ? "bg-foreground/8 text-foreground"
+                          : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                      )}
+                      onClick={() => newConversationOn(agentMeta.source, agentMeta.name)}
+                    >
+                      <Plus aria-hidden="true" className="size-3.5 shrink-0" />
+                      <span>New Chat</span>
+                    </button>
+                  )}
                 </div>
               </section>
             );
           })}
-          {count === 0 && (
+          {serverRemaining > 0 && (
+            <button
+              type="button"
+              data-slot="app-conversation-server-more"
+              className="text-muted-foreground focus-visible:ring-ring hover:text-foreground mt-1 w-full rounded px-2 py-1.5 text-left text-[11px] outline-none focus-visible:ring-2"
+              onClick={() => {
+                serverUnloadedSources.forEach((source) => loadMore(source.source));
+              }}
+            >
+              Load older chats · {serverRemaining} more
+            </button>
+          )}
+          {!hasVisibleContent && (
             <p
               className="text-muted-foreground px-2 py-3 text-xs leading-relaxed"
               role={isLoading ? "status" : undefined}
@@ -493,9 +933,11 @@ export function AppChatSidebar() {
                   ? "No conversations match your search."
                   : indexFailing
                     ? "Conversations are unavailable."
-                    : filter === "all"
-                      ? "No conversations yet. Start a new chat."
-                      : "No sessions match this filter."}
+                    : filter === "starred" && group === "agent"
+                      ? "No starred agents yet."
+                      : filter === "all"
+                        ? "No conversations yet. Start a new chat."
+                        : "No sessions match this filter."}
               {!isLoading && !query.trim() && indexFailing && (
                 <span className="mt-1 flex flex-wrap gap-x-3">
                   <button
@@ -527,6 +969,23 @@ export function AppChatSidebar() {
             </p>
           )}
         </nav>
+        <div className="border-border/60 mt-2 shrink-0 border-t pt-2">
+          <button
+            ref={findAgentRef}
+            type="button"
+            data-slot="app-find-agent"
+            className="text-muted-foreground hover:bg-foreground/5 hover:text-foreground focus-visible:ring-ring flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset"
+            onClick={() => {
+              setFilterMenuOpen(false);
+              setContextTarget(null);
+              setAgentContextTarget(null);
+              setFindAgentOpen(true);
+            }}
+          >
+            <Search aria-hidden="true" className="size-3.5 shrink-0" />
+            <span>Find agent</span>
+          </button>
+        </div>
       </div>
       {contextTarget && (
         <ChatContextMenu
@@ -535,7 +994,87 @@ export function AppChatSidebar() {
           onClose={() => setContextTarget(null)}
         />
       )}
+      {agentContextTarget && (
+        <AgentContextMenu
+          key={JSON.stringify([
+            agentContextTarget.agent.source ?? "",
+            agentContextTarget.agent.name,
+          ])}
+          target={agentContextTarget}
+          onClose={() => setAgentContextTarget(null)}
+        />
+      )}
       {filterMenuOpen && <FilterMenu anchor={filterRef} onClose={closeFilterMenu} />}
+      {findAgentOpen && (
+        <FindAgentDialog anchor={findAgentRef} onClose={() => setFindAgentOpen(false)} />
+      )}
+      {agentDrag &&
+        draggedSection?.agent &&
+        createPortal(
+          <div
+            aria-hidden="true"
+            data-slot="app-agent-drag-preview"
+            style={{
+              left: 0,
+              top: 0,
+              width: agentDrag.rect.width,
+              transform: `translate3d(${agentDrag.rect.left + agentDrag.dx}px, ${agentDrag.rect.top + agentDrag.dy}px, 0) scale(1.02)`,
+            }}
+            className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-grabbing items-center gap-2 rounded-lg border px-2 py-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
+          >
+            <ChevronDown
+              className={cn(
+                "text-muted-foreground size-3.5 shrink-0",
+                (collapsed[`${group}:${filter}:${draggedSection.key}`] ?? true) && "-rotate-90",
+              )}
+            />
+            <span className="border-border/70 bg-foreground/8 flex size-7 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400">
+              <Bot className="size-4" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="text-foreground min-w-0 flex-1 truncate text-[13px] font-semibold leading-5">
+                  {draggedSection.agent.displayName}
+                </span>
+                {(draggedSection.agent.attentionCount > 0 ||
+                  draggedSection.agent.activeCount > 0) && (
+                  <span className="flex shrink-0 items-center gap-1">
+                    {draggedSection.agent.attentionCount > 0 && (
+                      <span className="flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-orange-500 px-1 text-[10px] font-semibold text-white">
+                        {draggedSection.agent.attentionCount}
+                      </span>
+                    )}
+                    {draggedSection.agent.activeCount > 0 && (
+                      <span className="flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-blue-500 px-1 text-[10px] font-semibold text-white">
+                        {draggedSection.agent.activeCount}
+                      </span>
+                    )}
+                  </span>
+                )}
+              </span>
+              {(draggedSection.agent.statusLabel || sourceCount > 1) && (
+                <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
+                  {draggedSection.agent.statusLabel && (
+                    <span
+                      className={cn(
+                        "size-2 shrink-0 rounded-full",
+                        agentStatusDotClass(draggedSection.agent.status),
+                      )}
+                    />
+                  )}
+                  <span className="truncate">
+                    {draggedSection.agent.statusLabel}
+                    {sourceCount > 1 &&
+                      (draggedSection.agent.statusLabel
+                        ? ` · ${sourceName(draggedSection.agent.source)}`
+                        : sourceName(draggedSection.agent.source))}
+                  </span>
+                </span>
+              )}
+            </span>
+          </div>,
+          document.body,
+        )}
     </aside>
   );
 }

@@ -3450,31 +3450,37 @@ pub struct AllAgentRuns {
     /// parameter never touches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asking_user: Option<String>,
-    /// The sessions rail's project grouping, worked out here rather than by the client:
+    /// The sessions rail's server-side grouping, worked out here rather than by the client:
     /// `?group=project` answers with one entry per project that still holds a session after every
     /// narrowing and the cut, in the order the rail draws them — projects by display name, then
-    /// agents in no project last. `&group_limit=N` makes that cut N sessions per project rather
-    /// than `?limit=` across the index, and `&group_more=<project>:<n>,…` widens single projects
-    /// (`~` naming agents in no project). Empty, and omitted from the wire, when the request did
-    /// not ask; an older server that has never heard of `?group=` answers empty too, which the
-    /// client reads as "this source could not say".
+    /// agents in no project last. `?group=agent` answers with one entry per agent that still holds
+    /// a session, paged per agent. `&group_limit=N` makes that cut N sessions per group rather
+    /// than `?limit=` across the index, and `&group_more=<key>:<n>,…` widens single groups
+    /// (`<project>` or `~` for projects; `<agent>` for agents). Empty, and omitted from the wire,
+    /// when the request did not ask; an older server that has never heard of `?group=` answers
+    /// empty too, which the client reads as "this source could not say".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<RunGroup>,
 }
 
-/// One project's band of the sessions rail — see [`AllAgentRuns::groups`]. A session belongs to the
-/// project its agent is filed under, so a band is a list of agents rather than of runs.
+/// One band of the sessions rail — see [`AllAgentRuns::groups`]. Under `?group=project`, a band
+/// lists the agents filed under that project; under `?group=agent`, a band represents a single
+/// agent with its own pre-cut session total.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunGroup {
-    /// The project id, or `None` for agents filed under no project.
+    /// The project id for `?group=project`, or `None` for agents filed under no project (and for
+    /// `?group=agent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The agent name for `?group=agent`, or `None` for `?group=project`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// What the band's heading says: the project's display name, its id for one that is no longer
-    /// registered, or "No project".
+    /// registered, "No project", or the agent's name under `?group=agent`.
     pub label: String,
     /// The agents whose sessions sit under this heading, each named once.
     pub agents: Vec<String>,
-    /// How many sessions the project holds after the `?hidden=`/`?filter=` narrowings but before
+    /// How many sessions the group holds after the `?hidden=`/`?filter=` narrowings but before
     /// any cut — what tells a client this heading has more behind its own Load more.
     #[serde(default)]
     pub total: usize,

@@ -12,10 +12,11 @@ export interface ChatSources {
   nodes: string[];
 }
 export type ChatFilter = "all" | "starred" | "mine" | "me";
-export type ChatGroup = "flat" | "machine" | "project";
+export type ChatGroup = "agent" | "flat" | "machine" | "project";
 export const localSource = "";
 export const sourcesPreferenceKey = "adi-session-sources";
 export const groupPreferenceKey = "adi-session-group";
+export const agentOrderPreferenceKey = "adi-agent-order";
 export const defaultSources: ChatSources = { local: true, nodes: [] };
 const validNode = (value: unknown): value is string =>
   typeof value === "string" && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
@@ -42,7 +43,7 @@ export const groupStorageCodec: LocalStorageCodec<ChatGroup> = {
   ...jsonStorageCodec,
   parse: (stored) => {
     const value = jsonStorageCodec.parse(stored);
-    return value === "project" || value === "flat"
+    return value === "agent" || value === "machine" || value === "project" || value === "flat"
       ? value
       : value === "activity"
         ? "flat"
@@ -50,11 +51,20 @@ export const groupStorageCodec: LocalStorageCodec<ChatGroup> = {
   },
 };
 
+export const agentOrderStorageCodec: LocalStorageCodec<string[]> = {
+  ...jsonStorageCodec,
+  parse: (stored) => {
+    const value = jsonStorageCodec.parse(stored);
+    if (!Array.isArray(value)) return undefined;
+    return [...new Set(value.filter((item): item is string => typeof item === "string"))];
+  },
+};
+
 export function readSources(): ChatSources {
   return readLocalStorage(sourcesPreferenceKey, defaultSources, sourcesStorageCodec);
 }
 export function readGroup(): ChatGroup {
-  return readLocalStorage(groupPreferenceKey, "machine", groupStorageCodec);
+  return readLocalStorage(groupPreferenceKey, "agent", groupStorageCodec);
 }
 export function savePreference(key: string, value: unknown) {
   writeLocalStorage(key, value);
