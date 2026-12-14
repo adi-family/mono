@@ -147,7 +147,12 @@ binaries/<name>.toml      # a downloadable custom binary (per-platform URLs + SH
 Each file is written in exactly the shape the store already reads elsewhere — an
 `agents/<name>.toml` is the same `AgentManifest` shape you'd hand-write for [[Agents|an agent]],
 a `services/<name>.yaml` the same `ServiceSpec` shape as [[Hive]]. There's no bundle-specific
-schema to learn beyond the directory layout itself. One rule applies to every element: **no Rust
+schema to learn beyond the directory layout itself. To keep code and long prompts out of TOML
+strings, bundle manifests also accept relative file references resolved inside the repository at
+install/update time: `triggers/<name>.toml` accepts `code_file = "<path>"` (instead of inline
+`code`, inferring `runtime` from `.ts`/`.sh` when omitted), and `agents/<name>.toml` accepts
+`system_prompt_file = "<path>"` (top-level or under `[arguments]`, instead of inline
+`arguments.system_prompt`). One rule applies to every element: **no Rust
 source and no compiled binary checked into git** — a `Cargo.toml`, a `.rs` file, or an
 ELF/Mach-O/PE binary committed under a kind directory refuses the install outright. To ship a
 custom binary, publish a declarative `binaries/<name>.toml` listing per-platform `https://`

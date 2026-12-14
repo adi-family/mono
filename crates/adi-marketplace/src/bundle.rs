@@ -2127,6 +2127,147 @@ fn strip_stamps_note(where_: &str, had_stamps: bool) -> Option<String> {
 
 // MARK: per-kind landing
 
+#[derive(Deserialize, Default)]
+struct AgentFileRefs {
+    #[serde(default)]
+    system_prompt_file: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct TriggerFileRefs {
+    #[serde(default)]
+    code_file: Option<String>,
+}
+
+/// Read an external file referenced by a bundle manifest (for example, a trigger's `code_file` or
+/// an agent's `system_prompt_file`). `rel_ref` is resolved relative to the directory holding
+/// `manifest_rel`, and must stay inside `root` after canonicalization so neither `..` traversal
+/// nor symlinks can escape the bundle repository.
+fn resolve_bundle_file(
+    root: &Path,
+    manifest_rel: &Path,
+    field: &str,
+    rel_ref: &str,
+    label: &str,
+) -> std::result::Result<String, String> {
+    let trimmed = rel_ref.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}: `{field}` cannot be empty"));
+    }
+    let ref_path = Path::new(trimmed);
+    if ref_path.is_absolute() {
+        return Err(format!(
+            "{label}: `{field}` ({trimmed:?}) must be a relative path inside the bundle"
+        ));
+    }
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("{label}: failed to resolve bundle root: {e}"))?;
+    let base_dir = root.join(manifest_rel);
+    let base_dir = base_dir.parent().unwrap_or(root);
+    let candidate = base_dir.join(ref_path);
+    let canon_target = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("{label}: `{field}` ({trimmed:?}) could not be read: {e}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "{label}: `{field}` ({trimmed:?}) escapes the bundle repository"
+        ));
+    }
+    if !canon_target.is_file() {
+        return Err(format!(
+            "{label}: `{field}` ({trimmed:?}) is not a regular file"
+        ));
+    }
+    std::fs::read_to_string(&canon_target)
+        .map_err(|e| format!("{label}: `{field}` ({trimmed:?}) could not be read: {e}"))
+}
+
+fn load_bundle_agent(
+    root: &Path,
+    el: &LayoutElement,
+    label: &str,
+) -> std::result::Result<adi_agents::StoredAgentManifest, String> {
+    let text = std::fs::read_to_string(root.join(&el.path)).map_err(|e| e.to_string())?;
+    let refs: AgentFileRefs = toml::from_str(&text).map_err(|e| format!("{label}: {e}"))?;
+    let mut manifest: adi_agents::StoredAgentManifest =
+        toml::from_str(&text).map_err(|e| format!("{label}: {e}"))?;
+
+    let arg_file = match manifest.arguments.remove("system_prompt_file") {
+        Some(serde_json::Value::String(path)) => Some(path),
+        Some(_) => {
+            return Err(format!(
+                "{label}: `[arguments].system_prompt_file` must be a string"
+            ));
+        }
+        None => None,
+    };
+
+    let prompt_file = match (refs.system_prompt_file, arg_file) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{label}: cannot set `system_prompt_file` both at top level and under `[arguments]`"
+            ));
+        }
+        (Some(path), None) | (None, Some(path)) => Some(path),
+        (None, None) => None,
+    };
+
+    if let Some(file_ref) = prompt_file {
+        let has_inline = manifest
+            .arguments
+            .get("system_prompt")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_inline {
+            return Err(format!(
+                "{label}: cannot set both `system_prompt` and `system_prompt_file`"
+            ));
+        }
+        let prompt = resolve_bundle_file(root, &el.path, "system_prompt_file", &file_ref, label)?;
+        manifest.arguments.insert(
+            "system_prompt".to_string(),
+            serde_json::Value::String(prompt),
+        );
+    }
+
+    Ok(manifest)
+}
+
+fn load_bundle_trigger(
+    root: &Path,
+    el: &LayoutElement,
+    label: &str,
+) -> std::result::Result<adi_triggers::TriggerManifest, String> {
+    let text = std::fs::read_to_string(root.join(&el.path)).map_err(|e| e.to_string())?;
+    let refs: TriggerFileRefs = toml::from_str(&text).map_err(|e| format!("{label}: {e}"))?;
+    let mut manifest: adi_triggers::TriggerManifest =
+        toml::from_str(&text).map_err(|e| format!("{label}: {e}"))?;
+
+    if let Some(file_ref) = refs.code_file {
+        if !manifest.code.trim().is_empty() {
+            return Err(format!("{label}: cannot set both `code` and `code_file`"));
+        }
+        let code = resolve_bundle_file(root, &el.path, "code_file", &file_ref, label)?;
+        manifest.code = code;
+        if manifest.runtime.trim().is_empty() {
+            let ext = Path::new(file_ref.trim())
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some("ts" | "mts" | "cts") => {
+                    manifest.runtime = adi_triggers::RUNTIME_TS.to_string();
+                }
+                Some("sh" | "bash") => {
+                    manifest.runtime = adi_triggers::RUNTIME_SH.to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(manifest)
+}
+
 fn land_agent(
     agents: &adi_agents::Agents,
     root: &Path,
@@ -2137,18 +2278,12 @@ fn land_agent(
     renames: &Renames,
 ) -> Landed {
     let name = el.name.clone().unwrap_or_default();
-    let text = match std::fs::read_to_string(root.join(&el.path)) {
-        Ok(t) => t,
-        Err(e) => return Landed::Failed(e.to_string()),
-    };
-    let mut manifest: adi_agents::StoredAgentManifest = match toml::from_str(&text) {
+    let label = format!("agents/{name}.toml");
+    let mut manifest = match load_bundle_agent(root, el, &label) {
         Ok(m) => m,
-        Err(e) => return Landed::Failed(format!("agents/{name}.toml: {e}")),
+        Err(e) => return Landed::Failed(e),
     };
-    let note = strip_stamps_note(
-        &format!("agents/{name}.toml"),
-        manifest.created_at != 0 || manifest.updated_at != 0,
-    );
+    let note = strip_stamps_note(&label, manifest.created_at != 0 || manifest.updated_at != 0);
     manifest.created_at = 0;
     manifest.updated_at = 0;
     // The publisher's own `created_by`, if the bundle carried one, names *their* creator — not
@@ -2199,13 +2334,10 @@ fn reland_agent(
     if live_fp != ledger_el.fingerprint && !forced {
         return Relanded::Skipped(drift_note());
     }
-    let text = match std::fs::read_to_string(root.join(&layout_el.path)) {
-        Ok(t) => t,
-        Err(e) => return Relanded::Failed(e.to_string()),
-    };
-    let mut manifest: adi_agents::StoredAgentManifest = match toml::from_str(&text) {
+    let label = format!("agents/{}.toml", ledger_el.name);
+    let mut manifest = match load_bundle_agent(root, layout_el, &label) {
         Ok(m) => m,
-        Err(e) => return Relanded::Failed(format!("agents/{}.toml: {e}", ledger_el.name)),
+        Err(e) => return Relanded::Failed(e),
     };
     manifest.created_at = 0;
     manifest.updated_at = 0;
@@ -2233,18 +2365,12 @@ fn land_trigger(
     project: Option<&str>,
 ) -> Landed {
     let name = el.name.clone().unwrap_or_default();
-    let text = match std::fs::read_to_string(root.join(&el.path)) {
-        Ok(t) => t,
-        Err(e) => return Landed::Failed(e.to_string()),
-    };
-    let mut manifest: adi_triggers::TriggerManifest = match toml::from_str(&text) {
+    let label = format!("triggers/{name}.toml");
+    let mut manifest = match load_bundle_trigger(root, el, &label) {
         Ok(m) => m,
-        Err(e) => return Landed::Failed(format!("triggers/{name}.toml: {e}")),
+        Err(e) => return Landed::Failed(e),
     };
-    let mut note = strip_stamps_note(
-        &format!("triggers/{name}.toml"),
-        manifest.created_at != 0 || manifest.updated_at != 0,
-    );
+    let mut note = strip_stamps_note(&label, manifest.created_at != 0 || manifest.updated_at != 0);
     manifest.created_at = 0;
     manifest.updated_at = 0;
     manifest.project = project.map(str::to_string);
@@ -2295,13 +2421,10 @@ fn reland_trigger(
     if live_fp != ledger_el.fingerprint && !forced {
         return Relanded::Skipped(drift_note());
     }
-    let text = match std::fs::read_to_string(root.join(&layout_el.path)) {
-        Ok(t) => t,
-        Err(e) => return Relanded::Failed(e.to_string()),
-    };
-    let mut manifest: adi_triggers::TriggerManifest = match toml::from_str(&text) {
+    let label = format!("triggers/{}.toml", ledger_el.name);
+    let mut manifest = match load_bundle_trigger(root, layout_el, &label) {
         Ok(m) => m,
-        Err(e) => return Relanded::Failed(format!("triggers/{}.toml: {e}", ledger_el.name)),
+        Err(e) => return Relanded::Failed(e),
     };
     manifest.created_at = 0;
     manifest.updated_at = 0;
@@ -6034,5 +6157,219 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&artifacts);
         let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn trigger_code_file_resolves_infers_runtime_and_updates() {
+        let (market, repo, _) = fixture("trigger-code-file", "sentry-pack", |root| {
+            std::fs::create_dir_all(root.join("triggers")).expect("dir");
+            std::fs::write(
+                root.join("triggers/sentry-webhook.toml"),
+                "kind = \"webhook\"\ndescription = \"Sentry hook\"\nenabled = false\ncode_file = \"sentry-webhook.ts\"\n",
+            )
+            .expect("toml");
+            std::fs::write(
+                root.join("triggers/sentry-webhook.ts"),
+                "console.log('v1');\n",
+            )
+            .expect("ts");
+        });
+
+        let installed = unwrap_bundle(
+            install(&market, "adi/sentry-pack", "", false, &Scope::Global).expect("install"),
+        );
+        assert_eq!(installed.elements.len(), 1);
+        assert_eq!(installed.elements[0].kind, Kind::Trigger);
+        assert_eq!(installed.elements[0].id.as_deref(), Some("sentry-webhook"));
+
+        let triggers = adi_triggers::Triggers::with_config(market.config().clone());
+        let stored = triggers
+            .get("sentry-webhook")
+            .expect("read")
+            .expect("installed");
+        assert_eq!(stored.manifest.runtime, adi_triggers::RUNTIME_TS);
+        assert_eq!(stored.manifest.code, "console.log('v1');\n");
+        assert!(!stored.manifest.enabled);
+
+        // Update only the external .ts file (leaving the .toml untouched) -> update picks it up.
+        advance(&market, "sentry-pack", &repo, |root| {
+            std::fs::write(
+                root.join("triggers/sentry-webhook.ts"),
+                "console.log('v2');\n",
+            )
+            .expect("ts v2");
+        });
+        let updated = update(&market, "adi", "sentry-pack", &Scope::Global, &[]).expect("update");
+        assert!(updated.changed);
+        assert!(updated.elements[0].changed);
+        let stored_v2 = triggers
+            .get("sentry-webhook")
+            .expect("read")
+            .expect("updated");
+        assert_eq!(stored_v2.manifest.code, "console.log('v2');\n");
+
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn agent_system_prompt_file_resolves_top_level_and_in_arguments_and_updates() {
+        let (market, repo, _) = fixture("agent-prompt-file", "prompt-pack", |root| {
+            std::fs::create_dir_all(root.join("agents/prompts")).expect("dir");
+            std::fs::write(
+                root.join("agents/top-level.toml"),
+                "backend = \"harness:adi\"\nsystem_prompt_file = \"top-level.md\"\n",
+            )
+            .expect("toml1");
+            std::fs::write(root.join("agents/top-level.md"), "Top level v1").expect("md1");
+            std::fs::write(
+                root.join("agents/in-args.toml"),
+                "backend = \"harness:adi\"\n[arguments]\nsystem_prompt_file = \"prompts/in-args.md\"\n",
+            )
+            .expect("toml2");
+            std::fs::write(root.join("agents/prompts/in-args.md"), "In args v1").expect("md2");
+        });
+
+        let installed = unwrap_bundle(
+            install(&market, "adi/prompt-pack", "", false, &Scope::Global).expect("install"),
+        );
+        assert_eq!(installed.elements.len(), 2);
+
+        let agents = adi_agents::Agents::with_config(market.config().clone());
+        let top = agents.get("top-level").expect("read").expect("installed");
+        assert_eq!(
+            top.manifest
+                .arguments
+                .get("system_prompt")
+                .and_then(serde_json::Value::as_str),
+            Some("Top level v1")
+        );
+        assert!(!top.manifest.arguments.contains_key("system_prompt_file"));
+
+        let in_args = agents.get("in-args").expect("read").expect("installed");
+        assert_eq!(
+            in_args
+                .manifest
+                .arguments
+                .get("system_prompt")
+                .and_then(serde_json::Value::as_str),
+            Some("In args v1")
+        );
+        assert!(
+            !in_args
+                .manifest
+                .arguments
+                .contains_key("system_prompt_file")
+        );
+
+        // Update the prompt markdown file -> update fast-forwards the stored agent manifest.
+        advance(&market, "prompt-pack", &repo, |root| {
+            std::fs::write(root.join("agents/top-level.md"), "Top level v2").expect("md1 v2");
+        });
+        let updated = update(&market, "adi", "prompt-pack", &Scope::Global, &[]).expect("update");
+        assert!(updated.changed);
+        let top_v2 = agents.get("top-level").expect("read").expect("updated");
+        assert_eq!(
+            top_v2
+                .manifest
+                .arguments
+                .get("system_prompt")
+                .and_then(serde_json::Value::as_str),
+            Some("Top level v2")
+        );
+
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn external_file_references_reject_conflicts_missing_files_and_path_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "adi-marketplace-file-ref-errors-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let outside = root.join("outside.txt");
+        let bundle = root.join("bundle");
+        std::fs::create_dir_all(bundle.join("triggers")).expect("triggers");
+        std::fs::create_dir_all(bundle.join("agents")).expect("agents");
+        std::fs::write(&outside, "secret outside bundle").expect("outside");
+
+        // 1. Trigger with both `code` and `code_file`.
+        std::fs::write(bundle.join("triggers/both.ts"), "console.log(1);").expect("ts");
+        std::fs::write(
+            bundle.join("triggers/both.toml"),
+            "kind = \"webhook\"\ncode = \"echo hi\"\ncode_file = \"both.ts\"\n",
+        )
+        .expect("toml");
+        let err = load_bundle_trigger(
+            &bundle,
+            &LayoutElement {
+                kind: Kind::Trigger,
+                name: Some("both".into()),
+                path: PathBuf::from("triggers/both.toml"),
+            },
+            "triggers/both.toml",
+        )
+        .expect_err("both code and code_file must fail");
+        assert!(err.contains("cannot set both"), "{err}");
+
+        // 2. Trigger escaping bundle root via `..`.
+        std::fs::write(
+            bundle.join("triggers/escape.toml"),
+            "kind = \"webhook\"\ncode_file = \"../../outside.txt\"\n",
+        )
+        .expect("toml");
+        let err = load_bundle_trigger(
+            &bundle,
+            &LayoutElement {
+                kind: Kind::Trigger,
+                name: Some("escape".into()),
+                path: PathBuf::from("triggers/escape.toml"),
+            },
+            "triggers/escape.toml",
+        )
+        .expect_err("traversal outside bundle must fail");
+        assert!(err.contains("escapes the bundle repository"), "{err}");
+
+        // 3. Trigger with absolute path.
+        std::fs::write(
+            bundle.join("triggers/abs.toml"),
+            format!(
+                "kind = \"webhook\"\ncode_file = {:?}\n",
+                outside.display().to_string()
+            ),
+        )
+        .expect("toml");
+        let err = load_bundle_trigger(
+            &bundle,
+            &LayoutElement {
+                kind: Kind::Trigger,
+                name: Some("abs".into()),
+                path: PathBuf::from("triggers/abs.toml"),
+            },
+            "triggers/abs.toml",
+        )
+        .expect_err("absolute path must fail");
+        assert!(err.contains("relative path"), "{err}");
+
+        // 4. Agent with both `system_prompt` and `system_prompt_file`.
+        std::fs::write(bundle.join("agents/dup.md"), "from file").expect("md");
+        std::fs::write(
+            bundle.join("agents/dup.toml"),
+            "backend = \"harness:adi\"\nsystem_prompt_file = \"dup.md\"\n[arguments]\nsystem_prompt = \"inline\"\n",
+        )
+        .expect("toml");
+        let err = load_bundle_agent(
+            &bundle,
+            &LayoutElement {
+                kind: Kind::Agent,
+                name: Some("dup".into()),
+                path: PathBuf::from("agents/dup.toml"),
+            },
+            "agents/dup.toml",
+        )
+        .expect_err("both system_prompt and system_prompt_file must fail");
+        assert!(err.contains("cannot set both"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

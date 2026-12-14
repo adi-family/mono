@@ -4,13 +4,13 @@
 
 > Apps from a manifest you host anywhere: sources in the store config, a cached sync, and an install that clones a repository at a pinned commit without starting it.
 
-44 structs · 10 enums · 1 type alias across 14 files.
+46 structs · 10 enums · 1 type alias across 14 files.
 
 ## Index
 
 - [`src/address.rs`](#srcaddressrs) — `Address`, `ElementAddress`
 - [`src/binary.rs`](#srcbinaryrs) — `ArchiveFormat`, `PlatformArtifact`, `BinaryManifest`, `StoredBinaryManifest`, `InstalledBinary`, `Binaries`
-- [`src/bundle.rs`](#srcbundlers) — `ElementOutcome`, `BundleInstalled`, `BundleOutcome`, `LedgerElement`, `Ledger`, `ElementUpdateOutcome`, `BundleUpdated`, `ElementUninstalled`, `ServiceStarted`, `Landed`, `Relanded`, `Renames`, `BundleStatus`, `BundleInstall`, `BundleElementRow`, `Stores`, `Standing`
+- [`src/bundle.rs`](#srcbundlers) — `ElementOutcome`, `BundleInstalled`, `BundleOutcome`, `LedgerElement`, `Ledger`, `ElementUpdateOutcome`, `BundleUpdated`, `ElementUninstalled`, `ServiceStarted`, `Landed`, `Relanded`, `Renames`, `BundleStatus`, `BundleInstall`, `BundleElementRow`, `Stores`, `Standing`, `AgentFileRefs`, `TriggerFileRefs`
 - [`src/cache.rs`](#srccachers) — `Envelope`, `SourceState`
 - [`src/error.rs`](#srcerrorrs) — `Error`, `Result`
 - [`src/git.rs`](#srcgitrs) — `Pin`, `MoveError`
@@ -416,6 +416,26 @@ Where `ensure_clone` left the permanent clone.
 struct Standing {
     pin: git::Pin,
     behind: Option<String>,
+}
+```
+
+### struct `AgentFileRefs`
+
+```rust
+#[derive(Deserialize, Default)]
+struct AgentFileRefs {
+    #[serde(default)]
+    system_prompt_file: Option<String>,
+}
+```
+
+### struct `TriggerFileRefs`
+
+```rust
+#[derive(Deserialize, Default)]
+struct TriggerFileRefs {
+    #[serde(default)]
+    code_file: Option<String>,
 }
 ```
 
