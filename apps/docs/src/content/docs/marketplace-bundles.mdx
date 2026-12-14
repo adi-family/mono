@@ -382,6 +382,16 @@ Installing never runs anything — every kind here is inert on arrival for a dif
 | --- | --- | --- |
 | agent | nothing runs a definition by existing | `adi-mono agents run researcher` |
 | dashboard | `archived_at` stamped, hive file parked | `adi-mono marketplace start research-board` |
+| trigger | `enabled` is forced to `false` on install and update | `adi-mono triggers save <name> --enabled true` (for webhooks, add `--extra relay=public-eu` — see below) |
+
+**Best practice for webhook triggers in bundles:** ship `triggers/<name>.toml` with `kind = "webhook"`
+and `enabled = false`, verify the provider's HMAC signature over `ADI_PAYLOAD_FILE` +
+`ADI_HEADERS_FILE` using an ADI secret, and **do not hardcode `relay` or `relay_endpoint` in the
+manifest** — bundle installs land triggers without calling the relay registration API. In your
+bundle's README, instruct operators to enable the trigger with **ADI Relay**
+(`adi-mono triggers save <name> --enabled true --extra relay=public-eu`, or `public-us` /
+`enterprise-eu` / `enterprise-us` / `custom:<url>`) so they get an end-to-end encrypted public
+webhook URL with no tunnel or reverse proxy to set up.
 
 ```bash
 "$CLI" marketplace start research-board

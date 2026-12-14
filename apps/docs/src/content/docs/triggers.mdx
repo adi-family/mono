@@ -39,20 +39,27 @@ lists every preset, including `http-poll` for "watch a URL and log when it chang
 
 ## An inbound webhook <Flags>Expert area</Flags>
 
-A `webhook` trigger answers `POST /api/hooks/<name>` — but the [[Hive|front door]] that serves
-that path only ever binds a loopback address. Nothing outside this machine can reach it as-is,
-and that's deliberate, not a gap: there's no setting that opens it to the internet, because
-[[Hive#Security model|hive itself never opens a public port]]. [[Mesh]] and [[Fleet]] don't
-answer this either — they connect this machine to *another machine running ADI* that it has
-paired with, which isn't what GitHub or a ticketing tool is.
+A `webhook` trigger answers `POST /api/hooks/<name>` — and the [[Hive|front door]] that serves
+that path only ever binds a loopback address. Nothing outside this machine can reach it directly,
+because [[Hive#Security model|hive itself never opens a public port]].
 
-So before pointing an external service's webhook at `/api/hooks/<name>`, something outside ADI
-has to put it on the public internet first — a reverse proxy or a tunnel (an `ngrok`-style
-service, a Cloudflare Tunnel, your own nginx in front of the machine) that you run and secure
-yourself, forwarding to this machine's front door. ADI does not ship one. Once that's in place,
-the `github-push` preset is the one to start from — it parses a GitHub push delivery and logs
-the commits that landed, and `webhook-echo` just logs whatever arrives, for wiring up a source
-you haven't used yet.
+**Best practice: use ADI Relay.** Rather than exposing a port or maintaining a separate tunnel,
+attach one of the built-in end-to-end encrypted relays (`public-eu`, `public-us`, `enterprise-eu`,
+`enterprise-us`, or `custom:<url>`) when saving the trigger:
+
+```bash
+adi-mono triggers save sentry-webhook --enabled true --extra relay=public-eu
+```
+
+Saving with `--extra relay=…` registers a public `https://…/h/<endpoint_id>` URL against the relay
+and prints it. Incoming deliveries are sealed to your node's X25519 key on the relay, pulled by
+`adi-app`, decrypted locally, and replayed to `/api/hooks/<name>` with the original body and
+provider headers (such as `Sentry-Hook-Signature` or `X-Hub-Signature-256`) intact — so your
+trigger can verify HMAC signatures over `ADI_PAYLOAD_FILE` and `ADI_HEADERS_FILE` without opening
+a public port. (If you prefer your own reverse proxy or tunnel such as Cloudflare Tunnel, nginx, or
+ngrok, omit `--extra relay=…` and forward directly to `/api/hooks/<name>`.) Once wired up, the
+`github-push` preset is a good starting point for parsing a delivery, and `webhook-echo` logs
+whatever arrives.
 
 ### Securing a webhook
 
