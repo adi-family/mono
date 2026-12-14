@@ -325,8 +325,21 @@ function excerpt(text: string): string {
   return flat.length > 60 ? `${flat.slice(0, 60)}…` : flat;
 }
 
+type ChatWaitingItem = {
+  id: string;
+  label: string;
+  /** Optional shorter label shown in the collapsed summary bar. */
+  summaryLabel?: string;
+  /** Optional concise secondary description shown when expanded. */
+  detail?: string;
+  /** Optional concise metadata (schedule, event, elapsed time) shown when expanded. */
+  meta?: string;
+  /** Optional interactive element shown as the row headline (e.g. link to a child agent run). */
+  action?: React.ReactNode;
+};
+
 type ChatWaitingStatusProps = Omit<React.ComponentProps<"details">, "children"> & {
-  items: readonly { id: string; label: string }[];
+  items: readonly ChatWaitingItem[];
   /** Adds a Cancel button to every task in the expanded list. */
   onCancel?: (id: string) => void;
   /** Tasks whose cancellation is still in flight. */
@@ -356,19 +369,41 @@ function ChatWaitingStatus({
         <span className="shrink-0 font-medium">
           Waiting on {items.length} {items.length === 1 ? "task" : "tasks"}
         </span>
-        <span className="min-w-0 flex-1 truncate">{items[0].label}</span>
-        <ChevronDown aria-hidden="true" className="size-3 shrink-0 group-open/waiting:rotate-180" />
+        <span className="min-w-0 flex-1 truncate group-open/waiting:hidden">
+          {items[0].summaryLabel ?? items[0].label}
+        </span>
+        <ChevronDown
+          aria-hidden="true"
+          className="ml-auto size-3 shrink-0 group-open/waiting:rotate-180"
+        />
       </summary>
       <ul
         className={cn(
-          "max-h-32 space-y-1 overflow-y-auto pb-2 pl-8.5 leading-5 wrap-anywhere",
+          "border-border/50 max-h-48 space-y-2 overflow-y-auto border-t pt-2 pb-2 pl-8.5 leading-5 wrap-anywhere",
           onCancel ? "pr-1" : "pr-3",
         )}
       >
-        {items.map((item) =>
-          onCancel ? (
+        {items.map((item) => {
+          const content = (
+            <div className="min-w-0 flex-1 space-y-0.5 py-0.5">
+              {item.action ? (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  {item.action}
+                  {item.meta && <span className="text-[11px] opacity-75">{item.meta}</span>}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <span className="text-foreground/90">{item.label}</span>
+                  {item.meta && <span className="text-[11px] opacity-75">{item.meta}</span>}
+                </div>
+              )}
+              {item.detail && <p className="line-clamp-2 text-muted-foreground">{item.detail}</p>}
+            </div>
+          );
+
+          return onCancel ? (
             <li key={item.id} className="flex min-w-0 items-start gap-2">
-              <span className="min-w-0 flex-1 py-0.5">{item.label}</span>
+              {content}
               <Button
                 data-slot="chat-waiting-cancel"
                 type="button"
@@ -384,9 +419,9 @@ function ChatWaitingStatus({
               </Button>
             </li>
           ) : (
-            <li key={item.id}>{item.label}</li>
-          ),
-        )}
+            <li key={item.id}>{content}</li>
+          );
+        })}
       </ul>
     </details>
   );
@@ -483,6 +518,7 @@ function ChatQueue({ count, caption, children, className, ...props }: ChatQueueP
 
 export {
   ChatWaitingStatus,
+  type ChatWaitingItem,
   type ChatWaitingStatusProps,
   ChatQueue,
   type ChatQueueProps,

@@ -2580,6 +2580,10 @@ pub struct AgentAwait {
     /// The event patterns it is watching, if any.
     #[serde(default)]
     pub events: Vec<String>,
+    /// Payload fields a matching event must carry (e.g. `agent`, `run_id` when waiting on another
+    /// agent's run).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub when: std::collections::BTreeMap<String, String>,
     /// Its next deadline, as Unix **seconds** — the unit the store keeps, not the milliseconds the
     /// rest of this module uses, because an await's clock is whole seconds all the way down.
     #[serde(default, skip_serializing_if = "Option::is_none")]

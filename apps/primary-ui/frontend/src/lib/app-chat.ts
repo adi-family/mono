@@ -181,6 +181,12 @@ export interface AgentAwait {
   id: string;
   note: string;
   summary: string;
+  events?: string[];
+  when?: Record<string, string>;
+  at?: number;
+  every?: number;
+  expiresAt?: number;
+  createdAt?: number;
   check?: string;
   mcpAuth?: AgentAwaitMcpAuth | null;
 }
@@ -434,10 +440,32 @@ function awaitOf(value: unknown): AgentAwait {
           serverName: typeof rawAuth.server_name === "string" ? rawAuth.server_name : null,
         }
       : undefined;
+  const events = Array.isArray(item.events)
+    ? item.events.filter((e): e is string => typeof e === "string" && e.length > 0)
+    : undefined;
+  const when = isObject(item.when)
+    ? Object.fromEntries(
+        Object.entries(item.when).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        ),
+      )
+    : undefined;
   return {
     id: text(item.id),
     note: text(item.note),
     summary: text(item.summary),
+    ...(events && events.length > 0 ? { events } : {}),
+    ...(when && Object.keys(when).length > 0 ? { when } : {}),
+    ...(typeof item.at === "number" && Number.isFinite(item.at) ? { at: item.at } : {}),
+    ...(typeof item.every === "number" && Number.isFinite(item.every) ? { every: item.every } : {}),
+    ...(typeof item.expires_at === "number" && Number.isFinite(item.expires_at)
+      ? { expiresAt: item.expires_at }
+      : {}),
+    ...(typeof item.created_at === "number" &&
+    Number.isFinite(item.created_at) &&
+    item.created_at > 0
+      ? { createdAt: item.created_at }
+      : {}),
     ...(typeof item.check === "string" ? { check: item.check } : {}),
     ...(mcpAuth ? { mcpAuth } : {}),
   };

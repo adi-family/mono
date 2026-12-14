@@ -1967,6 +1967,7 @@ fn agent_await(a: &adi_agents::awaits::Await) -> AgentAwait {
         note: a.note.clone(),
         summary: a.describe_stable(),
         events: a.events.clone(),
+        when: a.when.clone(),
         at: a.at,
         every: a.every,
         check: a.check.clone(),

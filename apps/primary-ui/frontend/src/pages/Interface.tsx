@@ -1,6 +1,15 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ExternalLink, LoaderCircle, RefreshCw, Square, Star } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Bot,
+  ExternalLink,
+  LoaderCircle,
+  RefreshCw,
+  Square,
+  Star,
+} from "lucide-react";
 import { Controller, useForm } from "react-hook-form";
 import { Link } from "react-router-dom";
 import {
@@ -23,6 +32,7 @@ import { ChatTitle } from "../components/ChatTitle";
 
 import { AppChatAttachments, appChatTranscriptEntries } from "../components/AppChatTranscript";
 import { queuedTurns, type AgentAsk, type AgentAwait, type AgentTurn } from "../lib/app-chat";
+import { formatAwait } from "../lib/app-chat-awaits";
 import { startMcpOAuth } from "../lib/agents";
 import { useChatComposer } from "../lib/app-chat-composer";
 import { useChatList } from "../lib/app-chat-list";
@@ -777,13 +787,34 @@ export function Interface() {
           className="mb-2"
           items={(snapshot?.awaits ?? [])
             .filter((item) => !item.mcpAuth)
-            .map((item) => ({
-              id: item.id,
-              label:
-                item.note.trim() ||
-                item.summary.trim() ||
-                "Waiting for a background task to finish.",
-            }))}
+            .map((item) => {
+              const formatted = formatAwait(item, activeSource);
+              const { target } = formatted;
+              return {
+                id: formatted.id,
+                label: formatted.label,
+                summaryLabel: formatted.summaryLabel,
+                detail: formatted.detail,
+                meta: formatted.meta,
+                ...(target
+                  ? {
+                      action: (
+                        <button
+                          type="button"
+                          data-slot="chat-waiting-target"
+                          className="bg-muted/60 hover:bg-muted text-foreground focus-visible:ring-ring/50 inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] transition-colors outline-none focus-visible:ring-2"
+                          onClick={() => openConversation(target)}
+                        >
+                          <Bot aria-hidden="true" className="size-3 shrink-0" />
+                          <span>{target.agent}</span>
+                          <span className="text-muted-foreground">{target.runId}</span>
+                          <ArrowUpRight aria-hidden="true" className="size-3 shrink-0" />
+                        </button>
+                      ),
+                    }
+                  : {}),
+              };
+            })}
           onCancel={(id) => {
             void cancelWaiting(id);
           }}

@@ -2748,6 +2748,8 @@ pub struct AgentAwait {
     pub summary: String,
     #[serde(default)]
     pub events: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub when: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
