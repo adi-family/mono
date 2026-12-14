@@ -97,7 +97,7 @@ export function NewChatSetup() {
                           />
                         ) : thread.awaiting ? (
                           <span
-                            className="size-2 rounded-full bg-amber-500"
+                            className="size-2 rounded-full bg-muted-foreground"
                             title="Waiting"
                             aria-label="Waiting"
                           />
@@ -122,7 +122,7 @@ export function NewChatSetup() {
                               Active
                             </span>
                           ) : thread.awaiting ? (
-                            <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                            <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                               Waiting
                             </span>
                           ) : null}

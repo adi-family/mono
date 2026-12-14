@@ -200,11 +200,11 @@ function FilterMenu({
 function agentStatusDotClass(status: AgentSectionStatus): string {
   switch (status) {
     case "needs-answer":
-      return "bg-amber-500";
+      return "bg-orange-500";
     case "running":
-      return "bg-emerald-500 motion-safe:animate-pulse";
+      return "bg-blue-500 motion-safe:animate-pulse";
     case "awaiting":
-      return "bg-blue-500";
+      return "bg-muted-foreground";
     case "active":
     case "read-only":
     case "unavailable":
@@ -661,7 +661,12 @@ export function AppChatSidebar() {
                                   {agentMeta.activeCount > 0 && (
                                     <span
                                       data-slot="app-agent-active-badge"
-                                      className="flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-blue-500 px-1 text-[10px] font-semibold text-white"
+                                      className={cn(
+                                        "flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white",
+                                        agentMeta.status === "awaiting"
+                                          ? "bg-zinc-500"
+                                          : "bg-blue-500",
+                                      )}
                                       title={`${agentMeta.activeCount} running or waiting`}
                                       aria-label={`${agentMeta.activeCount} running or waiting`}
                                     >
@@ -826,7 +831,7 @@ export function AppChatSidebar() {
                                 {conversation.pendingQuestion ? (
                                   <span
                                     aria-hidden="true"
-                                    className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-blue-500 text-[10px] font-semibold text-white"
+                                    className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-orange-500 text-[10px] font-semibold text-white"
                                   >
                                     1
                                   </span>
@@ -835,8 +840,10 @@ export function AppChatSidebar() {
                                     className={cn(
                                       "size-1.5 shrink-0 rounded-full",
                                       conversation.running
-                                        ? "bg-blue-600 motion-safe:animate-pulse dark:bg-blue-400"
-                                        : "bg-foreground/50",
+                                        ? "bg-blue-500 motion-safe:animate-pulse"
+                                        : conversation.awaiting
+                                          ? "bg-muted-foreground"
+                                          : "bg-muted-foreground/50",
                                     )}
                                     aria-hidden="true"
                                   />
@@ -874,10 +881,12 @@ export function AppChatSidebar() {
                                       className={cn(
                                         "size-1.5 shrink-0 rounded-full",
                                         conversation.pendingQuestion
-                                          ? "bg-amber-600 dark:bg-amber-400"
+                                          ? "bg-orange-500"
                                           : conversation.running
-                                            ? "bg-blue-600 dark:bg-blue-400"
-                                            : "bg-foreground/50",
+                                            ? "bg-blue-500 motion-safe:animate-pulse"
+                                            : conversation.awaiting
+                                              ? "bg-muted-foreground"
+                                              : "bg-muted-foreground/50",
                                       )}
                                       aria-hidden="true"
                                     />
@@ -1097,11 +1106,11 @@ export function AppChatSidebar() {
                               className={cn(
                                 "size-2 shrink-0 rounded-full",
                                 conversation.pendingQuestion
-                                  ? "bg-amber-500"
+                                  ? "bg-orange-500"
                                   : conversation.running
-                                    ? "bg-emerald-500 motion-safe:animate-pulse"
+                                    ? "bg-blue-500 motion-safe:animate-pulse"
                                     : conversation.awaiting
-                                      ? "bg-blue-500"
+                                      ? "bg-muted-foreground"
                                       : "bg-muted-foreground/50",
                               )}
                             />
@@ -1111,7 +1120,7 @@ export function AppChatSidebar() {
                             {conversation.pendingQuestion && (
                               <span
                                 aria-hidden="true"
-                                className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-amber-500 text-[10px] font-semibold text-white"
+                                className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-orange-500 text-[10px] font-semibold text-white"
                               >
                                 1
                               </span>
@@ -1319,7 +1328,14 @@ export function AppChatSidebar() {
                       </span>
                     )}
                     {draggedSection.agent.activeCount > 0 && (
-                      <span className="flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-blue-500 px-1 text-[10px] font-semibold text-white">
+                      <span
+                        className={cn(
+                          "flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white",
+                          draggedSection.agent.status === "awaiting"
+                            ? "bg-zinc-500"
+                            : "bg-blue-500",
+                        )}
+                      >
                         {draggedSection.agent.activeCount}
                       </span>
                     )}
