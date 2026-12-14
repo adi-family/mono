@@ -29,6 +29,7 @@ adi-core = { workspace = true }
 adi-secrets = { workspace = true }
 
 adi-db = { workspace = true }
+adi-sdk = { workspace = true }
 
 adi-tasks = { workspace = true }
 

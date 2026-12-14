@@ -265,6 +265,9 @@ impl Triggers {
         let trigger = self
             .get(name)?
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        if normalize_runtime(&trigger.manifest.runtime) == RUNTIME_TS {
+            let _ = adi_sdk::ensure_client(&self.config);
+        }
         let run_env = self.run_env(trigger.manifest.project.as_deref());
         fire::fire(&self.dir(), &trigger, payload, headers, None, &run_env)
     }
@@ -282,6 +285,9 @@ impl Triggers {
         let trigger = self
             .get(name)?
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        if normalize_runtime(&trigger.manifest.runtime) == RUNTIME_TS {
+            let _ = adi_sdk::ensure_client(&self.config);
+        }
         let run_env = self.run_env(trigger.manifest.project.as_deref());
         fire::fire(&self.dir(), &trigger, payload, None, Some(event), &run_env)
     }

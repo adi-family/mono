@@ -16,6 +16,7 @@ supervisor = ["dep:tokio", "dep:tracing"]
 [dependencies]
 adi-config = { workspace = true }
 adi-osext = { workspace = true }
+adi-sdk = { workspace = true }
 
 # An `event` trigger subscribes to platform events; the supervisor's event dispatcher catches up
 # on the shared event log (adi-events) and fires the triggers whose patterns match.

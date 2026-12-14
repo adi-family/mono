@@ -248,6 +248,9 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = db.bootstrap() {
         warn!(error = %e, "bootstrapping the shared database failed");
     }
+    if let Err(e) = adi_sdk::ensure_client(db.config()) {
+        warn!(error = %e, "seeding the @adi/sdk Bun client failed");
+    }
     // The BYO-credentials lease table (ADI-MONO-180 P2.3) — built
     // before `Agents::open` so the same `Arc` goes into both `App` and `Agents::with_lease_values`.
     let leases = Arc::new(leases::LeaseTable::default());

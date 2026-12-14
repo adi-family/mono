@@ -144,6 +144,36 @@ The underlying event, `adi.agents.run.finished`, carries `duration_ms`, `cost_mi
 budget, instead of only finding out at the end of the month. See
 [[Events#What's published|its exact payload shape]].
 
+## Using `@adi/sdk`
+
+TypeScript triggers, tools, workflows, and dashboard backends can import `@adi/sdk` with no
+install step — the platform seeds it into `~/.adi/mono/node_modules/@adi/sdk`, the same way it
+seeds `@adi/db` and `@adi/workflows`:
+
+```ts
+import { agents, events, secrets, trigger } from "@adi/sdk";
+
+if (!trigger.hasPayload()) process.exit(0);
+
+const raw = await trigger.rawPayload();
+const secret = await secrets.get(trigger.extra("client_secret_env", "WEBHOOK_SECRET")!);
+if (secret && !trigger.verifyHmac({ secret, signature: await trigger.header("x-signature"), payload: raw })) {
+  console.error("invalid signature");
+  process.exit(1);
+}
+
+const payload = await trigger.json();
+await events.emit("custom.webhook.received", payload);
+
+const agent = trigger.extra("agent");
+if (agent) {
+  await agents.run(agent, { message: `Handle webhook: ${JSON.stringify(payload)}` });
+}
+```
+
+Calls talk to the local control panel (`$ADI_APP_URL`, `http://app.adi`, `http://127.0.0.1:8000`)
+first and automatically fall back to `adi-mono` on `PATH` if the panel isn't running.
+
 ## Do it
 
 Panel: `/triggers` — create, edit, enable/disable, and fire one by hand to see its log before

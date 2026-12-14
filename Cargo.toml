@@ -42,6 +42,7 @@ default-members = [
     "crates/adi-relay",
     "crates/adi-relay-server",
     "crates/adi-schedules",
+    "crates/adi-sdk",
     "crates/adi-secrets",
     "crates/adi-tasks",
     "crates/adi-templates",
@@ -102,6 +103,7 @@ adi-pty = { path = "crates/adi-pty" }
 adi-relay = { path = "crates/adi-relay" }
 adi-relay-server = { path = "crates/adi-relay-server" }
 adi-schedules = { path = "crates/adi-schedules" }
+adi-sdk = { path = "crates/adi-sdk" }
 adi-secrets = { path = "crates/adi-secrets" }
 adi-tasks = { path = "crates/adi-tasks" }
 adi-templates = { path = "crates/adi-templates" }

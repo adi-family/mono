@@ -53,6 +53,7 @@ dependencies = [
  "adi-ports-manager",
  "adi-projects",
  "adi-relay",
+ "adi-sdk",
  "adi-secrets",
  "adi-tasks",
  "adi-tools",
@@ -622,6 +623,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "adi-sdk"
+version = "0.1.0"
+dependencies = [
+ "adi-config",
+]
+
+[[package]]
 name = "adi-secrets"
 version = "0.1.0"
 dependencies = [
@@ -680,6 +688,7 @@ dependencies = [
  "adi-config",
  "adi-events",
  "adi-osext",
+ "adi-sdk",
  "adi-secrets",
  "serde",
  "serde_json",
