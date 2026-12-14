@@ -112,6 +112,20 @@ export class FsRequestError extends Error {
   }
 }
 
+const NOT_A_FILE_MESSAGE = /^(?:[^\s:]+ answered 400:\s*)?not a file:/i;
+
+/**
+ * Detect a "not a file" refusal from `/fs/read` or `/fs/read-binary`, whether returned directly
+ * by the local node (`400`) or wrapped by the node proxy (`502`, `"<node> answered 400: not a file: ..."`).
+ */
+export function isNotAFileError(error: unknown): boolean {
+  return (
+    error instanceof FsRequestError &&
+    (error.status === 400 || error.status === 502) &&
+    NOT_A_FILE_MESSAGE.test(error.message)
+  );
+}
+
 export function fsListKey(source: string | undefined, dir: string) {
   return ["files", "list", source ?? "", dir] as const;
 }

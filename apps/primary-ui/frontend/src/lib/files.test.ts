@@ -11,6 +11,8 @@ import {
   fileNameOf,
   filesHref,
   formatFileSize,
+  FsRequestError,
+  isNotAFileError,
   joinFilePath,
   languageForPath,
   normalizeFilePath,
@@ -200,5 +202,32 @@ describe("agent file link parsing and auto-detection", () => {
     assert.equal(detectStoreFilePath("src/index.ts"), null);
     assert.equal(detectStoreFilePath("agents/no-extension"), null);
     assert.equal(detectStoreFilePath("cargo test --release"), null);
+  });
+
+  test("detects local and proxied remote not-a-file errors so directories can open", () => {
+    assert.equal(
+      isNotAFileError(
+        new FsRequestError("not a file: projects/adi-research/runs/competitor-news", 400),
+      ),
+      true,
+    );
+    assert.equal(
+      isNotAFileError(
+        new FsRequestError(
+          "hetzner-adi answered 400: not a file: projects/adi-research/runs/competitor-news",
+          502,
+        ),
+      ),
+      true,
+    );
+    assert.equal(
+      isNotAFileError(new FsRequestError("hetzner-adi answered 404: not found", 502)),
+      false,
+    );
+    assert.equal(
+      isNotAFileError(new FsRequestError("file not found: projects/missing", 404)),
+      false,
+    );
+    assert.equal(isNotAFileError(new Error("not a file: projects/foo")), false);
   });
 });

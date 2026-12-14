@@ -181,7 +181,7 @@ function TreeRow({
 }) {
   const fullPath = joinFilePath(dir, entry.name);
   const isExpanded = entry.is_dir && expanded.has(fullPath);
-  const isActive = !entry.is_dir && activePath === fullPath;
+  const isActive = activePath === fullPath;
   const indentPx = 8 + depth * 14;
 
   return (

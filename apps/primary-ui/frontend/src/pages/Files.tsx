@@ -57,7 +57,7 @@ import {
   fsGitLogKey,
   fsListKey,
   fsSqliteTablesKey,
-  FsRequestError,
+  isNotAFileError,
   joinFilePath,
   languageForPath,
   listStoreDir,
@@ -138,14 +138,6 @@ function useRequestedPath(): {
     }
   }
   return { path: "", comparePath: null, gitRef: null, invalid: false, requestedMode };
-}
-
-function isNotAFileError(error: unknown): boolean {
-  return (
-    error instanceof FsRequestError &&
-    error.status === 400 &&
-    error.message.toLowerCase().startsWith("not a file:")
-  );
 }
 
 function EntryIcon({ path, isDir }: { path: string; isDir: boolean }) {
