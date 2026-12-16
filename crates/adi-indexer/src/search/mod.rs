@@ -10,8 +10,36 @@ mod tests;
 use crate::embed::Embedder;
 use crate::error::Result;
 use crate::storage::Storage;
-use crate::types::{File, SearchResult, Symbol, SymbolId};
+use crate::types::{File, SearchResult, Symbol, SymbolId, SymbolKind};
+use std::path::{Component, Path};
 use std::sync::Arc;
+
+/// Options controlling semantic [`search_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Maximum number of results to return.
+    pub limit: usize,
+    /// Exclude unit test files, `mod tests` / `mod test` modules, and symbols nested inside them.
+    /// Defaults to `true`.
+    pub exclude_tests: bool,
+}
+
+impl SearchOptions {
+    /// Default semantic search options for `limit` results (tests excluded).
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            exclude_tests: true,
+        }
+    }
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self::new(10)
+    }
+}
 
 pub trait VectorIndex: std::fmt::Debug + Send + Sync {
     /// Refresh the last durable snapshot while the caller holds the project writer lock.
@@ -28,6 +56,71 @@ pub trait VectorIndex: std::fmt::Debug + Send + Sync {
     fn count(&self) -> usize;
 }
 
+/// Whether `path` is a dedicated unit/integration test file.
+#[must_use]
+pub fn is_test_file(path: &Path) -> bool {
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            if let Component::Normal(seg) = component
+                && let Some(name) = seg.to_str()
+                && matches!(name, "tests" | "test" | "__tests__")
+            {
+                return true;
+            }
+        }
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("_tests.rs")
+        || lower.ends_with("_test.rs")
+        || lower == "tests.rs"
+        || lower == "test.rs"
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".test.jsx")
+        || lower.ends_with(".test.mjs")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.tsx")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with(".spec.jsx")
+        || lower.ends_with(".spec.mjs")
+        || (lower.starts_with("test_")
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("py")))
+        || lower.ends_with("_test.py")
+        || lower.ends_with("_test.go")
+}
+
+fn is_test_module(symbol: &Symbol) -> bool {
+    symbol.kind == SymbolKind::Module && matches!(symbol.name.as_str(), "tests" | "test")
+}
+
+/// Whether `symbol` is a unit test or lives inside a test file or `mod tests` / `mod test` module.
+#[must_use]
+pub fn is_test_symbol(symbol: &Symbol, storage: &dyn Storage) -> bool {
+    if is_test_file(&symbol.file_path) || is_test_module(symbol) {
+        return true;
+    }
+    let mut parent = symbol.parent_id;
+    for _ in 0..16 {
+        let Some(parent_id) = parent else {
+            break;
+        };
+        let Ok(ancestor) = storage.get_symbol(parent_id) else {
+            break;
+        };
+        if is_test_module(&ancestor) {
+            return true;
+        }
+        parent = ancestor.parent_id;
+    }
+    false
+}
+
 pub async fn search(
     query: &str,
     limit: usize,
@@ -35,26 +128,55 @@ pub async fn search(
     embedder: Arc<dyn Embedder>,
     index: Arc<dyn VectorIndex>,
 ) -> Result<Vec<SearchResult>> {
-    // Generate query embedding
-    let embeddings = embedder.embed(&[query])?;
-    let query_vec = embeddings.into_iter().next().unwrap_or_default();
+    search_with_options(query, SearchOptions::new(limit), storage, embedder, index).await
+}
+
+pub async fn search_with_options(
+    query: &str,
+    options: SearchOptions,
+    storage: Arc<dyn Storage>,
+    embedder: Arc<dyn Embedder>,
+    index: Arc<dyn VectorIndex>,
+) -> Result<Vec<SearchResult>> {
+    if options.limit == 0 {
+        return Ok(vec![]);
+    }
+
+    // Generate query embedding using the asymmetric query hook.
+    let query_vec = embedder.embed_query(query)?;
 
     if query_vec.is_empty() {
         return Ok(vec![]);
     }
 
+    // Over-fetch when filtering out test symbols so we still fill `options.limit`.
+    let fetch_limit = if options.exclude_tests {
+        options
+            .limit
+            .saturating_mul(4)
+            .max(options.limit.saturating_add(20))
+    } else {
+        options.limit
+    };
+
     // Search vector index directly (handles typos, natural language, etc.)
-    let vector_results = index.search(&query_vec, limit)?;
+    let vector_results = index.search(&query_vec, fetch_limit)?;
 
     // Map vector results to symbols
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(options.limit);
     for (id, score) in vector_results {
         if let Ok(symbol) = storage.get_symbol(SymbolId(id)) {
+            if options.exclude_tests && is_test_symbol(&symbol, storage.as_ref()) {
+                continue;
+            }
             results.push(SearchResult {
                 symbol,
                 score,
                 context: None,
             });
+            if results.len() >= options.limit {
+                break;
+            }
         }
     }
 

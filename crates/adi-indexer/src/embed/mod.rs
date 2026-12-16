@@ -24,8 +24,20 @@ pub const CANDLE_DIMENSIONS: u32 = 768;
 
 /// A source of text embeddings.
 pub trait Embedder: std::fmt::Debug + Send + Sync {
-    /// Embed a batch of texts.
+    /// Embed a batch of document texts.
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+
+    /// Embed a single search query.
+    ///
+    /// Defaults to [`Self::embed`] with a one-element slice, which is right for symmetric models.
+    /// Asymmetric models (like `embeddinggemma` or `qwen3-embedding`) override this so queries get
+    /// their query prompt while [`Self::embed`] prepends the document prompt.
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        self.embed(&[query])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| EmbedError::Embedding("embedder returned no vector for query".into()))
+    }
 
     /// Width of the vectors this embedder produces.
     fn dimensions(&self) -> u32;

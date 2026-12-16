@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use adi_indexer::embed::{Embedder, NoEmbedder};
-use adi_indexer::{Indexer, Symbol, SymbolNode};
+use adi_indexer::{Indexer, SearchOptions, Symbol, SymbolNode};
 use clap::Subcommand;
 
 use crate::format::print_json;
@@ -32,6 +32,21 @@ pub(crate) enum IndexerCommand {
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Exclude unit test files, `mod tests`, and symbols inside test modules (default: true).
+        /// Pass `--exclude-tests=false` or `--include-tests` to include them.
+        #[arg(
+            long = "exclude-tests",
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            require_equals = true,
+            action = clap::ArgAction::Set,
+        )]
+        exclude_tests: bool,
+        /// Include unit test files and test modules in results (shorthand for
+        /// `--exclude-tests=false`).
+        #[arg(long = "include-tests")]
+        include_tests: bool,
         #[arg(long)]
         path: Option<PathBuf>,
         #[arg(long)]
@@ -139,9 +154,19 @@ pub(crate) fn run_indexer(command: IndexerCommand) -> Result<(), String> {
         IndexerCommand::Search {
             query,
             limit,
+            exclude_tests,
+            include_tests,
             path,
             json,
-        } => search(&query, limit, path.as_deref(), json),
+        } => search(
+            &query,
+            SearchOptions {
+                limit,
+                exclude_tests: exclude_tests && !include_tests,
+            },
+            path.as_deref(),
+            json,
+        ),
         IndexerCommand::Symbols {
             query,
             limit,
@@ -215,10 +240,15 @@ fn index(path: Option<&Path>, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn search(query: &str, limit: usize, path: Option<&Path>, json: bool) -> Result<(), String> {
+fn search(
+    query: &str,
+    options: SearchOptions,
+    path: Option<&Path>,
+    json: bool,
+) -> Result<(), String> {
     let indexer = open(path)?;
-    let results =
-        block_on(indexer.search(query, limit)).map_err(|e| format!("search failed: {e}"))?;
+    let results = block_on(indexer.search_with_options(query, options))
+        .map_err(|e| format!("search failed: {e}"))?;
 
     if json {
         print_json(&results);
@@ -586,9 +616,56 @@ mod tests {
     #[test]
     fn search_takes_a_query_and_defaults_its_limit() {
         match parse(&["search", "retry failed uploads"]) {
-            IndexerCommand::Search { query, limit, .. } => {
+            IndexerCommand::Search {
+                query,
+                limit,
+                exclude_tests,
+                include_tests,
+                ..
+            } => {
                 assert_eq!(query, "retry failed uploads");
                 assert_eq!(limit, 10);
+                assert!(exclude_tests);
+                assert!(!include_tests);
+            }
+            other => panic!("got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_exclude_tests_flag_accepts_default_override_and_include_tests() {
+        match parse(&["search", "--exclude-tests", "retry failed uploads"]) {
+            IndexerCommand::Search {
+                query,
+                exclude_tests,
+                ..
+            } => {
+                assert_eq!(query, "retry failed uploads");
+                assert!(exclude_tests);
+            }
+            other => panic!("got {other:?}"),
+        }
+
+        match parse(&["search", "--exclude-tests=false", "retry failed uploads"]) {
+            IndexerCommand::Search {
+                query,
+                exclude_tests,
+                ..
+            } => {
+                assert_eq!(query, "retry failed uploads");
+                assert!(!exclude_tests);
+            }
+            other => panic!("got {other:?}"),
+        }
+
+        match parse(&["search", "--include-tests", "retry failed uploads"]) {
+            IndexerCommand::Search {
+                query,
+                include_tests,
+                ..
+            } => {
+                assert_eq!(query, "retry failed uploads");
+                assert!(include_tests);
             }
             other => panic!("got {other:?}"),
         }

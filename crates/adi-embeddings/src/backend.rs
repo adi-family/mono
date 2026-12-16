@@ -39,7 +39,7 @@ pub enum Runtime {
     /// jina-embeddings-v2-base-code. Exists only in a binary built with the `candle` cargo
     /// feature; see `EmbeddingBackends::build`.
     Candle,
-    /// A local model server's `/api/embeddings`, one request per text.
+    /// A local model server's batched `/api/embed` endpoint (`input: [...]`).
     Ollama,
     /// Any OpenAI-compatible `/v1/embeddings` endpoint.
     #[serde(rename = "openai")]
@@ -134,6 +134,19 @@ pub struct EmbeddingBackendManifest {
     /// variable is set — the global secret of the same name. A name, not a secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    /// Prepended verbatim to every document text passed to [`Embedder::embed`]. Empty/absent for
+    /// symmetric models; asymmetric models like `embeddinggemma` (`"title: none | text: "`) or
+    /// `nomic-embed-text` (`"search_document: "`) use this so indexed texts match how the model
+    /// was trained. Trailing whitespace is significant and preserved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_prefix: Option<String>,
+    /// Prepended verbatim to every search query passed to [`Embedder::embed_query`]. Empty/absent
+    /// for symmetric models; asymmetric models like `embeddinggemma`
+    /// (`"task: code retrieval | query: "`) or `qwen3-embedding` (`"Instruct: ...\nQuery: "`)
+    /// use this so queries land in the right side of the embedding space. Trailing whitespace is
+    /// significant and preserved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_prefix: Option<String>,
     /// Other backend ids, tried in order if this one's runtime fails to build or fails to
     /// answer. Refused at save time (see [`EmbeddingBackends::save`]) and re-checked at resolve
     /// time if a fallback's model or dimensions no longer match this backend's — see
@@ -414,19 +427,19 @@ pub(crate) fn build_embedder(
     config: &Config,
     manifest: &EmbeddingBackendManifest,
 ) -> Result<Arc<dyn Embedder>> {
-    match manifest.runtime {
-        Runtime::Candle => build_candle(),
+    let base: Arc<dyn Embedder> = match manifest.runtime {
+        Runtime::Candle => build_candle()?,
         Runtime::Ollama => {
             let host = manifest.base_url.clone().unwrap_or_default();
-            Ok(Arc::new(OllamaEmbedder::new(
+            Arc::new(OllamaEmbedder::new(
                 host,
                 manifest.model.clone(),
                 manifest.dimensions,
-            )))
+            ))
         }
         Runtime::OpenAi => {
             let base_url = manifest.base_url.clone().unwrap_or_default();
-            Ok(Arc::new(
+            Arc::new(
                 OpenAiEmbedder::new(
                     base_url,
                     manifest.model.clone(),
@@ -434,9 +447,71 @@ pub(crate) fn build_embedder(
                     manifest.api_key_env.clone(),
                 )
                 .with_secrets(adi_secrets::Secrets::with_config(config.clone())),
-            ))
+            )
         }
-        Runtime::Hash => Ok(Arc::new(HashEmbedder)),
+        Runtime::Hash => Arc::new(HashEmbedder),
+    };
+    let doc_prefix = manifest
+        .doc_prefix
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let query_prefix = manifest
+        .query_prefix
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if doc_prefix.is_some() || query_prefix.is_some() {
+        Ok(Arc::new(PrefixedEmbedder {
+            inner: base,
+            doc_prefix,
+            query_prefix,
+        }))
+    } else {
+        Ok(base)
+    }
+}
+
+/// Wraps any [`Embedder`] with optional asymmetric document and query prefixes.
+///
+/// `embed` prepends `doc_prefix` (if configured) to every document text; `embed_query` prepends
+/// `query_prefix` (if configured) and delegates directly to `inner.embed_query` without applying
+/// `doc_prefix`, so models that only want a query instruction (like `qwen3-embedding`) leave
+/// documents raw and queries prompted.
+#[derive(Debug)]
+struct PrefixedEmbedder {
+    inner: Arc<dyn Embedder>,
+    doc_prefix: Option<String>,
+    query_prefix: Option<String>,
+}
+
+impl Embedder for PrefixedEmbedder {
+    fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+        let Some(prefix) = self.doc_prefix.as_deref() else {
+            return self.inner.embed(texts);
+        };
+        if texts.is_empty() {
+            return Ok(vec![]);
+        }
+        let prefixed: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
+        let refs: Vec<&str> = prefixed.iter().map(String::as_str).collect();
+        self.inner.embed(&refs)
+    }
+
+    fn embed_query(&self, query: &str) -> std::result::Result<Vec<f32>, EmbedError> {
+        let Some(prefix) = self.query_prefix.as_deref() else {
+            return self.inner.embed_query(query);
+        };
+        let prefixed = format!("{prefix}{query}");
+        self.inner.embed_query(&prefixed)
+    }
+
+    fn dimensions(&self) -> u32 {
+        self.inner.dimensions()
+    }
+
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
     }
 }
 
@@ -473,6 +548,17 @@ impl Embedder for FailoverEmbedder {
         for embedder in &self.chain {
             match embedder.embed(texts) {
                 Ok(vectors) => return Ok(vectors),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| EmbedError::Unavailable("empty failover chain".into())))
+    }
+
+    fn embed_query(&self, query: &str) -> std::result::Result<Vec<f32>, EmbedError> {
+        let mut last = None;
+        for embedder in &self.chain {
+            match embedder.embed_query(query) {
+                Ok(vector) => return Ok(vector),
                 Err(e) => last = Some(e),
             }
         }
@@ -783,5 +869,101 @@ mod tests {
             768,
             "the primary's own width, not the stale fallback's"
         );
+    }
+
+    #[test]
+    fn doc_and_query_prefixes_round_trip_with_trailing_whitespace_preserved() {
+        let store = scratch("prefixes");
+        let manifest = EmbeddingBackendManifest {
+            model: "embeddinggemma".into(),
+            doc_prefix: Some("title: none | text: ".into()),
+            query_prefix: Some("task: code retrieval | query: ".into()),
+            ..ollama_manifest()
+        };
+        store.save("gemma", manifest).expect("save");
+        let read = store.get("gemma").expect("get").expect("present");
+        assert_eq!(
+            read.manifest.doc_prefix.as_deref(),
+            Some("title: none | text: ")
+        );
+        assert_eq!(
+            read.manifest.query_prefix.as_deref(),
+            Some("task: code retrieval | query: ")
+        );
+    }
+
+    #[test]
+    fn prefixed_embedder_applies_doc_and_query_prefixes_independently() {
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct SpyEmbedder {
+            seen: Mutex<Vec<String>>,
+        }
+
+        impl Embedder for SpyEmbedder {
+            fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+                let mut seen = self.seen.lock().expect("lock");
+                for &t in texts {
+                    seen.push(t.to_string());
+                }
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+
+            fn dimensions(&self) -> u32 {
+                2
+            }
+
+            fn model_name(&self) -> &str {
+                "spy"
+            }
+        }
+
+        let spy = Arc::new(SpyEmbedder::default());
+        let wrapped = PrefixedEmbedder {
+            inner: spy.clone(),
+            doc_prefix: Some("title: none | text: ".into()),
+            query_prefix: Some("task: code retrieval | query: ".into()),
+        };
+
+        wrapped.embed(&["fn foo() {}"]).expect("embed doc");
+        wrapped.embed_query("where is foo").expect("embed query");
+
+        let seen = spy.seen.lock().expect("lock").clone();
+        assert_eq!(
+            seen,
+            vec![
+                "title: none | text: fn foo() {}",
+                "task: code retrieval | query: where is foo",
+            ]
+        );
+
+        // Query-only prefix (like qwen3-embedding) leaves documents raw.
+        let spy2 = Arc::new(SpyEmbedder::default());
+        let query_only = PrefixedEmbedder {
+            inner: spy2.clone(),
+            doc_prefix: None,
+            query_prefix: Some("Instruct: retrieve\nQuery: ".into()),
+        };
+        query_only.embed(&["fn bar() {}"]).expect("embed doc");
+        query_only.embed_query("bar").expect("embed query");
+        assert_eq!(
+            *spy2.seen.lock().expect("lock"),
+            vec!["fn bar() {}", "Instruct: retrieve\nQuery: bar"]
+        );
+
+        // FailoverEmbedder::embed_query preserves query_prefix rather than calling embed().
+        let spy3 = Arc::new(SpyEmbedder::default());
+        let failover = FailoverEmbedder {
+            model: "spy".into(),
+            dimensions: 2,
+            chain: vec![Arc::new(PrefixedEmbedder {
+                inner: spy3.clone(),
+                doc_prefix: Some("doc: ".into()),
+                query_prefix: Some("query: ".into()),
+            })],
+        };
+        failover.embed_query("hello").expect("failover query");
+        assert_eq!(*spy3.seen.lock().expect("lock"), vec!["query: hello"]);
     }
 }

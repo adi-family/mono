@@ -4,11 +4,11 @@
 
 > The embedding backend registry: named, configurable embedding backends (candle, ollama, an OpenAI-compatible endpoint, or the hash stub), resolved per consumer. Pure library.
 
-9 structs · 3 enums · 1 type alias across 7 files.
+10 structs · 3 enums · 1 type alias across 7 files.
 
 ## Index
 
-- [`src/backend.rs`](#srcbackendrs) — `Runtime`, `EmbeddingBackendManifest`, `EmbeddingBackend`, `EmbeddingBackends`, `FailoverEmbedder`
+- [`src/backend.rs`](#srcbackendrs) — `Runtime`, `EmbeddingBackendManifest`, `EmbeddingBackend`, `EmbeddingBackends`, `PrefixedEmbedder`, `FailoverEmbedder`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/ondemand.rs`](#srcondemandrs) — `TestResult`, `TestVerdict`
 - [`src/runtimes/hash.rs`](#srcruntimeshashrs) — `HashEmbedder`
@@ -54,6 +54,10 @@ pub struct EmbeddingBackendManifest {
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_prefix: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<String>,
     pub created_at: u64,
@@ -81,6 +85,19 @@ The on-disk store of backend definitions: `embeddings/backends/<id>.toml`.
 #[derive(Debug, Clone)]
 pub struct EmbeddingBackends {
     config: Config,
+}
+```
+
+### struct `PrefixedEmbedder`
+
+Wraps any `Embedder` with optional asymmetric document and query prefixes.
+
+```rust
+#[derive(Debug)]
+struct PrefixedEmbedder {
+    inner: Arc<dyn Embedder>,
+    doc_prefix: Option<String>,
+    query_prefix: Option<String>,
 }
 ```
 
@@ -188,6 +205,7 @@ pub struct OllamaEmbedder {
     host: String,
     model: String,
     dimensions: u32,
+    batch_size: usize,
 }
 ```
 

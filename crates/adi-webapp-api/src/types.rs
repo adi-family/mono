@@ -6614,6 +6614,12 @@ pub struct EmbeddingBackendDto {
     /// itself. This surface never displays or accepts a raw key value.
     #[serde(default)]
     pub api_key_env: String,
+    /// Prepended verbatim to every document text embedded with this backend.
+    #[serde(default)]
+    pub doc_prefix: String,
+    /// Prepended verbatim to every search query embedded with this backend.
+    #[serde(default)]
+    pub query_prefix: String,
     /// Other backend ids tried in order if this one fails — only ever backends declaring the same
     /// model and width, refused otherwise by the registry itself.
     #[serde(default)]
@@ -6674,6 +6680,10 @@ pub struct SaveEmbeddingBackend {
     pub base_url: String,
     #[serde(default)]
     pub api_key_env: String,
+    #[serde(default)]
+    pub doc_prefix: String,
+    #[serde(default)]
+    pub query_prefix: String,
     #[serde(default)]
     pub fallbacks: Vec<String>,
 }

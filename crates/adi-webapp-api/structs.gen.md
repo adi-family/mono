@@ -5992,6 +5992,10 @@ pub struct EmbeddingBackendDto {
     #[serde(default)]
     pub api_key_env: String,
     #[serde(default)]
+    pub doc_prefix: String,
+    #[serde(default)]
+    pub query_prefix: String,
+    #[serde(default)]
     pub fallbacks: Vec<String>,
     pub created_at: u64,
     pub updated_at: u64,
@@ -6048,6 +6052,10 @@ pub struct SaveEmbeddingBackend {
     pub base_url: String,
     #[serde(default)]
     pub api_key_env: String,
+    #[serde(default)]
+    pub doc_prefix: String,
+    #[serde(default)]
+    pub query_prefix: String,
     #[serde(default)]
     pub fallbacks: Vec<String>,
 }

@@ -80,10 +80,13 @@ impl OllamaEmbedder {
 }
 
 impl Embedder for OllamaEmbedder {
-    /// One request per text — see `adi_embeddings::runtimes::ollama`, which carries this
-    /// crate's own calibration note in full.
+    /// Batched `/api/embed` — delegates to `adi_embeddings::OllamaEmbedder`.
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         self.0.embed(texts)
+    }
+
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbedError> {
+        self.0.embed_query(query)
     }
 
     fn dimensions(&self) -> u32 {

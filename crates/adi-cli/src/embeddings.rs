@@ -70,6 +70,15 @@ pub(crate) enum EmbeddingsCommand {
         /// accepts a raw key value.
         #[arg(long = "api-key-env")]
         api_key_env: Option<String>,
+        /// Prepended verbatim to every document text embedded with this backend (e.g.
+        /// `"title: none | text: "` for `embeddinggemma`). Trailing whitespace is preserved.
+        #[arg(long = "doc-prefix")]
+        doc_prefix: Option<String>,
+        /// Prepended verbatim to every search query embedded with this backend (e.g.
+        /// `"task: code retrieval | query: "` for `embeddinggemma`). Trailing whitespace is
+        /// preserved.
+        #[arg(long = "query-prefix")]
+        query_prefix: Option<String>,
         /// Repeatable: another backend id to fail over to if this one fails to build or answer.
         /// Refused unless it declares the same model and width: failover never
         /// switches models.
@@ -172,6 +181,8 @@ pub(crate) fn run_embeddings(adi: Adi, command: EmbeddingsCommand) -> Result<(),
             dimensions,
             base_url,
             api_key_env,
+            doc_prefix,
+            query_prefix,
             fallbacks,
         } => {
             let runtime = parse_runtime(&runtime)?;
@@ -189,6 +200,9 @@ pub(crate) fn run_embeddings(adi: Adi, command: EmbeddingsCommand) -> Result<(),
                 dimensions: dims,
                 base_url: clean(base_url),
                 api_key_env: clean(api_key_env),
+                // Trailing whitespace in prompt prefixes is significant — preserve verbatim.
+                doc_prefix: doc_prefix.filter(|s| !s.is_empty()),
+                query_prefix: query_prefix.filter(|s| !s.is_empty()),
                 fallbacks: fallbacks
                     .into_iter()
                     .map(|f| f.trim().to_string())
@@ -360,6 +374,12 @@ fn print_backend(backend: &EmbeddingBackend) {
     }
     if let Some(env) = m.api_key_env.as_deref().filter(|v| !v.is_empty()) {
         println!("api key env     {env}");
+    }
+    if let Some(prefix) = m.doc_prefix.as_deref().filter(|v| !v.is_empty()) {
+        println!("doc prefix      {prefix:?}");
+    }
+    if let Some(prefix) = m.query_prefix.as_deref().filter(|v| !v.is_empty()) {
+        println!("query prefix    {prefix:?}");
     }
     if m.fallbacks.is_empty() {
         println!("fallbacks       none");

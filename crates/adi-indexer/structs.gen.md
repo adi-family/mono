@@ -4,7 +4,7 @@
 
 > The code indexer: tree-sitter parsing into a per-project SQLite index of files, symbols, and the call graph, searchable by name (FTS5), by path, or by meaning (jina code embeddings over a usearch vector index). Pure library — `adi-mono indexer` is its CLI.
 
-79 structs · 11 enums · 3 type aliases across 41 files.
+80 structs · 11 enums · 3 type aliases across 42 files.
 
 ## Index
 
@@ -42,6 +42,7 @@
 - [`src/parser/treesitter/analyzers/base.rs`](#srcparsertreesitteranalyzersbasers) — `AnalyzerBase`
 - [`src/parser/treesitter/analyzers/generic.rs`](#srcparsertreesitteranalyzersgenericrs) — `GenericAnalyzer`
 - [`src/parser/treesitter/mod.rs`](#srcparsertreesittermodrs) — `TreeSitterParser`
+- [`src/search/mod.rs`](#srcsearchmodrs) — `SearchOptions`
 - [`src/search/usearch.rs`](#srcsearchusearchrs) — `UsearchIndex`
 - [`src/storage/mmap.rs`](#srcstoragemmaprs) — `Header`, `EmbeddingStore`, `EmbeddingIterator`
 - [`src/storage/mod.rs`](#srcstoragemodrs) — `PendingRef`, `VectorUpdate`, `StructureRow`
@@ -871,6 +872,22 @@ Tree-sitter parser over the grammars this build links in (see `crate::lang`).
 ```rust
 #[derive(Debug)]
 pub struct TreeSitterParser;
+```
+
+---
+
+## `src/search/mod.rs`
+
+### struct `SearchOptions`
+
+Options controlling semantic `search_with_options`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub limit: usize,
+    pub exclude_tests: bool,
+}
 ```
 
 ---

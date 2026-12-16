@@ -102,6 +102,7 @@ pub use graph::{
     SymbolMetrics, calculate_metrics, detect_cycles, find_call_path, get_entry_points,
     get_leaf_nodes, get_transitive_callees, get_transitive_callers, get_usage_stats,
 };
+pub use search::SearchOptions;
 pub use storage::sqlite::SqliteStorage;
 pub use structure::{Structure, hamming};
 pub use types::*;
@@ -306,9 +307,18 @@ impl Indexer {
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-        search::search(
+        self.search_with_options(query, SearchOptions::new(limit))
+            .await
+    }
+
+    pub async fn search_with_options(
+        &self,
+        query: &str,
+        options: SearchOptions,
+    ) -> Result<Vec<SearchResult>> {
+        search::search_with_options(
             query,
-            limit,
+            options,
             self.storage.clone(),
             self.embedder.clone(),
             self.index.clone(),

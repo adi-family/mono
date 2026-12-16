@@ -197,6 +197,8 @@ fn manifest_from(req: SaveEmbeddingBackend, runtime: Runtime) -> EmbeddingBacken
         dimensions,
         base_url: blank_to_none(&req.base_url),
         api_key_env: blank_to_none(&req.api_key_env),
+        doc_prefix: (!req.doc_prefix.is_empty()).then_some(req.doc_prefix),
+        query_prefix: (!req.query_prefix.is_empty()).then_some(req.query_prefix),
         fallbacks: req
             .fallbacks
             .into_iter()
@@ -279,6 +281,8 @@ fn backend_dto(backend: &EmbeddingBackend, used_by: Vec<String>) -> EmbeddingBac
         dimensions: m.dimensions,
         base_url: m.base_url.clone().unwrap_or_default(),
         api_key_env: m.api_key_env.clone().unwrap_or_default(),
+        doc_prefix: m.doc_prefix.clone().unwrap_or_default(),
+        query_prefix: m.query_prefix.clone().unwrap_or_default(),
         fallbacks: m.fallbacks.clone(),
         created_at: m.created_at,
         updated_at: m.updated_at,

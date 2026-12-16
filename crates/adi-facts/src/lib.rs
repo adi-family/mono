@@ -810,7 +810,9 @@ impl FactStore {
         let db = self.read_db(base)?;
         let embedder = self.embedder.get()?;
         let model = embedder.model_name().to_string();
-        let wanted = embed_one(embedder.as_ref(), query)?;
+        let wanted = embedder
+            .embed_query(query)
+            .map_err(|e| Error::Embed(e.to_string()))?;
 
         let mut vectors = Vec::new();
         for node in db.nodes()? {

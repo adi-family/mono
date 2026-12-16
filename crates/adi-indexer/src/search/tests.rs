@@ -228,4 +228,187 @@ mod tests {
         let results = index.search(&vector, 1).unwrap();
         assert_eq!(results.len(), 1);
     }
+
+    #[test]
+    fn test_is_test_file_heuristics() {
+        use crate::search::is_test_file;
+        use std::path::Path;
+
+        // Dedicated test files and directories
+        assert!(is_test_file(Path::new("crates/foo/src/cache_tests.rs")));
+        assert!(is_test_file(Path::new("crates/foo/src/cache_test.rs")));
+        assert!(is_test_file(Path::new("crates/foo/src/tests.rs")));
+        assert!(is_test_file(Path::new("crates/foo/tests/integration.rs")));
+        assert!(is_test_file(Path::new("apps/ui/src/lib/users.test.ts")));
+        assert!(is_test_file(Path::new("apps/ui/src/lib/users.spec.tsx")));
+        assert!(is_test_file(Path::new("apps/ui/src/__tests__/app.js")));
+        assert!(is_test_file(Path::new("py/test_search.py")));
+        assert!(is_test_file(Path::new("pkg/handler_test.go")));
+
+        // Regular production files
+        assert!(!is_test_file(Path::new("crates/foo/src/lib.rs")));
+        assert!(!is_test_file(Path::new("crates/foo/src/ondemand.rs")));
+        assert!(!is_test_file(Path::new("crates/foo/src/test_helpers.rs")));
+        assert!(!is_test_file(Path::new("apps/ui/src/lib/users.ts")));
+    }
+
+    #[test]
+    fn test_semantic_search_excludes_tests_by_default_and_uses_embed_query() {
+        use crate::embed::Embedder;
+        use crate::search::{SearchOptions, search_with_options};
+        use crate::storage::{Storage, sqlite::SqliteStorage};
+        use crate::types::{
+            File, FileId, Language, Location, Symbol, SymbolId, SymbolKind, Visibility,
+        };
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct QuerySpyEmbedder {
+            doc_calls: AtomicUsize,
+            query_calls: AtomicUsize,
+        }
+
+        impl Embedder for QuerySpyEmbedder {
+            fn embed(&self, texts: &[&str]) -> crate::embed::Result<Vec<Vec<f32>>> {
+                self.doc_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+
+            fn embed_query(&self, _query: &str) -> crate::embed::Result<Vec<f32>> {
+                self.query_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![1.0, 0.0])
+            }
+
+            fn dimensions(&self) -> u32 {
+                2
+            }
+
+            fn model_name(&self) -> &'static str {
+                "spy"
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let storage: Arc<dyn Storage> =
+            Arc::new(SqliteStorage::open(&dir.path().join("index.db")).unwrap());
+        let index: Arc<dyn VectorIndex> =
+            Arc::new(UsearchIndex::with_config(dir.path(), 2, 16, 64, 32).unwrap());
+
+        let prod_file = storage
+            .insert_file(&File {
+                id: FileId(0),
+                path: PathBuf::from("src/lib.rs"),
+                language: Language::Rust,
+                hash: "a".into(),
+                size: 100,
+                description: None,
+            })
+            .unwrap();
+        let test_file = storage
+            .insert_file(&File {
+                id: FileId(0),
+                path: PathBuf::from("src/lib_tests.rs"),
+                language: Language::Rust,
+                hash: "b".into(),
+                size: 100,
+                description: None,
+            })
+            .unwrap();
+
+        let make_sym = |name: &str,
+                        kind: SymbolKind,
+                        file_id: FileId,
+                        file_path: &str,
+                        parent_id: Option<SymbolId>| Symbol {
+            id: SymbolId(0),
+            name: name.into(),
+            kind,
+            file_id,
+            file_path: PathBuf::from(file_path),
+            location: Location::new(1, 0, 5, 0, 0, 10),
+            parent_id,
+            signature: None,
+            description: None,
+            doc_comment: None,
+            visibility: Visibility::Public,
+            is_entry_point: false,
+            structure: None,
+        };
+
+        let prod_id = storage
+            .insert_symbol(&make_sym(
+                "handle_request",
+                SymbolKind::Function,
+                prod_file,
+                "src/lib.rs",
+                None,
+            ))
+            .unwrap();
+        let mod_tests_id = storage
+            .insert_symbol(&make_sym(
+                "tests",
+                SymbolKind::Module,
+                prod_file,
+                "src/lib.rs",
+                None,
+            ))
+            .unwrap();
+        let inline_test_id = storage
+            .insert_symbol(&make_sym(
+                "checks_request",
+                SymbolKind::Function,
+                prod_file,
+                "src/lib.rs",
+                Some(mod_tests_id),
+            ))
+            .unwrap();
+        let dedicated_test_id = storage
+            .insert_symbol(&make_sym(
+                "verifies_request",
+                SymbolKind::Function,
+                test_file,
+                "src/lib_tests.rs",
+                None,
+            ))
+            .unwrap();
+
+        for id in [prod_id, mod_tests_id, inline_test_id, dedicated_test_id] {
+            index.add(id.0, &[1.0, 0.0]).unwrap();
+        }
+
+        let embedder = Arc::new(QuerySpyEmbedder::default());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Default: exclude_tests = true -> only production symbol returned.
+        let filtered = rt
+            .block_on(search_with_options(
+                "request handler",
+                SearchOptions::new(10),
+                storage.clone(),
+                embedder.clone(),
+                index.clone(),
+            ))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].symbol.id, prod_id);
+        assert_eq!(embedder.query_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(embedder.doc_calls.load(Ordering::SeqCst), 0);
+
+        // Opt-in: exclude_tests = false -> all 4 symbols returned.
+        let unfiltered = rt
+            .block_on(search_with_options(
+                "request handler",
+                SearchOptions {
+                    limit: 10,
+                    exclude_tests: false,
+                },
+                storage,
+                embedder,
+                index,
+            ))
+            .unwrap();
+        assert_eq!(unfiltered.len(), 4);
+    }
 }

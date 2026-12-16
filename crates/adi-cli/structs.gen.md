@@ -513,6 +513,10 @@ pub(crate) enum EmbeddingsCommand {
         base_url: Option<String>,
         #[arg(long = "api-key-env")]
         api_key_env: Option<String>,
+        #[arg(long = "doc-prefix")]
+        doc_prefix: Option<String>,
+        #[arg(long = "query-prefix")]
+        query_prefix: Option<String>,
         #[arg(long = "fallback")]
         fallbacks: Vec<String>,
     },
@@ -736,6 +740,10 @@ pub(crate) enum IndexerCommand {
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        #[arg( long = "exclude-tests", default_value_t = true, default_missing_value = "true", num_args = 0..=1, require_equals = true, action = clap::ArgAction::Set, )]
+        exclude_tests: bool,
+        #[arg(long = "include-tests")]
+        include_tests: bool,
         #[arg(long)]
         path: Option<PathBuf>,
         #[arg(long)]

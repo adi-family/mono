@@ -658,11 +658,8 @@ impl KnowledgeStore {
         }
         let embedder = self.embedder.get()?;
         let vector = embedder
-            .embed(&[query])
-            .map_err(|e| Error::Embed(e.to_string()))?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+            .embed_query(query)
+            .map_err(|e| Error::Embed(e.to_string()))?;
         if vector.is_empty() {
             return Err(Error::Embed("the embedder returned no vector".into()));
         }
