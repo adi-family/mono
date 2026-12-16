@@ -20,6 +20,19 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.58.0 — 2026-12-16
+
+### Added
+
+- **Local embeddings & semantic code search upgrades**: added optional `doc_prefix` and `query_prefix` fields to embedding backend manifests (plus `Embedder::embed_query`, `--doc-prefix`/`--query-prefix` CLI flags, and API fields) so asymmetric models like `embeddinggemma` and `qwen3-embedding` use their trained prompts; excluded unit tests by default in semantic code search (`--exclude-tests`, with `--include-tests` / `--exclude-tests=false` to opt in); and switched `OllamaEmbedder` to batched `/api/embed` requests for faster local indexing.
+- **Zero-install `@adi/sdk` TypeScript client**: seeded a ready-to-use Bun TypeScript SDK for interacting with the local ADI platform.
+- **Marketplace external file references**: triggers and agents in marketplace bundles can now reference external files.
+- **Remote node directory browsing**: open directories on paired remote nodes directly from the primary UI.
+
+### Changed
+
+- **Primary UI polish**: unified chat status colors (waiting grey, running blue, question orange) and made pending awaits concise and actionable.
+
 ## 1.57.0 — 2026-12-13
 
 ### Added
