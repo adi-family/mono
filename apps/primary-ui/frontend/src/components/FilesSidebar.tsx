@@ -335,7 +335,7 @@ export function FilesSidebar() {
       <div className="flex shrink-0 items-center justify-between gap-1 pt-2 md:pt-0">
         <span className="truncate px-1 text-xs font-semibold tracking-tight">Files</span>
         <div className="flex shrink-0 items-center gap-0.5">
-          <NodeSelector mobileOnly owner="files-sidebar" />
+          <NodeSelector pathname="/files" mobileOnly owner="files-sidebar" />
           <Button
             type="button"
             variant="ghost"

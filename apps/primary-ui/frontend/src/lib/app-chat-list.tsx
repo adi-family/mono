@@ -153,7 +153,7 @@ function useListState() {
     document: ConversationsDocument,
     variables: localIndexVars,
     queryKey: localIndexKey,
-    transform: (data) => conversationIndexFromGraphql(data, undefined, includeHidden),
+    transform: (data) => conversationIndexFromGraphql(data, undefined, includeHidden, group),
   });
 
   const indexResults = useQueries({

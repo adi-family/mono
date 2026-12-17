@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   BarChart3,
   BookOpen,
@@ -8,7 +9,7 @@ import {
   Store,
   type LucideIcon,
 } from "lucide-react";
-import { NavLink } from "react-router-dom";
+import { Link } from "react-router-dom";
 
 import { cn } from "@design-system/ui";
 
@@ -56,7 +57,18 @@ function TabIcon({
   );
 }
 
-export function ShowcaseNavigation() {
+function isActiveRoute(pathname: string, to: string, end: boolean): boolean {
+  if (end) return pathname === to;
+  return pathname === to || pathname.startsWith(`${to}/`);
+}
+
+export const ShowcaseNavigation = memo(function ShowcaseNavigation({
+  pathname,
+}: {
+  pathname: string;
+}) {
+  const homeActive = isActiveRoute(pathname, "/", true);
+  const settingsActive = isActiveRoute(pathname, "/settings", false);
   return (
     <nav
       data-slot="global-navigation"
@@ -64,55 +76,53 @@ export function ShowcaseNavigation() {
       className="flex h-full w-full items-stretch justify-around px-2 pb-[env(safe-area-inset-bottom)] md:w-12 md:flex-col md:items-center md:justify-start md:px-0 md:pb-4"
     >
       <div className="flex flex-1 items-stretch justify-center md:h-11 md:w-full md:flex-none md:items-center">
-        <NavLink
+        <Link
           to="/"
-          end
           aria-label="ADI home"
           title="ADI home"
-          className={({ isActive }) => tabClass(isActive)}
+          aria-current={homeActive ? "page" : undefined}
+          className={tabClass(homeActive)}
         >
           {/* The ADI mark is the Home icon on every width; it follows the tab colour. */}
           <AdiLogo className="size-6 md:size-5" />
           <span className="md:sr-only">Home</span>
-        </NavLink>
+        </Link>
       </div>
       <div className="contents md:flex md:flex-col md:items-center md:gap-1">
-        {pages.map(({ to, label, icon }) => (
-          <NavLink
-            key={to}
-            to={to}
-            end={to !== "/marketplace" && to !== "/tasks" && to !== "/knowledge" && to !== "/files"}
-            aria-label={label}
-            title={label}
-            className={({ isActive }) => tabClass(isActive)}
-          >
-            {({ isActive }) => (
-              <>
-                <TabIcon icon={icon} active={isActive} />
-                <span className="md:sr-only">{label}</span>
-              </>
-            )}
-          </NavLink>
-        ))}
+        {pages.map(({ to, label, icon }) => {
+          const end =
+            to !== "/marketplace" && to !== "/tasks" && to !== "/knowledge" && to !== "/files";
+          const isActive = isActiveRoute(pathname, to, end);
+          return (
+            <Link
+              key={to}
+              to={to}
+              aria-label={label}
+              title={label}
+              aria-current={isActive ? "page" : undefined}
+              className={tabClass(isActive)}
+            >
+              <TabIcon icon={icon} active={isActive} />
+              <span className="md:sr-only">{label}</span>
+            </Link>
+          );
+        })}
       </div>
       {/* Background failures land in the event log, above Settings, rather than in the page. */}
       <div className="contents md:mt-auto md:flex md:shrink-0 md:flex-col md:items-center md:gap-1">
         <EventLogButton tabClass={tabClass} />
         {/* The new settings; its own page links on to the old ones for everything not moved yet. */}
-        <NavLink
+        <Link
           to="/settings"
           aria-label="Settings"
           title="Settings"
-          className={({ isActive }) => tabClass(isActive)}
+          aria-current={settingsActive ? "page" : undefined}
+          className={tabClass(settingsActive)}
         >
-          {({ isActive }) => (
-            <>
-              <TabIcon icon={Settings} active={isActive} />
-              <span className="md:sr-only">Settings</span>
-            </>
-          )}
-        </NavLink>
+          <TabIcon icon={Settings} active={settingsActive} />
+          <span className="md:sr-only">Settings</span>
+        </Link>
       </div>
     </nav>
   );
-}
+});

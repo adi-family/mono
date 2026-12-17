@@ -56,7 +56,10 @@ export function conversationToWire(conv: ConversationFieldsFragment): JsonObject
 }
 
 /** Map GraphQL `agents { ... conversations { total items } }` into the wire shape `conversationIndexOf()` expects. */
-export function conversationsIndexToWire(agentList: ConversationsQuery["agents"]): JsonObject {
+export function conversationsIndexToWire(
+  agentList: ConversationsQuery["agents"],
+  group: "agent" | "project" | "flat" | "machine" = "agent",
+): JsonObject {
   let total = 0;
   const agents = agentList.map((entry) => {
     total += entry.conversations.total;
@@ -85,17 +88,42 @@ export function conversationsIndexToWire(agentList: ConversationsQuery["agents"]
     };
   });
 
+  const groups: JsonObject[] =
+    group === "project"
+      ? (() => {
+          const byProject = new Map<
+            string,
+            { project: string | null; label: string; total: number; agents: string[] }
+          >();
+          for (const entry of agentList) {
+            if (entry.conversations.total <= 0) continue;
+            const project = entry.project ?? null;
+            const key = project ?? "~";
+            const bucket = byProject.get(key) ?? {
+              project,
+              label: project ?? "No project",
+              total: 0,
+              agents: [],
+            };
+            bucket.total += entry.conversations.total;
+            bucket.agents.push(entry.name);
+            byProject.set(key, bucket);
+          }
+          return [...byProject.values()];
+        })()
+      : agentList
+          .filter((entry) => entry.conversations.total > 0)
+          .map((entry) => ({
+            agent: entry.name,
+            label: entry.name,
+            total: entry.conversations.total,
+            agents: [entry.name],
+          }));
+
   return {
     total,
     asking_user: null,
-    groups: agentList
-      .filter((entry) => entry.conversations.total > 0)
-      .map((entry) => ({
-        project: null,
-        name: entry.name,
-        total: entry.conversations.total,
-        agents: [entry.name],
-      })),
+    groups,
     agents,
   };
 }
@@ -133,6 +161,7 @@ export async function graphqlConversationsWire(
     chatOffset?: number;
   },
   signal?: AbortSignal,
+  group: "agent" | "project" | "flat" | "machine" = "agent",
 ): Promise<{ wire: JsonObject; agentsInfo: JsonObject[] }> {
   const { agents } = await graphqlRequest(source, ConversationsDocument, vars, signal);
   const agentsInfo = agents.map((a) => ({
@@ -150,7 +179,7 @@ export async function graphqlConversationsWire(
     tags: a.tags,
   }));
   return {
-    wire: conversationsIndexToWire(agents),
+    wire: conversationsIndexToWire(agents, group),
     agentsInfo,
   };
 }

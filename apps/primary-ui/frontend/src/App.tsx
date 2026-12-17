@@ -65,14 +65,18 @@ function LegacyChatRedirect() {
   return <Navigate to={legacyChatDestination(pathname) ?? "/"} replace />;
 }
 
-export default function App() {
+function TrailingSlashGuard() {
   const { pathname, search, hash } = useLocation();
   if (pathname.length > 1 && pathname.endsWith("/")) {
     return <Navigate to={`${pathname.replace(/\/+$/, "")}${search}${hash}`} replace />;
   }
+  return null;
+}
 
+export default function App() {
   return (
     <AppChatProvider>
+      <TrailingSlashGuard />
       <Suspense
         fallback={
           <p role="status" className="text-muted-foreground p-5 text-sm">

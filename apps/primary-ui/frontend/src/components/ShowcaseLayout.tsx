@@ -1,4 +1,4 @@
-import { Suspense, useLayoutEffect, useState } from "react";
+import { memo, Suspense, useCallback, useLayoutEffect, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { Outlet, useLocation } from "react-router-dom";
 
@@ -11,64 +11,42 @@ import { ShowcaseNavigation } from "./ShowcaseNavigation";
 import { AppChatSidebar } from "./AppChatSidebar";
 import { NodeSelector } from "./NodeSelector";
 
-export function ShowcaseLayout() {
-  const [focusMode, setFocusMode] = useState(false);
-  const { pathname, search, hash, key } = useLocation();
-  const { theme, setTheme } = useTheme();
-  const isHome = pathname === "/";
-  const isTasks = pathname === "/tasks" || pathname.startsWith("/tasks/");
-  const isKnowledge = pathname === "/knowledge" || pathname.startsWith("/knowledge/");
-  const isFiles = pathname === "/files" || pathname.startsWith("/files/");
-  const isAnalytics = pathname === "/analytics" || pathname.startsWith("/analytics/");
-  const isMarketplace = pathname === "/marketplace" || pathname.startsWith("/marketplace/");
-  const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
-  const isInterface = pathname === "/interface";
-  const chatDetail =
-    isInterface &&
-    (new URLSearchParams(search).has("agent") || new URLSearchParams(search).has("run"));
-  const fileDetail =
-    isFiles && (Boolean(new URLSearchParams(search).get("path")) || pathname.startsWith("/files/"));
-  const title = isHome
-    ? "Home"
-    : isTasks
-      ? "Tasks"
-      : isKnowledge
-        ? "Knowledge"
-        : isFiles
-          ? "Files"
-          : isAnalytics
-            ? "Analytics"
-            : isMarketplace
-              ? "Marketplace"
-              : isSettings
-                ? "Settings"
-                : pathname === "/library/agents/layout-reviewer"
-                  ? "Layout reviewer"
-                  : pathname === "/library"
-                    ? "Components"
-                    : "Chats";
+interface ShowcaseLayoutFrameProps {
+  pathname: string;
+  mobileScreen: string;
+  focusMode: boolean;
+  onToggleFocus: () => void;
+  isHome: boolean;
+  isTasks: boolean;
+  isKnowledge: boolean;
+  isFiles: boolean;
+  isAnalytics: boolean;
+  isMarketplace: boolean;
+  isSettings: boolean;
+  isInterface: boolean;
+  title: string;
+  outletContext: Pick<ReturnType<typeof useTheme>, "theme" | "setTheme">;
+}
 
-  useLayoutEffect(() => {
-    if (!hash) window.scrollTo(0, 0);
-  }, [pathname, search, hash, key]);
-
+const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
+  pathname,
+  mobileScreen,
+  focusMode,
+  onToggleFocus,
+  isHome,
+  isTasks,
+  isKnowledge,
+  isFiles,
+  isAnalytics,
+  isMarketplace,
+  isSettings,
+  isInterface,
+  title,
+  outletContext,
+}: ShowcaseLayoutFrameProps) {
   return (
     <AppLayout
-      data-mobile-screen={
-        isInterface
-          ? chatDetail
-            ? "conversation"
-            : "chats"
-          : isFiles
-            ? fileDetail
-              ? "file"
-              : "files"
-            : isTasks
-              ? "tasks"
-              : isKnowledge
-                ? "knowledge"
-                : "page"
-      }
+      data-mobile-screen={mobileScreen}
       focusMode={focusMode}
       sidebarWidthStorageKey="adi.sidebar-width.v1"
       lang="en"
@@ -83,7 +61,7 @@ export function ShowcaseLayout() {
           >
             Skip to content
           </a>
-          <ShowcaseNavigation />
+          <ShowcaseNavigation pathname={pathname} />
         </>
       }
       workspaceControls={
@@ -95,7 +73,7 @@ export function ShowcaseLayout() {
           aria-label={focusMode ? "Restore navigation" : "Expand workspace"}
           title={focusMode ? "Restore navigation" : "Expand workspace"}
           aria-pressed={focusMode}
-          onClick={() => setFocusMode((current) => !current)}
+          onClick={onToggleFocus}
         >
           <svg
             aria-hidden="true"
@@ -138,7 +116,7 @@ export function ShowcaseLayout() {
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {/* The chat and files pages hide this topbar on phones and show their own copy in the sidebar. */}
-            <NodeSelector hideOnMobile={isInterface || isFiles} />
+            <NodeSelector pathname={pathname} hideOnMobile={isInterface || isFiles} />
           </div>
         </>
       }
@@ -161,8 +139,85 @@ export function ShowcaseLayout() {
           </p>
         }
       >
-        <Outlet context={{ theme, setTheme }} />
+        <Outlet context={outletContext} />
       </Suspense>
     </AppLayout>
+  );
+});
+
+export function ShowcaseLayout() {
+  const [focusMode, setFocusMode] = useState(false);
+  const { pathname, search, hash } = useLocation();
+  const { theme, setTheme } = useTheme();
+  const isHome = pathname === "/";
+  const isTasks = pathname === "/tasks" || pathname.startsWith("/tasks/");
+  const isKnowledge = pathname === "/knowledge" || pathname.startsWith("/knowledge/");
+  const isFiles = pathname === "/files" || pathname.startsWith("/files/");
+  const isAnalytics = pathname === "/analytics" || pathname.startsWith("/analytics/");
+  const isMarketplace = pathname === "/marketplace" || pathname.startsWith("/marketplace/");
+  const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
+  const isInterface = pathname === "/interface";
+  const chatDetail =
+    isInterface &&
+    (new URLSearchParams(search).has("agent") || new URLSearchParams(search).has("run"));
+  const fileDetail =
+    isFiles && (Boolean(new URLSearchParams(search).get("path")) || pathname.startsWith("/files/"));
+  const title = isHome
+    ? "Home"
+    : isTasks
+      ? "Tasks"
+      : isKnowledge
+        ? "Knowledge"
+        : isFiles
+          ? "Files"
+          : isAnalytics
+            ? "Analytics"
+            : isMarketplace
+              ? "Marketplace"
+              : isSettings
+                ? "Settings"
+                : pathname === "/library/agents/layout-reviewer"
+                  ? "Layout reviewer"
+                  : pathname === "/library"
+                    ? "Components"
+                    : "Chats";
+  const mobileScreen = isInterface
+    ? chatDetail
+      ? "conversation"
+      : "chats"
+    : isFiles
+      ? fileDetail
+        ? "file"
+        : "files"
+      : isTasks
+        ? "tasks"
+        : isKnowledge
+          ? "knowledge"
+          : "page";
+
+  useLayoutEffect(() => {
+    if (!hash && !isInterface) window.scrollTo(0, 0);
+  }, [pathname, hash, isInterface]);
+
+  const onToggleFocus = useCallback(() => setFocusMode((current) => !current), []);
+  const outletContext = useMemo(() => ({ theme, setTheme }), [theme, setTheme]);
+
+  return (
+    <ShowcaseLayoutFrame
+      pathname={pathname}
+      mobileScreen={mobileScreen}
+      focusMode={focusMode}
+      onToggleFocus={onToggleFocus}
+      isHome={isHome}
+      isTasks={isTasks}
+      isKnowledge={isKnowledge}
+      isFiles={isFiles}
+      isAnalytics={isAnalytics}
+      isMarketplace={isMarketplace}
+      isSettings={isSettings}
+      isInterface={isInterface}
+      title={title}
+      outletContext={outletContext}
+    />
   );
 }

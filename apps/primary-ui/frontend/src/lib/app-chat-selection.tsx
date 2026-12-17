@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -65,7 +66,7 @@ import { applyOverrides, entityOverrideKey, usePersonalOverrides } from "./perso
 const noAgents: Agent[] = [];
 
 function useSelectionState() {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const queryClient = useQueryClient();
@@ -189,7 +190,9 @@ function useSelectionState() {
   }, [enabled, activeSource, invalidSource, setSources]);
 
   function openConversation(ref: ConversationRef) {
-    navigate(conversationHref(ref));
+    const href = conversationHref(ref);
+    if (`${pathname}${search}` === href) return;
+    navigate(href);
   }
 
   function savedLaunch() {
@@ -204,9 +207,12 @@ function useSelectionState() {
     const available = agentResults[sourceList.indexOf(source)]?.data;
     const desired = name ?? (saved?.source === source ? saved?.agent : undefined);
     // An empty explicit agent keeps this a new chat while the destination's agents load.
-    navigate(
-      newChatHref(available ? chooseAgentName(available, desired) : (desired ?? ""), source),
+    const href = newChatHref(
+      available ? chooseAgentName(available, desired) : (desired ?? ""),
+      source,
     );
+    if (`${pathname}${search}` === href) return;
+    navigate(href);
   }
 
   /** Starts a new chat, inferring the machine from the agent choice and the last launch. */
@@ -300,12 +306,45 @@ function useSelectionState() {
 
 const ChatSelectionContext = createContext<ReturnType<typeof useSelectionState> | null>(null);
 
+interface ChatFleetValue {
+  sources: ReturnType<typeof useSelectionState>["sources"];
+  toggleSource: ReturnType<typeof useSelectionState>["toggleSource"];
+  fleetNodes: ReturnType<typeof useSelectionState>["fleetNodes"];
+  fleetLoading: ReturnType<typeof useSelectionState>["fleetLoading"];
+  fleetError: ReturnType<typeof useSelectionState>["fleetError"];
+}
+
+const ChatFleetContext = createContext<ChatFleetValue | null>(null);
+
 export function ChatSelectionProvider({ children }: { children: ReactNode }) {
-  return (
-    <ChatSelectionContext.Provider value={useSelectionState()}>
-      {children}
-    </ChatSelectionContext.Provider>
+  const state = useSelectionState();
+  const toggleSourceRef = useRef(state.toggleSource);
+  toggleSourceRef.current = state.toggleSource;
+  const stableToggleSource = useCallback((source?: string) => {
+    toggleSourceRef.current(source);
+  }, []);
+  const fleetValue = useMemo<ChatFleetValue>(
+    () => ({
+      sources: state.sources,
+      toggleSource: stableToggleSource,
+      fleetNodes: state.fleetNodes,
+      fleetLoading: state.fleetLoading,
+      fleetError: state.fleetError,
+    }),
+    [state.sources, stableToggleSource, state.fleetNodes, state.fleetLoading, state.fleetError],
   );
+  return (
+    <ChatFleetContext.Provider value={fleetValue}>
+      <ChatSelectionContext.Provider value={state}>{children}</ChatSelectionContext.Provider>
+    </ChatFleetContext.Provider>
+  );
+}
+
+/** Fleet machines and selected sources only. Stable across conversation switches. */
+export function useChatFleet() {
+  const value = useContext(ChatFleetContext);
+  if (!value) throw new Error("useChatFleet must be inside AppChatProvider.");
+  return value;
 }
 
 /** Which machines, agent and conversation are selected. Stable while a transcript polls or a draft changes. */

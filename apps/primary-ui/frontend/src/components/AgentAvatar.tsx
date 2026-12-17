@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Bot } from "lucide-react";
 import { cn } from "@design-system/ui";
 import { resolveAgentAvatarUrl } from "../lib/agent-avatars";
@@ -13,7 +13,7 @@ const SIZE_CLASSES: Record<AvatarSize, { box: string; icon: string }> = {
   xl: { box: "size-20", icon: "size-10" },
 };
 
-export function AgentAvatar({
+export const AgentAvatar = memo(function AgentAvatar({
   avatar,
   source,
   size = "xs",
@@ -61,4 +61,4 @@ export function AgentAvatar({
       )}
     </span>
   );
-}
+});

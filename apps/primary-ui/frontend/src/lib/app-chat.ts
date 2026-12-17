@@ -884,6 +884,7 @@ export async function getConversationIndex(
           ...(chatLimit !== undefined ? { chatLimit } : {}),
         },
         signal,
+        options.group ?? "agent",
       );
       data = gql.wire;
       agentsInfo = agentsOf({ agents: gql.agentsInfo }, source);
@@ -969,10 +970,11 @@ export function conversationIndexFromGraphql(
   data: ConversationsQuery,
   source?: string,
   includeHidden = false,
+  group: "agent" | "project" | "flat" | "machine" = "agent",
 ): ConversationIndex {
   const agentsInfo = agentsFromConversationsGraphql(data, source);
   return {
-    ...conversationIndexOf(conversationsIndexToWire(data.agents), source),
+    ...conversationIndexOf(conversationsIndexToWire(data.agents, group), source),
     ...(agentsInfo.length > 0 ? { agentsInfo } : {}),
     ...(includeHidden ? { includesHidden: true } : {}),
   };

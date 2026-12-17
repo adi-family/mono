@@ -1,12 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Check, LockKeyhole, Network } from "lucide-react";
-import { useLocation } from "react-router-dom";
 
 import { Button, cn } from "@design-system/ui";
 
 import { useAnalyticsSource } from "../lib/analytics-source";
-import { useChatSelection } from "../lib/app-chat-selection";
+import { useChatFleet } from "../lib/app-chat-selection";
 import { appHref } from "../lib/app-api";
 import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources";
 import { useFilesSource } from "../lib/files-source";
@@ -31,9 +30,8 @@ export type NodeSelection = {
   choose: (source?: string) => void;
 };
 
-function useSelection(): NodeSelection {
-  const { pathname } = useLocation();
-  const { sources, toggleSource } = useChatSelection();
+function useSelection(pathname: string): NodeSelection {
+  const { sources, toggleSource } = useChatFleet();
   const [analyticsSource, setAnalyticsSource] = useAnalyticsSource();
   const [filesSource, setFilesSource] = useFilesSource();
   const [knowledgeSource, setKnowledgeSource] = useKnowledgeSource();
@@ -121,7 +119,7 @@ function NodeSelectorMenu({
   onClose: (restoreFocus?: boolean) => void;
   owner?: string;
 }) {
-  const { fleetNodes, fleetLoading, fleetError } = useChatSelection();
+  const { fleetNodes, fleetLoading, fleetError } = useChatFleet();
   const element = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: 0, top: 0 });
   const role = selection.multiple ? "menuitemcheckbox" : "menuitemradio";
@@ -285,19 +283,21 @@ function NodeSelectorMenu({
  * browsed. The topbar is hidden below the mobile breakpoint on the chat page (see index.css), so
  * `hideOnMobile` drops that copy there and `mobileOnly` renders the same control inside the chat
  * sidebar's own header. */
-export function NodeSelector({
+export const NodeSelector = memo(function NodeSelector({
+  pathname = "/interface",
   mobileOnly = false,
   hideOnMobile = false,
   selection: override,
   owner,
 }: {
+  pathname?: string;
   mobileOnly?: boolean;
   hideOnMobile?: boolean;
   selection?: NodeSelection;
   owner?: string;
 }) {
   const isMobile = useIsMobile();
-  const pageSelection = useSelection();
+  const pageSelection = useSelection(pathname);
   const selection = override ?? pageSelection;
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
@@ -350,4 +350,4 @@ export function NodeSelector({
       )}
     </>
   );
-}
+});
