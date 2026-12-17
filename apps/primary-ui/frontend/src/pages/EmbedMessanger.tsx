@@ -50,16 +50,63 @@ export function EmbedMessanger() {
 
   const initialRun = params.get("run") ?? "";
   const initialAgent = params.get("activeAgent") ?? agentFilter[0] ?? "";
+  const initialDraft = params.get("draft") ?? params.get("prompt") ?? "";
 
   const [active, setActive] = useState<ConversationRef | null>(() =>
     initialRun && initialAgent ? { agent: initialAgent, runId: initialRun } : null,
   );
   const [selectedNewAgent, setSelectedNewAgent] = useState<string>(agentFilter[0] ?? "");
   const [search, setSearch] = useState("");
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(initialDraft);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [mobileView, setMobileView] = useState<"list" | "thread">(initialRun ? "thread" : "list");
+  const [mobileView, setMobileView] = useState<"list" | "thread">(
+    initialRun || initialDraft ? "thread" : "list",
+  );
+  const composerBoxRef = useRef<HTMLDivElement>(null);
+
+  const focusComposerEnd = () => {
+    requestAnimationFrame(() => {
+      const textarea = composerBoxRef.current?.querySelector("textarea");
+      if (textarea) {
+        textarea.focus();
+        const len = textarea.value.length;
+        textarea.setSelectionRange(len, len);
+      }
+    });
+  };
+
+  // Focus composer with cursor at end when opened with a prefilled draft, and clean the URL param.
+  useEffect(() => {
+    if (!initialDraft) return;
+    focusComposerEnd();
+    if (params.has("draft") || params.has("prompt")) {
+      const next = new URLSearchParams(params);
+      next.delete("draft");
+      next.delete("prompt");
+      setParams(next, { replace: true });
+    }
+    // Only run once on mount for the initial URL prefill.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Allow host dashboards to prefill the composer via postMessage without auto-sending.
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (!event.data || typeof event.data !== "object") return;
+      if (event.data.type === "adi:embed:prefill" && typeof event.data.draft === "string") {
+        if (event.data.newChat !== false) {
+          setActive(null);
+          setMobileView("thread");
+        }
+        setDraft(event.data.draft);
+        setSendError(null);
+        focusComposerEnd();
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
 
   const agentsQuery = useQuery({
     queryKey: ["embed-agents"],
@@ -369,7 +416,7 @@ export function EmbedMessanger() {
                 {targetAgent ? `Chat with ${targetAgent.name}` : "Start a new conversation"}
               </h2>
               <p className="text-muted-foreground max-w-xs text-xs">
-                Ask to draft an invoice, update statuses, add clients, or summarize receivables.
+                Send a message to start a new conversation.
               </p>
             </div>
             {availableAgents.length > 1 && (
@@ -405,7 +452,7 @@ export function EmbedMessanger() {
         )}
 
         {/* Composer */}
-        <div className="border-border shrink-0 border-t px-3 py-2.5 sm:px-4">
+        <div ref={composerBoxRef} className="border-border shrink-0 border-t px-3 py-2.5 sm:px-4">
           {sendError && (
             <p role="alert" className="text-destructive mb-2 text-xs">
               {sendError}
