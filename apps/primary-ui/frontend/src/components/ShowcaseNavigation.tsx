@@ -16,12 +16,12 @@ import { cn } from "@design-system/ui";
 import { AdiLogo } from "./AdiLogo";
 import { EventLogButton } from "./EventLog";
 
-const pages = [
+const pages: ReadonlyArray<{ to: string; label: string; icon: LucideIcon; end?: boolean }> = [
   { to: "/chats", label: "Chats", icon: MessageSquare },
   { to: "/tasks", label: "Tasks", icon: ListTree },
   { to: "/knowledge", label: "Knowledge", icon: BookOpen },
   { to: "/files", label: "Files", icon: FolderOpen },
-  { to: "/analytics", label: "Analytics", icon: BarChart3 },
+  { to: "/analytics", label: "Analytics", icon: BarChart3, end: true },
   { to: "/marketplace", label: "Marketplace", icon: Store },
 ];
 
@@ -89,13 +89,7 @@ export const ShowcaseNavigation = memo(function ShowcaseNavigation({
         </Link>
       </div>
       <div className="contents md:flex md:flex-col md:items-center md:gap-1">
-        {pages.map(({ to, label, icon }) => {
-          const end =
-            to !== "/chats" &&
-            to !== "/marketplace" &&
-            to !== "/tasks" &&
-            to !== "/knowledge" &&
-            to !== "/files";
+        {pages.map(({ to, label, icon, end = false }) => {
           const isActive = isActiveRoute(pathname, to, end);
           return (
             <Link

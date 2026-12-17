@@ -30,6 +30,26 @@ export type NodeSelection = {
   choose: (source?: string) => void;
 };
 
+function matchesRoute(pathname: string, prefix: string): boolean {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+function singleMachineSelection(
+  heading: string,
+  label: string,
+  source: string | undefined,
+  choose: (source?: string) => void,
+): NodeSelection {
+  return {
+    heading,
+    label,
+    multiple: false,
+    chosen: [source],
+    isChosen: (candidate) => candidate === source,
+    choose,
+  };
+}
+
 function useSelection(pathname: string): NodeSelection {
   const { sources, toggleSource } = useChatFleet();
   const [analyticsSource, setAnalyticsSource] = useAnalyticsSource();
@@ -38,66 +58,63 @@ function useSelection(pathname: string): NodeSelection {
   const [marketplaceSource, setMarketplaceSource] = useMarketplaceSource();
   const [settingsSource, setSettingsSource] = useSettingsSource();
   const [tasksSource, setTasksSource] = useTasksSource();
-  if (pathname === "/analytics" || pathname.startsWith("/analytics/")) {
-    return {
+
+  const singleRoutes: ReadonlyArray<{
+    prefix: string;
+    heading: string;
+    label: string;
+    source: string | undefined;
+    choose: (source?: string) => void;
+  }> = [
+    {
+      prefix: "/analytics",
       heading: "Analytics on",
       label: "Analytics machine",
-      multiple: false,
-      chosen: [analyticsSource],
-      isChosen: (source) => source === analyticsSource,
+      source: analyticsSource,
       choose: setAnalyticsSource,
-    };
-  }
-  if (pathname === "/files" || pathname.startsWith("/files/")) {
-    return {
+    },
+    {
+      prefix: "/files",
       heading: "Files on",
       label: "Files machine",
-      multiple: false,
-      chosen: [filesSource],
-      isChosen: (source) => source === filesSource,
+      source: filesSource,
       choose: setFilesSource,
-    };
-  }
-  if (pathname === "/knowledge" || pathname.startsWith("/knowledge/")) {
-    return {
+    },
+    {
+      prefix: "/knowledge",
       heading: "Knowledge on",
       label: "Knowledge machine",
-      multiple: false,
-      chosen: [knowledgeSource],
-      isChosen: (source) => source === knowledgeSource,
+      source: knowledgeSource,
       choose: setKnowledgeSource,
-    };
-  }
-  if (pathname === "/tasks" || pathname.startsWith("/tasks/")) {
-    return {
+    },
+    {
+      prefix: "/tasks",
       heading: "Tasks on",
       label: "Tasks machine",
-      multiple: false,
-      chosen: [tasksSource],
-      isChosen: (source) => source === tasksSource,
+      source: tasksSource,
       choose: setTasksSource,
-    };
-  }
-  if (pathname === "/settings" || pathname.startsWith("/settings/")) {
-    return {
+    },
+    {
+      prefix: "/settings",
       heading: "Settings of",
       label: "Settings machine",
-      multiple: false,
-      chosen: [settingsSource],
-      isChosen: (source) => source === settingsSource,
+      source: settingsSource,
       choose: setSettingsSource,
-    };
-  }
-  if (pathname === "/marketplace" || pathname.startsWith("/marketplace/")) {
-    return {
+    },
+    {
+      prefix: "/marketplace",
       heading: "Marketplace on",
       label: "Marketplace machine",
-      multiple: false,
-      chosen: [marketplaceSource],
-      isChosen: (source) => source === marketplaceSource,
+      source: marketplaceSource,
       choose: setMarketplaceSource,
-    };
+    },
+  ];
+
+  const matched = singleRoutes.find((route) => matchesRoute(pathname, route.prefix));
+  if (matched) {
+    return singleMachineSelection(matched.heading, matched.label, matched.source, matched.choose);
   }
+
   return {
     heading: pathname === "/" ? "Apps and sessions from" : "Sessions from",
     label: "Conversation sources",

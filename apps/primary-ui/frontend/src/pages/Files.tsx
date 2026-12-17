@@ -824,24 +824,13 @@ export function Files() {
     }
   }
 
-  const canUndo = isTextKind
-    ? textHistory.canUndo
-    : fileKind === "xlsx"
-      ? xlsxHistory.canUndo
-      : fileKind === "docx"
-        ? docxHistory.canUndo
-        : fileKind === "pptx"
-          ? pptxHistory.canUndo
-          : false;
-  const canRedo = isTextKind
-    ? textHistory.canRedo
-    : fileKind === "xlsx"
-      ? xlsxHistory.canRedo
-      : fileKind === "docx"
-        ? docxHistory.canRedo
-        : fileKind === "pptx"
-          ? pptxHistory.canRedo
-          : false;
+  const activeHistory = isTextKind
+    ? textHistory
+    : { xlsx: xlsxHistory, docx: docxHistory, pptx: pptxHistory }[
+        fileKind as "xlsx" | "docx" | "pptx"
+      ];
+  const canUndo = activeHistory?.canUndo ?? false;
+  const canRedo = activeHistory?.canRedo ?? false;
   const isEditableMode =
     !isSqliteKind &&
     activeMode !== "view" &&

@@ -244,6 +244,20 @@ export function FreeformContextMenu({
     : "My link";
 
   const isDialog = view !== "menu";
+  const viewLabels: Partial<Record<typeof view, string>> = {
+    "rename-app": "Set custom app name",
+    "rename-folder": "Rename folder",
+    "set-bg": "Set background image",
+    "create-shortcut": "Add custom icon",
+    "edit-shortcut": "Edit custom icon",
+  };
+  const menuLabel =
+    viewLabels[view] ??
+    (target.kind === "app"
+      ? `${target.app.name} actions`
+      : target.kind === "folder"
+        ? `${target.folder.name} folder actions`
+        : "Desktop actions");
 
   return createPortal(
     <div
@@ -251,23 +265,7 @@ export function FreeformContextMenu({
       data-slot="freeform-context-menu"
       data-context-kind={target.kind}
       role={isDialog ? "dialog" : "menu"}
-      aria-label={
-        view === "rename-app"
-          ? "Set custom app name"
-          : view === "rename-folder"
-            ? "Rename folder"
-            : view === "set-bg"
-              ? "Set background image"
-              : view === "create-shortcut"
-                ? "Add custom icon"
-                : view === "edit-shortcut"
-                  ? "Edit custom icon"
-                  : target.kind === "app"
-                    ? `${target.app.name} actions`
-                    : target.kind === "folder"
-                      ? `${target.folder.name} folder actions`
-                      : "Desktop actions"
-      }
+      aria-label={menuLabel}
       style={position}
       className={
         view === "create-shortcut" || view === "edit-shortcut"

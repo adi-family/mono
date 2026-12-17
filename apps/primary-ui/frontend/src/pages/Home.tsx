@@ -1011,6 +1011,17 @@ export function Home() {
     window.addEventListener("pointercancel", handleCancel);
   }
 
+  const appsStatusMessage = (() => {
+    if (loading) return "Loading apps…";
+    if (search) {
+      return apps.length
+        ? `${apps.length} ${apps.length === 1 ? "app" : "apps"} found.`
+        : `No apps found for “${query.trim()}”.`;
+    }
+    if (apps.length) return `${apps.length} apps.`;
+    return remote ? "No apps on the selected machines yet." : "No apps on this machine yet.";
+  })();
+
   const statusNotice = (
     <p
       role="status"
@@ -1019,17 +1030,7 @@ export function Home() {
         !loading && !search && apps.length > 0 && "sr-only",
       )}
     >
-      {loading
-        ? "Loading apps…"
-        : search
-          ? apps.length
-            ? `${apps.length} ${apps.length === 1 ? "app" : "apps"} found.`
-            : `No apps found for “${query.trim()}”.`
-          : apps.length
-            ? `${apps.length} apps.`
-            : remote
-              ? "No apps on the selected machines yet."
-              : "No apps on this machine yet."}
+      {appsStatusMessage}
     </p>
   );
 

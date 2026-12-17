@@ -12,20 +12,164 @@ import { ShowcaseNavigation } from "./ShowcaseNavigation";
 import { AppChatSidebar } from "./AppChatSidebar";
 import { NodeSelector } from "./NodeSelector";
 
+type RouteSection =
+  | "home"
+  | "chats"
+  | "tasks"
+  | "knowledge"
+  | "files"
+  | "analytics"
+  | "marketplace"
+  | "settings"
+  | "library-agent"
+  | "library";
+
+type SecondaryNavKind = "chat" | "files" | "components" | "none";
+
+interface RouteLayoutConfig {
+  title: string;
+  brand: "ADI" | "Design System";
+  joined: boolean;
+  secondaryNav: SecondaryNavKind;
+  darkSurface?: boolean;
+  hideNodeSelectorOnMobile?: boolean;
+  contentClassName?: string;
+}
+
+const JOINED_CONTENT_CLASS = "flex min-h-0 flex-col overflow-hidden p-0 sm:p-0";
+
+const ROUTE_LAYOUT: Record<RouteSection, RouteLayoutConfig> = {
+  home: {
+    title: "Home",
+    brand: "ADI",
+    joined: false,
+    secondaryNav: "none",
+    contentClassName: "flex",
+  },
+  chats: {
+    title: "Chats",
+    brand: "ADI",
+    joined: true,
+    secondaryNav: "chat",
+    darkSurface: true,
+    hideNodeSelectorOnMobile: true,
+    contentClassName: JOINED_CONTENT_CLASS,
+  },
+  tasks: {
+    title: "Tasks",
+    brand: "ADI",
+    joined: true,
+    secondaryNav: "none",
+    contentClassName: JOINED_CONTENT_CLASS,
+  },
+  knowledge: {
+    title: "Knowledge",
+    brand: "ADI",
+    joined: true,
+    secondaryNav: "none",
+    contentClassName: JOINED_CONTENT_CLASS,
+  },
+  files: {
+    title: "Files",
+    brand: "ADI",
+    joined: true,
+    secondaryNav: "files",
+    hideNodeSelectorOnMobile: true,
+    contentClassName: JOINED_CONTENT_CLASS,
+  },
+  analytics: {
+    title: "Analytics",
+    brand: "ADI",
+    joined: false,
+    secondaryNav: "none",
+  },
+  marketplace: {
+    title: "Marketplace",
+    brand: "ADI",
+    joined: false,
+    secondaryNav: "none",
+  },
+  settings: {
+    title: "Settings",
+    brand: "ADI",
+    joined: false,
+    secondaryNav: "none",
+  },
+  "library-agent": {
+    title: "Layout reviewer",
+    brand: "Design System",
+    joined: false,
+    secondaryNav: "components",
+  },
+  library: {
+    title: "Components",
+    brand: "Design System",
+    joined: false,
+    secondaryNav: "components",
+  },
+};
+
+const PREFIX_SECTIONS: ReadonlyArray<readonly [prefix: string, section: RouteSection]> = [
+  ["/tasks", "tasks"],
+  ["/knowledge", "knowledge"],
+  ["/files", "files"],
+  ["/analytics", "analytics"],
+  ["/marketplace", "marketplace"],
+  ["/settings", "settings"],
+];
+
+function resolveRouteSection(pathname: string): RouteSection {
+  if (pathname === "/") return "home";
+  if (isChatRoute(pathname)) return "chats";
+  if (pathname === "/library/agents/layout-reviewer") return "library-agent";
+  if (pathname === "/library" || pathname.startsWith("/library/")) return "library";
+  for (const [prefix, section] of PREFIX_SECTIONS) {
+    if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return section;
+  }
+  return "chats";
+}
+
+function resolveMobileScreen(section: RouteSection, pathname: string, search: string): string {
+  switch (section) {
+    case "chats": {
+      const params = new URLSearchParams(search);
+      const isDetail =
+        Boolean(chatRouteRunId(pathname)) || params.has("agent") || params.has("run");
+      return isDetail ? "conversation" : "chats";
+    }
+    case "files": {
+      const isDetail =
+        Boolean(new URLSearchParams(search).get("path")) || pathname.startsWith("/files/");
+      return isDetail ? "file" : "files";
+    }
+    case "tasks":
+      return "tasks";
+    case "knowledge":
+      return "knowledge";
+    default:
+      return "page";
+  }
+}
+
+function SecondarySidebar({ kind }: { kind: SecondaryNavKind }) {
+  switch (kind) {
+    case "chat":
+      return <AppChatSidebar />;
+    case "files":
+      return <FilesSidebar />;
+    case "components":
+      return <ComponentSidebar />;
+    case "none":
+      return null;
+  }
+}
+
 interface ShowcaseLayoutFrameProps {
   pathname: string;
   mobileScreen: string;
   focusMode: boolean;
   onToggleFocus: () => void;
-  isHome: boolean;
-  isTasks: boolean;
-  isKnowledge: boolean;
-  isFiles: boolean;
-  isAnalytics: boolean;
-  isMarketplace: boolean;
-  isSettings: boolean;
-  isInterface: boolean;
-  title: string;
+  route: RouteLayoutConfig;
   outletContext: Pick<ReturnType<typeof useTheme>, "theme" | "setTheme">;
 }
 
@@ -34,26 +178,20 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
   mobileScreen,
   focusMode,
   onToggleFocus,
-  isHome,
-  isTasks,
-  isKnowledge,
-  isFiles,
-  isAnalytics,
-  isMarketplace,
-  isSettings,
-  isInterface,
-  title,
+  route,
   outletContext,
 }: ShowcaseLayoutFrameProps) {
+  const hasTintedSidebar = route.secondaryNav === "chat" || route.secondaryNav === "files";
+
   return (
     <AppLayout
       data-mobile-screen={mobileScreen}
       focusMode={focusMode}
       sidebarWidthStorageKey="adi.sidebar-width.v1"
       lang="en"
-      className={isInterface || isTasks || isKnowledge || isFiles ? "overflow-hidden" : undefined}
-      surface={isInterface || isTasks || isKnowledge || isFiles ? "joined" : "separate"}
-      surfaceProps={isInterface ? { className: "dark:bg-black" } : undefined}
+      className={route.joined ? "overflow-hidden" : undefined}
+      surface={route.joined ? "joined" : "separate"}
+      surfaceProps={route.darkSurface ? { className: "dark:bg-black" } : undefined}
       primaryNavigation={
         <>
           <a
@@ -85,51 +223,34 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
           </svg>
         </Button>
       }
-      secondaryNavigation={
-        isInterface ? <AppChatSidebar /> : isFiles ? <FilesSidebar /> : <ComponentSidebar />
-      }
+      secondaryNavigation={<SecondarySidebar kind={route.secondaryNav} />}
       secondaryNavigationProps={
-        isInterface || isFiles ? { className: "bg-muted/50 dark:bg-background" } : undefined
+        hasTintedSidebar ? { className: "bg-muted/50 dark:bg-background" } : undefined
       }
-      hideSecondaryNavigation={
-        isHome || isTasks || isKnowledge || isAnalytics || isMarketplace || isSettings
-      }
+      hideSecondaryNavigation={route.secondaryNav === "none"}
       topbar={
         <>
           <div className="flex min-w-0 items-center gap-2">
-            <span className="text-muted-foreground hidden text-sm sm:inline">
-              {isHome ||
-              isInterface ||
-              isTasks ||
-              isKnowledge ||
-              isFiles ||
-              isAnalytics ||
-              isMarketplace ||
-              isSettings
-                ? "ADI"
-                : "Design System"}
-            </span>
+            <span className="text-muted-foreground hidden text-sm sm:inline">{route.brand}</span>
             <ChevronRight
               aria-hidden="true"
               className="text-muted-foreground hidden size-3.5 sm:block"
             />
-            <h1 className="truncate text-sm font-medium">{title}</h1>
+            <h1 className="truncate text-sm font-medium">{route.title}</h1>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {/* The chat and files pages hide this topbar on phones and show their own copy in the sidebar. */}
-            <NodeSelector pathname={pathname} hideOnMobile={isInterface || isFiles} />
+            <NodeSelector
+              pathname={pathname}
+              hideOnMobile={Boolean(route.hideNodeSelectorOnMobile)}
+            />
           </div>
         </>
       }
       contentProps={{
         id: "page-content",
         tabIndex: -1,
-        className:
-          isInterface || isTasks || isKnowledge || isFiles
-            ? "flex min-h-0 flex-col overflow-hidden p-0 sm:p-0"
-            : isHome
-              ? "flex"
-              : undefined,
+        className: route.contentClassName,
       }}
     >
       {/* A page chunk that is still loading leaves the navigation and header in place. */}
@@ -150,57 +271,13 @@ export function ShowcaseLayout() {
   const [focusMode, setFocusMode] = useState(false);
   const { pathname, search, hash } = useLocation();
   const { theme, setTheme } = useTheme();
-  const isHome = pathname === "/";
-  const isTasks = pathname === "/tasks" || pathname.startsWith("/tasks/");
-  const isKnowledge = pathname === "/knowledge" || pathname.startsWith("/knowledge/");
-  const isFiles = pathname === "/files" || pathname.startsWith("/files/");
-  const isAnalytics = pathname === "/analytics" || pathname.startsWith("/analytics/");
-  const isMarketplace = pathname === "/marketplace" || pathname.startsWith("/marketplace/");
-  const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
-  const isInterface = isChatRoute(pathname);
-  const chatDetail =
-    isInterface &&
-    (Boolean(chatRouteRunId(pathname)) ||
-      new URLSearchParams(search).has("agent") ||
-      new URLSearchParams(search).has("run"));
-  const fileDetail =
-    isFiles && (Boolean(new URLSearchParams(search).get("path")) || pathname.startsWith("/files/"));
-  const title = isHome
-    ? "Home"
-    : isTasks
-      ? "Tasks"
-      : isKnowledge
-        ? "Knowledge"
-        : isFiles
-          ? "Files"
-          : isAnalytics
-            ? "Analytics"
-            : isMarketplace
-              ? "Marketplace"
-              : isSettings
-                ? "Settings"
-                : pathname === "/library/agents/layout-reviewer"
-                  ? "Layout reviewer"
-                  : pathname === "/library"
-                    ? "Components"
-                    : "Chats";
-  const mobileScreen = isInterface
-    ? chatDetail
-      ? "conversation"
-      : "chats"
-    : isFiles
-      ? fileDetail
-        ? "file"
-        : "files"
-      : isTasks
-        ? "tasks"
-        : isKnowledge
-          ? "knowledge"
-          : "page";
+  const section = resolveRouteSection(pathname);
+  const route = ROUTE_LAYOUT[section];
+  const mobileScreen = resolveMobileScreen(section, pathname, search);
 
   useLayoutEffect(() => {
-    if (!hash && !isInterface) window.scrollTo(0, 0);
-  }, [pathname, hash, isInterface]);
+    if (!hash && section !== "chats") window.scrollTo(0, 0);
+  }, [pathname, hash, section]);
 
   const onToggleFocus = useCallback(() => setFocusMode((current) => !current), []);
   const outletContext = useMemo(() => ({ theme, setTheme }), [theme, setTheme]);
@@ -211,15 +288,7 @@ export function ShowcaseLayout() {
       mobileScreen={mobileScreen}
       focusMode={focusMode}
       onToggleFocus={onToggleFocus}
-      isHome={isHome}
-      isTasks={isTasks}
-      isKnowledge={isKnowledge}
-      isFiles={isFiles}
-      isAnalytics={isAnalytics}
-      isMarketplace={isMarketplace}
-      isSettings={isSettings}
-      isInterface={isInterface}
-      title={title}
+      route={route}
       outletContext={outletContext}
     />
   );

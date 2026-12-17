@@ -337,18 +337,14 @@ function EventRow({
     case "task.archived":
     case "task.reopened":
     case "task.deleted": {
-      const TaskIcon =
-        step.type === "task.completed"
-          ? CircleCheck
-          : step.type === "task.gave_up"
-            ? CircleX
-            : step.type === "task.archived"
-              ? Archive
-              : step.type === "task.reopened"
-                ? RotateCcw
-                : step.type === "task.deleted"
-                  ? Trash2
-                  : ListTree;
+      const taskIcons: Record<string, typeof ListTree> = {
+        "task.completed": CircleCheck,
+        "task.gave_up": CircleX,
+        "task.archived": Archive,
+        "task.reopened": RotateCcw,
+        "task.deleted": Trash2,
+      };
+      const TaskIcon = taskIcons[step.type] ?? ListTree;
       icon = <TaskIcon aria-hidden="true" className={iconClass} />;
       detail = metaString(meta, "id");
       break;

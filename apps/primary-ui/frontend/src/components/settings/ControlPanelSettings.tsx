@@ -483,15 +483,14 @@ export function ControlPanelSettings() {
                 )}
               </div>
               <p className="text-muted-foreground text-xs">
-                {isUpdating
-                  ? "Installing update — ADI will restart automatically."
-                  : update?.update_available && update.latest
-                    ? `Version ${update.latest} is available.`
-                    : update?.outcome === "up-to-date"
-                      ? "Up to date."
-                      : update?.error
-                        ? update.error
-                        : "Check the release channel for a newer build."}
+                {(() => {
+                  if (isUpdating) return "Installing update — ADI will restart automatically.";
+                  if (update?.update_available && update.latest) {
+                    return `Version ${update.latest} is available.`;
+                  }
+                  if (update?.outcome === "up-to-date") return "Up to date.";
+                  return update?.error ?? "Check the release channel for a newer build.";
+                })()}
               </p>
             </div>
             <div className="flex items-center gap-2">
