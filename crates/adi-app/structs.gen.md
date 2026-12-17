@@ -233,6 +233,7 @@ struct App {
     mesh: MeshCtl,
     dist: Option<PathBuf>,
     primary_ui: Option<primary_ui::PrimaryUi>,
+    graphql: adi_webapp_api::graphql::AppSchema,
     start: Instant,
     reads: Reads,
     live: live::Hub,

@@ -1,0 +1,300 @@
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useQueryClient, type QueryKey } from "@tanstack/react-query";
+
+import type { TypedDocumentString } from "../graphql/generated/graphql";
+import { IS_PRIMARY_APP } from "./app-api";
+import {
+  graphqlEndpoint,
+  isCachedRemoteGraphqlUnavailable,
+  markRemoteGraphqlUnavailable,
+} from "./graphql-client";
+
+export interface LiveWatch {
+  method: string;
+  path: string;
+  body?: string;
+}
+
+export interface LiveFrame {
+  key: string;
+  status: number;
+  data: unknown;
+}
+
+export type LiveListener = (frame: LiveFrame) => void;
+
+export function liveWatchKey(watch: LiveWatch): string {
+  return `${watch.method} ${watch.path}\n${watch.body ?? ""}`;
+}
+
+export function liveWsUrl(): string | null {
+  if (typeof window === "undefined" || !window.location?.host) return null;
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/api/ws`;
+}
+
+interface WatchEntry {
+  watch: LiveWatch;
+  listeners: Set<LiveListener>;
+}
+
+export type WebSocketFactory = (url: string) => WebSocket;
+
+/**
+ * Shared client for `GET /api/ws` — keeps one auto-reconnecting WebSocket per tab,
+ * multiplexes active read subscriptions, and delivers changed snapshots directly to listeners.
+ */
+export class LiveSocketHub {
+  private readonly urlFn: () => string | null;
+  private readonly createSocket: WebSocketFactory;
+  private entries = new Map<string, WatchEntry>();
+  private stateListeners = new Set<() => void>();
+  private socket: WebSocket | null = null;
+  private connected = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushScheduled = false;
+
+  constructor(
+    urlFn: () => string | null = liveWsUrl,
+    createSocket: WebSocketFactory = (url) => new WebSocket(url),
+  ) {
+    this.urlFn = urlFn;
+    this.createSocket = createSocket;
+  }
+
+  isConnected = (): boolean => this.connected;
+
+  subscribeConnection = (listener: () => void): (() => void) => {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  };
+
+  subscribe(watch: LiveWatch, listener: LiveListener): () => void {
+    const key = liveWatchKey(watch);
+    let entry = this.entries.get(key);
+    let addedTopic = false;
+    if (!entry) {
+      entry = { watch, listeners: new Set() };
+      this.entries.set(key, entry);
+      addedTopic = true;
+    }
+    entry.listeners.add(listener);
+
+    if (this.entries.size > 0) {
+      this.ensureOpen();
+    }
+    if (addedTopic) {
+      this.scheduleSync();
+    }
+
+    return () => {
+      const current = this.entries.get(key);
+      if (!current) return;
+      current.listeners.delete(listener);
+      if (current.listeners.size === 0) {
+        this.entries.delete(key);
+        this.scheduleSync();
+      }
+      if (this.entries.size === 0) {
+        this.closeIdle();
+      }
+    };
+  }
+
+  private setConnected(next: boolean): void {
+    if (this.connected === next) return;
+    this.connected = next;
+    for (const listener of this.stateListeners) {
+      listener();
+    }
+  }
+
+  private ensureOpen(): void {
+    if (this.socket && (this.socket.readyState === 0 || this.socket.readyState === 1)) {
+      return;
+    }
+    if (this.reconnectTimer !== null) return;
+    const url = this.urlFn();
+    if (!url || typeof WebSocket === "undefined") return;
+
+    let ws: WebSocket;
+    try {
+      ws = this.createSocket(url);
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    this.socket = ws;
+
+    ws.onopen = () => {
+      if (this.socket !== ws) return;
+      this.reconnectAttempt = 0;
+      this.setConnected(true);
+      this.sendSubscriptions();
+    };
+
+    ws.onmessage = (event) => {
+      if (this.socket !== ws) return;
+      if (typeof event.data !== "string") return;
+      let frame: LiveFrame;
+      try {
+        frame = JSON.parse(event.data) as LiveFrame;
+      } catch {
+        return;
+      }
+      if (!frame || typeof frame.key !== "string") return;
+      const entry = this.entries.get(frame.key);
+      if (!entry) return;
+      for (const listener of Array.from(entry.listeners)) {
+        listener(frame);
+      }
+    };
+
+    ws.onclose = () => {
+      if (this.socket !== ws) return;
+      this.socket = null;
+      this.setConnected(false);
+      if (this.entries.size > 0) {
+        this.scheduleReconnect();
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.socket !== ws) return;
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors during error teardown.
+      }
+    };
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null || this.entries.size === 0) return;
+    const delay = Math.min(5000, 500 * 2 ** this.reconnectAttempt);
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.entries.size > 0) {
+        this.ensureOpen();
+      }
+    }, delay);
+  }
+
+  private scheduleSync(): void {
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    queueMicrotask(() => {
+      this.flushScheduled = false;
+      this.sendSubscriptions();
+    });
+  }
+
+  private sendSubscriptions(): void {
+    if (!this.socket || this.socket.readyState !== 1) return;
+    const sub = Array.from(this.entries.values()).map(({ watch }) => ({
+      method: watch.method,
+      path: watch.path,
+      ...(watch.body ? { body: watch.body } : {}),
+    }));
+    try {
+      this.socket.send(JSON.stringify({ sub }));
+    } catch {
+      // Socket will close and reconnect automatically.
+    }
+  }
+
+  private closeIdle(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const ws = this.socket;
+    this.socket = null;
+    this.setConnected(false);
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  }
+}
+
+export const liveHub = new LiveSocketHub();
+
+/** Whether the shared `/api/ws` live push socket is currently connected. */
+export function useLiveConnected(): boolean {
+  return useSyncExternalStore(liveHub.subscribeConnection, liveHub.isConnected, () => false);
+}
+
+/**
+ * Subscribe a TanStack Query cache entry to live server-pushed updates over `/api/ws`
+ * for a read-only GraphQL document. Returns `true` while live push is active so callers
+ * can disable HTTP `refetchInterval` polling and fall back automatically if disconnected.
+ */
+export function useLiveGraphql<TResult, TVariables, TData>(options: {
+  enabled?: boolean;
+  source?: string;
+  document: TypedDocumentString<TResult, TVariables>;
+  variables?: TVariables;
+  queryKey: QueryKey;
+  transform: (data: TResult) => TData;
+}): boolean {
+  const { enabled = true, source, document, variables, queryKey, transform } = options;
+  const cache = useQueryClient();
+  const connected = useLiveConnected();
+  const [remoteUnsupported, setRemoteUnsupported] = useState(() =>
+    isCachedRemoteGraphqlUnavailable(source),
+  );
+
+  const transformRef = useRef(transform);
+  transformRef.current = transform;
+  const queryKeyRef = useRef(queryKey);
+  queryKeyRef.current = queryKey;
+
+  useEffect(() => {
+    setRemoteUnsupported(isCachedRemoteGraphqlUnavailable(source));
+  }, [source]);
+
+  const body = useMemo(() => {
+    const query = document.toString();
+    return JSON.stringify(variables === undefined ? { query } : { query, variables });
+  }, [document, variables]);
+
+  const active =
+    enabled && IS_PRIMARY_APP && typeof WebSocket !== "undefined" && !remoteUnsupported;
+
+  useEffect(() => {
+    if (!active) return;
+    const path = graphqlEndpoint(source);
+    return liveHub.subscribe({ method: "POST", path, body }, (frame) => {
+      if (frame.status === 200 && frame.data && typeof frame.data === "object") {
+        const payload = frame.data as { data?: TResult | null; errors?: unknown[] };
+        if (
+          payload.data != null &&
+          (!Array.isArray(payload.errors) || payload.errors.length === 0)
+        ) {
+          cache.setQueryData(queryKeyRef.current, transformRef.current(payload.data));
+        }
+        return;
+      }
+      if (
+        source !== undefined &&
+        (frame.status === 404 ||
+          (frame.status === 502 &&
+            typeof (frame.data as { error?: unknown } | null)?.error === "string" &&
+            (frame.data as { error: string }).error.includes("/api/graphql")))
+      ) {
+        markRemoteGraphqlUnavailable(source);
+        setRemoteUnsupported(true);
+      }
+    });
+  }, [active, body, cache, source]);
+
+  return active && connected;
+}

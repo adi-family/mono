@@ -7,10 +7,11 @@
     "dev:primary": "VITE_APP_API_BASE=/api vite",
     "build": "tsc -b && vite build",
     "build:primary": "tsc -b && VITE_APP_API_BASE=/api vite build --outDir dist-primary",
+    "graphql:codegen": "graphql-codegen --config codegen.ts",
     "typecheck": "tsc -b --noEmit",
     "test:home": "bun test src/lib/home-apps.test.ts src/lib/home-layout.test.ts src/lib/saved-results.test.ts",
     "test:home:browser": "bun tests/home-apps.browser.mjs",
-    "test:primary": "bun test src/lib/primary-routes.test.ts src/lib/app-api.test.ts && VITE_APP_API_BASE=/api bun test src/lib/app-api.test.ts",
+    "test:primary": "bun test src/lib/primary-routes.test.ts src/lib/app-api.test.ts src/lib/graphql-client.test.ts src/lib/live-ws.test.ts && VITE_APP_API_BASE=/api bun test src/lib/app-api.test.ts src/lib/graphql-client.test.ts src/lib/live-ws.test.ts",
     "test:primary:browser": "bun tests/primary-app.browser.mjs",
     "test:chat": "bun test src/lib/personal-overrides.test.ts src/lib/app-chat.test.ts src/lib/app-chat-awaits.test.ts src/lib/app-chat-sources.test.ts src/lib/app-chat-sidebar.test.ts src/lib/app-chat-model.test.ts src/lib/event-log.test.ts tests/app-chat-transcript.test.ts",
     "test:chat:browser": "bun tests/app-chat.browser.mjs",
@@ -46,13 +47,16 @@
     "xlsx": "file:vendor/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
+    "@graphql-codegen/cli": "^8.0.0",
+    "@graphql-codegen/client-preset": "^7.0.1",
+    "@tailwindcss/vite": "4.3.3",
     "@types/node": "26.6.6",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.1.2",
-    "typescript": "7.0.2",
-    "vite": "8.3.5",
+    "graphql": "^17.1.0",
     "tailwindcss": "4.3.3",
-    "@tailwindcss/vite": "4.3.3"
+    "typescript": "7.0.2",
+    "vite": "8.3.5"
   }
 }

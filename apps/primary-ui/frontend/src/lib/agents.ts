@@ -1,10 +1,12 @@
+import { AgentsStateDocument, type AgentFieldsFragment } from "../graphql/generated/graphql";
+import { graphqlRequest, isRemoteGraphqlUnavailable } from "./graphql-client";
 import {
   fieldApplies,
   type AgentFormField,
   type AgentFormSpec,
   type LlmBackend,
 } from "./llm-backends";
-import type { KnowledgeBaseDto, KnowledgeState } from "./knowledge";
+import { loadKnowledge, type KnowledgeBaseDto, type KnowledgeState } from "./knowledge";
 import type { Secret, SecretRef } from "./secrets";
 import { settingsRequest, type SettingsProject } from "./settings-api";
 
@@ -197,10 +199,65 @@ export const mcpServersKey = (source?: string, agent?: string) =>
 export const settingsKnowledgeKey = (source?: string) =>
   ["settings-knowledge", source ?? ""] as const;
 
+function mapAgentFragment(agent: AgentFieldsFragment): AgentDto {
+  return {
+    name: agent.name,
+    backend: agent.backend,
+    arguments: (agent.arguments ?? {}) as Record<string, unknown>,
+    executor: agent.executor,
+    tags: agent.tags,
+    starred: agent.starred,
+    project: agent.project,
+    avatar: agent.avatar,
+    avatar_url: agent.avatarUrl,
+    bin_tools: agent.binTools,
+    mcp: agent.mcp,
+    prelude: agent.prelude,
+    knowledge: agent.knowledge,
+    memory: agent.memory,
+    dispatch: agent.dispatch,
+    can_spawn: (agent.canSpawn ?? []) as CanSpawnRule[],
+    spawned_by: (agent.spawnedBy ?? []) as SpawnedBy[],
+    backends: (agent.backends ?? []) as AgentBackendRow[],
+    secrets: (agent.secrets ?? []) as SecretRef[],
+    path: agent.path,
+    env: (agent.env ?? {}) as Record<string, string>,
+    created_by: agent.createdBy,
+    created_at: agent.createdAt,
+    updated_at: agent.updatedAt,
+    unattended: agent.unattended,
+    pycode: agent.pycode,
+    tscode: agent.tscode,
+    code_only: agent.codeOnly,
+    runnable: agent.runnable,
+    running: agent.running,
+    state: agent.state,
+    at_run_limit: agent.atRunLimit,
+  };
+}
+
 export const loadAgents =
   (source?: string) =>
-  ({ signal }: { signal: AbortSignal }) =>
-    settingsRequest<AgentsState>(source, "/agents", undefined, signal);
+  async ({ signal }: { signal: AbortSignal }): Promise<AgentsState> => {
+    try {
+      const { agentsState } = await graphqlRequest(source, AgentsStateDocument, undefined, signal);
+      return {
+        agents: agentsState.agents.map(mapAgentFragment),
+        form: agentsState.form as AgentFormSpec,
+        max_concurrent_runs: agentsState.maxConcurrentRuns,
+        running_runs: agentsState.runningRuns,
+        project_run_limits: (agentsState.projectRunLimits ?? []) as ProjectRunLimit[],
+        auto_title_enabled: agentsState.autoTitleEnabled,
+        spawn_policy: agentsState.spawnPolicy as AgentsState["spawn_policy"],
+        spawn_refusals: (agentsState.spawnRefusals ?? []) as SpawnRefusal[],
+      };
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        return settingsRequest<AgentsState>(source, "/agents", undefined, signal);
+      }
+      throw cause;
+    }
+  };
 
 export const loadTools =
   (source?: string) =>
@@ -240,8 +297,8 @@ export function disconnectMcpOAuth(
 
 export const loadSettingsKnowledge =
   (source?: string) =>
-  ({ signal }: { signal: AbortSignal }) =>
-    settingsRequest<KnowledgeState>(source, "/knowledge", undefined, signal);
+  (ctx: { signal: AbortSignal }): Promise<KnowledgeState> =>
+    loadKnowledge(source)(ctx);
 
 export function agentHref(name?: string): string {
   if (!name) return "/settings/agents";

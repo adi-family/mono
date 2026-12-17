@@ -1,7 +1,17 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 
+import { ConversationsDocument } from "../graphql/generated/graphql";
 import {
+  conversationIndexFromGraphql,
   getConversationIndex,
   hideConversation,
   renameConversation,
@@ -12,6 +22,7 @@ import {
   type ConversationIndexOptions,
   type ConversationRef,
 } from "./app-chat";
+import { useLiveGraphql } from "./live-ws";
 import { errorText } from "./app-chat-errors";
 import {
   buildSourceRows,
@@ -53,6 +64,16 @@ interface ChatEdit<F extends keyof ChatOverlay> {
   onAccepted?: () => void;
 }
 
+function featuredAgentsForSource(featured: readonly string[], source?: string): string[] {
+  if (source === undefined) {
+    return featured.filter((entry) => !entry.includes(":"));
+  }
+  const prefix = `${source}:`;
+  return featured
+    .filter((entry) => entry.startsWith(prefix))
+    .map((entry) => entry.slice(prefix.length));
+}
+
 function useListState() {
   const {
     enabled,
@@ -61,6 +82,7 @@ function useListState() {
     includeHidden,
     group,
     active,
+    featuredAgents,
     agentsBySource,
     agentResults,
     activeAgentsPending,
@@ -81,6 +103,59 @@ function useListState() {
   const pendingEdits = useRef(new Set<string>());
   const nextUndoId = useRef(0);
 
+  const localKey = sourceKey(undefined);
+  const localLimit = indexLimits[localKey] ?? indexPageSize;
+  const localServerFilter = filter === "starred" ? "all" : filter;
+  const localGroupMore =
+    group === "project"
+      ? projectMore[localKey]
+      : group === "agent"
+        ? agentMore[localKey]
+        : undefined;
+  const localIndexKey = useMemo(
+    () =>
+      chatQueryKeys.index(
+        undefined,
+        localServerFilter,
+        includeHidden,
+        group,
+        localLimit,
+        localGroupMore ?? {},
+      ),
+    [localServerFilter, includeHidden, group, localLimit, localGroupMore],
+  );
+  const localFeaturedAgents = useMemo(
+    () => featuredAgentsForSource(featuredAgents, undefined),
+    [featuredAgents],
+  );
+  const localIndexVars = useMemo(() => {
+    const extraPerGroup = Object.values(localGroupMore ?? {}).reduce(
+      (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
+      0,
+    );
+    const chatLimit =
+      group === "project"
+        ? projectPageSize + extraPerGroup
+        : group === "agent"
+          ? agentPageSize + extraPerGroup
+          : localLimit;
+    return {
+      ...(localFeaturedAgents.length > 0 ? { agents: localFeaturedAgents } : {}),
+      ...(includeHidden ? {} : { hidden: false }),
+      ...(localServerFilter !== "all" ? { filter: localServerFilter } : {}),
+      chatLimit,
+    };
+  }, [localFeaturedAgents, includeHidden, localLimit, localServerFilter, group, localGroupMore]);
+
+  const liveLocalIndex = useLiveGraphql({
+    enabled: enabled && sourceList.includes(undefined),
+    source: undefined,
+    document: ConversationsDocument,
+    variables: localIndexVars,
+    queryKey: localIndexKey,
+    transform: (data) => conversationIndexFromGraphql(data, undefined, includeHidden),
+  });
+
   const indexResults = useQueries({
     queries: sourceList.map((source) => {
       const key = sourceKey(source);
@@ -90,7 +165,9 @@ function useListState() {
       const serverFilter = filter === "starred" ? "all" : filter;
       const groupMoreForSource =
         group === "project" ? projectMore[key] : group === "agent" ? agentMore[key] : undefined;
+      const agentsForSource = featuredAgentsForSource(featuredAgents, source);
       const options: ConversationIndexOptions = {
+        ...(agentsForSource.length > 0 ? { agents: agentsForSource } : {}),
         filter: serverFilter,
         limit,
         ...(includeHidden ? { hidden: "include" as const } : {}),
@@ -112,7 +189,7 @@ function useListState() {
         queryFn: ({ signal }: { signal: AbortSignal }) =>
           getConversationIndex(signal, source, options),
         enabled,
-        refetchInterval: indexPollMs,
+        refetchInterval: source === undefined && liveLocalIndex ? false : indexPollMs,
         retry: false,
         // The list opens with the rows this browser last saw for this machine and view.
         initialData: () => savedConversationIndex(source, options)?.data,
@@ -125,7 +202,14 @@ function useListState() {
   useEffect(() => {
     const rows = indexResults.flatMap((result) => indexRows(result.data));
     setRemembered((current) => rememberRows(current, rows));
-  }, [indexResults]);
+    // Hydrate agent metadata directly from Conversations' nested `agentInfo`, avoiding a separate Agents poll.
+    sourceList.forEach((source, position) => {
+      const agentsInfo = indexResults[position]?.data?.agentsInfo;
+      if (agentsInfo && agentsInfo.length > 0) {
+        client.setQueryData(chatQueryKeys.agents(source), agentsInfo);
+      }
+    });
+  }, [indexResults, sourceList, client]);
 
   const sourceStates = sourceList.map((source, position) => {
     const result = indexResults[position];

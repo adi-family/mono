@@ -1,0 +1,8 @@
+query Health {
+  health {
+    ok
+    service
+    version
+    uptimeSecs
+  }
+}

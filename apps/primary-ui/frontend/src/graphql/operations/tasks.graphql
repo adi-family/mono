@@ -1,0 +1,112 @@
+fragment TaskFields on Task {
+  id
+  title
+  details
+  status
+  effective
+  project
+  cwd
+  parent
+  tag
+  assignee
+  childrenTotal
+  childrenOpen
+  createdAt
+  updatedAt
+  input
+  outputSchema
+  result
+  giveUpReason
+  workflowRun
+}
+
+query Tasks {
+  tasks {
+    ...TaskFields
+  }
+}
+
+query TasksWorkspace {
+  tasks {
+    ...TaskFields
+  }
+  taskConversations {
+    taskId
+    count
+  }
+  projects {
+    ...ProjectFields
+  }
+}
+
+query TaskConversations {
+  taskConversations {
+    taskId
+    count
+  }
+}
+
+query TaskDetail($id: String!) {
+  taskDetail(id: $id) {
+    id
+    conversations {
+      agent
+      runId
+      title
+      preview
+      turnCount
+      lastActivity
+      running
+    }
+    activity {
+      kind
+      what
+      at
+      relatedTaskId
+      agent
+      runId
+    }
+  }
+}
+
+mutation CreateTask($input: CreateTaskInput!) {
+  createTask(input: $input) {
+    ...TaskFields
+  }
+}
+
+mutation UpdateTask($input: UpdateTaskInput!) {
+  updateTask(input: $input) {
+    ...TaskFields
+  }
+}
+
+mutation CompleteTask($id: String!, $result: JSON) {
+  completeTask(id: $id, result: $result) {
+    ...TaskFields
+  }
+}
+
+mutation ReopenTask($id: String!) {
+  reopenTask(id: $id) {
+    ...TaskFields
+  }
+}
+
+mutation ArchiveTask($id: String!, $cascade: Boolean) {
+  archiveTask(id: $id, cascade: $cascade) {
+    ...TaskFields
+  }
+}
+
+mutation GiveUpTask($id: String!, $reason: String!) {
+  giveUpTask(id: $id, reason: $reason) {
+    ...TaskFields
+  }
+}
+
+mutation DeleteTask($id: String!) {
+  deleteTask(id: $id) {
+    ...TaskFields
+  }
+}

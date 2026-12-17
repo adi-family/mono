@@ -1,0 +1,678 @@
+"""
+Input for adding a knowledge note.
+"""
+input AddKnowledgeNoteInput {
+	base: String!
+	title: String!
+	body: String
+	tags: [String!]
+	source: String
+}
+
+type Agent {
+	id: String!
+	name: String!
+	image: String
+	backend: String!
+	arguments: JSON!
+	executor: String!
+	tags: [String!]!
+	starred: Boolean!
+	project: String
+	avatar: String
+	avatarUrl: String
+	binTools: [String!]!
+	mcp: [String!]!
+	prelude: [String!]!
+	knowledge: [String!]!
+	memory: Boolean!
+	dispatch: Boolean!
+	canSpawn: JSON!
+	spawnedBy: JSON!
+	backends: JSON!
+	secrets: JSON!
+	path: [String!]!
+	env: JSON!
+	createdBy: String!
+	createdAt: Int!
+	updatedAt: Int!
+	unattended: Boolean!
+	pycode: Boolean!
+	tscode: Boolean!
+	codeOnly: String
+	runnable: Boolean!
+	running: Boolean!
+	state: String
+	atRunLimit: Boolean!
+	caps: JSON!
+	"""
+	Whether this agent's runs are interactive PTY sessions rather than headless transcripts.
+	"""
+	interactive: Boolean!
+	"""
+	Whether this agent's conversations accept replies.
+	"""
+	answerable: Boolean!
+	"""
+	Paged conversations belonging to this agent, newest first.
+	"""
+	conversations(limit: Int, offset: Int, hidden: Boolean, filter: String): ConversationPage!
+}
+
+"""
+Full agents listing plus form schema and global run-limit settings.
+"""
+type AgentsState {
+	agents: [Agent!]!
+	form: JSON!
+	maxConcurrentRuns: Int!
+	runningRuns: Int!
+	projectRunLimits: JSON!
+	autoTitleEnabled: Boolean!
+	spawnPolicy: String!
+	spawnRefusals: JSON!
+}
+
+"""
+Summary of one conversation belonging to an agent.
+"""
+type ChatSummary {
+	id: String!
+	caps: JSON!
+	startedAt: Int!
+	lastActivity: Int!
+	message: String!
+	title: String
+	running: Boolean!
+	state: String
+	hidden: Boolean!
+	starred: Boolean!
+	launchedBy: String!
+	overrides: String!
+	pendingQuestion: JSON
+	outcome: JSON
+	awaits: JSON!
+}
+
+"""
+Full conversation snapshot including its nested agent and message page.
+"""
+type Conversation {
+	id: String!
+	agent: Agent!
+	running: Boolean!
+	state: String
+	output: String!
+	attach: String!
+	interactive: Boolean!
+	answerable: Boolean!
+	cwd: String!
+	caps: JSON!
+	pendingQuestion: JSON
+	awaits: JSON!
+	messages: [Message!]!
+	totalMessages: Int!
+	stats: JSON
+}
+
+"""
+Paged list of conversations belonging to one agent.
+"""
+type ConversationPage {
+	items: [ChatSummary!]!
+	total: Int!
+	limit: Int!
+	offset: Int!
+	hasNext: Boolean!
+	hasPrev: Boolean!
+	nextOffset: Int
+	prevOffset: Int
+}
+
+"""
+Options for reading a conversation snapshot and its messages.
+"""
+input ConversationViewInput {
+	agent: String!
+	runId: String!
+	limit: Int
+	before: Int
+	fold: Boolean
+	visibleEvents: [String!]
+	hiddenEvents: [String!]
+}
+
+"""
+Input for creating a knowledge base.
+"""
+input CreateKnowledgeBaseInput {
+	base: String!
+	provider: String
+	description: String
+}
+
+"""
+Input for creating a project.
+"""
+input CreateProjectInput {
+	name: String!
+	description: String
+	parent: String
+}
+
+"""
+Input for creating a task.
+"""
+input CreateTaskInput {
+	title: String!
+	details: String
+	project: String
+	tag: String
+	parent: String
+	cwd: String
+	assignee: String
+}
+
+"""
+Input for editing an existing knowledge note.
+"""
+input EditKnowledgeNoteInput {
+	base: String!
+	id: String!
+	title: String
+	body: String
+	tags: [String!]
+	source: String
+}
+
+"""
+Service liveness and identity.
+"""
+type Health {
+	ok: Boolean!
+	service: String!
+	version: String!
+	uptimeSecs: Int!
+}
+
+"""
+A scalar that can represent any JSON value.
+"""
+scalar JSON
+
+"""
+One knowledge base with its counts and metadata.
+"""
+type KnowledgeBase {
+	id: String!
+	level: String!
+	owner: String
+	name: String!
+	provider: String!
+	description: String
+	memory: Boolean!
+	notes: Int!
+	embedded: Int!
+	stale: Int!
+	error: String
+	createdAt: Int!
+	updatedAt: Int!
+}
+
+"""
+One search result hit.
+"""
+type KnowledgeHit {
+	id: String!
+	base: String!
+	title: String!
+	body: String!
+	tags: [String!]!
+	source: String
+	embedded: Boolean!
+	chunks: Int!
+	model: String
+	createdAt: Int!
+	updatedAt: Int!
+	score: Float!
+	chunk: Int!
+}
+
+"""
+One knowledge note.
+"""
+type KnowledgeNote {
+	id: String!
+	base: String!
+	title: String!
+	body: String!
+	tags: [String!]!
+	source: String
+	embedded: Boolean!
+	chunks: Int!
+	model: String
+	createdAt: Int!
+	updatedAt: Int!
+}
+
+"""
+Notes in one knowledge base.
+"""
+type KnowledgeNotes {
+	base: String!
+	notes: [KnowledgeNote!]!
+}
+
+"""
+One storage provider supported for knowledge bases.
+"""
+type KnowledgeProvider {
+	name: String!
+	description: String!
+}
+
+"""
+Summary report from re-embedding a knowledge base.
+"""
+type KnowledgeReembed {
+	base: String!
+	scanned: Int!
+	embedded: Int!
+	unchanged: Int!
+	chunks: Int!
+	failed: [String!]!
+}
+
+"""
+Search results across one or more knowledge bases.
+"""
+type KnowledgeResults {
+	query: String!
+	semantic: Boolean!
+	bases: [String!]!
+	hits: [KnowledgeHit!]!
+}
+
+"""
+Result of adding or editing a note.
+"""
+type KnowledgeSaved {
+	note: KnowledgeNote!
+	embedded: Boolean!
+	embedError: String
+}
+
+"""
+Full knowledge state: every base, supported providers, and the loaded embedding model.
+"""
+type KnowledgeState {
+	bases: [KnowledgeBase!]!
+	providers: [KnowledgeProvider!]!
+	model: String
+}
+
+"""
+One message (turn) in a conversation transcript.
+"""
+type Message {
+	role: String!
+	text: String!
+	seq: Int!
+	at: Int!
+	pending: Boolean!
+	queued: Boolean!
+	mode: String!
+	images: JSON!
+	steps: JSON!
+	metrics: JSON
+	markers: JSON!
+}
+
+"""
+Root GraphQL mutation combining all domains.
+"""
+type MutationRoot {
+	"""
+	Register a new project and return the refreshed project list.
+	"""
+	createProject(input: CreateProjectInput!): [Project!]!
+	"""
+	Archive a project and return the refreshed project list.
+	"""
+	archiveProject(id: String!): [Project!]!
+	"""
+	Restore an archived project and return the refreshed project list.
+	"""
+	unarchiveProject(id: String!): [Project!]!
+	"""
+	Permanently delete a project and return the refreshed project list.
+	"""
+	removeProject(id: String!): [Project!]!
+	"""
+	Create a task and return the refreshed task tree.
+	"""
+	createTask(input: CreateTaskInput!): [Task!]!
+	"""
+	Edit mutable fields of a task and return the refreshed task tree.
+	"""
+	updateTask(input: UpdateTaskInput!): [Task!]!
+	"""
+	Archive a task (and optionally its open descendants) and return the refreshed task tree.
+	"""
+	archiveTask(id: String!, cascade: Boolean): [Task!]!
+	"""
+	Reopen a done or archived task and return the refreshed task tree.
+	"""
+	reopenTask(id: String!): [Task!]!
+	"""
+	Permanently delete a task (reparenting direct children) and return the refreshed task tree.
+	"""
+	deleteTask(id: String!): [Task!]!
+	"""
+	Complete a task with an optional structured result and return the refreshed task tree.
+	"""
+	completeTask(id: String!, result: JSON): [Task!]!
+	"""
+	Record a give-up reason on a task and return the refreshed task tree.
+	"""
+	giveUpTask(id: String!, reason: String!): [Task!]!
+	"""
+	Create a knowledge base and return the refreshed knowledge state.
+	"""
+	createKnowledgeBase(input: CreateKnowledgeBaseInput!): KnowledgeState!
+	"""
+	Remove a knowledge base and return the refreshed knowledge state.
+	"""
+	removeKnowledgeBase(base: String!): KnowledgeState!
+	"""
+	Re-embed stale notes in a knowledge base.
+	"""
+	reembedKnowledge(base: String!): KnowledgeReembed!
+	"""
+	Add a note to a knowledge base.
+	"""
+	addKnowledgeNote(input: AddKnowledgeNoteInput!): KnowledgeSaved!
+	"""
+	Edit an existing knowledge note.
+	"""
+	editKnowledgeNote(input: EditKnowledgeNoteInput!): KnowledgeSaved!
+	"""
+	Delete a note from a knowledge base and return the refreshed note list.
+	"""
+	removeKnowledgeNote(base: String!, id: String!): KnowledgeNotes!
+	"""
+	Create or update an agent definition and return the refreshed agents state.
+	"""
+	saveAgent(input: JSON!): AgentsState!
+	"""
+	Delete an agent definition and return the refreshed agents state.
+	"""
+	deleteAgent(name: String!): AgentsState!
+	"""
+	Set or clear an agent's avatar and return the refreshed agents state.
+	"""
+	setAgentAvatar(name: String!, avatar: String): AgentsState!
+	"""
+	Start a new conversation with an agent.
+	"""
+	startConversation(input: StartConversationInput!): StartedConversation!
+	"""
+	Send a message (reply) into an existing conversation and return the updated snapshot.
+	"""
+	sendMessage(input: SendMessageInput!): Conversation!
+	"""
+	Stop a running conversation.
+	"""
+	stopConversation(agent: String!, runId: String!): Boolean!
+	"""
+	Delete a conversation.
+	"""
+	deleteConversation(agent: String!, runId: String!): Boolean!
+	"""
+	Hide or unhide a conversation from the chat rail.
+	"""
+	hideConversation(agent: String!, runId: String!, hidden: Boolean!): Boolean!
+	"""
+	Star or unstar a conversation.
+	"""
+	starConversation(agent: String!, runId: String!, starred: Boolean!): Boolean!
+	"""
+	Rename a conversation.
+	"""
+	renameConversation(agent: String!, runId: String!, title: String!): Boolean!
+	"""
+	Cancel a queued message in a conversation and return the updated snapshot.
+	"""
+	cancelQueuedMessage(agent: String!, runId: String!, index: Int!, limit: Int, fold: Boolean, visibleEvents: [String!], hiddenEvents: [String!]): Conversation!
+	"""
+	Rewind a conversation to just before user message `seq` and return the updated snapshot.
+	"""
+	rewindConversation(agent: String!, runId: String!, seq: Int!, limit: Int, fold: Boolean, visibleEvents: [String!], hiddenEvents: [String!]): Conversation!
+	"""
+	Answer a pending Ask question on a conversation and return the updated snapshot.
+	"""
+	answerQuestion(agent: String!, runId: String!, ask: String!, replies: [String!]!, limit: Int, fold: Boolean, visibleEvents: [String!], hiddenEvents: [String!]): Conversation!
+	"""
+	Cancel/ignore a pending await on a conversation and return the remaining awaits.
+	"""
+	ignoreAwait(agent: String!, runId: String!, id: String!): JSON!
+}
+
+"""
+A registered ADI project.
+"""
+type Project {
+	id: String!
+	name: String!
+	description: String
+	parent: String
+	createdAt: Int!
+	archivedAt: Int
+}
+
+"""
+Root GraphQL query combining all domains.
+"""
+type QueryRoot {
+	"""
+	Service health and uptime.
+	"""
+	health: Health!
+	"""
+	All registered projects.
+	"""
+	projects: [Project!]!
+	"""
+	Look up a single project by id.
+	"""
+	project(id: String!): Project
+	"""
+	The full task tree as a flat list ordered by task number.
+	"""
+	tasks: [Task!]!
+	"""
+	Look up a single task by id.
+	"""
+	task(id: String!): Task
+	"""
+	Count of linked agent conversations per task id.
+	"""
+	taskConversations: [TaskConversationCount!]!
+	"""
+	Linked conversations and activity timeline for one task.
+	"""
+	taskDetail(id: String!): TaskDetail!
+	"""
+	Every knowledge base, supported providers, and the active embedding model.
+	"""
+	knowledge: KnowledgeState!
+	"""
+	Notes in one knowledge base, newest first.
+	"""
+	knowledgeNotes(base: String!, tags: [String!], limit: Int): KnowledgeNotes!
+	"""
+	Fetch one knowledge note in full.
+	"""
+	knowledgeNote(base: String!, id: String!): KnowledgeNote
+	"""
+	Search across knowledge bases by meaning (embeddings) or by full text.
+	"""
+	searchKnowledge(input: SearchKnowledgeInput!): KnowledgeResults!
+	"""
+	Full agents state including form metadata and concurrency settings.
+	"""
+	agentsState: AgentsState!
+	"""
+	Registered agents. Pass `ids` to load only a specific list of agents in order
+	(e.g. the user's starred `featured_agents`), reading run history only for those agents.
+	"""
+	agents(ids: [String!]): [Agent!]!
+	"""
+	Look up one agent by name.
+	"""
+	agent(name: String!): Agent
+	"""
+	Snapshot of one conversation including its paged messages (`turns`).
+	"""
+	conversation(input: ConversationViewInput!): Conversation!
+	"""
+	Expand folded steps for one assistant message (turn).
+	"""
+	messageSteps(agent: String!, runId: String!, turn: Int!, from: Int!, to: Int!): JSON!
+}
+
+"""
+Input for searching across knowledge bases.
+"""
+input SearchKnowledgeInput {
+	query: String!
+	bases: [String!]
+	limit: Int
+	text: Boolean
+}
+
+"""
+Input for sending a message (reply) into an existing conversation.
+"""
+input SendMessageInput {
+	agent: String!
+	runId: String!
+	message: String!
+	attachments: [String!]
+	mode: String
+	limit: Int
+	fold: Boolean
+	visibleEvents: [String!]
+	hiddenEvents: [String!]
+}
+
+"""
+Input for starting a new conversation with an agent.
+"""
+input StartConversationInput {
+	agent: String!
+	message: String!
+	attachments: [String!]
+	launchedBy: String
+}
+
+"""
+Reference returned when starting a new conversation.
+"""
+type StartedConversation {
+	agent: String!
+	runId: String!
+}
+
+"""
+A task row in the task tree.
+"""
+type Task {
+	id: String!
+	title: String!
+	details: String
+	status: String!
+	effective: String!
+	project: String
+	cwd: String
+	parent: String
+	tag: String
+	assignee: String
+	childrenTotal: Int!
+	childrenOpen: Int!
+	createdAt: Int!
+	updatedAt: Int!
+	input: JSON
+	outputSchema: JSON
+	result: JSON
+	giveUpReason: String
+	workflowRun: String
+}
+
+"""
+An entry in a task's activity timeline.
+"""
+type TaskActivity {
+	kind: String!
+	what: String!
+	at: Int!
+	relatedTaskId: String
+	agent: String
+	runId: String
+}
+
+"""
+An agent conversation linked to a task.
+"""
+type TaskConversation {
+	agent: String!
+	runId: String!
+	title: String!
+	preview: String!
+	turnCount: Int!
+	lastActivity: Int!
+	running: Boolean!
+}
+
+"""
+Linked conversation count for one task.
+"""
+type TaskConversationCount {
+	taskId: String!
+	count: Int!
+}
+
+"""
+Linked conversations and activity timeline for one task.
+"""
+type TaskDetail {
+	id: String!
+	conversations: [TaskConversation!]!
+	activity: [TaskActivity!]!
+}
+
+"""
+Input for editing mutable fields of an existing task.
+"""
+input UpdateTaskInput {
+	id: String!
+	title: String
+	details: String
+	tag: String
+	assignee: String
+	cwd: String
+	parent: String
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+schema {
+	query: QueryRoot
+	mutation: MutationRoot
+}

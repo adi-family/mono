@@ -1,0 +1,107 @@
+fragment AgentFields on Agent {
+  name
+  backend
+  arguments
+  executor
+  tags
+  starred
+  project
+  avatar
+  avatarUrl
+  binTools
+  mcp
+  prelude
+  knowledge
+  memory
+  dispatch
+  canSpawn
+  spawnedBy
+  backends
+  secrets
+  path
+  env
+  createdBy
+  createdAt
+  updatedAt
+  unattended
+  pycode
+  tscode
+  codeOnly
+  runnable
+  running
+  state
+  atRunLimit
+  caps
+}
+
+query Agents {
+  agents {
+    ...AgentFields
+  }
+}
+
+query AgentsState {
+  agentsState {
+    agents {
+      ...AgentFields
+    }
+    form
+    maxConcurrentRuns
+    runningRuns
+    projectRunLimits
+    autoTitleEnabled
+    spawnPolicy
+    spawnRefusals
+  }
+}
+
+query Agent($name: String!) {
+  agent(name: $name) {
+    ...AgentFields
+  }
+}
+
+mutation SaveAgent($input: JSON!) {
+  saveAgent(input: $input) {
+    agents {
+      ...AgentFields
+    }
+    form
+    maxConcurrentRuns
+    runningRuns
+    projectRunLimits
+    autoTitleEnabled
+    spawnPolicy
+    spawnRefusals
+  }
+}
+
+mutation DeleteAgent($name: String!) {
+  deleteAgent(name: $name) {
+    agents {
+      ...AgentFields
+    }
+    form
+    maxConcurrentRuns
+    runningRuns
+    projectRunLimits
+    autoTitleEnabled
+    spawnPolicy
+    spawnRefusals
+  }
+}
+
+mutation SetAgentAvatar($name: String!, $avatar: String) {
+  setAgentAvatar(name: $name, avatar: $avatar) {
+    agents {
+      ...AgentFields
+    }
+    form
+    maxConcurrentRuns
+    runningRuns
+    projectRunLimits
+    autoTitleEnabled
+    spawnPolicy
+    spawnRefusals
+  }
+}

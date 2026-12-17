@@ -55,6 +55,7 @@ test("catalog, chat, image, and voice entry points share the configured API", as
     calls.push(String(input));
     return Response.json({
       ok: true,
+      data: { agents: [] },
       agents: [],
       nodes: [],
       dashboards: [],
@@ -77,8 +78,8 @@ test("catalog, chat, image, and voice entry points share the configured API", as
   assert.deepEqual(
     calls,
     [
-      "/agents",
-      "/node/laptop-b/api/agents",
+      expectedBase === "/api" ? "/graphql" : "/agents",
+      expectedBase === "/api" ? "/node/laptop-b/api/graphql" : "/node/laptop-b/api/agents",
       "/fleet/nodes",
       "/dashboards",
       "/fleet/dashboards",

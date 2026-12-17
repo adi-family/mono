@@ -34,7 +34,9 @@ import {
   ProjectFilterDropdown,
   TaskStatusIcon,
 } from "../components/tasks/TaskStatusIcon";
+import { TaskDetailDocument, TasksWorkspaceDocument } from "../graphql/generated/graphql";
 import { sourceName } from "../lib/app-chat-sources";
+import { useLiveGraphql } from "../lib/live-ws";
 import { useTasksSource } from "../lib/tasks-source";
 import {
   buildTaskIndex,
@@ -47,20 +49,24 @@ import {
   formatFullTimestamp,
   formatRelativeAge,
   hasActiveExtraFilters,
+  archiveTask,
+  completeTask,
+  createTask,
+  deleteTask,
+  giveUpTask,
   isDefaultStatusFilter,
-  loadTaskConversations,
   loadTaskDetail,
-  loadTaskProjects,
-  loadTasks,
+  loadTasksWorkspace,
   loadTaskViewMode,
+  mapTaskDetail,
+  mapTasksWorkspace,
+  reopenTask,
   saveTaskViewMode,
-  taskConversationsKey,
   taskDetailKey,
-  taskProjectsKey,
-  tasksKey,
-  tasksRequest,
+  tasksWorkspaceKey,
   toggleStatusFilter,
   toggleTaskSort,
+  updateTask,
   UNASSIGNED_VALUE,
   type EnrichedTask,
   type ExtraFilter,
@@ -70,6 +76,7 @@ import {
   type TaskSort,
   type TaskSortColumn,
   type TasksState,
+  type TasksWorkspaceState,
   type TaskUiStatus,
   type TaskViewMode,
   type TriFilter,
@@ -81,22 +88,26 @@ const PAGE_SIZE = 100;
 
 function useTaskActions(source?: string) {
   const cache = useQueryClient();
-  const key = tasksKey(source);
+  const key = tasksWorkspaceKey(source);
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function mutate(path: string, body: unknown): Promise<TasksState | null> {
+  async function runAction(action: () => Promise<TasksState>): Promise<TasksState | null> {
     if (pending.current) return null;
     pending.current = true;
     setBusy(true);
     setError(null);
     try {
-      const next = await tasksRequest<TasksState>(source, path, body);
+      const next = await action();
       await cache.cancelQueries({ queryKey: key });
-      cache.setQueryData(key, next);
+      cache.setQueryData<TasksWorkspaceState>(key, (prev) => ({
+        tasks: next.tasks,
+        counts: prev?.counts ?? {},
+        projects: prev?.projects ?? [],
+      }));
       void cache.invalidateQueries({ queryKey: ["tasks-detail", source ?? ""] });
-      void cache.invalidateQueries({ queryKey: taskConversationsKey(source) });
+      void cache.invalidateQueries({ queryKey: key });
       return next;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The task action failed. Try again.");
@@ -111,14 +122,13 @@ function useTaskActions(source?: string) {
     busy,
     error,
     clearError: () => setError(null),
-    create: (input: NewTaskInput) => mutate("/tasks/create", input),
-    update: (input: UpdateTaskInput) => mutate("/tasks/update", input),
-    complete: (id: string, result?: unknown) =>
-      mutate("/tasks/complete", result === undefined ? { id } : { id, result }),
-    reopen: (id: string) => mutate("/tasks/reopen", { id }),
-    archive: (id: string, cascade = false) => mutate("/tasks/archive", { id, cascade }),
-    giveUp: (id: string, reason: string) => mutate("/tasks/give-up", { id, reason }),
-    remove: (id: string) => mutate("/tasks/delete", { id }),
+    create: (input: NewTaskInput) => runAction(() => createTask(source, input)),
+    update: (input: UpdateTaskInput) => runAction(() => updateTask(source, input)),
+    complete: (id: string, result?: unknown) => runAction(() => completeTask(source, id, result)),
+    reopen: (id: string) => runAction(() => reopenTask(source, id)),
+    archive: (id: string, cascade = false) => runAction(() => archiveTask(source, id, cascade)),
+    giveUp: (id: string, reason: string) => runAction(() => giveUpTask(source, id, reason)),
+    remove: (id: string) => runAction(() => deleteTask(source, id)),
   };
 }
 
@@ -177,32 +187,25 @@ function TasksWorkspace({ source }: { source?: string }) {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [viewMode, boardDetailOpen, formDialog, giveUpTaskId, deleteTaskId]);
 
+  const liveWorkspace = useLiveGraphql({
+    source,
+    document: TasksWorkspaceDocument,
+    queryKey: tasksWorkspaceKey(source),
+    transform: mapTasksWorkspace,
+  });
+
   const tasksQuery = useQuery({
-    queryKey: tasksKey(source),
-    queryFn: loadTasks(source),
-    refetchInterval: source ? 15000 : 5000,
-    retry: false,
-  });
-
-  const conversationsQuery = useQuery({
-    queryKey: taskConversationsKey(source),
-    queryFn: loadTaskConversations(source),
-    refetchInterval: source ? 20000 : 10000,
-    retry: false,
-  });
-
-  const projectsQuery = useQuery({
-    queryKey: taskProjectsKey(source),
-    queryFn: loadTaskProjects(source),
-    staleTime: 60000,
+    queryKey: tasksWorkspaceKey(source),
+    queryFn: loadTasksWorkspace(source),
+    refetchInterval: liveWorkspace ? false : source ? 15000 : 5000,
     retry: false,
   });
 
   const actions = useTaskActions(source);
 
   const rawTasks = tasksQuery.data?.tasks ?? [];
-  const chatCounts = conversationsQuery.data?.counts ?? {};
-  const projects = projectsQuery.data ?? [];
+  const chatCounts = tasksQuery.data?.counts ?? {};
+  const projects = tasksQuery.data?.projects ?? [];
 
   const projectOptions = useMemo(
     () => collectProjectOptions(rawTasks, projects),
@@ -244,11 +247,25 @@ function TasksWorkspace({ source }: { source?: string }) {
     return filtered.tasks[0] ?? (rawTasks[0] ? index.enrichedById.get(rawTasks[0].id) : undefined);
   }, [selectedId, index.enrichedById, filtered.tasks, rawTasks]);
 
+  const selectedTaskId = selected?.row.id ?? null;
+  const detailVars = useMemo(
+    () => (selectedTaskId ? { id: selectedTaskId } : undefined),
+    [selectedTaskId],
+  );
+  const liveDetail = useLiveGraphql({
+    enabled: Boolean(selectedTaskId),
+    source,
+    document: TaskDetailDocument,
+    variables: detailVars,
+    queryKey: taskDetailKey(source, selectedTaskId),
+    transform: mapTaskDetail,
+  });
+
   const detailQuery = useQuery({
-    queryKey: taskDetailKey(source, selected?.row.id ?? null),
-    queryFn: ({ signal }) => loadTaskDetail(source, selected!.row.id)({ signal }),
-    enabled: Boolean(selected?.row.id),
-    refetchInterval: source ? 20000 : 10000,
+    queryKey: taskDetailKey(source, selectedTaskId),
+    queryFn: ({ signal }) => loadTaskDetail(source, selectedTaskId!)({ signal }),
+    enabled: Boolean(selectedTaskId),
+    refetchInterval: liveDetail ? false : source ? 20000 : 10000,
     retry: false,
   });
 

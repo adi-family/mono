@@ -4,10 +4,13 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-405 structs · 25 enums · 1 type alias across 15 files.
+448 structs · 26 enums · 2 type aliases across 18 files.
 
 ## Index
 
+- [`src/graphql/agents.rs`](#srcgraphqlagentsrs) — `AgentGql`, `AgentsStateGql`, `ConversationPageGql`, `ChatSummaryGql`, `MessageGql`, `ConversationGql`, `StartedConversationGql`, `ConversationViewInput`, `StartConversationInput`, `SendMessageInput`, `AgentsQuery`, `AgentsMutation`
+- [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `KnowledgeQuery`, `KnowledgeMutation`
+- [`src/graphql/mod.rs`](#srcgraphqlmodrs) — `AppSchema`, `QueryRoot`, `MutationRoot`, `GraphqlContext`, `GraphqlCaller`, `LiveQueryCadence`, `HealthGql`, `ProjectGql`, `TaskGql`, `TaskConversationCountGql`, `TaskConversationGql`, `TaskActivityGql`, `TaskDetailGql`, `CreateProjectInput`, `CreateTaskInput`, `UpdateTaskInput`, `CoreQuery`, `CoreMutation`
 - [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `RunFilter`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
 - [`src/handlers/embedding_backends.rs`](#srchandlersembedding_backendsrs) — `InFlightGuard`
 - [`src/handlers/fleet.rs`](#srchandlersfleetrs) — `DroppedSources`, `DroppedSource`
@@ -23,6 +26,748 @@
 - [`src/http.rs`](#srchttprs) — `Request`
 - [`src/origin.rs`](#srcoriginrs) — `Refusal`
 - [`src/types.rs`](#srctypesrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`, `MeshState`, `MeshForward`, `MeshPortRef`, `MeshPeerRef`, `MeshForwardRef`, `MeshListenRef`, `FleetState`, `FleetNode`, `FleetRef`, `FleetRename`, `FleetGrantRef`, `FleetInstructions`, `FleetInvite`, `FleetJoinRef`, `FleetInviteRequest`, `FleetInvites`, `FleetPendingInvite`, `FleetInviteCancel`, `FleetJoined`, `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`, `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`, `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `AgentFormSpec`, `AgentSetupPreset`, `AgentSetupSecret`, `AgentBackendOption`, `AgentFormField`, `AgentFieldOwner`, `AgentFormOption`, `AgentFormFieldKind`, `AgentBackendRowDto`, `AgentDto`, `AgentsState`, `CanSpawnRuleDto`, `SpawnedByDto`, `SpawnRefusalDto`, `ProjectRunLimit`, `SetRunLimit`, `SetSpawnPolicy`, `SpawnRuleEdit`, `SetAutoTitle`, `SaveAgent`, `AgentRef`, `SetAgentAvatar`, `RunAgent`, `AgentRunOverrides`, `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwait`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`, `UserConfig`, `RunGroup`, `AgentRunResult`, `ReviewRun`, `AgentReviewStarted`, `AgentKeys`, `AgentPeek`, `AgentStepRef`, `AgentToolUse`, `AgentChatStats`, `AgentTokenSource`, `AgentRepeatShape`, `AgentTokenSite`, `AgentTokenSplit`, `AgentRepeat`, `AgentNearDup`, `AgentTokens`, `SimulateAgent`, `AgentToken`, `AgentSimSection`, `AgentSimField`, `AgentSimFieldKind`, `AgentSimTool`, `AgentSimState`, `AgentSimBlock`, `SimulateTurn`, `AgentSimResult`, `AgentSimTurn`, `MetaState`, `TriggerKindOption`, `TriggerRuntimeOption`, `TriggerPresetField`, `TriggerPreset`, `HookSecretStatus`, `TriggerDto`, `TriggersState`, `EventTypeDto`, `SaveTrigger`, `EmitEvent`, `EmitAck`, `TriggerRef`, `TriggerFireResult`, `TriggerLog`, `RelayKey`, `HookAck`, `WorkflowsState`, `WorkflowDto`, `WorkflowRef`, `RunWorkflow`, `WorkflowStarted`, `RunsQuery`, `RunsState`, `RunDto`, `WorkflowRunRef`, `RunDetailDto`, `StepDto`, `RewindRun`, `FileEntry`, `FilesRef`, `DirListing`, `FileContent`, `WriteFile`, `FsRef`, `FsListing`, `FsContent`, `FsGitBaseRef`, `FsGitBaseContent`, `FsGitLogRef`, `FsGitCommit`, `FsGitLog`, `FsWrite`, `FsCreate`, `FsBinaryContent`, `FsWriteBinary`, `FsSqliteRef`, `FsSqliteTables`, `FsSqliteSchema`, `FsSqliteQuery`, `ProjectHookDto`, `WorkspaceDto`, `WorkspacesState`, `WorkspacesRef`, `NewWorkspace`, `WorkspaceRef`, `ProjectHookRef`, `NewProjectHook`, `WorkspaceCreateResult`, `ProjectHookRunResult`, `WorkspaceTermRef`, `WorkspaceTermKeys`, `WorkspaceTerm`, `ProjectHookLog`, `HiveService`, `HiveState`, `FrontDoorStatus`, `Dashboard`, `NewDashboard`, `DashboardsState`, `DashboardCreated`, `DashboardTemplate`, `DashboardTemplatesState`, `DashboardRef`, `SetDashboardProject`, `TransferMode`, `TransferDashboard`, `DashboardTransferred`, `MarketplaceState`, `MarketplaceSource`, `MarketplaceApp`, `MarketplaceQuestion`, `MarketplaceRelease`, `MarketplacePublisher`, `MarketplaceElementPreview`, `MarketplaceBundleStatus`, `MarketplaceBundleInstall`, `MarketplaceBundleElement`, `MarketplaceMedia`, `MarketplaceMediaKind`, `MarketplaceInstall`, `InstallMarketplaceApp`, `UninstallMarketplaceElement`, `StartMarketplaceApp`, `StartMarketplaceService`, `UpdateMarketplaceApp`, `UpdateMarketplaceBundle`, `AddMarketplaceSource`, `MarketplaceDone`, `FleetDashboards`, `NodeDashboards`, `NodeDashboard`, `UnlockNode`, `FleetNodes`, `FleetNodeAccess`, `FleetReach`, `NodeReach`, `Reach`, `NodeServiceRef`, `SecretDto`, `OAuthInfoDto`, `SetOAuthSecret`, `SecretsState`, `SetSecret`, `SecretRef`, `RevealedSecret`, `MySecretDto`, `MySecretsState`, `SetMySecret`, `WrapDto`, `RemoveMySecret`, `SetMySettings`, `SetSecretsPolicy`, `SecretsPolicyState`, `DbInfoDto`, `DbState`, `DbScope`, `DbColumnDto`, `DbTableDto`, `DbTablesState`, `DbSchema`, `DbQuery`, `DbQueryResult`, `DbExecResult`, `LimitRuleDto`, `ProbeDto`, `LlmBackendDto`, `HoldDto`, `LlmBackendsDto`, `ContextWarningDto`, `DanglingRowDto`, `LlmSettingsDto`, `SaveLlmBackend`, `LlmBackendRef`, `SaveLlmSettings`, `TestLlmBackend`, `TestResultDto`, `ListBackendModelsRequest`, `BackendModelOptionDto`, `BackendModelsDto`, `EmbeddingBackendDto`, `EmbeddingBackendsDto`, `ConsumerIndexStatusDto`, `ConsumerAssignmentDto`, `SaveEmbeddingBackend`, `EmbeddingBackendRef`, `SaveEmbeddingSettings`, `TestEmbeddingBackend`, `ReembedConsumerRequest`, `ReembedConsumerDto`, `LlmQuery`, `LlmCallRef`, `LlmTokens`, `LlmCallDto`, `LlmGroupDto`, `LlmSummary`, `LlmBucketDto`, `LlmCalls`, `LlmHeaderDto`, `LlmBlockDto`, `LlmCallDetail`, `LlmEventCountDto`, `ApiError`, `KnowledgeBaseDto`, `KnowledgeProviderDto`, `KnowledgeState`, `KnowledgeNoteDto`, `KnowledgeNotes`, `KnowledgeHitDto`, `KnowledgeResults`, `KnowledgeSearch`, `KnowledgeBaseRef`, `NewKnowledgeBase`, `NewKnowledgeNote`, `KnowledgeNoteRef`, `KnowledgeSaved`, `KnowledgeReembed`, `VoiceEngineDto`, `VoiceState`, `VoiceAgentDto`, `Transcript`, `RealtimeSessionRequest`, `RealtimeSessionDto`, `ChannelTargetDto`, `ChannelAllowlistDto`, `ChannelConnectionDto`, `ChannelsState`, `ConnectChannel`, `ChannelConnected`, `ChannelRef`, `RouteChannel`, `PauseChannel`, `AllowChannel`, `ChannelReplyRequest`, `ChannelProviderStatus`, `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `SoftwareProbeDto`
+
+---
+
+## `src/graphql/agents.rs`
+
+### struct `AgentGql`
+
+A registered agent definition, its live status, and its conversations.
+
+```rust
+#[derive(Debug, Clone)]
+pub struct AgentGql {
+    pub id: String,
+    pub name: String,
+    pub image: Option<String>,
+    pub backend: String,
+    pub arguments: Json<serde_json::Value>,
+    pub executor: String,
+    pub tags: Vec<String>,
+    pub starred: bool,
+    pub project: Option<String>,
+    pub avatar: Option<String>,
+    pub avatar_url: Option<String>,
+    pub bin_tools: Vec<String>,
+    pub mcp: Vec<String>,
+    pub prelude: Vec<String>,
+    pub knowledge: Vec<String>,
+    pub memory: bool,
+    pub dispatch: bool,
+    pub can_spawn: Json<serde_json::Value>,
+    pub spawned_by: Json<serde_json::Value>,
+    pub backends: Json<serde_json::Value>,
+    pub secrets: Json<serde_json::Value>,
+    pub path: Vec<String>,
+    pub env: Json<serde_json::Value>,
+    pub created_by: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub unattended: bool,
+    pub pycode: bool,
+    pub tscode: bool,
+    pub code_only: Option<String>,
+    pub runnable: bool,
+    pub running: bool,
+    pub state: Option<String>,
+    pub at_run_limit: bool,
+    pub caps: Json<serde_json::Value>,
+    preloaded_runs: Option<AgentRuns>,
+}
+```
+
+### struct `AgentsStateGql`
+
+Full agents listing plus form schema and global run-limit settings.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "AgentsState")]
+pub struct AgentsStateGql {
+    pub agents: Vec<AgentGql>,
+    pub form: Json<serde_json::Value>,
+    pub max_concurrent_runs: u32,
+    pub running_runs: u32,
+    pub project_run_limits: Json<serde_json::Value>,
+    pub auto_title_enabled: bool,
+    pub spawn_policy: String,
+    pub spawn_refusals: Json<serde_json::Value>,
+}
+```
+
+### struct `ConversationPageGql`
+
+Paged list of conversations belonging to one agent.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "ConversationPage")]
+pub struct ConversationPageGql {
+    pub items: Vec<ChatSummaryGql>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_next: bool,
+    pub has_prev: bool,
+    pub next_offset: Option<usize>,
+    pub prev_offset: Option<usize>,
+}
+```
+
+### struct `ChatSummaryGql`
+
+Summary of one conversation belonging to an agent.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "ChatSummary")]
+pub struct ChatSummaryGql {
+    pub id: String,
+    pub caps: Json<serde_json::Value>,
+    pub started_at: u64,
+    pub last_activity: u64,
+    pub message: String,
+    pub title: Option<String>,
+    pub running: bool,
+    pub state: Option<String>,
+    pub hidden: bool,
+    pub starred: bool,
+    pub launched_by: String,
+    pub overrides: String,
+    pub pending_question: Option<Json<serde_json::Value>>,
+    pub outcome: Option<Json<serde_json::Value>>,
+    pub awaits: Json<serde_json::Value>,
+}
+```
+
+### struct `MessageGql`
+
+One message (turn) in a conversation transcript.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "Message")]
+pub struct MessageGql {
+    pub role: String,
+    pub text: String,
+    pub seq: usize,
+    pub at: u64,
+    pub pending: bool,
+    pub queued: bool,
+    pub mode: String,
+    pub images: Json<serde_json::Value>,
+    pub steps: Json<serde_json::Value>,
+    pub metrics: Option<Json<serde_json::Value>>,
+    pub markers: Json<serde_json::Value>,
+}
+```
+
+### struct `ConversationGql`
+
+Full conversation snapshot including its nested agent and message page.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "Conversation")]
+pub struct ConversationGql {
+    pub id: String,
+    pub agent: AgentGql,
+    pub running: bool,
+    pub state: Option<String>,
+    pub output: String,
+    pub attach: String,
+    pub interactive: bool,
+    pub answerable: bool,
+    pub cwd: String,
+    pub caps: Json<serde_json::Value>,
+    pub pending_question: Option<Json<serde_json::Value>>,
+    pub awaits: Json<serde_json::Value>,
+    pub messages: Vec<MessageGql>,
+    pub total_messages: usize,
+    pub stats: Option<Json<serde_json::Value>>,
+}
+```
+
+### struct `StartedConversationGql`
+
+Reference returned when starting a new conversation.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "StartedConversation")]
+pub struct StartedConversationGql {
+    pub agent: String,
+    pub run_id: String,
+}
+```
+
+### struct `ConversationViewInput`
+
+Options for reading a conversation snapshot and its messages.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct ConversationViewInput {
+    pub agent: String,
+    pub run_id: String,
+    pub limit: Option<usize>,
+    pub before: Option<usize>,
+    pub fold: Option<bool>,
+    pub visible_events: Option<Vec<String>>,
+    pub hidden_events: Option<Vec<String>>,
+}
+```
+
+### struct `StartConversationInput`
+
+Input for starting a new conversation with an agent.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct StartConversationInput {
+    pub agent: String,
+    pub message: String,
+    pub attachments: Option<Vec<String>>,
+    pub launched_by: Option<String>,
+}
+```
+
+### struct `SendMessageInput`
+
+Input for sending a message (reply) into an existing conversation.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct SendMessageInput {
+    pub agent: String,
+    pub run_id: String,
+    pub message: String,
+    pub attachments: Option<Vec<String>>,
+    pub mode: Option<String>,
+    pub limit: Option<usize>,
+    pub fold: Option<bool>,
+    pub visible_events: Option<Vec<String>>,
+    pub hidden_events: Option<Vec<String>>,
+}
+```
+
+### struct `AgentsQuery`
+
+Agents, conversations, and messages GraphQL queries.
+
+```rust
+#[derive(Debug, Default)]
+pub struct AgentsQuery;
+```
+
+### struct `AgentsMutation`
+
+Agents, conversations, and messages GraphQL mutations.
+
+```rust
+#[derive(Debug, Default)]
+pub struct AgentsMutation;
+```
+
+---
+
+## `src/graphql/knowledge.rs`
+
+### struct `KnowledgeBaseGql`
+
+One knowledge base with its counts and metadata.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeBase")]
+pub struct KnowledgeBaseGql {
+    pub id: String,
+    pub level: String,
+    pub owner: Option<String>,
+    pub name: String,
+    pub provider: String,
+    pub description: Option<String>,
+    pub memory: bool,
+    pub notes: usize,
+    pub embedded: usize,
+    pub stale: usize,
+    pub error: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `KnowledgeProviderGql`
+
+One storage provider supported for knowledge bases.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeProvider")]
+pub struct KnowledgeProviderGql {
+    pub name: String,
+    pub description: String,
+}
+```
+
+### struct `KnowledgeStateGql`
+
+Full knowledge state: every base, supported providers, and the loaded embedding model.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeState")]
+pub struct KnowledgeStateGql {
+    pub bases: Vec<KnowledgeBaseGql>,
+    pub providers: Vec<KnowledgeProviderGql>,
+    pub model: Option<String>,
+}
+```
+
+### struct `KnowledgeNoteGql`
+
+One knowledge note.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeNote")]
+pub struct KnowledgeNoteGql {
+    pub id: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub source: Option<String>,
+    pub embedded: bool,
+    pub chunks: u32,
+    pub model: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+```
+
+### struct `KnowledgeNotesGql`
+
+Notes in one knowledge base.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeNotes")]
+pub struct KnowledgeNotesGql {
+    pub base: String,
+    pub notes: Vec<KnowledgeNoteGql>,
+}
+```
+
+### struct `KnowledgeHitGql`
+
+One search result hit.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeHit")]
+pub struct KnowledgeHitGql {
+    pub id: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub source: Option<String>,
+    pub embedded: bool,
+    pub chunks: u32,
+    pub model: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub score: f32,
+    pub chunk: u32,
+}
+```
+
+### struct `KnowledgeResultsGql`
+
+Search results across one or more knowledge bases.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeResults")]
+pub struct KnowledgeResultsGql {
+    pub query: String,
+    pub semantic: bool,
+    pub bases: Vec<String>,
+    pub hits: Vec<KnowledgeHitGql>,
+}
+```
+
+### struct `KnowledgeSavedGql`
+
+Result of adding or editing a note.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSaved")]
+pub struct KnowledgeSavedGql {
+    pub note: KnowledgeNoteGql,
+    pub embedded: bool,
+    pub embed_error: Option<String>,
+}
+```
+
+### struct `KnowledgeReembedGql`
+
+Summary report from re-embedding a knowledge base.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeReembed")]
+pub struct KnowledgeReembedGql {
+    pub base: String,
+    pub scanned: usize,
+    pub embedded: usize,
+    pub unchanged: usize,
+    pub chunks: usize,
+    pub failed: Vec<String>,
+}
+```
+
+### struct `CreateKnowledgeBaseInput`
+
+Input for creating a knowledge base.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct CreateKnowledgeBaseInput {
+    pub base: String,
+    pub provider: Option<String>,
+    pub description: Option<String>,
+}
+```
+
+### struct `AddKnowledgeNoteInput`
+
+Input for adding a knowledge note.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct AddKnowledgeNoteInput {
+    pub base: String,
+    pub title: String,
+    pub body: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub source: Option<String>,
+}
+```
+
+### struct `EditKnowledgeNoteInput`
+
+Input for editing an existing knowledge note.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct EditKnowledgeNoteInput {
+    pub base: String,
+    pub id: String,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub source: Option<String>,
+}
+```
+
+### struct `SearchKnowledgeInput`
+
+Input for searching across knowledge bases.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct SearchKnowledgeInput {
+    pub query: String,
+    pub bases: Option<Vec<String>>,
+    pub limit: Option<usize>,
+    pub text: Option<bool>,
+}
+```
+
+### struct `KnowledgeQuery`
+
+Knowledge GraphQL queries.
+
+```rust
+#[derive(Debug, Default)]
+pub struct KnowledgeQuery;
+```
+
+### struct `KnowledgeMutation`
+
+Knowledge GraphQL mutations.
+
+```rust
+#[derive(Debug, Default)]
+pub struct KnowledgeMutation;
+```
+
+---
+
+## `src/graphql/mod.rs`
+
+### type `AppSchema`
+
+Compiled GraphQL schema for the ADI app.
+
+```rust
+pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
+```
+
+### struct `QueryRoot`
+
+Root GraphQL query combining all domains.
+
+```rust
+#[derive(Debug, Default, MergedObject)]
+pub struct QueryRoot(CoreQuery, KnowledgeQuery, AgentsQuery);
+```
+
+### struct `MutationRoot`
+
+Root GraphQL mutation combining all domains.
+
+```rust
+#[derive(Debug, Default, MergedObject)]
+pub struct MutationRoot(CoreMutation, KnowledgeMutation, AgentsMutation);
+```
+
+### struct `GraphqlContext`
+
+Shared runtime stores and metadata injected into every GraphQL resolver.
+
+```rust
+#[derive(Clone)]
+pub struct GraphqlContext {
+    pub service: &'static str,
+    pub version: &'static str,
+    pub start: Instant,
+    pub projects: Projects,
+    pub tasks: Tasks,
+    pub agents: Agents,
+    pub events: Events,
+    pub knowledge: KnowledgeStore,
+}
+```
+
+### struct `GraphqlCaller`
+
+Optional per-request mesh caller metadata forwarded to handlers that enforce sender attribution.
+
+```rust
+#[derive(Debug, Clone)]
+pub struct GraphqlCaller {
+    pub petname: String,
+    pub nickname: String,
+    pub user: String,
+    pub user_scope: Option<String>,
+}
+```
+
+### enum `LiveQueryCadence`
+
+Cadence hint for live WebSocket subscriptions watching a read-only GraphQL query.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveQueryCadence {
+    Fast,
+    Slow,
+}
+```
+
+### struct `HealthGql`
+
+Service liveness and identity.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "Health")]
+pub struct HealthGql {
+    pub ok: bool,
+    pub service: String,
+    pub version: String,
+    pub uptime_secs: u64,
+}
+```
+
+### struct `ProjectGql`
+
+A registered ADI project.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "Project")]
+pub struct ProjectGql {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub parent: Option<String>,
+    pub created_at: u64,
+    pub archived_at: Option<u64>,
+}
+```
+
+### struct `TaskGql`
+
+A task row in the task tree.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "Task")]
+pub struct TaskGql {
+    pub id: String,
+    pub title: String,
+    pub details: Option<String>,
+    pub status: String,
+    pub effective: String,
+    pub project: Option<String>,
+    pub cwd: Option<String>,
+    pub parent: Option<String>,
+    pub tag: Option<String>,
+    pub assignee: Option<String>,
+    pub children_total: usize,
+    pub children_open: usize,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub input: Option<Json<serde_json::Value>>,
+    pub output_schema: Option<Json<serde_json::Value>>,
+    pub result: Option<Json<serde_json::Value>>,
+    pub give_up_reason: Option<String>,
+    pub workflow_run: Option<String>,
+}
+```
+
+### struct `TaskConversationCountGql`
+
+Linked conversation count for one task.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "TaskConversationCount")]
+pub struct TaskConversationCountGql {
+    pub task_id: String,
+    pub count: usize,
+}
+```
+
+### struct `TaskConversationGql`
+
+An agent conversation linked to a task.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "TaskConversation")]
+pub struct TaskConversationGql {
+    pub agent: String,
+    pub run_id: String,
+    pub title: String,
+    pub preview: String,
+    pub turn_count: usize,
+    pub last_activity: u64,
+    pub running: bool,
+}
+```
+
+### struct `TaskActivityGql`
+
+An entry in a task's activity timeline.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "TaskActivity")]
+pub struct TaskActivityGql {
+    pub kind: String,
+    pub what: String,
+    pub at: u64,
+    pub related_task_id: Option<String>,
+    pub agent: Option<String>,
+    pub run_id: Option<String>,
+}
+```
+
+### struct `TaskDetailGql`
+
+Linked conversations and activity timeline for one task.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "TaskDetail")]
+pub struct TaskDetailGql {
+    pub id: String,
+    pub conversations: Vec<TaskConversationGql>,
+    pub activity: Vec<TaskActivityGql>,
+}
+```
+
+### struct `CreateProjectInput`
+
+Input for creating a project.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct CreateProjectInput {
+    pub name: String,
+    pub description: Option<String>,
+    pub parent: Option<String>,
+}
+```
+
+### struct `CreateTaskInput`
+
+Input for creating a task.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct CreateTaskInput {
+    pub title: String,
+    pub details: Option<String>,
+    pub project: Option<String>,
+    pub tag: Option<String>,
+    pub parent: Option<String>,
+    pub cwd: Option<String>,
+    pub assignee: Option<String>,
+}
+```
+
+### struct `UpdateTaskInput`
+
+Input for editing mutable fields of an existing task.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct UpdateTaskInput {
+    pub id: String,
+    pub title: Option<String>,
+    pub details: Option<String>,
+    pub tag: Option<String>,
+    pub assignee: Option<String>,
+    pub cwd: Option<String>,
+    pub parent: Option<String>,
+}
+```
+
+### struct `CoreQuery`
+
+Core GraphQL queries (health, projects, tasks).
+
+```rust
+#[derive(Debug, Default)]
+pub struct CoreQuery;
+```
+
+### struct `CoreMutation`
+
+Core GraphQL mutations (projects, tasks).
+
+```rust
+#[derive(Debug, Default)]
+pub struct CoreMutation;
+```
 
 ---
 

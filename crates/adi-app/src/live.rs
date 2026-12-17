@@ -45,11 +45,11 @@ const STALE: Duration = Duration::from_secs(60);
 
 /// Read-only allowlist: subscriptions dispatch through the same routing as HTTP requests.
 /// Match the route without its query; topic keys still include the full path.
-fn watchable(method: &str, path: &str) -> Option<Duration> {
+fn watchable(method: &str, path: &str, body: &str) -> Option<Duration> {
     let path = path.split('?').next().unwrap_or(path);
     // Forwarded reads use the same allowlist, with a slower interval for mesh round trips.
     if let Some((_, inner)) = crate::viewer::split_node_path(path) {
-        return watchable(method, inner).map(|every| every.max(SLOW));
+        return watchable(method, inner, body).map(|every| every.max(SLOW));
     }
     match method {
         "GET" => match path {
@@ -62,6 +62,7 @@ fn watchable(method: &str, path: &str) -> Option<Duration> {
             | "/api/fleet"
             | "/api/fleet/nodes"
             | "/api/hive"
+            | "/api/knowledge"
             | "/api/llm/backends"
             | "/api/marketplace"
             | "/api/mcp"
@@ -83,6 +84,11 @@ fn watchable(method: &str, path: &str) -> Option<Duration> {
         },
         // POST reads carry their subject in the body.
         "POST" => match path {
+            "/api/graphql" => match adi_webapp_api::graphql::classify_live_query(body.as_bytes()) {
+                Some(adi_webapp_api::graphql::LiveQueryCadence::Fast) => Some(FAST),
+                Some(adi_webapp_api::graphql::LiveQueryCadence::Slow) => Some(SLOW),
+                None => None,
+            },
             "/api/agents/peek"
             | "/api/agents/goals"
             | "/api/agents/run/peek"
@@ -90,7 +96,7 @@ fn watchable(method: &str, path: &str) -> Option<Duration> {
             | "/api/projects/hook/log"
             | "/api/projects/workspaces/terminal/peek"
             | "/api/triggers/log" => Some(FAST),
-            "/api/projects/workspaces" => Some(SLOW),
+            "/api/knowledge/notes" | "/api/projects/workspaces" => Some(SLOW),
             _ => None,
         },
         _ => None,
@@ -200,7 +206,7 @@ impl Hub {
         let mut keys = HashSet::new();
 
         for watch in wanted.into_iter().take(MAX_WATCHES) {
-            let Some(every) = watchable(&watch.method, &watch.path) else {
+            let Some(every) = watchable(&watch.method, &watch.path, &watch.body) else {
                 debug!(method = %watch.method, path = %watch.path, "refusing to watch");
                 // Silence would leave the client waiting indefinitely for its first answer.
                 snapshots.push(Arc::new(message(
@@ -245,6 +251,18 @@ impl Hub {
 
         inner.release(id, |key| keys.contains(key), now);
         (snapshots, fresh)
+    }
+
+    /// Wake all actively watched topics so the next tick recomputes them immediately.
+    /// Called after HTTP mutations so other tabs see changes within `TICK` (250ms).
+    pub fn nudge(&self) {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        for topic in inner.topics.values_mut() {
+            if !topic.watchers.is_empty() && topic.due > now {
+                topic.due = now;
+            }
+        }
     }
 
     /// Claim due topics before releasing the lock, preventing duplicate reads on the next tick.
@@ -529,7 +547,7 @@ mod tests {
         );
         for (method, path) in &subs {
             assert!(
-                watchable(method, path).is_some(),
+                watchable(method, path, "").is_some(),
                 "the control panel subscribes to {method} {path} and this channel will not watch \
                  it — the page that wants it never gets an answer, and sits on \"Loading…\""
             );
@@ -553,42 +571,69 @@ mod tests {
 
     #[test]
     fn only_reads_are_watchable() {
-        assert_eq!(watchable("GET", "/api/health"), Some(IDLE));
-        assert_eq!(watchable("GET", "/api/tasks"), Some(SLOW));
-        assert_eq!(watchable("GET", "/api/llm/backends"), Some(SLOW));
-        assert_eq!(watchable("POST", "/api/agents/peek"), Some(FAST));
-        assert_eq!(watchable("GET", "/api/projects/acme"), Some(SLOW));
-        assert_eq!(watchable("GET", "/api/fleet"), Some(SLOW));
+        assert_eq!(watchable("GET", "/api/health", ""), Some(IDLE));
+        assert_eq!(watchable("GET", "/api/tasks", ""), Some(SLOW));
+        assert_eq!(watchable("GET", "/api/llm/backends", ""), Some(SLOW));
+        assert_eq!(watchable("POST", "/api/agents/peek", ""), Some(FAST));
+        assert_eq!(watchable("GET", "/api/projects/acme", ""), Some(SLOW));
+        assert_eq!(watchable("GET", "/api/fleet", ""), Some(SLOW));
         assert_eq!(
-            watchable("GET", "/api/agents/runs/all?limit=100"),
+            watchable("GET", "/api/agents/runs/all?limit=100", ""),
             Some(SLOW)
         );
-        assert_eq!(watchable("POST", "/api/fleet/unpair"), None);
-        assert_eq!(watchable("POST", "/api/projects/remove"), None);
-        assert_eq!(watchable("POST", "/api/agents/run"), None);
-        assert_eq!(watchable("DELETE", "/api/health"), None);
-        assert_eq!(watchable("POST", "/api/agents/run?limit=1"), None);
+        assert_eq!(
+            watchable("POST", "/api/graphql", r#"{"query":"{ tasks { id } }"}"#),
+            Some(SLOW)
+        );
+        assert_eq!(
+            watchable(
+                "POST",
+                "/api/graphql",
+                r#"{"query":"query Conversation { conversation(input: { agent: \"a\", runId: \"1\" }) { running } }"}"#,
+            ),
+            Some(FAST)
+        );
+        assert_eq!(
+            watchable(
+                "POST",
+                "/api/graphql",
+                r#"{"query":"mutation { createTask(input: { title: \"x\" }) { id } }"}"#,
+            ),
+            None
+        );
+        assert_eq!(watchable("POST", "/api/fleet/unpair", ""), None);
+        assert_eq!(watchable("POST", "/api/projects/remove", ""), None);
+        assert_eq!(watchable("POST", "/api/agents/run", ""), None);
+        assert_eq!(watchable("DELETE", "/api/health", ""), None);
+        assert_eq!(watchable("POST", "/api/agents/run?limit=1", ""), None);
     }
 
     #[test]
     fn a_nodes_read_is_watchable_but_never_at_the_local_rate() {
         assert_eq!(
-            watchable("GET", "/api/node/laptop-b/api/agents"),
+            watchable("GET", "/api/node/laptop-b/api/agents", ""),
             Some(SLOW)
         );
         assert_eq!(
-            watchable("GET", "/api/node/laptop-b/api/agents/runs/all?limit=100"),
+            watchable(
+                "GET",
+                "/api/node/laptop-b/api/agents/runs/all?limit=100",
+                ""
+            ),
             Some(SLOW)
         );
         assert_eq!(
-            watchable("POST", "/api/node/laptop-b/api/agents/run/peek"),
+            watchable("POST", "/api/node/laptop-b/api/agents/run/peek", ""),
             Some(SLOW)
         );
-        assert_eq!(watchable("POST", "/api/node/laptop-b/api/agents/run"), None);
-        assert_eq!(watchable("GET", "/api/node/laptop-b/api/ws"), None);
-        assert_eq!(watchable("GET", "/api/node/laptop-b/index.html"), None);
         assert_eq!(
-            watchable("GET", "/api/node/laptop-b/api/node/studio/api/agents"),
+            watchable("POST", "/api/node/laptop-b/api/agents/run", ""),
+            None
+        );
+        assert_eq!(watchable("GET", "/api/node/laptop-b/api/ws", ""), None);
+        assert_eq!(watchable("GET", "/api/node/laptop-b/index.html", ""), None);
+        assert_eq!(
+            watchable("GET", "/api/node/laptop-b/api/node/studio/api/agents", ""),
             None
         );
     }

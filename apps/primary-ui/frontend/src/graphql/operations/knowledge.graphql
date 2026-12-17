@@ -1,0 +1,146 @@
+fragment KnowledgeBaseFields on KnowledgeBase {
+  id
+  level
+  owner
+  name
+  provider
+  description
+  memory
+  notes
+  embedded
+  stale
+  error
+  createdAt
+  updatedAt
+}
+
+fragment KnowledgeNoteFields on KnowledgeNote {
+  id
+  base
+  title
+  body
+  tags
+  source
+  embedded
+  chunks
+  model
+  createdAt
+  updatedAt
+}
+
+query Knowledge {
+  knowledge {
+    bases {
+      ...KnowledgeBaseFields
+    }
+    providers {
+      name
+      description
+    }
+    model
+  }
+}
+
+query KnowledgeNotes($base: String!, $tags: [String!], $limit: Int) {
+  knowledgeNotes(base: $base, tags: $tags, limit: $limit) {
+    base
+    notes {
+      ...KnowledgeNoteFields
+    }
+  }
+}
+
+query KnowledgeNote($base: String!, $id: String!) {
+  knowledgeNote(base: $base, id: $id) {
+    ...KnowledgeNoteFields
+  }
+}
+
+query SearchKnowledge($input: SearchKnowledgeInput!) {
+  searchKnowledge(input: $input) {
+    query
+    semantic
+    bases
+    hits {
+      id
+      base
+      title
+      body
+      tags
+      source
+      embedded
+      chunks
+      model
+      createdAt
+      updatedAt
+      score
+      chunk
+    }
+  }
+}
+
+mutation CreateKnowledgeBase($input: CreateKnowledgeBaseInput!) {
+  createKnowledgeBase(input: $input) {
+    bases {
+      ...KnowledgeBaseFields
+    }
+    providers {
+      name
+      description
+    }
+    model
+  }
+}
+
+mutation RemoveKnowledgeBase($base: String!) {
+  removeKnowledgeBase(base: $base) {
+    bases {
+      ...KnowledgeBaseFields
+    }
+    providers {
+      name
+      description
+    }
+    model
+  }
+}
+
+mutation ReembedKnowledge($base: String!) {
+  reembedKnowledge(base: $base) {
+    base
+    scanned
+    embedded
+    unchanged
+    chunks
+    failed
+  }
+}
+
+mutation AddKnowledgeNote($input: AddKnowledgeNoteInput!) {
+  addKnowledgeNote(input: $input) {
+    note {
+      ...KnowledgeNoteFields
+    }
+    embedded
+    embedError
+  }
+}
+
+mutation EditKnowledgeNote($input: EditKnowledgeNoteInput!) {
+  editKnowledgeNote(input: $input) {
+    note {
+      ...KnowledgeNoteFields
+    }
+    embedded
+    embedError
+  }
+}
+
+mutation RemoveKnowledgeNote($base: String!, $id: String!) {
+  removeKnowledgeNote(base: $base, id: $id) {
+    base
+    notes {
+      ...KnowledgeNoteFields
+    }
+  }
+}

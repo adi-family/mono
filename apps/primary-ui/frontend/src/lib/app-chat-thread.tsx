@@ -1,11 +1,22 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { partialMatchKey, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { ConversationDocument } from "../graphql/generated/graphql";
 import {
   answerQuestion,
   cancelAwait,
   cancelQueuedMessage,
+  foldViewGql,
   getConversation,
+  peekFromGraphql,
   rewindConversation,
   savedConversation,
   snapshotPageSize,
@@ -13,6 +24,7 @@ import {
   type AgentPeek,
   type AgentTurn,
 } from "./app-chat";
+import { useLiveGraphql } from "./live-ws";
 import { errorText, useScopedErrors } from "./app-chat-errors";
 import {
   busyThreadPollMs,
@@ -39,10 +51,24 @@ function useThreadState() {
   const ref = { agent, runId, source: activeSource };
   const snapshotKey = chatQueryKeys.snapshot(ref, limit);
   const threadKey = chatQueryKeys.thread(ref);
+  const threadEnabled =
+    enabled && !invalidSource && active !== null && hasSource(sources, activeSource);
+  const liveVars = useMemo(
+    () => (threadEnabled ? { input: { agent, runId, limit, ...foldViewGql() } } : undefined),
+    [threadEnabled, agent, runId, limit],
+  );
+  const liveThread = useLiveGraphql({
+    enabled: threadEnabled,
+    source: activeSource,
+    document: ConversationDocument,
+    variables: liveVars,
+    queryKey: snapshotKey,
+    transform: peekFromGraphql,
+  });
   const snapshotQuery = useQuery({
     queryKey: snapshotKey,
     queryFn: ({ signal }) => getConversation(ref, signal, { limit }),
-    enabled: enabled && !invalidSource && active !== null && hasSource(sources, activeSource),
+    enabled: threadEnabled,
     retry: false,
     // A conversation opens with the page this browser last saw of it, then catches up.
     initialData: () => (active ? savedConversation(ref, { limit })?.data : undefined),
@@ -50,10 +76,12 @@ function useThreadState() {
     placeholderData: (previous, previousQuery) =>
       previousQuery && partialMatchKey(previousQuery.queryKey, threadKey) ? previous : undefined,
     refetchInterval: (query) =>
-      query.state.data?.running ||
-      query.state.data?.turns.some((turn) => turn.pending || turn.queued)
-        ? busyThreadPollMs
-        : idleThreadPollMs,
+      liveThread
+        ? false
+        : query.state.data?.running ||
+            query.state.data?.turns.some((turn) => turn.pending || turn.queued)
+          ? busyThreadPollMs
+          : idleThreadPollMs,
   });
   const snapshot = active && !invalidSource ? snapshotQuery.data : undefined;
 

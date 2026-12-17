@@ -15,6 +15,7 @@ import {
   groupTasksByStatus,
   hasActiveExtraFilters,
   isDefaultStatusFilter,
+  loadTasksWorkspace,
   NO_PROJECT_VALUE,
   toggleStatusFilter,
   toggleTaskSort,
@@ -345,4 +346,67 @@ test("collects hierarchical project options, filters project subtrees, and forma
   assert.equal(formatRelativeAge(1_700_000_000 - 180, nowMs), "3m");
   assert.equal(formatRelativeAge(1_700_000_000 - 7200, nowMs), "2h");
   assert.equal(formatRelativeAge(1_700_000_000 - 172800, nowMs), "2d");
+});
+
+test("loadTasksWorkspace fetches tasks, conversation counts, and projects in one GraphQL call", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  const calls: Array<{ url: string; query: string }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { query: string };
+    calls.push({ url: String(input), query: body.query });
+    return new Response(
+      JSON.stringify({
+        data: {
+          tasks: [
+            {
+              id: "T-1",
+              title: "Migrate tasks page",
+              details: null,
+              status: "open",
+              effective: "ready",
+              project: "adi",
+              cwd: null,
+              parent: null,
+              tag: null,
+              assignee: null,
+              childrenTotal: 0,
+              childrenOpen: 0,
+              createdAt: 1_700_000_000,
+              updatedAt: 1_700_000_100,
+              input: null,
+              outputSchema: null,
+              result: null,
+              giveUpReason: null,
+              workflowRun: null,
+            },
+          ],
+          taskConversations: [{ taskId: "T-1", count: 2 }],
+          projects: [
+            {
+              id: "adi",
+              name: "ADI",
+              description: null,
+              parent: null,
+              createdAt: 1_700_000_000,
+              archivedAt: null,
+            },
+          ],
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  const controller = new AbortController();
+  const state = await loadTasksWorkspace(undefined)({ signal: controller.signal });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!.url, /\/graphql$/);
+  assert.match(calls[0]!.query, /query TasksWorkspace/);
+  assert.equal(state.tasks.length, 1);
+  assert.equal(state.tasks[0]?.id, "T-1");
+  assert.deepEqual(state.counts, { "T-1": 2 });
+  assert.equal(state.projects[0]?.id, "adi");
 });

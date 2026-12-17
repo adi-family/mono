@@ -1,4 +1,21 @@
+import {
+  AddKnowledgeNoteDocument,
+  AgentsDocument,
+  CreateKnowledgeBaseDocument,
+  EditKnowledgeNoteDocument,
+  KnowledgeDocument,
+  KnowledgeNotesDocument,
+  ReembedKnowledgeDocument,
+  RemoveKnowledgeBaseDocument,
+  RemoveKnowledgeNoteDocument,
+  SearchKnowledgeDocument,
+  type KnowledgeBaseFieldsFragment,
+  type KnowledgeNoteFieldsFragment,
+  type KnowledgeNotesQuery,
+  type KnowledgeQuery,
+} from "../graphql/generated/graphql";
 import { appApiBase } from "./app-api";
+import { graphqlRequest, isRemoteGraphqlUnavailable } from "./graphql-client";
 import { loadSettingsProjects, type SettingsProject } from "./settings-api";
 
 export type KnowledgeLevel = "global" | "project" | "agent";
@@ -150,20 +167,80 @@ export async function knowledgeRequest<T>(
   return data as T;
 }
 
+function mapKnowledgeBase(base: KnowledgeBaseFieldsFragment): KnowledgeBaseDto {
+  return {
+    id: base.id,
+    level: base.level as KnowledgeLevel,
+    owner: base.owner,
+    name: base.name,
+    provider: base.provider,
+    description: base.description,
+    memory: base.memory,
+    notes: base.notes,
+    embedded: base.embedded,
+    stale: base.stale,
+    error: base.error,
+    created_at: base.createdAt,
+    updated_at: base.updatedAt,
+  };
+}
+
+function mapKnowledgeNote(note: KnowledgeNoteFieldsFragment): KnowledgeNoteDto {
+  return {
+    id: note.id,
+    base: note.base,
+    title: note.title,
+    body: note.body,
+    tags: note.tags,
+    source: note.source,
+    embedded: note.embedded,
+    chunks: note.chunks,
+    model: note.model,
+    created_at: note.createdAt,
+    updated_at: note.updatedAt,
+  };
+}
+
+export function mapKnowledgeState(data: KnowledgeQuery): KnowledgeState {
+  return {
+    bases: data.knowledge.bases.map(mapKnowledgeBase),
+    providers: data.knowledge.providers.map((p) => ({
+      name: p.name,
+      description: p.description,
+    })),
+    model: data.knowledge.model,
+  };
+}
+
+export function mapKnowledgeNotes(data: KnowledgeNotesQuery): KnowledgeNotesResponse {
+  return {
+    base: data.knowledgeNotes.base,
+    notes: data.knowledgeNotes.notes.map(mapKnowledgeNote),
+  };
+}
+
 export const loadKnowledge =
   (source?: string) =>
   async ({ signal }: { signal: AbortSignal }): Promise<KnowledgeState> => {
-    const raw = await knowledgeRequest<Partial<KnowledgeState>>(
-      source,
-      "/knowledge",
-      undefined,
-      signal,
-    );
-    return {
-      bases: Array.isArray(raw.bases) ? raw.bases : [],
-      providers: Array.isArray(raw.providers) ? raw.providers : [],
-      model: raw.model ?? null,
-    };
+    try {
+      const data = await graphqlRequest(source, KnowledgeDocument, undefined, signal);
+      return mapKnowledgeState(data);
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        const raw = await knowledgeRequest<Partial<KnowledgeState>>(
+          source,
+          "/knowledge",
+          undefined,
+          signal,
+        );
+        return {
+          bases: Array.isArray(raw.bases) ? raw.bases : [],
+          providers: Array.isArray(raw.providers) ? raw.providers : [],
+          model: raw.model ?? null,
+        };
+      }
+      throw cause;
+    }
   };
 
 /** Normalize an incoming note DTO (the API omits empty `tags` via `skip_serializing_if`). */
@@ -186,17 +263,30 @@ export function normalizeNote(raw: Partial<KnowledgeNoteDto>, fallbackBase = "")
 export const loadKnowledgeNotes =
   (source: string | undefined, baseId: string, limit = 200) =>
   async ({ signal }: { signal: AbortSignal }): Promise<KnowledgeNotesResponse> => {
-    const raw = await knowledgeRequest<Partial<KnowledgeNotesResponse>>(
-      source,
-      "/knowledge/notes",
-      { base: baseId, limit },
-      signal,
-    );
-    const base = raw.base ?? baseId;
-    return {
-      base,
-      notes: Array.isArray(raw.notes) ? raw.notes.map((n) => normalizeNote(n, base)) : [],
-    };
+    try {
+      const data = await graphqlRequest(
+        source,
+        KnowledgeNotesDocument,
+        { base: baseId, limit },
+        signal,
+      );
+      return mapKnowledgeNotes(data);
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        const raw = await knowledgeRequest<Partial<KnowledgeNotesResponse>>(
+          source,
+          "/knowledge/notes",
+          { base: baseId, limit },
+          signal,
+        );
+        const base = raw.base ?? baseId;
+        return {
+          base,
+          notes: Array.isArray(raw.notes) ? raw.notes.map((n) => normalizeNote(n, base)) : [],
+        };
+      }
+      throw cause;
+    }
   };
 
 export const searchKnowledge =
@@ -206,29 +296,68 @@ export const searchKnowledge =
     options: { text?: boolean; bases?: string[]; limit?: number } = {},
   ) =>
   async ({ signal }: { signal: AbortSignal }): Promise<KnowledgeSearchResponse> => {
-    const raw = await knowledgeRequest<Partial<KnowledgeSearchResponse>>(
-      source,
-      "/knowledge/search",
-      {
-        query,
-        text: Boolean(options.text),
-        bases: options.bases ?? [],
-        limit: options.limit ?? 40,
-      },
-      signal,
-    );
-    return {
-      query: raw.query ?? query,
-      semantic: Boolean(raw.semantic),
-      bases: Array.isArray(raw.bases) ? raw.bases : [],
-      hits: Array.isArray(raw.hits)
-        ? raw.hits.map((h) => ({
-            ...normalizeNote(h),
-            score: typeof h.score === "number" ? h.score : 0,
-            chunk: typeof h.chunk === "number" ? h.chunk : 0,
-          }))
-        : [],
-    };
+    try {
+      const { searchKnowledge: result } = await graphqlRequest(
+        source,
+        SearchKnowledgeDocument,
+        {
+          input: {
+            query,
+            text: Boolean(options.text),
+            bases: options.bases ?? [],
+            limit: options.limit ?? 40,
+          },
+        },
+        signal,
+      );
+      return {
+        query: result.query,
+        semantic: result.semantic,
+        bases: result.bases,
+        hits: result.hits.map((h) => ({
+          id: h.id,
+          base: h.base,
+          title: h.title,
+          body: h.body,
+          tags: h.tags,
+          source: h.source,
+          embedded: h.embedded,
+          chunks: h.chunks,
+          model: h.model,
+          created_at: h.createdAt,
+          updated_at: h.updatedAt,
+          score: h.score,
+          chunk: h.chunk,
+        })),
+      };
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        const raw = await knowledgeRequest<Partial<KnowledgeSearchResponse>>(
+          source,
+          "/knowledge/search",
+          {
+            query,
+            text: Boolean(options.text),
+            bases: options.bases ?? [],
+            limit: options.limit ?? 40,
+          },
+          signal,
+        );
+        return {
+          query: raw.query ?? query,
+          semantic: Boolean(raw.semantic),
+          bases: Array.isArray(raw.bases) ? raw.bases : [],
+          hits: Array.isArray(raw.hits)
+            ? raw.hits.map((h) => ({
+                ...normalizeNote(h),
+                score: typeof h.score === "number" ? h.score : 0,
+                chunk: typeof h.chunk === "number" ? h.chunk : 0,
+              }))
+            : [],
+        };
+      }
+      throw cause;
+    }
   };
 
 export const loadKnowledgeProjects = (source?: string) => loadSettingsProjects(source);
@@ -236,16 +365,164 @@ export const loadKnowledgeProjects = (source?: string) => loadSettingsProjects(s
 export const loadKnowledgeAgents =
   (source?: string) =>
   async ({ signal }: { signal: AbortSignal }): Promise<KnowledgeAgentOption[]> => {
-    const raw = await knowledgeRequest<{ agents?: { name?: string }[] }>(
-      source,
-      "/agents",
-      undefined,
-      signal,
-    );
-    return (raw.agents ?? [])
-      .filter((a): a is { name: string } => typeof a.name === "string" && a.name.trim().length > 0)
-      .map((a) => ({ name: a.name }));
+    try {
+      const { agents } = await graphqlRequest(source, AgentsDocument, undefined, signal);
+      return agents.filter((a) => a.name.trim().length > 0).map((a) => ({ name: a.name }));
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        const raw = await knowledgeRequest<{ agents?: { name?: string }[] }>(
+          source,
+          "/agents",
+          undefined,
+          signal,
+        );
+        return (raw.agents ?? [])
+          .filter(
+            (a): a is { name: string } => typeof a.name === "string" && a.name.trim().length > 0,
+          )
+          .map((a) => ({ name: a.name }));
+      }
+      throw cause;
+    }
   };
+
+export async function createKnowledgeBase(
+  source: string | undefined,
+  input: NewKnowledgeBaseInput,
+): Promise<KnowledgeState> {
+  try {
+    const { createKnowledgeBase: next } = await graphqlRequest(
+      source,
+      CreateKnowledgeBaseDocument,
+      { input },
+    );
+    return {
+      bases: next.bases.map(mapKnowledgeBase),
+      providers: next.providers.map((p) => ({ name: p.name, description: p.description })),
+      model: next.model,
+    };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return knowledgeRequest<KnowledgeState>(source, "/knowledge/base/create", input);
+    }
+    throw cause;
+  }
+}
+
+export async function removeKnowledgeBase(
+  source: string | undefined,
+  base: string,
+): Promise<KnowledgeState> {
+  try {
+    const { removeKnowledgeBase: next } = await graphqlRequest(
+      source,
+      RemoveKnowledgeBaseDocument,
+      { base },
+    );
+    return {
+      bases: next.bases.map(mapKnowledgeBase),
+      providers: next.providers.map((p) => ({ name: p.name, description: p.description })),
+      model: next.model,
+    };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return knowledgeRequest<KnowledgeState>(source, "/knowledge/base/remove", { base });
+    }
+    throw cause;
+  }
+}
+
+export async function addKnowledgeNote(
+  source: string | undefined,
+  input: NewKnowledgeNoteInput,
+): Promise<KnowledgeSavedResponse> {
+  try {
+    const { addKnowledgeNote: saved } = await graphqlRequest(source, AddKnowledgeNoteDocument, {
+      input,
+    });
+    return {
+      note: mapKnowledgeNote(saved.note),
+      embedded: saved.embedded,
+      embed_error: saved.embedError,
+    };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return knowledgeRequest<KnowledgeSavedResponse>(source, "/knowledge/note/add", input);
+    }
+    throw cause;
+  }
+}
+
+export async function editKnowledgeNote(
+  source: string | undefined,
+  input: EditKnowledgeNoteInput,
+): Promise<KnowledgeSavedResponse> {
+  try {
+    const { editKnowledgeNote: saved } = await graphqlRequest(source, EditKnowledgeNoteDocument, {
+      input,
+    });
+    return {
+      note: mapKnowledgeNote(saved.note),
+      embedded: saved.embedded,
+      embed_error: saved.embedError,
+    };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return knowledgeRequest<KnowledgeSavedResponse>(source, "/knowledge/note/edit", input);
+    }
+    throw cause;
+  }
+}
+
+export async function removeKnowledgeNote(
+  source: string | undefined,
+  base: string,
+  id: string,
+): Promise<KnowledgeNotesResponse> {
+  try {
+    const { removeKnowledgeNote: next } = await graphqlRequest(
+      source,
+      RemoveKnowledgeNoteDocument,
+      { base, id },
+    );
+    return {
+      base: next.base,
+      notes: next.notes.map(mapKnowledgeNote),
+    };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return knowledgeRequest<KnowledgeNotesResponse>(source, "/knowledge/note/remove", {
+        base,
+        id,
+      });
+    }
+    throw cause;
+  }
+}
+
+export async function reembedKnowledgeBase(
+  source: string | undefined,
+  base: string,
+): Promise<KnowledgeReembedResponse> {
+  try {
+    const { reembedKnowledge: report } = await graphqlRequest(source, ReembedKnowledgeDocument, {
+      base,
+    });
+    return {
+      base: report.base,
+      scanned: report.scanned,
+      embedded: report.embedded,
+      unchanged: report.unchanged,
+      chunks: report.chunks,
+      failed: report.failed,
+    };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return knowledgeRequest<KnowledgeReembedResponse>(source, "/knowledge/reembed", { base });
+    }
+    throw cause;
+  }
+}
 
 /** Human-readable name for a base within its group. */
 export function baseDisplayName(

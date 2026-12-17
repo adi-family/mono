@@ -1,0 +1,338 @@
+import {
+  AgentsDocument,
+  AnswerQuestionDocument,
+  CancelQueuedMessageDocument,
+  ConversationDocument,
+  ConversationsDocument,
+  HideConversationDocument,
+  IgnoreAwaitDocument,
+  MessageStepsDocument,
+  RenameConversationDocument,
+  RewindConversationDocument,
+  SendMessageDocument,
+  StarConversationDocument,
+  StartConversationDocument,
+  StopConversationDocument,
+  type ConversationFieldsFragment,
+  type ConversationsQuery,
+} from "../graphql/generated/graphql";
+import { graphqlRequest, isRemoteGraphqlUnavailable } from "./graphql-client";
+
+export { isRemoteGraphqlUnavailable };
+
+type JsonObject = Record<string, unknown>;
+
+/** Map a GraphQL ConversationFieldsFragment into the snake_case wire shape `peekOf()` expects. */
+export function conversationToWire(conv: ConversationFieldsFragment): JsonObject {
+  return {
+    name: conv.agent.name,
+    run_id: conv.id,
+    running: conv.running,
+    state: conv.state,
+    output: conv.output,
+    attach: conv.attach,
+    interactive: conv.interactive,
+    answerable: conv.answerable,
+    cwd: conv.cwd,
+    caps: conv.caps,
+    pending_question: conv.pendingQuestion,
+    awaits: conv.awaits,
+    turns: conv.messages.map((m) => ({
+      role: m.role,
+      text: m.text,
+      seq: m.seq,
+      at: m.at,
+      pending: m.pending,
+      queued: m.queued,
+      mode: m.mode,
+      images: m.images,
+      steps: m.steps,
+      metrics: m.metrics,
+      markers: m.markers,
+    })),
+    total_turns: conv.totalMessages,
+    stats: conv.stats,
+  };
+}
+
+/** Map GraphQL `agents { ... conversations { total items } }` into the wire shape `conversationIndexOf()` expects. */
+export function conversationsIndexToWire(agentList: ConversationsQuery["agents"]): JsonObject {
+  let total = 0;
+  const agents = agentList.map((entry) => {
+    total += entry.conversations.total;
+    return {
+      name: entry.name,
+      interactive: entry.interactive,
+      answerable: entry.answerable,
+      caps: entry.caps,
+      runs: entry.conversations.items.map((chat) => ({
+        run_id: chat.id,
+        caps: chat.caps,
+        started_at: chat.startedAt,
+        last_activity: chat.lastActivity,
+        message: chat.message,
+        title: chat.title,
+        running: chat.running,
+        state: chat.state,
+        hidden: chat.hidden,
+        starred: chat.starred,
+        launched_by: chat.launchedBy,
+        overrides: chat.overrides,
+        pending_question: chat.pendingQuestion,
+        outcome: chat.outcome,
+        awaits: chat.awaits,
+      })),
+    };
+  });
+
+  return {
+    total,
+    asking_user: null,
+    groups: agentList
+      .filter((entry) => entry.conversations.total > 0)
+      .map((entry) => ({
+        project: null,
+        name: entry.name,
+        total: entry.conversations.total,
+        agents: [entry.name],
+      })),
+    agents,
+  };
+}
+
+export async function graphqlAgentsWire(
+  source: string | undefined,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const { agents } = await graphqlRequest(source, AgentsDocument, undefined, signal);
+  return {
+    agents: agents.map((a) => ({
+      name: a.name,
+      project: a.project,
+      avatar: a.avatar,
+      avatar_url: a.avatarUrl,
+      created_by: a.createdBy,
+      runnable: a.runnable,
+      backend: a.backend,
+      caps: a.caps,
+      starred: a.starred,
+      running: a.running,
+      state: a.state,
+      tags: a.tags,
+    })),
+  };
+}
+
+export async function graphqlConversationsWire(
+  source: string | undefined,
+  vars: {
+    agents?: string[];
+    hidden?: boolean;
+    filter?: string;
+    chatLimit?: number;
+    chatOffset?: number;
+  },
+  signal?: AbortSignal,
+): Promise<{ wire: JsonObject; agentsInfo: JsonObject[] }> {
+  const { agents } = await graphqlRequest(source, ConversationsDocument, vars, signal);
+  const agentsInfo = agents.map((a) => ({
+    name: a.name,
+    project: a.project,
+    avatar: a.avatar,
+    avatar_url: a.avatarUrl,
+    created_by: a.createdBy,
+    runnable: a.runnable,
+    backend: a.backend,
+    caps: a.caps,
+    starred: a.starred,
+    running: a.running,
+    state: a.state,
+    tags: a.tags,
+  }));
+  return {
+    wire: conversationsIndexToWire(agents),
+    agentsInfo,
+  };
+}
+
+export async function graphqlConversationWire(
+  source: string | undefined,
+  input: {
+    agent: string;
+    runId: string;
+    limit?: number;
+    before?: number;
+    fold?: boolean;
+    visibleEvents?: string[];
+    hiddenEvents?: string[];
+  },
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const { conversation } = await graphqlRequest(source, ConversationDocument, { input }, signal);
+  return conversationToWire(conversation);
+}
+
+export async function graphqlMessageStepsWire(
+  source: string | undefined,
+  agent: string,
+  runId: string,
+  turn: number,
+  from: number,
+  to: number,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const { messageSteps } = await graphqlRequest(
+    source,
+    MessageStepsDocument,
+    { agent, runId, turn, from, to },
+    signal,
+  );
+  return (messageSteps ?? {}) as JsonObject;
+}
+
+export async function graphqlStartConversation(
+  source: string | undefined,
+  input: { agent: string; message: string; attachments?: string[]; launchedBy?: string },
+  signal?: AbortSignal,
+): Promise<{ agent: string; runId: string }> {
+  const { startConversation } = await graphqlRequest(
+    source,
+    StartConversationDocument,
+    { input },
+    signal,
+  );
+  return startConversation;
+}
+
+export async function graphqlSendMessageWire(
+  source: string | undefined,
+  input: {
+    agent: string;
+    runId: string;
+    message: string;
+    attachments?: string[];
+    mode?: string;
+    limit?: number;
+    fold?: boolean;
+    visibleEvents?: string[];
+    hiddenEvents?: string[];
+  },
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const { sendMessage } = await graphqlRequest(source, SendMessageDocument, { input }, signal);
+  return conversationToWire(sendMessage);
+}
+
+export async function graphqlStopConversation(
+  source: string | undefined,
+  agent: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await graphqlRequest(source, StopConversationDocument, { agent, runId }, signal);
+}
+
+export async function graphqlCancelQueuedMessageWire(
+  source: string | undefined,
+  vars: {
+    agent: string;
+    runId: string;
+    index: number;
+    limit?: number;
+    fold?: boolean;
+    visibleEvents?: string[];
+    hiddenEvents?: string[];
+  },
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const { cancelQueuedMessage } = await graphqlRequest(
+    source,
+    CancelQueuedMessageDocument,
+    vars,
+    signal,
+  );
+  return conversationToWire(cancelQueuedMessage);
+}
+
+export async function graphqlRewindConversationWire(
+  source: string | undefined,
+  vars: {
+    agent: string;
+    runId: string;
+    seq: number;
+    limit?: number;
+    fold?: boolean;
+    visibleEvents?: string[];
+    hiddenEvents?: string[];
+  },
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const { rewindConversation } = await graphqlRequest(
+    source,
+    RewindConversationDocument,
+    vars,
+    signal,
+  );
+  return conversationToWire(rewindConversation);
+}
+
+export async function graphqlIgnoreAwaitWire(
+  source: string | undefined,
+  agent: string,
+  runId: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const { ignoreAwait } = await graphqlRequest(
+    source,
+    IgnoreAwaitDocument,
+    { agent, runId, id },
+    signal,
+  );
+  return (ignoreAwait ?? {}) as JsonObject;
+}
+
+export async function graphqlAnswerQuestionWire(
+  source: string | undefined,
+  vars: {
+    agent: string;
+    runId: string;
+    ask: string;
+    replies: string[];
+    limit?: number;
+    fold?: boolean;
+    visibleEvents?: string[];
+    hiddenEvents?: string[];
+  },
+  signal?: AbortSignal,
+): Promise<JsonObject> {
+  const { answerQuestion } = await graphqlRequest(source, AnswerQuestionDocument, vars, signal);
+  return conversationToWire(answerQuestion);
+}
+
+export async function graphqlHideConversation(
+  source: string | undefined,
+  agent: string,
+  runId: string,
+  hidden: boolean,
+): Promise<void> {
+  await graphqlRequest(source, HideConversationDocument, { agent, runId, hidden });
+}
+
+export async function graphqlStarConversation(
+  source: string | undefined,
+  agent: string,
+  runId: string,
+  starred: boolean,
+): Promise<void> {
+  await graphqlRequest(source, StarConversationDocument, { agent, runId, starred });
+}
+
+export async function graphqlRenameConversation(
+  source: string | undefined,
+  agent: string,
+  runId: string,
+  title: string,
+): Promise<void> {
+  await graphqlRequest(source, RenameConversationDocument, { agent, runId, title });
+}

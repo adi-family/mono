@@ -12,6 +12,7 @@ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useLocalStorageState } from "@design-system/ui";
 
+import { IS_PRIMARY_APP } from "./app-api";
 import {
   agentFeatureId,
   getAgents,
@@ -132,8 +133,10 @@ function useSelectionState() {
     queries: sourceList.map((source) => ({
       queryKey: chatQueryKeys.agents(source),
       queryFn: ({ signal }: { signal: AbortSignal }) => getAgents(signal, source),
-      enabled,
-      refetchInterval: agentPollMs,
+      // In primary-ui, local agent metadata arrives nested inside the live `Conversations` query,
+      // so skip redundant polling/initial fetches once hydrated.
+      enabled: enabled && !(IS_PRIMARY_APP && source === undefined),
+      refetchInterval: IS_PRIMARY_APP && source === undefined ? false : agentPollMs,
       retry: false,
       initialData: () => savedAgents(source)?.data,
       initialDataUpdatedAt: () => savedAgents(source)?.savedAt,

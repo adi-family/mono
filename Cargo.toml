@@ -116,6 +116,7 @@ adi-webapp-api = { path = "crates/adi-webapp-api" }
 adi-workflows = { path = "crates/adi-workflows" }
 
 # External crates (add as needed)
+async-graphql = "7"
 # Authenticated encryption + base64 for adi-secrets' at-rest secret storage.
 base64 = "0.22"
 chacha20poly1305 = "0.10"

@@ -1,0 +1,44 @@
+fragment ProjectFields on Project {
+  id
+  name
+  description
+  parent
+  createdAt
+  archivedAt
+}
+
+query Projects {
+  projects {
+    ...ProjectFields
+  }
+}
+
+query Project($id: String!) {
+  project(id: $id) {
+    ...ProjectFields
+  }
+}
+
+mutation CreateProject($input: CreateProjectInput!) {
+  createProject(input: $input) {
+    ...ProjectFields
+  }
+}
+
+mutation ArchiveProject($id: String!) {
+  archiveProject(id: $id) {
+    ...ProjectFields
+  }
+}
+
+mutation UnarchiveProject($id: String!) {
+  unarchiveProject(id: $id) {
+    ...ProjectFields
+  }
+}
+
+mutation RemoveProject($id: String!) {
+  removeProject(id: $id) {
+    ...ProjectFields
+  }
+}

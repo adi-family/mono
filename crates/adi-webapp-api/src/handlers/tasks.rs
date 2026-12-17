@@ -13,15 +13,22 @@ use super::response::{FromBody, Response, error, mutate, ok_json};
 /// precedes the children created after it. The client nests them into a tree by `parent`.
 #[must_use]
 pub fn tasks(store: &Tasks) -> Response {
-    match store.list(None, None, None, None) {
-        Ok(mut views) => {
-            views.sort_by(|a, b| a.order(b));
-            ok_json(&TasksState {
-                tasks: views.iter().map(task_row).collect(),
-            })
-        }
+    match tasks_state(store) {
+        Ok(state) => ok_json(&state),
         Err(e) => Response::from(&e),
     }
+}
+
+/// The full task tree as data, shared by the REST and GraphQL endpoints.
+///
+/// # Errors
+/// Whatever [`Tasks::list`] returns.
+pub fn tasks_state(store: &Tasks) -> Result<TasksState, TaskStoreError> {
+    let mut views = store.list(None, None, None, None)?;
+    views.sort_by(|a, b| a.order(b));
+    Ok(TasksState {
+        tasks: views.iter().map(task_row).collect(),
+    })
 }
 
 /// `POST /api/tasks/create` — create a task (stored status `open`), then report the fresh tree.
@@ -71,13 +78,24 @@ pub fn update_task(store: &Tasks, body: &[u8]) -> Response {
 /// `GET /api/tasks/conversations` — count of linked agent conversations per task id.
 #[must_use]
 pub fn task_conversations(store: &Tasks, agents: &Agents) -> Response {
-    let views = match store.list(None, None, None, None) {
-        Ok(views) => views,
-        Err(e) => return Response::from(&e),
-    };
+    match task_conversations_state(store, agents) {
+        Ok(state) => ok_json(&state),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// Linked conversation counts per task id as data, shared by REST and GraphQL.
+///
+/// # Errors
+/// Whatever [`Tasks::list`] returns.
+pub fn task_conversations_state(
+    store: &Tasks,
+    agents: &Agents,
+) -> Result<TaskConversationsState, TaskStoreError> {
+    let views = store.list(None, None, None, None)?;
     let ids: Vec<String> = views.into_iter().map(|v| v.task.id).collect();
     let counts = agents.task_conversation_counts(&ids);
-    ok_json(&TaskConversationsState { counts })
+    Ok(TaskConversationsState { counts })
 }
 
 /// `GET /api/tasks/detail?id=<id>` — linked conversations and activity timeline for one task.
@@ -87,10 +105,23 @@ pub fn task_detail(store: &Tasks, agents: &Agents, events: &Events, id: &str) ->
     if id.is_empty() {
         return error(400, "query parameter `id` is required");
     }
-    let view = match store.get(id) {
-        Ok(view) => view,
-        Err(e) => return Response::from(&e),
-    };
+    match task_detail_state(store, agents, events, id) {
+        Ok(state) => ok_json(&state),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// Linked conversations and activity timeline for one task as data, shared by REST and GraphQL.
+///
+/// # Errors
+/// Whatever [`Tasks::get`] returns.
+pub fn task_detail_state(
+    store: &Tasks,
+    agents: &Agents,
+    events: &Events,
+    id: &str,
+) -> Result<TaskDetailState, TaskStoreError> {
+    let view = store.get(id)?;
 
     let sessions = agents.task_conversations(id);
     let conversations: Vec<TaskConversationDto> = sessions
@@ -210,7 +241,7 @@ pub fn task_detail(store: &Tasks, agents: &Agents, events: &Events, id: &str) ->
 
     activity.sort_by(|a, b| a.at.cmp(&b.at));
 
-    ok_json(&TaskDetailState {
+    Ok(TaskDetailState {
         id: id.to_string(),
         conversations,
         activity,
@@ -276,7 +307,7 @@ pub fn give_up_task(store: &Tasks, body: &[u8]) -> Response {
 }
 
 /// Flatten a store [`TaskView`] into its wire [`TaskRow`] DTO, stringifying the status enums.
-fn task_row(view: &TaskView) -> TaskRow {
+pub(crate) fn task_row(view: &TaskView) -> TaskRow {
     let task = &view.task;
     TaskRow {
         id: task.id.clone(),

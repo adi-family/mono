@@ -12,6 +12,9 @@
 pub mod types;
 
 #[cfg(feature = "server")]
+pub mod graphql;
+
+#[cfg(feature = "server")]
 pub mod handlers;
 
 /// Shared native HTTP request parsing and response writing for API hosts.

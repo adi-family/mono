@@ -1,5 +1,29 @@
-import { appApiBase } from "./app-api";
+import { appApiBase, IS_PRIMARY_APP } from "./app-api";
 import { foldEventRulesForRequest, readChatPreferences } from "./chat-preferences";
+import type {
+  AgentsQuery,
+  ConversationQuery,
+  ConversationsQuery,
+} from "../graphql/generated/graphql";
+import {
+  conversationsIndexToWire,
+  conversationToWire,
+  graphqlAgentsWire,
+  graphqlAnswerQuestionWire,
+  graphqlCancelQueuedMessageWire,
+  graphqlConversationsWire,
+  graphqlConversationWire,
+  graphqlHideConversation,
+  graphqlIgnoreAwaitWire,
+  graphqlMessageStepsWire,
+  graphqlRenameConversation,
+  graphqlRewindConversationWire,
+  graphqlSendMessageWire,
+  graphqlStarConversation,
+  graphqlStartConversation,
+  graphqlStopConversation,
+  isRemoteGraphqlUnavailable,
+} from "./graphql-chat";
 import {
   readSaved,
   readSavedIn,
@@ -76,6 +100,8 @@ export interface Conversation extends ConversationRef {
 }
 
 export interface ConversationIndexOptions {
+  /** Explicit list of agent names/ids to load (e.g. from `featured_agents`). */
+  agents?: string[];
   /** `true` asks for the put-away conversations alone; `"include"` for those beside the listed ones. */
   hidden?: boolean | "include";
   filter?: "all" | "starred" | "mine" | "me";
@@ -98,6 +124,8 @@ export interface ConversationIndex {
   total: number;
   askingUser: string | null;
   groups: ConversationGroup[];
+  /** Embedded agent metadata returned by GraphQL `conversations`, avoiding a separate `agents` fetch. */
+  agentsInfo?: Agent[];
   /** Restored from this browser's saved copy, not read from the machine on this visit. */
   saved?: true;
   /** Read with hidden conversations included, so hiding one of its rows marks the row instead of removing it. */
@@ -623,8 +651,43 @@ function agentsOf(data: JsonObject, source?: string): Agent[] {
   });
 }
 
+export function agentsFromGraphql(data: AgentsQuery, source?: string): Agent[] {
+  return agentsOf(
+    {
+      agents: data.agents.map((a) => ({
+        name: a.name,
+        project: a.project,
+        avatar: a.avatar,
+        avatar_url: a.avatarUrl,
+        created_by: a.createdBy,
+        runnable: a.runnable,
+        backend: a.backend,
+        caps: a.caps,
+        starred: a.starred,
+        running: a.running,
+        state: a.state,
+        tags: a.tags,
+      })),
+    },
+    source,
+  );
+}
+
 export async function getAgents(signal?: AbortSignal, source?: string): Promise<Agent[]> {
-  const data = await request("/agents", signal, undefined, source);
+  let data: JsonObject;
+  if (IS_PRIMARY_APP) {
+    try {
+      data = await graphqlAgentsWire(source, signal);
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        data = await request("/agents", signal, undefined, source);
+      } else {
+        throw cause;
+      }
+    }
+  } else {
+    data = await request("/agents", signal, undefined, source);
+  }
   const agents = agentsOf(data, source);
   // An agent's full definition is hundreds of times the few fields the chat reads.
   writeSavedIn(savedAgentLists, source ?? "", {
@@ -798,9 +861,45 @@ export async function getConversationIndex(
       .join(",");
     if (more) params.set("group_more", more);
   }
-  const data = await request(`/agents/runs/all?${params}`, signal, undefined, source);
+  let data: JsonObject;
+  let agentsInfo: Agent[] | undefined;
+  if (IS_PRIMARY_APP) {
+    const extraPerGroup = Object.values(options.groupMore ?? {}).reduce(
+      (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
+      0,
+    );
+    const chatLimit =
+      options.group === "agent" || options.group === "project"
+        ? (options.groupLimit ?? 5) + extraPerGroup
+        : options.hidden === true && options.limit === undefined
+          ? undefined
+          : (options.limit ?? 100);
+    try {
+      const gql = await graphqlConversationsWire(
+        source,
+        {
+          ...(options.agents ? { agents: options.agents } : {}),
+          ...(includesHidden(options) ? {} : { hidden: options.hidden === true }),
+          ...(options.filter && options.filter !== "all" ? { filter: options.filter } : {}),
+          ...(chatLimit !== undefined ? { chatLimit } : {}),
+        },
+        signal,
+      );
+      data = gql.wire;
+      agentsInfo = agentsOf({ agents: gql.agentsInfo }, source);
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        data = await request(`/agents/runs/all?${params}`, signal, undefined, source);
+      } else {
+        throw cause;
+      }
+    }
+  } else {
+    data = await request(`/agents/runs/all?${params}`, signal, undefined, source);
+  }
   const index: ConversationIndex = {
     ...conversationIndexOf(data, source),
+    ...(agentsInfo && agentsInfo.length > 0 ? { agentsInfo } : {}),
     ...(includesHidden(options) ? { includesHidden: true } : {}),
   };
   if (isFirstPage(options))
@@ -848,13 +947,88 @@ function foldViewBody(): { fold: true; visible_events?: string[]; hidden_events?
   return { fold: true, ...foldEventRulesForRequest(readChatPreferences()) };
 }
 
+export function agentsFromConversationsGraphql(data: ConversationsQuery, source?: string): Agent[] {
+  const rawAgents = data.agents.map((a) => ({
+    name: a.name,
+    project: a.project,
+    avatar: a.avatar,
+    avatar_url: a.avatarUrl,
+    created_by: a.createdBy,
+    runnable: a.runnable,
+    backend: a.backend,
+    caps: a.caps,
+    starred: a.starred,
+    running: a.running,
+    state: a.state,
+    tags: a.tags,
+  }));
+  return agentsOf({ agents: rawAgents }, source);
+}
+
+export function conversationIndexFromGraphql(
+  data: ConversationsQuery,
+  source?: string,
+  includeHidden = false,
+): ConversationIndex {
+  const agentsInfo = agentsFromConversationsGraphql(data, source);
+  return {
+    ...conversationIndexOf(conversationsIndexToWire(data.agents), source),
+    ...(agentsInfo.length > 0 ? { agentsInfo } : {}),
+    ...(includeHidden ? { includesHidden: true } : {}),
+  };
+}
+
+export function peekFromGraphql(data: ConversationQuery): AgentPeek {
+  return peekOf(conversationToWire(data.conversation));
+}
+
+export function foldViewGql(): { fold: true; visibleEvents?: string[]; hiddenEvents?: string[] } {
+  const rules = foldEventRulesForRequest(readChatPreferences());
+  return {
+    fold: true,
+    ...(rules.visible_events ? { visibleEvents: rules.visible_events } : {}),
+    ...(rules.hidden_events ? { hiddenEvents: rules.hidden_events } : {}),
+  };
+}
+
 export async function getConversation(
   ref: ConversationRef,
   signal?: AbortSignal,
   view: ThreadView = {},
 ): Promise<AgentPeek> {
-  const peek = peekOf(
-    await request(
+  let raw: JsonObject;
+  if (IS_PRIMARY_APP) {
+    try {
+      raw = await graphqlConversationWire(
+        ref.source,
+        {
+          agent: ref.agent,
+          runId: ref.runId,
+          limit: view.limit ?? snapshotPageSize,
+          ...foldViewGql(),
+          ...(view.before === undefined ? {} : { before: view.before }),
+        },
+        signal,
+      );
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(ref.source, cause)) {
+        raw = await request(
+          "/agents/run/peek",
+          signal,
+          {
+            ...runBody(ref),
+            limit: view.limit ?? snapshotPageSize,
+            ...foldViewBody(),
+            ...(view.before === undefined ? {} : { before: view.before }),
+          },
+          ref.source,
+        );
+      } else {
+        throw cause;
+      }
+    }
+  } else {
+    raw = await request(
       "/agents/run/peek",
       signal,
       {
@@ -864,8 +1038,9 @@ export async function getConversation(
         ...(view.before === undefined ? {} : { before: view.before }),
       },
       ref.source,
-    ),
-  );
+    );
+  }
+  const peek = peekOf(raw);
   // The parsed page is the server's own field names, so it is stored as it is and parsed again.
   if (isLatestPage(view)) writeSavedIn(savedThreads, savedThreadId(ref), peek);
   return peek;
@@ -893,12 +1068,38 @@ export async function getSteps(
   to: number,
   signal?: AbortSignal,
 ): Promise<AgentStep[]> {
-  const data = await request(
-    "/agents/run/steps",
-    signal,
-    { ...runBody(ref), turn, from, to },
-    ref.source,
-  );
+  let data: JsonObject;
+  if (IS_PRIMARY_APP) {
+    try {
+      data = await graphqlMessageStepsWire(
+        ref.source,
+        ref.agent,
+        ref.runId,
+        turn,
+        from,
+        to,
+        signal,
+      );
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(ref.source, cause)) {
+        data = await request(
+          "/agents/run/steps",
+          signal,
+          { ...runBody(ref), turn, from, to },
+          ref.source,
+        );
+      } else {
+        throw cause;
+      }
+    }
+  } else {
+    data = await request(
+      "/agents/run/steps",
+      signal,
+      { ...runBody(ref), turn, from, to },
+      ref.source,
+    );
+  }
   return array(data.steps).map(stepOf);
 }
 
@@ -919,6 +1120,19 @@ export async function startConversation(
   message: string,
   { signal, source, attachments = [] }: StartConversationOptions = {},
 ): Promise<ConversationRef> {
+  if (IS_PRIMARY_APP) {
+    try {
+      const started = await graphqlStartConversation(
+        source,
+        { agent, message, attachments, launchedBy: "human" },
+        signal,
+      );
+      if (!started.runId) throw new Error("This agent did not open a conversation.");
+      return { agent, runId: started.runId, ...(source === undefined ? {} : { source }) };
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(source, cause)) throw cause;
+    }
+  }
   const data = await request(
     "/agents/run",
     signal,
@@ -934,6 +1148,27 @@ export async function replyToConversation(
   message: string,
   { signal, attachments = [], mode = "regular" }: ReplyOptions = {},
 ): Promise<AgentPeek> {
+  if (IS_PRIMARY_APP) {
+    try {
+      return peekOf(
+        await graphqlSendMessageWire(
+          ref.source,
+          {
+            agent: ref.agent,
+            runId: ref.runId,
+            message,
+            attachments,
+            mode,
+            limit: snapshotPageSize,
+            ...foldViewGql(),
+          },
+          signal,
+        ),
+      );
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   return peekOf(
     await request(
       "/agents/run/reply",
@@ -952,6 +1187,14 @@ export async function replyToConversation(
 }
 
 export async function stopConversation(ref: ConversationRef, signal?: AbortSignal): Promise<void> {
+  if (IS_PRIMARY_APP) {
+    try {
+      await graphqlStopConversation(ref.source, ref.agent, ref.runId, signal);
+      return;
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   await request("/agents/run/stop", signal, runBody(ref), ref.source);
 }
 
@@ -1016,6 +1259,25 @@ export async function cancelQueuedMessage(
   const index = queuedPosition(current, target, lastKnown);
   // Already asked: there is nothing left to cancel, and the fresh snapshot says so.
   if (index === null) return current;
+  if (IS_PRIMARY_APP) {
+    try {
+      return peekOf(
+        await graphqlCancelQueuedMessageWire(
+          ref.source,
+          {
+            agent: ref.agent,
+            runId: ref.runId,
+            index,
+            limit: snapshotPageSize,
+            ...foldViewGql(),
+          },
+          signal,
+        ),
+      );
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   return peekOf(
     await request(
       "/agents/run/unqueue",
@@ -1040,6 +1302,25 @@ export async function rewindConversation(
   seq: number,
   signal?: AbortSignal,
 ): Promise<AgentPeek> {
+  if (IS_PRIMARY_APP) {
+    try {
+      return peekOf(
+        await graphqlRewindConversationWire(
+          ref.source,
+          {
+            agent: ref.agent,
+            runId: ref.runId,
+            seq,
+            limit: snapshotPageSize,
+            ...foldViewGql(),
+          },
+          signal,
+        ),
+      );
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   return peekOf(
     await request(
       "/agents/run/rewind",
@@ -1061,6 +1342,14 @@ export async function cancelAwait(
   id: string,
   signal?: AbortSignal,
 ): Promise<AgentAwait[]> {
+  if (IS_PRIMARY_APP) {
+    try {
+      const data = await graphqlIgnoreAwaitWire(ref.source, ref.agent, ref.runId, id, signal);
+      return (Array.isArray(data.awaits) ? data.awaits : []).map(awaitOf);
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   const data = await request("/agents/await/ignore", signal, { ...runBody(ref), id }, ref.source);
   return (Array.isArray(data.awaits) ? data.awaits : []).map(awaitOf);
 }
@@ -1071,6 +1360,26 @@ export async function answerQuestion(
   replies: string[],
   signal?: AbortSignal,
 ): Promise<AgentPeek> {
+  if (IS_PRIMARY_APP) {
+    try {
+      return peekOf(
+        await graphqlAnswerQuestionWire(
+          ref.source,
+          {
+            agent: ref.agent,
+            runId: ref.runId,
+            ask,
+            replies,
+            limit: 20,
+            ...foldViewGql(),
+          },
+          signal,
+        ),
+      );
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   return peekOf(
     await request(
       "/agents/run/answer",
@@ -1115,14 +1424,38 @@ export async function uploadImage(file: File, source?: string): Promise<AgentAtt
 
 /** Puts a conversation away, or with `hidden` false brings it back to the list. */
 export async function hideConversation(ref: ConversationRef, hidden = true): Promise<void> {
+  if (IS_PRIMARY_APP) {
+    try {
+      await graphqlHideConversation(ref.source, ref.agent, ref.runId, hidden);
+      return;
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   await request("/agents/run/hide", undefined, { ...runBody(ref), hidden }, ref.source);
 }
 
 export async function starConversation(ref: ConversationRef, starred: boolean): Promise<void> {
+  if (IS_PRIMARY_APP) {
+    try {
+      await graphqlStarConversation(ref.source, ref.agent, ref.runId, starred);
+      return;
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   await request("/agents/run/star", undefined, { ...runBody(ref), starred }, ref.source);
 }
 
 export async function renameConversation(ref: ConversationRef, title: string): Promise<void> {
+  if (IS_PRIMARY_APP) {
+    try {
+      await graphqlRenameConversation(ref.source, ref.agent, ref.runId, title.trim());
+      return;
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(ref.source, cause)) throw cause;
+    }
+  }
   await request(
     "/agents/run/rename",
     undefined,

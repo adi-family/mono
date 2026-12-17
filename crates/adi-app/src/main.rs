@@ -74,6 +74,7 @@ struct App {
     dist: Option<PathBuf>,
     /// Optional primary React interface; the legacy panel remains available alongside it.
     primary_ui: Option<primary_ui::PrimaryUi>,
+    graphql: adi_webapp_api::graphql::AppSchema,
     start: Instant,
     reads: Reads,
     live: live::Hub,
@@ -207,6 +208,11 @@ pub(crate) fn ensure_tls_provider() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|arg| arg == "--print-graphql-schema") {
+        print!("{}", adi_webapp_api::graphql::schema_sdl());
+        return Ok(());
+    }
+
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     use tracing_subscriber::prelude::*;
@@ -333,6 +339,18 @@ async fn main() -> anyhow::Result<()> {
     let primary_ui = primary_ui_override();
     info!(%local, registry = %ports.config().registry_path.display(), "adi-app listening");
 
+    let start = Instant::now();
+    let graphql = adi_webapp_api::graphql::build_schema(adi_webapp_api::graphql::GraphqlContext {
+        service: SERVICE,
+        version: VERSION,
+        start,
+        projects: projects.clone(),
+        tasks: tasks.clone(),
+        agents: agents.clone(),
+        events: events.clone(),
+        knowledge: knowledge.clone(),
+    });
+
     let app = Arc::new(App {
         ports,
         projects,
@@ -352,7 +370,8 @@ async fn main() -> anyhow::Result<()> {
         mesh: MeshCtl::default(),
         dist,
         primary_ui,
-        start: Instant::now(),
+        graphql,
+        start,
         reads: Reads::default(),
         live: live::Hub::default(),
     });
@@ -494,6 +513,21 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
         return serve_diagnose_download(&mut stream, name).await;
     }
 
+    if req.method == "GET"
+        && req.route_path() == "/api/graphql"
+        && req.query_param("query").is_none()
+        && graphiql_enabled()
+    {
+        let html = adi_webapp_api::graphql::graphiql_html("/api/graphql");
+        return http::write_asset(
+            &mut stream,
+            "text/html; charset=utf-8",
+            None,
+            html.as_bytes(),
+        )
+        .await;
+    }
+
     // Unknown API paths must return a 404, not the SPA shell.
     if req.method == "GET" && !req.route_path().starts_with("/api") {
         if let Some(primary) = app.primary_ui.as_ref() {
@@ -520,7 +554,13 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
         .await;
     }
 
+    let is_mutation = req.method != "GET"
+        && (req.route_path() != "/api/graphql"
+            || adi_webapp_api::graphql::classify_live_query(&req.body).is_none());
     let response = answer(app, req).await;
+    if is_mutation && response.status < 400 {
+        app.live.nudge();
+    }
     http::write_json(&mut stream, response.status, &response.body).await
 }
 
@@ -561,6 +601,31 @@ async fn async_route(app: &App, req: &http::Request) -> Option<Response> {
         return Some(channels::forward(req).await);
     }
     let response = match (req.method.as_str(), req.route_path()) {
+        ("POST", "/api/graphql") => {
+            adi_webapp_api::graphql::execute_http(
+                &app.graphql,
+                &req.body,
+                graphql_caller(&app.projects, req),
+            )
+            .await
+        }
+        ("GET", "/api/graphql") => {
+            if let Some(query) = req.query_param("query") {
+                adi_webapp_api::graphql::execute_get_query(
+                    &app.graphql,
+                    &query,
+                    req.query_param("variables").as_deref(),
+                    req.query_param("operationName").as_deref(),
+                    graphql_caller(&app.projects, req),
+                )
+                .await
+            } else {
+                handlers::error(
+                    405,
+                    "GraphQL endpoint expects POST /api/graphql (or GET ?query=…; set ADI_GRAPHIQL=1 for GraphiQL)",
+                )
+            }
+        }
         ("POST", "/api/secrets/refresh") => refresh_secret(&app.secrets, &req.body).await,
         ("POST", "/api/dashboards/transfer") => {
             transfer::transfer_dashboard(&app.projects, &app.ports, &req.body).await
@@ -1831,6 +1896,27 @@ fn webapp_dist_override() -> Option<PathBuf> {
         warn!(dist = %dir.display(), "{DIST_ENV} is set but not a directory; ignoring");
         None
     }
+}
+
+/// Enable GraphiQL on `GET /api/graphql` in debug builds, dev flavor, or when `ADI_GRAPHIQL=1`.
+fn graphiql_enabled() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var("ADI_FLAVOR").is_ok_and(|v| v.eq_ignore_ascii_case("dev"))
+        || std::env::var("ADI_GRAPHIQL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn graphql_caller(
+    projects: &Projects,
+    req: &http::Request,
+) -> Option<adi_webapp_api::graphql::GraphqlCaller> {
+    let sender = fleet_sender(req)?;
+    let user_scope = user_scope(projects, Some(sender));
+    Some(adi_webapp_api::graphql::GraphqlCaller {
+        petname: sender.petname.to_string(),
+        nickname: sender.nickname.to_string(),
+        user: sender.user.to_string(),
+        user_scope,
+    })
 }
 
 fn primary_ui_override() -> Option<primary_ui::PrimaryUi> {

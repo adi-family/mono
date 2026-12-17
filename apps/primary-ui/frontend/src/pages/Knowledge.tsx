@@ -30,8 +30,10 @@ import { ChatMarkdown } from "../components/ChatMarkdown";
 import { BaseFormDialog } from "../components/knowledge/BaseFormDialog";
 import { NoteFormDialog } from "../components/knowledge/NoteFormDialog";
 import { ConfirmDialog } from "../components/settings/ConfirmDialog";
+import { KnowledgeDocument } from "../graphql/generated/graphql";
 import { sourceName } from "../lib/app-chat-sources";
 import { copyText } from "../lib/copy-text";
+import { useLiveGraphql } from "../lib/live-ws";
 import { useKnowledgeSource } from "../lib/knowledge-source";
 import {
   baseDisplayName,
@@ -43,16 +45,22 @@ import {
   formatKnowledgeTimestamp,
   groupKnowledgeBases,
   isHttpUrl,
+  addKnowledgeNote,
+  createKnowledgeBase,
+  editKnowledgeNote,
   knowledgeAgentsKey,
   knowledgeKey,
   knowledgeNotesKey,
   knowledgeProjectsKey,
-  knowledgeRequest,
   knowledgeSearchKey,
+  reembedKnowledgeBase,
+  removeKnowledgeBase,
+  removeKnowledgeNote,
   loadKnowledge,
   loadKnowledgeAgents,
   loadKnowledgeNotes,
   loadKnowledgeProjects,
+  mapKnowledgeState,
   noteExcerpt,
   searchKnowledge,
   type EditKnowledgeNoteInput,
@@ -60,10 +68,6 @@ import {
   type KnowledgeHitDto,
   type KnowledgeLevel,
   type KnowledgeNoteDto,
-  type KnowledgeNotesResponse,
-  type KnowledgeReembedResponse,
-  type KnowledgeSavedResponse,
-  type KnowledgeState,
   type NewKnowledgeBaseInput,
   type NewKnowledgeNoteInput,
 } from "../lib/knowledge";
@@ -116,19 +120,13 @@ function useKnowledgeActions(source?: string) {
     clearError: () => setError(null),
     createBase: (input: NewKnowledgeBaseInput) =>
       run(async () => {
-        const next = await knowledgeRequest<KnowledgeState>(
-          source,
-          "/knowledge/base/create",
-          input,
-        );
+        const next = await createKnowledgeBase(source, input);
         cache.setQueryData(knowledgeKey(source), next);
         return next;
       }),
     removeBase: (base: string) =>
       run(async () => {
-        const next = await knowledgeRequest<KnowledgeState>(source, "/knowledge/base/remove", {
-          base,
-        });
+        const next = await removeKnowledgeBase(source, base);
         cache.setQueryData(knowledgeKey(source), next);
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
         void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
@@ -136,11 +134,7 @@ function useKnowledgeActions(source?: string) {
       }),
     addNote: (input: NewKnowledgeNoteInput) =>
       run(async () => {
-        const saved = await knowledgeRequest<KnowledgeSavedResponse>(
-          source,
-          "/knowledge/note/add",
-          input,
-        );
+        const saved = await addKnowledgeNote(source, input);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", input.base] });
         void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
@@ -148,11 +142,7 @@ function useKnowledgeActions(source?: string) {
       }),
     editNote: (input: EditKnowledgeNoteInput) =>
       run(async () => {
-        const saved = await knowledgeRequest<KnowledgeSavedResponse>(
-          source,
-          "/knowledge/note/edit",
-          input,
-        );
+        const saved = await editKnowledgeNote(source, input);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", input.base] });
         void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
@@ -160,11 +150,7 @@ function useKnowledgeActions(source?: string) {
       }),
     removeNote: (base: string, id: string) =>
       run(async () => {
-        const next = await knowledgeRequest<KnowledgeNotesResponse>(
-          source,
-          "/knowledge/note/remove",
-          { base, id },
-        );
+        const next = await removeKnowledgeNote(source, base, id);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
         void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
@@ -172,11 +158,7 @@ function useKnowledgeActions(source?: string) {
       }),
     reembed: (base: string) =>
       run(async () => {
-        const report = await knowledgeRequest<KnowledgeReembedResponse>(
-          source,
-          "/knowledge/reembed",
-          { base },
-        );
+        const report = await reembedKnowledgeBase(source, base);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
         return report;
@@ -265,10 +247,17 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     };
   }, [baseMenuOpen, noteMenuOpen]);
 
+  const liveKnowledge = useLiveGraphql({
+    source,
+    document: KnowledgeDocument,
+    queryKey: knowledgeKey(source),
+    transform: mapKnowledgeState,
+  });
+
   const knowledgeQuery = useQuery({
     queryKey: knowledgeKey(source),
     queryFn: loadKnowledge(source),
-    refetchInterval: source ? 30000 : 15000,
+    refetchInterval: liveKnowledge ? false : source ? 30000 : 15000,
     retry: false,
   });
 

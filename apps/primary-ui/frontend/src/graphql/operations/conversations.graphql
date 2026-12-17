@@ -1,0 +1,207 @@
+fragment MessageFields on Message {
+  role
+  text
+  seq
+  at
+  pending
+  queued
+  mode
+  images
+  steps
+  metrics
+  markers
+}
+
+fragment ConversationAgentInfo on Agent {
+  id
+  name
+  image
+  project
+  avatar
+  avatarUrl
+  starred
+  backend
+  runnable
+  running
+  state
+  tags
+  createdBy
+  caps
+}
+
+fragment ConversationFields on Conversation {
+  id
+  agent {
+    ...ConversationAgentInfo
+  }
+  running
+  state
+  output
+  attach
+  interactive
+  answerable
+  cwd
+  caps
+  pendingQuestion
+  awaits
+  messages {
+    ...MessageFields
+  }
+  totalMessages
+  stats
+}
+
+query Conversations(
+  $agents: [String!]
+  $hidden: Boolean
+  $filter: String
+  $chatLimit: Int
+  $chatOffset: Int
+) {
+  agents(ids: $agents) {
+    ...ConversationAgentInfo
+    interactive
+    answerable
+    conversations(limit: $chatLimit, offset: $chatOffset, hidden: $hidden, filter: $filter) {
+      total
+      limit
+      offset
+      hasNext
+      hasPrev
+      nextOffset
+      prevOffset
+      items {
+        id
+        title
+        message
+        startedAt
+        lastActivity
+        running
+        state
+        hidden
+        starred
+        launchedBy
+        overrides
+        caps
+        pendingQuestion
+        outcome
+        awaits
+      }
+    }
+  }
+}
+
+query Conversation($input: ConversationViewInput!) {
+  conversation(input: $input) {
+    ...ConversationFields
+  }
+}
+
+query MessageSteps($agent: String!, $runId: String!, $turn: Int!, $from: Int!, $to: Int!) {
+  messageSteps(agent: $agent, runId: $runId, turn: $turn, from: $from, to: $to)
+}
+
+mutation StartConversation($input: StartConversationInput!) {
+  startConversation(input: $input) {
+    agent
+    runId
+  }
+}
+
+mutation SendMessage($input: SendMessageInput!) {
+  sendMessage(input: $input) {
+    ...ConversationFields
+  }
+}
+
+mutation StopConversation($agent: String!, $runId: String!) {
+  stopConversation(agent: $agent, runId: $runId)
+}
+
+mutation DeleteConversation($agent: String!, $runId: String!) {
+  deleteConversation(agent: $agent, runId: $runId)
+}
+
+mutation HideConversation($agent: String!, $runId: String!, $hidden: Boolean!) {
+  hideConversation(agent: $agent, runId: $runId, hidden: $hidden)
+}
+
+mutation StarConversation($agent: String!, $runId: String!, $starred: Boolean!) {
+  starConversation(agent: $agent, runId: $runId, starred: $starred)
+}
+
+mutation RenameConversation($agent: String!, $runId: String!, $title: String!) {
+  renameConversation(agent: $agent, runId: $runId, title: $title)
+}
+
+mutation CancelQueuedMessage(
+  $agent: String!
+  $runId: String!
+  $index: Int!
+  $limit: Int
+  $fold: Boolean
+  $visibleEvents: [String!]
+  $hiddenEvents: [String!]
+) {
+  cancelQueuedMessage(
+    agent: $agent
+    runId: $runId
+    index: $index
+    limit: $limit
+    fold: $fold
+    visibleEvents: $visibleEvents
+    hiddenEvents: $hiddenEvents
+  ) {
+    ...ConversationFields
+  }
+}
+
+mutation RewindConversation(
+  $agent: String!
+  $runId: String!
+  $seq: Int!
+  $limit: Int
+  $fold: Boolean
+  $visibleEvents: [String!]
+  $hiddenEvents: [String!]
+) {
+  rewindConversation(
+    agent: $agent
+    runId: $runId
+    seq: $seq
+    limit: $limit
+    fold: $fold
+    visibleEvents: $visibleEvents
+    hiddenEvents: $hiddenEvents
+  ) {
+    ...ConversationFields
+  }
+}
+
+mutation AnswerQuestion(
+  $agent: String!
+  $runId: String!
+  $ask: String!
+  $replies: [String!]!
+  $limit: Int
+  $fold: Boolean
+  $visibleEvents: [String!]
+  $hiddenEvents: [String!]
+) {
+  answerQuestion(
+    agent: $agent
+    runId: $runId
+    ask: $ask
+    replies: $replies
+    limit: $limit
+    fold: $fold
+    visibleEvents: $visibleEvents
+    hiddenEvents: $hiddenEvents
+  ) {
+    ...ConversationFields
+  }
+}
+
+mutation IgnoreAwait($agent: String!, $runId: String!, $id: String!) {
+  ignoreAwait(agent: $agent, runId: $runId, id: $id)
+}

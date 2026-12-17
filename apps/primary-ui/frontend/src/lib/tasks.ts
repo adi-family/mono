@@ -1,4 +1,23 @@
+import {
+  ArchiveTaskDocument,
+  CompleteTaskDocument,
+  CreateTaskDocument,
+  DeleteTaskDocument,
+  GiveUpTaskDocument,
+  ProjectsDocument,
+  ReopenTaskDocument,
+  TaskConversationsDocument,
+  TaskDetailDocument,
+  TasksDocument,
+  TasksWorkspaceDocument,
+  UpdateTaskDocument,
+  type ProjectFieldsFragment,
+  type TaskDetailQuery,
+  type TaskFieldsFragment,
+  type TasksWorkspaceQuery,
+} from "../graphql/generated/graphql";
 import { appApiBase } from "./app-api";
+import { graphqlRequest, isRemoteGraphqlUnavailable } from "./graphql-client";
 import { loadSettingsProjects, type SettingsProject } from "./settings-api";
 
 export type TaskStoredStatus = "open" | "done" | "archived";
@@ -29,6 +48,12 @@ export interface TaskRow {
 
 export interface TasksState {
   tasks: TaskRow[];
+}
+
+export interface TasksWorkspaceState {
+  tasks: TaskRow[];
+  counts: Record<string, number>;
+  projects: SettingsProject[];
 }
 
 export interface NewTaskInput {
@@ -682,6 +707,7 @@ export async function tasksRequest<T>(
   return data as T;
 }
 
+export const tasksWorkspaceKey = (source?: string) => ["tasks-workspace", source ?? ""] as const;
 export const tasksKey = (source?: string) => ["tasks", source ?? ""] as const;
 export const taskConversationsKey = (source?: string) =>
   ["tasks-conversations", source ?? ""] as const;
@@ -689,24 +715,140 @@ export const taskDetailKey = (source: string | undefined, id: string | null) =>
   ["tasks-detail", source ?? "", id ?? ""] as const;
 export const taskProjectsKey = (source?: string) => ["tasks-projects", source ?? ""] as const;
 
+function mapTaskFragment(task: TaskFieldsFragment): TaskRow {
+  return {
+    id: task.id,
+    title: task.title,
+    details: task.details,
+    status: task.status,
+    effective: task.effective,
+    project: task.project,
+    cwd: task.cwd,
+    parent: task.parent,
+    tag: task.tag,
+    assignee: task.assignee,
+    children_total: task.childrenTotal,
+    children_open: task.childrenOpen,
+    created_at: task.createdAt,
+    updated_at: task.updatedAt,
+    input: task.input,
+    output_schema: task.outputSchema,
+    result: task.result,
+    give_up_reason: task.giveUpReason,
+    workflow_run: task.workflowRun,
+  };
+}
+
+function mapProjectFragment(project: ProjectFieldsFragment): SettingsProject {
+  return {
+    id: project.id,
+    name: project.name,
+    parent: project.parent,
+    archived_at: project.archivedAt,
+  };
+}
+
+/** Map a `TasksWorkspace` GraphQL response into the UI workspace state. */
+export function mapTasksWorkspace(data: TasksWorkspaceQuery): TasksWorkspaceState {
+  const counts: Record<string, number> = {};
+  for (const entry of data.taskConversations) {
+    counts[entry.taskId] = entry.count;
+  }
+  return {
+    tasks: data.tasks.map(mapTaskFragment),
+    counts,
+    projects: data.projects.map(mapProjectFragment),
+  };
+}
+
+/** Map a `TaskDetail` GraphQL response into the UI detail state. */
+export function mapTaskDetail(data: TaskDetailQuery): TaskDetailState {
+  const { taskDetail } = data;
+  return {
+    id: taskDetail.id,
+    conversations: taskDetail.conversations.map((c) => ({
+      agent: c.agent,
+      run_id: c.runId,
+      title: c.title,
+      preview: c.preview,
+      turn_count: c.turnCount,
+      last_activity: c.lastActivity,
+      running: c.running,
+    })),
+    activity: taskDetail.activity.map((a) => ({
+      kind: a.kind,
+      what: a.what,
+      at: a.at,
+      related_task_id: a.relatedTaskId,
+      agent: a.agent,
+      run_id: a.runId,
+    })),
+  };
+}
+
+/** Load tasks, linked conversation counts, and projects in a single GraphQL request. */
+export const loadTasksWorkspace =
+  (source?: string) =>
+  async ({ signal }: { signal: AbortSignal }): Promise<TasksWorkspaceState> => {
+    try {
+      const data = await graphqlRequest(source, TasksWorkspaceDocument, undefined, signal);
+      return mapTasksWorkspace(data);
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        const [tasksRes, conversationsRes, projects] = await Promise.all([
+          tasksRequest<TasksState>(source, "/tasks", undefined, signal),
+          loadTaskConversations(source)({ signal }),
+          loadSettingsProjects(source)({ signal }),
+        ]);
+        return {
+          tasks: tasksRes.tasks,
+          counts: conversationsRes.counts,
+          projects,
+        };
+      }
+      throw cause;
+    }
+  };
+
 export const loadTasks =
   (source?: string) =>
-  ({ signal }: { signal: AbortSignal }) =>
-    tasksRequest<TasksState>(source, "/tasks", undefined, signal);
+  async ({ signal }: { signal: AbortSignal }): Promise<TasksState> => {
+    try {
+      const data = await graphqlRequest(source, TasksDocument, undefined, signal);
+      return { tasks: data.tasks.map(mapTaskFragment) };
+    } catch (cause) {
+      // Older paired machines may not expose /api/graphql yet.
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        return tasksRequest<TasksState>(source, "/tasks", undefined, signal);
+      }
+      throw cause;
+    }
+  };
 
 export const loadTaskConversations =
   (source?: string) =>
   async ({ signal }: { signal: AbortSignal }): Promise<TaskConversationsState> => {
     try {
-      return await tasksRequest<TaskConversationsState>(
-        source,
-        "/tasks/conversations",
-        undefined,
-        signal,
-      );
+      const data = await graphqlRequest(source, TaskConversationsDocument, undefined, signal);
+      const counts: Record<string, number> = {};
+      for (const entry of data.taskConversations) {
+        counts[entry.taskId] = entry.count;
+      }
+      return { counts };
     } catch (cause) {
-      // Older paired machines may not serve /api/tasks/conversations yet.
-      if (cause instanceof TasksApiError && cause.status === 404) return { counts: {} };
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        try {
+          return await tasksRequest<TaskConversationsState>(
+            source,
+            "/tasks/conversations",
+            undefined,
+            signal,
+          );
+        } catch (restCause) {
+          if (restCause instanceof TasksApiError && restCause.status === 404) return { counts: {} };
+          throw restCause;
+        }
+      }
       throw cause;
     }
   };
@@ -715,18 +857,148 @@ export const loadTaskDetail =
   (source: string | undefined, id: string) =>
   async ({ signal }: { signal: AbortSignal }): Promise<TaskDetailState> => {
     try {
-      return await tasksRequest<TaskDetailState>(
-        source,
-        `/tasks/detail?id=${encodeURIComponent(id)}`,
-        undefined,
-        signal,
-      );
+      const data = await graphqlRequest(source, TaskDetailDocument, { id }, signal);
+      return mapTaskDetail(data);
     } catch (cause) {
-      if (cause instanceof TasksApiError && cause.status === 404) {
-        return { id, conversations: [], activity: [] };
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        try {
+          return await tasksRequest<TaskDetailState>(
+            source,
+            `/tasks/detail?id=${encodeURIComponent(id)}`,
+            undefined,
+            signal,
+          );
+        } catch (restCause) {
+          if (restCause instanceof TasksApiError && restCause.status === 404) {
+            return { id, conversations: [], activity: [] };
+          }
+          throw restCause;
+        }
       }
       throw cause;
     }
   };
 
-export const loadTaskProjects = loadSettingsProjects;
+export async function createTask(
+  source: string | undefined,
+  input: NewTaskInput,
+): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(source, CreateTaskDocument, { input });
+    return { tasks: data.createTask.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return tasksRequest<TasksState>(source, "/tasks/create", input);
+    }
+    throw cause;
+  }
+}
+
+export async function updateTask(
+  source: string | undefined,
+  input: UpdateTaskInput,
+): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(source, UpdateTaskDocument, { input });
+    return { tasks: data.updateTask.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return tasksRequest<TasksState>(source, "/tasks/update", input);
+    }
+    throw cause;
+  }
+}
+
+export async function completeTask(
+  source: string | undefined,
+  id: string,
+  result?: unknown,
+): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(
+      source,
+      CompleteTaskDocument,
+      result === undefined ? { id } : { id, result },
+    );
+    return { tasks: data.completeTask.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return tasksRequest<TasksState>(
+        source,
+        "/tasks/complete",
+        result === undefined ? { id } : { id, result },
+      );
+    }
+    throw cause;
+  }
+}
+
+export async function reopenTask(source: string | undefined, id: string): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(source, ReopenTaskDocument, { id });
+    return { tasks: data.reopenTask.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return tasksRequest<TasksState>(source, "/tasks/reopen", { id });
+    }
+    throw cause;
+  }
+}
+
+export async function archiveTask(
+  source: string | undefined,
+  id: string,
+  cascade = false,
+): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(source, ArchiveTaskDocument, { id, cascade });
+    return { tasks: data.archiveTask.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return tasksRequest<TasksState>(source, "/tasks/archive", { id, cascade });
+    }
+    throw cause;
+  }
+}
+
+export async function giveUpTask(
+  source: string | undefined,
+  id: string,
+  reason: string,
+): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(source, GiveUpTaskDocument, { id, reason });
+    return { tasks: data.giveUpTask.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return tasksRequest<TasksState>(source, "/tasks/give-up", { id, reason });
+    }
+    throw cause;
+  }
+}
+
+export async function deleteTask(source: string | undefined, id: string): Promise<TasksState> {
+  try {
+    const data = await graphqlRequest(source, DeleteTaskDocument, { id });
+    return { tasks: data.deleteTask.map(mapTaskFragment) };
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      return tasksRequest<TasksState>(source, "/tasks/delete", { id });
+    }
+    throw cause;
+  }
+}
+
+export const loadTaskProjects =
+  (source?: string) =>
+  async ({ signal }: { signal: AbortSignal }): Promise<SettingsProject[]> => {
+    try {
+      const data = await graphqlRequest(source, ProjectsDocument, undefined, signal);
+      return data.projects.map(mapProjectFragment);
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        return loadSettingsProjects(source)({ signal });
+      }
+      throw cause;
+    }
+  };

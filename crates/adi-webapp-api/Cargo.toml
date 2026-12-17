@@ -16,6 +16,7 @@ default = []
 # and can't target wasm).
 server = [
     "dep:anyhow",
+    "dep:async-graphql",
     "dep:tokio",
     "dep:adi-config",
     "dep:adi-templates",
@@ -92,6 +93,7 @@ server = [
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
+async-graphql = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net", "io-util", "time"], optional = true }
 serde = { workspace = true }
 
@@ -156,6 +158,8 @@ qrcode = { workspace = true, optional = true }
 # serves back into a module grid and decodes it — with the same reader the browser client points
 # its camera through, so both halves of the pairing flow are checked against one decoder.
 quircs = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
