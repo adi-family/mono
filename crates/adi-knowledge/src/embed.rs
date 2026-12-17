@@ -18,7 +18,7 @@
 //! — needs no vectors at all. So the model is built on the first call that genuinely needs it
 //! and kept for the life of the store.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 
 use adi_config::Config;
 
@@ -47,11 +47,13 @@ pub fn default_embedder(config: &Config) -> Result<Arc<dyn Embedder>> {
 /// The failure is cached too. A machine with no network is going to fail on the second note as
 /// surely as the first, and retrying a multi-second model load per note would turn one clear
 /// error into a store that merely feels broken.
+type CachedEmbedder = std::result::Result<Arc<dyn Embedder>, String>;
+
 #[derive(Clone)]
 pub struct EmbedderSlot {
     injected: Option<Arc<dyn Embedder>>,
     build: Arc<dyn Fn() -> Result<Arc<dyn Embedder>> + Send + Sync>,
-    lazy: Arc<OnceLock<std::result::Result<Arc<dyn Embedder>, String>>>,
+    lazy: Arc<RwLock<Option<CachedEmbedder>>>,
 }
 
 impl Default for EmbedderSlot {
@@ -64,7 +66,9 @@ impl Default for EmbedderSlot {
 
 impl std::fmt::Debug for EmbedderSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = match (&self.injected, self.lazy.get()) {
+        let guard = self.lazy.read().ok();
+        let cached = guard.as_deref().and_then(Option::as_ref);
+        let state = match (&self.injected, cached) {
             (Some(e), _) => format!("injected({})", e.model_name()),
             (None, Some(Ok(e))) => format!("loaded({})", e.model_name()),
             (None, Some(Err(e))) => format!("failed({e})"),
@@ -112,10 +116,23 @@ impl EmbedderSlot {
         if let Some(embedder) = &self.injected {
             return Ok(embedder.clone());
         }
-        self.lazy
-            .get_or_init(|| (self.build)().map_err(|e| e.to_string()))
-            .clone()
-            .map_err(Error::Embed)
+        if let Ok(guard) = self.lazy.read()
+            && let Some(cached) = guard.as_ref()
+        {
+            return cached.clone().map_err(Error::Embed);
+        }
+        let built = (self.build)().map_err(|e| e.to_string());
+        if let Ok(mut guard) = self.lazy.write() {
+            *guard = Some(built.clone());
+        }
+        built.map_err(Error::Embed)
+    }
+
+    /// Clear any lazily cached embedder so the next call resolves fresh from `embeddings/settings.toml`.
+    pub fn reset(&self) {
+        if let Ok(mut guard) = self.lazy.write() {
+            *guard = None;
+        }
     }
 
     /// The model name without paying to load a model that isn't loaded yet.
@@ -124,7 +141,9 @@ impl EmbedderSlot {
     /// never embedded anything doesn't download a model to print a column.
     #[must_use]
     pub fn model_name_if_known(&self) -> Option<String> {
-        match (&self.injected, self.lazy.get()) {
+        let guard = self.lazy.read().ok();
+        let cached = guard.as_deref().and_then(Option::as_ref);
+        match (&self.injected, cached) {
             (Some(e), _) => Some(e.model_name().to_string()),
             (None, Some(Ok(e))) => Some(e.model_name().to_string()),
             _ => None,

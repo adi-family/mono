@@ -5,9 +5,11 @@ import {
   Brain,
   Gauge,
   KeyRound,
+  Layers,
   LayoutDashboard,
   Package,
   SlidersHorizontal,
+  Users,
   Zap,
   type LucideIcon,
 } from "lucide-react";
@@ -17,12 +19,14 @@ import { Button, SettingsLayout, SettingsNavItem } from "@design-system/ui";
 
 import { AgentsSettings } from "../components/settings/AgentsSettings";
 import { ControlPanelSettings } from "../components/settings/ControlPanelSettings";
+import { EmbeddingBackendsSettings } from "../components/settings/EmbeddingBackendsSettings";
 import { HomeSettings } from "../components/settings/HomeSettings";
 import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
 import { SecretsSettings } from "../components/settings/SecretsSettings";
 import { SoftwareSettings } from "../components/settings/SoftwareSettings";
 import { TriggersSettings } from "../components/settings/TriggersSettings";
+import { UsersSettings } from "../components/settings/UsersSettings";
 import { appHref } from "../lib/app-api";
 import { sourceName } from "../lib/app-chat-sources";
 import { useSettingsSource } from "../lib/settings-source";
@@ -33,12 +37,19 @@ type Section = { id: string; label: string; icon: LucideIcon; element: ReactNode
 const sections: Section[] = [
   { id: "triggers", label: "Triggers", icon: Zap, element: <TriggersSettings /> },
   { id: "agents", label: "Agents", icon: Bot, element: <AgentsSettings /> },
+  { id: "users", label: "Users", icon: Users, element: <UsersSettings /> },
   { id: "secrets", label: "Secrets", icon: KeyRound, element: <SecretsSettings /> },
   {
     id: "llm-backends",
     label: "LLM backends",
     icon: Brain,
     element: <LlmBackendsSettings />,
+  },
+  {
+    id: "embedding-backends",
+    label: "Embedding backends",
+    icon: Layers,
+    element: <EmbeddingBackendsSettings />,
   },
   {
     id: "software",

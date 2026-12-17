@@ -1099,7 +1099,18 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             handlers::test_embedding_backend(agents, &req.body)
         }
         ("POST", "/api/embeddings/settings") => {
-            handlers::save_embedding_settings(agents, &req.body)
+            let resp = handlers::save_embedding_settings(agents, &req.body);
+            if resp.status == 200 {
+                knowledge_store.reload_embedder();
+            }
+            resp
+        }
+        ("POST", "/api/embeddings/reembed") => {
+            let resp = handlers::reembed_consumer(agents, &req.body);
+            if resp.status == 200 {
+                knowledge_store.reload_embedder();
+            }
+            resp
         }
 
         ("GET", "/api/secrets") => handlers::secrets(secrets),

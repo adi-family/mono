@@ -384,6 +384,112 @@ impl FactStore {
         Ok(self.read_db(id)?.nodes()?.len())
     }
 
+    /// Cheap on-disk summary across every visible fact base: total facts, how many have cached
+    /// vectors matching `expected_model`, how many are stale/unembedded, and distinct model names
+    /// sorted by frequency descending. Never loads an embedder.
+    #[must_use]
+    pub fn embedding_summary(
+        &self,
+        expected_model: Option<&str>,
+    ) -> (usize, usize, usize, Vec<String>) {
+        let mut total = 0usize;
+        let mut up_to_date = 0usize;
+        let mut model_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for base_id in self.list_bases(None) {
+            let Ok(db) = self.read_db(&base_id) else {
+                continue;
+            };
+            let Ok((nodes, by_model)) = db.vector_summary() else {
+                continue;
+            };
+            total += nodes;
+            for (model, count) in by_model {
+                if !model.is_empty() {
+                    *model_counts.entry(model.clone()).or_default() += count;
+                }
+                match expected_model {
+                    Some(expected) if model == expected => up_to_date += count,
+                    None if !model.is_empty() => up_to_date += count,
+                    _ => {}
+                }
+            }
+        }
+        let mut models: Vec<(String, usize)> = model_counts.into_iter().collect();
+        models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let stale = total.saturating_sub(up_to_date);
+        (
+            total,
+            up_to_date,
+            stale,
+            models.into_iter().map(|(m, _)| m).collect(),
+        )
+    }
+
+    /// Re-embed every fact in `id` whose cached vector is missing or was made by another model
+    /// (or every fact when `force` is `true`).
+    ///
+    /// # Errors
+    /// [`Error::Denied`], [`Error::NoSuchBase`], [`Error::Embed`], or a backend error.
+    pub fn reembed(&self, id: &BaseId, force: bool) -> Result<adi_knowledge::ReembedReport> {
+        self.reader.require_write(id)?;
+        let db = self.read_db(id)?;
+        let embedder = self
+            .embedder
+            .get()
+            .map_err(|e| Error::Embed(e.to_string()))?;
+        let model = embedder.model_name().to_string();
+        let nodes = db.nodes()?;
+        let scanned = nodes.len();
+        let mut to_embed = Vec::new();
+        let mut unchanged = 0usize;
+        for node in nodes {
+            if !force && db.cached_vector(&node.id, &model)?.is_some() {
+                unchanged += 1;
+            } else {
+                to_embed.push(node);
+            }
+        }
+
+        let mut embedded = 0usize;
+        let mut failed = Vec::new();
+        for chunk in to_embed.chunks(32) {
+            let texts: Vec<&str> = chunk.iter().map(|n| n.fact.as_str()).collect();
+            match embedder.embed(&texts) {
+                Ok(vectors) if vectors.len() == chunk.len() => {
+                    for (node, vector) in chunk.iter().zip(vectors) {
+                        db.store_vector(&node.id, &model, &vector)?;
+                        embedded += 1;
+                    }
+                }
+                _ => {
+                    // Fall back to one-by-one so a single bad item doesn't fail the whole batch.
+                    for node in chunk {
+                        match embed_one(embedder.as_ref(), &node.fact) {
+                            Ok(vector) => {
+                                db.store_vector(&node.id, &model, &vector)?;
+                                embedded += 1;
+                            }
+                            Err(e) => failed.push(adi_knowledge::EmbedFailure {
+                                id: node.id.clone(),
+                                error: e.to_string(),
+                            }),
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(adi_knowledge::ReembedReport {
+            scanned,
+            embedded,
+            unchanged,
+            chunks: embedded,
+            failed,
+            model: Some(model),
+        })
+    }
+
     // -------------------------------------------------------------- ingestion
 
     /// Stage facts, rank them against the base, and return what needs deciding.

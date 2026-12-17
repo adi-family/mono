@@ -17,15 +17,25 @@
 //! anything here actually builds one: this whole surface answers off the manifest and the cheap,
 //! local [`adi_embeddings::Runtime::available`] check, never [`adi_embeddings::resolve`].
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
 use adi_agents::Agents;
 use adi_embeddings::{
     CONSUMER_FACTS, CONSUMER_INDEXER, CONSUMER_KNOWLEDGE, EmbeddingBackend,
     EmbeddingBackendManifest, EmbeddingBackends, EmbeddingSettings, Runtime,
 };
+use adi_facts::FactStore;
+use adi_indexer::storage::Storage;
+use adi_indexer::{Indexer, SqliteStorage};
+use adi_knowledge::KnowledgeStore;
+use adi_projects::Projects;
 
 use crate::types::{
-    ConsumerAssignmentDto, EmbeddingBackendDto, EmbeddingBackendRef, EmbeddingBackendsDto,
-    SaveEmbeddingBackend, SaveEmbeddingSettings, TestEmbeddingBackend, TestResultDto,
+    ConsumerAssignmentDto, ConsumerIndexStatusDto, EmbeddingBackendDto, EmbeddingBackendRef,
+    EmbeddingBackendsDto, ReembedConsumerDto, ReembedConsumerRequest, SaveEmbeddingBackend,
+    SaveEmbeddingSettings, TestEmbeddingBackend, TestResultDto,
 };
 
 use super::response::{FromBody, Response, error, ok_json};
@@ -53,7 +63,7 @@ pub fn embedding_backends(store: &Agents) -> Response {
         Ok(settings) => settings,
         Err(e) => return Response::from(&e),
     };
-    ok_json(&backends_dto(&backends, &settings))
+    ok_json(&backends_dto(store, &backends, &settings))
 }
 
 /// `POST /api/embeddings/backends/save` — create or update one backend, then report the fresh
@@ -179,6 +189,323 @@ pub fn test_embedding_backend(store: &Agents, body: &[u8]) -> Response {
     )))
 }
 
+/// `POST /api/embeddings/reembed` — re-embed every base or indexed project for one consumer
+/// (`knowledge`, `facts`, or `indexer`) using its currently assigned backend.
+#[must_use]
+pub fn reembed_consumer(store: &Agents, body: &[u8]) -> Response {
+    let req = require!(body, ReembedConsumerRequest);
+    let consumer = req.consumer.trim();
+    if !matches!(
+        consumer,
+        CONSUMER_KNOWLEDGE | CONSUMER_FACTS | CONSUMER_INDEXER
+    ) {
+        return error(400, "consumer must be one of indexer, knowledge, facts");
+    }
+    let _guard = InFlightGuard::enter(consumer);
+    match consumer {
+        CONSUMER_KNOWLEDGE => reembed_knowledge_all(store, req.force),
+        CONSUMER_FACTS => reembed_facts_all(store, req.force),
+        CONSUMER_INDEXER => reembed_indexer_all(store),
+        _ => unreachable!(),
+    }
+}
+
+fn in_flight_set() -> &'static Mutex<BTreeSet<String>> {
+    static SET: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn is_reembedding(consumer: &str) -> bool {
+    in_flight_set()
+        .lock()
+        .map(|set| set.contains(consumer))
+        .unwrap_or(false)
+}
+
+struct InFlightGuard(String);
+
+impl InFlightGuard {
+    fn enter(consumer: &str) -> Self {
+        if let Ok(mut set) = in_flight_set().lock() {
+            set.insert(consumer.to_string());
+        }
+        Self(consumer.to_string())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = in_flight_set().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+fn reembed_knowledge_all(store: &Agents, force: bool) -> Response {
+    let kb = KnowledgeStore::with_config(store.config().clone());
+    let bases = match kb.list_bases(None) {
+        Ok(bases) => bases,
+        Err(e) => return error(500, &format!("failed to list knowledge bases: {e}")),
+    };
+    if bases.is_empty() {
+        return ok_json(&ReembedConsumerDto {
+            consumer: CONSUMER_KNOWLEDGE.to_string(),
+            model: String::new(),
+            targets: 0,
+            embedded: 0,
+            skipped: 0,
+            failed: 0,
+            message: "No knowledge bases to re-embed.".to_string(),
+        });
+    }
+
+    let mut embedded = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut model = String::new();
+    for base in &bases {
+        match kb.reembed(&base.id, force) {
+            Ok(report) => {
+                embedded += report.embedded;
+                skipped += report.unchanged;
+                failed += report.failed.len();
+                if model.is_empty()
+                    && let Some(m) = report.model
+                {
+                    model = m;
+                }
+            }
+            Err(e) => return error(500, &format!("failed to re-embed {}: {e}", base.id)),
+        }
+    }
+
+    let targets = bases.len();
+    let base_word = if targets == 1 { "base" } else { "bases" };
+    let note_word = if embedded == 1 { "note" } else { "notes" };
+    let mut message =
+        format!("Re-embedded {embedded} {note_word} across {targets} knowledge {base_word}");
+    if skipped > 0 {
+        message.push_str(&format!(" ({skipped} up to date)"));
+    }
+    if failed > 0 {
+        message.push_str(&format!(", {failed} failed"));
+    }
+    if !model.is_empty() {
+        message.push_str(&format!(" with {model}"));
+    }
+    message.push('.');
+
+    ok_json(&ReembedConsumerDto {
+        consumer: CONSUMER_KNOWLEDGE.to_string(),
+        model,
+        targets,
+        embedded,
+        skipped,
+        failed,
+        message,
+    })
+}
+
+fn reembed_facts_all(store: &Agents, force: bool) -> Response {
+    let facts = FactStore::with_config(store.config().clone());
+    let bases = facts.list_bases(None);
+    if bases.is_empty() {
+        return ok_json(&ReembedConsumerDto {
+            consumer: CONSUMER_FACTS.to_string(),
+            model: String::new(),
+            targets: 0,
+            embedded: 0,
+            skipped: 0,
+            failed: 0,
+            message: "No fact bases to re-embed.".to_string(),
+        });
+    }
+
+    let mut embedded = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut model = String::new();
+    for base_id in &bases {
+        match facts.reembed(base_id, force) {
+            Ok(report) => {
+                embedded += report.embedded;
+                skipped += report.unchanged;
+                failed += report.failed.len();
+                if model.is_empty()
+                    && let Some(m) = report.model
+                {
+                    model = m;
+                }
+            }
+            Err(e) => return error(500, &format!("failed to re-embed {base_id}: {e}")),
+        }
+    }
+
+    let targets = bases.len();
+    let base_word = if targets == 1 { "base" } else { "bases" };
+    let fact_word = if embedded == 1 { "fact" } else { "facts" };
+    let mut message =
+        format!("Re-embedded {embedded} {fact_word} across {targets} fact {base_word}");
+    if skipped > 0 {
+        message.push_str(&format!(" ({skipped} up to date)"));
+    }
+    if failed > 0 {
+        message.push_str(&format!(", {failed} failed"));
+    }
+    if !model.is_empty() {
+        message.push_str(&format!(" with {model}"));
+    }
+    message.push('.');
+
+    ok_json(&ReembedConsumerDto {
+        consumer: CONSUMER_FACTS.to_string(),
+        model,
+        targets,
+        embedded,
+        skipped,
+        failed,
+        message,
+    })
+}
+
+fn reembed_indexer_all(store: &Agents) -> Response {
+    let embedder = match adi_embeddings::resolve(store.config(), CONSUMER_INDEXER) {
+        Ok(embedder) => embedder,
+        Err(e) => return Response::from(&e),
+    };
+    let model = embedder.model_name().to_string();
+    let dirs = discover_indexed_dirs(store);
+    if dirs.is_empty() {
+        return ok_json(&ReembedConsumerDto {
+            consumer: CONSUMER_INDEXER.to_string(),
+            model,
+            targets: 0,
+            embedded: 0,
+            skipped: 0,
+            failed: 0,
+            message:
+                "No indexed repositories found — run `adi-mono indexer index` inside a project first."
+                    .to_string(),
+        });
+    }
+
+    let run = async {
+        let mut files_processed = 0usize;
+        let mut symbols_indexed = 0usize;
+        let mut errors = 0usize;
+        for dir in &dirs {
+            let indexer = Indexer::open_with_embedder(dir, embedder.clone())
+                .await
+                .map_err(|e| format!("could not open index at {}: {e}", dir.display()))?;
+            let progress = indexer
+                .index()
+                .await
+                .map_err(|e| format!("failed to reindex {}: {e}", dir.display()))?;
+            files_processed += usize::try_from(progress.files_processed).unwrap_or(usize::MAX);
+            symbols_indexed += usize::try_from(progress.symbols_indexed).unwrap_or(usize::MAX);
+            errors += progress.errors.len();
+        }
+        Ok::<_, String>((files_processed, symbols_indexed, errors))
+    };
+
+    let result = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(run),
+        Err(_) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(run),
+            Err(e) => Err(format!("could not start async runtime: {e}")),
+        },
+    };
+
+    let (files_processed, symbols_indexed, failed) = match result {
+        Ok(counts) => counts,
+        Err(e) => return error(500, &e),
+    };
+
+    let targets = dirs.len();
+    let proj_word = if targets == 1 { "project" } else { "projects" };
+    let file_word = if files_processed == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    let sym_word = if symbols_indexed == 1 {
+        "symbol"
+    } else {
+        "symbols"
+    };
+    let mut message = format!(
+        "Re-indexed {targets} {proj_word} ({files_processed} {file_word}, {symbols_indexed} {sym_word})"
+    );
+    if failed > 0 {
+        message.push_str(&format!(", {failed} errors"));
+    }
+    if !model.is_empty() {
+        message.push_str(&format!(" with {model}"));
+    }
+    message.push('.');
+
+    ok_json(&ReembedConsumerDto {
+        consumer: CONSUMER_INDEXER.to_string(),
+        model,
+        targets,
+        embedded: files_processed,
+        skipped: 0,
+        failed,
+        message,
+    })
+}
+
+/// Find every known project or agent working directory that already has a `.adi/tree/index.sqlite`.
+fn discover_indexed_dirs(store: &Agents) -> Vec<PathBuf> {
+    let mut candidates = BTreeSet::new();
+    let projects = Projects::with_config(store.config().clone());
+    if let Ok(list) = projects.list() {
+        for project in list {
+            if !project.is_archived()
+                && let Ok(dir) = projects.project_dir(&project.id)
+            {
+                candidates.insert(dir);
+            }
+        }
+    }
+    if let Ok(agents) = store.list() {
+        for agent in agents {
+            if let Some(raw) = agent
+                .manifest
+                .arguments
+                .get("working_dir")
+                .and_then(serde_json::Value::as_str)
+            {
+                let raw = raw.trim();
+                if !raw.is_empty() {
+                    candidates.insert(expand_tilde(raw));
+                }
+            }
+        }
+    }
+
+    let mut unique = BTreeSet::new();
+    for dir in candidates {
+        if dir.join(".adi").join("tree").join("index.sqlite").is_file() {
+            let canonical = dir.canonicalize().unwrap_or(dir);
+            unique.insert(canonical);
+        }
+    }
+    unique.into_iter().collect()
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
+}
+
 // ------------------------------------------------------------------ mapping
 
 /// A backend definition off the wire — shared by [`save_embedding_backend`] (which writes it) and
@@ -225,8 +552,9 @@ fn test_result_dto(result: &adi_embeddings::TestResult) -> TestResultDto {
 }
 
 /// Every backend as its wire shape, plus one row per consumer saying what it is presently assigned
-/// to and whether that assignment would actually resolve.
+/// to, whether that assignment would actually resolve, and what is currently indexed on disk.
 fn backends_dto(
+    store: &Agents,
     backends: &[EmbeddingBackend],
     settings: &EmbeddingSettings,
 ) -> EmbeddingBackendsDto {
@@ -252,20 +580,102 @@ fn backends_dto(
                 .get(consumer)
                 .cloned()
                 .unwrap_or_default();
-            let resolvable = backends
-                .iter()
-                .find(|b| b.id == backend_id)
-                .is_some_and(|b| b.manifest.runtime.available());
+            let assigned = backends.iter().find(|b| b.id == backend_id);
+            let resolvable = assigned.is_some_and(|b| b.manifest.runtime.available());
+            let expected_model = assigned
+                .map(|b| b.manifest.model.as_str())
+                .filter(|m| !m.is_empty());
+            let index_status = Some(consumer_index_status(store, consumer, expected_model));
             ConsumerAssignmentDto {
                 consumer: consumer.to_string(),
                 backend: backend_id,
                 resolvable,
+                index_status,
             }
         })
         .collect();
     EmbeddingBackendsDto {
         backends: out,
         assignments,
+    }
+}
+
+fn consumer_index_status(
+    store: &Agents,
+    consumer: &str,
+    expected_model: Option<&str>,
+) -> ConsumerIndexStatusDto {
+    let reembedding = is_reembedding(consumer);
+    match consumer {
+        CONSUMER_KNOWLEDGE => {
+            let kb = KnowledgeStore::with_config(store.config().clone());
+            let (total, up_to_date, stale, indexed_models) =
+                kb.embedding_summary(expected_model).unwrap_or_default();
+            ConsumerIndexStatusDto {
+                indexed_models,
+                total,
+                up_to_date,
+                stale,
+                last_indexed: None,
+                reembedding,
+            }
+        }
+        CONSUMER_FACTS => {
+            let facts = FactStore::with_config(store.config().clone());
+            let (total, up_to_date, stale, indexed_models) =
+                facts.embedding_summary(expected_model);
+            ConsumerIndexStatusDto {
+                indexed_models,
+                total,
+                up_to_date,
+                stale,
+                last_indexed: None,
+                reembedding,
+            }
+        }
+        CONSUMER_INDEXER => {
+            let dirs = discover_indexed_dirs(store);
+            let mut total = 0usize;
+            let mut up_to_date = 0usize;
+            let mut models = BTreeSet::new();
+            let mut last_indexed: Option<String> = None;
+            for dir in dirs {
+                let db_path = dir.join(".adi").join("tree").join("index.sqlite");
+                let Ok(storage) = SqliteStorage::open(&db_path) else {
+                    continue;
+                };
+                let Ok(status) = storage.get_status() else {
+                    continue;
+                };
+                total += 1;
+                if !status.embedding_model.is_empty() {
+                    models.insert(status.embedding_model.clone());
+                }
+                match expected_model {
+                    Some(expected) if status.embedding_model == expected => up_to_date += 1,
+                    None if !status.embedding_model.is_empty() => up_to_date += 1,
+                    _ => {}
+                }
+                if let Some(ts) = status.last_indexed
+                    && last_indexed.as_deref().is_none_or(|cur| ts.as_str() > cur)
+                {
+                    last_indexed = Some(ts);
+                }
+            }
+            let stale = total.saturating_sub(up_to_date);
+            ConsumerIndexStatusDto {
+                indexed_models: models.into_iter().collect(),
+                total,
+                up_to_date,
+                stale,
+                last_indexed,
+                reembedding,
+            }
+        }
+        _ => ConsumerIndexStatusDto {
+            reembedding,
+            ..ConsumerIndexStatusDto::default()
+        },
     }
 }
 
@@ -345,6 +755,15 @@ impl FromBody for TestEmbeddingBackend {
                 .draft
                 .as_ref()
                 .is_some_and(|d| !d.runtime.trim().is_empty())
+    }
+}
+
+impl FromBody for ReembedConsumerRequest {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"consumer\": \"indexer|knowledge|facts\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.consumer.trim().is_empty()
     }
 }
 
@@ -555,5 +974,32 @@ mod tests {
             test_embedding_backend(&store, br#"{"draft":{"id":"x","runtime":""}}"#).status,
             400
         );
+    }
+
+    #[test]
+    fn reembed_consumer_validates_consumer_and_handles_empty_stores() {
+        let store = scratch();
+        assert_eq!(reembed_consumer(&store, b"{}").status, 400);
+        assert_eq!(
+            reembed_consumer(&store, br#"{"consumer":"other"}"#).status,
+            400
+        );
+
+        save(&store, "hash", "hash", "hash-bow-256", 256);
+        let _ = save_embedding_settings(
+            &store,
+            json!({"assignments": {"indexer": "hash", "knowledge": "hash", "facts": "hash"}})
+                .to_string()
+                .as_bytes(),
+        );
+
+        for consumer in ["knowledge", "facts", "indexer"] {
+            let Response { status, body } =
+                reembed_consumer(&store, json!({"consumer": consumer}).to_string().as_bytes());
+            assert_eq!(status, 200, "{consumer}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["consumer"], consumer);
+            assert_eq!(v["targets"], 0);
+        }
     }
 }

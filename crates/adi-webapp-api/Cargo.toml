@@ -42,6 +42,8 @@ server = [
     # The knowledge base. Native-only (it compiles SQLite in and, with its default features, the
     # embedding model), which is exactly why it sits behind this feature and never reaches wasm.
     "dep:adi-knowledge",
+    "dep:adi-facts",
+    "dep:adi-indexer",
     # The embedding backend registry — indexer/knowledge/facts's shared config, not another store.
     # Native-only for the same reason adi-knowledge is: its default `candle` feature carries the
     # model stack.
@@ -120,6 +122,8 @@ adi-mcp = { workspace = true, optional = true }
 adi-agents = { workspace = true, optional = true }
 adi-channels = { workspace = true, optional = true }
 adi-knowledge = { workspace = true, optional = true }
+adi-facts = { workspace = true, optional = true }
+adi-indexer = { path = "../adi-indexer", default-features = false, features = ["all-languages"], optional = true }
 adi-embeddings = { workspace = true, optional = true }
 adi-events = { workspace = true, optional = true }
 adi-hooks = { workspace = true, optional = true }

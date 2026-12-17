@@ -4,7 +4,7 @@
 
 > The knowledge base: scoped collections of text notes, embedded for meaning-ranked search. Pure library — `adi-mono knowledge` is its CLI.
 
-28 structs · 3 enums · 1 type alias across 10 files.
+28 structs · 3 enums · 2 type aliases across 10 files.
 
 ## Index
 
@@ -12,7 +12,7 @@
 - [`src/backend/mod.rs`](#srcbackendmodrs) — `Query`, `ChunkHit`, `BaseContext`, `Providers`
 - [`src/backend/sqlite.rs`](#srcbackendsqliters) — `SqliteProvider`, `SqliteBackend`
 - [`src/base.rs`](#srcbasers) — `BaseManifest`, `Base`, `BaseStatus`, `BaseRegistry`
-- [`src/embed.rs`](#srcembedrs) — `EmbedderSlot`
+- [`src/embed.rs`](#srcembedrs) — `CachedEmbedder`, `EmbedderSlot`
 - [`src/error.rs`](#srcerrorrs) — `Error`, `Result`
 - [`src/lib.rs`](#srclibrs) — `Saved`, `ReembedReport`, `EmbedFailure`, `KnowledgeStore`
 - [`src/note.rs`](#srcnoters) — `Knowledge`, `EmbeddingState`, `NewKnowledge`, `KnowledgePatch`, `Filter`, `Hit`
@@ -199,16 +199,22 @@ pub struct BaseRegistry {
 
 ## `src/embed.rs`
 
-### struct `EmbedderSlot`
+### type `CachedEmbedder`
 
 The embedder a store uses: whatever was injected, else a lazily built default.
+
+```rust
+type CachedEmbedder = std::result::Result<Arc<dyn Embedder>, String>;
+```
+
+### struct `EmbedderSlot`
 
 ```rust
 #[derive(Clone)]
 pub struct EmbedderSlot {
     injected: Option<Arc<dyn Embedder>>,
     build: Arc<dyn Fn() -> Result<Arc<dyn Embedder>> + Send + Sync>,
-    lazy: Arc<OnceLock<std::result::Result<Arc<dyn Embedder>, String>>>,
+    lazy: Arc<RwLock<Option<CachedEmbedder>>>,
 }
 ```
 

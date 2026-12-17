@@ -262,6 +262,120 @@ async function llmBackendsAnswer(request, path, source) {
   return null;
 }
 
+// ---- the fixture machines' embedding backends ----------------------------------------------
+const embeddingBackend = (fields) => ({
+  id: "", label: "", runtime: "ollama", model: "nomic-embed-text", dimensions: 768,
+  base_url: "http://127.0.0.1:11434", api_key_env: "", doc_prefix: "", query_prefix: "",
+  fallbacks: [], created_at: now - 5000, updated_at: now - 1000, available: true, used_by: [],
+  ...fields,
+});
+const machineEmbeddingBackends = {
+  "": {
+    backends: [
+      embeddingBackend({ id: "candle", label: "Local Candle", runtime: "candle", model: "jinaai/jina-embeddings-v2-base-code", dimensions: 768, base_url: "", available: false }),
+      embeddingBackend({ id: "ollama", label: "Local Ollama", runtime: "ollama", model: "nomic-embed-text", dimensions: 768, base_url: "http://127.0.0.1:11434", available: true }),
+    ],
+    assignments: { indexer: "ollama", knowledge: "ollama", facts: "" },
+  },
+  studio: {
+    backends: [embeddingBackend({ id: "hash", label: "Hash", runtime: "hash", model: "hash-bow-256", dimensions: 256, base_url: "", available: true })],
+    assignments: { indexer: "hash", knowledge: "hash", facts: "hash" },
+  },
+};
+const embeddingStateOf = (source) => {
+  const entry = machineEmbeddingBackends[source ?? ""];
+  if (!entry) return null;
+  const consumers = ["indexer", "knowledge", "facts"];
+  return {
+    backends: entry.backends.map((b) => ({
+      ...b,
+      used_by: consumers.filter((c) => entry.assignments[c] === b.id),
+    })),
+    assignments: consumers.map((c) => {
+      const backendId = entry.assignments[c] ?? "";
+      const target = entry.backends.find((b) => b.id === backendId);
+      return {
+        consumer: c,
+        backend: backendId,
+        resolvable: Boolean(target && target.available),
+        index_status: {
+          indexed_models: target ? [target.model] : [],
+          total: target ? 4 : 0,
+          up_to_date: target ? 4 : 0,
+          stale: 0,
+          reembedding: false,
+        },
+      };
+    }),
+  };
+};
+async function embeddingBackendsAnswer(request, path, source) {
+  const entry = machineEmbeddingBackends[source ?? ""];
+  if (request.method === "GET" && path === "/api/embeddings/backends") {
+    return entry ? { status: 200, data: embeddingStateOf(source) } : { status: 502, data: { error: "node not paired" } };
+  }
+  if (request.method !== "POST" || !path.startsWith("/api/embeddings/")) return null;
+  const body = JSON.parse(request.postData ?? "null");
+  if (path === "/api/embeddings/backends/test") {
+    await pause(60);
+    const rt = body.draft?.runtime || "hash";
+    const dims = rt === "hash" ? 256 : rt === "candle" ? 768 : Number(body.draft?.dimensions) || 768;
+    return { status: 200, data: { verdict: "ok", message: `Embedded test vector (${dims}d)`, elapsed_ms: 42, dimensions: dims } };
+  }
+  if (path === "/api/embeddings/reembed") {
+    mutations.push({ path, body, ...(source ? { source } : {}) });
+    await pause(60);
+    const consumer = body?.consumer || "";
+    const backendId = entry.assignments[consumer] || "";
+    const target = entry.backends.find((b) => b.id === backendId);
+    return {
+      status: 200,
+      data: {
+        consumer,
+        model: target?.model || "",
+        targets: 1,
+        embedded: 4,
+        skipped: 0,
+        failed: 0,
+        message: `Re-embedded 4 items for ${consumer} with ${target?.model || "unknown"}.`,
+      },
+    };
+  }
+  mutations.push({ path, body, ...(source ? { source } : {}) });
+  await pause(80);
+  if (path === "/api/embeddings/settings") {
+    entry.assignments = { ...(body.assignments ?? {}) };
+    return { status: 200, data: embeddingStateOf(source) };
+  }
+  if (path === "/api/embeddings/backends/save") {
+    const fixed = body.runtime === "candle"
+      ? { model: "jinaai/jina-embeddings-v2-base-code", dimensions: 768 }
+      : body.runtime === "hash"
+        ? { model: "hash-bow-256", dimensions: 256 }
+        : null;
+    const saved = embeddingBackend({
+      ...body,
+      model: fixed ? fixed.model : body.model,
+      dimensions: fixed ? fixed.dimensions : Number(body.dimensions) || 0,
+      available: body.runtime !== "candle",
+      updated_at: now,
+    });
+    const idx = entry.backends.findIndex((b) => b.id === body.id);
+    if (idx >= 0) entry.backends[idx] = { ...entry.backends[idx], ...saved };
+    else entry.backends.push(saved);
+    return { status: 200, data: embeddingStateOf(source) };
+  }
+  if (path === "/api/embeddings/backends/delete") {
+    const usedBy = Object.entries(entry.assignments).filter(([, v]) => v === body.id).map(([k]) => k);
+    if (usedBy.length > 0) return { status: 409, data: { error: `${body.id} is still assigned to ${usedBy.join(", ")}` } };
+    const idx = entry.backends.findIndex((b) => b.id === body.id);
+    if (idx < 0) return { status: 404, data: { error: `no embedding backend named ${body.id}` } };
+    entry.backends.splice(idx, 1);
+    return { status: 200, data: embeddingStateOf(source) };
+  }
+  return null;
+}
+
 // ---- the fixture machines' installed software ----------------------------------------------
 const softwareState = {
   categories: [
@@ -344,9 +458,11 @@ async function intercept({ requestId, request }) {
   let status = 200;
   const secretsReply = await secretsAnswer(request, path, source);
   const llmReply = secretsReply ? null : await llmBackendsAnswer(request, path, source);
-  const softwareReply = secretsReply || llmReply ? null : await softwareAnswer(request, path, source);
+  const embeddingReply = secretsReply || llmReply ? null : await embeddingBackendsAnswer(request, path, source);
+  const softwareReply = secretsReply || llmReply || embeddingReply ? null : await softwareAnswer(request, path, source);
   if (secretsReply) { status = secretsReply.status; data = secretsReply.data; }
   else if (llmReply) { status = llmReply.status; data = llmReply.data; }
+  else if (embeddingReply) { status = embeddingReply.status; data = embeddingReply.data; }
   else if (softwareReply) { status = softwareReply.status; data = softwareReply.data; }
   else if (request.method === "GET" && path === "/api/fleet/nodes") data = fleet;
   else if (request.method === "GET" && path === "/api/triggers") {
@@ -495,7 +611,7 @@ try {
     const old = await evaluate(`(() => {const a=${q('[data-slot="settings-old-ui"]')};return {tag:a.tagName,href:a.href,text:a.textContent.trim()};})()`);
     assert.deepEqual([old.tag, old.text], ["A", "Old UI settings"]);
     assert.equal(new URL(old.href).pathname, "/extended/settings", "the old settings stay one click away");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Agents", null, "/settings/agents"], ["Secrets", null, "/settings/secrets"], ["LLM backends", null, "/settings/llm-backends"], ["Installed software", null, "/settings/software"], ["Preferences", null, "/settings/preferences"], ["Home desktop", null, "/settings/home"], ["Control panel", null, "/settings/control-panel"]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Agents", null, "/settings/agents"], ["Users", null, "/settings/users"], ["Secrets", null, "/settings/secrets"], ["LLM backends", null, "/settings/llm-backends"], ["Embedding backends", null, "/settings/embedding-backends"], ["Installed software", null, "/settings/software"], ["Preferences", null, "/settings/preferences"], ["Home desktop", null, "/settings/home"], ["Control panel", null, "/settings/control-panel"]]);
     assert.deepEqual(await rowNames(), ["deploy-hook", "rewards-watch", "task-events"]);
     assert.equal((await text('[data-slot="triggers-count"]')).trim(), "3 triggers · 1 running");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-status"]'),badge=>[badge.dataset.status,badge.textContent])`), [["listening", "Listening"], ["running", "Running"], ["disabled", "Disabled"]]);
@@ -1374,6 +1490,45 @@ try {
     await click('[data-slot="confirm-dialog-confirm"]');
     await until(() => evaluate(`location.pathname==='/settings/llm-backends' && location.search===''`), "returns to list after delete");
     assert.deepEqual(lastMutation(), { path: "/api/llm/backends/delete", body: { id: "primary-chain" } });
+  });
+
+  // ---- Embedding backends -----------------------------------------------------------------
+  await check("Embedding backends lists runtimes, updates consumer assignments, tests and creates a backend, and deletes it", async () => {
+    await navigate("/settings/embedding-backends", '[data-slot="embedding-backend-row"][data-backend="ollama"]');
+    assert.equal(await evaluate("document.title"), "Embedding backends — Settings — ADI");
+    assert.equal((await text('[data-slot="embedding-backends-count"]')).trim(), "2 backends · 1 unavailable");
+    assert.equal(await text('[data-slot="embedding-assignment-row"][data-consumer="facts"] [data-slot="embedding-assignment-status"]'), "Unassigned");
+    await screenshot("embedding-backends-list");
+
+    // Assign facts -> ollama.
+    await pickSelect('select[name="consumer_facts"]', "ollama");
+    await until(
+      async () => (await text('[data-slot="embedding-assignment-row"][data-consumer="facts"] [data-slot="embedding-assignment-status"]')) === "Resolves",
+      "facts assignment resolves after save",
+    );
+    assert.deepEqual(lastMutation(), { path: "/api/embeddings/settings", body: { assignments: { indexer: "ollama", knowledge: "ollama", facts: "ollama" } } });
+
+    // Trigger re-embed on facts.
+    await click('[data-slot="embedding-consumer-reembed"][data-consumer="facts"]');
+    await until(() => evaluate(`!!${q('[data-slot="embedding-reembed-result"][data-consumer="facts"]')}`), "facts re-embed result appears");
+    assert.deepEqual(lastMutation(), { path: "/api/embeddings/reembed", body: { consumer: "facts" } });
+
+    // Create a new hash backend, test it live, and save it.
+    await click('[data-slot="embedding-backend-new"]');
+    await until(() => evaluate(`!!${q('[data-slot="embedding-runtime-picker"]')}`), "new embedding backend form opens");
+    await click('[data-slot="embedding-runtime-option"][data-runtime="hash"]');
+    await until(() => evaluate(`!!${q('[data-slot="embedding-fixed-model-note"]')}`), "hash fixed model note appears");
+    await click('[data-slot="embedding-backend-test"]');
+    await until(() => evaluate(`!!${q('[data-slot="embedding-backend-test-result"][data-verdict="ok"]')}`), "embedding backend test succeeds");
+    await click('[data-slot="embedding-backend-save"]');
+    await until(() => evaluate(`location.pathname==='/settings/embedding-backends' && location.search==='?backend=hash'`), "navigates to created embedding backend");
+
+    // Delete the newly created unassigned backend.
+    await click('[data-slot="embedding-backend-delete"]');
+    await until(() => evaluate(`!!${q('dialog[open]')}`), "delete confirmation opens");
+    await click('[data-slot="confirm-dialog-confirm"]');
+    await until(() => evaluate(`location.pathname==='/settings/embedding-backends' && location.search===''`), "returns to embedding backends list after delete");
+    assert.deepEqual(lastMutation(), { path: "/api/embeddings/backends/delete", body: { id: "hash" } });
   });
 
   // ---- Installed software -----------------------------------------------------------------

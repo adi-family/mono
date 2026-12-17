@@ -6650,6 +6650,29 @@ pub struct EmbeddingBackendsDto {
 /// One consumer's assignment, as the page shows it — what `adi_embeddings::resolve` would answer
 /// right now, without actually building the embedder to find out (a `candle` build is a model
 /// load; this page must not pay that cost just to be looked at).
+/// On-disk index status for one consumer, computed cheaply without loading an embedding model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumerIndexStatusDto {
+    /// Model name(s) currently stored on vectors (sorted by frequency descending).
+    #[serde(default)]
+    pub indexed_models: Vec<String>,
+    /// Total items (notes, facts, or indexed repositories).
+    #[serde(default)]
+    pub total: usize,
+    /// Items already embedded with the consumer's currently assigned model.
+    #[serde(default)]
+    pub up_to_date: usize,
+    /// Items missing a vector or embedded with a different model than the assigned one.
+    #[serde(default)]
+    pub stale: usize,
+    /// Last indexed timestamp when recorded on disk (e.g. code indexer's `last_indexed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_indexed: Option<String>,
+    /// True while a re-embed / re-index for this consumer is currently running in this server.
+    #[serde(default)]
+    pub reembedding: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumerAssignmentDto {
     pub consumer: String,
@@ -6661,6 +6684,9 @@ pub struct ConsumerAssignmentDto {
     /// a build without the `candle` feature — the three ways this consumer would fail to resolve.
     #[serde(default)]
     pub resolvable: bool,
+    /// Current on-disk index status for this consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_status: Option<ConsumerIndexStatusDto>,
 }
 
 /// `POST /api/embeddings/backends/save` — create or update one backend, keyed by `id`. Every field
@@ -6710,6 +6736,27 @@ pub struct TestEmbeddingBackend {
     pub id: String,
     #[serde(default)]
     pub draft: Option<SaveEmbeddingBackend>,
+}
+
+/// `POST /api/embeddings/reembed` — re-embed every base/project owned by one consumer
+/// (`indexer`, `knowledge`, `facts`) with its currently assigned backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReembedConsumerRequest {
+    pub consumer: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of `POST /api/embeddings/reembed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReembedConsumerDto {
+    pub consumer: String,
+    pub model: String,
+    pub targets: usize,
+    pub embedded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub message: String,
 }
 
 // ------------------------------------------------------------- llm gateway

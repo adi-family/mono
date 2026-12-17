@@ -201,6 +201,21 @@ impl Db {
         Ok(())
     }
 
+    /// Cheap SQL summary of stored vectors: total fact nodes and `(model, count)` pairs.
+    pub(crate) fn vector_summary(&self) -> Result<(usize, Vec<(String, usize)>)> {
+        let conn = self.conn()?;
+        let total: i64 = conn.query_row("select count(*) from nodes", [], |r| r.get(0))?;
+        let mut stmt = conn.prepare("select model, count(*) from vectors group by model")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let model: String = r.get(0)?;
+                let count: i64 = r.get(1)?;
+                Ok((model, usize::try_from(count).unwrap_or(0)))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((usize::try_from(total).unwrap_or(0), rows))
+    }
+
     // ------------------------------------------------------------ transactions
 
     /// Stage a batch of facts under a fresh transaction: the note they came from when there was

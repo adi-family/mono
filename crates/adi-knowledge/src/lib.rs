@@ -215,6 +215,11 @@ impl KnowledgeStore {
         self
     }
 
+    /// Drop any lazily cached embedder so subsequent calls pick up updated `embeddings/settings.toml`.
+    pub fn reload_embedder(&self) {
+        self.embedder.reset();
+    }
+
     /// The same store seen by `reader`.
     #[must_use]
     pub fn as_reader(mut self, reader: Reader) -> Self {
@@ -468,6 +473,54 @@ impl KnowledgeStore {
             stale,
             model,
         })
+    }
+
+    /// Cheap on-disk summary across every visible base: how many notes exist, how many match
+    /// `expected_model`, how many are stale/unembedded, and which model names are currently
+    /// stored on vectors (sorted by frequency descending). Never loads an embedder.
+    ///
+    /// # Errors
+    /// Backend read errors while listing bases or notes.
+    pub fn embedding_summary(
+        &self,
+        expected_model: Option<&str>,
+    ) -> Result<(usize, usize, usize, Vec<String>)> {
+        let mut total = 0usize;
+        let mut up_to_date = 0usize;
+        let mut model_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for base in self.list_bases(None)? {
+            let Ok(backend) = self.open_backend(&base) else {
+                continue;
+            };
+            let Ok(notes) = backend.list(&Query::default()) else {
+                continue;
+            };
+            total += notes.len();
+            for note in &notes {
+                if let Some(m) = note.embedding.model.as_deref()
+                    && !m.is_empty()
+                {
+                    *model_counts.entry(m.to_string()).or_default() += 1;
+                }
+                if let Some(expected) = expected_model {
+                    if !note.is_stale(expected) {
+                        up_to_date += 1;
+                    }
+                } else if note.is_embedded() {
+                    up_to_date += 1;
+                }
+            }
+        }
+        let mut models: Vec<(String, usize)> = model_counts.into_iter().collect();
+        models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let stale = total.saturating_sub(up_to_date);
+        Ok((
+            total,
+            up_to_date,
+            stale,
+            models.into_iter().map(|(m, _)| m).collect(),
+        ))
     }
 
     // ---------------------------------------------------------------- notes
