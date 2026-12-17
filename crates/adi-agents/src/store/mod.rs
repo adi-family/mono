@@ -437,6 +437,30 @@ impl SessionStore {
             .unwrap_or_default()
     }
 
+    /// Sessions that could possibly be alive right now, loaded in a single query with their
+    /// `runner_state` already populated.
+    ///
+    /// Detached runs whose reaper already cleared `pid` (and that are no longer `launching`) are
+    /// skipped in SQL, avoiding per-agent `list` loops and per-session `runner_state` lookups.
+    #[must_use]
+    pub fn list_potentially_live(&self) -> Vec<SessionRecord> {
+        let Ok(conn) = self.conn() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare_cached(&format!(
+            "SELECT {RECORD_COLUMNS} FROM sessions
+             WHERE launching = 1
+                OR backend LIKE 'pty%'
+                OR (runner IS NOT NULL AND runner != 'detached')
+                OR json_extract(runner_state, '$.pid') IS NOT NULL"
+        )) else {
+            return Vec::new();
+        };
+        stmt.query_map([], record::from_row)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
     /// Hide (or unhide) a session: a flag on its row, so the choice outlives the tab that made it.
     /// Nothing else changes — it keeps running, keeps its log, and is still listed by everything
     /// that asks for the full history.
@@ -1209,6 +1233,21 @@ impl SessionStore {
             return std::collections::HashSet::new();
         };
         stmt.query_map([agent], |row| row.get::<_, String>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Every agent that currently has at least one queued message — one query for the whole fleet
+    /// listing (`GET /api/agents`) instead of one `sessions_with_queue` query per agent.
+    #[must_use]
+    pub fn agents_with_queue(&self) -> std::collections::HashSet<String> {
+        let Ok(conn) = self.conn() else {
+            return std::collections::HashSet::new();
+        };
+        let Ok(mut stmt) = conn.prepare_cached("SELECT DISTINCT agent FROM queue") else {
+            return std::collections::HashSet::new();
+        };
+        stmt.query_map([], |row| row.get::<_, String>(0))
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
     }

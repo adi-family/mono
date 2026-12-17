@@ -79,7 +79,9 @@ test("catalog, chat, image, and voice entry points share the configured API", as
     calls,
     [
       expectedBase === "/api" ? "/graphql" : "/agents",
-      expectedBase === "/api" ? "/node/laptop-b/api/graphql" : "/node/laptop-b/api/agents",
+      ...(expectedBase === "/api"
+        ? ["/node/laptop-b/api/health", "/node/laptop-b/api/graphql"]
+        : ["/node/laptop-b/api/agents"]),
       "/fleet/nodes",
       "/dashboards",
       "/fleet/dashboards",

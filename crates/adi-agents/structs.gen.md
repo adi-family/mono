@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-185 structs · 54 enums · 5 type aliases across 70 files.
+186 structs · 54 enums · 5 type aliases across 70 files.
 
 ## Index
 
@@ -38,7 +38,7 @@
 - [`src/goals.rs`](#srcgoalsrs) — `Nudged`
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
-- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Agents`, `Pending`, `TaskSessionSummary`, `SimBlock`, `SimResult`, `SimTurn`
+- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `SimBlock`, `SimResult`, `SimTurn`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
 - [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `LlmBackends`
 - [`src/llm/chain.rs`](#srcllmchainrs) — `AgentBackendEntry`, `StartAt`, `ResolvedBackend`, `ResolvedChain`, `PinnedChain`
@@ -2062,9 +2062,20 @@ pub struct Agents {
 }
 ```
 
-### struct `Pending`
+### struct `AgentsStatusSnapshot`
 
-Everything that might bring a stopped run back to life on its own, for every run of one agent at once — what `Agents::note_finished` gates a run's ending on, and what `RunLifecycle` reads to tell "waiting" from "finished". Built once per listing rather than asked per run: nothing is pending in the overwhelming majority of conversations, and asking per row made that the *empty* answer the expensive one (the same reasoning `sessions_with_queue` and the webapp's own `Waiting`/`Awaiting` pay this cost for).
+Everything that might bring a stopped run back to life on its own, for every run of one agent at once — what `Agents::note_finished` gates a run's ending on, and what `RunLifecycle` reads to tell "waiting" from "finished". Built once per listing rather than asked per run: nothing is pending in the overwhelming majority of conversations, and asking per row made that the *empty* answer the expensive one (the same reasoning `sessions_with_queue` and the webapp's own `Waiting`/`Awaiting` pay this cost for). Batched liveness and pending-wake snapshot across all agents (used by `GET /api/agents`).
+
+```rust
+#[derive(Debug, Clone, Default)]
+pub struct AgentsStatusSnapshot {
+    pub load: RunLoad,
+    pub running_agents: std::collections::HashSet<String>,
+    pub pending_wake_agents: std::collections::HashSet<String>,
+}
+```
+
+### struct `Pending`
 
 ```rust
 struct Pending {

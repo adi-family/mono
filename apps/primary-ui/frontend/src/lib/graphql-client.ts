@@ -7,6 +7,13 @@ import {
 
 import type { TypedDocumentString } from "../graphql/generated/graphql";
 import { appApiBase } from "./app-api";
+import {
+  getCachedNodeVersion,
+  isCachedNodeAtLeast,
+  NODE_VERSION_TTL_MS,
+  nodeSupportsMinVersion,
+  resetNodeVersionCache,
+} from "./node-version";
 
 export interface GraphqlErrorDetail {
   message: string;
@@ -37,7 +44,10 @@ export function graphqlEndpoint(source?: string): string {
   return `${appApiBase(source)}/graphql`;
 }
 
-const REMOTE_UNAVAILABLE_TTL_MS = 60_000;
+/** First ADI release that exposes `/api/graphql`. Older paired nodes use REST directly. */
+export const GRAPHQL_MIN_VERSION = "1.59.0";
+
+const REMOTE_UNAVAILABLE_TTL_MS = NODE_VERSION_TTL_MS;
 const remoteGraphqlUnavailableUntil = new Map<string, number>();
 
 /**
@@ -50,9 +60,10 @@ export function isRemoteGraphqlUnavailable(source: string | undefined, cause: un
   return cause.status === 502 && cause.message.includes("/api/graphql");
 }
 
-/** Clear cached remote GraphQL availability (primarily for tests). */
+/** Clear cached remote GraphQL availability and node version probes (primarily for tests). */
 export function resetRemoteGraphqlCache(): void {
   remoteGraphqlUnavailableUntil.clear();
+  resetNodeVersionCache();
 }
 
 /** Remember that a paired remote node does not expose `/api/graphql` for the TTL window. */
@@ -63,6 +74,7 @@ export function markRemoteGraphqlUnavailable(source: string): void {
 /** Whether a paired remote node is currently cached as lacking `/api/graphql`. */
 export function isCachedRemoteGraphqlUnavailable(source: string | undefined): boolean {
   if (source === undefined) return false;
+  if (isCachedNodeAtLeast(source, GRAPHQL_MIN_VERSION) === false) return true;
   const until = remoteGraphqlUnavailableUntil.get(source);
   if (until === undefined) return false;
   if (Date.now() < until) return true;
@@ -80,12 +92,16 @@ export async function graphqlRequest<TResult, TVariables>(
   signal?: AbortSignal,
 ): Promise<TResult> {
   if (source !== undefined) {
-    const until = remoteGraphqlUnavailableUntil.get(source);
-    if (until !== undefined) {
-      if (Date.now() < until) {
-        throw new GraphqlApiError(`${source} has no /api/graphql endpoint`, 502);
-      }
-      remoteGraphqlUnavailableUntil.delete(source);
+    if (isCachedRemoteGraphqlUnavailable(source)) {
+      throw new GraphqlApiError(`${source} has no /api/graphql endpoint`, 502);
+    }
+    if (!(await nodeSupportsMinVersion(source, GRAPHQL_MIN_VERSION))) {
+      markRemoteGraphqlUnavailable(source);
+      const version = getCachedNodeVersion(source);
+      throw new GraphqlApiError(
+        `${source}${version ? ` (v${version})` : ""} requires ADI >= v${GRAPHQL_MIN_VERSION} for /api/graphql`,
+        502,
+      );
     }
   }
 

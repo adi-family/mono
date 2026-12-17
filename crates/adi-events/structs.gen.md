@@ -4,14 +4,81 @@
 
 > The adi platform's reliable event log: publishers `emit(name, payload)` a named event (e.g. `adi.tasks.created`) as one row in an append-only SQLite log under ~/.adi/mono/events/log.db, under a monotonic seq. A consumer picks a stable subscriber name and `catch_up`/`ack`s its own cursor, so it replays exactly what it missed after downtime, at-least-once. The `outbox` module is the other half: a producer with its own database writes an event in the same transaction as the state change it describes, then relays it into the log. Event names are dotted topics matched with segment-aware glob patterns (`*` = one segment, `**` = the tail).
 
-12 structs · 2 enums · 1 type alias across 4 files.
+15 structs · 2 enums · 1 type alias across 5 files.
 
 ## Index
 
+- [`src/access_log.rs`](#srcaccess_logrs) — `AccessEntry`, `HttpRecord`, `AccessLog`
 - [`src/catalog.rs`](#srccatalogrs) — `EventType`
 - [`src/diagnostics.rs`](#srcdiagnosticsrs) — `Level`, `Diagnostic`, `Record`, `Query`, `DiagnosticLayer`, `Fields`
 - [`src/lib.rs`](#srclibrs) — `Result`, `Error`, `EventRecord`, `LoggedEvent`, `Lag`, `Events`
 - [`src/supervise.rs`](#srcsupervisers) — `Incident`, `Caught`
+
+---
+
+## `src/access_log.rs`
+
+### struct `AccessEntry`
+
+One structured access-log record, formatted for direct ingestion by `VictoriaLogs`.
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccessEntry {
+    #[serde(rename = "_time")]
+    pub time: String,
+    #[serde(rename = "_msg")]
+    pub msg: String,
+    pub kind: String,
+    pub source: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    pub status: i32,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+```
+
+### struct `HttpRecord`
+
+Parameters for building an HTTP or API `AccessEntry`.
+
+```rust
+#[derive(Debug, Clone)]
+pub struct HttpRecord<'a> {
+    pub kind: &'a str,
+    pub source: &'a str,
+    pub host: Option<&'a str>,
+    pub method: &'a str,
+    pub target: &'a str,
+    pub upstream: Option<&'a str>,
+    pub status: i32,
+    pub duration_ms: u64,
+    pub actor: Option<&'a str>,
+    pub meta: Option<Value>,
+}
+```
+
+### struct `AccessLog`
+
+Handle to the local JSONL access-log directory.
+
+```rust
+#[derive(Debug, Clone)]
+pub struct AccessLog {
+    dir: PathBuf,
+}
+```
 
 ---
 

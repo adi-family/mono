@@ -383,6 +383,14 @@ fn with_spawn_tool(bin_tools: &[String], can_spawn: &[String]) -> Vec<String> {
 /// pending in the overwhelming majority of conversations, and asking per row made that the *empty*
 /// answer the expensive one (the same reasoning `sessions_with_queue` and the webapp's own
 /// `Waiting`/`Awaiting` pay this cost for).
+/// Batched liveness and pending-wake snapshot across all agents (used by `GET /api/agents`).
+#[derive(Debug, Clone, Default)]
+pub struct AgentsStatusSnapshot {
+    pub load: RunLoad,
+    pub running_agents: std::collections::HashSet<String>,
+    pub pending_wake_agents: std::collections::HashSet<String>,
+}
+
 struct Pending {
     /// Conversations with a pending [`awaits::Await`] — a background job is one, since
     /// [`crate::backends::jobs`] registers its wake the same way.
@@ -1367,7 +1375,7 @@ impl Agents {
     fn session_is_alive(store: &SessionStore, record: &SessionRecord) -> bool {
         Self::still_launching(record)
             || runner_of(record)
-                .is_some_and(|runner| runner.is_alive(&store.session(&record.agent, &record.id)))
+                .is_some_and(|runner| runner.is_alive(&store.session_as_listed(record)))
     }
 
     /// Whether `record` is marked [`launching`](store::SessionRecord::launching) and is still
@@ -1404,17 +1412,7 @@ impl Agents {
     #[must_use]
     pub fn run_load(&self) -> RunLoad {
         let store = self.sessions();
-        let mut by_agent: BTreeMap<String, usize> = BTreeMap::new();
-        for agent in store.agents() {
-            let live = store
-                .list(&agent)
-                .iter()
-                .filter(|record| Self::session_is_alive(&store, record))
-                .count();
-            if live > 0 {
-                by_agent.insert(agent, live);
-            }
-        }
+        let by_agent = Self::live_counts_by_agent(&store);
         if by_agent.is_empty() {
             return RunLoad::default();
         }
@@ -1425,6 +1423,89 @@ impl Agents {
                 .into_iter()
                 .map(|a| (a.name, a.manifest.project.clone())),
         )
+    }
+
+    fn live_counts_by_agent(store: &SessionStore) -> BTreeMap<String, usize> {
+        let mut by_agent: BTreeMap<String, usize> = BTreeMap::new();
+        for record in store.list_potentially_live() {
+            if Self::session_is_alive(store, &record) {
+                *by_agent.entry(record.agent).or_insert(0) += 1;
+            } else {
+                Self::clear_stale_pid(store, &record);
+            }
+        }
+        by_agent
+    }
+
+    /// Atomically clear a dead detached child's `pid`/`started` from `runner_state` so historical
+    /// or crashed sessions do not stay in `list_potentially_live()` forever.
+    ///
+    /// Uses `compare_and_set_runner_state` against the exact value read when `session_is_alive`
+    /// returned `false`, so a concurrent new turn that already wrote a fresh PID is never touched.
+    fn clear_stale_pid(store: &SessionStore, record: &SessionRecord) {
+        if record.launching {
+            return;
+        }
+        if record
+            .runner
+            .as_ref()
+            .is_some_and(|r| r.as_str() != "detached")
+        {
+            return;
+        }
+        let Some(observed) = record.runner_state.as_ref() else {
+            return;
+        };
+        let Some(obj) = observed.as_object() else {
+            return;
+        };
+        if obj.get("pid").is_none_or(serde_json::Value::is_null) {
+            return;
+        }
+        let mut updated = obj.clone();
+        updated.remove("pid");
+        updated.remove("started");
+        let _ = store.compare_and_set_runner_state(
+            &record.agent,
+            &record.id,
+            observed,
+            serde_json::Value::Object(updated),
+        );
+    }
+
+    /// Batched liveness and pending-wake snapshot for `GET /api/agents` and `agentsState`.
+    ///
+    /// Replaces per-agent `is_running` + `has_pending_wake` loops (which previously did N×
+    /// session scans, N× await directory scans, N× question scans, and N× queue queries) with a
+    /// handful of whole-store queries and O(1) lookups per agent.
+    #[must_use]
+    pub fn status_snapshot(&self, all: &[StoredAgent]) -> AgentsStatusSnapshot {
+        let store = self.sessions();
+        let by_agent = Self::live_counts_by_agent(&store);
+        let running_agents: std::collections::HashSet<String> = by_agent.keys().cloned().collect();
+        let load = if by_agent.is_empty() {
+            RunLoad::default()
+        } else {
+            RunLoad::new(
+                &by_agent,
+                all.iter()
+                    .map(|a| (a.name.clone(), a.manifest.project.clone())),
+            )
+        };
+
+        let mut pending_wake_agents = store.agents_with_queue();
+        for await_entry in awaits::Awaits::with_config(self.config.clone()).list() {
+            pending_wake_agents.insert(await_entry.agent);
+        }
+        for ask in store.all_pending_questions() {
+            pending_wake_agents.insert(ask.agent);
+        }
+
+        AgentsStatusSnapshot {
+            load,
+            running_agents,
+            pending_wake_agents,
+        }
     }
 
     #[must_use]

@@ -142,21 +142,23 @@ pub fn agents(store: &Agents) -> Response {
 /// the meta-handler, which reuses it to find the well-known `adi-agent` and reads back the schema.
 pub(crate) fn agents_state(store: &Agents) -> Result<AgentsState, AgentStoreError> {
     let sessions = adi_agents::running_sessions();
+    // Read once and reused per row for `spawned_by` — the reverse of everyone's `can_spawn` — and
+    // for `status_snapshot`, so a page of N agents costs one directory read and one batched
+    // session/await/queue/question snapshot instead of N× per-agent scans.
+    let all = store.list()?;
+    let snapshot = store.status_snapshot(&all);
     // Both caps and the load behind them, taken once: every row's "would this be refused?" and the
     // per-project rows below are answered from this one snapshot.
     let caps = RunCaps {
         limits: store.limits(),
-        load: store.run_load(),
+        load: snapshot.load.clone(),
     };
     let project_run_limits = caps.rows();
-    // Read once and reused per row for `spawned_by` — the reverse of everyone's `can_spawn` — so a
-    // page of N agents costs one directory read, not N of them (see `Agents::spawned_by`'s own doc).
-    let all = store.list()?;
     Ok(AgentsState {
         agents: all
             .iter()
             .cloned()
-            .map(|a| agent_dto(store, a, &sessions, &caps, &all))
+            .map(|a| agent_dto(a, &sessions, &caps, &snapshot, &all))
             .collect(),
         form: agent_form_spec(),
         max_concurrent_runs: caps.limits.max_concurrent_runs,
@@ -2771,10 +2773,10 @@ fn run_dir(store: &Agents, agent: &StoredAgent, run_id: &str) -> String {
 
 /// Flatten a stored agent into its wire [`AgentDto`], computing adapter and live run state.
 fn agent_dto(
-    store: &Agents,
     agent: StoredAgent,
     sessions: &std::collections::BTreeSet<String>,
     caps: &RunCaps,
+    snapshot: &adi_agents::AgentsStatusSnapshot,
     all: &[StoredAgent],
 ) -> AgentDto {
     let executor = agent.manifest.executor().to_string();
@@ -2782,14 +2784,14 @@ fn agent_dto(
     let running = if executor == "pty" {
         sessions.contains(&adi_agents::session_name(&agent.name))
     } else {
-        store.is_running(&agent)
+        snapshot.running_agents.contains(&agent.name)
     };
     // The richer lifecycle behind `running` (ADI-MONO-101). A pty session has no awaits, queue or
     // questions of its own — those are served only to a headless engine — so its state is exactly
     // what `running` says.
     let state = if running {
         RunState::Running
-    } else if executor != "pty" && store.has_pending_wake(&agent.name) {
+    } else if executor != "pty" && snapshot.pending_wake_agents.contains(&agent.name) {
         RunState::Waiting
     } else {
         RunState::Finished

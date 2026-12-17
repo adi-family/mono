@@ -4,10 +4,12 @@ import { useQueryClient, type QueryKey } from "@tanstack/react-query";
 import type { TypedDocumentString } from "../graphql/generated/graphql";
 import { IS_PRIMARY_APP } from "./app-api";
 import {
+  GRAPHQL_MIN_VERSION,
   graphqlEndpoint,
   isCachedRemoteGraphqlUnavailable,
   markRemoteGraphqlUnavailable,
 } from "./graphql-client";
+import { isCachedNodeAtLeast, nodeSupportsMinVersion } from "./node-version";
 
 export interface LiveWatch {
   method: string;
@@ -248,9 +250,14 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
   const { enabled = true, source, document, variables, queryKey, transform } = options;
   const cache = useQueryClient();
   const connected = useLiveConnected();
-  const [remoteUnsupported, setRemoteUnsupported] = useState(() =>
-    isCachedRemoteGraphqlUnavailable(source),
-  );
+  const [remoteState, setRemoteState] = useState<"supported" | "unsupported" | "checking">(() => {
+    if (source === undefined) return "supported";
+    if (isCachedRemoteGraphqlUnavailable(source)) return "unsupported";
+    const cached = isCachedNodeAtLeast(source, GRAPHQL_MIN_VERSION);
+    if (cached === true) return "supported";
+    if (cached === false) return "unsupported";
+    return "checking";
+  });
 
   const transformRef = useRef(transform);
   transformRef.current = transform;
@@ -258,7 +265,38 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
   queryKeyRef.current = queryKey;
 
   useEffect(() => {
-    setRemoteUnsupported(isCachedRemoteGraphqlUnavailable(source));
+    if (source === undefined) {
+      setRemoteState("supported");
+      return;
+    }
+    if (isCachedRemoteGraphqlUnavailable(source)) {
+      setRemoteState("unsupported");
+      return;
+    }
+    const cached = isCachedNodeAtLeast(source, GRAPHQL_MIN_VERSION);
+    if (cached === true) {
+      setRemoteState("supported");
+      return;
+    }
+    if (cached === false) {
+      markRemoteGraphqlUnavailable(source);
+      setRemoteState("unsupported");
+      return;
+    }
+    setRemoteState("checking");
+    let cancelled = false;
+    void nodeSupportsMinVersion(source, GRAPHQL_MIN_VERSION).then((supported) => {
+      if (cancelled) return;
+      if (!supported) {
+        markRemoteGraphqlUnavailable(source);
+        setRemoteState("unsupported");
+      } else {
+        setRemoteState("supported");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [source]);
 
   const body = useMemo(() => {
@@ -267,7 +305,7 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
   }, [document, variables]);
 
   const active =
-    enabled && IS_PRIMARY_APP && typeof WebSocket !== "undefined" && !remoteUnsupported;
+    enabled && IS_PRIMARY_APP && typeof WebSocket !== "undefined" && remoteState === "supported";
 
   useEffect(() => {
     if (!active) return;
@@ -291,7 +329,7 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
             (frame.data as { error: string }).error.includes("/api/graphql")))
       ) {
         markRemoteGraphqlUnavailable(source);
-        setRemoteUnsupported(true);
+        setRemoteState("unsupported");
       }
     });
   }, [active, body, cache, source]);

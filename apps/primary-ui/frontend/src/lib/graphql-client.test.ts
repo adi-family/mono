@@ -239,9 +239,16 @@ test("typed Knowledge, Agents, Conversation, and SendMessage documents execute c
 });
 
 test("treats viewer.rs 502 missing /api/graphql as remote unavailable and avoids repeat calls", async () => {
-  let fetches = 0;
-  globalThis.fetch = (async () => {
-    fetches += 1;
+  let graphqlFetches = 0;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith("/health")) {
+      return new Response(
+        JSON.stringify({ ok: true, service: "adi-app", version: "0.1.0", uptime_secs: 10 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    graphqlFetches += 1;
     return new Response(
       JSON.stringify({
         ok: false,
@@ -266,5 +273,56 @@ test("treats viewer.rs 502 missing /api/graphql as remote unavailable and avoids
     () => graphqlRequest("hetzner-adi", HealthDocument),
     (err: unknown) => isRemoteGraphqlUnavailable("hetzner-adi", err),
   );
-  assert.equal(fetches, 1);
+  assert.equal(graphqlFetches, 1);
+});
+
+test("skips POST /api/graphql entirely when remote node version is below GRAPHQL_MIN_VERSION", async () => {
+  const seenUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url.endsWith("/node/hetzner-nosh/api/health")) {
+      return new Response(
+        JSON.stringify({ ok: true, service: "adi-app", version: "2026.39.0", uptime_secs: 40976 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/node/new-box/api/health")) {
+      return new Response(
+        JSON.stringify({ ok: true, service: "adi-app", version: "1.59.0", uptime_secs: 12 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/node/new-box/api/graphql")) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            health: { ok: true, service: "adi-app", version: "1.59.0", uptimeSecs: 12 },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  // Legacy node: only /health is probed, /graphql is never called.
+  await assert.rejects(
+    () => graphqlRequest("hetzner-nosh", HealthDocument),
+    (err: unknown) => isRemoteGraphqlUnavailable("hetzner-nosh", err),
+  );
+  await assert.rejects(
+    () => graphqlRequest("hetzner-nosh", HealthDocument),
+    (err: unknown) => isRemoteGraphqlUnavailable("hetzner-nosh", err),
+  );
+  assert.deepEqual(seenUrls, [`${APP_API_BASE}/node/hetzner-nosh/api/health`]);
+
+  // Node on 1.59.0+: /health passes and /graphql proceeds normally.
+  const data = await graphqlRequest("new-box", HealthDocument);
+  assert.equal(data.health.version, "1.59.0");
+  assert.deepEqual(seenUrls, [
+    `${APP_API_BASE}/node/hetzner-nosh/api/health`,
+    `${APP_API_BASE}/node/new-box/api/health`,
+    `${APP_API_BASE}/node/new-box/api/graphql`,
+  ]);
 });
