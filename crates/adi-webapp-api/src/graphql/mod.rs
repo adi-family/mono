@@ -32,9 +32,9 @@ use crate::types::{
 };
 
 pub use agents::{
-    AgentGql, AgentsMutation, AgentsQuery, AgentsStateGql, ChatSummaryGql, ConversationPageGql,
-    ConversationViewInput, MessageGql, SendMessageInput, StartConversationInput,
-    StartedConversationGql,
+    AgentGql, AgentsMutation, AgentsQuery, AgentsStateGql, ChatSummaryGql, ConversationGql,
+    ConversationPageGql, ConversationViewInput, MessageGql, SendMessageInput,
+    StartConversationInput, StartedConversationGql,
 };
 pub use knowledge::{
     AddKnowledgeNoteInput, CreateKnowledgeBaseInput, EditKnowledgeNoteInput, KnowledgeBaseGql,
@@ -888,6 +888,10 @@ mod tests {
         ] {
             assert!(sdl.contains(expected), "SDL missing `{expected}`");
         }
+        assert!(
+            !sdl.contains("type ActiveThread"),
+            "SDL should not define ActiveThread; activeThreads must return Conversation"
+        );
     }
 
     #[tokio::test]

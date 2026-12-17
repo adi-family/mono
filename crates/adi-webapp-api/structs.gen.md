@@ -165,27 +165,31 @@ pub struct MessageGql {
 
 ### struct `ConversationGql`
 
-Full conversation snapshot including its nested agent and message page.
+Conversation including its nested agent, metadata, and (on demand or preloaded) message page.
 
 ```rust
-#[derive(Debug, Clone, SimpleObject)]
-#[graphql(name = "Conversation")]
+#[derive(Debug, Clone)]
 pub struct ConversationGql {
     pub id: String,
     pub agent: AgentGql,
     pub running: bool,
     pub state: Option<String>,
-    pub output: String,
-    pub attach: String,
     pub interactive: bool,
     pub answerable: bool,
-    pub cwd: String,
+    pub asking_user: Option<String>,
     pub caps: Json<serde_json::Value>,
+    pub started_at: u64,
+    pub last_activity: u64,
+    pub message: String,
+    pub title: Option<String>,
+    pub hidden: bool,
+    pub starred: bool,
+    pub launched_by: String,
+    pub overrides: String,
     pub pending_question: Option<Json<serde_json::Value>>,
+    pub outcome: Option<Json<serde_json::Value>>,
     pub awaits: Json<serde_json::Value>,
-    pub messages: Vec<MessageGql>,
-    pub total_messages: usize,
-    pub stats: Option<Json<serde_json::Value>>,
+    preloaded_peek: Option<AgentPeek>,
 }
 ```
 

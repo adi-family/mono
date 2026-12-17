@@ -94,9 +94,6 @@ type ChatSummary {
 	awaits: JSON!
 }
 
-"""
-Full conversation snapshot including its nested agent and message page.
-"""
 type Conversation {
 	id: String!
 	agent: Agent!
@@ -106,9 +103,19 @@ type Conversation {
 	attach: String!
 	interactive: Boolean!
 	answerable: Boolean!
+	askingUser: String
 	cwd: String!
 	caps: JSON!
+	startedAt: Int!
+	lastActivity: Int!
+	message: String!
+	title: String
+	hidden: Boolean!
+	starred: Boolean!
+	launchedBy: String!
+	overrides: String!
 	pendingQuestion: JSON
+	outcome: JSON
 	awaits: JSON!
 	messages: [Message!]!
 	totalMessages: Int!
@@ -527,6 +534,13 @@ type QueryRoot {
 	(e.g. the user's starred `featured_agents`), reading run history only for those agents.
 	"""
 	agents(ids: [String!]): [Agent!]!
+	"""
+	Active conversation threads across all agents (needing answer, running, awaiting, starred, or recent).
+	
+	Independent of `featured_agents` and per-agent pagination limits so active work on any agent
+	is always surfaced.
+	"""
+	activeThreads(recentMs: Int, hidden: Boolean, filter: String, limit: Int): [Conversation!]!
 	"""
 	Look up one agent by name.
 	"""

@@ -477,6 +477,30 @@ pub struct ChatSummaryGql {
     pub awaits: Json<serde_json::Value>,
 }
 
+const DEFAULT_ACTIVE_THREAD_RECENT_MS: u64 = 12 * 60 * 60 * 1000;
+
+fn active_thread_priority(r: &AgentRunInfo) -> u8 {
+    if r.pending_question.is_some() {
+        0
+    } else if r.running {
+        1
+    } else if !r.awaits.is_empty() {
+        2
+    } else if r.starred {
+        3
+    } else {
+        4
+    }
+}
+
+fn is_active_thread(r: &AgentRunInfo, cutoff_ms: u64) -> bool {
+    r.pending_question.is_some()
+        || r.running
+        || !r.awaits.is_empty()
+        || r.starred
+        || r.last_activity >= cutoff_ms
+}
+
 impl ChatSummaryGql {
     fn from_run(group_caps: &crate::types::AgentCapabilities, r: AgentRunInfo) -> Self {
         let state = state_to_string(&r.state);
@@ -540,47 +564,219 @@ impl From<AgentTurn> for MessageGql {
     }
 }
 
-/// Full conversation snapshot including its nested agent and message page.
-#[derive(Debug, Clone, SimpleObject)]
-#[graphql(name = "Conversation")]
+/// Conversation including its nested agent, metadata, and (on demand or preloaded) message page.
+#[derive(Debug, Clone)]
 pub struct ConversationGql {
     pub id: String,
     pub agent: AgentGql,
     pub running: bool,
     pub state: Option<String>,
-    pub output: String,
-    pub attach: String,
     pub interactive: bool,
     pub answerable: bool,
-    pub cwd: String,
+    pub asking_user: Option<String>,
     pub caps: Json<serde_json::Value>,
+    pub started_at: u64,
+    pub last_activity: u64,
+    pub message: String,
+    pub title: Option<String>,
+    pub hidden: bool,
+    pub starred: bool,
+    pub launched_by: String,
+    pub overrides: String,
     pub pending_question: Option<Json<serde_json::Value>>,
+    pub outcome: Option<Json<serde_json::Value>>,
     pub awaits: Json<serde_json::Value>,
-    pub messages: Vec<MessageGql>,
-    pub total_messages: usize,
-    pub stats: Option<Json<serde_json::Value>>,
+    /// Pre-fetched peek snapshot populated when `conversation` / mutations load messages,
+    /// or lazily resolved when a listing query also selects transcript fields.
+    preloaded_peek: Option<AgentPeek>,
+}
+
+#[Object(name = "Conversation")]
+impl ConversationGql {
+    async fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn agent(&self) -> &AgentGql {
+        &self.agent
+    }
+
+    async fn running(&self) -> bool {
+        self.running
+    }
+
+    async fn state(&self) -> Option<&str> {
+        self.state.as_deref()
+    }
+
+    async fn output(&self, ctx: &Context<'_>) -> async_graphql::Result<String> {
+        Ok(self.resolve_peek(ctx).await?.output)
+    }
+
+    async fn attach(&self, ctx: &Context<'_>) -> async_graphql::Result<String> {
+        Ok(self.resolve_peek(ctx).await?.attach)
+    }
+
+    async fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    async fn answerable(&self) -> bool {
+        self.answerable
+    }
+
+    async fn asking_user(&self) -> Option<&str> {
+        self.asking_user.as_deref()
+    }
+
+    async fn cwd(&self, ctx: &Context<'_>) -> async_graphql::Result<String> {
+        Ok(self.resolve_peek(ctx).await?.cwd)
+    }
+
+    async fn caps(&self) -> &Json<serde_json::Value> {
+        &self.caps
+    }
+
+    async fn started_at(&self) -> u64 {
+        self.started_at
+    }
+
+    async fn last_activity(&self) -> u64 {
+        self.last_activity
+    }
+
+    async fn message(&self) -> &str {
+        &self.message
+    }
+
+    async fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    async fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    async fn starred(&self) -> bool {
+        self.starred
+    }
+
+    async fn launched_by(&self) -> &str {
+        &self.launched_by
+    }
+
+    async fn overrides(&self) -> &str {
+        &self.overrides
+    }
+
+    async fn pending_question(&self) -> Option<&Json<serde_json::Value>> {
+        self.pending_question.as_ref()
+    }
+
+    async fn outcome(&self) -> Option<&Json<serde_json::Value>> {
+        self.outcome.as_ref()
+    }
+
+    async fn awaits(&self) -> &Json<serde_json::Value> {
+        &self.awaits
+    }
+
+    async fn messages(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<MessageGql>> {
+        let peek = self.resolve_peek(ctx).await?;
+        Ok(peek.turns.into_iter().map(MessageGql::from).collect())
+    }
+
+    async fn total_messages(&self, ctx: &Context<'_>) -> async_graphql::Result<usize> {
+        Ok(self.resolve_peek(ctx).await?.total_turns)
+    }
+
+    async fn stats(
+        &self,
+        ctx: &Context<'_>,
+    ) -> async_graphql::Result<Option<Json<serde_json::Value>>> {
+        let peek = self.resolve_peek(ctx).await?;
+        Ok(peek.stats.as_ref().map(to_json_value))
+    }
 }
 
 impl ConversationGql {
+    async fn resolve_peek(&self, ctx: &Context<'_>) -> async_graphql::Result<AgentPeek> {
+        if let Some(peek) = &self.preloaded_peek {
+            return Ok(peek.clone());
+        }
+        let store = app_ctx(ctx)?.agents.clone();
+        let payload = serde_json::json!({
+            "name": self.agent.name,
+            "run_id": self.id,
+        });
+        run_blocking(move || {
+            let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+            decode_handler(peek_run(&store, &body))
+        })
+        .await
+    }
+
+    fn from_run(
+        agent: AgentGql,
+        interactive: bool,
+        answerable: bool,
+        asking_user: Option<String>,
+        group_caps: &crate::types::AgentCapabilities,
+        r: AgentRunInfo,
+    ) -> Self {
+        let state = state_to_string(&r.state);
+        let caps = r
+            .caps
+            .as_ref()
+            .map_or_else(|| to_json_value(group_caps), to_json_value);
+        Self {
+            id: r.run_id,
+            agent,
+            running: r.running,
+            state,
+            interactive,
+            answerable,
+            asking_user,
+            caps,
+            started_at: r.started_at,
+            last_activity: r.last_activity,
+            message: r.message,
+            title: r.title,
+            hidden: r.hidden,
+            starred: r.starred,
+            launched_by: r.launched_by,
+            overrides: r.overrides,
+            pending_question: r.pending_question.as_ref().map(to_json_value),
+            outcome: r.outcome.as_ref().map(to_json_value),
+            awaits: to_json_value(&r.awaits),
+            preloaded_peek: None,
+        }
+    }
+
     fn from_peek(p: AgentPeek, agent_info: Option<AgentGql>) -> Self {
         let state = state_to_string(&p.state);
         let agent = agent_info.unwrap_or_else(|| AgentGql::fallback(&p.name));
         Self {
-            id: p.run_id,
+            id: p.run_id.clone(),
             agent,
             running: p.running,
             state,
-            output: p.output,
-            attach: p.attach,
             interactive: p.interactive,
             answerable: p.answerable,
-            cwd: p.cwd,
+            asking_user: None,
             caps: to_json_value(&p.caps),
+            started_at: 0,
+            last_activity: 0,
+            message: String::new(),
+            title: None,
+            hidden: false,
+            starred: false,
+            launched_by: String::new(),
+            overrides: String::new(),
             pending_question: p.pending_question.as_ref().map(to_json_value),
+            outcome: None,
             awaits: to_json_value(&p.awaits),
-            messages: p.turns.into_iter().map(MessageGql::from).collect(),
-            total_messages: p.total_turns,
-            stats: p.stats.as_ref().map(to_json_value),
+            preloaded_peek: Some(p),
         }
     }
 }
@@ -722,6 +918,77 @@ impl AgentsQuery {
                 gql
             })
             .collect())
+    }
+
+    /// Active conversation threads across all agents (needing answer, running, awaiting, starred, or recent).
+    ///
+    /// Independent of `featured_agents` and per-agent pagination limits so active work on any agent
+    /// is always surfaced.
+    async fn active_threads(
+        &self,
+        ctx: &Context<'_>,
+        recent_ms: Option<u64>,
+        hidden: Option<bool>,
+        filter: Option<String>,
+        limit: Option<usize>,
+    ) -> async_graphql::Result<Vec<ConversationGql>> {
+        let store = app_ctx(ctx)?.agents.clone();
+        let caller = caller_opt(ctx);
+        let window_ms = recent_ms.unwrap_or(DEFAULT_ACTIVE_THREAD_RECENT_MS);
+
+        let threads: Vec<ConversationGql> = run_blocking(move || {
+            let state: AgentsState = decode_handler(agents(&store))?;
+            let agents_by_name: std::collections::HashMap<String, AgentGql> = state
+                .agents
+                .into_iter()
+                .map(|dto| (dto.name.clone(), AgentGql::from(dto)))
+                .collect();
+
+            let run_filter = filter.as_deref().and_then(RunFilter::from_query);
+            let sender = caller.as_ref().map(super::GraphqlCaller::as_fleet_sender);
+            let all: AllAgentRuns = decode_handler(all_agent_runs(
+                &store, None, hidden, run_filter, None, sender,
+            ))?;
+
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let cutoff_ms = now_ms.saturating_sub(window_ms);
+            let asking_user = all.asking_user;
+
+            let mut entries: Vec<(u8, u64, ConversationGql)> = Vec::new();
+            for group in all.agents {
+                let agent = agents_by_name
+                    .get(&group.name)
+                    .cloned()
+                    .unwrap_or_else(|| AgentGql::fallback(&group.name));
+                let group_caps = group.caps;
+                for run in group.runs {
+                    if !is_active_thread(&run, cutoff_ms) {
+                        continue;
+                    }
+                    let priority = active_thread_priority(&run);
+                    let last_activity = run.last_activity;
+                    let thread = ConversationGql::from_run(
+                        agent.clone(),
+                        group.interactive,
+                        group.answerable,
+                        asking_user.clone(),
+                        &group_caps,
+                        run,
+                    );
+                    entries.push((priority, last_activity, thread));
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            if let Some(max) = limit {
+                entries.truncate(max);
+            }
+            Ok::<_, String>(entries.into_iter().map(|(_, _, t)| t).collect())
+        })
+        .await?;
+
+        Ok(threads)
     }
 
     /// Look up one agent by name.
@@ -1192,5 +1459,16 @@ mod tests {
         let convs_json: serde_json::Value = serde_json::from_str(&convs_resp.body).expect("json");
         assert!(convs_json.get("errors").is_none(), "{}", convs_resp.body);
         assert!(convs_json["data"]["agents"].is_array());
+
+        let active_resp = execute_http(
+            &schema,
+            br#"{"query":"{ activeThreads { __typename id agent { name starred project } title message startedAt lastActivity running state hidden starred launchedBy overrides askingUser interactive answerable caps pendingQuestion outcome awaits } }"}"#,
+            None,
+        )
+        .await;
+        assert_eq!(active_resp.status, 200);
+        let active_json: serde_json::Value = serde_json::from_str(&active_resp.body).expect("json");
+        assert!(active_json.get("errors").is_none(), "{}", active_resp.body);
+        assert!(active_json["data"]["activeThreads"].is_array());
     }
 }

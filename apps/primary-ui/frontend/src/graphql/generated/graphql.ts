@@ -552,6 +552,37 @@ export type ConversationsQuery = {
   }>;
 };
 
+export type ActiveThreadsQueryVariables = Exact<{
+  recentMs?: number | null | undefined;
+  hidden?: boolean | null | undefined;
+  filter?: string | null | undefined;
+  limit?: number | null | undefined;
+}>;
+
+export type ActiveThreadsQuery = {
+  activeThreads: Array<{
+    id: string;
+    interactive: boolean;
+    answerable: boolean;
+    askingUser: string | null;
+    caps: unknown;
+    startedAt: number;
+    lastActivity: number;
+    message: string;
+    title: string | null;
+    running: boolean;
+    state: string | null;
+    hidden: boolean;
+    starred: boolean;
+    launchedBy: string;
+    overrides: string;
+    pendingQuestion: unknown;
+    outcome: unknown;
+    awaits: unknown;
+    agent: { name: string; starred: boolean; project: string | null };
+  }>;
+};
+
 export type ConversationQueryVariables = Exact<{
   input: ConversationViewInput;
 }>;
@@ -2137,6 +2168,40 @@ export const ConversationsDocument = new TypedDocumentString(`
   createdBy
   caps
 }`) as unknown as TypedDocumentString<ConversationsQuery, ConversationsQueryVariables>;
+export const ActiveThreadsDocument = new TypedDocumentString(`
+    query ActiveThreads($recentMs: Int, $hidden: Boolean, $filter: String, $limit: Int) {
+  activeThreads(
+    recentMs: $recentMs
+    hidden: $hidden
+    filter: $filter
+    limit: $limit
+  ) {
+    id
+    agent {
+      name
+      starred
+      project
+    }
+    interactive
+    answerable
+    askingUser
+    caps
+    startedAt
+    lastActivity
+    message
+    title
+    running
+    state
+    hidden
+    starred
+    launchedBy
+    overrides
+    pendingQuestion
+    outcome
+    awaits
+  }
+}
+    `) as unknown as TypedDocumentString<ActiveThreadsQuery, ActiveThreadsQueryVariables>;
 export const ConversationDocument = new TypedDocumentString(`
     query Conversation($input: ConversationViewInput!) {
   conversation(input: $input) {

@@ -44,6 +44,9 @@ export const chatQueryKeys = {
   voice: [...chatRoot, "voice"] as const,
   agents: (source?: string) => [...chatRoot, "agents", sourceKey(source)] as const,
   allIndexes: [...chatRoot, "conversations"] as const,
+  allActiveThreads: [...chatRoot, "active-threads"] as const,
+  activeThreads: (source: string | undefined, filter: ChatFilter, includeHidden: boolean) =>
+    [...chatRoot, "active-threads", sourceKey(source), filter, includeHidden] as const,
   index: (
     source: string | undefined,
     filter: ChatFilter,

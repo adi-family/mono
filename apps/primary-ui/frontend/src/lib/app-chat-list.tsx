@@ -9,9 +9,11 @@ import {
 } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 
-import { ConversationsDocument } from "../graphql/generated/graphql";
+import { ActiveThreadsDocument, ConversationsDocument } from "../graphql/generated/graphql";
 import {
+  activeThreadsFromGraphql,
   conversationIndexFromGraphql,
+  getActiveThreads,
   getConversationIndex,
   hideConversation,
   renameConversation,
@@ -22,6 +24,7 @@ import {
   type ConversationIndexOptions,
   type ConversationRef,
 } from "./app-chat";
+import { ACTIVE_THREAD_RECENT_MS, matchesConversationFilter } from "./app-chat-sidebar";
 import { useLiveGraphql } from "./live-ws";
 import { errorText } from "./app-chat-errors";
 import {
@@ -157,6 +160,46 @@ function useListState() {
     transform: (data) => conversationIndexFromGraphql(data, undefined, includeHidden, group),
   });
 
+  const localActiveThreadsKey = useMemo(
+    () => chatQueryKeys.activeThreads(undefined, localServerFilter, includeHidden),
+    [localServerFilter, includeHidden],
+  );
+  const localActiveThreadsVars = useMemo(
+    () => ({
+      recentMs: ACTIVE_THREAD_RECENT_MS,
+      ...(includeHidden ? {} : { hidden: false }),
+      ...(localServerFilter !== "all" ? { filter: localServerFilter } : {}),
+    }),
+    [includeHidden, localServerFilter],
+  );
+  const liveLocalActiveThreads = useLiveGraphql({
+    enabled: enabled && group === "agent" && sourceList.includes(undefined),
+    source: undefined,
+    document: ActiveThreadsDocument,
+    variables: localActiveThreadsVars,
+    queryKey: localActiveThreadsKey,
+    transform: (data) => activeThreadsFromGraphql(data, undefined),
+  });
+
+  const activeThreadsResults = useQueries({
+    queries: sourceList.map((source) => {
+      const serverFilter = filter === "starred" ? "all" : filter;
+      return {
+        queryKey: chatQueryKeys.activeThreads(source, serverFilter, includeHidden),
+        queryFn: ({ signal }: { signal: AbortSignal }) =>
+          getActiveThreads(signal, source, {
+            recentMs: ACTIVE_THREAD_RECENT_MS,
+            filter: serverFilter,
+            ...(includeHidden ? { hidden: "include" as const } : {}),
+          }),
+        enabled: enabled && group === "agent",
+        refetchInterval: source === undefined && liveLocalActiveThreads ? false : indexPollMs,
+        retry: false,
+      };
+    }),
+    combine: queryOutcomes<Conversation[]>,
+  });
+
   const indexResults = useQueries({
     queries: sourceList.map((source) => {
       const key = sourceKey(source);
@@ -201,7 +244,10 @@ function useListState() {
   });
 
   useEffect(() => {
-    const rows = indexResults.flatMap((result) => indexRows(result.data));
+    const rows = [
+      ...indexResults.flatMap((result) => indexRows(result.data)),
+      ...activeThreadsResults.flatMap((result) => result.data ?? []),
+    ];
     setRemembered((current) => rememberRows(current, rows));
     if (active && !active.agent) {
       const matched = rows.find(
@@ -216,7 +262,7 @@ function useListState() {
         client.setQueryData(chatQueryKeys.agents(source), agentsInfo);
       }
     });
-  }, [indexResults, sourceList, client, active, rememberRunAgent]);
+  }, [indexResults, activeThreadsResults, sourceList, client, active, rememberRunAgent]);
 
   const sourceStates = sourceList.map((source, position) => {
     const result = indexResults[position];
@@ -242,6 +288,36 @@ function useListState() {
   });
   const conversations = sourceStates
     .flatMap((state) => state.conversations)
+    .sort((a, b) => b.lastActivity - a.lastActivity);
+
+  const activeThreads = sourceList
+    .flatMap((_, position) => {
+      const result = activeThreadsResults[position];
+      // Fall back to the source's loaded conversations if an older remote node does not support activeThreads.
+      if (!result?.data) {
+        return result?.error ? sourceStates[position].conversations : [];
+      }
+      const agents = agentsBySource[position] ?? [];
+      return result.data
+        .map((row): Conversation => {
+          const owner = agents.find((agent) => agent.name === row.agent);
+          return {
+            ...row,
+            ...overlays[conversationKey(row)],
+            ...(owner
+              ? {
+                  agentStarred: owner.starred,
+                  agentDisplayName: owner.displayName,
+                  project: row.project ?? owner.project,
+                }
+              : {}),
+          };
+        })
+        .filter((row) => {
+          const putAway = !includeHidden && overlays[conversationKey(row)]?.hidden === true;
+          return !putAway && matchesConversationFilter(row, filter, active);
+        });
+    })
     .sort((a, b) => b.lastActivity - a.lastActivity);
 
   // A machine's polls fail in the background, so a failure goes to the event log rather than
@@ -319,7 +395,15 @@ function useListState() {
         { queryKey: chatQueryKeys.allIndexes },
         (index) => index && patchIndex(index, key, overlay),
       );
-      await client.invalidateQueries({ queryKey: chatQueryKeys.allIndexes });
+      client.setQueriesData<Conversation[]>({ queryKey: chatQueryKeys.allActiveThreads }, (rows) =>
+        rows
+          ?.map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
+          .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
+      );
+      await Promise.all([
+        client.invalidateQueries({ queryKey: chatQueryKeys.allIndexes }),
+        client.invalidateQueries({ queryKey: chatQueryKeys.allActiveThreads }),
+      ]);
       return true;
     } catch (error) {
       setMutationError(`${failure} ${errorText(error)}`);
@@ -353,6 +437,7 @@ function useListState() {
     const key = conversationKey(ref);
     const title =
       conversations.find((item) => conversationKey(item) === key)?.title ??
+      activeThreads.find((item) => conversationKey(item) === key)?.title ??
       remembered.get(key)?.title ??
       "Untitled chat";
     const wasActive = hidden && !includeHidden && isCurrentSelection(key);
@@ -415,6 +500,7 @@ function useListState() {
   return {
     sourceStates,
     conversations,
+    activeThreads,
     loadMore,
     renameChat,
     hideChat,

@@ -91,6 +91,39 @@ query Conversations(
   }
 }
 
+query ActiveThreads(
+  $recentMs: Int
+  $hidden: Boolean
+  $filter: String
+  $limit: Int
+) {
+  activeThreads(recentMs: $recentMs, hidden: $hidden, filter: $filter, limit: $limit) {
+    id
+    agent {
+      name
+      starred
+      project
+    }
+    interactive
+    answerable
+    askingUser
+    caps
+    startedAt
+    lastActivity
+    message
+    title
+    running
+    state
+    hidden
+    starred
+    launchedBy
+    overrides
+    pendingQuestion
+    outcome
+    awaits
+  }
+}
+
 query Conversation($input: ConversationViewInput!) {
   conversation(input: $input) {
     ...ConversationFields

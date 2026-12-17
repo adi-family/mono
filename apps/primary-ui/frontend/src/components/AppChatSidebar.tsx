@@ -910,8 +910,15 @@ export function AppChatSidebar() {
     newConversation,
     newConversationOn,
   } = useChatSelection();
-  const { conversations, isLoading, indexFailing, sourceStates, loadMore, hideChat } =
-    useChatList();
+  const {
+    conversations,
+    activeThreads: loadedActiveThreads,
+    isLoading,
+    indexFailing,
+    sourceStates,
+    loadMore,
+    hideChat,
+  } = useChatList();
   const [contextTarget, setContextTarget] = useState<ChatContextTarget | null>(null);
   const [agentContextTarget, setAgentContextTarget] = useState<AgentContextTarget | null>(null);
   const [query, setQuery] = useState("");
@@ -989,9 +996,9 @@ export function AppChatSidebar() {
   const activeThreads = useMemo(
     () =>
       group === "agent" && !noStarredAgents
-        ? activeThreadConversations(conversations, query, now)
+        ? activeThreadConversations(loadedActiveThreads, query, now)
         : [],
-    [group, noStarredAgents, conversations, query, now],
+    [group, noStarredAgents, loadedActiveThreads, query, now],
   );
   const draggedSection = agentDrag
     ? sections.find((section) => section.key === agentDrag.key)

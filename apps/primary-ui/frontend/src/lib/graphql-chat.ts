@@ -1,4 +1,5 @@
 import {
+  ActiveThreadsDocument,
   AgentsDocument,
   AnswerQuestionDocument,
   CancelQueuedMessageDocument,
@@ -13,6 +14,7 @@ import {
   StarConversationDocument,
   StartConversationDocument,
   StopConversationDocument,
+  type ActiveThreadsQuery,
   type ConversationFieldsFragment,
   type ConversationsQuery,
 } from "../graphql/generated/graphql";
@@ -182,6 +184,20 @@ export async function graphqlConversationsWire(
     wire: conversationsIndexToWire(agents, group),
     agentsInfo,
   };
+}
+
+export async function graphqlActiveThreads(
+  source: string | undefined,
+  vars: {
+    recentMs?: number;
+    hidden?: boolean;
+    filter?: string;
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<ActiveThreadsQuery["activeThreads"]> {
+  const { activeThreads } = await graphqlRequest(source, ActiveThreadsDocument, vars, signal);
+  return activeThreads;
 }
 
 export async function graphqlConversationWire(

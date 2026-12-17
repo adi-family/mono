@@ -1,6 +1,7 @@
 import { appApiBase, IS_PRIMARY_APP } from "./app-api";
 import { foldEventRulesForRequest, readChatPreferences } from "./chat-preferences";
 import type {
+  ActiveThreadsQuery,
   AgentsQuery,
   ConversationQuery,
   ConversationsQuery,
@@ -8,6 +9,7 @@ import type {
 import {
   conversationsIndexToWire,
   conversationToWire,
+  graphqlActiveThreads,
   graphqlAgentsWire,
   graphqlAnswerQuestionWire,
   graphqlCancelQueuedMessageWire,
@@ -964,6 +966,78 @@ export function agentsFromConversationsGraphql(data: ConversationsQuery, source?
     tags: a.tags,
   }));
   return agentsOf({ agents: rawAgents }, source);
+}
+
+export interface ActiveThreadsOptions {
+  recentMs?: number;
+  hidden?: boolean | "include";
+  filter?: "all" | "starred" | "mine" | "me";
+  limit?: number;
+}
+
+export function activeThreadsFromGraphql(
+  data: ActiveThreadsQuery,
+  source?: string,
+): Conversation[] {
+  return data.activeThreads.map((item): Conversation => {
+    const message = text(item.message);
+    const runCaps = caps(item.caps);
+    const title =
+      text(item.title).trim() ||
+      message.trim().replace(/\s+/g, " ").slice(0, 120) ||
+      "Untitled chat";
+    return {
+      ...(source ? { source } : {}),
+      agent: item.agent.name,
+      runId: item.id,
+      title,
+      message,
+      running: item.running === true,
+      lastActivity: number(item.lastActivity) || number(item.startedAt),
+      answerable:
+        typeof runCaps.answerable === "boolean" ? runCaps.answerable : item.answerable === true,
+      interactive:
+        typeof runCaps.interactive === "boolean" ? runCaps.interactive : item.interactive === true,
+      launchedBy: text(item.launchedBy),
+      pendingQuestion: isObject(item.pendingQuestion),
+      awaiting: Array.isArray(item.awaits) && item.awaits.length > 0,
+      hidden: item.hidden === true,
+      starred: item.starred === true,
+      askingUser: item.askingUser ?? null,
+      agentStarred: item.agent.starred === true,
+      ...(typeof item.agent.project === "string" && item.agent.project
+        ? { project: item.agent.project }
+        : {}),
+      ...(typeof item.state === "string" ? { state: item.state } : {}),
+    };
+  });
+}
+
+export async function getActiveThreads(
+  signal?: AbortSignal,
+  source?: string,
+  options: ActiveThreadsOptions = {},
+): Promise<Conversation[]> {
+  if (!IS_PRIMARY_APP) {
+    return (
+      await getConversationIndex(signal, source, {
+        ...(options.hidden !== undefined ? { hidden: options.hidden } : {}),
+        ...(options.filter ? { filter: options.filter } : {}),
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      })
+    ).conversations;
+  }
+  const activeThreads = await graphqlActiveThreads(
+    source,
+    {
+      ...(options.recentMs !== undefined ? { recentMs: options.recentMs } : {}),
+      ...(options.hidden === "include" ? {} : { hidden: options.hidden === true }),
+      ...(options.filter && options.filter !== "all" ? { filter: options.filter } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    },
+    signal,
+  );
+  return activeThreadsFromGraphql({ activeThreads }, source);
 }
 
 export function conversationIndexFromGraphql(
