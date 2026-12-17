@@ -567,6 +567,8 @@ fn body_from_form(console: EmbeddingsConsole) -> Result<SaveEmbeddingBackend, St
         },
         base_url: console.base_url.get().trim().to_string(),
         api_key_env: console.api_key_env.get().trim().to_string(),
+        doc_prefix: String::new(),
+        query_prefix: String::new(),
         fallbacks: console
             .fallbacks
             .get()
