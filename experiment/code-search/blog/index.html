@@ -1,0 +1,1116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A 308M Local Model Beat OpenAI 3072d on Code Search — Here's What Actually Mattered</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #161616;
+      --card: #1E1E1E;
+      --border: rgba(255,255,255,.10);
+      --foreground: #ECEAE6;
+      --muted-foreground: #A9A6A0;
+      --primary: #E8532A;
+      --primary-foreground: #FFFFFF;
+      --success: #4CB77A;
+      --warning: #E0A84B;
+      --error: #E25C5C;
+      --chart-1: #5E9ED6;
+      --chart-2: #8B8882;
+    }
+    body { font-family: "Geist", system-ui, -apple-system, sans-serif; }
+    code, .font-mono { font-family: "Geist Mono", ui-monospace, monospace; }
+  </style>
+  <style>
+    html { scroll-behavior: smooth; }
+    body { font-feature-settings: "tnum"; }
+    .bar-anim { transition: width 260ms cubic-bezier(.2,.8,.2,1), height 260ms cubic-bezier(.2,.8,.2,1), y 260ms cubic-bezier(.2,.8,.2,1), opacity 160ms ease; }
+    .pill-btn { transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }
+    .tooltip {
+      position: fixed;
+      pointer-events: none;
+      z-index: 60;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 110ms ease, transform 110ms ease;
+      max-width: 300px;
+    }
+    .tooltip.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    svg text { user-select: none; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <!-- Floating shared tooltip -->
+  <div id="tooltip" class="tooltip bg-[var(--card)] border border-[var(--border)] rounded-lg px-3 py-2 shadow-lg text-xs leading-relaxed"></div>
+
+  <article class="max-w-4xl mx-auto px-4 sm:px-8 py-8 sm:py-12 space-y-10">
+    <!-- Header -->
+    <header class="space-y-4 border-b border-[var(--border)] pb-8">
+      <div class="flex flex-wrap items-center gap-2 text-xs text-[var(--muted-foreground)]">
+        <span class="px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] font-medium text-[var(--foreground)]">ADI Engineering</span>
+        <span>·</span>
+        <span>December 16, 2026</span>
+        <span>·</span>
+        <span>9 min read</span>
+        <span>·</span>
+        <span class="font-mono">experiment/code-search</span>
+      </div>
+      <h1 class="text-2xl sm:text-4xl font-semibold tracking-tight leading-tight text-[var(--foreground)]">
+        A 308M Local Model Beat OpenAI 3072d on Code Search — Here's What Actually Mattered
+      </h1>
+      <p class="text-base sm:text-lg text-[var(--muted-foreground)] leading-relaxed">
+        We benchmarked 13 retrieval setups across a real Rust + TypeScript monorepo, CoSQA, and AdvTest. Asymmetric task prefixes and filtering out unit tests mattered more than paying for 4× larger vectors — and naive Hybrid RRF hurt every single model.
+      </p>
+    </header>
+
+    <!-- Intro + TL;DR -->
+    <section class="space-y-5 leading-relaxed text-[15px]">
+      <p>
+        When we set out to improve semantic code search in ADI (<code class="font-mono text-xs px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">adi-indexer</code>), we started with three standard assumptions:
+      </p>
+      <ol class="list-decimal list-inside space-y-1.5 text-[var(--muted-foreground)] pl-1">
+        <li>A paid 3072-dimensional cloud model (<code class="font-mono text-xs text-[var(--foreground)]">text-embedding-3-large</code>) would probably set the quality ceiling.</li>
+        <li>Adding hybrid search (Vector + SQLite FTS5 via Reciprocal Rank Fusion) would be an easy boost on top.</li>
+        <li>Whatever ranked best on our own repository would be safe to ship as the default.</li>
+      </ol>
+      <p>
+        We built an evaluation suite across our own monorepo (<code class="font-mono text-xs px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">adi-family</code>) and cross-checked every model against two public Python benchmarks (<strong>CoSQA</strong> and <strong>AdvTest</strong>). Almost every assumption we started with turned out to be backwards.
+      </p>
+
+      <!-- TL;DR Grid -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+        <div class="text-xs font-semibold text-[var(--muted-foreground)]">TL;DR — The five findings that changed our roadmap</div>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--background)] p-3">
+            <div class="text-2xl font-semibold tabular-nums" style="color: var(--primary);">0.851</div>
+            <div class="text-xs text-[var(--muted-foreground)] mt-1">MRR@10 with <span class="font-mono">embeddinggemma</span> + prefix + no tests</div>
+          </div>
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--background)] p-3">
+            <div class="text-2xl font-semibold tabular-nums" style="color: var(--success);">+0.196</div>
+            <div class="text-xs text-[var(--muted-foreground)] mt-1">Max MRR@10 jump from 30 chars of task prefix alone</div>
+          </div>
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--background)] p-3">
+            <div class="text-2xl font-semibold tabular-nums" style="color: var(--success);">100%</div>
+            <div class="text-xs text-[var(--muted-foreground)] mt-1">Hit@5 (40/40) once 21.7% unit tests are excluded</div>
+          </div>
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--background)] p-3">
+            <div class="text-2xl font-semibold tabular-nums" style="color: var(--error);">−0.155</div>
+            <div class="text-xs text-[var(--muted-foreground)] mt-1">MRR@10 drop from naive metadata-only FTS5 RRF</div>
+          </div>
+        </div>
+        <ul class="space-y-2 text-sm text-[var(--muted-foreground)] list-disc list-inside">
+          <li><strong class="text-[var(--foreground)]">A free, local 308M model (<code class="font-mono text-xs">embeddinggemma</code>, 768d) swept #1 across all three benchmarks</strong>, beating OpenAI <code class="font-mono text-xs">text-embedding-3-large</code> (3072d) by +0.192 MRR@10 on our repo, +0.120 NDCG@10 on CoSQA, and +0.106 NDCG@10 on anonymized AdvTest.</li>
+          <li><strong class="text-[var(--foreground)]">External benchmarks saved us from a trap:</strong> <code class="font-mono text-xs">nomic-embed-text</code> placed #3 on our well-documented repo (0.697), then collapsed to the bottom of the pack on CoSQA (0.255) and AdvTest (0.548).</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Section 1: Setup -->
+    <section class="space-y-4 leading-relaxed text-[15px]">
+      <h2 class="text-xl font-semibold tracking-tight border-b border-[var(--border)] pb-2">1. The setup: real symbols, not toy snippets</h2>
+      <p>
+        Benchmarks often drift from production because they embed clean, isolated functions instead of whatever a real indexer produces. We evaluated <code class="font-mono text-xs px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">adi-indexer</code> as it actually runs:
+      </p>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-1.5">
+          <div class="font-semibold text-sm text-[var(--foreground)]">adi-family (Internal)</div>
+          <div class="text-[var(--muted-foreground)]">141 real source files → <strong>4,011 symbols</strong> (2,634 Rust + 1,377 TypeScript), 0 parse errors. 40 rationale-documented queries across 5 categories.</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-1.5">
+          <div class="font-semibold text-sm text-[var(--foreground)]">CoSQA (mteb/cosqa)</div>
+          <div class="text-[var(--muted-foreground)]">500 real web-search queries × <strong>20,604 Python functions</strong>. Official MTEB-Code / CoIR test split.</div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-1.5">
+          <div class="font-semibold text-sm text-[var(--foreground)]">AdvTest (CodeXGLUE)</div>
+          <div class="text-[var(--muted-foreground)]">500 queries × <strong>5,000 Python functions</strong> with anonymized identifiers (<code class="font-mono">Func(arg_0)</code>) and AST-stripped docstrings.</div>
+        </div>
+      </div>
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3.5 text-xs font-mono text-[var(--muted-foreground)] overflow-x-auto">
+        <span class="text-[var(--foreground)] font-sans font-medium mr-2">build_embed_text:</span>
+        {kind} {name} | {signature} | {doc_comment} | {body[:1200B]} | {declaration}
+      </div>
+    </section>
+
+    <!-- Section 2: Headline Leaderboard + Speed/Quality -->
+    <section class="space-y-5 leading-relaxed text-[15px]">
+      <h2 class="text-xl font-semibold tracking-tight border-b border-[var(--border)] pb-2">2. Free local models sweep the leaderboard</h2>
+      <p>
+        The top four configurations on <code class="font-mono text-xs px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">adi-family</code> are all <strong>free, local 768d–1024d models running via Ollama</strong>. Use the controls below to switch metrics or filter by runtime; hover any bar for full latency, indexing time, and score separation.
+      </p>
+
+      <!-- LIVE CHART 1: Headline Leaderboard -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div class="font-semibold text-sm text-[var(--foreground)]">Headline retrieval leaderboard (adi-family)</div>
+            <div class="text-xs text-[var(--muted-foreground)]">13 configurations across 4,011 Rust + TypeScript symbols · hover bars for full details</div>
+          </div>
+          <div class="flex flex-wrap gap-1.5 text-xs" id="c1-metrics">
+            <button data-metric="mrr10" class="pill-btn px-2.5 py-1 rounded-md border font-medium">MRR@10</button>
+            <button data-metric="hit1" class="pill-btn px-2.5 py-1 rounded-md border">Hit@1</button>
+            <button data-metric="hit5" class="pill-btn px-2.5 py-1 rounded-md border">Hit@5</button>
+            <button data-metric="hit10" class="pill-btn px-2.5 py-1 rounded-md border">Hit@10</button>
+            <button data-metric="ndcg10" class="pill-btn px-2.5 py-1 rounded-md border">NDCG@10</button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 text-xs" id="c1-filters">
+          <span class="text-[var(--muted-foreground)] mr-1">Filter:</span>
+          <button data-group="all" class="pill-btn px-2.5 py-0.5 rounded-full border">All (13)</button>
+          <button data-group="ollama" class="pill-btn px-2.5 py-0.5 rounded-full border">Local Ollama</button>
+          <button data-group="openai" class="pill-btn px-2.5 py-0.5 rounded-full border">OpenAI API</button>
+          <button data-group="baseline" class="pill-btn px-2.5 py-0.5 rounded-full border">Candle & FTS5</button>
+        </div>
+        <div id="chart-1" class="w-full overflow-x-auto"></div>
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)]">
+          <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm inline-block" style="background: var(--primary);"></span>Winner (local, prefixed)</span>
+          <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm inline-block" style="background: var(--chart-2);"></span>Other local Ollama</span>
+          <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm inline-block" style="background: var(--chart-1);"></span>OpenAI API (paid)</span>
+          <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm inline-block" style="background: var(--warning);"></span>Candle default</span>
+          <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm inline-block" style="background: var(--muted-foreground); opacity: 0.45;"></span>SQLite FTS5</span>
+        </div>
+      </div>
+
+      <p>
+        Local models don't just win on accuracy — they own the <strong>speed-vs-quality Pareto frontier</strong>. Because there is no HTTPS round-trip, <code class="font-mono text-xs px-1 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">embeddinggemma</code> answers queries in <strong>105ms p50</strong> (3× faster than OpenAI's 312ms) with <strong>4× smaller vectors</strong> (768d vs. 3072d). Toggle the X-axis below to compare query latency against full-corpus indexing time.
+      </p>
+
+      <!-- LIVE CHART 6: Speed vs Quality Pareto -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div class="font-semibold text-sm text-[var(--foreground)]">Speed vs. quality Pareto frontier (Apple Silicon)</div>
+            <div class="text-xs text-[var(--muted-foreground)]">Upper-left is better: faster and higher MRR@10 · hover any point for specs</div>
+          </div>
+          <div class="flex gap-1.5 text-xs" id="c6-axis">
+            <button data-x="latency" class="pill-btn px-2.5 py-1 rounded-md border font-medium">Query p50 (ms, log)</button>
+            <button data-x="index" class="pill-btn px-2.5 py-1 rounded-md border">Index 4k symbols (s)</button>
+          </div>
+        </div>
+        <div id="chart-6" class="w-full overflow-x-auto"></div>
+      </div>
+    </section>
+
+    <!-- Section 3: Prefix Impact -->
+    <section class="space-y-5 leading-relaxed text-[15px]">
+      <h2 class="text-xl font-semibold tracking-tight border-b border-[var(--border)] pb-2">3. The highest-leverage fix wasn't a new model — it was 30 characters of prefix</h2>
+      <p>
+        Most local embedding wrappers (including our own <code class="font-mono text-xs px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">adi-embeddings</code> crate) send raw text for both documents and queries. For asymmetric embedding models, that silently throws away a huge slice of accuracy.
+      </p>
+      <p>
+        When we prepended each model's official document/query prefix — <strong>keeping the exact same model weights and corpus</strong> — both <code class="font-mono text-xs">nomic-embed-text</code> and <code class="font-mono text-xs">qwen3-embedding:0.6b</code> vaulted from well below OpenAI <code class="font-mono text-xs">text-embedding-3-large</code> to well above it.
+      </p>
+
+      <!-- LIVE CHART 2: Prefix Impact -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div class="font-semibold text-sm text-[var(--foreground)]">Same weights, same corpus: raw text vs. asymmetric task prefix</div>
+            <div class="text-xs text-[var(--muted-foreground)]">Zero runtime cost · dashed line marks OpenAI text-embedding-3-large (3072d)</div>
+          </div>
+          <div class="flex gap-1.5 text-xs" id="c2-metric">
+            <button data-metric="mrr10" class="pill-btn px-2.5 py-1 rounded-md border font-medium">MRR@10</button>
+            <button data-metric="hit1" class="pill-btn px-2.5 py-1 rounded-md border">Hit@1 (%)</button>
+          </div>
+        </div>
+        <div id="chart-2" class="w-full overflow-x-auto"></div>
+      </div>
+    </section>
+
+    <!-- Section 4: Per-Category Heatmap -->
+    <section class="space-y-5 leading-relaxed text-[15px]">
+      <h2 class="text-xl font-semibold tracking-tight border-b border-[var(--border)] pb-2">4. Where models actually break</h2>
+      <p>
+        Aggregate MRR hides failure modes. Splitting <code class="font-mono text-xs">adi-family</code> across the five query categories exposes why certain models feel flaky in practice: <code class="font-mono text-xs">jina-v2-base-code</code> collapses on natural language (<strong>0.223</strong>), while raw <code class="font-mono text-xs">nomic-embed-text</code> collapses on TypeScript (<strong>0.195</strong>). Click any category header below to re-sort the heatmap live.
+      </p>
+
+      <!-- LIVE CHART 3: Category Heatmap -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <div class="font-semibold text-sm text-[var(--foreground)]">Per-category MRR@10 breakdown</div>
+            <div class="text-xs text-[var(--muted-foreground)]">Click any column header to sort by that category · hover any cell for exact score &amp; category rank</div>
+          </div>
+          <button id="c3-reset" class="pill-btn px-2.5 py-1 rounded-md border border-[var(--border)] text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Sort: Overall MRR@10</button>
+        </div>
+        <div id="chart-3" class="w-full overflow-x-auto"></div>
+      </div>
+    </section>
+
+    <!-- Section 5: Cross-Benchmark Generalization -->
+    <section class="space-y-5 leading-relaxed text-[15px]">
+      <h2 class="text-xl font-semibold tracking-tight border-b border-[var(--border)] pb-2">5. External validation saved us from a bad recommendation</h2>
+      <p>
+        Forty queries on your own repo is enough to form a hypothesis, not enough to ship a default. Running the exact same models on <strong>CoSQA</strong> (500 web queries × 20,604 Python functions) and <strong>AdvTest</strong> (500 queries × 5,000 anonymized, docstring-stripped functions) caught a huge trap:
+      </p>
+      <p>
+        <strong>Hover <code class="font-mono text-xs" style="color: var(--warning);">nomic-embed-text (prefixed)</code> in the chart below</strong> to watch it plunge from <strong>#3</strong> on our well-documented Rust repo to <strong>#10</strong> on CoSQA and <strong>#8</strong> on AdvTest. Meanwhile, <code class="font-mono text-xs" style="color: var(--primary);">embeddinggemma (code prefix)</code> sweeps <strong>#1 on all three</strong>, hitting <strong>0.897 NDCG@10 (83.4% Hit@1)</strong> even when every identifier and docstring is wiped out.
+      </p>
+
+      <!-- LIVE CHART 4: Cross-Benchmark Synchronized -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div class="font-semibold text-sm text-[var(--foreground)]">Cross-benchmark generalization (synchronized hover)</div>
+            <div class="text-xs text-[var(--muted-foreground)]">Hover any model to trace its rank across adi-family, CoSQA, and AdvTest</div>
+          </div>
+          <div class="flex flex-wrap gap-1.5 text-xs" id="c4-sort">
+            <button data-sort="avg" class="pill-btn px-2.5 py-1 rounded-md border font-medium">Sort: Avg rank</button>
+            <button data-sort="adi" class="pill-btn px-2.5 py-1 rounded-md border">adi-family</button>
+            <button data-sort="cosqa" class="pill-btn px-2.5 py-1 rounded-md border">CoSQA</button>
+            <button data-sort="adv" class="pill-btn px-2.5 py-1 rounded-md border">AdvTest</button>
+          </div>
+        </div>
+        <div id="chart-4" class="w-full overflow-x-auto"></div>
+      </div>
+    </section>
+
+    <!-- Section 6: Rank Distribution & CoSQA Quirk -->
+    <section class="space-y-4 leading-relaxed text-[15px]">
+      <h2 class="text-xl font-semibold tracking-tight border-b border-[var(--border)] pb-2">6. What a developer actually sees (and a quirk in <code class="font-mono text-base">mteb/cosqa</code>)</h2>
+      <p>
+        When a developer or coding agent runs a search, they care about how far down the list the right symbol sits. Here is the exact rank distribution for <strong><code class="font-mono text-xs">embeddinggemma</code> (code prefix)</strong>:
+      </p>
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-x-auto">
+        <table class="w-full text-left border-collapse text-xs sm:text-sm">
+          <thead>
+            <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-xs">
+              <th class="py-2.5 px-3 font-medium">Benchmark</th>
+              <th class="py-2.5 px-3 font-medium text-right">#1</th>
+              <th class="py-2.5 px-3 font-medium text-right">Top 2</th>
+              <th class="py-2.5 px-3 font-medium text-right">Top 3</th>
+              <th class="py-2.5 px-3 font-medium text-right">Top 5</th>
+              <th class="py-2.5 px-3 font-medium text-right">Top 10</th>
+              <th class="py-2.5 px-3 font-medium text-right">Median</th>
+              <th class="py-2.5 px-3 font-medium text-right">p90</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-[var(--border)] tabular-nums">
+            <tr>
+              <td class="py-2.5 px-3 font-medium">adi-family <span class="text-[var(--muted-foreground)] font-normal">(40q × 4,011)</span></td>
+              <td class="py-2.5 px-3 text-right font-semibold">67.5%</td>
+              <td class="py-2.5 px-3 text-right">87.5%</td>
+              <td class="py-2.5 px-3 text-right font-semibold">92.5%</td>
+              <td class="py-2.5 px-3 text-right font-semibold">95.0%</td>
+              <td class="py-2.5 px-3 text-right font-semibold" style="color: var(--success);">100.0%</td>
+              <td class="py-2.5 px-3 text-right">#1</td>
+              <td class="py-2.5 px-3 text-right">#3</td>
+            </tr>
+            <tr class="bg-[var(--background)]/40">
+              <td class="py-2.5 px-3 font-medium">adi-family + <code class="font-mono text-xs">exclude_tests</code> <span class="text-[var(--muted-foreground)] font-normal">(3,141 prod)</span></td>
+              <td class="py-2.5 px-3 text-right font-semibold" style="color: var(--primary);">75.0%</td>
+              <td class="py-2.5 px-3 text-right text-[var(--muted-foreground)]">—</td>
+              <td class="py-2.5 px-3 text-right font-semibold">92.5%</td>
+              <td class="py-2.5 px-3 text-right font-semibold" style="color: var(--success);">100.0%</td>
+              <td class="py-2.5 px-3 text-right font-semibold" style="color: var(--success);">100.0%</td>
+              <td class="py-2.5 px-3 text-right">#1</td>
+              <td class="py-2.5 px-3 text-right">#3</td>
+            </tr>
+            <tr>
+              <td class="py-2.5 px-3 font-medium">AdvTest <span class="text-[var(--muted-foreground)] font-normal">(500q × 5,000 anonymized)</span></td>
+              <td class="py-2.5 px-3 text-right font-semibold">83.4%</td>
+              <td class="py-2.5 px-3 text-right">88.6%</td>
+              <td class="py-2.5 px-3 text-right font-semibold">91.0%</td>
+              <td class="py-2.5 px-3 text-right font-semibold">94.4%</td>
+              <td class="py-2.5 px-3 text-right font-semibold">95.8%</td>
+              <td class="py-2.5 px-3 text-right">#1</td>
+              <td class="py-2.5 px-3 text-right">#3</td>
+            </tr>
+            <tr>
+              <td class="py-2.5 px-3 font-medium">CoSQA <span class="text-[var(--muted-foreground)] font-normal">(unique-code ties counted)*</span></td>
+              <td class="py-2.5 px-3 text-right font-semibold">58.6%</td>
+              <td class="py-2.5 px-3 text-right">65.2%</td>
+              <td class="py-2.5 px-3 text-right font-semibold">67.4%</td>
+              <td class="py-2.5 px-3 text-right font-semibold">71.8%</td>
+              <td class="py-2.5 px-3 text-right font-semibold">81.0%</td>
+              <td class="py-2.5 px-3 text-right">#1</td>
+              <td class="py-2.5 px-3 text-right">#20</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="bg-[var(--card)] border-l-2 border-[var(--primary)] rounded-r-lg px-4 py-3 text-xs sm:text-sm text-[var(--muted-foreground)]">
+        <strong class="text-[var(--foreground)]">*The <code class="font-mono text-xs">mteb/cosqa</code> duplicate-corpus quirk:</strong> The official 20,604-row <code class="font-mono text-xs">mteb/cosqa</code> corpus contains only <strong>6,267 unique Python snippets</strong>. The same function appears 3–10× under different doc IDs, so <strong>426 of 500 test queries</strong> have exact-text duplicates with identical cosine scores. Under strict doc-ID tie-breaking, an earlier duplicate ID lands at #1 while the labelled test ID lands at #6–#10 (giving 17% Hit@1 / 0.419 NDCG@10). Counting exact-text ties — what a human or agent actually sees — puts the exact right function at <strong>#1 on 58.6%</strong> of queries and in the <strong>top 10 on 81.0%</strong>.
+      </div>
+    </section>
+
+    <!-- Section 7: Pipeline Ablations -->
+    <section class="space-y-5 leading-relaxed text-[15px]">
+      <h2 class="text-xl font-semibold tracking-tight border-b border-[var(--border)] pb-2">7. Two pipeline ablations that flipped our roadmap</h2>
+      <p>
+        Out of 4,011 indexed symbols in <code class="font-mono text-xs">adi-family</code>, <strong>870 (21.7%)</strong> are unit tests (<code class="font-mono text-xs">#[cfg(test)]</code>, <code class="font-mono text-xs">mod tests</code>, <code class="font-mono text-xs">*_tests.rs</code>, <code class="font-mono text-xs">*.test.ts</code>). We tested excluding unit tests and adding Hybrid RRF (Vector + stopword-filtered OR-tokenized <code class="font-mono text-xs">symbols_fts</code>) across all four flagship models.
+      </p>
+
+      <!-- LIVE CHART 5: Ablations -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div class="font-semibold text-sm text-[var(--foreground)]">Retrieval pipeline ablations (adi-family)</div>
+            <div class="text-xs text-[var(--muted-foreground)]">Excluding unit tests boosts every model (+0.05 to +0.12); naive Hybrid RRF hurts every model (−0.12 to −0.16)</div>
+          </div>
+          <div class="flex flex-wrap gap-1.5 text-xs" id="c5-metric">
+            <button data-metric="mrr10" class="pill-btn px-2.5 py-1 rounded-md border font-medium">MRR@10</button>
+            <button data-metric="hit1" class="pill-btn px-2.5 py-1 rounded-md border">Hit@1</button>
+            <button data-metric="hit5" class="pill-btn px-2.5 py-1 rounded-md border">Hit@5</button>
+            <button data-metric="ndcg10" class="pill-btn px-2.5 py-1 rounded-md border">NDCG@10</button>
+          </div>
+        </div>
+        <div id="chart-5" class="w-full overflow-x-auto"></div>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+          <div class="font-semibold" style="color: var(--success);">1. Excluding unit tests is a universal, zero-cost win</div>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            Unit tests describe <em>what</em> a function does in plain English (<code class="font-mono text-xs">a_symbol_body_is_capped_on_a_character_boundary</code>), so they directly compete with the implementation for #1. On query <code class="font-mono text-xs">N07</code> (<em>"smoke test an embedding provider right now…"</em>), <code class="font-mono text-xs">embeddinggemma</code> ranked two <code class="font-mono text-xs">mod tests</code> blocks above <code class="font-mono text-xs">ondemand.rs::ask</code> purely because the query contained "test". Filtering tests pushes <code class="font-mono text-xs">embeddinggemma</code> to <strong>0.851 MRR@10</strong> and <strong>100% Hit@5 (40/40)</strong>.
+          </p>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+          <div class="font-semibold" style="color: var(--error);">2. Metadata-only Hybrid RRF hurts every single model</div>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            Even after stripping stopwords and lowering FTS weight to <code class="font-mono text-xs">w=0.2</code>, RRF dragged down every model (<code class="font-mono text-xs">0.851 → 0.696</code> on <code class="font-mono text-xs">embeddinggemma</code>). Why? <code class="font-mono text-xs">symbols_fts</code> only indexes <code class="font-mono text-xs">(name, description, doc_comment)</code> — not function bodies — so it injects noisy partial keyword hits that displace stronger semantic matches.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 8: Scope & Next Steps -->
+    <section class="space-y-4 leading-relaxed text-[15px] border-t border-[var(--border)] pt-6">
+      <h2 class="text-xl font-semibold tracking-tight">8. Scope, limitations &amp; what we're shipping next</h2>
+      <div class="text-sm text-[var(--muted-foreground)] space-y-2">
+        <p>
+          <strong class="text-[var(--foreground)]">Scope:</strong> Paid baselines are OpenAI's general-purpose <code class="font-mono text-xs">text-embedding-3-small</code> and <code class="font-mono text-xs">text-embedding-3-large</code>. Dedicated paid code-embedding APIs (<code class="font-mono text-xs">voyage-code-4</code>, <code class="font-mono text-xs">codestral-embed-2505</code>) were not benchmarked here and remain future work. <code class="font-mono text-xs">adi-family</code> covers Rust &amp; TypeScript; CoSQA &amp; AdvTest are Python.
+        </p>
+        <p>
+          <strong class="text-[var(--foreground)]">Production changes going into <code class="font-mono text-xs">adi-embeddings</code> and <code class="font-mono text-xs">adi-indexer</code>:</strong>
+        </p>
+        <ol class="list-decimal list-inside space-y-1 pl-1">
+          <li>Add <code class="font-mono text-xs text-[var(--foreground)]">doc_prefix</code> and <code class="font-mono text-xs text-[var(--foreground)]">query_prefix</code> to <code class="font-mono text-xs text-[var(--foreground)]">EmbeddingBackendManifest</code> (+ <code class="font-mono text-xs text-[var(--foreground)]">Embedder::embed_query</code>).</li>
+          <li>Exclude unit tests by default in semantic search (<code class="font-mono text-xs text-[var(--foreground)]">--exclude-tests</code>) with an opt-in override.</li>
+          <li>Switch <code class="font-mono text-xs text-[var(--foreground)]">OllamaEmbedder</code> from sequential <code class="font-mono text-xs text-[var(--foreground)]">/api/embeddings</code> to batched <code class="font-mono text-xs text-[var(--foreground)]">/api/embed</code> (~5–10× faster indexing).</li>
+        </ol>
+      </div>
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3.5 text-xs font-mono text-[var(--muted-foreground)] overflow-x-auto">
+        python3 experiment/code-search/corpus.py --rebuild<br/>
+        python3 experiment/code-search/eval.py &amp;&amp; python3 experiment/code-search/eval_public.py &amp;&amp; python3 experiment/code-search/eval_ablations.py
+      </div>
+    </section>
+  </article>
+
+  <script>
+    // =========================================================================
+    // Embedded verified dataset from experiment/code-search/results*.json
+    // =========================================================================
+    const MAIN_DATA = [
+      { id: "embeddinggemma-prefix", name: "embeddinggemma (code prefix)", group: "ollama", winner: true, dims: 768, mrr10: 0.8044, hit1: 0.675, hit5: 0.950, hit10: 1.000, ndcg10: 0.7522, sep: 0.302, idx_s: 67.3, p50_ms: 105, cats: { conceptual: 0.830, mechanism: 0.713, nl: 0.812, typescript: 0.792, error: 0.875 } },
+      { id: "qwen3-0.6b-instruct", name: "qwen3-embedding:0.6b (instruct)", group: "ollama", dims: 1024, mrr10: 0.7072, hit1: 0.575, hit5: 0.875, hit10: 0.950, ndcg10: 0.6853, sep: 0.367, idx_s: 139.3, p50_ms: 100, cats: { conceptual: 0.604, mechanism: 0.696, nl: 0.600, typescript: 0.844, error: 0.792 } },
+      { id: "nomic-prefix", name: "nomic-embed-text (prefixed)", group: "ollama", dims: 768, mrr10: 0.6967, hit1: 0.550, hit5: 0.875, hit10: 0.975, ndcg10: 0.6662, sep: 0.191, idx_s: 41.9, p50_ms: 23, cats: { conceptual: 0.781, mechanism: 0.646, nl: 0.622, typescript: 0.606, error: 0.828 } },
+      { id: "embeddinggemma", name: "embeddinggemma (raw)", group: "ollama", dims: 768, mrr10: 0.6820, hit1: 0.525, hit5: 0.875, hit10: 0.975, ndcg10: 0.6740, sep: 0.263, idx_s: 76.7, p50_ms: 104, cats: { conceptual: 0.812, mechanism: 0.668, nl: 0.587, typescript: 0.532, error: 0.812 } },
+      { id: "openai-large", name: "text-embedding-3-large (OpenAI)", group: "openai", dims: 3072, mrr10: 0.6117, hit1: 0.500, hit5: 0.750, hit10: 0.850, ndcg10: 0.5727, sep: 0.307, idx_s: 60.7, p50_ms: 312, cats: { conceptual: 0.703, mechanism: 0.464, nl: 0.588, typescript: 0.812, error: 0.492 } },
+      { id: "bge-m3", name: "bge-m3 (raw)", group: "ollama", dims: 1024, mrr10: 0.5990, hit1: 0.425, hit5: 0.850, hit10: 0.900, ndcg10: 0.5810, sep: 0.189, idx_s: 129.5, p50_ms: 143, cats: { conceptual: 0.552, mechanism: 0.594, nl: 0.615, typescript: 0.601, error: 0.635 } },
+      { id: "mxbai", name: "mxbai-embed-large (raw)", group: "ollama", dims: 1024, mrr10: 0.5810, hit1: 0.425, hit5: 0.775, hit10: 0.850, ndcg10: 0.5560, sep: 0.221, idx_s: 99.6, p50_ms: 29, cats: { conceptual: 0.523, mechanism: 0.497, nl: 0.531, typescript: 0.562, error: 0.792 } },
+      { id: "qwen3-0.6b", name: "qwen3-embedding:0.6b (raw)", group: "ollama", dims: 1024, mrr10: 0.5760, hit1: 0.400, hit5: 0.775, hit10: 0.850, ndcg10: 0.5760, sep: 0.322, idx_s: 139.3, p50_ms: 97, cats: { conceptual: 0.667, mechanism: 0.521, nl: 0.417, typescript: 0.713, error: 0.562 } },
+      { id: "openai-small", name: "text-embedding-3-small (OpenAI)", group: "openai", dims: 1536, mrr10: 0.5390, hit1: 0.325, hit5: 0.800, hit10: 0.900, ndcg10: 0.5490, sep: 0.307, idx_s: 37.1, p50_ms: 264, cats: { conceptual: 0.408, mechanism: 0.504, nl: 0.492, typescript: 0.680, error: 0.612 } },
+      { id: "nomic", name: "nomic-embed-text (raw)", group: "ollama", dims: 768, mrr10: 0.5010, hit1: 0.350, hit5: 0.725, hit10: 0.825, ndcg10: 0.5050, sep: 0.194, idx_s: 42.0, p50_ms: 24, cats: { conceptual: 0.404, mechanism: 0.554, nl: 0.601, typescript: 0.195, error: 0.750 } },
+      { id: "candle-jina", name: "jina-v2-base-code (Candle default)", group: "baseline", isCandle: true, dims: 768, mrr10: 0.4960, hit1: 0.375, hit5: 0.675, hit10: 0.750, ndcg10: 0.4750, sep: null, idx_s: 151.2, p50_ms: 721, cats: { conceptual: 0.518, mechanism: 0.583, nl: 0.223, typescript: 0.781, error: 0.375 } },
+      { id: "fts5-or", name: "SQLite FTS5 (OR-tokenized)", group: "baseline", isFts: true, dims: null, mrr10: 0.3180, hit1: 0.200, hit5: 0.425, hit10: 0.575, ndcg10: 0.3470, sep: null, idx_s: 0.1, p50_ms: 1, cats: { conceptual: 0.264, mechanism: 0.411, nl: 0.576, typescript: 0.062, error: 0.276 } },
+      { id: "fts5", name: "SQLite FTS5 (strict AND)", group: "baseline", isFts: true, dims: null, mrr10: 0.0000, hit1: 0.000, hit5: 0.000, hit10: 0.000, ndcg10: 0.0000, sep: null, idx_s: 0.1, p50_ms: 0.1, cats: { conceptual: 0, mechanism: 0, nl: 0, typescript: 0, error: 0 } },
+    ];
+
+    const PREFIX_PAIRS = [
+      { name: "embeddinggemma (768d, 308M)", winner: true, rawMrr: 0.682, prefMrr: 0.804, rawH1: 52.5, prefH1: 67.5, docPrefix: "title: none | text: ", queryPrefix: "task: code retrieval | query: " },
+      { name: "qwen3-embedding:0.6b (1024d)", winner: false, rawMrr: 0.576, prefMrr: 0.707, rawH1: 40.0, prefH1: 57.5, docPrefix: "(none)", queryPrefix: "Instruct: Given a natural language code search query…\\nQuery: " },
+      { name: "nomic-embed-text (768d)", winner: false, rawMrr: 0.501, prefMrr: 0.697, rawH1: 35.0, prefH1: 55.0, docPrefix: "search_document: ", queryPrefix: "search_query: " },
+    ];
+
+    const CROSS_DATA = [
+      { id: "embeddinggemma-prefix", name: "embeddinggemma (code prefix)", adi: 0.804, cosqa: 0.419, adv: 0.897, avg: 1.0, rAdi: 1, rCosqa: 1, rAdv: 1, tag: "winner" },
+      { id: "embeddinggemma", name: "embeddinggemma (raw)", adi: 0.682, cosqa: 0.362, adv: 0.870, avg: 2.7, rAdi: 4, rCosqa: 2, rAdv: 2, tag: "local" },
+      { id: "qwen3-0.6b-instruct", name: "qwen3-embedding:0.6b (instruct)", adi: 0.707, cosqa: 0.360, adv: 0.792, avg: 3.0, rAdi: 2, rCosqa: 4, rAdv: 3, tag: "local" },
+      { id: "openai-large", name: "text-embedding-3-large (OpenAI)", adi: 0.612, cosqa: 0.299, adv: 0.791, avg: 5.0, rAdi: 5, rCosqa: 6, rAdv: 4, tag: "openai" },
+      { id: "qwen3-0.6b", name: "qwen3-embedding:0.6b (raw)", adi: 0.576, cosqa: 0.361, adv: 0.785, avg: 5.3, rAdi: 8, rCosqa: 3, rAdv: 5, tag: "local" },
+      { id: "mxbai", name: "mxbai-embed-large (raw)", adi: 0.581, cosqa: 0.339, adv: 0.612, avg: 6.3, rAdi: 7, rCosqa: 5, rAdv: 7, tag: "local" },
+      { id: "nomic-prefix", name: "nomic-embed-text (prefixed)", adi: 0.697, cosqa: 0.255, adv: 0.548, avg: 7.0, rAdi: 3, rCosqa: 10, rAdv: 8, tag: "nomic" },
+      { id: "openai-small", name: "text-embedding-3-small (OpenAI)", adi: 0.539, cosqa: 0.294, adv: 0.664, avg: 7.3, rAdi: 9, rCosqa: 7, rAdv: 6, tag: "openai" },
+      { id: "bge-m3", name: "bge-m3 (raw)", adi: 0.599, cosqa: 0.267, adv: 0.533, avg: 8.0, rAdi: 6, rCosqa: 9, rAdv: 9, tag: "local" },
+      { id: "nomic", name: "nomic-embed-text (raw)", adi: 0.501, cosqa: 0.267, adv: 0.528, avg: 9.3, rAdi: 10, rCosqa: 8, rAdv: 10, tag: "local" },
+      { id: "fts5-or", name: "SQLite FTS5 (OR-tokenized)", adi: 0.318, cosqa: 0.144, adv: 0.373, avg: 11.0, rAdi: 11, rCosqa: 11, rAdv: 11, tag: "fts" },
+    ];
+
+    const ABLATION_DATA = [
+      {
+        name: "embeddinggemma (code prefix)", short: "embeddinggemma",
+        baseline: { mrr10: 0.8044, hit1: 0.675, hit5: 0.950, ndcg10: 0.7522 },
+        noTests:  { mrr10: 0.8508, hit1: 0.750, hit5: 1.000, ndcg10: 0.8091 },
+        rrf:      { mrr10: 0.6552, hit1: 0.475, hit5: 0.925, ndcg10: 0.6648 },
+        rrfNoT:   { mrr10: 0.6961, hit1: 0.575, hit5: 0.950, ndcg10: 0.6949 },
+      },
+      {
+        name: "qwen3-embedding:0.6b (instruct)", short: "qwen3-0.6b",
+        baseline: { mrr10: 0.7072, hit1: 0.575, hit5: 0.875, ndcg10: 0.6853 },
+        noTests:  { mrr10: 0.7559, hit1: 0.600, hit5: 0.925, ndcg10: 0.7378 },
+        rrf:      { mrr10: 0.5436, hit1: 0.350, hit5: 0.800, ndcg10: 0.5684 },
+        rrfNoT:   { mrr10: 0.6205, hit1: 0.450, hit5: 0.875, ndcg10: 0.6295 },
+      },
+      {
+        name: "nomic-embed-text (prefixed)", short: "nomic-prefix",
+        baseline: { mrr10: 0.6967, hit1: 0.550, hit5: 0.875, ndcg10: 0.6662 },
+        noTests:  { mrr10: 0.7548, hit1: 0.625, hit5: 0.900, ndcg10: 0.7066 },
+        rrf:      { mrr10: 0.5463, hit1: 0.350, hit5: 0.750, ndcg10: 0.5489 },
+        rrfNoT:   { mrr10: 0.5801, hit1: 0.375, hit5: 0.800, ndcg10: 0.5850 },
+      },
+      {
+        name: "text-embedding-3-large (OpenAI)", short: "OpenAI 3-large",
+        baseline: { mrr10: 0.6117, hit1: 0.500, hit5: 0.750, ndcg10: 0.5727 },
+        noTests:  { mrr10: 0.7332, hit1: 0.650, hit5: 0.825, ndcg10: 0.6918 },
+        rrf:      { mrr10: 0.4872, hit1: 0.325, hit5: 0.750, ndcg10: 0.5009 },
+        rrfNoT:   { mrr10: 0.6057, hit1: 0.500, hit5: 0.775, ndcg10: 0.5991 },
+      },
+    ];
+
+    // =========================================================================
+    // Tooltip helper
+    // =========================================================================
+    const tooltip = document.getElementById("tooltip");
+    function showTip(evt, html) {
+      tooltip.innerHTML = html;
+      tooltip.classList.add("visible");
+      moveTip(evt);
+    }
+    function moveTip(evt) {
+      const pad = 14;
+      const rect = tooltip.getBoundingClientRect();
+      let x = evt.clientX + pad;
+      let y = evt.clientY + pad;
+      if (x + rect.width > window.innerWidth - 10) x = evt.clientX - rect.width - pad;
+      if (y + rect.height > window.innerHeight - 10) y = evt.clientY - rect.height - pad;
+      tooltip.style.left = Math.max(8, x) + "px";
+      tooltip.style.top = Math.max(8, y) + "px";
+    }
+    function hideTip() {
+      tooltip.classList.remove("visible");
+    }
+
+    // Active pill styling helper
+    function setActivePill(container, attr, val) {
+      container.querySelectorAll("button").forEach(btn => {
+        const active = btn.dataset[attr] === val;
+        btn.style.backgroundColor = active ? "var(--primary)" : "transparent";
+        btn.style.color = active ? "var(--primary-foreground)" : "var(--muted-foreground)";
+        btn.style.borderColor = active ? "var(--primary)" : "var(--border)";
+      });
+    }
+
+    function colorForMain(d) {
+      if (d.winner) return "var(--primary)";
+      if (d.group === "openai") return "var(--chart-1)";
+      if (d.isCandle) return "var(--warning)";
+      if (d.isFts) return "var(--muted-foreground)";
+      return "var(--chart-2)";
+    }
+
+    // =========================================================================
+    // CHART 1: Headline Leaderboard
+    // =========================================================================
+    let c1Metric = "mrr10";
+    let c1Group = "all";
+
+    function renderChart1() {
+      const container = document.getElementById("chart-1");
+      const items = MAIN_DATA
+        .filter(d => c1Group === "all" || d.group === c1Group)
+        .slice()
+        .sort((a, b) => b[c1Metric] - a[c1Metric]);
+
+      const isPct = c1Metric.startsWith("hit");
+      const labelW = 225;
+      const rightW = 80;
+      const plotW = 440;
+      const W = labelW + plotW + rightW;
+      const rowH = 30;
+      const padTop = 8;
+      const padBot = 28;
+      const H = padTop + items.length * rowH + padBot;
+
+      const ticks = [0, 0.2, 0.4, 0.6, 0.8, 1.0];
+      let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[600px] h-auto block">`;
+
+      // Grid lines
+      ticks.forEach(t => {
+        const x = labelW + t * plotW;
+        svg += `<line x1="${x}" y1="${padTop}" x2="${x}" y2="${H - padBot}" stroke="var(--border)" stroke-width="1" />`;
+        svg += `<text x="${x}" y="${H - 8}" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">${isPct ? Math.round(t * 100) + "%" : t.toFixed(1)}</text>`;
+      });
+
+      items.forEach((d, i) => {
+        const y = padTop + i * rowH;
+        const val = d[c1Metric];
+        const bw = Math.max(2, val * plotW);
+        const col = colorForMain(d);
+        const op = d.isFts ? 0.45 : 0.92;
+        const txt = isPct ? (val * 100).toFixed(1) + "%" : val.toFixed(3);
+
+        svg += `<g class="c1-row cursor-pointer" data-id="${d.id}">
+          <rect x="0" y="${y}" width="${W}" height="${rowH}" fill="transparent" />
+          <text x="${labelW - 10}" y="${y + rowH / 2 + 4}" text-anchor="end" font-size="12"
+            font-weight="${d.winner ? "600" : "400"}"
+            fill="${d.winner ? "var(--foreground)" : "var(--muted-foreground)"}">${d.name}</text>
+          <rect class="bar-anim" x="${labelW}" y="${y + 5}" width="${val === 0 ? 0 : bw}" height="${rowH - 10}" rx="4" fill="${col}" fill-opacity="${op}" />
+          <text x="${labelW + (val === 0 ? 6 : bw + 8)}" y="${y + rowH / 2 + 4}" font-size="12"
+            font-weight="${d.winner ? "600" : "500"}"
+            fill="${d.winner ? "var(--foreground)" : "var(--muted-foreground)"}">${txt}</text>
+        </g>`;
+      });
+      svg += `</svg>`;
+      container.innerHTML = svg;
+
+      container.querySelectorAll(".c1-row").forEach(row => {
+        const d = MAIN_DATA.find(x => x.id === row.dataset.id);
+        row.addEventListener("mouseenter", e => {
+          row.querySelector("rect").setAttribute("fill", "var(--border)");
+          row.querySelector("rect").setAttribute("fill-opacity", "0.35");
+          showTip(e, `
+            <div class="font-semibold text-[var(--foreground)] mb-1">${d.name}</div>
+            <div class="grid grid-cols-2 gap-x-4 gap-y-0.5 text-[var(--muted-foreground)] tabular-nums">
+              <span>MRR@10:</span><span class="text-right font-medium text-[var(--foreground)]">${d.mrr10.toFixed(3)}</span>
+              <span>Hit@1 / @5 / @10:</span><span class="text-right text-[var(--foreground)]">${Math.round(d.hit1*100)}% / ${Math.round(d.hit5*100)}% / ${Math.round(d.hit10*100)}%</span>
+              <span>NDCG@10:</span><span class="text-right text-[var(--foreground)]">${d.ndcg10.toFixed(3)}</span>
+              <span>Dimensions:</span><span class="text-right text-[var(--foreground)]">${d.dims ?? "—"}</span>
+              <span>Query p50:</span><span class="text-right text-[var(--foreground)]">${d.p50_ms} ms</span>
+              <span>Index 4k syms:</span><span class="text-right text-[var(--foreground)]">${d.idx_s} s</span>
+              <span>Sep (Δcos):</span><span class="text-right text-[var(--foreground)]">${d.sep !== null ? "+" + d.sep.toFixed(3) : "—"}</span>
+            </div>
+          `);
+        });
+        row.addEventListener("mousemove", moveTip);
+        row.addEventListener("mouseleave", () => {
+          row.querySelector("rect").setAttribute("fill", "transparent");
+          row.querySelector("rect").removeAttribute("fill-opacity");
+          hideTip();
+        });
+      });
+
+      setActivePill(document.getElementById("c1-metrics"), "metric", c1Metric);
+      setActivePill(document.getElementById("c1-filters"), "group", c1Group);
+    }
+
+    document.getElementById("c1-metrics").addEventListener("click", e => {
+      if (e.target.dataset.metric) { c1Metric = e.target.dataset.metric; renderChart1(); }
+    });
+    document.getElementById("c1-filters").addEventListener("click", e => {
+      if (e.target.dataset.group) { c1Group = e.target.dataset.group; renderChart1(); }
+    });
+
+    // =========================================================================
+    // CHART 2: Prefix Impact Dumbbell
+    // =========================================================================
+    let c2Metric = "mrr10";
+    function renderChart2() {
+      const container = document.getElementById("chart-2");
+      const isHit = c2Metric === "hit1";
+      const minV = isHit ? 25 : 0.44;
+      const maxV = isHit ? 78 : 0.88;
+      const refV = isHit ? 50.0 : 0.612;
+
+      const labelW = 200;
+      const plotW = 470;
+      const rightW = 60;
+      const W = labelW + plotW + rightW;
+      const rowH = 74;
+      const padTop = 34;
+      const padBot = 30;
+      const H = padTop + PREFIX_PAIRS.length * rowH + padBot;
+      const xOf = v => labelW + ((v - minV) / (maxV - minV)) * plotW;
+
+      let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[580px] h-auto block">`;
+
+      // Grid ticks
+      const ticks = isHit ? [30, 40, 50, 60, 70] : [0.5, 0.6, 0.7, 0.8];
+      ticks.forEach(t => {
+        const x = xOf(t);
+        svg += `<line x1="${x}" y1="${padTop - 6}" x2="${x}" y2="${H - padBot}" stroke="var(--border)" stroke-width="1" />`;
+        svg += `<text x="${x}" y="${H - 8}" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">${isHit ? t + "%" : t.toFixed(1)}</text>`;
+      });
+
+      // OpenAI reference line
+      const rx = xOf(refV);
+      svg += `<line x1="${rx}" y1="${padTop - 8}" x2="${rx}" y2="${H - padBot}" stroke="var(--chart-1)" stroke-width="1.5" stroke-dasharray="4 4" />`;
+      svg += `<text x="${rx}" y="${padTop - 14}" text-anchor="middle" fill="var(--chart-1)" font-size="12" font-weight="500">OpenAI 3-large (${isHit ? "50%" : "0.612"})</text>`;
+
+      PREFIX_PAIRS.forEach((p, i) => {
+        const cy = padTop + i * rowH + rowH / 2;
+        const v0 = isHit ? p.rawH1 : p.rawMrr;
+        const v1 = isHit ? p.prefH1 : p.prefMrr;
+        const x0 = xOf(v0);
+        const x1 = xOf(v1);
+        const col = p.winner ? "var(--primary)" : "var(--success)";
+        const deltaStr = isHit ? `+${(v1 - v0).toFixed(0)}pp Hit@1` : `+${(v1 - v0).toFixed(3)} MRR`;
+
+        svg += `<g class="c2-row cursor-pointer" data-idx="${i}">
+          <rect x="0" y="${cy - rowH/2}" width="${W}" height="${rowH}" fill="transparent" />
+          <text x="${labelW - 12}" y="${cy + 4}" text-anchor="end" font-size="12" font-weight="${p.winner ? "600" : "500"}" fill="var(--foreground)">${p.name}</text>
+          <line x1="${x0 + 8}" y1="${cy}" x2="${x1 - 10}" y2="${cy}" stroke="${col}" stroke-width="3" stroke-linecap="round" />
+          <polygon points="${x1 - 6},${cy} ${x1 - 15},${cy - 5} ${x1 - 15},${cy + 5}" fill="${col}" />
+          <circle cx="${x0}" cy="${cy}" r="6" fill="var(--muted-foreground)" />
+          <circle cx="${x1}" cy="${cy}" r="7" fill="${col}" />
+          <text x="${x0 - 11}" y="${cy + 4}" text-anchor="end" font-size="12" fill="var(--muted-foreground)">${isHit ? v0.toFixed(0) + "%" : v0.toFixed(3)}</text>
+          <text x="${x1 + 12}" y="${cy + 4}" text-anchor="start" font-size="12" font-weight="600" fill="var(--foreground)">${isHit ? v1.toFixed(0) + "%" : v1.toFixed(3)}</text>
+          <text x="${(x0 + x1) / 2}" y="${cy - 12}" text-anchor="middle" font-size="12" font-weight="600" fill="${col}">${deltaStr}</text>
+        </g>`;
+      });
+
+      svg += `</svg>`;
+      container.innerHTML = svg;
+
+      container.querySelectorAll(".c2-row").forEach(row => {
+        const p = PREFIX_PAIRS[+row.dataset.idx];
+        row.addEventListener("mouseenter", e => {
+          showTip(e, `
+            <div class="font-semibold text-[var(--foreground)] mb-1">${p.name}</div>
+            <div class="space-y-1 text-[var(--muted-foreground)]">
+              <div>MRR@10: <strong class="text-[var(--foreground)]">${p.rawMrr.toFixed(3)} → ${p.prefMrr.toFixed(3)}</strong> (+${(p.prefMrr-p.rawMrr).toFixed(3)})</div>
+              <div>Hit@1: <strong class="text-[var(--foreground)]">${p.rawH1}% → ${p.prefH1}%</strong> (+${(p.prefH1-p.rawH1).toFixed(0)}pp)</div>
+              <div class="pt-1 border-t border-[var(--border)] font-mono text-[11px] break-all">
+                <div>doc: ${p.docPrefix}</div>
+                <div>qry: ${p.queryPrefix}</div>
+              </div>
+            </div>
+          `);
+        });
+        row.addEventListener("mousemove", moveTip);
+        row.addEventListener("mouseleave", hideTip);
+      });
+      setActivePill(document.getElementById("c2-metric"), "metric", c2Metric);
+    }
+
+    document.getElementById("c2-metric").addEventListener("click", e => {
+      if (e.target.dataset.metric) { c2Metric = e.target.dataset.metric; renderChart2(); }
+    });
+
+    // =========================================================================
+    // CHART 3: Per-Category Heatmap
+    // =========================================================================
+    const CATS = [
+      { key: "conceptual", label: "Conceptual" },
+      { key: "mechanism", label: "Mechanism" },
+      { key: "nl", label: "Natural lang" },
+      { key: "typescript", label: "TypeScript" },
+      { key: "error", label: "Error & edge" },
+    ];
+    let c3Sort = "mrr10";
+
+    function heatFill(v) {
+      // Smooth semantic tint using opacity on success/error so it adapts cleanly to light & dark themes
+      if (v >= 0.70) return { bg: "var(--success)", op: 0.25 + (v - 0.70) * 1.4 };
+      if (v >= 0.50) return { bg: "var(--success)", op: 0.08 + (v - 0.50) * 0.75 };
+      if (v >= 0.35) return { bg: "var(--warning)", op: 0.14 };
+      return { bg: "var(--error)", op: 0.22 + (0.35 - v) * 0.7 };
+    }
+
+    function renderChart3() {
+      const container = document.getElementById("chart-3");
+      const rows = MAIN_DATA.filter(d => d.id !== "fts5").slice().sort((a, b) => {
+        if (c3Sort === "mrr10") return b.mrr10 - a.mrr10;
+        return b.cats[c3Sort] - a.cats[c3Sort];
+      });
+
+      // Compute ranks per category
+      const ranks = {};
+      CATS.forEach(c => {
+        const sorted = rows.slice().sort((a, b) => b.cats[c.key] - a.cats[c.key]);
+        ranks[c.key] = {};
+        sorted.forEach((d, idx) => { ranks[c.key][d.id] = idx + 1; });
+      });
+
+      const labelW = 225;
+      const cellW = 94;
+      const cellH = 30;
+      const headH = 32;
+      const W = labelW + CATS.length * cellW + 8;
+      const H = headH + rows.length * cellH + 8;
+
+      let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[620px] h-auto block">`;
+
+      // Clickable headers
+      CATS.forEach((c, ci) => {
+        const cx = labelW + ci * cellW + cellW / 2;
+        const active = c3Sort === c.key;
+        svg += `<g class="c3-head cursor-pointer" data-cat="${c.key}">
+          <rect x="${labelW + ci * cellW + 2}" y="2" width="${cellW - 4}" height="${headH - 6}" rx="5"
+            fill="${active ? "var(--primary)" : "transparent"}" fill-opacity="${active ? 0.15 : 0}" />
+          <text x="${cx}" y="${headH - 11}" text-anchor="middle" font-size="12"
+            font-weight="${active ? "600" : "500"}"
+            fill="${active ? "var(--primary)" : "var(--muted-foreground)"}">${c.label}${active ? " ↓" : ""}</text>
+        </g>`;
+      });
+
+      rows.forEach((d, ri) => {
+        const y = headH + ri * cellH;
+        svg += `<text x="${labelW - 10}" y="${y + cellH / 2 + 4}" text-anchor="end" font-size="12"
+          font-weight="${d.winner ? "600" : "400"}"
+          fill="${d.winner ? "var(--primary)" : "var(--foreground)"}">${d.name}</text>`;
+
+        CATS.forEach((c, ci) => {
+          const x = labelW + ci * cellW;
+          const v = d.cats[c.key];
+          const rk = ranks[c.key][d.id];
+          const hf = heatFill(v);
+          svg += `<g class="c3-cell cursor-pointer" data-id="${d.id}" data-cat="${c.key}">
+            <rect x="${x + 2}" y="${y + 2}" width="${cellW - 4}" height="${cellH - 4}" rx="4"
+              fill="${hf.bg}" fill-opacity="${Math.min(0.65, hf.op).toFixed(2)}" stroke="var(--border)" stroke-width="0.6" />
+            <text x="${x + cellW / 2}" y="${y + cellH / 2 + 4}" text-anchor="middle" font-size="12"
+              font-weight="${rk === 1 || d.winner ? "600" : "400"}"
+              fill="${v < 0.30 ? "var(--error)" : "var(--foreground)"}">${v.toFixed(3)}</text>
+          </g>`;
+        });
+      });
+
+      svg += `</svg>`;
+      container.innerHTML = svg;
+
+      container.querySelectorAll(".c3-head").forEach(h => {
+        h.addEventListener("click", () => { c3Sort = h.dataset.cat; renderChart3(); });
+      });
+      container.querySelectorAll(".c3-cell").forEach(cell => {
+        const d = MAIN_DATA.find(x => x.id === cell.dataset.id);
+        const catObj = CATS.find(x => x.key === cell.dataset.cat);
+        const v = d.cats[catObj.key];
+        const rk = ranks[catObj.key][d.id];
+        cell.addEventListener("mouseenter", e => {
+          cell.querySelector("rect").setAttribute("stroke", "var(--foreground)");
+          cell.querySelector("rect").setAttribute("stroke-width", "1.4");
+          showTip(e, `
+            <div class="font-semibold text-[var(--foreground)]">${d.name}</div>
+            <div class="text-[var(--muted-foreground)] mt-1">
+              Category: <strong class="text-[var(--foreground)]">${catObj.label}</strong> (8 queries)<br/>
+              MRR@10: <strong class="text-[var(--foreground)]">${v.toFixed(3)}</strong> (Rank #${rk} of 12)
+            </div>
+          `);
+        });
+        cell.addEventListener("mousemove", moveTip);
+        cell.addEventListener("mouseleave", () => {
+          cell.querySelector("rect").setAttribute("stroke", "var(--border)");
+          cell.querySelector("rect").setAttribute("stroke-width", "0.6");
+          hideTip();
+        });
+      });
+
+      document.getElementById("c3-reset").textContent = c3Sort === "mrr10" ? "Sorted: Overall MRR@10" : "Reset to Overall MRR@10";
+    }
+
+    document.getElementById("c3-reset").addEventListener("click", () => { c3Sort = "mrr10"; renderChart3(); });
+
+    // =========================================================================
+    // CHART 4: Cross-Benchmark Synchronized 3-Panel
+    // =========================================================================
+    let c4Sort = "avg";
+    let c4Hover = null;
+
+    function colorForCross(d) {
+      if (d.tag === "winner") return "var(--primary)";
+      if (d.tag === "nomic") return "var(--warning)";
+      if (d.tag === "openai") return "var(--chart-1)";
+      if (d.tag === "fts") return "var(--muted-foreground)";
+      return "var(--chart-2)";
+    }
+
+    function renderChart4() {
+      const container = document.getElementById("chart-4");
+      const items = CROSS_DATA.slice().sort((a, b) => {
+        if (c4Sort === "avg") return a.avg - b.avg;
+        return b[c4Sort] - a[c4Sort];
+      });
+
+      const labelW = 215;
+      const panelW = 148;
+      const gap = 24;
+      const W = labelW + 3 * panelW + 2 * gap + 12;
+      const headH = 38;
+      const rowH = 29;
+      const H = headH + items.length * rowH + 14;
+
+      const panels = [
+        { key: "adi", title: "adi-family", sub: "MRR@10", max: 0.96, rKey: "rAdi" },
+        { key: "cosqa", title: "CoSQA", sub: "NDCG@10", max: 0.52, rKey: "rCosqa" },
+        { key: "adv", title: "AdvTest", sub: "NDCG@10", max: 1.06, rKey: "rAdv" },
+      ];
+
+      let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[660px] h-auto block">`;
+
+      panels.forEach((p, pi) => {
+        const px = labelW + pi * (panelW + gap);
+        svg += `<text x="${px}" y="15" font-size="12" font-weight="600" fill="var(--foreground)">${p.title}</text>`;
+        svg += `<text x="${px}" y="30" font-size="12" fill="var(--muted-foreground)">${p.sub}</text>`;
+        svg += `<line x1="${px}" y1="${headH}" x2="${px}" y2="${H - 10}" stroke="var(--border)" stroke-width="1" />`;
+      });
+
+      items.forEach((d, i) => {
+        const y = headH + i * rowH;
+        const col = colorForCross(d);
+        const dim = c4Hover && c4Hover !== d.id;
+        const rowOp = dim ? 0.25 : 1;
+
+        svg += `<g class="c4-row cursor-pointer" data-id="${d.id}" opacity="${rowOp}">
+          <rect x="0" y="${y}" width="${W}" height="${rowH}" fill="transparent" />
+          <text x="${labelW - 10}" y="${y + rowH / 2 + 4}" text-anchor="end" font-size="12"
+            font-weight="${d.tag === "winner" || d.tag === "nomic" ? "600" : "400"}"
+            fill="${d.tag === "winner" ? "var(--primary)" : d.tag === "nomic" ? "var(--warning)" : "var(--foreground)"}">${d.name}</text>`;
+
+        panels.forEach((p, pi) => {
+          const px = labelW + pi * (panelW + gap);
+          const v = d[p.key];
+          const bw = (v / p.max) * (panelW - 44);
+          svg += `<rect x="${px}" y="${y + 5}" width="${bw}" height="${rowH - 10}" rx="3.5" fill="${col}" fill-opacity="${d.tag === "fts" ? 0.45 : 0.9}" />`;
+          svg += `<text x="${px + bw + 6}" y="${y + rowH / 2 + 4}" font-size="12" fill="var(--muted-foreground)">${v.toFixed(3)}</text>`;
+        });
+
+        svg += `</g>`;
+      });
+
+      svg += `</svg>`;
+      container.innerHTML = svg;
+
+      container.querySelectorAll(".c4-row").forEach(row => {
+        const d = CROSS_DATA.find(x => x.id === row.dataset.id);
+        row.addEventListener("mouseenter", e => {
+          c4Hover = d.id;
+          container.querySelectorAll(".c4-row").forEach(r => {
+            r.setAttribute("opacity", r.dataset.id === d.id ? "1" : "0.25");
+          });
+          showTip(e, `
+            <div class="font-semibold text-[var(--foreground)] mb-1">${d.name}</div>
+            <div class="grid grid-cols-2 gap-x-4 gap-y-0.5 text-[var(--muted-foreground)] tabular-nums">
+              <span>adi-family MRR@10:</span><span class="text-right text-[var(--foreground)] font-medium">${d.adi.toFixed(3)} (#${d.rAdi})</span>
+              <span>CoSQA NDCG@10:</span><span class="text-right text-[var(--foreground)] font-medium">${d.cosqa.toFixed(3)} (#${d.rCosqa})</span>
+              <span>AdvTest NDCG@10:</span><span class="text-right text-[var(--foreground)] font-medium">${d.adv.toFixed(3)} (#${d.rAdv})</span>
+              <span>Average rank:</span><span class="text-right text-[var(--foreground)] font-semibold">${d.avg.toFixed(1)}</span>
+            </div>
+          `);
+        });
+        row.addEventListener("mousemove", moveTip);
+        row.addEventListener("mouseleave", () => {
+          c4Hover = null;
+          container.querySelectorAll(".c4-row").forEach(r => r.setAttribute("opacity", "1"));
+          hideTip();
+        });
+      });
+
+      setActivePill(document.getElementById("c4-sort"), "sort", c4Sort);
+    }
+
+    document.getElementById("c4-sort").addEventListener("click", e => {
+      if (e.target.dataset.sort) { c4Sort = e.target.dataset.sort; renderChart4(); }
+    });
+
+    // =========================================================================
+    // CHART 5: Pipeline Ablations
+    // =========================================================================
+    let c5Metric = "mrr10";
+    function renderChart5() {
+      const container = document.getElementById("chart-5");
+      const isPct = c5Metric.startsWith("hit");
+      const variants = [
+        { key: "baseline", label: "Baseline (4,011 syms)", col: "var(--muted-foreground)", op: 0.55 },
+        { key: "noTests",  label: "+ Exclude unit tests (3,141)", col: "var(--success)", op: 0.92 },
+        { key: "rrf",      label: "+ Hybrid RRF (w=0.2)", col: "var(--error)", op: 0.88 },
+        { key: "rrfNoT",   label: "+ Hybrid RRF + no tests", col: "var(--warning)", op: 0.82 },
+      ];
+
+      const padL = 44, padR = 16, padTop = 26, padBot = 56;
+      const W = 720, H = 310;
+      const plotW = W - padL - padR;
+      const plotH = H - padTop - padBot;
+      const groupW = plotW / ABLATION_DATA.length;
+      const barW = 28;
+      const gap = 5;
+
+      let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[580px] h-auto block">`;
+
+      // Horizontal grid
+      [0, 0.25, 0.5, 0.75, 1.0].forEach(t => {
+        const y = padTop + (1 - t) * plotH;
+        svg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-width="1" />`;
+        svg += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="12" fill="var(--muted-foreground)">${isPct ? Math.round(t*100)+"%" : t.toFixed(2)}</text>`;
+      });
+
+      ABLATION_DATA.forEach((m, gi) => {
+        const gx = padL + gi * groupW + groupW / 2;
+        const totalBarsW = variants.length * barW + (variants.length - 1) * gap;
+        const startX = gx - totalBarsW / 2;
+
+        variants.forEach((v, vi) => {
+          const val = m[v.key][c5Metric];
+          const baseVal = m.baseline[c5Metric];
+          const delta = val - baseVal;
+          const bh = val * plotH;
+          const bx = startX + vi * (barW + gap);
+          const by = padTop + plotH - bh;
+          const lbl = isPct ? Math.round(val * 100) + "%" : val.toFixed(2);
+
+          svg += `<g class="c5-bar cursor-pointer" data-g="${gi}" data-v="${v.key}">
+            <rect class="bar-anim" x="${bx}" y="${by}" width="${barW}" height="${bh}" rx="4" fill="${v.col}" fill-opacity="${v.op}" />
+            <text x="${bx + barW / 2}" y="${by - 6}" text-anchor="middle" font-size="12"
+              font-weight="${v.key === "noTests" ? "600" : "400"}"
+              fill="${v.key === "noTests" ? "var(--success)" : "var(--muted-foreground)"}">${lbl}</text>
+          </g>`;
+        });
+
+        svg += `<text x="${gx}" y="${H - 34}" text-anchor="middle" font-size="12" font-weight="500" fill="var(--foreground)">${m.short}</text>`;
+      });
+
+      // Legend along bottom
+      let lx = padL;
+      variants.forEach(v => {
+        svg += `<rect x="${lx}" y="${H - 16}" width="10" height="10" rx="2" fill="${v.col}" fill-opacity="${v.op}" />`;
+        svg += `<text x="${lx + 15}" y="${H - 7}" font-size="12" fill="var(--muted-foreground)">${v.label}</text>`;
+        lx += v.label.length * 6.5 + 28;
+      });
+
+      svg += `</svg>`;
+      container.innerHTML = svg;
+
+      container.querySelectorAll(".c5-bar").forEach(bar => {
+        const m = ABLATION_DATA[+bar.dataset.g];
+        const vKey = bar.dataset.v;
+        const vObj = variants.find(x => x.key === vKey);
+        const cur = m[vKey];
+        const base = m.baseline;
+        const dMrr = cur.mrr10 - base.mrr10;
+        const dH1 = (cur.hit1 - base.hit1) * 100;
+        bar.addEventListener("mouseenter", e => {
+          showTip(e, `
+            <div class="font-semibold text-[var(--foreground)]">${m.name}</div>
+            <div class="text-[var(--muted-foreground)] mb-1">${vObj.label}</div>
+            <div class="grid grid-cols-2 gap-x-4 gap-y-0.5 text-[var(--muted-foreground)] tabular-nums">
+              <span>MRR@10:</span><span class="text-right font-medium text-[var(--foreground)]">${cur.mrr10.toFixed(3)} ${vKey !== "baseline" ? `(${dMrr >= 0 ? "+" : ""}${dMrr.toFixed(3)})` : ""}</span>
+              <span>Hit@1:</span><span class="text-right text-[var(--foreground)]">${(cur.hit1*100).toFixed(1)}% ${vKey !== "baseline" ? `(${dH1 >= 0 ? "+" : ""}${dH1.toFixed(1)}pp)` : ""}</span>
+              <span>Hit@5:</span><span class="text-right text-[var(--foreground)]">${(cur.hit5*100).toFixed(1)}%</span>
+              <span>NDCG@10:</span><span class="text-right text-[var(--foreground)]">${cur.ndcg10.toFixed(3)}</span>
+            </div>
+          `);
+        });
+        bar.addEventListener("mousemove", moveTip);
+        bar.addEventListener("mouseleave", hideTip);
+      });
+
+      setActivePill(document.getElementById("c5-metric"), "metric", c5Metric);
+    }
+
+    document.getElementById("c5-metric").addEventListener("click", e => {
+      if (e.target.dataset.metric) { c5Metric = e.target.dataset.metric; renderChart5(); }
+    });
+
+    // =========================================================================
+    // CHART 6: Speed vs Quality Pareto Scatter
+    // =========================================================================
+    let c6Axis = "latency";
+    function renderChart6() {
+      const container = document.getElementById("chart-6");
+      const pts = MAIN_DATA.filter(d => !d.isFts);
+      const isLat = c6Axis === "latency";
+
+      const padL = 52, padR = 24, padTop = 20, padBot = 40;
+      const W = 720, H = 320;
+      const plotW = W - padL - padR;
+      const plotH = H - padTop - padBot;
+
+      const xOf = d => {
+        if (isLat) {
+          const minL = Math.log10(16), maxL = Math.log10(1000);
+          return padL + ((Math.log10(d.p50_ms) - minL) / (maxL - minL)) * plotW;
+        }
+        return padL + ((d.idx_s - 20) / (165 - 20)) * plotW;
+      };
+      const yOf = mrr => padTop + (1 - (mrr - 0.45) / (0.86 - 0.45)) * plotH;
+
+      let svg = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[580px] h-auto block">`;
+
+      // Grid
+      const xTicks = isLat ? [20, 30, 50, 100, 200, 300, 500, 800] : [30, 50, 75, 100, 125, 150];
+      xTicks.forEach(t => {
+        const x = isLat
+          ? padL + ((Math.log10(t) - Math.log10(16)) / (Math.log10(1000) - Math.log10(16))) * plotW
+          : padL + ((t - 20) / (165 - 20)) * plotW;
+        svg += `<line x1="${x}" y1="${padTop}" x2="${x}" y2="${H - padBot}" stroke="var(--border)" stroke-width="1" />`;
+        svg += `<text x="${x}" y="${H - padBot + 16}" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">${t}${isLat ? "ms" : "s"}</text>`;
+      });
+
+      [0.5, 0.6, 0.7, 0.8].forEach(t => {
+        const y = yOf(t);
+        svg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-width="1" />`;
+        svg += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="12" fill="var(--muted-foreground)">${t.toFixed(1)}</text>`;
+      });
+
+      // Pareto line between nomic-prefix and embeddinggemma-prefix
+      const pNomic = pts.find(d => d.id === "nomic-prefix");
+      const pGemma = pts.find(d => d.id === "embeddinggemma-prefix");
+      svg += `<line x1="${xOf(pNomic)}" y1="${yOf(pNomic.mrr10)}" x2="${xOf(pGemma)}" y2="${yOf(pGemma.mrr10)}"
+        stroke="var(--primary)" stroke-width="1.5" stroke-dasharray="4 4" stroke-opacity="0.7" />`;
+
+      // Label subset for readability (all others visible on hover)
+      const labelSpec = {
+        "embeddinggemma-prefix": { dx: -12, dy: 4, anchor: "end", text: "embeddinggemma (prefix)" },
+        "nomic-prefix": { dx: 12, dy: -6, anchor: "start", text: "nomic (prefix)" },
+        "qwen3-0.6b-instruct": { dx: 12, dy: 4, anchor: "start", text: "qwen3-0.6b (instruct)" },
+        "openai-large": { dx: -12, dy: -8, anchor: "end", text: "OpenAI 3-large" },
+        "openai-small": { dx: -12, dy: 4, anchor: "end", text: "OpenAI 3-small" },
+        "candle-jina": { dx: -12, dy: 4, anchor: "end", text: "jina (Candle*)" },
+      };
+
+      pts.forEach(d => {
+        const cx = xOf(d);
+        const cy = yOf(d.mrr10);
+        const col = colorForMain(d);
+        const r = d.winner ? 8 : (d.id === "nomic-prefix" || d.id === "qwen3-0.6b-instruct" ? 6.5 : 5.5);
+        const ls = labelSpec[d.id];
+
+        svg += `<g class="c6-pt cursor-pointer" data-id="${d.id}">
+          <circle cx="${cx}" cy="${cy}" r="${r + 6}" fill="transparent" />
+          <circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}" stroke="var(--background)" stroke-width="1.5" />
+          ${ls ? `<text x="${cx + ls.dx}" y="${cy + ls.dy}" text-anchor="${ls.anchor}" font-size="12"
+            font-weight="${d.winner ? "600" : "400"}" fill="${d.winner ? "var(--foreground)" : "var(--muted-foreground)"}">${ls.text}</text>` : ""}
+        </g>`;
+      });
+
+      svg += `<text x="${padL + plotW / 2}" y="${H - 4}" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">${isLat ? "Query p50 latency (log scale — lower is faster)" : "Full-corpus index time for 4,011 symbols (seconds — lower is faster)"}</text>`;
+      svg += `</svg>`;
+      container.innerHTML = svg;
+
+      container.querySelectorAll(".c6-pt").forEach(pt => {
+        const d = MAIN_DATA.find(x => x.id === pt.dataset.id);
+        pt.addEventListener("mouseenter", e => {
+          showTip(e, `
+            <div class="font-semibold text-[var(--foreground)] mb-1">${d.name}</div>
+            <div class="grid grid-cols-2 gap-x-4 gap-y-0.5 text-[var(--muted-foreground)] tabular-nums">
+              <span>MRR@10:</span><span class="text-right font-medium text-[var(--foreground)]">${d.mrr10.toFixed(3)}</span>
+              <span>Query p50:</span><span class="text-right text-[var(--foreground)]">${d.p50_ms} ms</span>
+              <span>Index 4k syms:</span><span class="text-right text-[var(--foreground)]">${d.idx_s} s</span>
+              <span>Dimensions:</span><span class="text-right text-[var(--foreground)]">${d.dims}d</span>
+            </div>
+          `);
+        });
+        pt.addEventListener("mousemove", moveTip);
+        pt.addEventListener("mouseleave", hideTip);
+      });
+
+      setActivePill(document.getElementById("c6-axis"), "x", c6Axis);
+    }
+
+    document.getElementById("c6-axis").addEventListener("click", e => {
+      if (e.target.dataset.x) { c6Axis = e.target.dataset.x; renderChart6(); }
+    });
+
+    // Initial render
+    renderChart1();
+    renderChart2();
+    renderChart3();
+    renderChart4();
+    renderChart5();
+    renderChart6();
+  </script>
+</body>
+</html>

@@ -1,0 +1,406 @@
+{
+  "version": 1,
+  "description": "40 realistic developer & agent code-search queries across 5 categories on the adi-family Rust + TypeScript sub-corpus.",
+  "categories": [
+    "conceptual",
+    "mechanism",
+    "natural-language",
+    "typescript",
+    "error-edge"
+  ],
+  "queries": [
+    {
+      "id": "C01",
+      "category": "conceptual",
+      "query": "detect duplicated code with similar syntax tree shape ignoring variable names",
+      "targets": [
+        { "file": "crates/adi-indexer/src/clones.rs", "name": "near" },
+        { "file": "crates/adi-indexer/src/clones.rs", "name": "exact" },
+        { "file": "crates/adi-indexer/src/structure.rs", "name": "fingerprint" }
+      ],
+      "rationale": "Structural clone detection groups symbols by AST shape hash / simhash."
+    },
+    {
+      "id": "C02",
+      "category": "conceptual",
+      "query": "find all callers of a function recursively across the call graph",
+      "targets": [
+        { "file": "crates/adi-indexer/src/graph.rs", "name": "get_transitive_callers" },
+        { "file": "crates/adi-indexer/src/graph.rs", "name": "transitive" }
+      ],
+      "rationale": "Transitive caller traversal in the symbol reference graph."
+    },
+    {
+      "id": "C03",
+      "category": "conceptual",
+      "query": "detect circular dependencies or cycles between symbols in the call graph",
+      "targets": [
+        { "file": "crates/adi-indexer/src/graph.rs", "name": "detect_cycles" }
+      ],
+      "rationale": "Cycle detection over symbol references."
+    },
+    {
+      "id": "C04",
+      "category": "conceptual",
+      "query": "resolve which embedding backend a consumer like indexer or knowledge should use",
+      "targets": [
+        { "file": "crates/adi-embeddings/src/lib.rs", "name": "resolve" },
+        { "file": "crates/adi-embeddings/src/backend.rs", "name": "EmbeddingBackends::resolve" }
+      ],
+      "rationale": "Consumer -> assignment -> backend resolution in adi-embeddings."
+    },
+    {
+      "id": "C05",
+      "category": "conceptual",
+      "query": "generate or load a local TLS certificate authority and leaf cert for .adi domains",
+      "targets": [
+        { "file": "crates/adi-hive/src/tls.rs", "name": "prepare" },
+        { "file": "crates/adi-hive/src/tls.rs", "name": "load_or_create_ca" },
+        { "file": "crates/adi-hive/src/tls.rs", "name": "load_or_create_leaf" }
+      ],
+      "rationale": "Local CA and leaf certificate provisioning for Hive HTTPS proxy."
+    },
+    {
+      "id": "C06",
+      "category": "conceptual",
+      "query": "determine which functions in a codebase are unreachable dead code from entry points",
+      "targets": [
+        { "file": "crates/adi-indexer/src/analyzer/reachability.rs", "name": "ReachabilityAnalyzer" },
+        { "file": "crates/adi-indexer/src/analyzer/reachability.rs", "name": "ReachabilityAnalyzer::compute_reachability" },
+        { "file": "crates/adi-indexer/src/analyzer/mod.rs", "name": "DeadCodeAnalyzer::analyze" }
+      ],
+      "rationale": "Reachability analysis from entry points."
+    },
+    {
+      "id": "C07",
+      "category": "conceptual",
+      "query": "classify whether two facts contradict each other or coexist using an LLM",
+      "targets": [
+        { "file": "crates/adi-facts/src/judge.rs", "name": "Judge" },
+        { "file": "crates/adi-facts/src/judge.rs", "name": "OllamaJudge" },
+        { "file": "crates/adi-facts/src/judge.rs", "name": "Relation" }
+      ],
+      "rationale": "Pairwise fact relation classifier in adi-facts."
+    },
+    {
+      "id": "C08",
+      "category": "conceptual",
+      "query": "fall back to secondary embedding providers when the primary embedder fails",
+      "targets": [
+        { "file": "crates/adi-embeddings/src/backend.rs", "name": "FailoverEmbedder" },
+        { "file": "crates/adi-embeddings/src/backend.rs", "name": "EmbeddingBackends::resolve" }
+      ],
+      "rationale": "Same-model fallback chain in adi-embeddings."
+    },
+    {
+      "id": "M01",
+      "category": "mechanism",
+      "query": "bound embedding batch size by padded character area to avoid quadratic attention blowup",
+      "targets": [
+        { "file": "crates/adi-indexer/src/indexer/mod.rs", "name": "compute_embeddings" }
+      ],
+      "rationale": "Padded area batching (`MAX_BATCH_PADDED_CHARS`) in compute_embeddings."
+    },
+    {
+      "id": "M02",
+      "category": "mechanism",
+      "query": "repeat symbol declaration before and after function body when constructing text to embed",
+      "targets": [
+        { "file": "crates/adi-indexer/src/indexer/mod.rs", "name": "build_embed_text" }
+      ],
+      "rationale": "Declaration-body-declaration sandwich in build_embed_text."
+    },
+    {
+      "id": "M03",
+      "category": "mechanism",
+      "query": "compute 64-bit simhash fingerprint over AST node kinds",
+      "targets": [
+        { "file": "crates/adi-indexer/src/structure.rs", "name": "simhash" },
+        { "file": "crates/adi-indexer/src/structure.rs", "name": "fingerprint" }
+      ],
+      "rationale": "64-bit simhash over tree-sitter node kinds."
+    },
+    {
+      "id": "M04",
+      "category": "mechanism",
+      "query": "check whether a TCP port is currently free and bindable on localhost",
+      "targets": [
+        { "file": "crates/adi-ports-manager/src/probe.rs", "name": "is_bindable" }
+      ],
+      "rationale": "TCP bind probe in adi-ports-manager."
+    },
+    {
+      "id": "M05",
+      "category": "mechanism",
+      "query": "envelope encryption wrapping a per-secret data encryption key with AAD",
+      "targets": [
+        { "file": "crates/adi-secrets/src/wrap.rs", "name": "wrap_dek" },
+        { "file": "crates/adi-secrets/src/wrap.rs", "name": "unwrap_dek" },
+        { "file": "crates/adi-secrets/src/wrap.rs", "name": "seal_value" }
+      ],
+      "rationale": "DEK wrapping and AAD-bound envelope encryption in adi-secrets."
+    },
+    {
+      "id": "M06",
+      "category": "mechanism",
+      "query": "detect if an incoming HTTP request is a WebSocket or protocol upgrade",
+      "targets": [
+        { "file": "crates/adi-hive/src/proxy.rs", "name": "is_upgrade_request" }
+      ],
+      "rationale": "HTTP Upgrade detection in Hive reverse proxy."
+    },
+    {
+      "id": "M07",
+      "category": "mechanism",
+      "query": "route an incoming HTTP host and path to the matching local service or mesh gateway",
+      "targets": [
+        { "file": "crates/adi-hive/src/proxy.rs", "name": "Router::route" },
+        { "file": "crates/adi-hive/src/proxy.rs", "name": "Router::matched_service" }
+      ],
+      "rationale": "Host/path routing table lookup in Hive proxy."
+    },
+    {
+      "id": "M08",
+      "category": "mechanism",
+      "query": "preprocess ports-manager template expressions inside a YAML config before deserializing",
+      "targets": [
+        { "file": "crates/adi-ports-manager/src/template.rs", "name": "preprocess" },
+        { "file": "crates/adi-ports-manager/src/template.rs", "name": "resolve" }
+      ],
+      "rationale": "Template preprocessing for `ports-manager.get(...)` calls."
+    },
+    {
+      "id": "N01",
+      "category": "natural-language",
+      "query": "encrypt and decrypt a secret value stored on disk",
+      "targets": [
+        { "file": "crates/adi-secrets/src/wrap.rs", "name": "seal_value" },
+        { "file": "crates/adi-secrets/src/wrap.rs", "name": "open_value" },
+        { "file": "crates/adi-secrets/src/wrap.rs", "name": "encrypt" },
+        { "file": "crates/adi-secrets/src/wrap.rs", "name": "decrypt" }
+      ],
+      "rationale": "Secret value encryption/decryption without naming seal_value/open_value."
+    },
+    {
+      "id": "N02",
+      "category": "natural-language",
+      "query": "watch directory for file edits and automatically update the code index",
+      "targets": [
+        { "file": "crates/adi-indexer/src/watcher.rs", "name": "Watcher" },
+        { "file": "crates/adi-indexer/src/watcher.rs", "name": "Watcher::watch_loop" },
+        { "file": "crates/adi-indexer/src/watcher.rs", "name": "should_process_event" },
+        { "file": "crates/adi-indexer/src/lib.rs", "name": "Indexer::start_watching" }
+      ],
+      "rationale": "Filesystem watcher for incremental re-indexing."
+    },
+    {
+      "id": "N03",
+      "category": "natural-language",
+      "query": "reserve a persistent port number for a named service so it stays the same across restarts",
+      "targets": [
+        { "file": "crates/adi-ports-manager/src/lib.rs", "name": "Ports::reserve" }
+      ],
+      "rationale": "Persistent port leasing in adi-ports-manager."
+    },
+    {
+      "id": "N04",
+      "category": "natural-language",
+      "query": "redirect plain HTTP traffic on port 80 to HTTPS",
+      "targets": [
+        { "file": "crates/adi-hive/src/proxy.rs", "name": "serve_redirect_https" }
+      ],
+      "rationale": "HTTP -> HTTPS redirect listener in Hive proxy."
+    },
+    {
+      "id": "N05",
+      "category": "natural-language",
+      "query": "find shortest path of function calls connecting two symbols",
+      "targets": [
+        { "file": "crates/adi-indexer/src/graph.rs", "name": "find_call_path" }
+      ],
+      "rationale": "Shortest path between two symbols in the call graph."
+    },
+    {
+      "id": "N06",
+      "category": "natural-language",
+      "query": "measure how many bits differ between two 64-bit hashes",
+      "targets": [
+        { "file": "crates/adi-indexer/src/structure.rs", "name": "hamming" }
+      ],
+      "rationale": "Hamming distance for 64-bit structural simhashes."
+    },
+    {
+      "id": "N07",
+      "category": "natural-language",
+      "query": "smoke test an embedding provider right now and check vector width and latency",
+      "targets": [
+        { "file": "crates/adi-embeddings/src/ondemand.rs", "name": "test_backend" },
+        { "file": "crates/adi-embeddings/src/ondemand.rs", "name": "test_manifest" },
+        { "file": "crates/adi-embeddings/src/ondemand.rs", "name": "ask" }
+      ],
+      "rationale": "On-demand embedding backend probe."
+    },
+    {
+      "id": "N08",
+      "category": "natural-language",
+      "query": "delete every secret belonging to a user when they are removed",
+      "targets": [
+        { "file": "crates/adi-secrets/src/lib.rs", "name": "Secrets::forget_user" }
+      ],
+      "rationale": "Per-user secret purge in adi-secrets."
+    },
+    {
+      "id": "T01",
+      "category": "typescript",
+      "query": "sign and verify tamper-proof OAuth state token using HMAC",
+      "targets": [
+        { "file": "apps/oauth-router/src/state.ts", "name": "signState" },
+        { "file": "apps/oauth-router/src/state.ts", "name": "verifyState" }
+      ],
+      "rationale": "HMAC-signed OAuth state parameter in oauth-router."
+    },
+    {
+      "id": "T02",
+      "category": "typescript",
+      "query": "validate that an OAuth redirect URL points to an allowed origin",
+      "targets": [
+        { "file": "apps/oauth-router/src/redirect.ts", "name": "allowedRedirect" },
+        { "file": "apps/oauth-router/src/redirect.ts", "name": "allowedOrigins" }
+      ],
+      "rationale": "Open-redirect protection in oauth-router."
+    },
+    {
+      "id": "T03",
+      "category": "typescript",
+      "query": "rate limit registration attempts using a Cloudflare Durable Object sliding window",
+      "targets": [
+        { "file": "apps/channel-router/src/rate_limiter.ts", "name": "RegisterLimiter" }
+      ],
+      "rationale": "Durable Object rate limiter in channel-router."
+    },
+    {
+      "id": "T04",
+      "category": "typescript",
+      "query": "compute HMAC-SHA256 hex digest for verifying Slack webhook signatures",
+      "targets": [
+        { "file": "apps/channel-router/src/adapters/slack.ts", "name": "hmacSha256Hex" },
+        { "file": "apps/channel-router/src/adapters/slack.ts", "name": "slackAdapter" }
+      ],
+      "rationale": "Slack webhook signature verification in channel-router."
+    },
+    {
+      "id": "T05",
+      "category": "typescript",
+      "query": "exchange Slack OAuth authorization code for a bot access token",
+      "targets": [
+        { "file": "apps/channel-router/src/adapters/slack.ts", "name": "slackExchangeCode" }
+      ],
+      "rationale": "Slack OAuth code exchange in channel-router."
+    },
+    {
+      "id": "T06",
+      "category": "typescript",
+      "query": "parse markdown text into blocks and render safe HTML without XSS links",
+      "targets": [
+        { "file": "design/elements/markdown.ts", "name": "renderMarkdown" },
+        { "file": "design/elements/markdown.ts", "name": "safeHref" },
+        { "file": "design/elements/markdown.ts", "name": "blocks" }
+      ],
+      "rationale": "Markdown parser, URL sanitizer, and DOM renderer in design/elements."
+    },
+    {
+      "id": "T07",
+      "category": "typescript",
+      "query": "record voice audio from browser microphone and transcribe speech dictation",
+      "targets": [
+        { "file": "design/elements/mic.ts", "name": "AdiMic" }
+      ],
+      "rationale": "Microphone & speech dictation web component."
+    },
+    {
+      "id": "T08",
+      "category": "typescript",
+      "query": "extract deep link start command parameter from a Telegram message",
+      "targets": [
+        { "file": "apps/channel-router/src/adapters/telegram.ts", "name": "startCommandArg" }
+      ],
+      "rationale": "Telegram `/start <code>` parser in channel-router."
+    },
+    {
+      "id": "E01",
+      "category": "error-edge",
+      "query": "truncate a long function body safely on a UTF-8 character boundary without panicking",
+      "targets": [
+        { "file": "crates/adi-indexer/src/indexer/mod.rs", "name": "symbol_body" }
+      ],
+      "rationale": "UTF-8 boundary-safe body truncation in adi-indexer."
+    },
+    {
+      "id": "E02",
+      "category": "error-edge",
+      "query": "validate that every embedding vector has finite floats and the expected dimension count",
+      "targets": [
+        { "file": "crates/adi-indexer/src/indexer/mod.rs", "name": "valid_embeddings" },
+        { "file": "crates/adi-indexer/src/indexer/mod.rs", "name": "embed_batch" }
+      ],
+      "rationale": "NaN/Inf and dimension mismatch validation on embedding batches."
+    },
+    {
+      "id": "E03",
+      "category": "error-edge",
+      "query": "detect and clean up a stale lock file left behind by a crashed process",
+      "targets": [
+        { "file": "crates/adi-ports-manager/src/lock.rs", "name": "is_stale" },
+        { "file": "crates/adi-ports-manager/src/lock.rs", "name": "FileLock" }
+      ],
+      "rationale": "Stale file lock detection in adi-ports-manager."
+    },
+    {
+      "id": "E04",
+      "category": "error-edge",
+      "query": "decide whether an existing TLS leaf certificate needs to be reissued because hosts changed or it is expiring",
+      "targets": [
+        { "file": "crates/adi-hive/src/tls.rs", "name": "reissue_reason" }
+      ],
+      "rationale": "Leaf certificate expiry / SAN drift check in Hive TLS."
+    },
+    {
+      "id": "E05",
+      "category": "error-edge",
+      "query": "detect when the running daemon binary on disk has been replaced by an upgrade",
+      "targets": [
+        { "file": "crates/adi-hive/src/main.rs", "name": "binary_replaced" },
+        { "file": "crates/adi-hive/src/main.rs", "name": "inode" }
+      ],
+      "rationale": "Inode-based binary replacement watcher in adi-hive."
+    },
+    {
+      "id": "E06",
+      "category": "error-edge",
+      "query": "extract JSON objects from noisy or markdown-wrapped LLM judge output",
+      "targets": [
+        { "file": "crates/adi-facts/src/judge.rs", "name": "json_array" },
+        { "file": "crates/adi-facts/src/judge.rs", "name": "json_objects" }
+      ],
+      "rationale": "Resilient JSON parsing for local LLM judge responses."
+    },
+    {
+      "id": "E07",
+      "category": "error-edge",
+      "query": "refuse to delete an embedding backend while a consumer is still assigned to it",
+      "targets": [
+        { "file": "crates/adi-embeddings/src/backend.rs", "name": "EmbeddingBackends::delete" }
+      ],
+      "rationale": "Guarded backend deletion in adi-embeddings."
+    },
+    {
+      "id": "E08",
+      "category": "error-edge",
+      "query": "connect to an upstream local service with a short timeout window",
+      "targets": [
+        { "file": "crates/adi-hive/src/proxy.rs", "name": "connect_within" }
+      ],
+      "rationale": "Bounded TCP connect timeout in Hive proxy."
+    }
+  ]
+}

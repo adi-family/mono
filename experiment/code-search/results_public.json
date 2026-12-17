@@ -1,0 +1,567 @@
+{
+  "generated_at": "2026-12-16T21:00:39Z",
+  "datasets": {
+    "cosqa": {
+      "meta": {
+        "source": "mteb/cosqa (official CoIR/MTEB test split)",
+        "docs": 20604,
+        "queries": 500
+      },
+      "models": [
+        {
+          "id": "fts5-or",
+          "label": "SQLite FTS5 (OR-tokenized BM25)",
+          "model": "fts5-or",
+          "metrics": {
+            "ndcg10": 0.1442,
+            "mrr10": 0.0986,
+            "hit1": 0.046,
+            "hit5": 0.134,
+            "hit10": 0.3
+          },
+          "calibration": null,
+          "dimensions": null,
+          "index_seconds": 0.12
+        },
+        {
+          "id": "embeddinggemma-prefix",
+          "label": "embeddinggemma (ollama, code prefix)",
+          "model": "embeddinggemma",
+          "metrics": {
+            "ndcg10": 0.4189,
+            "mrr10": 0.3198,
+            "hit1": 0.166,
+            "hit5": 0.52,
+            "hit10": 0.742
+          },
+          "calibration": {
+            "rel_mean": 0.5561,
+            "nonrel_mean": 0.1732,
+            "separation": 0.3829
+          },
+          "dimensions": 768,
+          "index_seconds": 256.03
+        },
+        {
+          "id": "embeddinggemma",
+          "label": "embeddinggemma (ollama, raw)",
+          "model": "embeddinggemma",
+          "metrics": {
+            "ndcg10": 0.3621,
+            "mrr10": 0.2723,
+            "hit1": 0.142,
+            "hit5": 0.424,
+            "hit10": 0.658
+          },
+          "calibration": {
+            "rel_mean": 0.5535,
+            "nonrel_mean": 0.2055,
+            "separation": 0.348
+          },
+          "dimensions": 768,
+          "index_seconds": 254.34
+        },
+        {
+          "id": "qwen3-0.6b-instruct",
+          "label": "qwen3-embedding:0.6b (ollama, instruct)",
+          "model": "qwen3-embedding:0.6b",
+          "metrics": {
+            "ndcg10": 0.3605,
+            "mrr10": 0.2801,
+            "hit1": 0.164,
+            "hit5": 0.434,
+            "hit10": 0.624
+          },
+          "calibration": {
+            "rel_mean": 0.7731,
+            "nonrel_mean": 0.3063,
+            "separation": 0.4668
+          },
+          "dimensions": 1024,
+          "index_seconds": 476.74
+        },
+        {
+          "id": "qwen3-0.6b",
+          "label": "qwen3-embedding:0.6b (ollama, raw)",
+          "model": "qwen3-embedding:0.6b",
+          "metrics": {
+            "ndcg10": 0.3608,
+            "mrr10": 0.2813,
+            "hit1": 0.16,
+            "hit5": 0.438,
+            "hit10": 0.62
+          },
+          "calibration": {
+            "rel_mean": 0.7536,
+            "nonrel_mean": 0.3359,
+            "separation": 0.4177
+          },
+          "dimensions": 1024,
+          "index_seconds": 476.74
+        },
+        {
+          "id": "nomic-prefix",
+          "label": "nomic-embed-text (ollama, prefixed)",
+          "model": "nomic-embed-text",
+          "metrics": {
+            "ndcg10": 0.2547,
+            "mrr10": 0.1977,
+            "hit1": 0.114,
+            "hit5": 0.308,
+            "hit10": 0.442
+          },
+          "calibration": {
+            "rel_mean": 0.6899,
+            "nonrel_mean": 0.5038,
+            "separation": 0.1861
+          },
+          "dimensions": 768,
+          "index_seconds": 158.03
+        },
+        {
+          "id": "nomic",
+          "label": "nomic-embed-text (ollama, raw)",
+          "model": "nomic-embed-text",
+          "metrics": {
+            "ndcg10": 0.2673,
+            "mrr10": 0.2074,
+            "hit1": 0.12,
+            "hit5": 0.322,
+            "hit10": 0.464
+          },
+          "calibration": {
+            "rel_mean": 0.6637,
+            "nonrel_mean": 0.4282,
+            "separation": 0.2355
+          },
+          "dimensions": 768,
+          "index_seconds": 155.56
+        },
+        {
+          "id": "bge-m3",
+          "label": "bge-m3 (ollama, raw)",
+          "model": "bge-m3",
+          "metrics": {
+            "ndcg10": 0.2667,
+            "mrr10": 0.1986,
+            "hit1": 0.104,
+            "hit5": 0.322,
+            "hit10": 0.492
+          },
+          "calibration": {
+            "rel_mean": 0.6016,
+            "nonrel_mean": 0.3767,
+            "separation": 0.2249
+          },
+          "dimensions": 1024,
+          "index_seconds": 428.77
+        },
+        {
+          "id": "mxbai",
+          "label": "mxbai-embed-large (ollama, raw)",
+          "model": "mxbai-embed-large",
+          "metrics": {
+            "ndcg10": 0.3388,
+            "mrr10": 0.2671,
+            "hit1": 0.162,
+            "hit5": 0.404,
+            "hit10": 0.574
+          },
+          "calibration": {
+            "rel_mean": 0.7388,
+            "nonrel_mean": 0.4321,
+            "separation": 0.3067
+          },
+          "dimensions": 1024,
+          "index_seconds": 337.27
+        },
+        {
+          "id": "openai-small",
+          "label": "text-embedding-3-small (openai)",
+          "model": "text-embedding-3-small",
+          "metrics": {
+            "ndcg10": 0.2939,
+            "mrr10": 0.2296,
+            "hit1": 0.14,
+            "hit5": 0.348,
+            "hit10": 0.506
+          },
+          "calibration": {
+            "rel_mean": 0.4636,
+            "nonrel_mean": 0.1148,
+            "separation": 0.3488
+          },
+          "dimensions": 1536,
+          "index_seconds": 114.56
+        },
+        {
+          "id": "openai-large",
+          "label": "text-embedding-3-large (openai)",
+          "model": "text-embedding-3-large",
+          "metrics": {
+            "ndcg10": 0.2992,
+            "mrr10": 0.2297,
+            "hit1": 0.128,
+            "hit5": 0.352,
+            "hit10": 0.528
+          },
+          "calibration": {
+            "rel_mean": 0.4016,
+            "nonrel_mean": 0.09,
+            "separation": 0.3117
+          },
+          "dimensions": 3072,
+          "index_seconds": 192.12
+        },
+        {
+          "id": "codestral-embed",
+          "label": "codestral-embed-2505 (openrouter)",
+          "model": "mistralai/codestral-embed-2505",
+          "metrics": {
+            "ndcg10": 0.3246,
+            "mrr10": 0.2473,
+            "hit1": 0.142,
+            "hit5": 0.396,
+            "hit10": 0.58
+          },
+          "calibration": {
+            "rel_mean": 0.6363,
+            "nonrel_mean": 0.3633,
+            "separation": 0.273
+          },
+          "dimensions": 1536,
+          "index_seconds": 358.38
+        },
+        {
+          "id": "qwen3-8b-instruct",
+          "label": "qwen3-embedding-8b (openrouter, instruct)",
+          "model": "qwen/qwen3-embedding-8b",
+          "metrics": {
+            "ndcg10": 0.434,
+            "mrr10": 0.3506,
+            "hit1": 0.216,
+            "hit5": 0.544,
+            "hit10": 0.704
+          },
+          "calibration": {
+            "rel_mean": 0.8087,
+            "nonrel_mean": 0.335,
+            "separation": 0.4736
+          },
+          "dimensions": 4096,
+          "index_seconds": 752.63
+        },
+        {
+          "id": "voyage-code-4",
+          "label": "voyage-code-4 (openrouter)",
+          "model": "mongodb/voyage-code-4",
+          "metrics": {
+            "ndcg10": 0.3113,
+            "mrr10": 0.2423,
+            "hit1": 0.134,
+            "hit5": 0.384,
+            "hit10": 0.536
+          },
+          "calibration": {
+            "rel_mean": 0.3612,
+            "nonrel_mean": 0.0473,
+            "separation": 0.3138
+          },
+          "dimensions": 1024,
+          "index_seconds": 420.98
+        }
+      ]
+    },
+    "advtest": {
+      "meta": {
+        "source": "google/code_x_glue_tc_nl_code_search_adv (docstring-stripped, anonymized)",
+        "docs": 5000,
+        "queries": 500,
+        "full": false
+      },
+      "models": [
+        {
+          "id": "fts5-or",
+          "label": "SQLite FTS5 (OR-tokenized BM25)",
+          "model": "fts5-or",
+          "metrics": {
+            "ndcg10": 0.373,
+            "mrr10": 0.3462,
+            "hit1": 0.296,
+            "hit5": 0.41,
+            "hit10": 0.458
+          },
+          "calibration": null,
+          "dimensions": null,
+          "index_seconds": 0.05
+        },
+        {
+          "id": "embeddinggemma-prefix",
+          "label": "embeddinggemma (ollama, code prefix)",
+          "model": "embeddinggemma",
+          "metrics": {
+            "ndcg10": 0.8971,
+            "mrr10": 0.8773,
+            "hit1": 0.834,
+            "hit5": 0.944,
+            "hit10": 0.958
+          },
+          "calibration": {
+            "rel_mean": 0.5782,
+            "nonrel_mean": 0.1477,
+            "separation": 0.4305
+          },
+          "dimensions": 768,
+          "index_seconds": 85.02
+        },
+        {
+          "id": "embeddinggemma",
+          "label": "embeddinggemma (ollama, raw)",
+          "model": "embeddinggemma",
+          "metrics": {
+            "ndcg10": 0.8704,
+            "mrr10": 0.8517,
+            "hit1": 0.808,
+            "hit5": 0.908,
+            "hit10": 0.928
+          },
+          "calibration": {
+            "rel_mean": 0.5523,
+            "nonrel_mean": 0.1384,
+            "separation": 0.4138
+          },
+          "dimensions": 768,
+          "index_seconds": 83.99
+        },
+        {
+          "id": "qwen3-0.6b-instruct",
+          "label": "qwen3-embedding:0.6b (ollama, instruct)",
+          "model": "qwen3-embedding:0.6b",
+          "metrics": {
+            "ndcg10": 0.7923,
+            "mrr10": 0.7637,
+            "hit1": 0.696,
+            "hit5": 0.854,
+            "hit10": 0.88
+          },
+          "calibration": {
+            "rel_mean": 0.6418,
+            "nonrel_mean": 0.2327,
+            "separation": 0.4091
+          },
+          "dimensions": 1024,
+          "index_seconds": 190.24
+        },
+        {
+          "id": "qwen3-0.6b",
+          "label": "qwen3-embedding:0.6b (ollama, raw)",
+          "model": "qwen3-embedding:0.6b",
+          "metrics": {
+            "ndcg10": 0.7848,
+            "mrr10": 0.7565,
+            "hit1": 0.692,
+            "hit5": 0.842,
+            "hit10": 0.872
+          },
+          "calibration": {
+            "rel_mean": 0.6453,
+            "nonrel_mean": 0.2417,
+            "separation": 0.4036
+          },
+          "dimensions": 1024,
+          "index_seconds": 190.24
+        },
+        {
+          "id": "nomic-prefix",
+          "label": "nomic-embed-text (ollama, prefixed)",
+          "model": "nomic-embed-text",
+          "metrics": {
+            "ndcg10": 0.5481,
+            "mrr10": 0.5094,
+            "hit1": 0.432,
+            "hit5": 0.614,
+            "hit10": 0.67
+          },
+          "calibration": {
+            "rel_mean": 0.7047,
+            "nonrel_mean": 0.5925,
+            "separation": 0.1122
+          },
+          "dimensions": 768,
+          "index_seconds": 59.15
+        },
+        {
+          "id": "nomic",
+          "label": "nomic-embed-text (ollama, raw)",
+          "model": "nomic-embed-text",
+          "metrics": {
+            "ndcg10": 0.528,
+            "mrr10": 0.4897,
+            "hit1": 0.408,
+            "hit5": 0.594,
+            "hit10": 0.648
+          },
+          "calibration": {
+            "rel_mean": 0.6186,
+            "nonrel_mean": 0.4872,
+            "separation": 0.1313
+          },
+          "dimensions": 768,
+          "index_seconds": 58.21
+        },
+        {
+          "id": "bge-m3",
+          "label": "bge-m3 (ollama, raw)",
+          "model": "bge-m3",
+          "metrics": {
+            "ndcg10": 0.5326,
+            "mrr10": 0.4949,
+            "hit1": 0.422,
+            "hit5": 0.6,
+            "hit10": 0.652
+          },
+          "calibration": {
+            "rel_mean": 0.5811,
+            "nonrel_mean": 0.4416,
+            "separation": 0.1395
+          },
+          "dimensions": 1024,
+          "index_seconds": 146.81
+        },
+        {
+          "id": "mxbai",
+          "label": "mxbai-embed-large (ollama, raw)",
+          "model": "mxbai-embed-large",
+          "metrics": {
+            "ndcg10": 0.6124,
+            "mrr10": 0.577,
+            "hit1": 0.502,
+            "hit5": 0.67,
+            "hit10": 0.724
+          },
+          "calibration": {
+            "rel_mean": 0.6667,
+            "nonrel_mean": 0.4703,
+            "separation": 0.1964
+          },
+          "dimensions": 1024,
+          "index_seconds": 124.06
+        },
+        {
+          "id": "openai-small",
+          "label": "text-embedding-3-small (openai)",
+          "model": "text-embedding-3-small",
+          "metrics": {
+            "ndcg10": 0.664,
+            "mrr10": 0.6273,
+            "hit1": 0.554,
+            "hit5": 0.722,
+            "hit10": 0.78
+          },
+          "calibration": {
+            "rel_mean": 0.3851,
+            "nonrel_mean": 0.0921,
+            "separation": 0.293
+          },
+          "dimensions": 1536,
+          "index_seconds": 31.95
+        },
+        {
+          "id": "openai-large",
+          "label": "text-embedding-3-large (openai)",
+          "model": "text-embedding-3-large",
+          "metrics": {
+            "ndcg10": 0.7906,
+            "mrr10": 0.7552,
+            "hit1": 0.672,
+            "hit5": 0.854,
+            "hit10": 0.9
+          },
+          "calibration": {
+            "rel_mean": 0.406,
+            "nonrel_mean": 0.0855,
+            "separation": 0.3205
+          },
+          "dimensions": 3072,
+          "index_seconds": 49.36
+        },
+        {
+          "id": "codestral-embed",
+          "label": "codestral-embed-2505 (openrouter)",
+          "model": "mistralai/codestral-embed-2505",
+          "metrics": {
+            "ndcg10": 0.9166,
+            "mrr10": 0.9,
+            "hit1": 0.86,
+            "hit5": 0.944,
+            "hit10": 0.968
+          },
+          "calibration": {
+            "rel_mean": 0.7366,
+            "nonrel_mean": 0.4011,
+            "separation": 0.3355
+          },
+          "dimensions": 1536,
+          "index_seconds": 94.75
+        },
+        {
+          "id": "voyage-code-4",
+          "label": "voyage-code-4 (openrouter)",
+          "model": "mongodb/voyage-code-4",
+          "metrics": {
+            "ndcg10": 0.8536,
+            "mrr10": 0.8287,
+            "hit1": 0.77,
+            "hit5": 0.902,
+            "hit10": 0.93
+          },
+          "calibration": {
+            "rel_mean": 0.5773,
+            "nonrel_mean": 0.2763,
+            "separation": 0.301
+          },
+          "dimensions": 1024,
+          "index_seconds": 69.08
+        },
+        {
+          "id": "gemini-embedding-001",
+          "label": "gemini-embedding-001 (openrouter)",
+          "model": "google/gemini-embedding-001",
+          "metrics": {
+            "ndcg10": 0.8915,
+            "mrr10": 0.8717,
+            "hit1": 0.822,
+            "hit5": 0.93,
+            "hit10": 0.952
+          },
+          "calibration": {
+            "rel_mean": 0.7245,
+            "nonrel_mean": 0.5229,
+            "separation": 0.2017
+          },
+          "dimensions": 3072,
+          "index_seconds": 251.72
+        },
+        {
+          "id": "qwen3-8b-instruct",
+          "label": "qwen3-embedding-8b (openrouter, instruct)",
+          "model": "qwen/qwen3-embedding-8b",
+          "metrics": {
+            "ndcg10": 0.8919,
+            "mrr10": 0.8715,
+            "hit1": 0.82,
+            "hit5": 0.932,
+            "hit10": 0.954
+          },
+          "calibration": {
+            "rel_mean": 0.6815,
+            "nonrel_mean": 0.2178,
+            "separation": 0.4637
+          },
+          "dimensions": 4096,
+          "index_seconds": 182.54
+        }
+      ]
+    }
+  }
+}
