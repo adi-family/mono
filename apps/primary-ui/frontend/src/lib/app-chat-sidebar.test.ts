@@ -383,11 +383,16 @@ test("agent groups respect persisted drag-and-drop order while keeping unordered
   );
 });
 
-test("activeThreadConversations returns running, waiting, and recently finished (<=20m) chats ordered by urgency and search", () => {
+test("activeThreadConversations returns running, waiting, starred, and recently finished (<=12h) chats ordered by urgency and search", () => {
   const now = Date.UTC(2026, 11, 13, 6, 45, 0);
   const rows = [
-    conversation("old-finished", { lastActivity: now - 25 * 60_000 }),
-    conversation("recent-finished", { lastActivity: now - 10 * 60_000, agent: "support" }),
+    conversation("old-finished", { lastActivity: now - 13 * 60 * 60_000 }),
+    conversation("old-starred", {
+      starred: true,
+      lastActivity: now - 48 * 60 * 60_000,
+      agent: "support",
+    }),
+    conversation("recent-finished", { lastActivity: now - 6 * 60 * 60_000, agent: "support" }),
     conversation("awaiting", { awaiting: true, lastActivity: now - 40 * 60_000, agent: "ops" }),
     conversation("running-old", { running: true, lastActivity: now - 50 * 60_000, agent: "ops" }),
     conversation("running-new", {
@@ -404,10 +409,10 @@ test("activeThreadConversations returns running, waiting, and recently finished 
 
   assert.deepEqual(
     activeThreadConversations(rows, "", now).map((item) => item.runId),
-    ["question", "running-new", "running-old", "awaiting", "recent-finished"],
+    ["question", "running-new", "running-old", "awaiting", "old-starred", "recent-finished"],
   );
   assert.deepEqual(
     activeThreadConversations(rows, "support", now).map((item) => item.runId),
-    ["question", "running-new", "recent-finished"],
+    ["question", "running-new", "old-starred", "recent-finished"],
   );
 });

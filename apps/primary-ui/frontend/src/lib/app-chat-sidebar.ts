@@ -131,9 +131,9 @@ function sorted(conversations: Conversation[]): Conversation[] {
   );
 }
 
-export const ACTIVE_THREAD_RECENT_MS = 20 * 60 * 1000;
+export const ACTIVE_THREAD_RECENT_MS = 12 * 60 * 60 * 1000;
 
-/** Running, waiting, and recently finished (within 20m) chats matching the current search, ordered by urgency then recency. */
+/** Running, waiting, starred, and recently finished (within 12h) chats matching the current search, ordered by urgency then recency. */
 export function activeThreadConversations(
   conversations: Conversation[],
   query: string,
@@ -147,6 +147,7 @@ export function activeThreadConversations(
         conversation.pendingQuestion ||
         conversation.running ||
         conversation.awaiting ||
+        conversation.starred ||
         (Number.isFinite(conversation.lastActivity) && conversation.lastActivity >= cutoff);
       if (!isActive) return false;
       if (!search) return true;
