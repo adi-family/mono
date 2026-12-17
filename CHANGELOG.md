@@ -20,6 +20,12 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.60.0 — 2026-12-17
+
+### Added
+
+- **Active threads GraphQL query (`activeThreads`)**: added `QueryRoot.activeThreads` returning `Conversation` items across all agents (needing answer, running, awaiting, starred, or recent) independently of `featured_agents` and per-agent pagination limits, and wired the primary UI chat sidebar to load active threads from it.
+
 ## 1.59.0 — 2026-12-17
 
 ### Added
