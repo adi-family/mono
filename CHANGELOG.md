@@ -20,6 +20,24 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.59.0 — 2026-12-17
+
+### Added
+
+- **GraphQL API & live WebSocket push**: added `/api/graphql` alongside live `/api/ws` subscriptions for primary UI pages (tasks, knowledge, agents, and chat), with automatic version gating (`>= 1.59.0` / Enterprise `>= 2026.41.0`) so older paired nodes fall back to REST cleanly without 502 errors.
+- **System access log & observability stack**: `adi-hive`, `adi-app`, and `adi-mono` record structured daily JSONL access logs shipped to VictoriaLogs with provisioned Grafana dashboards.
+- **Embedding backends settings & users settings**: manage embedding backends with consumer re-embed and live index status, plus Users settings in the primary UI.
+- **EmbedMessanger draft prefill**: prefill chat drafts via URL query parameters and `postMessage`.
+
+### Changed
+
+- **Canonical chat routes**: moved primary UI chat URLs from `/interface` to `/chats` and `/chats/:runId` (with legacy redirects preserved).
+
+### Fixed
+
+- **Faster `/api/agents` & agent launches**: batched session liveness, awaits, queues, and pending questions in `agents_state()` with atomic stale-PID cleanup, cutting local `/api/agents` latency by ~6×.
+- **Conversation pagination & sidebar stability**: fixed agent conversation **Load more** and eliminated unnecessary layout and sidebar rerenders.
+
 ## 1.58.0 — 2026-12-16
 
 ### Added
