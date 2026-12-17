@@ -94,6 +94,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS sessions_newest
     ON sessions (agent, started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sessions_by_id
+    ON sessions (id);
 CREATE TABLE IF NOT EXISTS turns (
     agent   TEXT    NOT NULL,
     session TEXT    NOT NULL,

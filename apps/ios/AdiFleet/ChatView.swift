@@ -107,10 +107,8 @@ struct ChatView: View {
 
     /// The conversation's own page on the panel's web UI.
     private static func panelPath(_ agent: String, _ run: String) -> String {
-        var components = URLComponents()
-        components.path = "/interface"
-        components.queryItems = [URLQueryItem(name: "agent", value: agent), URLQueryItem(name: "run", value: run)]
-        return components.string ?? "/interface"
+        let encoded = run.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? run
+        return "/chats/\(encoded)"
     }
 
     /// The service a URL names, if it names one on a machine this phone can reach:

@@ -3136,6 +3136,7 @@ Request naming one specific run of an agent — `POST /api/agents/run/peek` and 
 ```rust
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRef {
+    #[serde(default)]
     pub name: String,
     pub run_id: String,
     #[serde(default, flatten)]

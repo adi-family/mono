@@ -114,13 +114,17 @@ test("the active source follows the route, then the last launch, then the first 
   assert.equal(resolve("node=studio"), "studio");
   assert.equal(resolve("node="), undefined);
   assert.equal(resolve("agent=a", { agent: "a", source: "studio" }), undefined);
+  assert.equal(
+    resolveActiveSource(new URLSearchParams(""), sources, { agent: "a", source: "studio" }, true),
+    undefined,
+  );
   assert.equal(resolve("", { agent: "a", source: "studio" }), "studio");
   assert.equal(resolve("", { agent: "a", source: "gone" }), undefined);
 });
 
 test("new chat links carry the node only for a paired machine", () => {
-  assert.equal(newChatHref("a b"), "/interface?agent=a+b");
-  assert.equal(newChatHref("a", "studio"), "/interface?agent=a&node=studio");
+  assert.equal(newChatHref("a b"), "/chats?agent=a+b");
+  assert.equal(newChatHref("a", "studio"), "/chats?agent=a&node=studio");
 });
 
 test("previews collapse whitespace and stop at a title's length", () => {

@@ -8,7 +8,7 @@ import { ChatMutationNotice } from "./components/ChatMutationNotice";
 import { ShowcaseLayout } from "./components/ShowcaseLayout";
 import { Home } from "./pages/Home";
 import { AppChatProvider } from "./lib/app-chat-state";
-import { legacyChatDestination } from "./lib/primary-routes";
+import { legacyChatDestination, legacyInterfaceDestination } from "./lib/primary-routes";
 
 const Components = lazy(() =>
   import("./pages/Components").then((module) => ({ default: module.Components })),
@@ -55,7 +55,7 @@ function HomeEntry() {
   const { key } = useLocation();
   // A fresh mobile visit starts with the inbox; Home remains reachable from the tabs.
   if (key === "default" && window.matchMedia("(max-width: 767px)").matches) {
-    return <Navigate to="/interface" replace />;
+    return <Navigate to="/chats" replace />;
   }
   return <Home />;
 }
@@ -63,6 +63,12 @@ function HomeEntry() {
 function LegacyChatRedirect() {
   const { pathname } = useLocation();
   return <Navigate to={legacyChatDestination(pathname) ?? "/"} replace />;
+}
+
+function InterfaceRedirect() {
+  const { search } = useLocation();
+  const target = legacyInterfaceDestination(search);
+  return <Navigate to={target.to} state={target.state} replace />;
 }
 
 function TrailingSlashGuard() {
@@ -87,6 +93,7 @@ export default function App() {
         <Routes>
           <Route path="/index.html" element={<Navigate to="/" replace />} />
           <Route path="/chat/*" element={<LegacyChatRedirect />} />
+          <Route path="/interface" element={<InterfaceRedirect />} />
           <Route path="/embed/messanger" element={<EmbedMessanger />} />
           <Route path="/embed/messanger/full" element={<EmbedMessanger />} />
           <Route path="/embed/messenger" element={<EmbedMessanger />} />
@@ -107,7 +114,8 @@ export default function App() {
             <Route path="/settings/:section" element={<Settings />} />
             <Route path="/library" element={<Components />} />
             <Route path="/library/agents/layout-reviewer" element={<AgentChat />} />
-            <Route path="/interface" element={<Interface />} />
+            <Route path="/chats" element={<Interface />} />
+            <Route path="/chats/:runId" element={<Interface />} />
           </Route>
         </Routes>
       </Suspense>

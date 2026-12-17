@@ -88,6 +88,7 @@ function useListState() {
     activeAgentsPending,
     isCurrentSelection,
     openConversation,
+    rememberRunAgent,
     newConversationOn,
   } = useChatSelection();
   const { snapshot } = useChatThread();
@@ -202,6 +203,12 @@ function useListState() {
   useEffect(() => {
     const rows = indexResults.flatMap((result) => indexRows(result.data));
     setRemembered((current) => rememberRows(current, rows));
+    if (active && !active.agent) {
+      const matched = rows.find(
+        (row) => row.runId === active.runId && row.source === active.source && row.agent,
+      );
+      if (matched) rememberRunAgent(matched.runId, matched.agent, matched.source);
+    }
     // Hydrate agent metadata directly from Conversations' nested `agentInfo`, avoiding a separate Agents poll.
     sourceList.forEach((source, position) => {
       const agentsInfo = indexResults[position]?.data?.agentsInfo;
@@ -209,7 +216,7 @@ function useListState() {
         client.setQueryData(chatQueryKeys.agents(source), agentsInfo);
       }
     });
-  }, [indexResults, sourceList, client]);
+  }, [indexResults, sourceList, client, active, rememberRunAgent]);
 
   const sourceStates = sourceList.map((source, position) => {
     const result = indexResults[position];

@@ -36,7 +36,7 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const idOf = (ref) => JSON.stringify([ref.source ?? "", ref.agent, ref.runId]);
 const copy = (value) => structuredClone(value);
 const localName = (source) => source ?? "local";
-const conversationUrl = (ref) => `${origin}/interface?${new URLSearchParams({ agent: ref.agent, run: ref.runId, ...(ref.source ? { node: ref.source } : {}) })}`;
+const conversationUrl = (ref) => `${origin}/chats/${encodeURIComponent(ref.runId)}${ref.source ? `?${new URLSearchParams({ node: ref.source })}` : ""}`;
 const row = (ref) => `[data-slot="app-conversation-link"][data-source="${ref.source ?? ""}"][data-agent="${ref.agent}"][data-run="${ref.runId}"]`;
 const composer = '[data-slot="app-chat"] [data-slot="chat-composer-input"]';
 const chat = '[data-slot="app-chat"]';
@@ -365,7 +365,7 @@ try {
       assert.equal(await evaluate(`!!${q(row({ ...main, source, runId: "other-human" }))}`), false);
       assert.equal(await evaluate(`!!${q(row({ ...main, source, runId: "hidden-run" }))}`), false);
     }
-    assert.equal(await evaluate(`${q(row(remoteMain))}.getAttribute('href')`), `/interface?agent=${remoteMain.agent}&run=${remoteMain.runId}&node=${remote}`);
+    assert.equal(await evaluate(`${q(row(remoteMain))}.getAttribute('href')`), `/chats/${encodeURIComponent(remoteMain.runId)}?node=${remote}`);
   });
 
   await check("new chat includes starred agents from every selected machine", async () => {
@@ -422,7 +422,7 @@ try {
     async function visit(path) {
       const previous = await evaluate("performance.timeOrigin");
       await send("Page.navigate", { url: `${origin}${path}` });
-      await until(() => evaluate(`performance.timeOrigin!==${previous}&&location.pathname==='/interface'&&!!${q(chat)}`), "legacy bookmark reaches React chat", 15000);
+      await until(() => evaluate(`performance.timeOrigin!==${previous}&&(location.pathname==='/chats'||location.pathname.startsWith('/chats/'))&&!!${q(chat)}`), "legacy bookmark reaches React chat", 15000);
     }
     for (const ref of [main, remoteMain]) {
       await visit(`/chat/${ref.source ? `@${ref.source}/` : ""}${ref.agent}/${ref.runId}`);

@@ -17,7 +17,7 @@ import { AdiLogo } from "./AdiLogo";
 import { EventLogButton } from "./EventLog";
 
 const pages = [
-  { to: "/interface", label: "Chats", icon: MessageSquare },
+  { to: "/chats", label: "Chats", icon: MessageSquare },
   { to: "/tasks", label: "Tasks", icon: ListTree },
   { to: "/knowledge", label: "Knowledge", icon: BookOpen },
   { to: "/files", label: "Files", icon: FolderOpen },
@@ -91,7 +91,11 @@ export const ShowcaseNavigation = memo(function ShowcaseNavigation({
       <div className="contents md:flex md:flex-col md:items-center md:gap-1">
         {pages.map(({ to, label, icon }) => {
           const end =
-            to !== "/marketplace" && to !== "/tasks" && to !== "/knowledge" && to !== "/files";
+            to !== "/chats" &&
+            to !== "/marketplace" &&
+            to !== "/tasks" &&
+            to !== "/knowledge" &&
+            to !== "/files";
           const isActive = isActiveRoute(pathname, to, end);
           return (
             <Link

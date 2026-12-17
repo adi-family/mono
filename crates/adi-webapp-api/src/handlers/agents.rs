@@ -561,12 +561,28 @@ pub fn agent_runs(store: &Agents, body: &[u8]) -> Response {
 /// panel, and a paired node running last month's binary all do.
 #[must_use]
 pub fn peek_run(store: &Agents, body: &[u8]) -> Response {
-    let req = require!(body, RunRef);
-    let agent = match get_agent(store, req.name.trim()) {
+    let req: RunRef = match serde_json::from_slice::<RunRef>(body) {
+        Ok(req) if !req.run_id.trim().is_empty() => req,
+        _ => {
+            return error(
+                400,
+                "expected JSON body { \"name\": \"…\", \"run_id\": \"…\" } with a non-empty run_id",
+            );
+        }
+    };
+    let run_id = req.run_id.trim();
+    let agent_name = if req.name.trim().is_empty() {
+        match store.agent_of_run(run_id) {
+            Some(name) => name,
+            None => return error(404, &format!("no such conversation: {run_id}")),
+        }
+    } else {
+        req.name.trim().to_string()
+    };
+    let agent = match get_agent(store, &agent_name) {
         Ok(agent) => agent,
         Err(e) => return Response::from(&e),
     };
-    let run_id = req.run_id.trim();
     let peek = store.peek_run(&agent, run_id);
     let caps = run_caps(store, &agent, run_id);
     // Any backend that produces turns (conversations, or one-shot runs synthesized as one answered

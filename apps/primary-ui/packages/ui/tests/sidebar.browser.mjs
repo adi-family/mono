@@ -73,7 +73,7 @@ try {
   const handle = '[data-slot="app-sidebar-resize-handle"]';
   const sidebar = '[data-slot="app-secondary-navigation"]';
   const width = () => evaluate(`document.querySelector('${sidebar}').getBoundingClientRect().width`);
-  for (const route of ["/library", "/interface"]) {
+  for (const route of ["/library", "/chats"]) {
     await send("Page.navigate", {url: new URL(route,url).href});
     await until(() => evaluate(`!!document.querySelector('${handle}')`), "sidebar rendered");
     await pause(300);

@@ -259,8 +259,8 @@ try {
 
     await check("trailing-slash chat reload renders composer and same-origin native links", async () => {
       // Explicit empty agent keeps this a new draft instead of opening a real transcript.
-      await navigate("/interface/?agent=", '[data-slot="app-chat"] [data-slot="chat-composer-input"]');
-      await until(() => evaluate(`location.pathname==='/interface' && !!${q('[data-slot="app-chat-sidebar"]')}`), "chat URL is canonical and its sidebar is mounted");
+      await navigate("/chats/?agent=", '[data-slot="app-chat"] [data-slot="chat-composer-input"]');
+      await until(() => evaluate(`location.pathname==='/chats' && !!${q('[data-slot="app-chat-sidebar"]')}`), "chat URL is canonical and its sidebar is mounted");
       assert.equal(await evaluate(`${q('[data-slot="chat-composer-input"]')}.value`), "");
       await settingsLink();
       await click('button[aria-label="Conversation sources"]');

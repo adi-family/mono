@@ -18,7 +18,7 @@ import {
 import { errorText, useScopedErrors } from "./app-chat-errors";
 import { useChatList } from "./app-chat-list";
 import { confirmsReply, latestTurnSeq, selectionKeyOf } from "./app-chat-model";
-import { chatQueryKeys, chatRoute, invalidSourceMessage } from "./app-chat-queries";
+import { chatQueryKeys, chatRouteRunId, invalidSourceMessage } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
 import { useChatThread } from "./app-chat-thread";
 import { conversationHref } from "./app-chat-transcript";
@@ -66,11 +66,10 @@ async function deliverReply(
 
 /** The conversation the address bar names right now. A navigation shows there before React has rendered it. */
 function addressedHref(): string | null {
+  const runId = chatRouteRunId(window.location.pathname);
+  if (!runId) return null;
   const params = new URLSearchParams(window.location.search);
-  const [agent, runId] = [params.get("agent"), params.get("run")];
-  return window.location.pathname === chatRoute && agent && runId
-    ? conversationHref({ agent, runId, source: params.get("node") || undefined })
-    : null;
+  return conversationHref({ agent: "", runId, source: params.get("node") || undefined });
 }
 
 function useComposerState() {

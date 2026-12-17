@@ -127,7 +127,7 @@ let failLiveSteps = false;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const idOf = (ref) => `${ref.agent}:${ref.runId}`;
 const copy = (value) => structuredClone(value);
-const conversationUrl = (ref) => `${origin}/interface?${new URLSearchParams({ agent: ref.agent, run: ref.runId })}`;
+const conversationUrl = (ref) => `${origin}/chats/${encodeURIComponent(ref.runId)}`;
 const listLink = (ref) => `[data-slot="app-conversation-link"][data-agent="${ref.agent}"][data-run="${ref.runId}"]`;
 const composer = '[data-slot="app-chat"] [data-slot="chat-composer-input"]';
 const chat = '[data-slot="app-chat"]';
@@ -559,7 +559,7 @@ try {
     await until(() => evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length===6`), "machine pagination reveals remaining chat");
     assert.equal(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length`), 6);
     assert.equal(await evaluate(`${q(listLink(main))}.getAttribute('aria-current')`), "page");
-    assert.equal(await evaluate(`${q(listLink(other))}.getAttribute('href')`), `/interface?${new URLSearchParams({ agent: other.agent, run: other.runId })}`);
+    assert.equal(await evaluate(`${q(listLink(other))}.getAttribute('href')`), `/chats/${encodeURIComponent(other.runId)}`);
     await type('[aria-label="Search conversations"]', "layout-reviewer");
     assert.equal(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length`), 1);
     await type('[aria-label="Search conversations"]', "does-not-exist");
@@ -1317,7 +1317,7 @@ try {
   await check("new chat starts the selected agent and opens the run returned by the server", async () => {
     await click('[data-slot="app-chat-sidebar"] [aria-label="New conversation"]');
     await until(() => evaluate(`new URLSearchParams(location.search).get('agent')==='design-assistant' && !new URLSearchParams(location.search).has('run')`), "new chat starts with a browser-local default");
-    await evaluate(`history.pushState({},'', '/interface?agent=layout-reviewer'); dispatchEvent(new PopStateEvent('popstate'))`);
+    await evaluate(`history.pushState({},'', '/chats?agent=layout-reviewer'); dispatchEvent(new PopStateEvent('popstate'))`);
     await until(() => evaluate(`document.querySelector('[data-app-chat-agent]')?.value==='layout-reviewer'`), "explicit unstarred agent selected");
     // Router history updates before React necessarily remounts the conversation-keyed composer.
     await until(() => evaluate(`${q(`${chat} [data-slot="app-chat-agent"]`)} !== null && ${q(composer)}?.disabled === false && ${q(`${chat} [data-slot="chat-thread"]`)} === null`), "new-chat form has rendered before typing");
@@ -1326,7 +1326,7 @@ try {
     assert.equal(await evaluate(`${q(composer)}.disabled`), false, "selected agent can start a conversation");
     await key("Enter");
     await until(() => mutations("run").length === 1, "new-chat launch request");
-    await until(() => evaluate(`new URLSearchParams(location.search).get('run')==='fixture-created-1'`), "created chat route opens");
+    await until(() => evaluate(`location.pathname==='/chats/fixture-created-1'`), "created chat route opens");
     await until(() => contains("Mock new chat answer"), "created chat transcript");
     assert.equal(mutations("run").length, 1);
     assert.equal(mutations("run")[0].body.name, child.agent);
@@ -1341,7 +1341,7 @@ try {
     await click('a[aria-label="ADI home"]');
     await until(() => evaluate(`location.pathname==='/' && ${q('button[data-slot="home-new-chat"][aria-label="New chat"]')} !== null`), "Home route and New chat button render");
     await click('button[data-slot="home-new-chat"][aria-label="New chat"]');
-    await until(() => evaluate(`location.pathname==='/interface' && !new URLSearchParams(location.search).has('run') && ${q(`${chat} [data-slot="app-chat-agent"]`)} !== null && ${q(composer)}?.disabled === false && ${q(`${chat} [data-slot="chat-thread"]`)} === null`), "Home opens a new-chat form rather than the latest conversation");
+    await until(() => evaluate(`location.pathname==='/chats' && !new URLSearchParams(location.search).has('run') && ${q(`${chat} [data-slot="app-chat-agent"]`)} !== null && ${q(composer)}?.disabled === false && ${q(`${chat} [data-slot="chat-thread"]`)} === null`), "Home opens a new-chat form rather than the latest conversation");
     assert.equal(await draft(), "", "Home New chat starts with an empty composer");
     assert.equal(await evaluate(`new URLSearchParams(location.search).get('agent')`), child.agent, "last locally launched agent wins over the viewed conversation");
     assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem('adi.last-launched-agent.v1'))`), {agent: child.agent});
@@ -1833,7 +1833,7 @@ try {
   await check("an unaddressed chat page opens the saved newest conversation at once and follows the machine's newest", async () => {
     const visit = async () => {
       await evaluate("window.__beforeBareVisit = true");
-      await send("Page.navigate", { url: `${origin}/interface` });
+      await send("Page.navigate", { url: `${origin}/chats` });
       await until(() => evaluate("!window.__beforeBareVisit && !!document.querySelector('[data-slot=\"app-chat\"]')"), "the chat page is mounted");
     };
     const settled = async (since) => {
@@ -2033,14 +2033,14 @@ try {
   await check("mobile starts in the inbox and keeps apps, marketplace and new chat reachable", async () => {
     await send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:true});
     await send("Page.navigate", {url: origin + "/"});
-    await until(() => evaluate(`location.pathname === '/interface' && location.search === '' && !!document.querySelector('[data-mobile-screen="chats"]')`), "fresh mobile visit opens inbox");
+    await until(() => evaluate(`location.pathname === '/chats' && location.search === '' && !!document.querySelector('[data-mobile-screen="chats"]')`), "fresh mobile visit opens inbox");
     await until(() => evaluate(`${q(listLink(main))} !== null`), "inbox loads conversations");
     await click('[aria-label="ADI home"]');
     await until(() => evaluate(`location.pathname === '/' && !!document.querySelector('main[aria-label="Home"]')`), "Home tab opens apps");
     await click('[data-slot="global-navigation"] a[href="/marketplace"]');
     await until(() => evaluate(`location.pathname === '/marketplace' && !!document.querySelector('main[aria-label="Marketplace"]')`), "Marketplace tab opens");
-    await click('[data-slot="global-navigation"] a[href="/interface"]');
-    await until(() => evaluate(`location.pathname === '/interface' && location.search === '' && !!document.querySelector('[data-mobile-screen="chats"] [data-slot="app-chat-sidebar"]')`), "Chats tab opens inbox");
+    await click('[data-slot="global-navigation"] a[href="/chats"]');
+    await until(() => evaluate(`location.pathname === '/chats' && location.search === '' && !!document.querySelector('[data-mobile-screen="chats"] [data-slot="app-chat-sidebar"]')`), "Chats tab opens inbox");
     assert.equal(await evaluate(`document.querySelector('main[aria-label="Marketplace"]') === null`), true, "the previous page is gone once the tab route changes");
     assert.ok(await evaluate(`${q('[data-slot="global-navigation"] a[aria-label="Settings"]')}.getAttribute('href') === '/settings'`));
     if (process.env.BROWSER_SCREENSHOTS_DIR) {

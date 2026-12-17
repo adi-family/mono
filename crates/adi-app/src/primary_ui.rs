@@ -85,6 +85,13 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
                         })
                 })
         });
+    let chats = document == "/chats"
+        || document.strip_prefix("/chats/").is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.starts_with('.')
+                && !rest.contains(['\\', '\0'])
+        });
     let tasks = document == "/tasks"
         || document.strip_prefix("/tasks/").is_some_and(|rest| {
             !rest.is_empty()
@@ -115,6 +122,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
         )
         || marketplace_package
         || settings
+        || chats
         || tasks
         || knowledge
         || analytics
@@ -194,6 +202,11 @@ mod tests {
             "/index.html/",
             "/interface",
             "/interface/",
+            "/chats",
+            "/chats/",
+            "/chats/1797479361420-0001",
+            "/chats/1797479361420-0001/",
+            "/chats/run%2Fone%3Fx%3Dy",
             "/marketplace",
             "/marketplace/",
             "/marketplace/install",
@@ -245,6 +258,9 @@ mod tests {
             "/manifest.webmanifest",
             "/unknown-page",
             "/interface/unknown",
+            "/chatsy",
+            "/chats/a/b",
+            "/chats/.hidden",
             "/library/unknown",
             "/chatty",
             "/settingsx",
@@ -300,6 +316,7 @@ mod tests {
             "//index.html",
             "/assets//primary.js",
             "/interface//",
+            "/chats//",
             "/library//",
             "/settings//",
             "/settings/../index.html",

@@ -374,7 +374,7 @@ export function EmbedMessanger() {
             <a
               href={
                 active
-                  ? `/interface?agent=${encodeURIComponent(active.agent)}&run=${encodeURIComponent(active.runId)}`
+                  ? `/chats/${encodeURIComponent(active.runId)}`
                   : `/settings/agents${targetAgent ? `?agent=${encodeURIComponent(targetAgent.name)}` : ""}`
               }
               target="_blank"

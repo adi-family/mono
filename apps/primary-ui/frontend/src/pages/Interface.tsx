@@ -565,7 +565,7 @@ export function Interface() {
     >
       <header className="flex min-w-0 shrink-0 items-center justify-between gap-3 border-b px-3 py-2 sm:px-4">
         <Button asChild variant="ghost" size="icon" className="shrink-0 md:hidden">
-          <Link to="/interface" aria-label="Back to chats">
+          <Link to="/chats" aria-label="Back to chats">
             <ArrowLeft aria-hidden="true" className="size-5" />
           </Link>
         </Button>

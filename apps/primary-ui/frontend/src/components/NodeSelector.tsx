@@ -284,7 +284,7 @@ function NodeSelectorMenu({
  * `hideOnMobile` drops that copy there and `mobileOnly` renders the same control inside the chat
  * sidebar's own header. */
 export const NodeSelector = memo(function NodeSelector({
-  pathname = "/interface",
+  pathname = "/chats",
   mobileOnly = false,
   hideOnMobile = false,
   selection: override,

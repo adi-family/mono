@@ -3,7 +3,22 @@ import type { UseQueryResult } from "@tanstack/react-query";
 import type { ConversationRef } from "./app-chat";
 import { sourceKey, type ChatFilter, type ChatGroup } from "./app-chat-sources";
 
-export const chatRoute = "/interface";
+export const chatRoute = "/chats";
+
+export function isChatRoute(pathname: string): boolean {
+  return pathname === chatRoute || pathname.startsWith(`${chatRoute}/`);
+}
+
+export function chatRouteRunId(pathname: string): string {
+  if (!pathname.startsWith(`${chatRoute}/`)) return "";
+  const raw = pathname.slice(chatRoute.length + 1).replace(/\/+$/, "");
+  if (!raw) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 export const invalidSourceMessage =
   "This chat source is invalid. Choose a source from the sidebar.";
 

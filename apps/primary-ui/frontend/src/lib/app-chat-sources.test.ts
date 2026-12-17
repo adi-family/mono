@@ -42,10 +42,7 @@ test("identical run identifiers remain distinct across owning machines", () => {
 
 test("conversation and main app links preserve source and encode agent/run names", () => {
   const remote = { agent: "reviewer & writer", runId: "run/one?x=y", source: "hetzner" };
-  assert.equal(
-    conversationHref(remote),
-    "/interface?agent=reviewer%20%26%20writer&run=run%2Fone%3Fx%3Dy&node=hetzner",
-  );
+  assert.equal(conversationHref(remote), "/chats/run%2Fone%3Fx%3Dy?node=hetzner");
   assert.equal(
     appConversationHref(remote),
     "http://app.adi/chat/@hetzner/reviewer%20%26%20writer/run%2Fone%3Fx%3Dy",

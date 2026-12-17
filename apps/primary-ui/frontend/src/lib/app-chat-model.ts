@@ -55,9 +55,10 @@ export function resolveActiveSource(
   params: URLSearchParams,
   sources: ChatSources,
   lastLaunched?: LastLaunchedAgent,
+  hasRouteRun = false,
 ): string | undefined {
   if (params.has("node")) return params.get("node") || undefined;
-  if (params.has("agent") || params.has("run")) return undefined;
+  if (hasRouteRun || params.has("agent") || params.has("run")) return undefined;
   if (lastLaunched && hasSource(sources, lastLaunched.source)) return lastLaunched.source;
   return selectedSources(sources)[0];
 }

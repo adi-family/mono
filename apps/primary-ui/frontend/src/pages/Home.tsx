@@ -1401,7 +1401,7 @@ export function Home() {
             New chat
           </Button>
           <Link
-            to="/interface"
+            to="/chats"
             data-slot="home-list-chats"
             aria-label="List chats"
             className="text-foreground hover:bg-muted focus-visible:ring-ring inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-sm font-medium transition-colors outline-none focus-visible:ring-2"

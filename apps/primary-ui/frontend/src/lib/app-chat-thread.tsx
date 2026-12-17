@@ -37,8 +37,17 @@ import { hasSource } from "./app-chat-sources";
 import { reportEvent } from "./event-log";
 
 function useThreadState() {
-  const { enabled, invalidSource, sources, activeSource, agent, runId, active, selectionKey } =
-    useChatSelection();
+  const {
+    enabled,
+    invalidSource,
+    sources,
+    activeSource,
+    agent,
+    runId,
+    active,
+    selectionKey,
+    rememberRunAgent,
+  } = useChatSelection();
   const client = useQueryClient();
   const [limits, setLimits] = useState<Record<string, number>>({});
   const [stopping, setStopping] = useState<string | null>(null);
@@ -71,8 +80,9 @@ function useThreadState() {
     enabled: threadEnabled,
     retry: false,
     // A conversation opens with the page this browser last saw of it, then catches up.
-    initialData: () => (active ? savedConversation(ref, { limit })?.data : undefined),
-    initialDataUpdatedAt: () => (active ? savedConversation(ref, { limit })?.savedAt : undefined),
+    initialData: () => (active?.agent ? savedConversation(ref, { limit })?.data : undefined),
+    initialDataUpdatedAt: () =>
+      active?.agent ? savedConversation(ref, { limit })?.savedAt : undefined,
     placeholderData: (previous, previousQuery) =>
       previousQuery && partialMatchKey(previousQuery.queryKey, threadKey) ? previous : undefined,
     refetchInterval: (query) =>
@@ -84,6 +94,15 @@ function useThreadState() {
           : idleThreadPollMs,
   });
   const snapshot = active && !invalidSource ? snapshotQuery.data : undefined;
+
+  useEffect(() => {
+    if (!active || !snapshot?.name || active.agent === snapshot.name) return;
+    client.setQueryData(
+      chatQueryKeys.snapshot({ agent: snapshot.name, runId, source: activeSource }, limit),
+      snapshot,
+    );
+    rememberRunAgent(runId, snapshot.name, activeSource);
+  }, [active, snapshot, runId, activeSource, limit, client, rememberRunAgent]);
 
   // A transcript refresh that fails is logged, not shown over a transcript that is already there.
   // The error stays until a poll succeeds, so steady failure reports once per outage.

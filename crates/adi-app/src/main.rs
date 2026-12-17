@@ -1999,6 +1999,9 @@ mod tests {
         for path in [
             "/",
             "/interface/",
+            "/chats",
+            "/chats/",
+            "/chats/1797479361420-0001",
             "/library/",
             "/chat/old-bookmark",
             "/settings",

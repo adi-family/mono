@@ -4,6 +4,7 @@ import { Outlet, useLocation } from "react-router-dom";
 
 import { AppLayout, Button } from "@design-system/ui";
 
+import { chatRouteRunId, isChatRoute } from "../lib/app-chat-queries";
 import { useTheme } from "../lib/theme";
 import { ComponentSidebar } from "./ComponentSidebar";
 import { FilesSidebar } from "./FilesSidebar";
@@ -156,10 +157,12 @@ export function ShowcaseLayout() {
   const isAnalytics = pathname === "/analytics" || pathname.startsWith("/analytics/");
   const isMarketplace = pathname === "/marketplace" || pathname.startsWith("/marketplace/");
   const isSettings = pathname === "/settings" || pathname.startsWith("/settings/");
-  const isInterface = pathname === "/interface";
+  const isInterface = isChatRoute(pathname);
   const chatDetail =
     isInterface &&
-    (new URLSearchParams(search).has("agent") || new URLSearchParams(search).has("run"));
+    (Boolean(chatRouteRunId(pathname)) ||
+      new URLSearchParams(search).has("agent") ||
+      new URLSearchParams(search).has("run"));
   const fileDetail =
     isFiles && (Boolean(new URLSearchParams(search).get("path")) || pathname.startsWith("/files/"));
   const title = isHome

@@ -7,6 +7,7 @@ import type {
   TurnMarker,
 } from "./app-chat";
 import { appHref, IS_PRIMARY_APP } from "./app-api";
+import { chatRoute } from "./app-chat-queries";
 
 export interface ToolArgument {
   name: string;
@@ -130,8 +131,8 @@ export function agentLaunches(step: Extract<AgentStep, { kind: "tool" }>): Conve
   return startedAgents(step.output);
 }
 
-export function conversationHref({ agent, runId, source }: ConversationRef): string {
-  return `/interface?agent=${encodeURIComponent(agent)}&run=${encodeURIComponent(runId)}${source ? `&node=${encodeURIComponent(source)}` : ""}`;
+export function conversationHref({ runId, source }: ConversationRef): string {
+  return `${chatRoute}/${encodeURIComponent(runId)}${source ? `?node=${encodeURIComponent(source)}` : ""}`;
 }
 
 export function appConversationHref(ref: ConversationRef): string {

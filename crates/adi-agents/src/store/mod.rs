@@ -385,6 +385,19 @@ impl SessionStore {
         .ok()
     }
 
+    /// Look up the owning agent of a session by `id` alone (e.g. for `/chats/<runId>` routes).
+    /// When multiple agents share an id, prefers the most recently started session.
+    #[must_use]
+    pub fn agent_of(&self, id: &str) -> Option<String> {
+        let conn = self.conn().ok()?;
+        conn.query_row(
+            "SELECT agent FROM sessions WHERE id = ?1 ORDER BY started_at DESC, agent ASC LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
     /// Every session of `agent`, newest first.
     ///
     /// By start, not by activity: the rail's own ordering is a view's business, and a listing that

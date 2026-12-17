@@ -253,10 +253,10 @@ describe("agent conversation links", () => {
     ]);
   });
 
-  it("encodes identities as query parameters", () => {
+  it("encodes run identities in /chats/<runId> paths", () => {
     assert.equal(
       conversationHref({ agent: "reviewer & writer", runId: "run/one?x=y" }),
-      "/interface?agent=reviewer%20%26%20writer&run=run%2Fone%3Fx%3Dy",
+      "/chats/run%2Fone%3Fx%3Dy",
     );
   });
 });

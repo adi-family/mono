@@ -664,11 +664,7 @@ export function Analytics() {
                       </span>
                       {item.runId && (
                         <Button asChild variant="outline" size="sm">
-                          <Link
-                            to={`/interface?${new URLSearchParams({ agent: item.agent, run: item.runId })}`}
-                          >
-                            Open
-                          </Link>
+                          <Link to={`/chats/${encodeURIComponent(item.runId)}`}>Open</Link>
                         </Button>
                       )}
                     </div>

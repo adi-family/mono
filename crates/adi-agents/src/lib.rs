@@ -4224,6 +4224,12 @@ impl Agents {
         );
     }
 
+    /// Resolve the owning agent name for a run id without knowing the agent up front.
+    #[must_use]
+    pub fn agent_of_run(&self, run_id: &str) -> Option<String> {
+        self.sessions().agent_of(run_id)
+    }
+
     /// A read-only snapshot of one specific run of a headless agent (or the pty screen, for an
     /// interactive backend, where `run_id` is ignored).
     #[must_use]

@@ -21,15 +21,18 @@ import {
   getUserConfig,
   saveUserConfig,
   savedAgents,
+  savedConversationIndex,
   savedFleetNodes,
   savedUserConfig,
   type Agent,
+  type ConversationIndex,
   type ConversationRef,
   type UserConfig,
 } from "./app-chat";
 import { errorText } from "./app-chat-errors";
 import {
   chooseAgentName,
+  indexRows,
   newChatHref,
   resolveActiveSource,
   selectionKeyOf,
@@ -37,8 +40,9 @@ import {
 import {
   agentPollMs,
   chatQueryKeys,
-  chatRoute,
+  chatRouteRunId,
   fleetPollMs,
+  isChatRoute,
   queryOutcomes,
 } from "./app-chat-queries";
 import {
@@ -51,6 +55,7 @@ import {
   readLastLaunchedAgent,
   routeNode,
   selectedSources,
+  sourceKey,
   sourcesPreferenceKey,
   sourcesStorageCodec,
   toggledSource,
@@ -66,13 +71,23 @@ import { applyOverrides, entityOverrideKey, usePersonalOverrides } from "./perso
 const noAgents: Agent[] = [];
 
 function useSelectionState() {
-  const { pathname, search } = useLocation();
+  const { pathname, search, state: locationState } = useLocation();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const queryClient = useQueryClient();
-  const enabled = pathname === chatRoute;
+  const enabled = isChatRoute(pathname);
+  const routeRun = chatRouteRunId(pathname);
   const routeSource = routeNode(params.get("node"));
   const invalidSource = params.has("node") && !routeSource;
+  const [runAgents, setRunAgents] = useState<Record<string, string>>({});
+
+  const rememberRunAgent = useCallback((id: string, agentName: string, source?: string) => {
+    if (!id || !agentName) return;
+    const key = `${sourceKey(source)}:${id}`;
+    setRunAgents((current) =>
+      current[key] === agentName ? current : { ...current, [key]: agentName },
+    );
+  }, []);
 
   const [lastLaunchedAgent, setLastLaunchedAgent] = useLocalStorageState<
     LastLaunchedAgent | undefined
@@ -98,7 +113,7 @@ function useSelectionState() {
     groupStorageCodec,
   );
   const sourceList = useMemo(() => selectedSources(sources), [sources]);
-  const activeSource = resolveActiveSource(params, sources, lastLaunchedAgent);
+  const activeSource = resolveActiveSource(params, sources, lastLaunchedAgent, Boolean(routeRun));
 
   // The machine selector sits in every page's topbar, so the fleet is read everywhere; the
   // session reads stay confined to the chat page.
@@ -163,11 +178,43 @@ function useSelectionState() {
   const agents = agentsBySource[activeSourceIndex] ?? noAgents;
   const rememberedAgent =
     lastLaunchedAgent?.source === activeSource ? lastLaunchedAgent?.agent : undefined;
-  const agent = params.get("agent") || chooseAgentName(agents, rememberedAgent);
-  const runId = params.get("run") ?? "";
+  const runId = routeRun || params.get("run") || "";
+  const stateAgent =
+    locationState && typeof locationState === "object" && "agent" in locationState
+      ? typeof (locationState as { agent?: unknown }).agent === "string"
+        ? (locationState as { agent: string }).agent
+        : undefined
+      : undefined;
+  const cachedRunAgent = useMemo(() => {
+    if (!runId) return "";
+    const direct =
+      params.get("agent") || runAgents[`${sourceKey(activeSource)}:${runId}`] || stateAgent;
+    if (direct) return direct;
+    const cachedIndexes = queryClient.getQueriesData<ConversationIndex>({
+      queryKey: chatQueryKeys.allIndexes,
+    });
+    for (const [, index] of cachedIndexes) {
+      const match = indexRows(index).find(
+        (row) => row.runId === runId && row.source === activeSource && row.agent,
+      );
+      if (match) return match.agent;
+    }
+    const saved =
+      savedConversationIndex(activeSource, {
+        filter: filter === "starred" ? "all" : filter,
+        hidden: includeHidden ? "include" : undefined,
+        group: group === "project" || group === "agent" ? group : undefined,
+      })?.data ?? savedConversationIndex(activeSource, {})?.data;
+    const savedMatch = indexRows(saved).find(
+      (row) => row.runId === runId && row.source === activeSource && row.agent,
+    );
+    return savedMatch?.agent ?? "";
+  }, [runId, params, runAgents, activeSource, stateAgent, queryClient]);
+  const agent = runId
+    ? cachedRunAgent
+    : params.get("agent") || chooseAgentName(agents, rememberedAgent);
   const active = useMemo(
-    () =>
-      agent && runId ? { agent, runId, ...(activeSource ? { source: activeSource } : {}) } : null,
+    () => (runId ? { agent, runId, ...(activeSource ? { source: activeSource } : {}) } : null),
     [agent, runId, activeSource],
   );
   const selectionKey = selectionKeyOf(active, agent, activeSource);
@@ -190,9 +237,10 @@ function useSelectionState() {
   }, [enabled, activeSource, invalidSource, setSources]);
 
   function openConversation(ref: ConversationRef) {
+    rememberRunAgent(ref.runId, ref.agent, ref.source);
     const href = conversationHref(ref);
     if (`${pathname}${search}` === href) return;
-    navigate(href);
+    navigate(href, { state: { agent: ref.agent } });
   }
 
   function savedLaunch() {
@@ -294,10 +342,11 @@ function useSelectionState() {
     runId,
     active,
     selectionKey,
-    routeNamesConversation: params.has("agent") || params.has("run"),
+    routeNamesConversation: Boolean(routeRun) || params.has("agent") || params.has("run"),
     isCurrentSelection: (key: string) =>
-      latestSelection.current.key === key && latestSelection.current.pathname === chatRoute,
+      latestSelection.current.key === key && isChatRoute(latestSelection.current.pathname),
     openConversation,
+    rememberRunAgent,
     newConversation,
     newConversationOn,
     recordLaunch,

@@ -2228,6 +2228,7 @@ pub struct TranscriptView {
 /// Request naming one specific run of an agent — `POST /api/agents/run/peek` and `/run/stop`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRef {
+    #[serde(default)]
     pub name: String,
     pub run_id: String,
     /// Which page of the transcript to answer with, for the endpoints that answer with one. Ignored
