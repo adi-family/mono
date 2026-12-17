@@ -1,0 +1,230 @@
+{
+  "uid": "adi-cli-audit",
+  "title": "ADI CLI & Command Audit",
+  "tags": ["adi", "cli", "audit", "debug"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "search",
+        "type": "textbox",
+        "current": { "text": "", "value": "" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total CLI Runs",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli $search | stats count() as runs",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Failed CLI Runs (exit != 0)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli status:>0 $search | stats count() as failed",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Avg CLI Duration",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli $search | stats avg(duration_ms) as avg_ms",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Max CLI Duration",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli $search | stats max(duration_ms) as max_ms",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "CLI Runs over Time by Exit Code",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 4 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli $search | stats by (status) count() as runs",
+          "queryType": "statsRange"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Most Frequent CLI Commands",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 11 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Value" },
+            "properties": [{ "id": "displayName", "value": "Runs" }]
+          }
+        ]
+      },
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true },
+            "indexByName": { "action": 0, "status": 1, "Value": 2 }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli $search | stats by (action, status) count() as runs | sort by (runs desc) | limit 25",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Slowest CLI Commands (Max ms)",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 11 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Value" },
+            "properties": [
+              { "id": "displayName", "value": "Max (ms)" },
+              { "id": "unit", "value": "ms" }
+            ]
+          }
+        ]
+      },
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true },
+            "indexByName": { "action": 0, "Value": 1 }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli $search | stats by (action) max(duration_ms) as max_ms | sort by (max_ms desc) | limit 20",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Activity by Working Directory",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 11 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Value" },
+            "properties": [{ "id": "displayName", "value": "Runs" }]
+          }
+        ]
+      },
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true },
+            "indexByName": { "meta.cwd": 0, "Value": 1 }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli $search | stats by (meta.cwd) count() as runs | sort by (runs desc) | limit 20",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "logs",
+      "title": "CLI Execution Log",
+      "gridPos": { "h": 14, "w": 24, "x": 0, "y": 19 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:cli $search",
+          "queryType": "instant"
+        }
+      ]
+    }
+  ]
+}

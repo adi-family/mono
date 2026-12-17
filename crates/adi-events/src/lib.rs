@@ -60,6 +60,7 @@
 //! # Ok::<(), adi_events::Error>(())
 //! ```
 
+pub mod access_log;
 mod catalog;
 pub mod diagnostics;
 pub mod outbox;

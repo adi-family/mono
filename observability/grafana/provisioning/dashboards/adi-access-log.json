@@ -1,0 +1,89 @@
+{
+  "uid": "adi-access-log",
+  "title": "ADI System Access Log",
+  "tags": ["adi", "access-log"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "kind",
+        "type": "custom",
+        "query": "*,http,api,cli",
+        "current": { "text": "*", "value": "*" }
+      },
+      {
+        "name": "search",
+        "type": "textbox",
+        "current": { "text": "", "value": "" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Requests over time by kind",
+      "gridPos": { "h": 7, "w": 16, "x": 0, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:$kind $search | stats by (kind) count() as requests",
+          "queryType": "statsRange"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Total Requests",
+      "gridPos": { "h": 7, "w": 4, "x": 16, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:$kind $search | stats count() as total",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Errors (HTTP >=400 / CLI !=0)",
+      "gridPos": { "h": 7, "w": 4, "x": 20, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "((kind:in(http,api) status:>=400) OR (kind:cli status:>0)) $search | stats count() as errors",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "logs",
+      "title": "Access Log Stream",
+      "gridPos": { "h": 16, "w": 24, "x": 0, "y": 7 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:$kind $search",
+          "queryType": "instant"
+        }
+      ]
+    }
+  ]
+}

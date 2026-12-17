@@ -21,7 +21,9 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use adi_events::access_log::{self, AccessEntry, HttpRecord};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -390,41 +392,52 @@ async fn handle<S: ClientStream>(
     router: &Router,
     demand: &Demand,
 ) -> anyhow::Result<()> {
+    let started = Instant::now();
     let head = read_head(&mut client).await?;
+    let method = extract_method(&head).unwrap_or_else(|| "UNKNOWN".to_owned());
+    let target = extract_target(&head);
+    let target_str = target.as_deref().unwrap_or("/");
 
     let Some(host) = extract_host(&head) else {
-        return respond_error(&mut client, 400, "Bad Request", "Missing Host header.").await;
+        let res = respond_error(&mut client, 400, "Bad Request", "Missing Host header.").await;
+        record_proxy_access(None, &method, target_str, None, 400, started, None);
+        return res;
     };
-    // The target only picks the route. A missing/unparsable request line routes as `/`, which is
-    // the host's fallback — the same place a pre-prefix config always sent it.
-    let target = extract_target(&head);
-    let (upstream, carved, wanted) = match router.route(&host, target.as_deref().unwrap_or("/")) {
+    let (upstream, carved, wanted, service_label) = match router.route(&host, target_str) {
         Decision::Service(upstream) => {
             // Every request for an on-demand service stamps the activity that keeps it alive, and
             // starts it when it is down — in this process when this hive supervises the service,
             // through the shared wake file when another hive does. `Wanted::No` for everything
             // else, so this line changes nothing for a config that never asked for the policy.
-            let wanted = router
-                .matched_service(&host, target.as_deref().unwrap_or("/"))
-                .map_or(Wanted::No, |matched| {
-                    demand.wanted(matched.service, &matched.route_key())
-                });
-            (upstream, router.host_is_carved(&host), wanted)
+            let matched = router.matched_service(&host, target_str);
+            let service_label = matched.map(|m| m.service.to_owned());
+            let wanted = matched.map_or(Wanted::No, |m| demand.wanted(m.service, &m.route_key()));
+            (
+                upstream,
+                router.host_is_carved(&host),
+                wanted,
+                service_label,
+            )
         }
         // A mesh host is one upstream — the gateway — whatever the path, and its head travels on to
         // a node that does its own routing. Nothing here to carve, and nothing to rewrite.
-        Decision::Mesh(upstream) => (upstream, false, Wanted::No),
+        Decision::Mesh(upstream) => (upstream, false, Wanted::No, Some("mesh-gateway".to_owned())),
         Decision::MeshUnavailable => {
             info!(%host, "mesh host, but no local mesh gateway is configured");
-            return respond_mesh_unavailable(&mut client, &host).await;
+            let res = respond_mesh_unavailable(&mut client, &host).await;
+            record_proxy_access(Some(&host), &method, target_str, None, 503, started, None);
+            return res;
         }
         Decision::NoRoute => {
             // Reached the front door but no app answers this host: 404 fallback page (distinct
             // from the 502 below, which means the app exists but its upstream is down).
             info!(%host, "no route");
-            return respond_not_found(&mut client).await;
+            let res = respond_not_found(&mut client).await;
+            record_proxy_access(Some(&host), &method, target_str, None, 404, started, None);
+            return res;
         }
     };
+    let upstream_label = service_label.unwrap_or_else(|| upstream.to_string());
 
     // A service that was just woken is not listening yet, so a single refused connection says
     // nothing. Give it the start window before deciding, so a service that comes up quickly serves
@@ -446,17 +459,47 @@ async fn handle<S: ClientStream>(
                     demand.wake_now(route);
                 }
                 info!(%host, %upstream, "on-demand service is still starting; holding the page");
-                return respond_starting(&mut client, &host).await;
+                let res = respond_starting(&mut client, &host).await;
+                record_proxy_access(
+                    Some(&host),
+                    &method,
+                    target_str,
+                    Some(&upstream_label),
+                    503,
+                    started,
+                    None,
+                );
+                return res;
             }
             warn!(%host, %upstream, error = %e, "upstream connect failed");
             // A dead gateway is the same situation as an unconfigured one from the browser's side:
             // the remote node is unreachable from here. Say that, rather than the generic 502 that
             // would send the reader looking for a local service that was never involved.
             if is_mesh_host(&host) {
-                return respond_mesh_unavailable(&mut client, &host).await;
+                let res = respond_mesh_unavailable(&mut client, &host).await;
+                record_proxy_access(
+                    Some(&host),
+                    &method,
+                    target_str,
+                    Some(&upstream_label),
+                    503,
+                    started,
+                    None,
+                );
+                return res;
             }
-            return respond_error(&mut client, 502, "Bad Gateway", "Upstream is unavailable.")
-                .await;
+            let res =
+                respond_error(&mut client, 502, "Bad Gateway", "Upstream is unavailable.").await;
+            record_proxy_access(
+                Some(&host),
+                &method,
+                target_str,
+                Some(&upstream_label),
+                502,
+                started,
+                None,
+            );
+            return res;
         }
     };
     debug!(%host, %upstream, "proxying");
@@ -481,6 +524,7 @@ async fn handle<S: ClientStream>(
     } else {
         head
     };
+    let head_len = head.len() as u64;
     server.write_all(&head).await?;
 
     // `tokio::io::split` rather than TcpStream's inherent borrow-split: the client half is generic
@@ -488,8 +532,9 @@ async fn handle<S: ClientStream>(
     let (mut cread, mut cwrite) = tokio::io::split(client);
     let (mut sread, mut swrite) = server.split();
     let client_to_server = async {
-        let _ = tokio::io::copy(&mut cread, &mut swrite).await;
+        let copied = tokio::io::copy(&mut cread, &mut swrite).await.unwrap_or(0);
         let _ = swrite.shutdown().await;
+        head_len + copied
     };
     // Asking the upstream to close is the polite half and frees the socket early, but it is only a
     // request: Bun's server — which every dashboard here runs on — reads `Connection: close` and
@@ -504,18 +549,82 @@ async fn handle<S: ClientStream>(
     // together — the head rewrite is the first thing this direction does, not the last thing before
     // the other direction starts.
     let server_to_client = async {
-        if single_request
-            && let Err(e) = forward_closing_response_head(&mut sread, &mut cwrite).await
-        {
-            debug!(%host, %upstream, error = %e, "forwarding response head failed");
-            let _ = cwrite.shutdown().await;
-            return;
+        let mut status: Option<u16> = None;
+        let mut bytes_out: u64 = 0;
+        if single_request {
+            match forward_closing_response_head_status(&mut sread, &mut cwrite).await {
+                Ok((st, n)) => {
+                    status = st;
+                    bytes_out += n;
+                }
+                Err(e) => {
+                    debug!(%host, %upstream, error = %e, "forwarding response head failed");
+                    let _ = cwrite.shutdown().await;
+                    return (status, bytes_out);
+                }
+            }
+        } else {
+            let mut first = [0u8; 4096];
+            if let Ok(n) = sread.read(&mut first).await
+                && n > 0
+            {
+                status = extract_status_code(&first[..n]);
+                if cwrite.write_all(&first[..n]).await.is_ok() {
+                    bytes_out += n as u64;
+                } else {
+                    let _ = cwrite.shutdown().await;
+                    return (status, bytes_out);
+                }
+            }
         }
-        let _ = tokio::io::copy(&mut sread, &mut cwrite).await;
+        bytes_out += tokio::io::copy(&mut sread, &mut cwrite).await.unwrap_or(0);
         let _ = cwrite.shutdown().await;
+        (status, bytes_out)
     };
-    tokio::join!(client_to_server, server_to_client);
+    let (bytes_in, (status, bytes_out)) = tokio::join!(client_to_server, server_to_client);
+    record_proxy_access(
+        Some(&host),
+        &method,
+        target_str,
+        Some(&upstream_label),
+        i32::from(status.unwrap_or(0)),
+        started,
+        Some(serde_json::json!({
+            "bytes_in": bytes_in,
+            "bytes_out": bytes_out,
+            "upstream_addr": upstream.to_string(),
+        })),
+    );
     Ok(())
+}
+
+fn record_proxy_access(
+    host: Option<&str>,
+    method: &str,
+    target: &str,
+    upstream: Option<&str>,
+    status: i32,
+    started: Instant,
+    meta: Option<serde_json::Value>,
+) {
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let actor = if host.is_some_and(is_mesh_host) {
+        Some("mesh")
+    } else {
+        Some("local")
+    };
+    access_log::record(&AccessEntry::http(&HttpRecord {
+        kind: "http",
+        source: "adi-hive",
+        host,
+        method,
+        target,
+        upstream,
+        status,
+        duration_ms,
+        actor,
+        meta,
+    }));
 }
 
 /// Pass the upstream's response head to the client with `Connection: close` in it, so a keep-alive
@@ -540,28 +649,56 @@ pub async fn forward_closing_response_head<S: AsyncRead + Unpin, C: AsyncWrite +
     server: &mut S,
     client: &mut C,
 ) -> anyhow::Result<()> {
+    forward_closing_response_head_status(server, client)
+        .await
+        .map(|_| ())
+}
+
+async fn forward_closing_response_head_status<S: AsyncRead + Unpin, C: AsyncWrite + Unpin>(
+    server: &mut S,
+    client: &mut C,
+) -> anyhow::Result<(Option<u16>, u64)> {
     let mut pending = Vec::new();
+    let mut written: u64 = 0;
     loop {
         let Some(end) = head_end(&pending) else {
             let more = read_head(server).await?;
             if more.is_empty() {
                 // Upstream closed without a complete head; hand on what there is.
+                let status = extract_status_code(&pending);
                 client.write_all(&pending).await?;
-                return Ok(());
+                written += pending.len() as u64;
+                return Ok((status, written));
             }
             pending.extend_from_slice(&more);
             continue;
         };
         if is_informational(&pending) {
             client.write_all(&pending[..end]).await?;
+            written += end as u64;
             pending.drain(..end);
             continue;
         }
+        let status = extract_status_code(&pending);
         let body = pending.split_off(end);
-        client.write_all(&force_connection_close(&pending)).await?;
+        let rewritten = force_connection_close(&pending);
+        client.write_all(&rewritten).await?;
         client.write_all(&body).await?;
-        return Ok(());
+        written += rewritten.len() as u64 + body.len() as u64;
+        return Ok((status, written));
     }
+}
+
+/// Pull the HTTP status code out of a response status line: `HTTP/1.1 200 OK`.
+fn extract_status_code(head: &[u8]) -> Option<u16> {
+    let text = String::from_utf8_lossy(head);
+    let line = text.split("\r\n").next()?;
+    let mut parts = line.split(' ').filter(|p| !p.is_empty());
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
 }
 
 /// Whether a response head carries a `1xx` status — an interim answer, with the real one behind it.
@@ -723,6 +860,14 @@ fn extract_host(head: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Pull the HTTP method out of the request line: `METHOD SP target SP HTTP/1.1`.
+fn extract_method(head: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(head);
+    let line = text.split("\r\n").next()?;
+    let method = line.split(' ').find(|p| !p.is_empty())?;
+    Some(method.to_string())
 }
 
 /// Pull the request target (the path) out of the request line: `METHOD SP target SP HTTP/1.1`.

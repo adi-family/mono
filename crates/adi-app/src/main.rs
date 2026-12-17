@@ -30,6 +30,7 @@ use std::time::Instant;
 use adi_agents::Agents;
 use adi_db::Db;
 use adi_events::Events;
+use adi_events::access_log::{self, AccessEntry, HttpRecord};
 use adi_knowledge::KnowledgeStore;
 use adi_mcp::McpServers;
 use adi_mesh::{Daemon, join};
@@ -442,6 +443,7 @@ fn listen_addr() -> SocketAddr {
 }
 
 async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
+    let started = Instant::now();
     let Some(req) = http::read_request(&mut stream).await? else {
         return Ok(());
     };
@@ -459,10 +461,17 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
             "refused a request from another site",
         );
         let response = handlers::error(refusal.status, &refusal.message);
+        record_api_access(
+            &req,
+            i32::from(response.status),
+            started,
+            response.body.len(),
+        );
         return http::write_json(&mut stream, response.status, &response.body).await;
     }
 
     if req.method == "GET" && req.route_path() == "/api/ws" && req.is_websocket_upgrade() {
+        record_api_access(&req, 101, started, 0);
         return live::serve(stream, &req, app).await;
     }
 
@@ -557,11 +566,43 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
     let is_mutation = req.method != "GET"
         && (req.route_path() != "/api/graphql"
             || adi_webapp_api::graphql::classify_live_query(&req.body).is_none());
+    let log_method = req.method.clone();
+    let log_path = req.path.clone();
+    let log_host = req.header("host").map(str::to_owned);
     let response = answer(app, req).await;
     if is_mutation && response.status < 400 {
         app.live.nudge();
     }
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    access_log::record(&AccessEntry::http(&HttpRecord {
+        kind: "api",
+        source: "adi-app",
+        host: log_host.as_deref(),
+        method: &log_method,
+        target: &log_path,
+        upstream: None,
+        status: i32::from(response.status),
+        duration_ms,
+        actor: Some("local"),
+        meta: Some(serde_json::json!({ "bytes_out": response.body.len() })),
+    }));
     http::write_json(&mut stream, response.status, &response.body).await
+}
+
+fn record_api_access(req: &http::Request, status: i32, started: Instant, bytes_out: usize) {
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    access_log::record(&AccessEntry::http(&HttpRecord {
+        kind: "api",
+        source: "adi-app",
+        host: req.header("host"),
+        method: &req.method,
+        target: &req.path,
+        upstream: None,
+        status,
+        duration_ms,
+        actor: Some("local"),
+        meta: Some(serde_json::json!({ "bytes_out": bytes_out })),
+    }));
 }
 
 /// Common routing for HTTP requests and live subscriptions.

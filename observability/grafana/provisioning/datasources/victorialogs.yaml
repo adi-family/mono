@@ -1,0 +1,10 @@
+apiVersion: 1
+
+datasources:
+  - name: VictoriaLogs
+    type: victoriametrics-logs-datasource
+    uid: adi-victorialogs
+    access: proxy
+    url: http://host.docker.internal:${VICTORIALOGS_PORT}
+    isDefault: true
+    editable: true

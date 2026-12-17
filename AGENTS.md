@@ -43,3 +43,9 @@ repoint). Use a pattern that includes the trailing arg — the old
 
 **The one exception is ADI DNS (`adi.hive`)** — never restart it (see the hard rule
 above). Everything here is about the `app` / front-door services.
+
+**System access log & debugging data.** All `adi-hive` HTTP requests, `adi-app` API
+calls, and `adi-mono` CLI runs are appended to `~/.adi/mono/access-log/access-YYYY-MM-DD.jsonl`
+(written by `adi_events::access_log`) and shipped to VictoriaLogs (`https://victorialogs.adi`)
+with on-demand Grafana dashboards at `https://grafana.adi`. See `observability/README.md`
+for storage paths, schema, and `jq` / LogsQL analysis queries.

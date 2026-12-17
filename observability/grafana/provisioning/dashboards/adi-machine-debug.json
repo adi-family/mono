@@ -1,0 +1,388 @@
+{
+  "uid": "adi-machine-debug",
+  "title": "ADI Machine Debug — Errors & Latency",
+  "tags": ["adi", "debug", "latency", "errors"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "source",
+        "type": "custom",
+        "query": "*,adi-app,adi-hive,adi-cli",
+        "current": { "text": "*", "value": "*" }
+      },
+      {
+        "name": "kind",
+        "type": "custom",
+        "query": "*,api,http,cli",
+        "current": { "text": "*", "value": "*" }
+      },
+      {
+        "name": "search",
+        "type": "textbox",
+        "current": { "text": "", "value": "" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total Requests",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind $search | stats count() as total",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Errors",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind ((kind:in(http,api) status:>=400) OR (kind:cli status:>0)) $search | stats count() as errors",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Slow (>500ms)",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "orange", "value": 25 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind duration_ms:>500 $search | stats count() as slow",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "P50 Latency",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind $search | stats quantile(0.5, duration_ms) as p50",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "P95 Latency",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 250 },
+              { "color": "red", "value": 1000 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind $search | stats quantile(0.95, duration_ms) as p95",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Max Latency",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind $search | stats max(duration_ms) as max_ms",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Requests over Time by Source",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 4 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind $search | stats by (source) count() as requests",
+          "queryType": "statsRange"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Errors over Time by Source",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 4 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": { "color": { "mode": "palette-classic" } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind ((kind:in(http,api) status:>=400) OR (kind:cli status:>0)) $search | stats by (source, status) count() as errors",
+          "queryType": "statsRange"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Latency Quantiles (P50 / P95 / P99)",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 4 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind $search | stats quantile(0.5, duration_ms) as p50, quantile(0.95, duration_ms) as p95, quantile(0.99, duration_ms) as p99",
+          "queryType": "statsRange"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Slowest Endpoints & Commands (Max ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 11 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Value" },
+            "properties": [
+              { "id": "displayName", "value": "Max (ms)" },
+              { "id": "unit", "value": "ms" }
+            ]
+          }
+        ]
+      },
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true },
+            "indexByName": { "source": 0, "host": 1, "action": 2, "Value": 3 }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind duration_ms:>0 $search | stats by (source, host, action) max(duration_ms) as max_ms | sort by (max_ms desc) | limit 20",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "table",
+      "title": "Top Failing Endpoints & Commands",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 11 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Value" },
+            "properties": [{ "id": "displayName", "value": "Errors" }]
+          }
+        ]
+      },
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true },
+            "indexByName": { "source": 0, "host": 1, "action": 2, "status": 3, "Value": 4 }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind ((kind:in(http,api) status:>=400) OR (kind:cli status:>0)) $search | stats by (source, host, action, status) count() as errors | sort by (errors desc) | limit 20",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "table",
+      "title": "Hottest Endpoints & Commands (Hit Count)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 19 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Value" },
+            "properties": [{ "id": "displayName", "value": "Hits" }]
+          }
+        ]
+      },
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true },
+            "indexByName": { "source": 0, "host": 1, "action": 2, "Value": 3 }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind $search | stats by (source, host, action) count() as hits | sort by (hits desc) | limit 20",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "title": "HTTP Traffic by Host & Status",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 19 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Value" },
+            "properties": [{ "id": "displayName", "value": "Requests" }]
+          }
+        ]
+      },
+      "transformations": [
+        { "id": "labelsToFields", "options": { "mode": "columns" } },
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true },
+            "indexByName": { "host": 0, "source": 1, "status": 2, "Value": 3 }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kind:in(http,api) source:$source $search | stats by (host, source, status) count() as requests | sort by (requests desc) | limit 25",
+          "queryType": "stats"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "logs",
+      "title": "Live Error Stream (HTTP >=400 / CLI !=0)",
+      "gridPos": { "h": 11, "w": 12, "x": 0, "y": 27 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind ((kind:in(http,api) status:>=400) OR (kind:cli status:>0)) $search",
+          "queryType": "instant"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "logs",
+      "title": "Live Slow Requests (>500ms)",
+      "gridPos": { "h": 11, "w": 12, "x": 12, "y": 27 },
+      "datasource": { "type": "victoriametrics-logs-datasource", "uid": "adi-victorialogs" },
+      "options": {
+        "showTime": true,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "source:$source kind:$kind duration_ms:>500 $search",
+          "queryType": "instant"
+        }
+      ]
+    }
+  ]
+}

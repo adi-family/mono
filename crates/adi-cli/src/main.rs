@@ -424,9 +424,12 @@ fn print_flavor(json: bool, env: bool) {
 }
 
 fn main() {
+    let started = std::time::Instant::now();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if error.exit_code() != 0 {
             logs::report_error(&error.to_string());
+            record_cli_access(&raw_args, error.exit_code(), started);
         }
         error.exit()
     });
@@ -439,6 +442,7 @@ fn main() {
                 "error: --flavor came too late; already running as '{}'",
                 active.id
             );
+            record_cli_access(&raw_args, 1, started);
             std::process::exit(1);
         }
     }
@@ -453,105 +457,99 @@ fn main() {
         return;
     }
     let adi = Adi::new();
-    match cli.command {
-        Command::Flavor { json, env } => print_flavor(json, env),
-        Command::Up => adi.ensure_enabled(),
-        Command::Enable => adi.enable(),
-        Command::Disable => adi.disable(),
-        Command::Status { json } => print_report(&adi.report(), json),
-        Command::Restart { json } => run_restart(adi, json),
-        Command::Bun { json } => {
-            if !print_bun(&adi_core::bun::ensure(), json) {
-                std::process::exit(1);
-            }
+    let code = dispatch_command(adi, cli.command);
+    record_cli_access(&raw_args, code, started);
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn record_cli_access(raw_args: &[String], exit_code: i32, started: std::time::Instant) {
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    let meta = serde_json::json!({
+        "pid": std::process::id(),
+        "cwd": cwd,
+        "flavor": adi_config::Flavor::current().id,
+    });
+    adi_events::access_log::record(&adi_events::access_log::AccessEntry::cli(
+        "adi-cli",
+        raw_args,
+        exit_code,
+        duration_ms,
+        Some(meta),
+    ));
+}
+
+fn finish_cli<T, E: std::fmt::Display>(res: Result<T, E>) -> i32 {
+    match res {
+        Ok(_) => 0,
+        Err(e) => {
+            logs::report_error(&e.to_string());
+            1
         }
-        Command::Dns { command } => match command {
-            DnsCommand::Enable => adi.dns().enable(),
-            DnsCommand::Disable => adi.dns().disable(),
-            DnsCommand::Status { json } => print_service(&adi.dns().report(), json),
-            DnsCommand::InstallRoute => adi.dns().install_route(),
-            DnsCommand::GrantDns => adi.dns().install_dns_route(),
-            DnsCommand::GrantNetwork => adi.dns().install_front_door(),
-            DnsCommand::RemoveRoute => adi.dns().remove_route(),
-            DnsCommand::Llm(_) => unreachable!("`llm` is answered above"),
-        },
-        Command::Projects { command } => {
-            if let Err(e) = run_projects(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
+    }
+}
+
+fn dispatch_command(adi: Adi, command: Command) -> i32 {
+    match command {
+        Command::Flavor { json, env } => {
+            print_flavor(json, env);
+            0
         }
-        Command::Tasks { command } => {
-            if let Err(e) = run_tasks(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
+        Command::Up => {
+            adi.ensure_enabled();
+            0
         }
-        Command::Tools { command } => {
-            if let Err(e) = run_tools(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
+        Command::Enable => {
+            adi.enable();
+            0
         }
-        Command::Secrets { command } => {
-            if let Err(e) = run_secrets(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
+        Command::Disable => {
+            adi.disable();
+            0
         }
-        Command::Db { command } => {
-            if let Err(e) = run_db(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
+        Command::Status { json } => {
+            print_report(&adi.report(), json);
+            0
         }
-        Command::Agents { command } => {
-            if let Err(e) = run_agents(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
+        Command::Restart { json } => {
+            run_restart(adi, json);
+            0
         }
-        Command::Llm { command } => {
-            if let Err(e) = run_llm(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
+        Command::Bun { json } => i32::from(!print_bun(&adi_core::bun::ensure(), json)),
+        Command::Dns { command } => {
+            match command {
+                DnsCommand::Enable => adi.dns().enable(),
+                DnsCommand::Disable => adi.dns().disable(),
+                DnsCommand::Status { json } => print_service(&adi.dns().report(), json),
+                DnsCommand::InstallRoute => adi.dns().install_route(),
+                DnsCommand::GrantDns => adi.dns().install_dns_route(),
+                DnsCommand::GrantNetwork => adi.dns().install_front_door(),
+                DnsCommand::RemoveRoute => adi.dns().remove_route(),
+                DnsCommand::Llm(_) => unreachable!("`llm` is answered above"),
             }
+            0
         }
-        Command::Embeddings { command } => {
-            if let Err(e) = run_embeddings(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
-        Command::Goals { command } => {
-            if let Err(e) = run_goals(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
-        Command::Triggers { command } => {
-            if let Err(e) = run_triggers(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
-        Command::Workflows { command } => {
-            if let Err(e) = run_workflows(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
+        Command::Projects { command } => finish_cli(run_projects(adi, command)),
+        Command::Tasks { command } => finish_cli(run_tasks(adi, command)),
+        Command::Tools { command } => finish_cli(run_tools(adi, command)),
+        Command::Secrets { command } => finish_cli(run_secrets(adi, command)),
+        Command::Db { command } => finish_cli(run_db(adi, command)),
+        Command::Agents { command } => finish_cli(run_agents(adi, command)),
+        Command::Llm { command } => finish_cli(run_llm(adi, command)),
+        Command::Embeddings { command } => finish_cli(run_embeddings(adi, command)),
+        Command::Goals { command } => finish_cli(run_goals(adi, command)),
+        Command::Triggers { command } => finish_cli(run_triggers(adi, command)),
+        Command::Workflows { command } => finish_cli(run_workflows(adi, command)),
         Command::Knowledge {
             as_agent,
             as_project,
             root,
             command,
-        } => {
-            if let Err(e) = run_knowledge(adi, as_agent, as_project, root, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
+        } => finish_cli(run_knowledge(adi, as_agent, as_project, root, command)),
         // No `adi` facade, unlike `knowledge`: the fact store carries an injectable classifier,
         // and putting it on the facade would make `adi-app` — which links that facade — carry a
         // blocking HTTP client it never calls.
@@ -561,83 +559,39 @@ fn main() {
             as_project,
             root,
             command,
-        } => {
-            if let Err(e) = run_facts(base, as_agent, as_project, root, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
+        } => finish_cli(run_facts(base, as_agent, as_project, root, command)),
         // Like `mesh`, no `adi` facade: an index is state under the project, not the platform.
-        Command::Indexer { command } => {
-            if let Err(e) = run_indexer(command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
+        Command::Indexer { command } => finish_cli(run_indexer(command)),
         // The one group that does not take the `adi` facade: its state is the mesh module's own.
-        Command::Mesh { command } => {
-            if let Err(e) = run_mesh(command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
+        Command::Mesh { command } => finish_cli(run_mesh(command)),
         // Like `mesh`: the marketplace's state is its own module under the store.
-        Command::Marketplace { command } => {
-            if let Err(e) = run_marketplace(command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
+        Command::Marketplace { command } => finish_cli(run_marketplace(command)),
         // Like `mesh`/`marketplace`: no `adi` facade — every verb calls `adi-app`'s own
         // `/api/channels/*` rather than touching platform state directly.
-        Command::Channels { command } => {
-            if let Err(e) = run_channels(command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
+        Command::Channels { command } => finish_cli(run_channels(command)),
+        Command::Events { command } => finish_cli(run_events(adi, command)),
+        Command::Logs { command } => finish_cli(logs::run(adi.events(), command)),
+        Command::Update { command } => {
+            run_update(adi, command);
+            0
         }
-        Command::Events { command } => {
-            if let Err(e) = run_events(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
-        Command::Logs { command } => {
-            if let Err(e) = logs::run(adi.events(), command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
-        Command::Update { command } => run_update(adi, command),
         // Like `mesh`/`marketplace`: no `adi` facade — this is `adi-usage`'s own settings/state.
-        Command::Analytics { command } => {
-            if let Err(e) = run_analytics(command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
+        Command::Analytics { command } => finish_cli(run_analytics(command)),
+        Command::Diagnose { out, json } => {
+            run_diagnose(adi, out.as_deref(), json);
+            0
         }
-        Command::Diagnose { out, json } => run_diagnose(adi, out.as_deref(), json),
         // stdout is the MCP transport, so a failure cannot be reported there — only on stderr,
         // which the engine's CLI surfaces as the server's own log.
         Command::McpServe {
             agent,
             session,
             dir,
-        } => {
-            if let Err(e) = adi
-                .agents()
-                .serve_mcp(&agent, &session, std::path::Path::new(&dir))
-            {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
-        Command::Mcp(command) => {
-            if let Err(e) = run_mcp(adi, command) {
-                logs::report_error(&e.to_string());
-                std::process::exit(1);
-            }
-        }
+        } => finish_cli(
+            adi.agents()
+                .serve_mcp(&agent, &session, std::path::Path::new(&dir)),
+        ),
+        Command::Mcp(command) => finish_cli(run_mcp(adi, command)),
         // The answer (or a readable error) is this process's stdout, which the spawning conversation
         // captures as the turn's output and folds into the transcript. Flush explicitly: a
         // `process::exit` skips the normal stdout flush.
@@ -656,7 +610,7 @@ fn main() {
                 }
             };
             let _ = out.flush();
-            std::process::exit(code);
+            code
         }
     }
 }

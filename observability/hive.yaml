@@ -1,0 +1,60 @@
+# ADI System Access Log stack (VictoriaLogs + on-demand Grafana).
+#
+# Import this file into your Hive config (or run `adi-hive` with it) to get:
+#   - http://victorialogs.adi  — always-on compressed log store (+ built-in VMUI at /select/vmui/)
+#   - access-log-shipper       — lightweight Bun tailer streaming ~/.adi/mono/access-log/*.jsonl
+#   - http://grafana.adi       — on-demand Grafana (0 RAM until you open it in a browser)
+services:
+  victorialogs:
+    start: always
+    proxy:
+      host: victorialogs.adi
+    rollout:
+      recreate:
+        ports:
+          http: bash`ports-manager.get('adi/victorialogs', 'http')`
+    runner:
+      docker:
+        image: victoriametrics/victoria-logs:latest
+        ports:
+          http: 9428
+        volumes:
+          - ./data/victorialogs:/victoria-logs-data
+        command:
+          - -storageDataPath=/victoria-logs-data
+          - -retentionPeriod=30d
+          - -httpListenAddr=:9428
+        pull: missing
+
+  access-log-shipper:
+    start: always
+    runner:
+      script:
+        run: bun run ./ship-access-log.ts
+        environment:
+          VICTORIALOGS_URL: http://victorialogs.adi
+
+  grafana:
+    start: on-demand
+    proxy:
+      host: grafana.adi
+    rollout:
+      recreate:
+        ports:
+          http: bash`ports-manager.get('adi/grafana', 'http')`
+    runner:
+      docker:
+        image: grafana/grafana-oss:latest
+        ports:
+          http: 3000
+        volumes:
+          - ./data/grafana:/var/lib/grafana
+          - ./grafana/provisioning:/etc/grafana/provisioning:ro
+        environment:
+          GF_INSTALL_PLUGINS: victoriametrics-logs-datasource
+          GF_AUTH_ANONYMOUS_ENABLED: "true"
+          GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+          GF_AUTH_DISABLE_LOGIN_FORM: "true"
+          GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/adi-access-log.json
+          VICTORIALOGS_PORT: bash`ports-manager.get('adi/victorialogs', 'http')`
+        pull: missing
