@@ -8,6 +8,8 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
+import { componentNamesPlugin } from "./vite-plugin-component-names.ts";
+
 // The hive runner injects $PORT — the port leased for `<dashboard>/frontend` — and nothing else:
 // no host, no public port, because this process has no address of its own (see above).
 const PORT = Number(process.env.PORT ?? process.env.PORT_HTTP ?? 5173);
@@ -24,6 +26,7 @@ const UI_SRC = path.resolve(import.meta.dirname, "../packages/ui/src");
 
 export default defineConfig({
   plugins: [
+    componentNamesPlugin(),
     react(),
     tailwindcss(),
     {
