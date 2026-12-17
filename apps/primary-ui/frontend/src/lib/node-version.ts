@@ -2,6 +2,17 @@ import { appApiBase } from "./app-api";
 
 export type AdiVersionTuple = readonly [major: number, minor: number, patch: number];
 
+/**
+ * Minimum version requirement, either a single SemVer string (regular track) or an explicit pair
+ * for regular (`1.x.y`) and Enterprise (`2026.x.y`) release trains.
+ */
+export type MinVersionSpec =
+  | string
+  | {
+      regular: string;
+      enterprise: string;
+    };
+
 interface CachedNodeVersion {
   version: string;
   expiresAt: number;
@@ -32,9 +43,10 @@ export function parseAdiVersion(raw: string | null | undefined): AdiVersionTuple
 }
 
 /**
- * Legacy pre-1.x ADI builds used CalVer (`2026.39.0`). Those predate all `1.x` SemVer releases.
+ * Enterprise ADI releases use CalVer (`2026.40.0`, `2026.41.0`, ...), whereas regular ADI
+ * releases use SemVer (`1.58.0`, `1.59.0`, ...).
  */
-export function isLegacyCalVer(version: AdiVersionTuple): boolean {
+export function isEnterpriseVersion(version: AdiVersionTuple): boolean {
   return version[0] >= 2000;
 }
 
@@ -46,19 +58,35 @@ export function isDevAdiVersion(version: AdiVersionTuple): boolean {
 }
 
 /**
- * Returns `true` when `version` is at least `minVersion` (e.g. `"1.59.0"`).
+ * Returns `true` when `version` meets `minVersion` (e.g. `"1.59.0"` or
+ * `{ regular: "1.59.0", enterprise: "2026.41.0" }`).
  *
  * - Dev builds (`0.1.0`) are treated as meeting the minimum version (runtime fallback still guards
  *   against stale dev binaries).
- * - Legacy CalVer builds (`2026.39.0`, major >= 2000) are treated as older than `1.x` releases.
+ * - Enterprise CalVer builds (`20xx.y.z`) are compared against `minVersion.enterprise` when given;
+ *   if only a regular SemVer string is passed, Enterprise builds return `false`.
  * - Unparseable or missing versions return `false`.
  */
-export function versionAtLeast(version: string | null | undefined, minVersion: string): boolean {
+export function versionAtLeast(
+  version: string | null | undefined,
+  minVersion: MinVersionSpec,
+): boolean {
   const actual = parseAdiVersion(version);
-  const minimum = parseAdiVersion(minVersion);
-  if (actual === null || minimum === null) return false;
+  if (actual === null) return false;
   if (isDevAdiVersion(actual)) return true;
-  if (isLegacyCalVer(actual) && !isLegacyCalVer(minimum)) return false;
+
+  const targetRaw =
+    typeof minVersion === "string"
+      ? minVersion
+      : isEnterpriseVersion(actual)
+        ? minVersion.enterprise
+        : minVersion.regular;
+  const minimum = parseAdiVersion(targetRaw);
+  if (minimum === null) return false;
+
+  if (isEnterpriseVersion(actual) !== isEnterpriseVersion(minimum)) {
+    return false;
+  }
 
   if (actual[0] !== minimum[0]) return actual[0] > minimum[0];
   if (actual[1] !== minimum[1]) return actual[1] > minimum[1];
@@ -132,7 +160,7 @@ export async function fetchNodeVersion(source: string): Promise<string | null> {
  */
 export function isCachedNodeAtLeast(
   source: string | undefined,
-  minVersion: string,
+  minVersion: MinVersionSpec,
 ): boolean | undefined {
   if (source === undefined) return true;
   const cached = getCachedNodeVersion(source);
@@ -141,7 +169,8 @@ export function isCachedNodeAtLeast(
 }
 
 /**
- * Check whether `source` supports a feature introduced in `minVersion` (e.g. `"1.59.0"`).
+ * Check whether `source` supports a feature introduced in `minVersion` (e.g. `"1.59.0"` or
+ * `{ regular: "1.59.0", enterprise: "2026.41.0" }`).
  *
  * - Local node (`source === undefined`) always returns `true`.
  * - Remote nodes are probed once via `/health` and cached for `NODE_VERSION_TTL_MS`.
@@ -150,7 +179,7 @@ export function isCachedNodeAtLeast(
  */
 export async function nodeSupportsMinVersion(
   source: string | undefined,
-  minVersion: string,
+  minVersion: MinVersionSpec,
 ): Promise<boolean> {
   if (source === undefined) return true;
   const version = await fetchNodeVersion(source);

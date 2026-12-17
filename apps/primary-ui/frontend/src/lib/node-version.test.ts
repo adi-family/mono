@@ -31,25 +31,32 @@ test("parseAdiVersion parses SemVer, CalVer, v-prefixed, and partial versions", 
   assert.equal(parseAdiVersion(null), null);
 });
 
-test("versionAtLeast gates SemVer, rejects legacy CalVer, and allows dev 0.1.0", () => {
-  assert.equal(versionAtLeast("1.59.0", "1.59.0"), true);
-  assert.equal(versionAtLeast("1.60.0", "1.59.0"), true);
-  assert.equal(versionAtLeast("2.0.0", "1.59.0"), true);
-  assert.equal(versionAtLeast("v1.59.1", "1.59.0"), true);
+test("versionAtLeast gates regular SemVer, Enterprise CalVer, and allows dev 0.1.0", () => {
+  const minBoth = { regular: "1.59.0", enterprise: "2026.41.0" };
 
-  assert.equal(versionAtLeast("1.58.0", "1.59.0"), false);
-  assert.equal(versionAtLeast("1.58.9", "1.59.0"), false);
-  assert.equal(versionAtLeast("1.0.0", "1.59.0"), false);
+  assert.equal(versionAtLeast("1.59.0", minBoth), true);
+  assert.equal(versionAtLeast("1.60.0", minBoth), true);
+  assert.equal(versionAtLeast("2.0.0", minBoth), true);
+  assert.equal(versionAtLeast("v1.59.1", minBoth), true);
 
-  // Legacy CalVer builds (e.g. hetzner-adi / hetzner-nosh on 2026.39.0) predate 1.59.0.
-  assert.equal(versionAtLeast("2026.39.0", "1.59.0"), false);
-  assert.equal(versionAtLeast("2026.50.1", "1.59.0"), false);
+  assert.equal(versionAtLeast("1.58.0", minBoth), false);
+  assert.equal(versionAtLeast("1.58.9", minBoth), false);
+  assert.equal(versionAtLeast("1.0.0", minBoth), false);
+
+  // Enterprise CalVer builds: 2026.39.0 / 2026.40.0 are blocked, 2026.41.0+ are allowed.
+  assert.equal(versionAtLeast("2026.39.0", minBoth), false);
+  assert.equal(versionAtLeast("2026.40.0", minBoth), false);
+  assert.equal(versionAtLeast("2026.41.0", minBoth), true);
+  assert.equal(versionAtLeast("2026.50.1", minBoth), true);
+
+  // Plain regular SemVer string rejects Enterprise CalVer builds.
+  assert.equal(versionAtLeast("2026.41.0", "1.59.0"), false);
 
   // Local dev builds report 0.1.0 and remain eligible.
-  assert.equal(versionAtLeast("0.1.0", "1.59.0"), true);
+  assert.equal(versionAtLeast("0.1.0", minBoth), true);
 
-  assert.equal(versionAtLeast(null, "1.59.0"), false);
-  assert.equal(versionAtLeast("unknown", "1.59.0"), false);
+  assert.equal(versionAtLeast(null, minBoth), false);
+  assert.equal(versionAtLeast("unknown", minBoth), false);
 });
 
 test("nodeSupportsMinVersion probes /health once, deduplicates concurrent calls, and caches result", async () => {

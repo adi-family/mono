@@ -44,8 +44,11 @@ export function graphqlEndpoint(source?: string): string {
   return `${appApiBase(source)}/graphql`;
 }
 
-/** First ADI release that exposes `/api/graphql`. Older paired nodes use REST directly. */
-export const GRAPHQL_MIN_VERSION = "1.59.0";
+/** First ADI releases that expose `/api/graphql`. Older paired nodes use REST directly. */
+export const GRAPHQL_MIN_VERSION = {
+  regular: "1.59.0",
+  enterprise: "2026.41.0",
+} as const;
 
 const REMOTE_UNAVAILABLE_TTL_MS = NODE_VERSION_TTL_MS;
 const remoteGraphqlUnavailableUntil = new Map<string, number>();
@@ -99,7 +102,7 @@ export async function graphqlRequest<TResult, TVariables>(
       markRemoteGraphqlUnavailable(source);
       const version = getCachedNodeVersion(source);
       throw new GraphqlApiError(
-        `${source}${version ? ` (v${version})` : ""} requires ADI >= v${GRAPHQL_MIN_VERSION} for /api/graphql`,
+        `${source}${version ? ` (v${version})` : ""} requires ADI >= v${GRAPHQL_MIN_VERSION.regular} (or Enterprise >= v${GRAPHQL_MIN_VERSION.enterprise}) for /api/graphql`,
         502,
       );
     }
