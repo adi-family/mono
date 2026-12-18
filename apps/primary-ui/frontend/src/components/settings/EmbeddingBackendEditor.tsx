@@ -1,18 +1,9 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  ArrowDown,
-  ArrowUp,
-  ChevronDown,
-  ChevronRight,
-  FlaskConical,
-  LoaderCircle,
-  SlidersHorizontal,
-  X,
-} from "lucide-react";
+import { ArrowDown, ArrowUp, FlaskConical, LoaderCircle, SlidersHorizontal, X } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import { Badge, Button, Field, Input, Select, cn } from "@design-system/ui";
+import { Button, Field, Input, Select, cn } from "@design-system/ui";
 
 import {
   EMBEDDING_RUNTIMES,
@@ -37,98 +28,7 @@ import {
 import { loadSecrets, secretNameProblem, secretsKey, type SecretsState } from "../../lib/secrets";
 import { settingsRequest } from "../../lib/settings-api";
 import { SecretSelectField, type SecretFieldFeedback } from "./SecretSelectField";
-
-function Section({
-  title,
-  hint,
-  children,
-}: {
-  title: string;
-  hint?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <fieldset className="min-w-0 space-y-4">
-      <div>
-        <legend className="text-sm font-medium">{title}</legend>
-        {hint && <p className="text-muted-foreground mt-1 text-xs leading-relaxed">{hint}</p>}
-      </div>
-      {children}
-    </fieldset>
-  );
-}
-
-function Disclosure({
-  title,
-  summary,
-  hint,
-  icon,
-  defaultOpen = false,
-  slot,
-  children,
-}: {
-  title: string;
-  summary?: ReactNode;
-  hint?: ReactNode;
-  icon?: ReactNode;
-  defaultOpen?: boolean;
-  slot?: string;
-  children: ReactNode;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  return (
-    <div data-slot={slot} className="rounded-lg border">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
-        className="hover:bg-accent/50 focus-visible:ring-ring flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-4 py-3 text-left transition-colors outline-none focus-visible:ring-2"
-      >
-        <span className="flex min-w-0 shrink-0 items-center gap-2">
-          {open ? (
-            <ChevronDown className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
-          )}
-          {icon}
-          <span className="text-sm font-medium">{title}</span>
-        </span>
-        {summary && (
-          <span className="text-muted-foreground min-w-0 truncate text-right text-xs">
-            {summary}
-          </span>
-        )}
-      </button>
-      {open && (
-        <div className="space-y-5 border-t px-4 py-4">
-          {hint && <p className="text-muted-foreground text-xs leading-relaxed">{hint}</p>}
-          {children}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function TestVerdictBanner({ result }: { result: EmbeddingTestResult }) {
-  const ok = result.verdict === "ok";
-  return (
-    <div
-      role="status"
-      data-slot="embedding-backend-test-result"
-      data-verdict={result.verdict}
-      className="bg-muted/40 flex flex-wrap items-start gap-3 rounded-lg border px-3.5 py-3 text-sm"
-    >
-      <Badge variant={ok ? "success" : "destructive"}>{ok ? "Working" : "Failed"}</Badge>
-      <span className="min-w-0 flex-1 leading-relaxed break-words">
-        {result.message || (ok ? "Embedded test string." : "Embedding test failed.")}
-      </span>
-      <span className="text-muted-foreground flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums">
-        {result.dimensions ? <span>{result.dimensions}d</span> : null}
-        <span>{result.elapsed_ms} ms</span>
-      </span>
-    </div>
-  );
-}
+import { Disclosure, Section, TestVerdictBanner } from "./shared";
 
 export function EmbeddingBackendEditor({
   source,
@@ -537,6 +437,7 @@ export function EmbeddingBackendEditor({
         }
         defaultOpen={advancedCount > 0}
         hint="Fallbacks are tried in order if this backend fails to build or answer. Only backends declaring the same model and vector width are compatible."
+        contentClassName="space-y-5"
       >
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -671,7 +572,15 @@ export function EmbeddingBackendEditor({
         </p>
       )}
 
-      {testResult && <TestVerdictBanner result={testResult} />}
+      {testResult && (
+        <TestVerdictBanner
+          result={testResult}
+          slot="embedding-backend-test-result"
+          okFallback="Embedded test string."
+          errorFallback="Embedding test failed."
+          meta={testResult.dimensions ? <span>{testResult.dimensions}d</span> : null}
+        />
+      )}
 
       <div className="flex flex-wrap items-center gap-2 border-t pt-5">
         <Button

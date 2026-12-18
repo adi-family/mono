@@ -41,6 +41,7 @@ import {
 import { ConfirmDialog } from "./ConfirmDialog";
 import { SoftwareEditor } from "./SoftwareEditor";
 import { SoftwareIcon } from "./SoftwareIcon";
+import { LoadProblem, Messages } from "./shared";
 
 const description =
   "Auto-detected CLIs and runtimes on this machine, grouped by category. Add custom builds manually and choose the default ADI uses.";
@@ -133,52 +134,6 @@ function useSoftwareActions(source?: string) {
   };
 }
 type SoftwareActions = ReturnType<typeof useSoftwareActions>;
-
-function LoadProblem({
-  machine,
-  query,
-}: {
-  machine: string;
-  query: UseQueryResult<SoftwareState>;
-}) {
-  return (
-    <div role="alert" className="rounded-xl border p-6">
-      <p>Couldn’t detect installed software on {machine}.</p>
-      <p className="text-muted-foreground mt-1 text-sm">
-        {query.error instanceof Error ? query.error.message : "The request failed."}
-      </p>
-      <Button variant="outline" className="mt-4" onClick={() => void query.refetch()}>
-        Try again
-      </Button>
-    </div>
-  );
-}
-
-function Messages({ actions, quiet = false }: { actions: SoftwareActions; quiet?: boolean }) {
-  const error = quiet || actions.saveError ? null : actions.error;
-  return (
-    <>
-      {actions.notice && (
-        <p
-          role="status"
-          data-slot="software-notice"
-          className="bg-muted mb-4 rounded-lg border p-3 text-sm"
-        >
-          {actions.notice}
-        </p>
-      )}
-      {error && (
-        <p
-          role="alert"
-          data-slot="software-error"
-          className="text-destructive mb-4 rounded-lg border p-3 text-sm"
-        >
-          {error}
-        </p>
-      )}
-    </>
-  );
-}
 
 function InstallRow({
   install,
@@ -446,14 +401,14 @@ function SoftwareList({
         </Button>
       }
     >
-      <Messages actions={actions} />
+      <Messages actions={actions} slotPrefix="software" />
       {query.isPending ? (
         <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
           <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" /> Scanning
           installed software on {machine}…
         </p>
       ) : query.isError && !query.data ? (
-        <LoadProblem machine={machine} query={query} />
+        <LoadProblem title={`Couldn’t detect installed software on ${machine}.`} query={query} />
       ) : (
         <>
           <div className="mb-4 flex flex-wrap items-center gap-3">
@@ -614,7 +569,7 @@ function SoftwareDetail({
     return (
       <>
         {back}
-        <LoadProblem machine={machine} query={query} />
+        <LoadProblem title={`Couldn’t detect installed software on ${machine}.`} query={query} />
       </>
     );
   }
@@ -668,7 +623,7 @@ function SoftwareDetail({
           )
         }
       >
-        <Messages actions={actions} quiet={confirmDelete} />
+        <Messages actions={actions} quiet={confirmDelete} slotPrefix="software" />
         <SoftwareEditor
           key={entry ? `edit:${entry.id}` : `new:${initialCategory ?? ""}`}
           categories={categories}

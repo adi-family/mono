@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -47,6 +47,7 @@ import { AgentAvatar } from "../AgentAvatar";
 import { chatQueryKeys } from "../../lib/app-chat-queries";
 import { AgentEditor } from "./AgentEditor";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { LoadProblem } from "./shared";
 
 const description =
   "Agent definitions on this machine: model chains, tools, secrets, spawn permissions, and run limits.";
@@ -160,20 +161,6 @@ function NoLlmBackendBanner({
           <Plus className="size-3.5" aria-hidden="true" />
           Set up LLM backend
         </Link>
-      </Button>
-    </div>
-  );
-}
-
-function LoadProblem({ machine, query }: { machine: string; query: UseQueryResult<AgentsState> }) {
-  return (
-    <div role="alert" className="rounded-xl border p-6">
-      <p>Couldn’t load the agents on {machine}.</p>
-      <p className="text-muted-foreground mt-1 text-sm">
-        {query.error instanceof Error ? query.error.message : "The request failed."}
-      </p>
-      <Button variant="outline" className="mt-4" onClick={() => void query.refetch()}>
-        Try again
       </Button>
     </div>
   );
@@ -542,7 +529,7 @@ export function AgentsSettings() {
             Loading agent configuration…
           </p>
         ) : agentsQuery.isError && !state ? (
-          <LoadProblem machine={machine} query={agentsQuery} />
+          <LoadProblem subject="agents" machine={machine} query={agentsQuery} />
         ) : missing ? (
           <div
             role="alert"
@@ -681,7 +668,7 @@ export function AgentsSettings() {
           Loading agents…
         </p>
       ) : agentsQuery.isError && !state ? (
-        <LoadProblem machine={machine} query={agentsQuery} />
+        <LoadProblem subject="agents" machine={machine} query={agentsQuery} />
       ) : state ? (
         <div className="space-y-6">
           {hasNoLlmBackends && <NoLlmBackendBanner machine={machine} />}

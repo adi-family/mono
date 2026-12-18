@@ -1,0 +1,234 @@
+import type { SettingsProject } from "../settings-api";
+import { uiStatusOf } from "./format";
+import {
+  NO_PROJECT_VALUE,
+  type EnrichedTask,
+  type ProjectOption,
+  type TaskIndex,
+  type TaskRow,
+  type TaskUiStatus,
+} from "./types";
+
+export function buildTaskIndex(
+  tasks: readonly TaskRow[],
+  chatCounts: Record<string, number> = {},
+): TaskIndex {
+  const byId = new Map<string, TaskRow>();
+  for (const task of tasks) {
+    byId.set(task.id, task);
+  }
+
+  const childrenByParent = new Map<string | null, TaskRow[]>();
+  for (const task of tasks) {
+    const parentKey = task.parent && byId.has(task.parent) ? task.parent : null;
+    const list = childrenByParent.get(parentKey);
+    if (list) list.push(task);
+    else childrenByParent.set(parentKey, [task]);
+  }
+
+  const enrichedById = new Map<string, EnrichedTask>();
+  for (const task of tasks) {
+    const kids = childrenByParent.get(task.id) ?? [];
+    const subsTotal = kids.length;
+    let subsDone = 0;
+    let subsOpen = 0;
+    for (const child of kids) {
+      const childStatus = uiStatusOf(child);
+      if (childStatus === "done") subsDone += 1;
+      else if (childStatus === "open" || childStatus === "blocked") subsOpen += 1;
+    }
+    const uiStatus = uiStatusOf(task);
+    enrichedById.set(task.id, {
+      row: task,
+      uiStatus,
+      subsTotal,
+      subsDone,
+      subsOpen,
+      subsPct: subsTotal > 0 ? Math.round((subsDone / subsTotal) * 100) : 0,
+      subsLabel: subsTotal > 0 ? `${subsDone}/${subsTotal}` : "",
+      hasSubs: subsTotal > 0,
+      chats: chatCounts[task.id] ?? 0,
+    });
+  }
+
+  return { byId, enrichedById, childrenByParent };
+}
+
+/** Breadcrumb path from top-level ancestor down to `focusId`, guarded against cycles. */
+export function focusBreadcrumbs(
+  focusId: string | null,
+  byId: ReadonlyMap<string, TaskRow>,
+): TaskRow[] {
+  const path: TaskRow[] = [];
+  const seen = new Set<string>();
+  let cursor = focusId;
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const task = byId.get(cursor);
+    if (!task) break;
+    path.unshift(task);
+    cursor = task.parent ?? null;
+  }
+  return path;
+}
+
+export const BOARD_STATUS_ORDER: readonly TaskUiStatus[] = ["open", "blocked", "done", "archived"];
+
+export function boardColumnsFor(
+  selectedStatuses: readonly TaskUiStatus[],
+  archivedCount: number,
+): TaskUiStatus[] {
+  if (selectedStatuses.length > 0) {
+    return BOARD_STATUS_ORDER.filter((status) => selectedStatuses.includes(status));
+  }
+  return archivedCount > 0 ? ["open", "blocked", "done", "archived"] : ["open", "blocked", "done"];
+}
+
+export function groupTasksByStatus(
+  tasks: readonly EnrichedTask[],
+): Record<TaskUiStatus, EnrichedTask[]> {
+  const groups: Record<TaskUiStatus, EnrichedTask[]> = {
+    open: [],
+    blocked: [],
+    done: [],
+    archived: [],
+  };
+  for (const item of tasks) {
+    groups[item.uiStatus].push(item);
+  }
+  return groups;
+}
+
+export function canDropTaskInStatus(fromStatus: TaskUiStatus, targetStatus: TaskUiStatus): boolean {
+  if (fromStatus === targetStatus) return false;
+  // Blocked is computed from open subtasks/dependencies, not set directly.
+  return targetStatus === "open" || targetStatus === "done" || targetStatus === "archived";
+}
+
+/** Returns `projectId` and every descendant subproject ID under it, guarded against cycles. */
+export function projectSubtreeIds(
+  projectId: string,
+  projects: readonly SettingsProject[],
+): Set<string> {
+  const childrenByParent = new Map<string, string[]>();
+  for (const project of projects) {
+    const parent = project.parent?.trim();
+    if (!parent) continue;
+    const list = childrenByParent.get(parent);
+    if (list) list.push(project.id);
+    else childrenByParent.set(parent, [project.id]);
+  }
+  const result = new Set<string>([projectId]);
+  const stack = [projectId];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const child of childrenByParent.get(current) ?? []) {
+      if (!result.has(child)) {
+        result.add(child);
+        stack.push(child);
+      }
+    }
+  }
+  return result;
+}
+
+/** Builds hierarchical project options in DFS tree order (parent followed by sorted subprojects). */
+export function collectProjectOptions(
+  tasks: readonly TaskRow[],
+  projects: readonly SettingsProject[],
+): ProjectOption[] {
+  const nodes = new Map<string, { id: string; name: string; parent: string | null }>();
+  for (const project of projects) {
+    nodes.set(project.id, {
+      id: project.id,
+      name: project.name || project.id,
+      parent: project.parent?.trim() || null,
+    });
+  }
+  let hasUnassignedProject = false;
+  for (const task of tasks) {
+    const id = task.project?.trim();
+    if (!id) {
+      hasUnassignedProject = true;
+    } else if (!nodes.has(id)) {
+      nodes.set(id, { id, name: id, parent: null });
+    }
+  }
+
+  const childrenByParent = new Map<
+    string | null,
+    { id: string; name: string; parent: string | null }[]
+  >();
+  for (const node of nodes.values()) {
+    // Treat an unknown parent or self-parent as top-level so no project disappears.
+    const parentKey =
+      node.parent && node.parent !== node.id && nodes.has(node.parent) ? node.parent : null;
+    const list = childrenByParent.get(parentKey);
+    if (list) list.push(node);
+    else childrenByParent.set(parentKey, [node]);
+  }
+  for (const list of childrenByParent.values()) {
+    list.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  }
+
+  const options: ProjectOption[] = [
+    { value: "all", label: "All projects", pathLabel: "All projects", depth: 0 },
+  ];
+  const visited = new Set<string>();
+
+  function walk(parentKey: string | null, depth: number, prefix: string[]) {
+    for (const node of childrenByParent.get(parentKey) ?? []) {
+      if (visited.has(node.id)) continue;
+      visited.add(node.id);
+      const children = childrenByParent.get(node.id) ?? [];
+      const path = [...prefix, node.name];
+      options.push({
+        value: node.id,
+        label: node.name,
+        pathLabel: path.join(" / "),
+        depth,
+        parent: parentKey,
+        hasChildren: children.length > 0,
+      });
+      walk(node.id, depth + 1, path);
+    }
+  }
+
+  walk(null, 0, []);
+  // Guard against a disconnected cycle in project parent links.
+  for (const node of Array.from(nodes.values()).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!visited.has(node.id)) {
+      visited.add(node.id);
+      options.push({
+        value: node.id,
+        label: node.name,
+        pathLabel: node.name,
+        depth: 0,
+        parent: null,
+        hasChildren: false,
+      });
+    }
+  }
+
+  if (hasUnassignedProject) {
+    options.push({
+      value: NO_PROJECT_VALUE,
+      label: "No project",
+      pathLabel: "No project",
+      depth: 0,
+    });
+  }
+  return options;
+}
+
+export function collectDistinctValues(
+  tasks: readonly TaskRow[],
+  field: "assignee" | "tag",
+): string[] {
+  const set = new Set<string>();
+  for (const task of tasks) {
+    const value = task[field]?.trim();
+    if (value) set.add(value);
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}

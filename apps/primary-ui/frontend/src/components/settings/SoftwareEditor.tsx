@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, FlaskConical, LoaderCircle } from "lucide-react";
+import { useEffect, useState } from "react";
+import { FlaskConical, LoaderCircle } from "lucide-react";
 import { Controller, useForm, type ResolverResult } from "react-hook-form";
 import { Link } from "react-router-dom";
 
@@ -21,50 +21,7 @@ import {
   type SoftwareInstall,
   type SoftwareProbe,
 } from "../../lib/software";
-
-function Disclosure({
-  title,
-  summary,
-  hint,
-  defaultOpen = false,
-  slot,
-  children,
-}: {
-  title: string;
-  summary?: ReactNode;
-  hint?: ReactNode;
-  defaultOpen?: boolean;
-  slot?: string;
-  children: ReactNode;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  return (
-    <div data-slot={slot} className="rounded-lg border">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((current) => !current)}
-        className="hover:bg-accent/50 focus-visible:ring-ring flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-4 py-3 text-left transition-colors outline-none focus-visible:ring-2"
-      >
-        <span className="flex min-w-0 items-center gap-2">
-          {open ? (
-            <ChevronDown className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
-          )}
-          <span className="text-sm font-medium">{title}</span>
-        </span>
-        {summary && <span className="text-muted-foreground shrink-0 text-xs">{summary}</span>}
-      </button>
-      {open && (
-        <div className="space-y-4 border-t px-4 py-4">
-          {hint && <p className="text-muted-foreground text-xs leading-relaxed">{hint}</p>}
-          {children}
-        </div>
-      )}
-    </div>
-  );
-}
+import { Disclosure } from "./shared";
 
 function ProbeBanner({ probe }: { probe: SoftwareProbe }) {
   const ok = probe.exists && probe.executable && !probe.error;

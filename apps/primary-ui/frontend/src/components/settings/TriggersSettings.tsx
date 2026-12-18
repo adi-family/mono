@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
-import { Badge, Button, Card, SettingsSection, Switch, cn } from "@design-system/ui";
+import { Button, Card, SettingsSection, Switch, cn } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
 import { useSettingsSource } from "../../lib/settings-source";
@@ -38,6 +38,7 @@ import {
 } from "../../lib/triggers";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { TriggerEditor } from "./TriggerEditor";
+import { LoadProblem, StatusBadge } from "./shared";
 
 const description =
   "Code blocks this machine launches on a webhook call, on a platform event, or keeps running in the background.";
@@ -48,17 +49,17 @@ const statusVariant = {
   disabled: "muted",
 } as const;
 
-function StatusBadge({ trigger }: { trigger: Trigger }) {
+function TriggerStatusBadge({ trigger }: { trigger: Trigger }) {
   const status = triggerStatus(trigger);
   return (
-    <Badge
-      data-slot="trigger-status"
-      data-status={status.tone}
+    <StatusBadge
+      slot="trigger-status"
+      status={status.tone}
       variant={statusVariant[status.tone]}
       title={status.detail}
     >
       {status.label}
-    </Badge>
+    </StatusBadge>
   );
 }
 
@@ -143,26 +144,6 @@ function useTriggerActions(source?: string) {
 }
 type TriggerActions = ReturnType<typeof useTriggerActions>;
 
-function LoadProblem({
-  machine,
-  query,
-}: {
-  machine: string;
-  query: UseQueryResult<TriggersState>;
-}) {
-  return (
-    <div role="alert" className="rounded-xl border p-6">
-      <p>Couldn’t load the triggers on {machine}.</p>
-      <p className="text-muted-foreground mt-1 text-sm">
-        {query.error instanceof Error ? query.error.message : "The request failed."}
-      </p>
-      <Button variant="outline" className="mt-4" onClick={() => void query.refetch()}>
-        Try again
-      </Button>
-    </div>
-  );
-}
-
 function TriggerRow({ trigger, actions }: { trigger: Trigger; actions: TriggerActions }) {
   const status = triggerStatus(trigger);
   const enabled = trigger.enabled !== false;
@@ -181,7 +162,7 @@ function TriggerRow({ trigger, actions }: { trigger: Trigger; actions: TriggerAc
           >
             {trigger.name}
           </Link>
-          <StatusBadge trigger={trigger} />
+          <TriggerStatusBadge trigger={trigger} />
         </div>
         {trigger.description && (
           <p
@@ -298,7 +279,7 @@ function TriggerList({
           triggers…
         </p>
       ) : query.isError && !query.data ? (
-        <LoadProblem machine={machine} query={query} />
+        <LoadProblem subject="triggers" machine={machine} query={query} />
       ) : triggers.length === 0 ? (
         <div
           data-slot="triggers-empty"
@@ -495,7 +476,7 @@ function TriggerDetail({
     return (
       <>
         {back}
-        <LoadProblem machine={machine} query={query} />
+        <LoadProblem subject="triggers" machine={machine} query={query} />
       </>
     );
   if (name !== null && !trigger) {
@@ -526,7 +507,7 @@ function TriggerDetail({
           trigger ? (
             <span className="flex flex-wrap items-center gap-x-3 gap-y-2">
               <span className="font-mono break-all">{trigger.name}</span>
-              <StatusBadge trigger={trigger} />
+              <TriggerStatusBadge trigger={trigger} />
             </span>
           ) : (
             "New trigger"

@@ -1,28 +1,8 @@
-import { useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import {
-  ArrowDown,
-  ArrowUp,
-  Check,
-  Eye,
-  EyeOff,
-  Folder,
-  Globe,
-  GripVertical,
-  Image,
-  ImageOff,
-  LayoutDashboard,
-  LayoutGrid,
-  Link2,
-  Pencil,
-  Plus,
-  RotateCcw,
-  Trash2,
-  Upload,
-  X,
-} from "lucide-react";
+import { Globe, RotateCcw } from "lucide-react";
 
-import { Button, cn, SettingsSection } from "@design-system/ui";
+import { Button, SettingsSection } from "@design-system/ui";
 
 import { useChatSelection } from "../../lib/app-chat-selection";
 import { hasSource } from "../../lib/app-chat-sources";
@@ -35,18 +15,13 @@ import {
   type HomeMachine,
 } from "../../lib/home-apps";
 import {
-  autoShortcutIconUrls,
   createCustomShortcut,
-  defaultShortcutName,
   deleteCustomShortcut,
   deleteFolder,
   folderIdFromKey,
   folderItemKey,
   hideAppKey,
   isFolderItemKey,
-  normalizeShortcutUrl,
-  prepareBackgroundImageFile,
-  prepareShortcutIconFile,
   readBackgroundImage,
   readCustomNames,
   readCustomShortcuts,
@@ -59,11 +34,9 @@ import {
   reorderItemKeys,
   resolveShortcutIconUrls,
   setCustomAppName,
-  shortcutIdFromKey,
   shortcutItemKey,
   unhideAppKey,
   updateCustomShortcut,
-  validateBackgroundImage,
   visualItemOrder,
   writeBackgroundImage,
   writeCustomNames,
@@ -80,48 +53,9 @@ import {
   type HomeFolder,
   type HomeMode,
 } from "../../lib/home-layout";
-
-function appInitials(name: string) {
-  const words = name.trim().split(/\s+/);
-  return (
-    words.length > 1 ? `${words[0][0]}${words[words.length - 1][0]}` : name.slice(0, 2)
-  ).toUpperCase();
-}
-
-function SmallItemIcon({ app, folder }: { app?: HomeApp; folder?: HomeFolder }) {
-  const [stage, setStage] = useState<0 | 1 | 2>(0);
-  if (folder) {
-    return (
-      <span className="icon-glass icon-glass-sm bg-muted border-border/60 flex size-8 shrink-0 items-center justify-center rounded-lg border">
-        <Folder className="text-muted-foreground size-4" aria-hidden="true" />
-      </span>
-    );
-  }
-  if (!app) return null;
-  const Icon = app.icon;
-  const activeUrl = stage === 0 ? app.iconUrl : stage === 1 ? (app.fallbackIconUrl ?? null) : null;
-  return (
-    <span className="icon-glass icon-glass-sm bg-muted flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg">
-      {activeUrl ? (
-        <img
-          src={activeUrl}
-          alt=""
-          draggable={false}
-          className="size-full object-contain"
-          decoding="async"
-          referrerPolicy="no-referrer"
-          onError={() => setStage((current) => (current === 0 && app.fallbackIconUrl ? 1 : 2))}
-        />
-      ) : Icon ? (
-        <Icon className="size-4" aria-hidden="true" />
-      ) : (
-        <span className="text-[10px] font-semibold tracking-tight" aria-hidden="true">
-          {appInitials(app.name)}
-        </span>
-      )}
-    </span>
-  );
-}
+import { BackgroundAppearancePanel } from "./home-settings/BackgroundAppearancePanel";
+import { CustomShortcutsPanel } from "./home-settings/CustomShortcutsPanel";
+import { DesktopOrderPanel } from "./home-settings/DesktopOrderPanel";
 
 export function HomeSettings() {
   const { sources } = useChatSelection();
@@ -152,8 +86,6 @@ export function HomeSettings() {
     return existing && !existing.startsWith("data:") ? existing : "";
   });
   const [bgError, setBgError] = useState("");
-  const [bgBusy, setBgBusy] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [savedOrder, setSavedOrder] = useState<string[]>(() => readFreeformOrder());
   const [savedPositions, setSavedPositions] = useState<FreeformPositions>(() =>
@@ -173,13 +105,9 @@ export function HomeSettings() {
   const [shortcutCustomIcon, setShortcutCustomIcon] = useState("");
   const [shortcutPreviewFailed, setShortcutPreviewFailed] = useState(false);
   const [shortcutError, setShortcutError] = useState("");
-  const [shortcutBusy, setShortcutBusy] = useState(false);
-  const iconFileInputRef = useRef<HTMLInputElement>(null);
 
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
-  const [dragKey, setDragKey] = useState<string | null>(null);
-  const [dragOverKey, setDragOverKey] = useState<string | null>(null);
 
   const machines: HomeMachine[] = [
     { id: "", label: "This machine", locked: false, apps: local.data ?? [] },
@@ -254,16 +182,6 @@ export function HomeSettings() {
     writeHomeMode(next);
   }
 
-  const normalizedDraftUrl = normalizeShortcutUrl(shortcutUrl);
-  const autoDraftIcons = normalizedDraftUrl ? autoShortcutIconUrls(normalizedDraftUrl) : null;
-  const shortcutPreviewUrl =
-    shortcutIconMode === "custom"
-      ? validateBackgroundImage(shortcutCustomIcon)
-      : (autoDraftIcons?.primary ?? null);
-  const shortcutPlaceholderName = normalizedDraftUrl
-    ? defaultShortcutName(normalizedDraftUrl)
-    : "GitHub";
-
   function resetShortcutForm() {
     setEditingShortcutId(null);
     setShortcutUrl("");
@@ -272,28 +190,6 @@ export function HomeSettings() {
     setShortcutCustomIcon("");
     setShortcutPreviewFailed(false);
     setShortcutError("");
-  }
-
-  async function handleShortcutIconUpload(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setShortcutError("Please choose an image file.");
-      return;
-    }
-    setShortcutBusy(true);
-    setShortcutError("");
-    try {
-      const dataUrl = await prepareShortcutIconFile(file);
-      setShortcutIconMode("custom");
-      setShortcutCustomIcon(dataUrl);
-      setShortcutPreviewFailed(false);
-    } catch {
-      setShortcutError("Could not read this image file.");
-    } finally {
-      setShortcutBusy(false);
-    }
   }
 
   function handleSaveShortcut() {
@@ -375,26 +271,6 @@ export function HomeSettings() {
       setBgError("");
     } else {
       setBgError(result.error ?? "Could not save background image.");
-    }
-  }
-
-  async function handleFileUpload(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setBgError("Please choose an image file.");
-      return;
-    }
-    setBgBusy(true);
-    setBgError("");
-    try {
-      const dataUrl = await prepareBackgroundImageFile(file);
-      applyBackground(dataUrl);
-    } catch {
-      setBgError("Could not read this image file.");
-    } finally {
-      setBgBusy(false);
     }
   }
 
@@ -492,37 +368,6 @@ export function HomeSettings() {
     setEditingKey(null);
   }
 
-  function handleDragStart(event: DragEvent<HTMLLIElement>, key: string) {
-    setDragKey(key);
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("text/plain", key);
-  }
-
-  function handleDragOver(event: DragEvent<HTMLLIElement>, key: string) {
-    if (!dragKey || dragKey === key) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
-    if (dragOverKey !== key) setDragOverKey(key);
-  }
-
-  function handleDrop(event: DragEvent<HTMLLIElement>, targetKey: string) {
-    event.preventDefault();
-    const sourceKey = dragKey ?? event.dataTransfer.getData("text/plain");
-    setDragKey(null);
-    setDragOverKey(null);
-    if (!sourceKey || sourceKey === targetKey) return;
-    const fromIndex = orderedKeys.indexOf(sourceKey);
-    const toIndex = orderedKeys.indexOf(targetKey);
-    if (fromIndex !== -1 && toIndex !== -1) {
-      moveItem(fromIndex, toIndex);
-    }
-  }
-
-  function handleDragEnd() {
-    setDragKey(null);
-    setDragOverKey(null);
-  }
-
   return (
     <SettingsSection
       title="Home desktop"
@@ -543,706 +388,67 @@ export function HomeSettings() {
       }
     >
       <div className="space-y-6">
-        <div
-          data-slot="home-settings-mode"
-          className="flex flex-wrap items-center justify-between gap-4 rounded-xl border px-4 py-3.5"
-        >
-          <div className="min-w-0">
-            <h4 className="text-sm font-medium">Layout mode</h4>
-            <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
-              Choose Freeform for a draggable desktop with folders and wallpaper, or Strict for a
-              searchable grid.
-            </p>
-          </div>
-          <div
-            role="group"
-            aria-label="Home layout mode"
-            data-slot="home-mode-switch"
-            className="bg-muted/70 border-border/60 inline-flex shrink-0 items-center rounded-lg border p-0.5"
-          >
-            <button
-              type="button"
-              data-slot="home-mode-freeform"
-              aria-pressed={homeMode === "freeform"}
-              onClick={() => handleChangeMode("freeform")}
-              className={cn(
-                "focus-visible:ring-ring inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2",
-                homeMode === "freeform"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <LayoutDashboard className="size-3.5" aria-hidden="true" />
-              Freeform
-            </button>
-            <button
-              type="button"
-              data-slot="home-mode-strict"
-              aria-pressed={homeMode === "strict"}
-              onClick={() => handleChangeMode("strict")}
-              className={cn(
-                "focus-visible:ring-ring inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors outline-none focus-visible:ring-2",
-                homeMode === "strict"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <LayoutGrid className="size-3.5" aria-hidden="true" />
-              Strict
-            </button>
-          </div>
-        </div>
+        <BackgroundAppearancePanel
+          homeMode={homeMode}
+          onChangeMode={handleChangeMode}
+          backgroundImage={backgroundImage}
+          bgUrlDraft={bgUrlDraft}
+          bgError={bgError}
+          onBgUrlDraftChange={setBgUrlDraft}
+          onBgErrorChange={setBgError}
+          onApplyBackground={applyBackground}
+        />
 
-        <div data-slot="home-settings-background" className="overflow-hidden rounded-xl border">
-          <div className="bg-muted/30 flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
-            <div>
-              <h4 className="text-sm font-medium">Background image</h4>
-              <p className="text-muted-foreground mt-0.5 text-xs">
-                Shown behind icons in Freeform mode on this browser.
-              </p>
-            </div>
-            {backgroundImage && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                data-slot="home-settings-bg-remove"
-                className="text-muted-foreground hover:text-destructive h-8 gap-1.5 text-xs"
-                onClick={() => applyBackground(null)}
-              >
-                <ImageOff className="size-3.5" aria-hidden="true" />
-                Remove background
-              </Button>
-            )}
-          </div>
+        <CustomShortcutsPanel
+          shortcutCount={customShortcuts.length}
+          editingShortcutId={editingShortcutId}
+          shortcutUrl={shortcutUrl}
+          shortcutName={shortcutName}
+          shortcutIconMode={shortcutIconMode}
+          shortcutCustomIcon={shortcutCustomIcon}
+          shortcutPreviewFailed={shortcutPreviewFailed}
+          shortcutError={shortcutError}
+          onShortcutUrlChange={setShortcutUrl}
+          onShortcutNameChange={setShortcutName}
+          onShortcutIconModeChange={setShortcutIconMode}
+          onShortcutCustomIconChange={setShortcutCustomIcon}
+          onShortcutPreviewFailedChange={setShortcutPreviewFailed}
+          onShortcutErrorChange={setShortcutError}
+          onSaveShortcut={handleSaveShortcut}
+          onResetShortcutForm={resetShortcutForm}
+        />
 
-          <div className="space-y-4 p-4">
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-              <div
-                data-slot="home-settings-bg-preview"
-                data-has-image={backgroundImage ? "true" : "false"}
-                className="bg-muted/50 border-border/80 relative flex h-24 w-full shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-cover bg-center sm:w-44"
-                style={
-                  backgroundImage
-                    ? { backgroundImage: `url(${JSON.stringify(backgroundImage)})` }
-                    : undefined
-                }
-              >
-                {!backgroundImage && (
-                  <div className="text-muted-foreground flex flex-col items-center gap-1 text-xs">
-                    <Image className="size-4" aria-hidden="true" />
-                    <span>No background</span>
-                  </div>
-                )}
-              </div>
-
-              <div className="min-w-0 flex-1 space-y-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*"
-                    data-slot="home-settings-bg-file"
-                    className="hidden"
-                    onChange={handleFileUpload}
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={bgBusy}
-                    disabledReason="Loading image…"
-                    data-slot="home-settings-bg-upload"
-                    className="gap-1.5"
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <Upload className="size-3.5" aria-hidden="true" />
-                    {bgBusy ? "Loading image…" : "Upload image…"}
-                  </Button>
-                </div>
-
-                <form
-                  className="flex flex-col gap-2 sm:flex-row"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    const valid = validateBackgroundImage(bgUrlDraft);
-                    if (!valid) {
-                      setBgError("Enter a valid http(s) image URL or upload an image file.");
-                      return;
-                    }
-                    applyBackground(valid);
-                  }}
-                >
-                  <input
-                    type="text"
-                    aria-label="Background image URL"
-                    data-slot="home-settings-bg-url"
-                    value={bgUrlDraft}
-                    onChange={(event) => {
-                      setBgUrlDraft(event.target.value);
-                      if (bgError) setBgError("");
-                    }}
-                    placeholder="https://example.com/wallpaper.jpg"
-                    className="border-input bg-background focus-visible:ring-ring h-9 min-w-0 flex-1 rounded-md border px-2.5 text-sm outline-none focus-visible:ring-2"
-                  />
-                  <Button
-                    type="submit"
-                    size="sm"
-                    disabled={bgBusy}
-                    disabledReason="Loading image…"
-                    data-slot="home-settings-bg-apply"
-                    className="h-9 shrink-0"
-                  >
-                    Apply URL
-                  </Button>
-                </form>
-
-                {bgError && (
-                  <p role="alert" className="text-destructive text-xs">
-                    {bgError}
-                  </p>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div data-slot="home-settings-shortcuts" className="overflow-hidden rounded-xl border">
-          <div className="bg-muted/30 flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
-            <div>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                <h4 className="text-sm font-medium">Custom URL icons</h4>
-                {customShortcuts.length > 0 && (
-                  <span className="text-muted-foreground text-xs tabular-nums">
-                    {customShortcuts.length} {customShortcuts.length === 1 ? "icon" : "icons"}
-                  </span>
-                )}
-              </div>
-              <p className="text-muted-foreground mt-0.5 text-xs">
-                Add any URL to your desktop with automatic favicon loading or a custom icon image.
-              </p>
-            </div>
-            {editingShortcutId && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-8 text-xs"
-                onClick={resetShortcutForm}
-              >
-                Cancel edit
-              </Button>
-            )}
-          </div>
-
-          <form
-            className="space-y-4 p-4"
-            onSubmit={(event) => {
-              event.preventDefault();
-              handleSaveShortcut();
-            }}
-          >
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-              <div className="icon-glass bg-muted/60 border-border/80 flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl border">
-                {shortcutPreviewUrl && !shortcutPreviewFailed ? (
-                  <img
-                    src={shortcutPreviewUrl}
-                    alt=""
-                    data-slot="home-settings-shortcut-preview"
-                    className="size-full object-contain"
-                    referrerPolicy="no-referrer"
-                    onError={() => setShortcutPreviewFailed(true)}
-                  />
-                ) : (
-                  <Globe className="text-muted-foreground size-7" aria-hidden="true" />
-                )}
-              </div>
-
-              <div className="min-w-0 flex-1 space-y-3">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <label
-                      className="block text-xs font-medium"
-                      htmlFor="home-settings-shortcut-url"
-                    >
-                      URL
-                    </label>
-                    <input
-                      id="home-settings-shortcut-url"
-                      data-slot="home-settings-shortcut-url"
-                      type="text"
-                      value={shortcutUrl}
-                      onChange={(event) => {
-                        setShortcutUrl(event.target.value);
-                        setShortcutPreviewFailed(false);
-                        if (shortcutError) setShortcutError("");
-                      }}
-                      placeholder="https://github.com"
-                      className="border-input bg-background focus-visible:ring-ring h-9 w-full rounded-md border px-2.5 text-sm outline-none focus-visible:ring-2"
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label
-                      className="block text-xs font-medium"
-                      htmlFor="home-settings-shortcut-name"
-                    >
-                      Name <span className="text-muted-foreground font-normal">(optional)</span>
-                    </label>
-                    <input
-                      id="home-settings-shortcut-name"
-                      data-slot="home-settings-shortcut-name"
-                      type="text"
-                      value={shortcutName}
-                      onChange={(event) => setShortcutName(event.target.value)}
-                      placeholder={shortcutPlaceholderName}
-                      className="border-input bg-background focus-visible:ring-ring h-9 w-full rounded-md border px-2.5 text-sm outline-none focus-visible:ring-2"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <div
-                    role="group"
-                    aria-label="Icon source"
-                    className="bg-muted inline-flex items-center rounded-lg p-0.5 text-xs"
-                  >
-                    <button
-                      type="button"
-                      data-slot="home-settings-shortcut-mode-auto"
-                      aria-pressed={shortcutIconMode === "auto"}
-                      onClick={() => {
-                        setShortcutIconMode("auto");
-                        setShortcutPreviewFailed(false);
-                        if (shortcutError) setShortcutError("");
-                      }}
-                      className={cn(
-                        "rounded-md px-2.5 py-1 font-medium transition-colors",
-                        shortcutIconMode === "auto"
-                          ? "bg-background text-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Auto icon
-                    </button>
-                    <button
-                      type="button"
-                      data-slot="home-settings-shortcut-mode-custom"
-                      aria-pressed={shortcutIconMode === "custom"}
-                      onClick={() => {
-                        setShortcutIconMode("custom");
-                        setShortcutPreviewFailed(false);
-                        if (shortcutError) setShortcutError("");
-                      }}
-                      className={cn(
-                        "rounded-md px-2.5 py-1 font-medium transition-colors",
-                        shortcutIconMode === "custom"
-                          ? "bg-background text-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Custom icon
-                    </button>
-                  </div>
-
-                  {shortcutIconMode === "custom" && (
-                    <>
-                      <input
-                        ref={iconFileInputRef}
-                        type="file"
-                        accept="image/*"
-                        data-slot="home-settings-shortcut-file"
-                        className="hidden"
-                        onChange={handleShortcutIconUpload}
-                      />
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={shortcutBusy}
-                        disabledReason="Loading image…"
-                        data-slot="home-settings-shortcut-upload"
-                        className="h-8 gap-1.5 text-xs"
-                        onClick={() => iconFileInputRef.current?.click()}
-                      >
-                        <Upload className="size-3.5" aria-hidden="true" />
-                        {shortcutBusy ? "Loading…" : "Upload icon…"}
-                      </Button>
-                    </>
-                  )}
-                </div>
-
-                {shortcutIconMode === "custom" && (
-                  <input
-                    type="text"
-                    aria-label="Custom icon image URL"
-                    data-slot="home-settings-shortcut-icon-url"
-                    value={shortcutCustomIcon.startsWith("data:") ? "" : shortcutCustomIcon}
-                    onChange={(event) => {
-                      setShortcutCustomIcon(event.target.value);
-                      setShortcutPreviewFailed(false);
-                      if (shortcutError) setShortcutError("");
-                    }}
-                    placeholder={
-                      shortcutCustomIcon.startsWith("data:")
-                        ? "Uploaded image selected (or paste a different image URL)"
-                        : "https://example.com/icon.png"
-                    }
-                    className="border-input bg-background focus-visible:ring-ring h-9 w-full rounded-md border px-2.5 text-sm outline-none focus-visible:ring-2"
-                  />
-                )}
-
-                {shortcutError && (
-                  <p role="alert" className="text-destructive text-xs">
-                    {shortcutError}
-                  </p>
-                )}
-
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="submit"
-                    size="sm"
-                    disabled={shortcutBusy}
-                    disabledReason="Loading image…"
-                    data-slot="home-settings-shortcut-submit"
-                    className="gap-1.5"
-                  >
-                    <Plus className="size-3.5" aria-hidden="true" />
-                    {editingShortcutId ? "Save icon" : "Add icon"}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </form>
-        </div>
-
-        <div data-slot="home-settings-order" className="overflow-hidden rounded-xl border">
-          <div className="bg-muted/30 flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                <h4 className="text-sm font-medium">Desktop element order</h4>
-                <span className="text-muted-foreground text-xs tabular-nums">
-                  {orderedKeys.length} {orderedKeys.length === 1 ? "item" : "items"}
-                  {hiddenCount > 0 ? ` · ${hiddenCount} hidden` : ""}
-                </span>
-              </div>
-              <p className="text-muted-foreground mt-0.5 text-xs">
-                Drag rows or use the arrows to reorder, rename, or hide items. Order is browser-only
-                and stored in local storage.
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
-              {hiddenCount > 0 && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-slot="home-settings-unhide-all"
-                  className="h-8 gap-1.5 text-xs"
-                  onClick={handleUnhideAll}
-                >
-                  <Eye className="size-3.5" aria-hidden="true" />
-                  Unhide all
-                </Button>
-              )}
-              {hasCustomOrder && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-slot="home-settings-reset-order"
-                  className="h-8 gap-1.5 text-xs"
-                  onClick={handleResetOrder}
-                >
-                  <RotateCcw className="size-3.5" aria-hidden="true" />
-                  Reset order
-                </Button>
-              )}
-            </div>
-          </div>
-
-          {orderedKeys.length === 0 ? (
-            <p className="text-muted-foreground px-4 py-8 text-center text-sm">
-              {local.isPending
-                ? "Loading desktop items…"
-                : "No apps or folders on this machine yet."}
-            </p>
-          ) : (
-            <ul
-              aria-label="Desktop element order"
-              data-slot="home-settings-order-list"
-              className="divide-y"
-            >
-              {orderedKeys.map((key, index) => {
-                const isFolder = isFolderItemKey(key);
-                const folder = isFolder ? foldersById.get(folderIdFromKey(key) ?? "") : undefined;
-                const app = !isFolder ? appsByKey.get(key) : undefined;
-                if (!folder && !app) return null;
-                const shortcutId = !isFolder ? shortcutIdFromKey(key) : null;
-                const shortcut = shortcutId ? shortcutsById.get(shortcutId) : undefined;
-
-                const customName = !isFolder ? customNames[key] : undefined;
-                const displayName = folder ? folder.name : (customName ?? app!.name);
-                const isHidden = !isFolder && hiddenSet.has(key);
-                const isEditing = editingKey === key;
-                const isDragging = dragKey === key;
-                const isDragOver = dragOverKey === key && dragKey !== key;
-
-                return (
-                  <li
-                    key={key}
-                    data-slot="home-settings-item"
-                    data-item-key={key}
-                    data-hidden={isHidden ? "true" : undefined}
-                    draggable={!isEditing}
-                    onDragStart={(event) => handleDragStart(event, key)}
-                    onDragOver={(event) => handleDragOver(event, key)}
-                    onDragLeave={() => {
-                      if (dragOverKey === key) setDragOverKey(null);
-                    }}
-                    onDrop={(event) => handleDrop(event, key)}
-                    onDragEnd={handleDragEnd}
-                    className={cn(
-                      "flex items-center gap-3 px-3 py-2.5 transition-colors sm:px-4",
-                      isDragging && "bg-muted/60 opacity-50",
-                      isDragOver && "bg-accent/50 ring-ring ring-2 ring-inset",
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "text-muted-foreground flex shrink-0 items-center",
-                        !isEditing && "cursor-grab active:cursor-grabbing",
-                      )}
-                      aria-hidden="true"
-                      title="Drag to reorder"
-                    >
-                      <GripVertical className="size-4" />
-                    </span>
-
-                    <div
-                      className={cn(
-                        "flex min-w-0 flex-1 items-center gap-3",
-                        isHidden && "opacity-55",
-                      )}
-                    >
-                      <SmallItemIcon app={app} folder={folder} />
-
-                      {isEditing ? (
-                        <form
-                          className="flex min-w-0 flex-1 items-center gap-1.5"
-                          onSubmit={(event) => {
-                            event.preventDefault();
-                            handleSaveName(key);
-                          }}
-                        >
-                          <input
-                            type="text"
-                            autoFocus
-                            aria-label={`Custom name for ${displayName}`}
-                            data-slot="home-settings-rename-input"
-                            value={editingDraft}
-                            onChange={(event) => setEditingDraft(event.target.value)}
-                            onKeyDown={(event) => {
-                              if (event.key === "Escape") {
-                                setEditingKey(null);
-                                setEditingDraft("");
-                              }
-                            }}
-                            placeholder={folder ? "Folder name" : app?.name}
-                            className="border-input bg-background focus-visible:ring-ring h-8 min-w-0 flex-1 rounded-md border px-2 text-sm outline-none focus-visible:ring-2"
-                          />
-                          <Button
-                            type="submit"
-                            size="icon"
-                            variant="ghost"
-                            data-slot="home-settings-rename-save"
-                            aria-label="Save name"
-                            className="size-8 shrink-0"
-                          >
-                            <Check className="size-4" aria-hidden="true" />
-                          </Button>
-                          <Button
-                            type="button"
-                            size="icon"
-                            variant="ghost"
-                            aria-label="Cancel rename"
-                            className="size-8 shrink-0"
-                            onClick={() => {
-                              setEditingKey(null);
-                              setEditingDraft("");
-                            }}
-                          >
-                            <X className="size-4" aria-hidden="true" />
-                          </Button>
-                        </form>
-                      ) : (
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              data-slot="home-settings-item-name"
-                              className="truncate text-sm font-medium"
-                            >
-                              {displayName}
-                            </span>
-                            {folder && (
-                              <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[10px] font-medium">
-                                Folder · {folder.appKeys.length}
-                              </span>
-                            )}
-                            {shortcut && (
-                              <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[10px] font-medium">
-                                URL
-                              </span>
-                            )}
-                            {isHidden && (
-                              <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[10px] font-medium">
-                                Hidden
-                              </span>
-                            )}
-                          </div>
-                          {customName && app ? (
-                            <p className="text-muted-foreground truncate text-xs">
-                              Original: {app.name}
-                            </p>
-                          ) : (
-                            shortcut && (
-                              <p className="text-muted-foreground truncate text-xs">
-                                {shortcut.url}
-                              </p>
-                            )
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {!isEditing && (
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          data-slot="home-settings-move-up"
-                          aria-label={`Move ${displayName} up`}
-                          title="Move up"
-                          disabled={index === 0}
-                          disabledReason="Already at the top."
-                          className="size-8"
-                          onClick={() => moveItem(index, index - 1)}
-                        >
-                          <ArrowUp className="size-3.5" aria-hidden="true" />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          data-slot="home-settings-move-down"
-                          aria-label={`Move ${displayName} down`}
-                          title="Move down"
-                          disabled={index === orderedKeys.length - 1}
-                          disabledReason="Already at the bottom."
-                          className="size-8"
-                          onClick={() => moveItem(index, index + 1)}
-                        >
-                          <ArrowDown className="size-3.5" aria-hidden="true" />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          data-slot="home-settings-rename"
-                          aria-label={`Rename ${displayName}`}
-                          title="Set custom name"
-                          className="size-8"
-                          onClick={() => {
-                            setEditingKey(key);
-                            setEditingDraft(displayName);
-                          }}
-                        >
-                          <Pencil className="size-3.5" aria-hidden="true" />
-                        </Button>
-                        {customName && app && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            data-slot="home-settings-reset-name"
-                            aria-label={`Reset name for ${displayName}`}
-                            title={`Restore “${app.name}”`}
-                            className="size-8"
-                            onClick={() => handleResetAppName(key, app.name)}
-                          >
-                            <RotateCcw className="size-3.5" aria-hidden="true" />
-                          </Button>
-                        )}
-                        {shortcut && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            data-slot="home-settings-edit-shortcut"
-                            aria-label={`Edit URL icon ${displayName}`}
-                            title="Edit URL & icon"
-                            className="size-8"
-                            onClick={() => handleEditShortcut(shortcut)}
-                          >
-                            <Link2 className="size-3.5" aria-hidden="true" />
-                          </Button>
-                        )}
-                        {!isFolder ? (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            data-slot="home-settings-toggle-hide"
-                            aria-label={isHidden ? `Unhide ${displayName}` : `Hide ${displayName}`}
-                            title={isHidden ? "Unhide" : "Hide"}
-                            className="size-8"
-                            onClick={() => handleToggleHidden(key)}
-                          >
-                            {isHidden ? (
-                              <Eye className="size-3.5" aria-hidden="true" />
-                            ) : (
-                              <EyeOff className="size-3.5" aria-hidden="true" />
-                            )}
-                          </Button>
-                        ) : (
-                          folder && (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              data-slot="home-settings-delete-folder"
-                              aria-label={`Delete folder ${folder.name}`}
-                              title="Delete folder (returns apps to desktop)"
-                              className="text-muted-foreground hover:text-destructive size-8"
-                              onClick={() => handleDeleteFolder(folder.id)}
-                            >
-                              <Trash2 className="size-3.5" aria-hidden="true" />
-                            </Button>
-                          )
-                        )}
-                        {shortcut && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            data-slot="home-settings-delete-shortcut"
-                            aria-label={`Delete custom icon ${displayName}`}
-                            title="Delete custom icon"
-                            className="text-muted-foreground hover:text-destructive size-8"
-                            onClick={() => handleDeleteShortcut(shortcut.id)}
-                          >
-                            <Trash2 className="size-3.5" aria-hidden="true" />
-                          </Button>
-                        )}
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
+        <DesktopOrderPanel
+          orderedKeys={orderedKeys}
+          hiddenCount={hiddenCount}
+          hasCustomOrder={hasCustomOrder}
+          isLoading={local.isPending}
+          appsByKey={appsByKey}
+          foldersById={foldersById}
+          shortcutsById={shortcutsById}
+          customNames={customNames}
+          hiddenSet={hiddenSet}
+          editingKey={editingKey}
+          editingDraft={editingDraft}
+          onStartEdit={(key, currentName) => {
+            setEditingKey(key);
+            setEditingDraft(currentName);
+          }}
+          onEditingDraftChange={setEditingDraft}
+          onCancelEdit={() => {
+            setEditingKey(null);
+            setEditingDraft("");
+          }}
+          onSaveName={handleSaveName}
+          onResetAppName={handleResetAppName}
+          onMoveItem={moveItem}
+          onToggleHidden={handleToggleHidden}
+          onUnhideAll={handleUnhideAll}
+          onResetOrder={handleResetOrder}
+          onEditShortcut={handleEditShortcut}
+          onDeleteShortcut={handleDeleteShortcut}
+          onDeleteFolder={handleDeleteFolder}
+        />
       </div>
     </SettingsSection>
   );
