@@ -96,7 +96,9 @@ fn watchable(method: &str, path: &str, body: &str) -> Option<Duration> {
             | "/api/projects/hook/log"
             | "/api/projects/workspaces/terminal/peek"
             | "/api/triggers/log" => Some(FAST),
-            "/api/knowledge/notes" | "/api/projects/workspaces" => Some(SLOW),
+            "/api/diagnostics/query" | "/api/knowledge/notes" | "/api/projects/workspaces" => {
+                Some(SLOW)
+            }
             _ => None,
         },
         _ => None,
@@ -575,6 +577,7 @@ mod tests {
         assert_eq!(watchable("GET", "/api/tasks", ""), Some(SLOW));
         assert_eq!(watchable("GET", "/api/llm/backends", ""), Some(SLOW));
         assert_eq!(watchable("POST", "/api/agents/peek", ""), Some(FAST));
+        assert_eq!(watchable("POST", "/api/diagnostics/query", ""), Some(SLOW));
         assert_eq!(watchable("GET", "/api/projects/acme", ""), Some(SLOW));
         assert_eq!(watchable("GET", "/api/fleet", ""), Some(SLOW));
         assert_eq!(

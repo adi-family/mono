@@ -224,14 +224,47 @@ export function mergeDiagnostics(
   return { ...log, events: [...events.values()].sort((a, b) => b.lastSeen - a.lastSeen) };
 }
 
+function parseDiagnosticRecords(data: unknown): DiagnosticRecord[] | null {
+  if (!data || typeof data !== "object") return null;
+  const records = (data as { records?: unknown }).records;
+  if (
+    !Array.isArray(records) ||
+    !records.every(
+      (r) =>
+        r &&
+        typeof r === "object" &&
+        Number.isSafeInteger((r as DiagnosticRecord).id) &&
+        typeof (r as DiagnosticRecord).recorded_at === "number" &&
+        Number.isFinite((r as DiagnosticRecord).recorded_at) &&
+        (r as DiagnosticRecord).recorded_at >= 0 &&
+        (r as DiagnosticRecord).recorded_at < 8.64e15 &&
+        ["error", "warning", "info"].includes((r as DiagnosticRecord).level) &&
+        typeof (r as DiagnosticRecord).source === "string" &&
+        typeof (r as DiagnosticRecord).area === "string" &&
+        typeof (r as DiagnosticRecord).message === "string",
+    )
+  ) {
+    return null;
+  }
+  return records as DiagnosticRecord[];
+}
+
+export const diagnosticsPageSize = 10;
+
 export async function queryDiagnostics(
-  query: { before?: number; source?: string; level?: AppEventLevel; search?: string } = {},
+  query: {
+    before?: number;
+    source?: string;
+    level?: AppEventLevel;
+    search?: string;
+    limit?: number;
+  } = {},
   machine?: string,
 ): Promise<DiagnosticRecord[]> {
   const response = await fetch(`${appApiBase(machine)}/diagnostics/query`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...query, limit: 100 }),
+    body: JSON.stringify({ ...query, limit: query.limit ?? diagnosticsPageSize }),
     signal: AbortSignal.timeout(8000),
   });
   if (!response.ok) {
@@ -256,25 +289,17 @@ export async function queryDiagnostics(
       );
     throw new Error(`${where}: could not load stored logs (HTTP ${response.status}).`);
   }
-  const data = (await response.json()) as { records?: DiagnosticRecord[] };
-  if (
-    !Array.isArray(data.records) ||
-    !data.records.every(
-      (r) =>
-        r &&
-        Number.isSafeInteger(r.id) &&
-        typeof r.recorded_at === "number" &&
-        Number.isFinite(r.recorded_at) &&
-        r.recorded_at >= 0 &&
-        r.recorded_at < 8.64e15 &&
-        ["error", "warning", "info"].includes(r.level) &&
-        typeof r.source === "string" &&
-        typeof r.area === "string" &&
-        typeof r.message === "string",
-    )
-  )
-    throw new Error("The log service returned an invalid response.");
-  return data.records;
+  const records = parseDiagnosticRecords(await response.json());
+  if (!records) throw new Error("The log service returned an invalid response.");
+  return records;
+}
+
+export function applyDiagnostics(data: unknown, machine?: string): boolean {
+  const records = parseDiagnosticRecords(data);
+  if (!records) return false;
+  const merged = mergeDiagnostics(current(), records, machine);
+  update({ ...merged, events: merged.events.slice(0, 1000) });
+  return true;
 }
 
 export async function refreshDiagnostics(machine?: string) {

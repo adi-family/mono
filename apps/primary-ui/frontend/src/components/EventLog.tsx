@@ -12,8 +12,11 @@ import { ScrollText, X } from "lucide-react";
 import { Button, cn } from "@design-system/ui";
 
 import { NodeSelector } from "./NodeSelector";
+import { IS_PRIMARY_APP, appApiBase } from "../lib/app-api";
 import { conversationAge } from "../lib/app-chat-sidebar";
 import {
+  applyDiagnostics,
+  diagnosticsPageSize,
   machineLog,
   readLogMachine,
   saveLogMachine,
@@ -29,6 +32,7 @@ import {
   type AppEventLevel,
   type DiagnosticRecord,
 } from "../lib/event-log";
+import { liveHub } from "../lib/live-ws";
 import { useIsMobile } from "../lib/use-is-mobile";
 
 const panelWidth = 480;
@@ -125,7 +129,7 @@ function EventLogPanel({
         .then((rows) => {
           if (version !== queryVersion.current) return;
           setRecords(rows);
-          setMore(rows.length === 100);
+          setMore(rows.length === diagnosticsPageSize);
         })
         .catch((reason: unknown) => {
           if (version === queryVersion.current)
@@ -165,7 +169,7 @@ function EventLogPanel({
       );
       if (version !== queryVersion.current) return;
       setRecords((old) => [...(old ?? []), ...rows]);
-      setMore(rows.length === 100);
+      setMore(rows.length === diagnosticsPageSize);
       setError("");
     } catch (reason) {
       if (version === queryVersion.current) setError(String(reason));
@@ -347,21 +351,26 @@ export function EventLogButton({ tabClass }: { tabClass: (active: boolean) => st
   const unreadErrors = unread.some((event) => event.level === "error");
   const label = unread.length ? `Event log, ${unread.length} new` : "Event log";
   useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
+    const targetMachine = machine || undefined;
+    if (IS_PRIMARY_APP && typeof WebSocket !== "undefined") {
+      let path: string;
       try {
-        await refreshDiagnostics(machine || undefined);
+        path = `${appApiBase(targetMachine)}/diagnostics/query`;
       } catch {
-        /* Opening the panel shows retrieval errors. */
+        return;
       }
-      if (!disposed) timer = setTimeout(() => void poll(), 10_000);
-    };
-    void poll();
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-    };
+      return liveHub.subscribe(
+        { method: "POST", path, body: JSON.stringify({ limit: diagnosticsPageSize }) },
+        (frame) => {
+          if (frame.status === 200) {
+            applyDiagnostics(frame.data, targetMachine);
+          }
+        },
+      );
+    }
+    void refreshDiagnostics(targetMachine).catch(() => {
+      /* Opening the panel shows retrieval errors. */
+    });
   }, [machine]);
 
   // Opening marks the log read, but the panel still points out what arrived since the last look;

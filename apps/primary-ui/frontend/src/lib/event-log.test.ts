@@ -71,7 +71,7 @@ test("node routing preserves filters and pagination without sending machine as p
       assert.deepEqual(JSON.parse(String(options?.body)), {
         before: 42,
         search: "MCP",
-        limit: 100,
+        limit: 10,
       });
       return new Response(JSON.stringify({ records: [] }));
     }) as typeof fetch;
@@ -116,7 +116,7 @@ test("retrieval sends cursor and filters and rejects malformed server rows", asy
         before: 42,
         level: "error",
         search: "MCP",
-        limit: 100,
+        limit: 10,
       });
       return new Response(JSON.stringify({ records: [{ id: 1, recorded_at: "invalid" }] }));
     }) as typeof fetch;
