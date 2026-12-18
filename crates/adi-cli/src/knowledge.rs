@@ -18,7 +18,9 @@ use std::io::Read as _;
 
 use adi_core::Adi;
 use adi_knowledge::{
-    BaseId, Filter, Hit, Knowledge, KnowledgePatch, KnowledgeStore, NewKnowledge, Scope,
+    BaseId, DEFAULT_MAP_MAX_POINTS, DEFAULT_MAP_MIN_SCORE, DEFAULT_PAIR_LIMIT,
+    DEFAULT_PAIR_MIN_SCORE, DEFAULT_SIMILAR_LIMIT, Filter, Hit, Knowledge, KnowledgePatch,
+    KnowledgeStore, NewKnowledge, Scope,
 };
 use clap::Subcommand;
 
@@ -147,6 +149,54 @@ pub(crate) enum KnowledgeCommand {
         /// doing next. Leaves the result line itself unchanged.
         #[arg(long)]
         full: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find notes semantically similar to one note using its stored embeddings (no model load).
+    Similar {
+        /// The target note's base.
+        base: String,
+        /// The target note's id.
+        id: String,
+        /// Narrow the comparison to one or more bases. Without `--base`, every visible base.
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        #[arg(long, visible_alias = "top", default_value_t = DEFAULT_SIMILAR_LIMIT)]
+        limit: usize,
+        /// Minimum cosine similarity in `0.0..=1.0`.
+        #[arg(long, default_value_t = 0.0)]
+        min_score: f32,
+        /// Print each hit's full note body under its result line.
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan pairwise embedding similarity to surface near-duplicates and overlapping notes.
+    Pairs {
+        /// Narrow the scan to one or more bases. Without `--base`, every visible base.
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        /// Minimum cosine similarity in `0.0..=1.0`.
+        #[arg(long, default_value_t = DEFAULT_PAIR_MIN_SCORE)]
+        min_score: f32,
+        #[arg(long, visible_alias = "top", default_value_t = DEFAULT_PAIR_LIMIT)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Group embedded notes into semantic clusters and compute a 2D similarity map.
+    #[command(visible_alias = "map")]
+    Clusters {
+        /// Narrow the map to one or more bases. Without `--base`, every visible base.
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        /// Minimum cosine similarity in `0.0..=1.0` for linking notes into clusters.
+        #[arg(long, default_value_t = DEFAULT_MAP_MIN_SCORE)]
+        min_score: f32,
+        /// Maximum number of embedded notes to include.
+        #[arg(long, default_value_t = DEFAULT_MAP_MAX_POINTS)]
+        max_points: usize,
         #[arg(long)]
         json: bool,
     },
@@ -466,6 +516,132 @@ pub(crate) fn run_knowledge(
                 }
             }
         }
+        KnowledgeCommand::Similar {
+            base,
+            id,
+            bases,
+            limit,
+            min_score,
+            full,
+            json,
+        } => {
+            let base_id = parse_base(&base)?;
+            let ids = parse_bases(&bases)?;
+            let result = store
+                .similar_notes(&base_id, &id, &ids, limit, min_score)
+                .map_err(err)?;
+            if json {
+                print_json(&result);
+            } else if result.model.is_none() {
+                println!(
+                    "{base_id}/{id} is not embedded yet (run `adi-mono knowledge reembed {base_id}`)."
+                );
+            } else if result.hits.is_empty() {
+                println!("No similar notes found.");
+            } else {
+                for hit in &result.hits {
+                    print_hit(hit);
+                    if full {
+                        println!();
+                        println!("{}", hit.knowledge.body);
+                        println!();
+                    }
+                }
+            }
+        }
+        KnowledgeCommand::Pairs {
+            bases,
+            min_score,
+            limit,
+            json,
+        } => {
+            let ids = parse_bases(&bases)?;
+            let result = store.similar_pairs(&ids, min_score, limit).map_err(err)?;
+            if json {
+                print_json(&result);
+            } else if result.pairs.is_empty() {
+                println!(
+                    "No similar pairs at or above {:.2} (scanned {} of {} embedded note(s)).",
+                    result.min_score, result.scanned, result.total_embedded
+                );
+            } else {
+                let model = result.model.as_deref().unwrap_or("unknown");
+                println!(
+                    "{} pair(s) >= {:.2} (scanned {} of {} embedded note(s), model: {model}):",
+                    result.pairs.len(),
+                    result.min_score,
+                    result.scanned,
+                    result.total_embedded
+                );
+                for pair in &result.pairs {
+                    let base_a = pair
+                        .a
+                        .base
+                        .as_ref()
+                        .map_or_else(String::new, ToString::to_string);
+                    let base_b = pair
+                        .b
+                        .base
+                        .as_ref()
+                        .map_or_else(String::new, ToString::to_string);
+                    println!(
+                        "{:.3}  {base_a}/{} ({})  <->  {base_b}/{} ({})",
+                        pair.score, pair.a.id, pair.a.title, pair.b.id, pair.b.title
+                    );
+                }
+            }
+        }
+        KnowledgeCommand::Clusters {
+            bases,
+            min_score,
+            max_points,
+            json,
+        } => {
+            let ids = parse_bases(&bases)?;
+            let result = store
+                .similarity_map(&ids, min_score, max_points)
+                .map_err(err)?;
+            if json {
+                print_json(&result);
+            } else if result.points.is_empty() {
+                println!("No embedded notes to cluster.");
+            } else {
+                let model = result.model.as_deref().unwrap_or("unknown");
+                let mut grouped: BTreeMap<usize, Vec<&adi_knowledge::SimilarityPoint>> =
+                    BTreeMap::new();
+                let mut isolated = 0usize;
+                for pt in &result.points {
+                    if let Some(c) = pt.cluster {
+                        grouped.entry(c).or_default().push(pt);
+                    } else {
+                        isolated += 1;
+                    }
+                }
+                println!(
+                    "{} cluster(s), {} isolated, {} link(s) >= {:.2} ({} of {} embedded note(s), model: {model}):",
+                    result.clusters,
+                    isolated,
+                    result.edges.len(),
+                    result.min_score,
+                    result.points.len(),
+                    result.total_embedded
+                );
+                for (cluster_idx, members) in grouped {
+                    println!("\nCluster {} ({} note(s)):", cluster_idx + 1, members.len());
+                    for pt in members {
+                        let base = pt
+                            .knowledge
+                            .base
+                            .as_ref()
+                            .map_or_else(String::new, ToString::to_string);
+                        println!(
+                            "  {:<28} {:<34} {}",
+                            base, pt.knowledge.id, pt.knowledge.title
+                        );
+                    }
+                }
+            }
+        }
         KnowledgeCommand::Reembed { base, force, json } => {
             let base_id = parse_base(&base)?;
             let report = store.reembed(&base_id, force).map_err(err)?;
@@ -585,6 +761,10 @@ fn reader_store(
 
 fn parse_base(value: &str) -> Result<BaseId, String> {
     value.parse::<BaseId>().map_err(|e| e.to_string())
+}
+
+fn parse_bases(values: &[String]) -> Result<Vec<BaseId>, String> {
+    values.iter().map(|v| parse_base(v)).collect()
 }
 
 fn scope_filter(
@@ -936,5 +1116,67 @@ mod tests {
         let scoped = reader_store(KnowledgeStore::open(), Some("solver".into()), None, false);
         assert!(!scoped.reader().admin);
         assert_eq!(scoped.reader().agent.as_deref(), Some("solver"));
+    }
+
+    #[test]
+    fn similarity_subcommands_parse_defaults_and_flags() {
+        let KnowledgeCommand::Similar {
+            base,
+            id,
+            bases,
+            limit,
+            min_score,
+            full,
+            json,
+        } = parse(&[
+            "similar",
+            "global/ops",
+            "restart-panel",
+            "--base",
+            "global/ops",
+            "--min-score",
+            "0.6",
+            "--top",
+            "5",
+            "--full",
+            "--json",
+        ])
+        else {
+            panic!("expected similar");
+        };
+        assert_eq!(base, "global/ops");
+        assert_eq!(id, "restart-panel");
+        assert_eq!(bases, vec!["global/ops"]);
+        assert_eq!(limit, 5);
+        assert!((min_score - 0.6).abs() < 1e-6);
+        assert!(full && json);
+
+        let KnowledgeCommand::Pairs {
+            bases,
+            min_score,
+            limit,
+            json,
+        } = parse(&["pairs", "--min-score", "0.75", "--limit", "20", "--json"])
+        else {
+            panic!("expected pairs");
+        };
+        assert!(bases.is_empty());
+        assert!((min_score - 0.75).abs() < 1e-6);
+        assert_eq!(limit, 20);
+        assert!(json);
+
+        let KnowledgeCommand::Clusters {
+            bases,
+            min_score,
+            max_points,
+            json,
+        } = parse(&["map", "--base", "global/ops", "--max-points", "150"])
+        else {
+            panic!("expected clusters via map alias");
+        };
+        assert_eq!(bases, vec!["global/ops"]);
+        assert!((min_score - DEFAULT_MAP_MIN_SCORE).abs() < 1e-6);
+        assert_eq!(max_points, 150);
+        assert!(!json);
     }
 }

@@ -68,6 +68,16 @@ pub trait Backend: std::fmt::Debug + Send + Sync {
     /// left claiming vectors it doesn't have.
     fn set_vectors(&self, id: &str, state: &EmbeddingState, vectors: &[Vec<f32>]) -> Result<()>;
 
+    /// Stored chunk vectors for one note, paired with the model name that produced them.
+    ///
+    /// Returns `None` when the note does not exist or has no stored vectors.
+    fn get_vectors(&self, id: &str) -> Result<Option<(String, Vec<Vec<f32>>)>>;
+
+    /// All stored chunk vectors in this base produced by `model`, grouped by note id and ordered
+    /// newest-updated first. Vectors made by any other model are omitted, matching
+    /// [`search_vectors`](Self::search_vectors).
+    fn all_vectors(&self, model: &str) -> Result<Vec<(String, Vec<Vec<f32>>)>>;
+
     /// The closest chunks to `query`, best first, at most `limit` of them — among vectors made
     /// by `model` only. A row made by any other model does not rank: the crate's own promise
     /// ("a vector whose model no longer matches is treated as absent", [`crate::embed`]) has to

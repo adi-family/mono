@@ -4,13 +4,16 @@ use async_graphql::{Context, InputObject, Object, SimpleObject};
 
 use crate::handlers::{
     add_knowledge_note, create_knowledge_base, edit_knowledge_note, knowledge, knowledge_note,
-    knowledge_notes, reembed_knowledge, remove_knowledge_base, remove_knowledge_note,
-    search_knowledge,
+    knowledge_notes, knowledge_similarity_map, reembed_knowledge, remove_knowledge_base,
+    remove_knowledge_note, search_knowledge, similar_knowledge_notes, similar_knowledge_pairs,
 };
 use crate::types::{
     KnowledgeBaseDto, KnowledgeBaseRef, KnowledgeHitDto, KnowledgeNoteDto, KnowledgeNoteRef,
     KnowledgeNotes, KnowledgeProviderDto, KnowledgeReembed, KnowledgeResults, KnowledgeSaved,
-    KnowledgeSearch, KnowledgeState, NewKnowledgeBase, NewKnowledgeNote,
+    KnowledgeSearch, KnowledgeSimilarPairDto, KnowledgeSimilarPairsRequest,
+    KnowledgeSimilarPairsResponse, KnowledgeSimilarRequest, KnowledgeSimilarResponse,
+    KnowledgeSimilarityEdgeDto, KnowledgeSimilarityMapRequest, KnowledgeSimilarityMapResponse,
+    KnowledgeSimilarityPointDto, KnowledgeState, NewKnowledgeBase, NewKnowledgeNote,
 };
 
 use super::{app_ctx, decode_handler, run_blocking};
@@ -250,6 +253,160 @@ impl From<KnowledgeReembed> for KnowledgeReembedGql {
     }
 }
 
+/// Similar notes ranked by stored embedding cosine similarity against one target note.
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarResponse")]
+pub struct KnowledgeSimilarResponseGql {
+    pub base: String,
+    pub id: String,
+    pub model: Option<String>,
+    pub bases: Vec<String>,
+    pub hits: Vec<KnowledgeHitGql>,
+}
+
+impl From<KnowledgeSimilarResponse> for KnowledgeSimilarResponseGql {
+    fn from(r: KnowledgeSimilarResponse) -> Self {
+        Self {
+            base: r.base,
+            id: r.id,
+            model: r.model,
+            bases: r.bases,
+            hits: r.hits.into_iter().map(KnowledgeHitGql::from).collect(),
+        }
+    }
+}
+
+/// One pair of semantically similar notes.
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarPair")]
+pub struct KnowledgeSimilarPairGql {
+    pub a: KnowledgeNoteGql,
+    pub b: KnowledgeNoteGql,
+    pub score: f32,
+    pub chunk_a: u32,
+    pub chunk_b: u32,
+}
+
+impl From<KnowledgeSimilarPairDto> for KnowledgeSimilarPairGql {
+    fn from(p: KnowledgeSimilarPairDto) -> Self {
+        Self {
+            a: KnowledgeNoteGql::from(p.a),
+            b: KnowledgeNoteGql::from(p.b),
+            score: p.score,
+            chunk_a: p.chunk_a,
+            chunk_b: p.chunk_b,
+        }
+    }
+}
+
+/// Pairwise embedding similarity scan results.
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarPairsResponse")]
+pub struct KnowledgeSimilarPairsResponseGql {
+    pub model: Option<String>,
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub scanned: usize,
+    pub total_embedded: usize,
+    pub pairs: Vec<KnowledgeSimilarPairGql>,
+}
+
+impl From<KnowledgeSimilarPairsResponse> for KnowledgeSimilarPairsResponseGql {
+    fn from(r: KnowledgeSimilarPairsResponse) -> Self {
+        Self {
+            model: r.model,
+            bases: r.bases,
+            min_score: r.min_score,
+            scanned: r.scanned,
+            total_embedded: r.total_embedded,
+            pairs: r
+                .pairs
+                .into_iter()
+                .map(KnowledgeSimilarPairGql::from)
+                .collect(),
+        }
+    }
+}
+
+/// One note positioned on the 2D embedding similarity map.
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarityPoint")]
+pub struct KnowledgeSimilarityPointGql {
+    pub note: KnowledgeNoteGql,
+    pub x: f32,
+    pub y: f32,
+    pub cluster: Option<usize>,
+}
+
+impl From<KnowledgeSimilarityPointDto> for KnowledgeSimilarityPointGql {
+    fn from(p: KnowledgeSimilarityPointDto) -> Self {
+        Self {
+            note: KnowledgeNoteGql::from(p.note),
+            x: p.x,
+            y: p.y,
+            cluster: p.cluster,
+        }
+    }
+}
+
+/// One similarity edge between two notes on the 2D map.
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarityEdge")]
+pub struct KnowledgeSimilarityEdgeGql {
+    pub a_base: String,
+    pub a_id: String,
+    pub b_base: String,
+    pub b_id: String,
+    pub score: f32,
+}
+
+impl From<KnowledgeSimilarityEdgeDto> for KnowledgeSimilarityEdgeGql {
+    fn from(e: KnowledgeSimilarityEdgeDto) -> Self {
+        Self {
+            a_base: e.a_base,
+            a_id: e.a_id,
+            b_base: e.b_base,
+            b_id: e.b_id,
+            score: e.score,
+        }
+    }
+}
+
+/// 2D PCA similarity map and cluster assignments over embedded notes.
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarityMapResponse")]
+pub struct KnowledgeSimilarityMapResponseGql {
+    pub model: Option<String>,
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub total_embedded: usize,
+    pub clusters: usize,
+    pub points: Vec<KnowledgeSimilarityPointGql>,
+    pub edges: Vec<KnowledgeSimilarityEdgeGql>,
+}
+
+impl From<KnowledgeSimilarityMapResponse> for KnowledgeSimilarityMapResponseGql {
+    fn from(r: KnowledgeSimilarityMapResponse) -> Self {
+        Self {
+            model: r.model,
+            bases: r.bases,
+            min_score: r.min_score,
+            total_embedded: r.total_embedded,
+            clusters: r.clusters,
+            points: r
+                .points
+                .into_iter()
+                .map(KnowledgeSimilarityPointGql::from)
+                .collect(),
+            edges: r
+                .edges
+                .into_iter()
+                .map(KnowledgeSimilarityEdgeGql::from)
+                .collect(),
+        }
+    }
+}
+
 // MARK: Inputs
 
 /// Input for creating a knowledge base.
@@ -288,6 +445,32 @@ pub struct SearchKnowledgeInput {
     pub bases: Option<Vec<String>>,
     pub limit: Option<usize>,
     pub text: Option<bool>,
+}
+
+/// Input for finding notes similar to a target note by stored embeddings.
+#[derive(Debug, InputObject)]
+pub struct SimilarKnowledgeNotesInput {
+    pub base: String,
+    pub id: String,
+    pub bases: Option<Vec<String>>,
+    pub limit: Option<usize>,
+    pub min_score: Option<f32>,
+}
+
+/// Input for scanning pairwise embedding similarity across knowledge bases.
+#[derive(Debug, InputObject)]
+pub struct SimilarKnowledgePairsInput {
+    pub bases: Option<Vec<String>>,
+    pub min_score: Option<f32>,
+    pub limit: Option<usize>,
+}
+
+/// Input for computing a 2D PCA similarity map and clusters over knowledge bases.
+#[derive(Debug, InputObject)]
+pub struct KnowledgeSimilarityMapInput {
+    pub bases: Option<Vec<String>>,
+    pub min_score: Option<f32>,
+    pub max_points: Option<usize>,
 }
 
 // MARK: Queries
@@ -367,6 +550,74 @@ impl KnowledgeQuery {
         })
         .await?;
         Ok(KnowledgeResultsGql::from(results))
+    }
+
+    /// Notes semantically closest to one target note using its stored embedding vectors.
+    async fn similar_knowledge_notes(
+        &self,
+        ctx: &Context<'_>,
+        input: SimilarKnowledgeNotesInput,
+    ) -> async_graphql::Result<KnowledgeSimilarResponseGql> {
+        let store = app_ctx(ctx)?.knowledge.clone();
+        let req = KnowledgeSimilarRequest {
+            base: input.base,
+            id: input.id,
+            bases: input.bases.unwrap_or_default(),
+            limit: input.limit,
+            min_score: input.min_score,
+        };
+        let res: KnowledgeSimilarResponse = run_blocking(move || {
+            let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+            decode_handler(similar_knowledge_notes(&store, &body))
+        })
+        .await?;
+        Ok(KnowledgeSimilarResponseGql::from(res))
+    }
+
+    /// Scan pairwise embedding similarity to surface near-duplicates and overlapping notes.
+    async fn similar_knowledge_pairs(
+        &self,
+        ctx: &Context<'_>,
+        input: Option<SimilarKnowledgePairsInput>,
+    ) -> async_graphql::Result<KnowledgeSimilarPairsResponseGql> {
+        let store = app_ctx(ctx)?.knowledge.clone();
+        let req = match input {
+            Some(i) => KnowledgeSimilarPairsRequest {
+                bases: i.bases.unwrap_or_default(),
+                min_score: i.min_score,
+                limit: i.limit,
+            },
+            None => KnowledgeSimilarPairsRequest::default(),
+        };
+        let res: KnowledgeSimilarPairsResponse = run_blocking(move || {
+            let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+            decode_handler(similar_knowledge_pairs(&store, &body))
+        })
+        .await?;
+        Ok(KnowledgeSimilarPairsResponseGql::from(res))
+    }
+
+    /// 2D PCA similarity map and cluster assignments over embedded notes.
+    async fn knowledge_similarity_map(
+        &self,
+        ctx: &Context<'_>,
+        input: Option<KnowledgeSimilarityMapInput>,
+    ) -> async_graphql::Result<KnowledgeSimilarityMapResponseGql> {
+        let store = app_ctx(ctx)?.knowledge.clone();
+        let req = match input {
+            Some(i) => KnowledgeSimilarityMapRequest {
+                bases: i.bases.unwrap_or_default(),
+                min_score: i.min_score,
+                max_points: i.max_points,
+            },
+            None => KnowledgeSimilarityMapRequest::default(),
+        };
+        let res: KnowledgeSimilarityMapResponse = run_blocking(move || {
+            let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+            decode_handler(knowledge_similarity_map(&store, &body))
+        })
+        .await?;
+        Ok(KnowledgeSimilarityMapResponseGql::from(res))
     }
 }
 
@@ -570,6 +821,86 @@ mod tests {
                 .expect("notes")
                 .len(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn knowledge_similarity_graphql_queries_roundtrip() {
+        let (_dir, schema) = test_schema();
+        for base in ["global/ops", "global/runbooks"] {
+            let q = serde_json::json!({
+                "query": format!("mutation {{ createKnowledgeBase(input: {{ base: \"{base}\" }}) {{ bases {{ id }} }} }}")
+            });
+            let r = execute_http(&schema, q.to_string().as_bytes(), None).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+        for (base, title, body_text) in [
+            (
+                "global/ops",
+                "Panel restart",
+                "launchctl kickstart control panel",
+            ),
+            (
+                "global/runbooks",
+                "Restarting panel",
+                "launchctl kickstart adi control panel",
+            ),
+        ] {
+            let q = serde_json::json!({
+                "query": "mutation($input: AddKnowledgeNoteInput!) { addKnowledgeNote(input: $input) { embedded note { id } } }",
+                "variables": { "input": { "base": base, "title": title, "body": body_text } }
+            });
+            let r = execute_http(&schema, q.to_string().as_bytes(), None).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+        }
+
+        let similar = execute_http(
+            &schema,
+            br#"{"query":"query { similarKnowledgeNotes(input: { base: \"global/ops\", id: \"panel-restart\", limit: 5 }) { model hits { id base score } } }"}"#,
+            None,
+        )
+        .await;
+        assert_eq!(similar.status, 200, "{}", similar.body);
+        let sim_json: serde_json::Value = serde_json::from_str(&similar.body).expect("json");
+        assert!(sim_json.get("errors").is_none(), "{}", similar.body);
+        assert_eq!(
+            sim_json["data"]["similarKnowledgeNotes"]["hits"][0]["id"],
+            "restarting-panel"
+        );
+
+        let pairs = execute_http(
+            &schema,
+            br#"{"query":"query { similarKnowledgePairs(input: { minScore: 0.3, limit: 10 }) { scanned totalEmbedded pairs { score a { id } b { id } } } }"}"#,
+            None,
+        )
+        .await;
+        assert_eq!(pairs.status, 200, "{}", pairs.body);
+        let pairs_json: serde_json::Value = serde_json::from_str(&pairs.body).expect("json");
+        assert!(pairs_json.get("errors").is_none(), "{}", pairs.body);
+        assert_eq!(pairs_json["data"]["similarKnowledgePairs"]["scanned"], 2);
+        assert_eq!(
+            pairs_json["data"]["similarKnowledgePairs"]["pairs"]
+                .as_array()
+                .expect("pairs")
+                .len(),
+            1
+        );
+
+        let map = execute_http(
+            &schema,
+            br#"{"query":"query { knowledgeSimilarityMap(input: { minScore: 0.3 }) { clusters totalEmbedded points { x y cluster note { id } } edges { aId bId score } } }"}"#,
+            None,
+        )
+        .await;
+        assert_eq!(map.status, 200, "{}", map.body);
+        let map_json: serde_json::Value = serde_json::from_str(&map.body).expect("json");
+        assert!(map_json.get("errors").is_none(), "{}", map.body);
+        assert_eq!(
+            map_json["data"]["knowledgeSimilarityMap"]["points"]
+                .as_array()
+                .expect("points")
+                .len(),
+            2
         );
     }
 }

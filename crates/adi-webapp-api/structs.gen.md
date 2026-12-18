@@ -4,12 +4,12 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-448 structs · 26 enums · 2 type aliases across 18 files.
+466 structs · 26 enums · 2 type aliases across 18 files.
 
 ## Index
 
 - [`src/graphql/agents.rs`](#srcgraphqlagentsrs) — `AgentGql`, `AgentsStateGql`, `ConversationPageGql`, `ChatSummaryGql`, `MessageGql`, `ConversationGql`, `StartedConversationGql`, `ConversationViewInput`, `StartConversationInput`, `SendMessageInput`, `AgentsQuery`, `AgentsMutation`
-- [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `KnowledgeQuery`, `KnowledgeMutation`
+- [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `KnowledgeSimilarResponseGql`, `KnowledgeSimilarPairGql`, `KnowledgeSimilarPairsResponseGql`, `KnowledgeSimilarityPointGql`, `KnowledgeSimilarityEdgeGql`, `KnowledgeSimilarityMapResponseGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `SimilarKnowledgeNotesInput`, `SimilarKnowledgePairsInput`, `KnowledgeSimilarityMapInput`, `KnowledgeQuery`, `KnowledgeMutation`
 - [`src/graphql/mod.rs`](#srcgraphqlmodrs) — `AppSchema`, `QueryRoot`, `MutationRoot`, `GraphqlContext`, `GraphqlCaller`, `LiveQueryCadence`, `HealthGql`, `ProjectGql`, `TaskGql`, `TaskConversationCountGql`, `TaskConversationGql`, `TaskActivityGql`, `TaskDetailGql`, `CreateProjectInput`, `CreateTaskInput`, `UpdateTaskInput`, `CoreQuery`, `CoreMutation`
 - [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `RunFilter`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
 - [`src/handlers/embedding_backends.rs`](#srchandlersembedding_backendsrs) — `InFlightGuard`
@@ -25,7 +25,7 @@
 - [`src/handlers/voice.rs`](#srchandlersvoicers) — `Wire`, `Engine`
 - [`src/http.rs`](#srchttprs) — `Request`
 - [`src/origin.rs`](#srcoriginrs) — `Refusal`
-- [`src/types.rs`](#srctypesrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`, `MeshState`, `MeshForward`, `MeshPortRef`, `MeshPeerRef`, `MeshForwardRef`, `MeshListenRef`, `FleetState`, `FleetNode`, `FleetRef`, `FleetRename`, `FleetGrantRef`, `FleetInstructions`, `FleetInvite`, `FleetJoinRef`, `FleetInviteRequest`, `FleetInvites`, `FleetPendingInvite`, `FleetInviteCancel`, `FleetJoined`, `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`, `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`, `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `AgentFormSpec`, `AgentSetupPreset`, `AgentSetupSecret`, `AgentBackendOption`, `AgentFormField`, `AgentFieldOwner`, `AgentFormOption`, `AgentFormFieldKind`, `AgentBackendRowDto`, `AgentDto`, `AgentsState`, `CanSpawnRuleDto`, `SpawnedByDto`, `SpawnRefusalDto`, `ProjectRunLimit`, `SetRunLimit`, `SetSpawnPolicy`, `SpawnRuleEdit`, `SetAutoTitle`, `SaveAgent`, `AgentRef`, `SetAgentAvatar`, `RunAgent`, `AgentRunOverrides`, `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwait`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`, `UserConfig`, `RunGroup`, `AgentRunResult`, `ReviewRun`, `AgentReviewStarted`, `AgentKeys`, `AgentPeek`, `AgentStepRef`, `AgentToolUse`, `AgentChatStats`, `AgentTokenSource`, `AgentRepeatShape`, `AgentTokenSite`, `AgentTokenSplit`, `AgentRepeat`, `AgentNearDup`, `AgentTokens`, `SimulateAgent`, `AgentToken`, `AgentSimSection`, `AgentSimField`, `AgentSimFieldKind`, `AgentSimTool`, `AgentSimState`, `AgentSimBlock`, `SimulateTurn`, `AgentSimResult`, `AgentSimTurn`, `MetaState`, `TriggerKindOption`, `TriggerRuntimeOption`, `TriggerPresetField`, `TriggerPreset`, `HookSecretStatus`, `TriggerDto`, `TriggersState`, `EventTypeDto`, `SaveTrigger`, `EmitEvent`, `EmitAck`, `TriggerRef`, `TriggerFireResult`, `TriggerLog`, `RelayKey`, `HookAck`, `WorkflowsState`, `WorkflowDto`, `WorkflowRef`, `RunWorkflow`, `WorkflowStarted`, `RunsQuery`, `RunsState`, `RunDto`, `WorkflowRunRef`, `RunDetailDto`, `StepDto`, `RewindRun`, `FileEntry`, `FilesRef`, `DirListing`, `FileContent`, `WriteFile`, `FsRef`, `FsListing`, `FsContent`, `FsGitBaseRef`, `FsGitBaseContent`, `FsGitLogRef`, `FsGitCommit`, `FsGitLog`, `FsWrite`, `FsCreate`, `FsBinaryContent`, `FsWriteBinary`, `FsSqliteRef`, `FsSqliteTables`, `FsSqliteSchema`, `FsSqliteQuery`, `ProjectHookDto`, `WorkspaceDto`, `WorkspacesState`, `WorkspacesRef`, `NewWorkspace`, `WorkspaceRef`, `ProjectHookRef`, `NewProjectHook`, `WorkspaceCreateResult`, `ProjectHookRunResult`, `WorkspaceTermRef`, `WorkspaceTermKeys`, `WorkspaceTerm`, `ProjectHookLog`, `HiveService`, `HiveState`, `FrontDoorStatus`, `Dashboard`, `NewDashboard`, `DashboardsState`, `DashboardCreated`, `DashboardTemplate`, `DashboardTemplatesState`, `DashboardRef`, `SetDashboardProject`, `TransferMode`, `TransferDashboard`, `DashboardTransferred`, `MarketplaceState`, `MarketplaceSource`, `MarketplaceApp`, `MarketplaceQuestion`, `MarketplaceRelease`, `MarketplacePublisher`, `MarketplaceElementPreview`, `MarketplaceBundleStatus`, `MarketplaceBundleInstall`, `MarketplaceBundleElement`, `MarketplaceMedia`, `MarketplaceMediaKind`, `MarketplaceInstall`, `InstallMarketplaceApp`, `UninstallMarketplaceElement`, `StartMarketplaceApp`, `StartMarketplaceService`, `UpdateMarketplaceApp`, `UpdateMarketplaceBundle`, `AddMarketplaceSource`, `MarketplaceDone`, `FleetDashboards`, `NodeDashboards`, `NodeDashboard`, `UnlockNode`, `FleetNodes`, `FleetNodeAccess`, `FleetReach`, `NodeReach`, `Reach`, `NodeServiceRef`, `SecretDto`, `OAuthInfoDto`, `SetOAuthSecret`, `SecretsState`, `SetSecret`, `SecretRef`, `RevealedSecret`, `MySecretDto`, `MySecretsState`, `SetMySecret`, `WrapDto`, `RemoveMySecret`, `SetMySettings`, `SetSecretsPolicy`, `SecretsPolicyState`, `DbInfoDto`, `DbState`, `DbScope`, `DbColumnDto`, `DbTableDto`, `DbTablesState`, `DbSchema`, `DbQuery`, `DbQueryResult`, `DbExecResult`, `LimitRuleDto`, `ProbeDto`, `LlmBackendDto`, `HoldDto`, `LlmBackendsDto`, `ContextWarningDto`, `DanglingRowDto`, `LlmSettingsDto`, `SaveLlmBackend`, `LlmBackendRef`, `SaveLlmSettings`, `TestLlmBackend`, `TestResultDto`, `ListBackendModelsRequest`, `BackendModelOptionDto`, `BackendModelsDto`, `EmbeddingBackendDto`, `EmbeddingBackendsDto`, `ConsumerIndexStatusDto`, `ConsumerAssignmentDto`, `SaveEmbeddingBackend`, `EmbeddingBackendRef`, `SaveEmbeddingSettings`, `TestEmbeddingBackend`, `ReembedConsumerRequest`, `ReembedConsumerDto`, `LlmQuery`, `LlmCallRef`, `LlmTokens`, `LlmCallDto`, `LlmGroupDto`, `LlmSummary`, `LlmBucketDto`, `LlmCalls`, `LlmHeaderDto`, `LlmBlockDto`, `LlmCallDetail`, `LlmEventCountDto`, `ApiError`, `KnowledgeBaseDto`, `KnowledgeProviderDto`, `KnowledgeState`, `KnowledgeNoteDto`, `KnowledgeNotes`, `KnowledgeHitDto`, `KnowledgeResults`, `KnowledgeSearch`, `KnowledgeBaseRef`, `NewKnowledgeBase`, `NewKnowledgeNote`, `KnowledgeNoteRef`, `KnowledgeSaved`, `KnowledgeReembed`, `VoiceEngineDto`, `VoiceState`, `VoiceAgentDto`, `Transcript`, `RealtimeSessionRequest`, `RealtimeSessionDto`, `ChannelTargetDto`, `ChannelAllowlistDto`, `ChannelConnectionDto`, `ChannelsState`, `ConnectChannel`, `ChannelConnected`, `ChannelRef`, `RouteChannel`, `PauseChannel`, `AllowChannel`, `ChannelReplyRequest`, `ChannelProviderStatus`, `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `SoftwareProbeDto`
+- [`src/types.rs`](#srctypesrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`, `MeshState`, `MeshForward`, `MeshPortRef`, `MeshPeerRef`, `MeshForwardRef`, `MeshListenRef`, `FleetState`, `FleetNode`, `FleetRef`, `FleetRename`, `FleetGrantRef`, `FleetInstructions`, `FleetInvite`, `FleetJoinRef`, `FleetInviteRequest`, `FleetInvites`, `FleetPendingInvite`, `FleetInviteCancel`, `FleetJoined`, `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`, `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`, `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `AgentFormSpec`, `AgentSetupPreset`, `AgentSetupSecret`, `AgentBackendOption`, `AgentFormField`, `AgentFieldOwner`, `AgentFormOption`, `AgentFormFieldKind`, `AgentBackendRowDto`, `AgentDto`, `AgentsState`, `CanSpawnRuleDto`, `SpawnedByDto`, `SpawnRefusalDto`, `ProjectRunLimit`, `SetRunLimit`, `SetSpawnPolicy`, `SpawnRuleEdit`, `SetAutoTitle`, `SaveAgent`, `AgentRef`, `SetAgentAvatar`, `RunAgent`, `AgentRunOverrides`, `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwait`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`, `UserConfig`, `RunGroup`, `AgentRunResult`, `ReviewRun`, `AgentReviewStarted`, `AgentKeys`, `AgentPeek`, `AgentStepRef`, `AgentToolUse`, `AgentChatStats`, `AgentTokenSource`, `AgentRepeatShape`, `AgentTokenSite`, `AgentTokenSplit`, `AgentRepeat`, `AgentNearDup`, `AgentTokens`, `SimulateAgent`, `AgentToken`, `AgentSimSection`, `AgentSimField`, `AgentSimFieldKind`, `AgentSimTool`, `AgentSimState`, `AgentSimBlock`, `SimulateTurn`, `AgentSimResult`, `AgentSimTurn`, `MetaState`, `TriggerKindOption`, `TriggerRuntimeOption`, `TriggerPresetField`, `TriggerPreset`, `HookSecretStatus`, `TriggerDto`, `TriggersState`, `EventTypeDto`, `SaveTrigger`, `EmitEvent`, `EmitAck`, `TriggerRef`, `TriggerFireResult`, `TriggerLog`, `RelayKey`, `HookAck`, `WorkflowsState`, `WorkflowDto`, `WorkflowRef`, `RunWorkflow`, `WorkflowStarted`, `RunsQuery`, `RunsState`, `RunDto`, `WorkflowRunRef`, `RunDetailDto`, `StepDto`, `RewindRun`, `FileEntry`, `FilesRef`, `DirListing`, `FileContent`, `WriteFile`, `FsRef`, `FsListing`, `FsContent`, `FsGitBaseRef`, `FsGitBaseContent`, `FsGitLogRef`, `FsGitCommit`, `FsGitLog`, `FsWrite`, `FsCreate`, `FsBinaryContent`, `FsWriteBinary`, `FsSqliteRef`, `FsSqliteTables`, `FsSqliteSchema`, `FsSqliteQuery`, `ProjectHookDto`, `WorkspaceDto`, `WorkspacesState`, `WorkspacesRef`, `NewWorkspace`, `WorkspaceRef`, `ProjectHookRef`, `NewProjectHook`, `WorkspaceCreateResult`, `ProjectHookRunResult`, `WorkspaceTermRef`, `WorkspaceTermKeys`, `WorkspaceTerm`, `ProjectHookLog`, `HiveService`, `HiveState`, `FrontDoorStatus`, `Dashboard`, `NewDashboard`, `DashboardsState`, `DashboardCreated`, `DashboardTemplate`, `DashboardTemplatesState`, `DashboardRef`, `SetDashboardProject`, `TransferMode`, `TransferDashboard`, `DashboardTransferred`, `MarketplaceState`, `MarketplaceSource`, `MarketplaceApp`, `MarketplaceQuestion`, `MarketplaceRelease`, `MarketplacePublisher`, `MarketplaceElementPreview`, `MarketplaceBundleStatus`, `MarketplaceBundleInstall`, `MarketplaceBundleElement`, `MarketplaceMedia`, `MarketplaceMediaKind`, `MarketplaceInstall`, `InstallMarketplaceApp`, `UninstallMarketplaceElement`, `StartMarketplaceApp`, `StartMarketplaceService`, `UpdateMarketplaceApp`, `UpdateMarketplaceBundle`, `AddMarketplaceSource`, `MarketplaceDone`, `FleetDashboards`, `NodeDashboards`, `NodeDashboard`, `UnlockNode`, `FleetNodes`, `FleetNodeAccess`, `FleetReach`, `NodeReach`, `Reach`, `NodeServiceRef`, `SecretDto`, `OAuthInfoDto`, `SetOAuthSecret`, `SecretsState`, `SetSecret`, `SecretRef`, `RevealedSecret`, `MySecretDto`, `MySecretsState`, `SetMySecret`, `WrapDto`, `RemoveMySecret`, `SetMySettings`, `SetSecretsPolicy`, `SecretsPolicyState`, `DbInfoDto`, `DbState`, `DbScope`, `DbColumnDto`, `DbTableDto`, `DbTablesState`, `DbSchema`, `DbQuery`, `DbQueryResult`, `DbExecResult`, `LimitRuleDto`, `ProbeDto`, `LlmBackendDto`, `HoldDto`, `LlmBackendsDto`, `ContextWarningDto`, `DanglingRowDto`, `LlmSettingsDto`, `SaveLlmBackend`, `LlmBackendRef`, `SaveLlmSettings`, `TestLlmBackend`, `TestResultDto`, `ListBackendModelsRequest`, `BackendModelOptionDto`, `BackendModelsDto`, `EmbeddingBackendDto`, `EmbeddingBackendsDto`, `ConsumerIndexStatusDto`, `ConsumerAssignmentDto`, `SaveEmbeddingBackend`, `EmbeddingBackendRef`, `SaveEmbeddingSettings`, `TestEmbeddingBackend`, `ReembedConsumerRequest`, `ReembedConsumerDto`, `LlmQuery`, `LlmCallRef`, `LlmTokens`, `LlmCallDto`, `LlmGroupDto`, `LlmSummary`, `LlmBucketDto`, `LlmCalls`, `LlmHeaderDto`, `LlmBlockDto`, `LlmCallDetail`, `LlmEventCountDto`, `ApiError`, `KnowledgeBaseDto`, `KnowledgeProviderDto`, `KnowledgeState`, `KnowledgeNoteDto`, `KnowledgeNotes`, `KnowledgeHitDto`, `KnowledgeResults`, `KnowledgeSearch`, `KnowledgeBaseRef`, `NewKnowledgeBase`, `NewKnowledgeNote`, `KnowledgeNoteRef`, `KnowledgeSaved`, `KnowledgeReembed`, `KnowledgeSimilarRequest`, `KnowledgeSimilarResponse`, `KnowledgeSimilarPairsRequest`, `KnowledgeSimilarPairDto`, `KnowledgeSimilarPairsResponse`, `KnowledgeSimilarityMapRequest`, `KnowledgeSimilarityPointDto`, `KnowledgeSimilarityEdgeDto`, `KnowledgeSimilarityMapResponse`, `VoiceEngineDto`, `VoiceState`, `VoiceAgentDto`, `Transcript`, `RealtimeSessionRequest`, `RealtimeSessionDto`, `ChannelTargetDto`, `ChannelAllowlistDto`, `ChannelConnectionDto`, `ChannelsState`, `ConnectChannel`, `ChannelConnected`, `ChannelRef`, `RouteChannel`, `PauseChannel`, `AllowChannel`, `ChannelReplyRequest`, `ChannelProviderStatus`, `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `SoftwareProbeDto`
 
 ---
 
@@ -434,6 +434,104 @@ pub struct KnowledgeReembedGql {
 }
 ```
 
+### struct `KnowledgeSimilarResponseGql`
+
+Similar notes ranked by stored embedding cosine similarity against one target note.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarResponse")]
+pub struct KnowledgeSimilarResponseGql {
+    pub base: String,
+    pub id: String,
+    pub model: Option<String>,
+    pub bases: Vec<String>,
+    pub hits: Vec<KnowledgeHitGql>,
+}
+```
+
+### struct `KnowledgeSimilarPairGql`
+
+One pair of semantically similar notes.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarPair")]
+pub struct KnowledgeSimilarPairGql {
+    pub a: KnowledgeNoteGql,
+    pub b: KnowledgeNoteGql,
+    pub score: f32,
+    pub chunk_a: u32,
+    pub chunk_b: u32,
+}
+```
+
+### struct `KnowledgeSimilarPairsResponseGql`
+
+Pairwise embedding similarity scan results.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarPairsResponse")]
+pub struct KnowledgeSimilarPairsResponseGql {
+    pub model: Option<String>,
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub scanned: usize,
+    pub total_embedded: usize,
+    pub pairs: Vec<KnowledgeSimilarPairGql>,
+}
+```
+
+### struct `KnowledgeSimilarityPointGql`
+
+One note positioned on the 2D embedding similarity map.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarityPoint")]
+pub struct KnowledgeSimilarityPointGql {
+    pub note: KnowledgeNoteGql,
+    pub x: f32,
+    pub y: f32,
+    pub cluster: Option<usize>,
+}
+```
+
+### struct `KnowledgeSimilarityEdgeGql`
+
+One similarity edge between two notes on the 2D map.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarityEdge")]
+pub struct KnowledgeSimilarityEdgeGql {
+    pub a_base: String,
+    pub a_id: String,
+    pub b_base: String,
+    pub b_id: String,
+    pub score: f32,
+}
+```
+
+### struct `KnowledgeSimilarityMapResponseGql`
+
+2D PCA similarity map and cluster assignments over embedded notes.
+
+```rust
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "KnowledgeSimilarityMapResponse")]
+pub struct KnowledgeSimilarityMapResponseGql {
+    pub model: Option<String>,
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub total_embedded: usize,
+    pub clusters: usize,
+    pub points: Vec<KnowledgeSimilarityPointGql>,
+    pub edges: Vec<KnowledgeSimilarityEdgeGql>,
+}
+```
+
 ### struct `CreateKnowledgeBaseInput`
 
 Input for creating a knowledge base.
@@ -489,6 +587,47 @@ pub struct SearchKnowledgeInput {
     pub bases: Option<Vec<String>>,
     pub limit: Option<usize>,
     pub text: Option<bool>,
+}
+```
+
+### struct `SimilarKnowledgeNotesInput`
+
+Input for finding notes similar to a target note by stored embeddings.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct SimilarKnowledgeNotesInput {
+    pub base: String,
+    pub id: String,
+    pub bases: Option<Vec<String>>,
+    pub limit: Option<usize>,
+    pub min_score: Option<f32>,
+}
+```
+
+### struct `SimilarKnowledgePairsInput`
+
+Input for scanning pairwise embedding similarity across knowledge bases.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct SimilarKnowledgePairsInput {
+    pub bases: Option<Vec<String>>,
+    pub min_score: Option<f32>,
+    pub limit: Option<usize>,
+}
+```
+
+### struct `KnowledgeSimilarityMapInput`
+
+Input for computing a 2D PCA similarity map and clusters over knowledge bases.
+
+```rust
+#[derive(Debug, InputObject)]
+pub struct KnowledgeSimilarityMapInput {
+    pub bases: Option<Vec<String>>,
+    pub min_score: Option<f32>,
+    pub max_points: Option<usize>,
 }
 ```
 
@@ -7373,6 +7512,157 @@ pub struct KnowledgeReembed {
     pub chunks: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
+}
+```
+
+### struct `KnowledgeSimilarRequest`
+
+`POST /api/knowledge/similar` request. An empty `bases` searches every visible base.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarRequest {
+    pub base: String,
+    pub id: String,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+}
+```
+
+### struct `KnowledgeSimilarResponse`
+
+`POST /api/knowledge/similar` response.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarResponse {
+    pub base: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub hits: Vec<KnowledgeHitDto>,
+}
+```
+
+### struct `KnowledgeSimilarPairsRequest`
+
+`POST /api/knowledge/similar/pairs` request. An empty `bases` scans every visible base.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairsRequest {
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+```
+
+### struct `KnowledgeSimilarPairDto`
+
+One pair of semantically similar notes.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairDto {
+    pub a: KnowledgeNoteDto,
+    pub b: KnowledgeNoteDto,
+    pub score: f32,
+    #[serde(default)]
+    pub chunk_a: u32,
+    #[serde(default)]
+    pub chunk_b: u32,
+}
+```
+
+### struct `KnowledgeSimilarPairsResponse`
+
+`POST /api/knowledge/similar/pairs` response.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub scanned: usize,
+    pub total_embedded: usize,
+    pub pairs: Vec<KnowledgeSimilarPairDto>,
+}
+```
+
+### struct `KnowledgeSimilarityMapRequest`
+
+`POST /api/knowledge/similar/map` request. An empty `bases` maps every visible base.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityMapRequest {
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    #[serde(default)]
+    pub max_points: Option<usize>,
+}
+```
+
+### struct `KnowledgeSimilarityPointDto`
+
+One note positioned on the 2D embedding similarity map.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityPointDto {
+    pub note: KnowledgeNoteDto,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<usize>,
+}
+```
+
+### struct `KnowledgeSimilarityEdgeDto`
+
+One edge connecting two notes above the similarity threshold on the 2D map.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityEdgeDto {
+    pub a_base: String,
+    pub a_id: String,
+    pub b_base: String,
+    pub b_id: String,
+    pub score: f32,
+}
+```
+
+### struct `KnowledgeSimilarityMapResponse`
+
+`POST /api/knowledge/similar/map` response.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityMapResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub total_embedded: usize,
+    pub clusters: usize,
+    pub points: Vec<KnowledgeSimilarityPointDto>,
+    pub edges: Vec<KnowledgeSimilarityEdgeDto>,
 }
 ```
 

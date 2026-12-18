@@ -913,6 +913,41 @@ pub(crate) enum KnowledgeCommand {
         #[arg(long)]
         json: bool,
     },
+    Similar {
+        base: String,
+        id: String,
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        #[arg(long, visible_alias = "top", default_value_t = DEFAULT_SIMILAR_LIMIT)]
+        limit: usize,
+        #[arg(long, default_value_t = 0.0)]
+        min_score: f32,
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Pairs {
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        #[arg(long, default_value_t = DEFAULT_PAIR_MIN_SCORE)]
+        min_score: f32,
+        #[arg(long, visible_alias = "top", default_value_t = DEFAULT_PAIR_LIMIT)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(visible_alias = "map")]
+    Clusters {
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        #[arg(long, default_value_t = DEFAULT_MAP_MIN_SCORE)]
+        min_score: f32,
+        #[arg(long, default_value_t = DEFAULT_MAP_MAX_POINTS)]
+        max_points: usize,
+        #[arg(long)]
+        json: bool,
+    },
     Reembed {
         base: String,
         #[arg(long)]

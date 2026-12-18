@@ -249,6 +249,72 @@ impl Backend for SqliteBackend {
         Ok(())
     }
 
+    fn get_vectors(&self, id: &str) -> Result<Option<(String, Vec<Vec<f32>>)>> {
+        let conn = self.conn()?;
+        let model: Option<Option<String>> = conn
+            .query_row(
+                "select embed_model from notes where id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(Some(model)) = model.filter(|m| m.as_deref().is_some_and(|s| !s.is_empty()))
+        else {
+            return Ok(None);
+        };
+        let mut stmt =
+            conn.prepare("select vector from vectors where note_id = ?1 order by chunk asc")?;
+        let rows = stmt.query_map(params![id], |row| {
+            let blob: Vec<u8> = row.get(0)?;
+            Ok(decode_vector(&blob))
+        })?;
+        let mut vectors = Vec::new();
+        for row in rows {
+            let v = row?;
+            if !v.is_empty() {
+                vectors.push(v);
+            }
+        }
+        if vectors.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((model, vectors)))
+        }
+    }
+
+    fn all_vectors(&self, model: &str) -> Result<Vec<(String, Vec<Vec<f32>>)>> {
+        if model.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select v.note_id, v.vector from vectors v \
+             join notes n on n.id = v.note_id \
+             where n.embed_model = ?1 \
+             order by n.updated_at desc, v.note_id asc, v.chunk asc",
+        )?;
+        let rows = stmt.query_map(params![model], |row| {
+            let id: String = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            Ok((id, decode_vector(&blob)))
+        })?;
+        let mut out: Vec<(String, Vec<Vec<f32>>)> = Vec::new();
+        for row in rows {
+            let (id, vec) = row?;
+            if vec.is_empty() {
+                continue;
+            }
+            if let Some(last) = out.last_mut()
+                && last.0 == id
+            {
+                last.1.push(vec);
+            } else {
+                out.push((id, vec![vec]));
+            }
+        }
+        Ok(out)
+    }
+
     fn search_vectors(&self, query: &[f32], model: &str, limit: usize) -> Result<Vec<ChunkHit>> {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());

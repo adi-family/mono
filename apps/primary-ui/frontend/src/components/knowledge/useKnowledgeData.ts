@@ -25,7 +25,7 @@ import { useDebouncedValue, type SearchMode } from "./useKnowledgeActions";
 
 export function useKnowledgeData(params: {
   source?: string;
-  view: "home" | "base";
+  view: "home" | "base" | "similarity";
   selectedBaseId: string | null;
   selectedNoteKey: string | null;
   globalQuery: string;
@@ -84,6 +84,7 @@ export function useKnowledgeData(params: {
 
   const trimmedGlobal = globalQuery.trim();
   const isGlobalSearch = trimmedGlobal.length > 0;
+  const isSimilarity = view === "similarity" && !isGlobalSearch;
   const isHome = view === "home" && !isGlobalSearch;
 
   const debouncedGlobalQuery = useDebouncedValue(trimmedGlobal, searchMode === "text" ? 180 : 350);
@@ -100,7 +101,7 @@ export function useKnowledgeData(params: {
   const notesQuery = useQuery({
     queryKey: knowledgeNotesKey(source, activeBase?.id ?? "", notesLimit),
     queryFn: loadKnowledgeNotes(source, activeBase?.id ?? "", notesLimit),
-    enabled: !isHome && !isGlobalSearch && Boolean(activeBase?.id),
+    enabled: !isHome && !isSimilarity && !isGlobalSearch && Boolean(activeBase?.id),
     retry: false,
   });
 
@@ -119,6 +120,7 @@ export function useKnowledgeData(params: {
   const shouldUseServerBaseSearch =
     !isGlobalSearch &&
     !isHome &&
+    !isSimilarity &&
     Boolean(activeBase?.id) &&
     debouncedBaseQuery.length > 0 &&
     (searchMode === "semantic" || (activeBase?.notes ?? 0) > baseNotesLoaded.length);
@@ -214,6 +216,7 @@ export function useKnowledgeData(params: {
     trimmedGlobal,
     isGlobalSearch,
     isHome,
+    isSimilarity,
     trimmedBaseQuery,
     activeBase,
     notesQuery,

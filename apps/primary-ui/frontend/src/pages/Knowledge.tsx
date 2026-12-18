@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 
-import { Button } from "@design-system/ui";
+import { Button, useLocalStorageState } from "@design-system/ui";
 
 import { KnowledgeDialogs, type NoteDialogState } from "../components/knowledge/KnowledgeDialogs";
 import { KnowledgeHomeView } from "../components/knowledge/KnowledgeHomeView";
 import { KnowledgeNoteDetail } from "../components/knowledge/KnowledgeNoteDetail";
 import { KnowledgeNotesPane } from "../components/knowledge/KnowledgeNotesPane";
 import { KnowledgeSidebar } from "../components/knowledge/KnowledgeSidebar";
+import { KnowledgeSimilarityView } from "../components/knowledge/KnowledgeSimilarityView";
 import { useKnowledgeActions, type SearchMode } from "../components/knowledge/useKnowledgeActions";
 import { useKnowledgeData } from "../components/knowledge/useKnowledgeData";
 import { sourceName } from "../lib/app-chat-sources";
@@ -19,6 +20,20 @@ import {
   type KnowledgeLevel,
   type KnowledgeNoteDto,
 } from "../lib/knowledge";
+import {
+  DEFAULT_SIMILARITY_THRESHOLD,
+  SIMILARITY_COLOR_BY_KEY,
+  SIMILARITY_SCOPE_KEY,
+  SIMILARITY_TAB_KEY,
+  SIMILARITY_THRESHOLD_KEY,
+  similarityColorByCodec,
+  similarityScopeCodec,
+  similarityTabCodec,
+  similarityThresholdCodec,
+  type SimilarityMapColorBy,
+  type SimilarityScope,
+  type SimilarityTab,
+} from "../lib/knowledge-similarity";
 import { useKnowledgeSource } from "../lib/knowledge-source";
 
 const NOTES_PAGE_SIZE = 200;
@@ -35,8 +50,12 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   const initialBase = searchParams.get("base");
   const initialNote = searchParams.get("note");
   const initialQuery = searchParams.get("q") ?? "";
+  const initialViewParam = searchParams.get("view");
+  const initialTabParam = searchParams.get("tab");
 
-  const [view, setView] = useState<"home" | "base">(initialBase ? "base" : "home");
+  const [view, setView] = useState<"home" | "base" | "similarity">(
+    initialViewParam === "similarity" ? "similarity" : initialBase ? "base" : "home",
+  );
   const [selectedBaseId, setSelectedBaseId] = useState<string | null>(initialBase);
   const [selectedNoteKey, setSelectedNoteKey] = useState<string | null>(
     initialBase && initialNote ? `${initialBase}\0${initialNote}` : null,
@@ -46,7 +65,32 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   const [searchMode, setSearchMode] = useState<SearchMode>("semantic");
   const [notesLimit, setNotesLimit] = useState(NOTES_PAGE_SIZE);
   const [mobilePane, setMobilePane] = useState<"bases" | "notes" | "note">(
-    initialNote ? "note" : initialBase || initialQuery ? "notes" : "bases",
+    initialNote
+      ? "note"
+      : initialBase || initialQuery || initialViewParam === "similarity"
+        ? "notes"
+        : "bases",
+  );
+
+  const [similarityScope, setSimilarityScope] = useLocalStorageState<SimilarityScope>(
+    SIMILARITY_SCOPE_KEY,
+    "all",
+    similarityScopeCodec,
+  );
+  const [similarityThreshold, setSimilarityThreshold] = useLocalStorageState<number>(
+    SIMILARITY_THRESHOLD_KEY,
+    DEFAULT_SIMILARITY_THRESHOLD,
+    similarityThresholdCodec,
+  );
+  const [similarityTab, setSimilarityTab] = useLocalStorageState<SimilarityTab>(
+    SIMILARITY_TAB_KEY,
+    initialTabParam === "map" ? "map" : "pairs",
+    similarityTabCodec,
+  );
+  const [similarityColorBy, setSimilarityColorBy] = useLocalStorageState<SimilarityMapColorBy>(
+    SIMILARITY_COLOR_BY_KEY,
+    "cluster",
+    similarityColorByCodec,
   );
 
   const [noteDialog, setNoteDialog] = useState<NoteDialogState>(null);
@@ -106,6 +150,12 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     const next = new URLSearchParams();
     if (data.trimmedGlobal) {
       next.set("q", data.trimmedGlobal);
+    } else if (view === "similarity") {
+      next.set("view", "similarity");
+      next.set("tab", similarityTab);
+      if (similarityScope === "base" && selectedBaseId) {
+        next.set("base", selectedBaseId);
+      }
     } else if (view === "base" && selectedBaseId) {
       next.set("base", selectedBaseId);
       if (selectedNoteKey) {
@@ -120,17 +170,41 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     if (currentStr !== nextStr) {
       setSearchParams(next, { replace: true });
     }
-  }, [view, selectedBaseId, selectedNoteKey, data.trimmedGlobal, searchParams, setSearchParams]);
+  }, [
+    view,
+    similarityTab,
+    similarityScope,
+    selectedBaseId,
+    selectedNoteKey,
+    data.trimmedGlobal,
+    searchParams,
+    setSearchParams,
+  ]);
 
-  function goHome() {
+  const goHome = useCallback(() => {
     setView("home");
     setGlobalQuery("");
     setBaseQuery("");
     setNotice(null);
     setMobilePane("bases");
-  }
+  }, []);
 
-  function openBase(baseId: string, noteId?: string | null) {
+  const openSimilarity = useCallback(
+    (scopeBaseId?: string) => {
+      setView("similarity");
+      setGlobalQuery("");
+      setBaseQuery("");
+      setNotice(null);
+      setMobilePane("notes");
+      if (scopeBaseId) {
+        setSelectedBaseId(scopeBaseId);
+        setSimilarityScope("base");
+      }
+    },
+    [setSimilarityScope],
+  );
+
+  const openBase = useCallback((baseId: string, noteId?: string | null) => {
     setView("base");
     setSelectedBaseId(baseId);
     setSelectedNoteKey(noteId ? `${baseId}\0${noteId}` : null);
@@ -139,17 +213,20 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     setNotesLimit(NOTES_PAGE_SIZE);
     setNotice(null);
     setMobilePane(noteId ? "note" : "notes");
-  }
+  }, []);
 
-  function pickNote(entryKey: string) {
+  const pickNote = useCallback((entryKey: string) => {
     setSelectedNoteKey(entryKey);
     setMobilePane("note");
-  }
+  }, []);
 
-  function labelForBase(base: KnowledgeBaseDto | null | undefined, fallbackId?: string): string {
-    if (base) return baseDisplayName(base, data.projectNames);
-    return fallbackId || "Knowledge";
-  }
+  const labelForBase = useCallback(
+    (base: KnowledgeBaseDto | null | undefined, fallbackId?: string): string => {
+      if (base) return baseDisplayName(base, data.projectNames);
+      return fallbackId || "Knowledge";
+    },
+    [data.projectNames],
+  );
 
   async function handleReembed(base: KnowledgeBaseDto) {
     const report = await actions.reembed(base.id);
@@ -175,6 +252,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     >
       <KnowledgeSidebar
         isHome={data.isHome}
+        isSimilarity={data.isSimilarity}
         isGlobalSearch={data.isGlobalSearch}
         mobileVisible={mobilePane === "bases" || data.isHome}
         totalNotes={data.totalNotes}
@@ -182,10 +260,11 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         activeBaseId={data.activeBase?.id ?? null}
         labelForBase={labelForBase}
         onGoHome={goHome}
+        onOpenSimilarity={() => openSimilarity()}
         onOpenBase={(baseId) => openBase(baseId)}
-        onNewBase={() => {
+        onNewBase={(level) => {
           actions.clearError();
-          setBaseDialogLevel("global");
+          setBaseDialogLevel(level ?? "global");
         }}
       />
 
@@ -218,25 +297,47 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         </div>
       ) : data.isHome ? (
         <KnowledgeHomeView
-          bases={data.bases}
-          grouped={data.grouped}
-          projectNames={data.projectNames}
+          baseCount={data.bases.length}
           totalNotes={data.totalNotes}
-          totalStale={data.totalStale}
           loadedModel={data.loadedModel}
           globalQuery={globalQuery}
           searchMode={searchMode}
           homeSearchRef={homeSearchRef}
-          labelForBase={labelForBase}
           onChangeGlobalQuery={(value) => {
             setGlobalQuery(value);
             if (value.trim()) setMobilePane("notes");
           }}
           onChangeSearchMode={setSearchMode}
-          onOpenBase={(baseId) => openBase(baseId)}
           onNewBase={(level) => {
             actions.clearError();
             setBaseDialogLevel(level);
+          }}
+        />
+      ) : data.isSimilarity ? (
+        <KnowledgeSimilarityView
+          source={source}
+          bases={data.bases}
+          baseById={data.baseById}
+          activeBase={data.activeBase}
+          scope={similarityScope}
+          tab={similarityTab}
+          threshold={similarityThreshold}
+          colorBy={similarityColorBy}
+          labelForBase={labelForBase}
+          onBackToBases={() => setMobilePane("bases")}
+          onChangeScope={setSimilarityScope}
+          onSelectScopedBase={(baseId) => setSelectedBaseId(baseId)}
+          onChangeTab={setSimilarityTab}
+          onChangeThreshold={setSimilarityThreshold}
+          onChangeColorBy={setSimilarityColorBy}
+          onOpenNote={(baseId, noteId) => openBase(baseId, noteId)}
+          onEditNote={(note) => {
+            actions.clearError();
+            setNoteDialog({ mode: "edit", note });
+          }}
+          onDeleteNote={(note) => {
+            actions.clearError();
+            setDeleteNoteTarget(note);
           }}
         />
       ) : (
@@ -269,6 +370,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
             onChangeBaseQuery={setBaseQuery}
             onChangeSearchMode={setSearchMode}
             onReembed={(base) => void handleReembed(base)}
+            onOpenBaseSimilarity={(base) => openSimilarity(base.id)}
             onNewNote={(baseId) => {
               actions.clearError();
               setNoteDialog({ mode: "create", baseId });
@@ -284,14 +386,21 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
           />
 
           <KnowledgeNoteDetail
+            source={source}
             mobileVisible={mobilePane === "note"}
             selectedNote={data.selectedNote}
             noteBase={data.noteBase}
             activeBase={data.activeBase}
+            baseById={data.baseById}
             isGlobalSearch={data.isGlobalSearch}
+            similarityScope={similarityScope}
+            busy={actions.busy}
             labelForBase={labelForBase}
+            onChangeSimilarityScope={setSimilarityScope}
             onBackToNotes={() => setMobilePane("notes")}
             onOpenBase={(baseId, noteId) => openBase(baseId, noteId)}
+            onOpenSimilarity={() => openSimilarity()}
+            onReembed={(base) => void handleReembed(base)}
             onEditNote={(note) => {
               actions.clearError();
               setNoteDialog({ mode: "edit", note });
@@ -309,6 +418,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
       )}
 
       <KnowledgeDialogs
+        source={source}
         noteDialog={noteDialog}
         baseDialogLevel={baseDialogLevel}
         deleteBaseTarget={deleteBaseTarget}
@@ -317,9 +427,12 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         projects={data.projects}
         agents={data.agents}
         providers={data.providers}
+        similarityScope={similarityScope}
         busy={actions.busy}
         error={actions.error}
         labelForBase={labelForBase}
+        onChangeSimilarityScope={setSimilarityScope}
+        onOpenExistingNote={(baseId, noteId) => openBase(baseId, noteId)}
         onCreateNote={async (input) => {
           const saved = await actions.addNote(input);
           if (!saved) return false;

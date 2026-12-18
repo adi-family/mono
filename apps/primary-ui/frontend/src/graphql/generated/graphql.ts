@@ -60,6 +60,13 @@ export type EditKnowledgeNoteInput = {
   title?: string | null | undefined;
 };
 
+/** Input for computing a 2D PCA similarity map and clusters over knowledge bases. */
+export type KnowledgeSimilarityMapInput = {
+  bases?: Array<string> | null | undefined;
+  maxPoints?: number | null | undefined;
+  minScore?: number | null | undefined;
+};
+
 /** Input for searching across knowledge bases. */
 export type SearchKnowledgeInput = {
   bases?: Array<string> | null | undefined;
@@ -79,6 +86,22 @@ export type SendMessageInput = {
   mode?: string | null | undefined;
   runId: string;
   visibleEvents?: Array<string> | null | undefined;
+};
+
+/** Input for finding notes similar to a target note by stored embeddings. */
+export type SimilarKnowledgeNotesInput = {
+  base: string;
+  bases?: Array<string> | null | undefined;
+  id: string;
+  limit?: number | null | undefined;
+  minScore?: number | null | undefined;
+};
+
+/** Input for scanning pairwise embedding similarity across knowledge bases. */
+export type SimilarKnowledgePairsInput = {
+  bases?: Array<string> | null | undefined;
+  limit?: number | null | undefined;
+  minScore?: number | null | undefined;
 };
 
 /** Input for starting a new conversation with an agent. */
@@ -1049,6 +1072,112 @@ export type SearchKnowledgeQuery = {
       score: number;
       chunk: number;
     }>;
+  };
+};
+
+export type SimilarKnowledgeNotesQueryVariables = Exact<{
+  input: SimilarKnowledgeNotesInput;
+}>;
+
+export type SimilarKnowledgeNotesQuery = {
+  similarKnowledgeNotes: {
+    base: string;
+    id: string;
+    model: string | null;
+    bases: Array<string>;
+    hits: Array<{
+      id: string;
+      base: string;
+      title: string;
+      body: string;
+      tags: Array<string>;
+      source: string | null;
+      embedded: boolean;
+      chunks: number;
+      model: string | null;
+      createdAt: number;
+      updatedAt: number;
+      score: number;
+      chunk: number;
+    }>;
+  };
+};
+
+export type SimilarKnowledgePairsQueryVariables = Exact<{
+  input?: SimilarKnowledgePairsInput | null | undefined;
+}>;
+
+export type SimilarKnowledgePairsQuery = {
+  similarKnowledgePairs: {
+    model: string | null;
+    bases: Array<string>;
+    minScore: number;
+    scanned: number;
+    totalEmbedded: number;
+    pairs: Array<{
+      score: number;
+      chunkA: number;
+      chunkB: number;
+      a: {
+        id: string;
+        base: string;
+        title: string;
+        body: string;
+        tags: Array<string>;
+        source: string | null;
+        embedded: boolean;
+        chunks: number;
+        model: string | null;
+        createdAt: number;
+        updatedAt: number;
+      };
+      b: {
+        id: string;
+        base: string;
+        title: string;
+        body: string;
+        tags: Array<string>;
+        source: string | null;
+        embedded: boolean;
+        chunks: number;
+        model: string | null;
+        createdAt: number;
+        updatedAt: number;
+      };
+    }>;
+  };
+};
+
+export type KnowledgeSimilarityMapQueryVariables = Exact<{
+  input?: KnowledgeSimilarityMapInput | null | undefined;
+}>;
+
+export type KnowledgeSimilarityMapQuery = {
+  knowledgeSimilarityMap: {
+    model: string | null;
+    bases: Array<string>;
+    minScore: number;
+    totalEmbedded: number;
+    clusters: number;
+    points: Array<{
+      x: number;
+      y: number;
+      cluster: number | null;
+      note: {
+        id: string;
+        base: string;
+        title: string;
+        body: string;
+        tags: Array<string>;
+        source: string | null;
+        embedded: boolean;
+        chunks: number;
+        model: string | null;
+        createdAt: number;
+        updatedAt: number;
+      };
+    }>;
+    edges: Array<{ aBase: string; aId: string; bBase: string; bId: string; score: number }>;
   };
 };
 
@@ -2677,6 +2806,112 @@ export const SearchKnowledgeDocument = new TypedDocumentString(`
   }
 }
     `) as unknown as TypedDocumentString<SearchKnowledgeQuery, SearchKnowledgeQueryVariables>;
+export const SimilarKnowledgeNotesDocument = new TypedDocumentString(`
+    query SimilarKnowledgeNotes($input: SimilarKnowledgeNotesInput!) {
+  similarKnowledgeNotes(input: $input) {
+    base
+    id
+    model
+    bases
+    hits {
+      id
+      base
+      title
+      body
+      tags
+      source
+      embedded
+      chunks
+      model
+      createdAt
+      updatedAt
+      score
+      chunk
+    }
+  }
+}
+    `) as unknown as TypedDocumentString<
+  SimilarKnowledgeNotesQuery,
+  SimilarKnowledgeNotesQueryVariables
+>;
+export const SimilarKnowledgePairsDocument = new TypedDocumentString(`
+    query SimilarKnowledgePairs($input: SimilarKnowledgePairsInput) {
+  similarKnowledgePairs(input: $input) {
+    model
+    bases
+    minScore
+    scanned
+    totalEmbedded
+    pairs {
+      score
+      chunkA
+      chunkB
+      a {
+        ...KnowledgeNoteFields
+      }
+      b {
+        ...KnowledgeNoteFields
+      }
+    }
+  }
+}
+    fragment KnowledgeNoteFields on KnowledgeNote {
+  id
+  base
+  title
+  body
+  tags
+  source
+  embedded
+  chunks
+  model
+  createdAt
+  updatedAt
+}`) as unknown as TypedDocumentString<
+  SimilarKnowledgePairsQuery,
+  SimilarKnowledgePairsQueryVariables
+>;
+export const KnowledgeSimilarityMapDocument = new TypedDocumentString(`
+    query KnowledgeSimilarityMap($input: KnowledgeSimilarityMapInput) {
+  knowledgeSimilarityMap(input: $input) {
+    model
+    bases
+    minScore
+    totalEmbedded
+    clusters
+    points {
+      x
+      y
+      cluster
+      note {
+        ...KnowledgeNoteFields
+      }
+    }
+    edges {
+      aBase
+      aId
+      bBase
+      bId
+      score
+    }
+  }
+}
+    fragment KnowledgeNoteFields on KnowledgeNote {
+  id
+  base
+  title
+  body
+  tags
+  source
+  embedded
+  chunks
+  model
+  createdAt
+  updatedAt
+}`) as unknown as TypedDocumentString<
+  KnowledgeSimilarityMapQuery,
+  KnowledgeSimilarityMapQueryVariables
+>;
 export const CreateKnowledgeBaseDocument = new TypedDocumentString(`
     mutation CreateKnowledgeBase($input: CreateKnowledgeBaseInput!) {
   createKnowledgeBase(input: $input) {

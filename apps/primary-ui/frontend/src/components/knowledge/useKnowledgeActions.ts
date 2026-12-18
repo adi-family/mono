@@ -47,6 +47,13 @@ export function useKnowledgeActions(source?: string) {
     }
   }
 
+  function invalidateSimilarity() {
+    void cache.invalidateQueries({ queryKey: ["knowledge-similar-notes", source ?? ""] });
+    void cache.invalidateQueries({ queryKey: ["knowledge-similar-pairs", source ?? ""] });
+    void cache.invalidateQueries({ queryKey: ["knowledge-similarity-map", source ?? ""] });
+    void cache.invalidateQueries({ queryKey: ["knowledge-authoring-similar", source ?? ""] });
+  }
+
   return {
     busy,
     error,
@@ -63,6 +70,7 @@ export function useKnowledgeActions(source?: string) {
         cache.setQueryData(knowledgeKey(source), next);
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
         void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
+        invalidateSimilarity();
         return next;
       }),
     addNote: (input: NewKnowledgeNoteInput) =>
@@ -71,6 +79,7 @@ export function useKnowledgeActions(source?: string) {
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", input.base] });
         void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
+        invalidateSimilarity();
         return saved;
       }),
     editNote: (input: EditKnowledgeNoteInput) =>
@@ -79,6 +88,7 @@ export function useKnowledgeActions(source?: string) {
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", input.base] });
         void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
+        invalidateSimilarity();
         return saved;
       }),
     removeNote: (base: string, id: string) =>
@@ -87,6 +97,7 @@ export function useKnowledgeActions(source?: string) {
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
         void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
+        invalidateSimilarity();
         return next;
       }),
     reembed: (base: string) =>
@@ -94,6 +105,7 @@ export function useKnowledgeActions(source?: string) {
         const report = await reembedKnowledgeBase(source, base);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
+        invalidateSimilarity();
         return report;
       }),
   };

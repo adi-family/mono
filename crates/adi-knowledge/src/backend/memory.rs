@@ -135,6 +135,62 @@ impl Backend for MemoryBackend {
         Ok(())
     }
 
+    fn get_vectors(&self, id: &str) -> Result<Option<(String, Vec<Vec<f32>>)>> {
+        let notes = self.notes()?;
+        let Some(entry) = notes.get(id) else {
+            return Ok(None);
+        };
+        let Some(model) = entry
+            .note
+            .embedding
+            .model
+            .as_deref()
+            .filter(|m| !m.is_empty())
+        else {
+            return Ok(None);
+        };
+        let vectors: Vec<Vec<f32>> = entry
+            .vectors
+            .iter()
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .collect();
+        if vectors.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((model.to_string(), vectors)))
+        }
+    }
+
+    fn all_vectors(&self, model: &str) -> Result<Vec<(String, Vec<Vec<f32>>)>> {
+        if model.is_empty() {
+            return Ok(Vec::new());
+        }
+        let notes = self.notes()?;
+        let mut matching: Vec<&Entry> = notes
+            .values()
+            .filter(|e| e.note.embedding.model.as_deref() == Some(model) && !e.vectors.is_empty())
+            .collect();
+        matching.sort_by(|a, b| {
+            b.note
+                .updated_at
+                .cmp(&a.note.updated_at)
+                .then_with(|| a.note.id.cmp(&b.note.id))
+        });
+        Ok(matching
+            .into_iter()
+            .filter_map(|e| {
+                let vecs: Vec<Vec<f32>> = e
+                    .vectors
+                    .iter()
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+                    .collect();
+                (!vecs.is_empty()).then(|| (e.note.id.clone(), vecs))
+            })
+            .collect())
+    }
+
     fn search_vectors(&self, query: &[f32], model: &str, limit: usize) -> Result<Vec<ChunkHit>> {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());

@@ -4,7 +4,7 @@
 
 > The knowledge base: scoped collections of text notes, embedded for meaning-ranked search. Pure library — `adi-mono knowledge` is its CLI.
 
-28 structs · 3 enums · 2 type aliases across 10 files.
+35 structs · 3 enums · 2 type aliases across 11 files.
 
 ## Index
 
@@ -17,6 +17,7 @@
 - [`src/lib.rs`](#srclibrs) — `Saved`, `ReembedReport`, `EmbedFailure`, `KnowledgeStore`
 - [`src/note.rs`](#srcnoters) — `Knowledge`, `EmbeddingState`, `NewKnowledge`, `KnowledgePatch`, `Filter`, `Hit`
 - [`src/scope.rs`](#srcscopers) — `Scope`, `BaseId`, `Access`, `Reader`
+- [`src/similarity.rs`](#srcsimilarityrs) — `SimilarNotesResult`, `SimilarPair`, `SimilarPairsResult`, `SimilarityPoint`, `SimilarityEdge`, `SimilarityMapResult`, `IndexedNote`
 - [`src/tests.rs`](#srctestsrs) — `CountingEmbedder`, `BrokenEmbedder`
 
 ---
@@ -502,6 +503,121 @@ pub struct Reader {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub admin: bool,
+}
+```
+
+---
+
+## `src/similarity.rs`
+
+### struct `SimilarNotesResult`
+
+Answer to `KnowledgeStore::similar_notes`: notes semantically closest to one target note.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarNotesResult {
+    pub base: BaseId,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<BaseId>,
+    pub hits: Vec<Hit>,
+}
+```
+
+### struct `SimilarPair`
+
+One similar pair of distinct notes ranked by their best chunk-to-chunk cosine similarity.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarPair {
+    pub a: Knowledge,
+    pub b: Knowledge,
+    pub score: f32,
+    #[serde(default)]
+    pub chunk_a: u32,
+    #[serde(default)]
+    pub chunk_b: u32,
+}
+```
+
+### struct `SimilarPairsResult`
+
+Answer to `KnowledgeStore::similar_pairs`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarPairsResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<BaseId>,
+    pub min_score: f32,
+    pub scanned: usize,
+    pub total_embedded: usize,
+    pub pairs: Vec<SimilarPair>,
+}
+```
+
+### struct `SimilarityPoint`
+
+One note projected onto the 2D similarity map.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarityPoint {
+    pub knowledge: Knowledge,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<usize>,
+}
+```
+
+### struct `SimilarityEdge`
+
+One similarity edge between two notes on the 2D map.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarityEdge {
+    pub a_base: BaseId,
+    pub a_id: String,
+    pub b_base: BaseId,
+    pub b_id: String,
+    pub score: f32,
+}
+```
+
+### struct `SimilarityMapResult`
+
+Answer to `KnowledgeStore::similarity_map`: 2D PCA layout, similarity edges, and clusters.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarityMapResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<BaseId>,
+    pub min_score: f32,
+    pub total_embedded: usize,
+    pub clusters: usize,
+    pub points: Vec<SimilarityPoint>,
+    pub edges: Vec<SimilarityEdge>,
+}
+```
+
+### struct `IndexedNote`
+
+```rust
+struct IndexedNote {
+    base_idx: usize,
+    id: String,
+    chunks: Vec<Vec<f32>>,
 }
 ```
 

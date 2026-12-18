@@ -25,29 +25,45 @@ import {
   type KnowledgeBaseDto,
   type KnowledgeNoteDto,
 } from "../../lib/knowledge";
+import type { SimilarityScope } from "../../lib/knowledge-similarity";
 import { ScopeIcon } from "./ScopeIcon";
+import { SimilarNotesSection } from "./SimilarNotesSection";
 
 export function KnowledgeNoteDetail({
+  source,
   mobileVisible,
   selectedNote,
   noteBase,
   activeBase,
+  baseById,
   isGlobalSearch,
+  similarityScope,
+  busy,
   labelForBase,
+  onChangeSimilarityScope,
   onBackToNotes,
   onOpenBase,
+  onOpenSimilarity,
+  onReembed,
   onEditNote,
   onDeleteNote,
   onNewNote,
 }: {
+  source?: string;
   mobileVisible: boolean;
   selectedNote: KnowledgeNoteDto | null;
   noteBase: KnowledgeBaseDto | null;
   activeBase: KnowledgeBaseDto | null;
+  baseById: ReadonlyMap<string, KnowledgeBaseDto>;
   isGlobalSearch: boolean;
+  similarityScope: SimilarityScope;
+  busy: boolean;
   labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
+  onChangeSimilarityScope: (next: SimilarityScope) => void;
   onBackToNotes: () => void;
   onOpenBase: (baseId: string, noteId?: string) => void;
+  onOpenSimilarity: () => void;
+  onReembed: (base: KnowledgeBaseDto) => void;
   onEditNote: (note: KnowledgeNoteDto) => void;
   onDeleteNote: (note: KnowledgeNoteDto) => void;
   onNewNote: (baseId: string) => void;
@@ -275,6 +291,23 @@ export function KnowledgeNoteDetail({
               <p className="text-muted-foreground italic">This note has no body.</p>
             )}
           </div>
+
+          <div className="bg-border mt-2 h-px max-w-[680px]" />
+
+          {/* Embedding-based similar notes */}
+          <SimilarNotesSection
+            source={source}
+            note={selectedNote}
+            noteBase={noteBase}
+            baseById={baseById}
+            scope={similarityScope}
+            busy={busy}
+            labelForBase={labelForBase}
+            onChangeScope={onChangeSimilarityScope}
+            onOpenNote={onOpenBase}
+            onOpenSimilarity={onOpenSimilarity}
+            onReembed={onReembed}
+          />
         </div>
       ) : (
         <div className="text-muted-foreground flex flex-1 flex-col items-start justify-center gap-3 p-4">

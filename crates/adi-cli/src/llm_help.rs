@@ -315,6 +315,9 @@ const INTRO_KNOWLEDGE: &str = r#"adi-knowledge (adi-mono knowledge) — bases of
   Search before you write, and ask the question you have, not keywords:
     adi-knowledge search "why does the front door 502" --full
   `--full` prints each hit's body (no `get` needed); `--text` matches words, not meaning.
+  `similar <BASE> <ID>`, `pairs`, and `clusters` (alias `map`) compare stored embeddings
+  without loading a model — use `--base` to narrow scope, `--min-score` for the cosine floor,
+  and `--json` for structured output.
   `add <BASE> -t "<title>"` takes the body from `-b`, or from stdin. One note per thing
   learned, worded so it is still true next time. `--id` replaces the note with that id.
   Another agent's `agent:` bases are read-only to you.

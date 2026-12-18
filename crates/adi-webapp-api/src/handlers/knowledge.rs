@@ -11,14 +11,18 @@
 //! request would reload ~300MB of weights on every search.
 
 use adi_knowledge::{
-    BaseId, Error as KnowledgeStoreError, Filter, Knowledge, KnowledgePatch, KnowledgeStore,
-    NewKnowledge, Saved,
+    BaseId, DEFAULT_MAP_MAX_POINTS, DEFAULT_MAP_MIN_SCORE, DEFAULT_PAIR_LIMIT,
+    DEFAULT_PAIR_MIN_SCORE, DEFAULT_SIMILAR_LIMIT, Error as KnowledgeStoreError, Filter, Knowledge,
+    KnowledgePatch, KnowledgeStore, NewKnowledge, Saved,
 };
 
 use crate::types::{
     KnowledgeBaseDto, KnowledgeBaseRef, KnowledgeHitDto, KnowledgeNoteDto, KnowledgeNoteRef,
     KnowledgeNotes, KnowledgeProviderDto, KnowledgeReembed, KnowledgeResults, KnowledgeSaved,
-    KnowledgeSearch, KnowledgeState, NewKnowledgeBase, NewKnowledgeNote,
+    KnowledgeSearch, KnowledgeSimilarPairDto, KnowledgeSimilarPairsRequest,
+    KnowledgeSimilarPairsResponse, KnowledgeSimilarRequest, KnowledgeSimilarResponse,
+    KnowledgeSimilarityEdgeDto, KnowledgeSimilarityMapRequest, KnowledgeSimilarityMapResponse,
+    KnowledgeSimilarityPointDto, KnowledgeState, NewKnowledgeBase, NewKnowledgeNote,
 };
 
 use super::response::{FromBody, Response, clean, error, ok_json};
@@ -273,6 +277,116 @@ pub fn search_knowledge(store: &KnowledgeStore, body: &[u8]) -> Response {
     }
 }
 
+/// `POST /api/knowledge/similar` — notes most similar to a given note by stored embeddings.
+#[must_use]
+pub fn similar_knowledge_notes(store: &KnowledgeStore, body: &[u8]) -> Response {
+    let req = require!(body, KnowledgeSimilarRequest);
+    let base = match parse_base(&req.base) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let bases = match parse_bases(&req.bases) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let limit = req.limit.unwrap_or(DEFAULT_SIMILAR_LIMIT).clamp(1, 50);
+    let min_score = req.min_score.unwrap_or(0.0);
+    match store.similar_notes(&base, req.id.trim(), &bases, limit, min_score) {
+        Ok(res) => ok_json(&KnowledgeSimilarResponse {
+            base: res.base.to_string(),
+            id: res.id,
+            model: res.model,
+            bases: res.bases.iter().map(ToString::to_string).collect(),
+            hits: res
+                .hits
+                .into_iter()
+                .map(|h| KnowledgeHitDto {
+                    note: note_dto(&h.knowledge),
+                    score: h.score,
+                    chunk: h.chunk,
+                })
+                .collect(),
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// `POST /api/knowledge/similar/pairs` — pairwise embedding similarity / near-duplicate scan.
+#[must_use]
+pub fn similar_knowledge_pairs(store: &KnowledgeStore, body: &[u8]) -> Response {
+    let req = require!(body, KnowledgeSimilarPairsRequest);
+    let bases = match parse_bases(&req.bases) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let min_score = req.min_score.unwrap_or(DEFAULT_PAIR_MIN_SCORE);
+    let limit = req.limit.unwrap_or(DEFAULT_PAIR_LIMIT).clamp(1, 200);
+    match store.similar_pairs(&bases, min_score, limit) {
+        Ok(res) => ok_json(&KnowledgeSimilarPairsResponse {
+            model: res.model,
+            bases: res.bases.iter().map(ToString::to_string).collect(),
+            min_score: res.min_score,
+            scanned: res.scanned,
+            total_embedded: res.total_embedded,
+            pairs: res
+                .pairs
+                .into_iter()
+                .map(|p| KnowledgeSimilarPairDto {
+                    a: note_dto(&p.a),
+                    b: note_dto(&p.b),
+                    score: p.score,
+                    chunk_a: p.chunk_a,
+                    chunk_b: p.chunk_b,
+                })
+                .collect(),
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// `POST /api/knowledge/similar/map` — 2D PCA similarity map and clusters over stored embeddings.
+#[must_use]
+pub fn knowledge_similarity_map(store: &KnowledgeStore, body: &[u8]) -> Response {
+    let req = require!(body, KnowledgeSimilarityMapRequest);
+    let bases = match parse_bases(&req.bases) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let min_score = req.min_score.unwrap_or(DEFAULT_MAP_MIN_SCORE);
+    let max_points = req.max_points.unwrap_or(DEFAULT_MAP_MAX_POINTS);
+    match store.similarity_map(&bases, min_score, max_points) {
+        Ok(res) => ok_json(&KnowledgeSimilarityMapResponse {
+            model: res.model,
+            bases: res.bases.iter().map(ToString::to_string).collect(),
+            min_score: res.min_score,
+            total_embedded: res.total_embedded,
+            clusters: res.clusters,
+            points: res
+                .points
+                .into_iter()
+                .map(|p| KnowledgeSimilarityPointDto {
+                    note: note_dto(&p.knowledge),
+                    x: p.x,
+                    y: p.y,
+                    cluster: p.cluster,
+                })
+                .collect(),
+            edges: res
+                .edges
+                .into_iter()
+                .map(|e| KnowledgeSimilarityEdgeDto {
+                    a_base: e.a_base.to_string(),
+                    a_id: e.a_id,
+                    b_base: e.b_base.to_string(),
+                    b_id: e.b_id,
+                    score: e.score,
+                })
+                .collect(),
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
 /// The edit request. Declared here rather than in `types` because every field is a
 /// three-state (absent = unchanged), which only this endpoint speaks.
 #[derive(Debug, serde::Deserialize)]
@@ -354,6 +468,14 @@ fn parse_base(raw: &str) -> Result<BaseId, Response> {
         .map_err(|e| error(400, &e.to_string()))
 }
 
+fn parse_bases(raws: &[String]) -> Result<Vec<BaseId>, Response> {
+    let mut out = Vec::with_capacity(raws.len());
+    for raw in raws {
+        out.push(parse_base(raw)?);
+    }
+    Ok(out)
+}
+
 impl FromBody for NewKnowledgeBase {
     const EXPECTED: &'static str = "expected JSON body { \"base\": \"global/<name>\", \"provider\"?: \"…\", \"description\"?: \"…\" }";
 
@@ -403,6 +525,24 @@ impl FromBody for KnowledgeSearch {
     fn is_complete(&self) -> bool {
         !self.query.trim().is_empty()
     }
+}
+
+impl FromBody for KnowledgeSimilarRequest {
+    const EXPECTED: &'static str = "expected JSON body { \"base\": \"global/<name>\", \"id\": \"…\", \"bases\"?: [], \"limit\"?: 10, \"min_score\"?: 0.0 }";
+
+    fn is_complete(&self) -> bool {
+        !self.base.trim().is_empty() && !self.id.trim().is_empty()
+    }
+}
+
+impl FromBody for KnowledgeSimilarPairsRequest {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"bases\"?: [], \"min_score\"?: 0.55, \"limit\"?: 50 }";
+}
+
+impl FromBody for KnowledgeSimilarityMapRequest {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"bases\"?: [], \"min_score\"?: 0.55, \"max_points\"?: 300 }";
 }
 
 // A store error's HTTP status: a malformed name or id is the caller's (400), a missing base or
@@ -648,5 +788,64 @@ mod tests {
             &body(&serde_json::json!({ "base": "global/n" })),
         ));
         assert_eq!(v["bases"].as_array().expect("bases").len(), 0);
+    }
+
+    #[test]
+    fn similarity_endpoints_return_similar_notes_pairs_and_map() {
+        let store = scratch("similarity");
+        must(create_knowledge_base(
+            &store,
+            &body(&serde_json::json!({ "base": "global/a" })),
+        ));
+        must(create_knowledge_base(
+            &store,
+            &body(&serde_json::json!({ "base": "global/b" })),
+        ));
+        for (base, title, text) in [
+            (
+                "global/a",
+                "Restart control panel",
+                "launchctl kickstart control panel",
+            ),
+            (
+                "global/b",
+                "Control panel restart",
+                "launchctl kickstart adi control panel",
+            ),
+            (
+                "global/a",
+                "Sourdough starter",
+                "flour water fermentation dough",
+            ),
+        ] {
+            must(add_knowledge_note(
+                &store,
+                &body(&serde_json::json!({ "base": base, "title": title, "body": text })),
+            ));
+        }
+
+        let sim = similar_knowledge_notes(
+            &store,
+            &body(&serde_json::json!({ "base": "global/a", "id": "restart-control-panel" })),
+        );
+        assert_eq!(sim.status, 200, "{}", sim.body);
+        let sim_v = json(&sim);
+        assert_eq!(sim_v["hits"][0]["id"], "control-panel-restart");
+        assert_eq!(sim_v["hits"][0]["base"], "global/b");
+
+        let pairs = similar_knowledge_pairs(
+            &store,
+            &body(&serde_json::json!({ "min_score": 0.3, "limit": 10 })),
+        );
+        assert_eq!(pairs.status, 200, "{}", pairs.body);
+        let pairs_v = json(&pairs);
+        assert!(!pairs_v["pairs"].as_array().expect("pairs").is_empty());
+        assert_eq!(pairs_v["scanned"], 3);
+
+        let map = knowledge_similarity_map(&store, &body(&serde_json::json!({ "min_score": 0.3 })));
+        assert_eq!(map.status, 200, "{}", map.body);
+        let map_v = json(&map);
+        assert_eq!(map_v["points"].as_array().expect("points").len(), 3);
+        assert!(map_v["clusters"].as_u64().expect("clusters") >= 1);
     }
 }

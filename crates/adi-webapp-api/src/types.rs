@@ -7221,6 +7221,112 @@ pub struct KnowledgeReembed {
     pub failed: Vec<String>,
 }
 
+/// `POST /api/knowledge/similar` request. An empty `bases` searches every visible base.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarRequest {
+    pub base: String,
+    pub id: String,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+}
+
+/// `POST /api/knowledge/similar` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarResponse {
+    pub base: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub hits: Vec<KnowledgeHitDto>,
+}
+
+/// `POST /api/knowledge/similar/pairs` request. An empty `bases` scans every visible base.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairsRequest {
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// One pair of semantically similar notes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairDto {
+    pub a: KnowledgeNoteDto,
+    pub b: KnowledgeNoteDto,
+    pub score: f32,
+    #[serde(default)]
+    pub chunk_a: u32,
+    #[serde(default)]
+    pub chunk_b: u32,
+}
+
+/// `POST /api/knowledge/similar/pairs` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarPairsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub scanned: usize,
+    pub total_embedded: usize,
+    pub pairs: Vec<KnowledgeSimilarPairDto>,
+}
+
+/// `POST /api/knowledge/similar/map` request. An empty `bases` maps every visible base.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityMapRequest {
+    #[serde(default)]
+    pub bases: Vec<String>,
+    #[serde(default)]
+    pub min_score: Option<f32>,
+    #[serde(default)]
+    pub max_points: Option<usize>,
+}
+
+/// One note positioned on the 2D embedding similarity map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityPointDto {
+    pub note: KnowledgeNoteDto,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<usize>,
+}
+
+/// One edge connecting two notes above the similarity threshold on the 2D map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityEdgeDto {
+    pub a_base: String,
+    pub a_id: String,
+    pub b_base: String,
+    pub b_id: String,
+    pub score: f32,
+}
+
+/// `POST /api/knowledge/similar/map` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeSimilarityMapResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub min_score: f32,
+    pub total_embedded: usize,
+    pub clusters: usize,
+    pub points: Vec<KnowledgeSimilarityPointDto>,
+    pub edges: Vec<KnowledgeSimilarityEdgeDto>,
+}
+
 /// One way of turning speech into text, as offered to the panel.
 ///
 /// The list is fixed at compile time — these are the services the server knows how to call —

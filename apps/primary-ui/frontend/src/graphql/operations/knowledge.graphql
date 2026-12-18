@@ -79,6 +79,76 @@ query SearchKnowledge($input: SearchKnowledgeInput!) {
   }
 }
 
+query SimilarKnowledgeNotes($input: SimilarKnowledgeNotesInput!) {
+  similarKnowledgeNotes(input: $input) {
+    base
+    id
+    model
+    bases
+    hits {
+      id
+      base
+      title
+      body
+      tags
+      source
+      embedded
+      chunks
+      model
+      createdAt
+      updatedAt
+      score
+      chunk
+    }
+  }
+}
+
+query SimilarKnowledgePairs($input: SimilarKnowledgePairsInput) {
+  similarKnowledgePairs(input: $input) {
+    model
+    bases
+    minScore
+    scanned
+    totalEmbedded
+    pairs {
+      score
+      chunkA
+      chunkB
+      a {
+        ...KnowledgeNoteFields
+      }
+      b {
+        ...KnowledgeNoteFields
+      }
+    }
+  }
+}
+
+query KnowledgeSimilarityMap($input: KnowledgeSimilarityMapInput) {
+  knowledgeSimilarityMap(input: $input) {
+    model
+    bases
+    minScore
+    totalEmbedded
+    clusters
+    points {
+      x
+      y
+      cluster
+      note {
+        ...KnowledgeNoteFields
+      }
+    }
+    edges {
+      aBase
+      aId
+      bBase
+      bId
+      score
+    }
+  }
+}
+
 mutation CreateKnowledgeBase($input: CreateKnowledgeBaseInput!) {
   createKnowledgeBase(input: $input) {
     bases {

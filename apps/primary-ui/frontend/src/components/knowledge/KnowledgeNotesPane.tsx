@@ -6,6 +6,7 @@ import {
   FileText,
   LoaderCircle,
   MoreHorizontal,
+  Network,
   Plus,
   RefreshCw,
   Search,
@@ -60,6 +61,7 @@ export function KnowledgeNotesPane({
   onChangeBaseQuery,
   onChangeSearchMode,
   onReembed,
+  onOpenBaseSimilarity,
   onNewNote,
   onCopyBaseId,
   onDeleteBase,
@@ -94,6 +96,7 @@ export function KnowledgeNotesPane({
   onChangeBaseQuery: (value: string) => void;
   onChangeSearchMode: (mode: SearchMode) => void;
   onReembed: (base: KnowledgeBaseDto) => void;
+  onOpenBaseSimilarity: (base: KnowledgeBaseDto) => void;
   onNewNote: (baseId: string) => void;
   onCopyBaseId: (baseId: string) => void;
   onDeleteBase: (base: KnowledgeBaseDto) => void;
@@ -267,6 +270,18 @@ export function KnowledgeNotesPane({
                     role="menu"
                     className="bg-popover text-popover-foreground border-border absolute right-0 z-30 mt-1 w-48 rounded-md border p-1 shadow-md"
                   >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setBaseMenuOpen(false);
+                        onOpenBaseSimilarity(activeBase);
+                      }}
+                      className="hover:bg-accent flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs"
+                    >
+                      <Network aria-hidden="true" className="size-3.5" />
+                      Explore similarity
+                    </button>
                     <button
                       type="button"
                       role="menuitem"

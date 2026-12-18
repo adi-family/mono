@@ -1071,6 +1071,15 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         // Embedding-model loading must stay on the blocking pool.
         ("GET", "/api/knowledge") => handlers::knowledge(knowledge_store),
         ("POST", "/api/knowledge/search") => handlers::search_knowledge(knowledge_store, &req.body),
+        ("POST", "/api/knowledge/similar") => {
+            handlers::similar_knowledge_notes(knowledge_store, &req.body)
+        }
+        ("POST", "/api/knowledge/similar/pairs") => {
+            handlers::similar_knowledge_pairs(knowledge_store, &req.body)
+        }
+        ("POST", "/api/knowledge/similar/map") => {
+            handlers::knowledge_similarity_map(knowledge_store, &req.body)
+        }
         ("POST", "/api/knowledge/notes") => handlers::knowledge_notes(knowledge_store, &req.body),
         ("POST", "/api/knowledge/note/get") => handlers::knowledge_note(knowledge_store, &req.body),
         ("POST", "/api/knowledge/note/add") => {

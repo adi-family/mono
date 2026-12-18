@@ -1,13 +1,16 @@
 import { useEffect, useRef } from "react";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { Button } from "@design-system/ui";
 
 import {
   parseTagInput,
   type EditKnowledgeNoteInput,
+  type KnowledgeBaseDto,
   type KnowledgeNoteDto,
   type NewKnowledgeNoteInput,
 } from "../../lib/knowledge";
+import type { SimilarityScope } from "../../lib/knowledge-similarity";
+import { AuthoringSimilarNotes } from "./AuthoringSimilarNotes";
 
 interface NoteFormValues {
   title: string;
@@ -17,9 +20,15 @@ interface NoteFormValues {
 }
 
 export function NoteFormDialog({
+  source,
   mode,
   baseId,
   baseLabel,
+  baseById,
+  labelForBase,
+  similarityScope,
+  onChangeSimilarityScope,
+  onOpenExistingNote,
   note,
   busy,
   error,
@@ -27,9 +36,15 @@ export function NoteFormDialog({
   onEdit,
   onClose,
 }: {
+  source?: string;
   mode: "create" | "edit";
   baseId: string;
   baseLabel: string;
+  baseById: ReadonlyMap<string, KnowledgeBaseDto>;
+  labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
+  similarityScope: SimilarityScope;
+  onChangeSimilarityScope: (next: SimilarityScope) => void;
+  onOpenExistingNote?: (baseId: string, noteId: string) => void;
   note?: KnowledgeNoteDto;
   busy: boolean;
   error?: string | null;
@@ -39,6 +54,7 @@ export function NoteFormDialog({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const {
+    control,
     register,
     handleSubmit,
     setError,
@@ -69,6 +85,10 @@ export function NoteFormDialog({
       if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
   }, []);
+
+  const watchedTitle = useWatch({ control, name: "title" }) ?? "";
+  const watchedBody = useWatch({ control, name: "body" }) ?? "";
+  const watchedTags = useWatch({ control, name: "tags" }) ?? "";
 
   const heading = mode === "edit" ? `Edit note` : `New note in ${baseLabel}`;
 
@@ -169,6 +189,27 @@ export function NoteFormDialog({
             />
           </label>
         </div>
+
+        <AuthoringSimilarNotes
+          source={source}
+          baseId={baseId}
+          editingNote={mode === "edit" ? note : undefined}
+          title={watchedTitle}
+          body={watchedBody}
+          tags={watchedTags}
+          scope={similarityScope}
+          baseById={baseById}
+          labelForBase={labelForBase}
+          onChangeScope={onChangeSimilarityScope}
+          onOpenExistingNote={
+            onOpenExistingNote
+              ? (targetBaseId, targetNoteId) => {
+                  onClose();
+                  onOpenExistingNote(targetBaseId, targetNoteId);
+                }
+              : undefined
+          }
+        />
 
         {error && (
           <p role="alert" className="text-destructive text-sm">

@@ -310,6 +310,83 @@ type KnowledgeSaved {
 }
 
 """
+One pair of semantically similar notes.
+"""
+type KnowledgeSimilarPair {
+	a: KnowledgeNote!
+	b: KnowledgeNote!
+	score: Float!
+	chunkA: Int!
+	chunkB: Int!
+}
+
+"""
+Pairwise embedding similarity scan results.
+"""
+type KnowledgeSimilarPairsResponse {
+	model: String
+	bases: [String!]!
+	minScore: Float!
+	scanned: Int!
+	totalEmbedded: Int!
+	pairs: [KnowledgeSimilarPair!]!
+}
+
+"""
+Similar notes ranked by stored embedding cosine similarity against one target note.
+"""
+type KnowledgeSimilarResponse {
+	base: String!
+	id: String!
+	model: String
+	bases: [String!]!
+	hits: [KnowledgeHit!]!
+}
+
+"""
+One similarity edge between two notes on the 2D map.
+"""
+type KnowledgeSimilarityEdge {
+	aBase: String!
+	aId: String!
+	bBase: String!
+	bId: String!
+	score: Float!
+}
+
+"""
+Input for computing a 2D PCA similarity map and clusters over knowledge bases.
+"""
+input KnowledgeSimilarityMapInput {
+	bases: [String!]
+	minScore: Float
+	maxPoints: Int
+}
+
+"""
+2D PCA similarity map and cluster assignments over embedded notes.
+"""
+type KnowledgeSimilarityMapResponse {
+	model: String
+	bases: [String!]!
+	minScore: Float!
+	totalEmbedded: Int!
+	clusters: Int!
+	points: [KnowledgeSimilarityPoint!]!
+	edges: [KnowledgeSimilarityEdge!]!
+}
+
+"""
+One note positioned on the 2D embedding similarity map.
+"""
+type KnowledgeSimilarityPoint {
+	note: KnowledgeNote!
+	x: Float!
+	y: Float!
+	cluster: Int
+}
+
+"""
 Full knowledge state: every base, supported providers, and the loaded embedding model.
 """
 type KnowledgeState {
@@ -526,6 +603,18 @@ type QueryRoot {
 	"""
 	searchKnowledge(input: SearchKnowledgeInput!): KnowledgeResults!
 	"""
+	Notes semantically closest to one target note using its stored embedding vectors.
+	"""
+	similarKnowledgeNotes(input: SimilarKnowledgeNotesInput!): KnowledgeSimilarResponse!
+	"""
+	Scan pairwise embedding similarity to surface near-duplicates and overlapping notes.
+	"""
+	similarKnowledgePairs(input: SimilarKnowledgePairsInput): KnowledgeSimilarPairsResponse!
+	"""
+	2D PCA similarity map and cluster assignments over embedded notes.
+	"""
+	knowledgeSimilarityMap(input: KnowledgeSimilarityMapInput): KnowledgeSimilarityMapResponse!
+	"""
 	Full agents state including form metadata and concurrency settings.
 	"""
 	agentsState: AgentsState!
@@ -578,6 +667,26 @@ input SendMessageInput {
 	fold: Boolean
 	visibleEvents: [String!]
 	hiddenEvents: [String!]
+}
+
+"""
+Input for finding notes similar to a target note by stored embeddings.
+"""
+input SimilarKnowledgeNotesInput {
+	base: String!
+	id: String!
+	bases: [String!]
+	limit: Int
+	minScore: Float
+}
+
+"""
+Input for scanning pairwise embedding similarity across knowledge bases.
+"""
+input SimilarKnowledgePairsInput {
+	bases: [String!]
+	minScore: Float
+	limit: Int
 }
 
 """

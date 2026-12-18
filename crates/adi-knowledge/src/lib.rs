@@ -75,6 +75,7 @@ pub mod embed;
 pub mod error;
 pub mod note;
 pub mod scope;
+pub mod similarity;
 
 #[cfg(test)]
 mod tests;
@@ -94,6 +95,11 @@ pub use note::{
     EmbeddingState, Filter, Hit, Knowledge, KnowledgePatch, NewKnowledge, normalize_tags,
 };
 pub use scope::{Access, BaseId, DEFAULT_BASE, MEMORY_BASE, Reader, Scope};
+pub use similarity::{
+    DEFAULT_MAP_MAX_POINTS, DEFAULT_MAP_MIN_SCORE, DEFAULT_PAIR_LIMIT, DEFAULT_PAIR_MIN_SCORE,
+    DEFAULT_SIMILAR_LIMIT, MAX_PAIR_SCAN_NOTES, SimilarNotesResult, SimilarPair,
+    SimilarPairsResult, SimilarityEdge, SimilarityMapResult, SimilarityPoint,
+};
 
 use backend::Query;
 use embed::EmbedderSlot;
