@@ -13,9 +13,11 @@ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useLocalStorageState } from "@design-system/ui";
 
-import { IS_PRIMARY_APP } from "./app-api";
+import { IS_PRIMARY_APP, appApiBase } from "./app-api";
 import {
   agentFeatureId,
+  agentsFromWire,
+  fleetNodesFromWire,
   getAgents,
   getFleetNodes,
   getUserConfig,
@@ -29,6 +31,7 @@ import {
   type ConversationRef,
   type UserConfig,
 } from "./app-chat";
+import { useLiveEndpoint, useLiveEndpoints, useRemoteGraphqlStates } from "./live-ws";
 import { errorText } from "./app-chat-errors";
 import {
   chooseAgentName,
@@ -125,11 +128,16 @@ function useSelectionState() {
   // session reads stay confined to the chat page.
   // Every read here starts from what this browser last saw and refreshes in the background, so
   // the page opens whole instead of filling in as each machine answers.
+  const liveFleet = useLiveEndpoint({
+    path: "/api/fleet/nodes",
+    queryKey: chatQueryKeys.fleet,
+    transform: fleetNodesFromWire,
+  });
   const fleetQuery = useQuery({
     queryKey: chatQueryKeys.fleet,
     queryFn: ({ signal }) => getFleetNodes(signal),
     retry: false,
-    refetchInterval: fleetPollMs,
+    refetchInterval: liveFleet ? false : fleetPollMs,
     initialData: () => savedFleetNodes()?.data,
     initialDataUpdatedAt: () => savedFleetNodes()?.savedAt,
   });
@@ -151,18 +159,44 @@ function useSelectionState() {
   );
   const featuredSet = useMemo(() => new Set(featuredAgents), [featuredAgents]);
   const hasUserConfig = userConfigQuery.data !== undefined;
+  const { states: remoteGraphqlStates } = useRemoteGraphqlStates(sourceList);
+  const liveLegacyAgents = useLiveEndpoints(
+    sourceList.map((source, position) => {
+      const legacy = IS_PRIMARY_APP && remoteGraphqlStates[position] === "unsupported";
+      let path = "/api/agents";
+      let validPath = legacy;
+      if (legacy) {
+        try {
+          path = `${appApiBase(source)}/agents`;
+        } catch {
+          validPath = false;
+        }
+      }
+      return {
+        enabled: enabled && validPath,
+        path,
+        queryKey: chatQueryKeys.agents(source),
+        transform: (data) => agentsFromWire(data, source),
+      };
+    }),
+  );
   const agentResults = useQueries({
-    queries: sourceList.map((source) => ({
-      queryKey: chatQueryKeys.agents(source),
-      queryFn: ({ signal }: { signal: AbortSignal }) => getAgents(signal, source),
-      // In primary-ui, local agent metadata arrives nested inside the live `Conversations` query,
-      // so skip redundant polling/initial fetches once hydrated.
-      enabled: enabled && !(IS_PRIMARY_APP && source === undefined),
-      refetchInterval: IS_PRIMARY_APP && source === undefined ? false : agentPollMs,
-      retry: false,
-      initialData: () => savedAgents(source)?.data,
-      initialDataUpdatedAt: () => savedAgents(source)?.savedAt,
-    })),
+    queries: sourceList.map((source, position) => {
+      // In primary-ui, agent metadata for GraphQL-capable sources (local and remote) arrives
+      // nested inside the live `Conversations` query, so skip redundant Agents polling/fetches.
+      const hydratedByConversations =
+        IS_PRIMARY_APP && remoteGraphqlStates[position] !== "unsupported";
+      return {
+        queryKey: chatQueryKeys.agents(source),
+        queryFn: ({ signal }: { signal: AbortSignal }) => getAgents(signal, source),
+        enabled: enabled && !hydratedByConversations,
+        refetchInterval:
+          hydratedByConversations || liveLegacyAgents[position] ? false : agentPollMs,
+        retry: false,
+        initialData: () => savedAgents(source)?.data,
+        initialDataUpdatedAt: () => savedAgents(source)?.savedAt,
+      };
+    }),
     combine: queryOutcomes<Agent[]>,
   });
   const { overrides, setOverride } = usePersonalOverrides();

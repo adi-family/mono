@@ -584,10 +584,14 @@ function fleetNodesOf(data: JsonObject): FleetNode[] {
   });
 }
 
-export async function getFleetNodes(signal?: AbortSignal): Promise<FleetNode[]> {
-  const nodes = fleetNodesOf(await request("/fleet/nodes", signal));
+export function fleetNodesFromWire(data: unknown): FleetNode[] {
+  const nodes = fleetNodesOf(object(data));
   writeSaved(savedFleetKey, { nodes });
   return nodes;
+}
+
+export async function getFleetNodes(signal?: AbortSignal): Promise<FleetNode[]> {
+  return fleetNodesFromWire(await request("/fleet/nodes", signal));
 }
 
 export function savedFleetNodes(storage?: Storage): Saved<FleetNode[]> | undefined {
@@ -680,6 +684,16 @@ export function agentsFromGraphql(data: AgentsQuery, source?: string): Agent[] {
   );
 }
 
+export function agentsFromWire(data: unknown, source?: string): Agent[] {
+  const obj = object(data);
+  const agents = agentsOf(obj, source);
+  // An agent's full definition is hundreds of times the few fields the chat reads.
+  writeSavedIn(savedAgentLists, source ?? "", {
+    agents: array(obj.agents).map((agent) => kept(agent, agentFields)),
+  });
+  return agents;
+}
+
 export async function getAgents(signal?: AbortSignal, source?: string): Promise<Agent[]> {
   let data: JsonObject;
   if (IS_PRIMARY_APP) {
@@ -695,12 +709,7 @@ export async function getAgents(signal?: AbortSignal, source?: string): Promise<
   } else {
     data = await request("/agents", signal, undefined, source);
   }
-  const agents = agentsOf(data, source);
-  // An agent's full definition is hundreds of times the few fields the chat reads.
-  writeSavedIn(savedAgentLists, source ?? "", {
-    agents: array(data.agents).map((agent) => kept(agent, agentFields)),
-  });
-  return agents;
+  return agentsFromWire(data, source);
 }
 
 export function savedAgents(source?: string, storage?: Storage): Saved<Agent[]> | undefined {

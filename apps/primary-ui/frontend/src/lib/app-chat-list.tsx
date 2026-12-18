@@ -27,7 +27,7 @@ import {
   type ConversationRef,
 } from "./app-chat";
 import { ACTIVE_THREAD_RECENT_MS, matchesConversationFilter } from "./app-chat-sidebar";
-import { useLiveGraphql } from "./live-ws";
+import { useLiveGraphqlMany } from "./live-ws";
 import { persistedEndpointOptions, useStableList } from "./local-model-store";
 import { errorText } from "./app-chat-errors";
 import {
@@ -110,33 +110,17 @@ function useListState() {
   const pendingEdits = useRef(new Set<string>());
   const nextUndoId = useRef(0);
 
-  const localKey = sourceKey(undefined);
-  const localLimit = indexLimits[localKey] ?? indexPageSize;
-  const localServerFilter = filter === "starred" ? "all" : filter;
-  const localGroupMore =
-    group === "project"
-      ? projectMore[localKey]
-      : group === "agent"
-        ? agentMore[localKey]
-        : undefined;
-  const localIndexKey = useMemo(
-    () =>
-      chatQueryKeys.index(
-        undefined,
-        localServerFilter,
-        includeHidden,
-        group,
-        localLimit,
-        localGroupMore ?? {},
-      ),
-    [localServerFilter, includeHidden, group, localLimit, localGroupMore],
-  );
-  const localFeaturedAgents = useMemo(
-    () => featuredAgentsForSource(featuredAgents, undefined),
-    [featuredAgents],
-  );
-  const localIndexVars = useMemo(() => {
-    const extraPerGroup = Object.values(localGroupMore ?? {}).reduce(
+  // Agent starring is client-side (including personal overrides), so don't let the server drop
+  // chats belonging to locally starred agents.
+  const serverFilter = filter === "starred" ? "all" : filter;
+
+  const sourceSpecs = sourceList.map((source) => {
+    const key = sourceKey(source);
+    const limit = indexLimits[key] ?? indexPageSize;
+    const groupMoreForSource =
+      group === "project" ? projectMore[key] : group === "agent" ? agentMore[key] : undefined;
+    const agentsForSource = featuredAgentsForSource(featuredAgents, source);
+    const extraPerGroup = Object.values(groupMoreForSource ?? {}).reduce(
       (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
       0,
     );
@@ -145,117 +129,112 @@ function useListState() {
         ? projectPageSize + extraPerGroup
         : group === "agent"
           ? agentPageSize + extraPerGroup
-          : localLimit;
-    return {
-      ...(localFeaturedAgents.length > 0 ? { agents: localFeaturedAgents } : {}),
+          : limit;
+    const indexKey = chatQueryKeys.index(
+      source,
+      serverFilter,
+      includeHidden,
+      group,
+      limit,
+      groupMoreForSource ?? {},
+    );
+    const indexVars = {
+      ...(agentsForSource.length > 0 ? { agents: agentsForSource } : {}),
       ...(includeHidden ? {} : { hidden: false }),
-      ...(localServerFilter !== "all" ? { filter: localServerFilter } : {}),
+      ...(serverFilter !== "all" ? { filter: serverFilter } : {}),
       chatLimit,
     };
-  }, [localFeaturedAgents, includeHidden, localLimit, localServerFilter, group, localGroupMore]);
-
-  const liveLocalIndex = useLiveGraphql({
-    enabled: enabled && sourceList.includes(undefined),
-    source: undefined,
-    document: ConversationsDocument,
-    variables: localIndexVars,
-    queryKey: localIndexKey,
-    transform: (data) => conversationIndexFromGraphql(data, undefined, includeHidden, group),
-  });
-
-  const localActiveThreadsKey = useMemo(
-    () => chatQueryKeys.activeThreads(undefined, localServerFilter, includeHidden),
-    [localServerFilter, includeHidden],
-  );
-  const localActiveThreadsVars = useMemo(
-    () => ({
+    const indexOptions: ConversationIndexOptions = {
+      ...(agentsForSource.length > 0 ? { agents: agentsForSource } : {}),
+      filter: serverFilter,
+      limit,
+      ...(includeHidden ? { hidden: "include" as const } : {}),
+      ...(group === "project"
+        ? { group: "project" as const, groupLimit: projectPageSize, groupMore: projectMore[key] }
+        : group === "agent"
+          ? { group: "agent" as const, groupLimit: agentPageSize, groupMore: agentMore[key] }
+          : {}),
+    };
+    const activeSavedOptions = {
+      filter: serverFilter,
+      ...(includeHidden ? { hidden: "include" as const } : {}),
+    };
+    const activeThreadsKey = chatQueryKeys.activeThreads(source, serverFilter, includeHidden);
+    const activeThreadsVars = {
       recentMs: ACTIVE_THREAD_RECENT_MS,
       ...(includeHidden ? {} : { hidden: false }),
-      ...(localServerFilter !== "all" ? { filter: localServerFilter } : {}),
-    }),
-    [includeHidden, localServerFilter],
-  );
-  const localActiveThreadsViewId = activeThreadsViewId(undefined, {
-    filter: localServerFilter,
-    ...(includeHidden ? { hidden: "include" as const } : {}),
-  });
-  const liveLocalActiveThreads = useLiveGraphql({
-    enabled: enabled && group === "agent" && sourceList.includes(undefined),
-    source: undefined,
-    document: ActiveThreadsDocument,
-    variables: localActiveThreadsVars,
-    queryKey: localActiveThreadsKey,
-    transform: (data) =>
-      activeThreadsStore.replace(
-        localActiveThreadsViewId,
-        activeThreadsFromGraphql(data, undefined),
-      ),
+      ...(serverFilter !== "all" ? { filter: serverFilter } : {}),
+    };
+    const activeThreadsView = activeThreadsViewId(source, activeSavedOptions);
+    return {
+      source,
+      indexKey,
+      indexVars,
+      indexOptions,
+      activeSavedOptions,
+      activeThreadsKey,
+      activeThreadsVars,
+      activeThreadsView,
+    };
   });
 
+  const liveIndexes = useLiveGraphqlMany(
+    ConversationsDocument,
+    sourceSpecs.map((spec) => ({
+      enabled,
+      source: spec.source,
+      variables: spec.indexVars,
+      queryKey: spec.indexKey,
+      transform: (data) => conversationIndexFromGraphql(data, spec.source, includeHidden, group),
+    })),
+  );
+
+  const liveActiveThreads = useLiveGraphqlMany(
+    ActiveThreadsDocument,
+    sourceSpecs.map((spec) => ({
+      enabled: enabled && group === "agent",
+      source: spec.source,
+      variables: spec.activeThreadsVars,
+      queryKey: spec.activeThreadsKey,
+      transform: (data) =>
+        activeThreadsStore.replace(
+          spec.activeThreadsView,
+          activeThreadsFromGraphql(data, spec.source),
+        ),
+    })),
+  );
+
   const activeThreadsResults = useQueries({
-    queries: sourceList.map((source) => {
-      const serverFilter = filter === "starred" ? "all" : filter;
-      const savedOptions = {
-        filter: serverFilter,
-        ...(includeHidden ? { hidden: "include" as const } : {}),
-      };
-      return persistedEndpointOptions({
-        queryKey: chatQueryKeys.activeThreads(source, serverFilter, includeHidden),
-        viewId: activeThreadsViewId(source, savedOptions),
+    queries: sourceSpecs.map((spec, position) =>
+      persistedEndpointOptions({
+        queryKey: spec.activeThreadsKey,
+        viewId: spec.activeThreadsView,
         store: activeThreadsStore,
         fetchFn: ({ signal }) =>
-          getActiveThreads(signal, source, {
+          getActiveThreads(signal, spec.source, {
             recentMs: ACTIVE_THREAD_RECENT_MS,
-            ...savedOptions,
+            ...spec.activeSavedOptions,
           }),
         enabled: enabled && group === "agent",
-        refetchInterval: source === undefined && liveLocalActiveThreads ? false : indexPollMs,
+        refetchInterval: liveActiveThreads[position] ? false : indexPollMs,
         retry: false,
-      });
-    }),
+      }),
+    ),
     combine: queryOutcomes<Conversation[]>,
   });
 
   const indexResults = useQueries({
-    queries: sourceList.map((source) => {
-      const key = sourceKey(source);
-      const limit = indexLimits[key] ?? indexPageSize;
-      // Agent starring is client-side (including personal overrides), so don't let the server drop
-      // chats belonging to locally starred agents.
-      const serverFilter = filter === "starred" ? "all" : filter;
-      const groupMoreForSource =
-        group === "project" ? projectMore[key] : group === "agent" ? agentMore[key] : undefined;
-      const agentsForSource = featuredAgentsForSource(featuredAgents, source);
-      const options: ConversationIndexOptions = {
-        ...(agentsForSource.length > 0 ? { agents: agentsForSource } : {}),
-        filter: serverFilter,
-        limit,
-        ...(includeHidden ? { hidden: "include" as const } : {}),
-        ...(group === "project"
-          ? { group: "project" as const, groupLimit: projectPageSize, groupMore: projectMore[key] }
-          : group === "agent"
-            ? { group: "agent" as const, groupLimit: agentPageSize, groupMore: agentMore[key] }
-            : {}),
-      };
-      return {
-        queryKey: chatQueryKeys.index(
-          source,
-          serverFilter,
-          includeHidden,
-          group,
-          limit,
-          groupMoreForSource ?? {},
-        ),
-        queryFn: ({ signal }: { signal: AbortSignal }) =>
-          getConversationIndex(signal, source, options),
-        enabled,
-        refetchInterval: source === undefined && liveLocalIndex ? false : indexPollMs,
-        retry: false,
-        // The list opens with the rows this browser last saw for this machine and view.
-        initialData: () => savedConversationIndex(source, options)?.data,
-        initialDataUpdatedAt: () => savedConversationIndex(source, options)?.savedAt,
-      };
-    }),
+    queries: sourceSpecs.map((spec, position) => ({
+      queryKey: spec.indexKey,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        getConversationIndex(signal, spec.source, spec.indexOptions),
+      enabled,
+      refetchInterval: liveIndexes[position] ? false : indexPollMs,
+      retry: false,
+      // The list opens with the rows this browser last saw for this machine and view.
+      initialData: () => savedConversationIndex(spec.source, spec.indexOptions)?.data,
+      initialDataUpdatedAt: () => savedConversationIndex(spec.source, spec.indexOptions)?.savedAt,
+    })),
     combine: queryOutcomes<ConversationIndex>,
   });
 
@@ -456,11 +435,17 @@ function useListState() {
           ?.map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
           .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
       );
-      const invalidations = [client.invalidateQueries({ queryKey: chatQueryKeys.allIndexes })];
-      if (ref.source !== undefined || !liveLocalActiveThreads) {
+      const refPosition = sourceList.indexOf(ref.source);
+      const invalidations: Promise<void>[] = [];
+      if (refPosition === -1 || !liveIndexes[refPosition]) {
+        invalidations.push(client.invalidateQueries({ queryKey: chatQueryKeys.allIndexes }));
+      }
+      if (refPosition === -1 || !liveActiveThreads[refPosition]) {
         invalidations.push(client.invalidateQueries({ queryKey: chatQueryKeys.allActiveThreads }));
       }
-      await Promise.all(invalidations);
+      if (invalidations.length > 0) {
+        await Promise.all(invalidations);
+      }
       return true;
     } catch (error) {
       setMutationError(`${failure} ${errorText(error)}`);

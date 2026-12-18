@@ -336,3 +336,237 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
 
   return active && connected;
 }
+
+export type RemoteGraphqlState = "supported" | "unsupported" | "checking";
+
+function cachedRemoteGraphqlState(source: string | undefined): RemoteGraphqlState {
+  if (source === undefined) return "supported";
+  if (isCachedRemoteGraphqlUnavailable(source)) return "unsupported";
+  const cached = isCachedNodeAtLeast(source, GRAPHQL_MIN_VERSION);
+  if (cached === true) return "supported";
+  if (cached === false) return "unsupported";
+  return "checking";
+}
+
+/**
+ * Resolve GraphQL support for a list of sources (local `undefined` is always `"supported"`).
+ * Returns a state per source plus a setter for marking a remote source unsupported on 404/502.
+ */
+export function useRemoteGraphqlStates(sources: readonly (string | undefined)[]): {
+  states: RemoteGraphqlState[];
+  markUnsupported: (source: string) => void;
+} {
+  const remoteKey = useMemo(() => {
+    const unique = Array.from(
+      new Set(sources.filter((source): source is string => source !== undefined)),
+    ).sort();
+    return JSON.stringify(unique);
+  }, [sources]);
+
+  const [overrides, setOverrides] = useState<Record<string, RemoteGraphqlState>>({});
+
+  useEffect(() => {
+    const remotes = JSON.parse(remoteKey) as string[];
+    const toCheck: string[] = [];
+    const immediate: Record<string, RemoteGraphqlState> = {};
+
+    for (const source of remotes) {
+      const cached = cachedRemoteGraphqlState(source);
+      if (cached === "unsupported") {
+        markRemoteGraphqlUnavailable(source);
+        immediate[source] = "unsupported";
+      } else if (cached === "supported") {
+        immediate[source] = "supported";
+      } else {
+        toCheck.push(source);
+      }
+    }
+
+    if (Object.keys(immediate).length > 0) {
+      setOverrides((current) => {
+        let changed = false;
+        for (const [k, v] of Object.entries(immediate)) {
+          if (current[k] !== v) {
+            changed = true;
+            break;
+          }
+        }
+        return changed ? { ...current, ...immediate } : current;
+      });
+    }
+
+    if (toCheck.length === 0) return;
+    let cancelled = false;
+    for (const source of toCheck) {
+      void nodeSupportsMinVersion(source, GRAPHQL_MIN_VERSION).then((supported) => {
+        if (cancelled) return;
+        const next: RemoteGraphqlState = supported ? "supported" : "unsupported";
+        if (!supported) markRemoteGraphqlUnavailable(source);
+        setOverrides((current) =>
+          current[source] === next ? current : { ...current, [source]: next },
+        );
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [remoteKey]);
+
+  const markUnsupported = useMemo(
+    () => (source: string) => {
+      markRemoteGraphqlUnavailable(source);
+      setOverrides((current) =>
+        current[source] === "unsupported" ? current : { ...current, [source]: "unsupported" },
+      );
+    },
+    [],
+  );
+
+  const states = sources.map((source) => {
+    if (source === undefined) return "supported";
+    const cached = cachedRemoteGraphqlState(source);
+    if (cached !== "checking") return cached;
+    return overrides[source] ?? "checking";
+  });
+
+  return { states, markUnsupported };
+}
+
+export interface LiveGraphqlEntry<TResult, TVariables, TData> {
+  enabled?: boolean;
+  source?: string;
+  variables?: TVariables;
+  queryKey: QueryKey;
+  transform: (data: TResult) => TData;
+}
+
+/**
+ * Subscribe multiple read-only instances of a GraphQL document (e.g. one per machine in
+ * `sourceList`) to live server-pushed updates over `/api/ws`. Returns a boolean array aligned
+ * with `entries` indicating whether each entry is currently receiving live updates.
+ */
+export function useLiveGraphqlMany<TResult, TVariables, TData>(
+  document: TypedDocumentString<TResult, TVariables>,
+  entries: readonly LiveGraphqlEntry<TResult, TVariables, TData>[],
+): boolean[] {
+  const cache = useQueryClient();
+  const connected = useLiveConnected();
+  const sources = entries.map((entry) => entry.source);
+  const { states, markUnsupported } = useRemoteGraphqlStates(sources);
+
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+
+  const canSocket = IS_PRIMARY_APP && typeof WebSocket !== "undefined";
+  const query = document.toString();
+  const resolved = entries.map((entry, index) => {
+    const active = (entry.enabled ?? true) && canSocket && states[index] === "supported";
+    if (!active) return null;
+    const body = JSON.stringify(
+      entry.variables === undefined ? { query } : { query, variables: entry.variables },
+    );
+    return {
+      index,
+      source: entry.source,
+      path: graphqlEndpoint(entry.source),
+      body,
+    };
+  });
+
+  const watchSignature = JSON.stringify(
+    resolved.map((item) => (item ? [item.index, item.path, item.body] : null)),
+  );
+
+  useEffect(() => {
+    const activeItems = (
+      JSON.parse(watchSignature) as Array<[number, string, string] | null>
+    ).filter((item): item is [number, string, string] => item !== null);
+    if (activeItems.length === 0) return;
+
+    const unsubs = activeItems.map(([index, path, body]) =>
+      liveHub.subscribe({ method: "POST", path, body }, (frame) => {
+        const entry = entriesRef.current[index];
+        if (!entry) return;
+        if (frame.status === 200 && frame.data && typeof frame.data === "object") {
+          const payload = frame.data as { data?: TResult | null; errors?: unknown[] };
+          if (
+            payload.data != null &&
+            (!Array.isArray(payload.errors) || payload.errors.length === 0)
+          ) {
+            cache.setQueryData(entry.queryKey, entry.transform(payload.data));
+          }
+          return;
+        }
+        if (
+          entry.source !== undefined &&
+          (frame.status === 404 ||
+            (frame.status === 502 &&
+              typeof (frame.data as { error?: unknown } | null)?.error === "string" &&
+              (frame.data as { error: string }).error.includes("/api/graphql")))
+        ) {
+          markUnsupported(entry.source);
+        }
+      }),
+    );
+
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [watchSignature, cache, markUnsupported]);
+
+  return resolved.map((item) => item !== null && connected);
+}
+
+export interface LiveEndpointEntry<TData> {
+  enabled?: boolean;
+  path: string;
+  queryKey: QueryKey;
+  transform: (data: unknown) => TData;
+}
+
+/**
+ * Subscribe multiple read-only GET endpoints to live server-pushed updates over `/api/ws`.
+ * Returns a boolean array aligned with `entries` indicating whether each entry is live.
+ */
+export function useLiveEndpoints<TData>(entries: readonly LiveEndpointEntry<TData>[]): boolean[] {
+  const cache = useQueryClient();
+  const connected = useLiveConnected();
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+
+  const canSocket = IS_PRIMARY_APP && typeof WebSocket !== "undefined";
+  const resolved = entries.map((entry, index) =>
+    (entry.enabled ?? true) && canSocket ? ([index, entry.path] as const) : null,
+  );
+  const watchSignature = JSON.stringify(resolved);
+
+  useEffect(() => {
+    const activeItems = (JSON.parse(watchSignature) as Array<[number, string] | null>).filter(
+      (item): item is [number, string] => item !== null,
+    );
+    if (activeItems.length === 0) return;
+
+    const unsubs = activeItems.map(([index, path]) =>
+      liveHub.subscribe({ method: "GET", path }, (frame) => {
+        const entry = entriesRef.current[index];
+        if (!entry) return;
+        if (frame.status === 200 && frame.data !== undefined) {
+          cache.setQueryData(entry.queryKey, entry.transform(frame.data));
+        }
+      }),
+    );
+
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [watchSignature, cache]);
+
+  return resolved.map((item) => item !== null && connected);
+}
+
+/**
+ * Subscribe a single read-only GET endpoint to live server-pushed updates over `/api/ws`.
+ */
+export function useLiveEndpoint<TData>(options: LiveEndpointEntry<TData>): boolean {
+  return useLiveEndpoints([options])[0] ?? false;
+}
