@@ -41,6 +41,24 @@ to write: `cat postmortem.md | adi-mono knowledge add global/runbooks -t "The Ma
 Search without `--base` covers every base you may read at once — one embedded query, put to all
 of them. Name `--base` (repeatable) to narrow it to one or a few.
 
+## Similarity, duplicates, and clusters
+
+Every embedded note can be compared against other notes directly from its stored vectors (no model
+load required), in the panel (`/knowledge` → **Similarity**, inside each note's **Similar notes**
+section, and live while drafting a note), over GraphQL (`similarKnowledgeNotes`,
+`similarKnowledgePairs`, `knowledgeSimilarityMap`), or from the CLI:
+
+```bash
+# Notes most similar to one note (across all readable bases, or narrowed with --base)
+adi-mono knowledge similar global/runbooks restarting-the-control-panel --limit 5
+
+# Scan pairwise similarity to spot overlapping or duplicate notes
+adi-mono knowledge pairs --min-score 0.70 --limit 20
+
+# Group embedded notes into semantic clusters (alias: map)
+adi-mono knowledge clusters --min-score 0.55 --json
+```
+
 ## Scopes <Flags>Enterprise interest</Flags>
 
 A base id is `<scope>/<name>`; a bare scope means that scope's `default` base. Notes are stored

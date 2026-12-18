@@ -138,7 +138,7 @@ pub(crate) const SYSTEM_TOOLS: &[SystemTool] = &[
     SystemTool {
         id: SYS_KNOWLEDGE,
         name: "adi-knowledge",
-        description: "Search and write knowledge bases — text notes ranked by meaning (search/add/list/get/edit/rm/bases). A base is `global/<name>`, `project:<id>/<name>`, or `agent:<name>/<base>`; `--as-agent <you>` applies your isolation.",
+        description: "Search, compare, and write knowledge bases — text notes ranked by meaning (search/similar/pairs/clusters/add/list/get/edit/rm/bases). A base is `global/<name>`, `project:<id>/<name>`, or `agent:<name>/<base>`; `--as-agent <you>` applies your isolation.",
         subcommand: "knowledge",
     },
     SystemTool {

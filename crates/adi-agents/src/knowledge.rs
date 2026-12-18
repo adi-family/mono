@@ -198,7 +198,9 @@ pub(crate) fn block(knowledge: &RunKnowledge) -> String {
     let _ = write!(
         out,
         "\n\nSearch before you set out on anything non-trivial here: the answer may already have \
-         been worked out by a run that is over. `adi-knowledge --help` has the rest."
+         been worked out by a run that is over. Use `adi-knowledge similar <BASE> <ID>` to find \
+         related notes, `adi-knowledge pairs` to spot near-duplicates, or `adi-knowledge clusters` \
+         to group notes by stored embeddings. `adi-knowledge --help` has the rest."
     );
     out
 }
