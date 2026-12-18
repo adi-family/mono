@@ -15,6 +15,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use adi_config::Config;
@@ -214,7 +215,8 @@ pub fn record(entry: &AccessEntry) {
     let _ = AccessLog::open().write(entry);
 }
 
-/// Returns `false` when `ADI_ACCESS_LOG` is explicitly set to `0`, `false`, or `off`.
+/// Returns `false` when `ADI_ACCESS_LOG` is explicitly set to `0`, `false`, or `off`, or when
+/// running inside a Cargo test harness binary (unless `ADI_ACCESS_LOG` is explicitly enabled).
 #[must_use]
 pub fn is_enabled() -> bool {
     match std::env::var(ENV_ENABLED) {
@@ -222,8 +224,40 @@ pub fn is_enabled() -> bool {
             val.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
         ),
-        Err(_) => true,
+        Err(_) => !running_in_test_harness(),
     }
+}
+
+/// Detect whether the current process is a Cargo unit/integration test harness so tests never
+/// pollute the machine's live `~/.adi/mono/access-log/` files.
+///
+/// Note that `#[cfg(test)]` is only set for `adi-events` itself and not when downstream crates
+/// (like `adi-hive` or `adi-app`) run `cargo test`, so we also recognize Cargo's test binary
+/// layout (`.../deps/<name>-<16hex>[.exe]`).
+fn running_in_test_harness() -> bool {
+    static IS_TEST_HARNESS: OnceLock<bool> = OnceLock::new();
+    if cfg!(test) {
+        return true;
+    }
+    *IS_TEST_HARNESS.get_or_init(|| std::env::current_exe().is_ok_and(|p| is_test_harness_exe(&p)))
+}
+
+fn is_test_harness_exe(path: &Path) -> bool {
+    let parent_is_deps = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("deps");
+    if !parent_is_deps {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some((prefix, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !prefix.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Redact sensitive query parameter values in an HTTP request target.
@@ -453,5 +487,28 @@ mod tests {
         assert!(parsed["_msg"].as_str().unwrap().contains("app.adi"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn suppresses_default_logging_inside_test_harnesses() {
+        assert!(
+            !is_enabled(),
+            "tests must not write to the machine access log by default"
+        );
+        assert!(is_test_harness_exe(Path::new(
+            "/Users/me/repo/target/debug/deps/adi_hive-a1b2c3d4e5f60718"
+        )));
+        assert!(is_test_harness_exe(Path::new(
+            "/Users/me/repo/target/release/deps/integration-0123456789abcdef.exe"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/Users/me/repo/target/release/adi-app"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/Applications/ADI.app/Contents/Resources/adi-hive"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/Users/me/repo/target/debug/deps/adi-app"
+        )));
     }
 }
