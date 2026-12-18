@@ -2,52 +2,58 @@
 // for it here — see ../README.md.
 
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 
 import { ChatMutationNotice } from "./components/ChatMutationNotice";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ShowcaseLayout } from "./components/ShowcaseLayout";
 import { Home } from "./pages/Home";
 import { AppChatProvider } from "./lib/app-chat-state";
+import { lazyWithRetry } from "./lib/lazy-retry";
 import { legacyChatDestination, legacyInterfaceDestination } from "./lib/primary-routes";
 
-const Components = lazy(() =>
+const Components = lazyWithRetry(() =>
   import("./pages/Components").then((module) => ({ default: module.Components })),
 );
-const Interface = lazy(() =>
+const Interface = lazyWithRetry(() =>
   import("./pages/Interface").then((module) => ({ default: module.Interface })),
 );
-const EmbedMessanger = lazy(() =>
+const EmbedMessanger = lazyWithRetry(() =>
   import("./pages/EmbedMessanger").then((module) => ({ default: module.EmbedMessanger })),
 );
-const AgentChat = lazy(() =>
+const AgentChat = lazyWithRetry(() =>
   import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })),
 );
 
-const Marketplace = lazy(() =>
+const Marketplace = lazyWithRetry(() =>
   import("./pages/Marketplace").then((module) => ({ default: module.Marketplace })),
 );
 
-const MarketplaceInstall = lazy(() =>
+const MarketplaceInstall = lazyWithRetry(() =>
   import("./pages/MarketplaceInstall").then((module) => ({ default: module.MarketplaceInstall })),
 );
 
-const MarketplacePackage = lazy(() =>
+const MarketplacePackage = lazyWithRetry(() =>
   import("./pages/MarketplacePackage").then((module) => ({ default: module.MarketplacePackage })),
 );
 
-const Tasks = lazy(() => import("./pages/Tasks").then((module) => ({ default: module.Tasks })));
+const Tasks = lazyWithRetry(() =>
+  import("./pages/Tasks").then((module) => ({ default: module.Tasks })),
+);
 
-const Knowledge = lazy(() =>
+const Knowledge = lazyWithRetry(() =>
   import("./pages/Knowledge").then((module) => ({ default: module.Knowledge })),
 );
 
-const Files = lazy(() => import("./pages/Files").then((module) => ({ default: module.Files })));
+const Files = lazyWithRetry(() =>
+  import("./pages/Files").then((module) => ({ default: module.Files })),
+);
 
-const Analytics = lazy(() =>
+const Analytics = lazyWithRetry(() =>
   import("./pages/Analytics").then((module) => ({ default: module.Analytics })),
 );
 
-const Settings = lazy(() =>
+const Settings = lazyWithRetry(() =>
   import("./pages/Settings").then((module) => ({ default: module.Settings })),
 );
 
@@ -81,45 +87,47 @@ function TrailingSlashGuard() {
 
 export default function App() {
   return (
-    <AppChatProvider>
-      <TrailingSlashGuard />
-      <Suspense
-        fallback={
-          <p role="status" className="text-muted-foreground p-5 text-sm">
-            Loading…
-          </p>
-        }
-      >
-        <Routes>
-          <Route path="/index.html" element={<Navigate to="/" replace />} />
-          <Route path="/chat/*" element={<LegacyChatRedirect />} />
-          <Route path="/interface" element={<InterfaceRedirect />} />
-          <Route path="/embed/messanger" element={<EmbedMessanger />} />
-          <Route path="/embed/messanger/full" element={<EmbedMessanger />} />
-          <Route path="/embed/messenger" element={<EmbedMessanger />} />
-          <Route path="/embed/messenger/full" element={<EmbedMessanger />} />
-          <Route path="/embed/chat" element={<EmbedMessanger />} />
-          <Route element={<ShowcaseLayout />}>
-            <Route path="/" element={<HomeEntry />} />
-            <Route path="/tasks" element={<Tasks />} />
-            <Route path="/tasks/:taskId" element={<Tasks />} />
-            <Route path="/knowledge" element={<Knowledge />} />
-            <Route path="/files" element={<Files />} />
-            <Route path="/files/*" element={<Files />} />
-            <Route path="/analytics" element={<Analytics />} />
-            <Route path="/marketplace" element={<Marketplace />} />
-            <Route path="/marketplace/install" element={<MarketplaceInstall />} />
-            <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />
-            <Route path="/settings" element={<Settings />} />
-            <Route path="/settings/:section" element={<Settings />} />
-            <Route path="/library" element={<Components />} />
-            <Route path="/library/agents/layout-reviewer" element={<AgentChat />} />
-            <Route path="/chats" element={<Interface />} />
-            <Route path="/chats/:runId" element={<Interface />} />
-          </Route>
-        </Routes>
-      </Suspense>
-      <ChatMutationNotice />
-    </AppChatProvider>
+    <ErrorBoundary>
+      <AppChatProvider>
+        <TrailingSlashGuard />
+        <Suspense
+          fallback={
+            <p role="status" className="text-muted-foreground p-5 text-sm">
+              Loading…
+            </p>
+          }
+        >
+          <Routes>
+            <Route path="/index.html" element={<Navigate to="/" replace />} />
+            <Route path="/chat/*" element={<LegacyChatRedirect />} />
+            <Route path="/interface" element={<InterfaceRedirect />} />
+            <Route path="/embed/messanger" element={<EmbedMessanger />} />
+            <Route path="/embed/messanger/full" element={<EmbedMessanger />} />
+            <Route path="/embed/messenger" element={<EmbedMessanger />} />
+            <Route path="/embed/messenger/full" element={<EmbedMessanger />} />
+            <Route path="/embed/chat" element={<EmbedMessanger />} />
+            <Route element={<ShowcaseLayout />}>
+              <Route path="/" element={<HomeEntry />} />
+              <Route path="/tasks" element={<Tasks />} />
+              <Route path="/tasks/:taskId" element={<Tasks />} />
+              <Route path="/knowledge" element={<Knowledge />} />
+              <Route path="/files" element={<Files />} />
+              <Route path="/files/*" element={<Files />} />
+              <Route path="/analytics" element={<Analytics />} />
+              <Route path="/marketplace" element={<Marketplace />} />
+              <Route path="/marketplace/install" element={<MarketplaceInstall />} />
+              <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />
+              <Route path="/settings" element={<Settings />} />
+              <Route path="/settings/:section" element={<Settings />} />
+              <Route path="/library" element={<Components />} />
+              <Route path="/library/agents/layout-reviewer" element={<AgentChat />} />
+              <Route path="/chats" element={<Interface />} />
+              <Route path="/chats/:runId" element={<Interface />} />
+            </Route>
+          </Routes>
+        </Suspense>
+        <ChatMutationNotice />
+      </AppChatProvider>
+    </ErrorBoundary>
   );
 }

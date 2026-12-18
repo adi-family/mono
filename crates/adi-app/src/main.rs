@@ -1818,6 +1818,16 @@ async fn serve_embedded(
     {
         return write_build_file(stream, rel, hit.encoding, hit.bytes).await;
     }
+    if is_static_asset_path(rel) {
+        return http::write_response(
+            stream,
+            404,
+            "Not Found",
+            "text/plain; charset=utf-8",
+            b"Not Found",
+        )
+        .await;
+    }
     if let Some(index) = WEBAPP.get_file("index.html") {
         let html = "text/html; charset=utf-8";
         return match shared_assets::SharedAssets::active(VERSION, host) {
@@ -1894,11 +1904,27 @@ async fn serve_from_disk(stream: &mut TcpStream, dir: &Path, rel: &str) -> anyho
     {
         return write_build_file(stream, rel, None, &bytes).await;
     }
+    if is_static_asset_path(rel) {
+        return http::write_response(
+            stream,
+            404,
+            "Not Found",
+            "text/plain; charset=utf-8",
+            b"Not Found",
+        )
+        .await;
+    }
     if let Ok(bytes) = tokio::fs::read(dir.join("index.html")).await {
         let html = "text/html; charset=utf-8";
         return http::write_response(stream, 200, "OK", html, &bytes).await;
     }
     http::write_html(stream, 200, &placeholder_html()).await
+}
+
+/// Missing files under `/assets/` are stale or unknown bundles/media, never SPA routes;
+/// returning 200 HTML for a missing `.js` chunk causes a MIME mismatch instead of a clean 404.
+fn is_static_asset_path(rel: &str) -> bool {
+    rel.starts_with("assets/")
 }
 
 async fn write_build_file(
@@ -2063,6 +2089,15 @@ mod tests {
         ] {
             assert!(primary_ui::relative_path(path).is_none());
         }
+    }
+
+    #[test]
+    fn missing_assets_are_not_spa_routes() {
+        assert!(is_static_asset_path("assets/Settings-stale.js"));
+        assert!(is_static_asset_path("assets/index-abc123.css"));
+        assert!(!is_static_asset_path("settings"));
+        assert!(!is_static_asset_path("settings/triggers"));
+        assert!(!is_static_asset_path("index.html"));
     }
 
     fn request(method: &str, path: &str, body: &str) -> http::Request {

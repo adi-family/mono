@@ -7,6 +7,7 @@ import { AppLayout, Button } from "@design-system/ui";
 import { chatRouteRunId, isChatRoute } from "../lib/app-chat-queries";
 import { useTheme } from "../lib/theme";
 import { ComponentSidebar } from "./ComponentSidebar";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { FilesSidebar } from "./FilesSidebar";
 import { ShowcaseNavigation } from "./ShowcaseNavigation";
 import { AppChatSidebar } from "./AppChatSidebar";
@@ -254,15 +255,17 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
       }}
     >
       {/* A page chunk that is still loading leaves the navigation and header in place. */}
-      <Suspense
-        fallback={
-          <p role="status" className="text-muted-foreground p-5 text-sm">
-            Loading…
-          </p>
-        }
-      >
-        <Outlet context={outletContext} />
-      </Suspense>
+      <ErrorBoundary resetKey={pathname}>
+        <Suspense
+          fallback={
+            <p role="status" className="text-muted-foreground p-5 text-sm">
+              Loading…
+            </p>
+          }
+        >
+          <Outlet context={outletContext} />
+        </Suspense>
+      </ErrorBoundary>
     </AppLayout>
   );
 });
