@@ -47,6 +47,8 @@ import {
 } from "./app-chat-queries";
 import {
   defaultSources,
+  filterPreferenceKey,
+  filterStorageCodec,
   groupPreferenceKey,
   groupStorageCodec,
   hasSource,
@@ -104,7 +106,11 @@ function useSelectionState() {
         : storedSources,
     [enabled, storedSources, routeSource],
   );
-  const [filter, setFilter] = useState<ChatFilter>("starred");
+  const [filter, setFilter] = useLocalStorageState<ChatFilter>(
+    filterPreferenceKey,
+    "starred",
+    filterStorageCodec,
+  );
   // Like the filter it starts off on every visit: hidden chats are looked up, not lived with.
   const [includeHidden, setIncludeHidden] = useState(false);
   const [group, setGroup] = useLocalStorageState<ChatGroup>(
@@ -333,7 +339,7 @@ function useSelectionState() {
     agentsBySource,
     agentResults,
     newChatAgents: agentsBySource.flat(),
-    agentsLoading: agentResults.some((result) => result.isPending),
+    agentsLoading: agentResults.some((result) => result.isPending) || userConfigQuery.isPending,
     activeAgentsPending: agentResults[activeSourceIndex]?.isPending === true,
     personalAgentOverrides: overrides,
     setAgentOverride: <K extends keyof Agent>(item: Agent, field: K, value: Agent[K] | undefined) =>

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Eye, EyeOff, Star } from "lucide-react";
 
 import { cn } from "@design-system/ui";
@@ -26,12 +27,19 @@ export interface ActiveThreadItem {
 
 export interface ActiveThreadRowProps {
   item: ActiveThreadItem;
-  onOpen: () => void;
-  onHide: () => void;
-  onContextMenu: (coords: { x: number; y: number; trigger: HTMLElement }) => void;
+  index: number;
+  onOpen: (index: number) => void;
+  onHide: (index: number) => void;
+  onContextMenu: (index: number, coords: { x: number; y: number; trigger: HTMLElement }) => void;
 }
 
-export function ActiveThreadRow({ item, onOpen, onHide, onContextMenu }: ActiveThreadRowProps) {
+export const ActiveThreadRow = memo(function ActiveThreadRow({
+  item,
+  index,
+  onOpen,
+  onHide,
+  onContextMenu,
+}: ActiveThreadRowProps) {
   const hideLabel = item.hidden ? "Unhide chat" : "Hide chat";
 
   return (
@@ -39,7 +47,7 @@ export function ActiveThreadRow({ item, onOpen, onHide, onContextMenu }: ActiveT
       <a
         onContextMenu={(event) => {
           event.preventDefault();
-          onContextMenu({
+          onContextMenu(index, {
             x: event.clientX,
             y: event.clientY,
             trigger: event.currentTarget,
@@ -49,7 +57,7 @@ export function ActiveThreadRow({ item, onOpen, onHide, onContextMenu }: ActiveT
           if (isContextMenuKey(event)) {
             event.preventDefault();
             const bounds = event.currentTarget.getBoundingClientRect();
-            onContextMenu({
+            onContextMenu(index, {
               x: bounds.left,
               y: bounds.bottom,
               trigger: event.currentTarget,
@@ -72,12 +80,12 @@ export function ActiveThreadRow({ item, onOpen, onHide, onContextMenu }: ActiveT
         onClick={(event) => {
           if (!isPlainPrimaryClick(event)) return;
           event.preventDefault();
-          onOpen();
+          onOpen(index);
         }}
         onAuxClick={(event) => {
           if (event.button !== 1) return;
           event.preventDefault();
-          onHide();
+          onHide(index);
         }}
       >
         <span className="flex min-w-0 items-center gap-2">
@@ -130,7 +138,7 @@ export function ActiveThreadRow({ item, onOpen, onHide, onContextMenu }: ActiveT
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          onHide();
+          onHide(index);
         }}
       >
         {item.hidden ? (
@@ -141,4 +149,4 @@ export function ActiveThreadRow({ item, onOpen, onHide, onContextMenu }: ActiveT
       </button>
     </li>
   );
-}
+});

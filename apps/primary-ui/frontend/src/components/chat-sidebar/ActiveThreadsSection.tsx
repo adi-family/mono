@@ -1,15 +1,12 @@
-import { useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState, type RefObject } from "react";
 
 import type { Conversation } from "../../lib/app-chat";
-import { useChatList } from "../../lib/app-chat-list";
-import { useChatSelection } from "../../lib/app-chat-selection";
-import { activeThreadConversations, conversationAge } from "../../lib/app-chat-sidebar";
-import { sameConversation } from "../../lib/app-chat-sources";
+import { conversationAge } from "../../lib/app-chat-sidebar";
 import { conversationHref } from "../../lib/app-chat-transcript";
-import type { ChatContextTarget } from "../ChatContextMenu";
+import { useStableList } from "../../lib/local-model-store";
 import type { ActiveThreadItem } from "./ActiveThreadRow";
 import { ActiveThreadsView } from "./ActiveThreadsView";
-import { conversationStatusDotClass } from "./sidebar-utils";
+import { conversationStatusDotClass, type SidebarSectionActions } from "./sidebar-utils";
 
 function activeThreadStatusLabel(conversation: Conversation): string | null {
   if (conversation.pendingQuestion) return "Waiting for answer";
@@ -19,40 +16,26 @@ function activeThreadStatusLabel(conversation: Conversation): string | null {
 }
 
 export interface ActiveThreadsSectionProps {
-  query: string;
+  activeThreads: Conversation[];
+  activeHref: string | null;
+  sourceCount: number;
   now: number;
-  onOpenContextMenu: (target: ChatContextTarget) => void;
-  onDismissMenus: () => void;
+  actionsRef: RefObject<SidebarSectionActions>;
 }
 
-export function ActiveThreadsSection({
-  query,
+export const ActiveThreadsSection = memo(function ActiveThreadsSection({
+  activeThreads,
+  activeHref,
+  sourceCount,
   now,
-  onOpenContextMenu,
-  onDismissMenus,
+  actionsRef,
 }: ActiveThreadsSectionProps) {
-  const { active, group, filter, agentsLoading, newChatAgents, sources, openConversation } =
-    useChatSelection();
-  const { activeThreads: loadedActiveThreads, hideChat } = useChatList();
   const [collapsed, setCollapsed] = useState(false);
 
-  const noStarredAgents =
-    group === "agent" &&
-    filter === "starred" &&
-    !agentsLoading &&
-    !newChatAgents.some((item) => item.starred);
+  const activeThreadsRef = useRef(activeThreads);
+  activeThreadsRef.current = activeThreads;
 
-  const activeThreads = useMemo(
-    () =>
-      group === "agent" && !noStarredAgents
-        ? activeThreadConversations(loadedActiveThreads, query, now)
-        : [],
-    [group, noStarredAgents, loadedActiveThreads, query, now],
-  );
-
-  const sourceCount = Number(sources.local) + sources.nodes.length;
-
-  const items = useMemo<ActiveThreadItem[]>(
+  const rawItems = useMemo<ActiveThreadItem[]>(
     () =>
       activeThreads.map((conversation) => {
         const href = conversationHref(conversation);
@@ -68,7 +51,7 @@ export function ActiveThreadsSection({
           age: conversationAge(conversation.lastActivity, now),
           lastActivityIso: lastActivityDate.toISOString(),
           lastActivityTitle: `Last activity: ${lastActivityDate.toLocaleString()}`,
-          isActive: sameConversation(conversation, active),
+          isActive: activeHref !== null && href === activeHref,
           starred: Boolean(conversation.starred),
           pendingQuestion: Boolean(conversation.pendingQuestion),
           hidden: Boolean(conversation.hidden),
@@ -77,29 +60,53 @@ export function ActiveThreadsSection({
           runId: conversation.runId,
         };
       }),
-    [activeThreads, active, sourceCount, now],
+    [activeThreads, activeHref, sourceCount, now],
+  );
+  const items = useStableList(rawItems, (item) => item.key);
+
+  const handleToggleCollapse = useCallback(() => {
+    setCollapsed((current) => !current);
+  }, []);
+
+  const handleOpen = useCallback(
+    (index: number) => {
+      const conversation = activeThreadsRef.current[index];
+      if (conversation) actionsRef.current.openConversation(conversation);
+    },
+    [actionsRef],
+  );
+
+  const handleHide = useCallback(
+    (index: number) => {
+      const conversation = activeThreadsRef.current[index];
+      if (!conversation) return;
+      actionsRef.current.setFilterMenuOpen(false);
+      actionsRef.current.setContextTarget(null);
+      actionsRef.current.setAgentContextTarget(null);
+      void actionsRef.current.hideChat(conversation);
+    },
+    [actionsRef],
+  );
+
+  const handleContextMenu = useCallback(
+    (index: number, coords: { x: number; y: number; trigger: HTMLElement }) => {
+      const conversation = activeThreadsRef.current[index];
+      if (!conversation) return;
+      actionsRef.current.setFilterMenuOpen(false);
+      actionsRef.current.setAgentContextTarget(null);
+      actionsRef.current.setContextTarget({ conversation, ...coords });
+    },
+    [actionsRef],
   );
 
   return (
     <ActiveThreadsView
       items={items}
       collapsed={collapsed}
-      onToggleCollapse={() => setCollapsed((current) => !current)}
-      onOpen={(index) => {
-        const conversation = activeThreads[index];
-        if (conversation) openConversation(conversation);
-      }}
-      onHide={(index) => {
-        const conversation = activeThreads[index];
-        if (!conversation) return;
-        onDismissMenus();
-        void hideChat(conversation);
-      }}
-      onContextMenu={(index, coords) => {
-        const conversation = activeThreads[index];
-        if (!conversation) return;
-        onOpenContextMenu({ conversation, ...coords });
-      }}
+      onToggleCollapse={handleToggleCollapse}
+      onOpen={handleOpen}
+      onHide={handleHide}
+      onContextMenu={handleContextMenu}
     />
   );
-}
+});

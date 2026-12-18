@@ -210,6 +210,12 @@ export function AppChatSidebar() {
 
   const hasQuery = Boolean(query.trim());
   const activeConversationHref = active ? conversationHref(active) : null;
+  const activeThreadHref =
+    active &&
+    activeConversationHref &&
+    activeThreads.some((conversation) => sameConversation(conversation, active))
+      ? activeConversationHref
+      : null;
 
   return (
     <aside data-slot="app-chat-sidebar" className="flex h-full min-h-0 min-w-0 flex-col">
@@ -306,14 +312,11 @@ export function AppChatSidebar() {
           })}
 
           <ActiveThreadsSection
-            query={query}
+            activeThreads={activeThreads}
+            activeHref={activeThreadHref}
+            sourceCount={sourceCount}
             now={now}
-            onOpenContextMenu={(target) => {
-              setFilterMenuOpen(false);
-              setAgentContextTarget(null);
-              setContextTarget(target);
-            }}
-            onDismissMenus={dismissMenus}
+            actionsRef={sectionActionsRef}
           />
 
           {!hasVisibleContent && (

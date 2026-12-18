@@ -15,6 +15,7 @@ export type ChatFilter = "all" | "starred" | "mine" | "me";
 export type ChatGroup = "agent" | "flat" | "machine" | "project";
 export const localSource = "";
 export const sourcesPreferenceKey = "adi-session-sources";
+export const filterPreferenceKey = "adi-session-filter";
 export const groupPreferenceKey = "adi-session-group";
 export const agentOrderPreferenceKey = "adi-agent-order";
 export const defaultSources: ChatSources = { local: true, nodes: [] };
@@ -37,6 +38,16 @@ export function normalizeSources(value: unknown): ChatSources {
 export const sourcesStorageCodec: LocalStorageCodec<ChatSources> = {
   ...jsonStorageCodec,
   parse: (stored) => normalizeSources(jsonStorageCodec.parse(stored)),
+};
+
+export const filterStorageCodec: LocalStorageCodec<ChatFilter> = {
+  ...jsonStorageCodec,
+  parse: (stored) => {
+    const value = jsonStorageCodec.parse(stored);
+    return value === "all" || value === "starred" || value === "mine" || value === "me"
+      ? value
+      : undefined;
+  },
 };
 
 export const groupStorageCodec: LocalStorageCodec<ChatGroup> = {

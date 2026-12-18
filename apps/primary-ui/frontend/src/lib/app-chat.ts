@@ -34,6 +34,7 @@ import {
   type Saved,
   type SavedFamily,
 } from "./saved-results";
+import { createLocalListStore } from "./local-model-store";
 
 export interface ConversationRef {
   agent: string;
@@ -557,6 +558,10 @@ const savedFleetKey = "adi.chat.fleet.v1";
 const savedVoiceKey = "adi.chat.voice.v1";
 const savedAgentLists: SavedFamily = { prefix: "adi.chat.agents.v1:", keep: 12 };
 const savedIndexes: SavedFamily = { prefix: "adi.chat.index.v1:", keep: 24 };
+const savedActiveThreadLists: SavedFamily = {
+  prefix: "adi.chat.active-threads.v1:",
+  keep: 12,
+};
 const savedThreads: SavedFamily = { prefix: "adi.chat.thread.v1:", keep: 8 };
 /** The list's first message is only ever shown as a preview; a stored copy needs no more of it. */
 const savedMessageLength = 600;
@@ -1012,6 +1017,84 @@ export function activeThreadsFromGraphql(
     };
   });
 }
+
+export const activeThreadsViewId = (
+  source: string | undefined,
+  options: Pick<ActiveThreadsOptions, "filter" | "hidden">,
+) =>
+  JSON.stringify([
+    source ?? "",
+    options.filter ?? "all",
+    ...(options.hidden === "include" ? ["hidden"] : []),
+  ]);
+
+function activeThreadRowFromSaved(value: unknown, source?: string): Conversation | null {
+  if (!isObject(value)) return null;
+  const agent = text(value.agent);
+  const runId = text(value.runId);
+  if (!agent || !runId) return null;
+  const message = text(value.message);
+  const title =
+    text(value.title).trim() ||
+    message.trim().replace(/\s+/g, " ").slice(0, 120) ||
+    "Untitled chat";
+  return {
+    ...(source ? { source } : {}),
+    agent,
+    runId,
+    title,
+    message,
+    running: value.running === true,
+    lastActivity: number(value.lastActivity),
+    answerable: value.answerable === true,
+    interactive: value.interactive === true,
+    ...(typeof value.launchedBy === "string" ? { launchedBy: value.launchedBy } : {}),
+    ...(value.pendingQuestion === true ? { pendingQuestion: true } : {}),
+    ...(value.awaiting === true ? { awaiting: true } : {}),
+    ...(value.hidden === true ? { hidden: true } : {}),
+    ...(value.starred === true ? { starred: true } : {}),
+    ...(value.agentStarred === true ? { agentStarred: true } : {}),
+    ...(typeof value.agentDisplayName === "string"
+      ? { agentDisplayName: value.agentDisplayName }
+      : {}),
+    ...(value.askingUser === null || typeof value.askingUser === "string"
+      ? { askingUser: value.askingUser }
+      : {}),
+    ...(typeof value.project === "string" && value.project ? { project: value.project } : {}),
+    ...(typeof value.projectName === "string" && value.projectName
+      ? { projectName: value.projectName }
+      : {}),
+    ...(typeof value.state === "string" ? { state: value.state } : {}),
+  };
+}
+
+/**
+ * Transport-agnostic local model store for active threads (fed by GraphQL, REST fallback,
+ * `/api/ws` live push, or local optimistic edits).
+ */
+export const activeThreadsStore = createLocalListStore<Conversation>({
+  family: savedActiveThreadLists,
+  getKey: (row) => JSON.stringify([row.source ?? "", row.agent, row.runId]),
+  parse: (payload, viewId) => {
+    let source: string | undefined;
+    try {
+      const parsed = JSON.parse(viewId) as unknown;
+      if (Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0]) {
+        source = parsed[0];
+      }
+    } catch {
+      // Ignore malformed viewId; source stays undefined (local).
+    }
+    return array(payload)
+      .map((item) => activeThreadRowFromSaved(item, source))
+      .filter((item): item is Conversation => item !== null);
+  },
+  serialize: (rows) =>
+    rows.map((row) => ({
+      ...row,
+      message: row.message.slice(0, savedMessageLength),
+    })),
+});
 
 export async function getActiveThreads(
   signal?: AbortSignal,

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { ChevronDown } from "lucide-react";
 
 import { cn } from "@design-system/ui";
@@ -13,7 +14,7 @@ export interface ActiveThreadsViewProps {
   onContextMenu: (index: number, coords: { x: number; y: number; trigger: HTMLElement }) => void;
 }
 
-export function ActiveThreadsView({
+export const ActiveThreadsView = memo(function ActiveThreadsView({
   items,
   collapsed,
   onToggleCollapse,
@@ -51,13 +52,14 @@ export function ActiveThreadsView({
             <ActiveThreadRow
               key={item.key}
               item={item}
-              onOpen={() => onOpen(index)}
-              onHide={() => onHide(index)}
-              onContextMenu={(coords) => onContextMenu(index, coords)}
+              index={index}
+              onOpen={onOpen}
+              onHide={onHide}
+              onContextMenu={onContextMenu}
             />
           ))}
         </ul>
       )}
     </section>
   );
-}
+});

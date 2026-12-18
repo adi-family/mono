@@ -12,6 +12,8 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ActiveThreadsDocument, ConversationsDocument } from "../graphql/generated/graphql";
 import {
   activeThreadsFromGraphql,
+  activeThreadsStore,
+  activeThreadsViewId,
   conversationIndexFromGraphql,
   getActiveThreads,
   getConversationIndex,
@@ -26,6 +28,7 @@ import {
 } from "./app-chat";
 import { ACTIVE_THREAD_RECENT_MS, matchesConversationFilter } from "./app-chat-sidebar";
 import { useLiveGraphql } from "./live-ws";
+import { persistedEndpointOptions, useStableList } from "./local-model-store";
 import { errorText } from "./app-chat-errors";
 import {
   buildSourceRows,
@@ -47,7 +50,7 @@ import {
   queryOutcomes,
 } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
-import { conversationKey, sourceKey } from "./app-chat-sources";
+import { conversationKey, sameConversation, sourceKey } from "./app-chat-sources";
 import { useChatThread } from "./app-chat-thread";
 import { reportEvent } from "./event-log";
 
@@ -172,30 +175,43 @@ function useListState() {
     }),
     [includeHidden, localServerFilter],
   );
+  const localActiveThreadsViewId = activeThreadsViewId(undefined, {
+    filter: localServerFilter,
+    ...(includeHidden ? { hidden: "include" as const } : {}),
+  });
   const liveLocalActiveThreads = useLiveGraphql({
     enabled: enabled && group === "agent" && sourceList.includes(undefined),
     source: undefined,
     document: ActiveThreadsDocument,
     variables: localActiveThreadsVars,
     queryKey: localActiveThreadsKey,
-    transform: (data) => activeThreadsFromGraphql(data, undefined),
+    transform: (data) =>
+      activeThreadsStore.replace(
+        localActiveThreadsViewId,
+        activeThreadsFromGraphql(data, undefined),
+      ),
   });
 
   const activeThreadsResults = useQueries({
     queries: sourceList.map((source) => {
       const serverFilter = filter === "starred" ? "all" : filter;
-      return {
+      const savedOptions = {
+        filter: serverFilter,
+        ...(includeHidden ? { hidden: "include" as const } : {}),
+      };
+      return persistedEndpointOptions({
         queryKey: chatQueryKeys.activeThreads(source, serverFilter, includeHidden),
-        queryFn: ({ signal }: { signal: AbortSignal }) =>
+        viewId: activeThreadsViewId(source, savedOptions),
+        store: activeThreadsStore,
+        fetchFn: ({ signal }) =>
           getActiveThreads(signal, source, {
             recentMs: ACTIVE_THREAD_RECENT_MS,
-            filter: serverFilter,
-            ...(includeHidden ? { hidden: "include" as const } : {}),
+            ...savedOptions,
           }),
         enabled: enabled && group === "agent",
         refetchInterval: source === undefined && liveLocalActiveThreads ? false : indexPollMs,
         retry: false,
-      };
+      });
     }),
     combine: queryOutcomes<Conversation[]>,
   });
@@ -290,35 +306,71 @@ function useListState() {
     .flatMap((state) => state.conversations)
     .sort((a, b) => b.lastActivity - a.lastActivity);
 
-  const activeThreads = sourceList
-    .flatMap((_, position) => {
-      const result = activeThreadsResults[position];
-      // Fall back to the source's loaded conversations if an older remote node does not support activeThreads.
-      if (!result?.data) {
-        return result?.error ? sourceStates[position].conversations : [];
-      }
-      const agents = agentsBySource[position] ?? [];
-      return result.data
-        .map((row): Conversation => {
-          const owner = agents.find((agent) => agent.name === row.agent);
-          return {
-            ...row,
-            ...overlays[conversationKey(row)],
-            ...(owner
-              ? {
-                  agentStarred: owner.starred,
-                  agentDisplayName: owner.displayName,
-                  project: row.project ?? owner.project,
-                }
-              : {}),
-          };
+  // Extract only the status flags from `snapshot` so streaming tokens / turns don't invalidate
+  // `activeThreads` when the active thread's status hasn't changed.
+  const snapshotRunning = snapshot?.running;
+  const snapshotPendingQuestion = snapshot ? Boolean(snapshot.pending_question) : undefined;
+  const snapshotAwaiting = snapshot ? snapshot.awaits.length > 0 : undefined;
+  const hasSnapshot = snapshot !== undefined;
+
+  const rawActiveThreads = useMemo(
+    () =>
+      sourceList
+        .flatMap((_, position) => {
+          const result = activeThreadsResults[position];
+          // Fall back to the source's loaded conversations if an older remote node does not support activeThreads.
+          if (!result?.data) {
+            return result?.error ? sourceStates[position].conversations : [];
+          }
+          const agents = agentsBySource[position] ?? [];
+          return result.data
+            .map((row): Conversation => {
+              const owner = agents.find((agent) => agent.name === row.agent);
+              const isLiveActive = hasSnapshot && sameConversation(row, active);
+              return {
+                ...row,
+                ...(isLiveActive
+                  ? {
+                      running: snapshotRunning ?? row.running,
+                      pendingQuestion: snapshotPendingQuestion ?? row.pendingQuestion,
+                      awaiting: snapshotAwaiting ?? row.awaiting,
+                    }
+                  : {}),
+                ...overlays[conversationKey(row)],
+                ...(owner
+                  ? {
+                      agentStarred: owner.starred,
+                      agentDisplayName: owner.displayName,
+                      project: row.project ?? owner.project,
+                    }
+                  : {}),
+              };
+            })
+            .filter((row) => {
+              const putAway =
+                !includeHidden &&
+                !row.pendingQuestion &&
+                overlays[conversationKey(row)]?.hidden === true;
+              return !putAway && matchesConversationFilter(row, filter, active);
+            });
         })
-        .filter((row) => {
-          const putAway = !includeHidden && overlays[conversationKey(row)]?.hidden === true;
-          return !putAway && matchesConversationFilter(row, filter, active);
-        });
-    })
-    .sort((a, b) => b.lastActivity - a.lastActivity);
+        .sort((a, b) => b.lastActivity - a.lastActivity),
+    [
+      sourceList,
+      activeThreadsResults,
+      sourceStates,
+      agentsBySource,
+      hasSnapshot,
+      snapshotRunning,
+      snapshotPendingQuestion,
+      snapshotAwaiting,
+      overlays,
+      includeHidden,
+      filter,
+      active,
+    ],
+  );
+  const activeThreads = useStableList(rawActiveThreads, conversationKey);
 
   // A machine's polls fail in the background, so a failure goes to the event log rather than
   // the page: once when it starts, and a note when the machine answers again. The signature is
@@ -395,15 +447,20 @@ function useListState() {
         { queryKey: chatQueryKeys.allIndexes },
         (index) => index && patchIndex(index, key, overlay),
       );
+      activeThreadsStore.patchAllViews(key, (row) => {
+        const next = { ...row, ...overlay };
+        return includeHidden || !next.hidden || next.pendingQuestion ? next : null;
+      });
       client.setQueriesData<Conversation[]>({ queryKey: chatQueryKeys.allActiveThreads }, (rows) =>
         rows
           ?.map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
           .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
       );
-      await Promise.all([
-        client.invalidateQueries({ queryKey: chatQueryKeys.allIndexes }),
-        client.invalidateQueries({ queryKey: chatQueryKeys.allActiveThreads }),
-      ]);
+      const invalidations = [client.invalidateQueries({ queryKey: chatQueryKeys.allIndexes })];
+      if (ref.source !== undefined || !liveLocalActiveThreads) {
+        invalidations.push(client.invalidateQueries({ queryKey: chatQueryKeys.allActiveThreads }));
+      }
+      await Promise.all(invalidations);
       return true;
     } catch (error) {
       setMutationError(`${failure} ${errorText(error)}`);
