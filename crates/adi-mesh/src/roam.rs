@@ -55,10 +55,10 @@ use std::time::Duration;
 
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
-use crate::gateway::Gateway;
+use crate::gateway::{Gateway, WakeDetector};
 use crate::ticket;
 
 /// How long the address has to stay put before it counts as the new one. Interfaces come up in
@@ -73,6 +73,11 @@ const RECYCLE_GRACE: Duration = Duration::from_secs(15);
 /// How often relay-only connections are retired with no move to prompt it, and how long one has
 /// to have been pooled to qualify. See the module docs for why this exists at all.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// How often to check for a wall-clock vs monotonic-clock jump indicating the machine just woke
+/// from sleep (so iroh refreshes its sockets and the pool drops stale pre-sleep connections even
+/// when the LAN IP did not change across sleep).
+const WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Publish this machine's ticket, and keep it — and the pool — current as the network changes,
 /// until `shutdown` flips or the endpoint closes.
@@ -94,6 +99,11 @@ pub async fn follow(
     publish(&published);
     let mut addrs = endpoint.watch_addr();
     let mut next = Recycle::periodic(Instant::now());
+    let wake = WakeDetector::new();
+    let mut wake_tick = tokio::time::interval(WAKE_CHECK_INTERVAL);
+    wake_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Consume the immediate first tick so the loop starts waiting one interval from now.
+    wake_tick.tick().await;
     // A second receiver for the `select!` to wait on, so the arms below can still read the first.
     let mut stopping = shutdown.clone();
     loop {
@@ -101,6 +111,18 @@ pub async fn follow(
             biased;
             // `.map`: the guard `wait_for` returns is not `Send`, and the arms below await.
             _ = async { stopping.wait_for(|stop| *stop).await.map(|_| ()) } => return,
+            _ = wake_tick.tick() => {
+                if let Some(jump) = wake.check() {
+                    let retired = gateway.retire_all();
+                    info!(
+                        retired,
+                        jump_secs = jump.as_secs(),
+                        "roam: system wake detected; retired pooled connections and refreshing network"
+                    );
+                    endpoint.network_change().await;
+                    next = Recycle::after_move(Instant::now());
+                }
+            }
             changed = addrs.updated() => {
                 if changed.is_err() {
                     debug!("roam: the endpoint is gone; nothing left to follow");

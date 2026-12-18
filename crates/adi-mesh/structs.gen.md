@@ -4,7 +4,7 @@
 
 > adi-family peer mesh over iroh: expose a machine's allow-listed local ports to authorized peers, and forward a local port to a peer's allowed port — peer-to-peer (QUIC + relay-assisted NAT traversal), no public IP required.
 
-33 structs · 10 enums · 1 type alias across 12 files.
+34 structs · 10 enums · 1 type alias across 12 files.
 
 ## Index
 
@@ -13,7 +13,7 @@
 - [`src/connections.rs`](#srcconnectionsrs) — `LeaseLength`, `Connection`, `SecretsSettings`, `Connections`
 - [`src/daemon.rs`](#srcdaemonrs) — `Daemon`
 - [`src/fleet.rs`](#srcfleetrs) — `Scope`, `Grant`, `Target`, `Role`, `NodeRecord`, `NameProblem`, `Pairing`, `NicknameChange`, `FleetRegistry`
-- [`src/gateway.rs`](#srcgatewayrs) — `Snapshot`, `Routes`, `Peer`, `Gateway`, `Admitted`, `Verified`, `IrohDialer`, `Pool`, `Slot`, `SlotState`
+- [`src/gateway.rs`](#srcgatewayrs) — `Snapshot`, `Routes`, `Peer`, `Gateway`, `Admitted`, `Verified`, `IrohDialer`, `WakeDetector`, `Pool`, `Slot`, `SlotState`
 - [`src/join.rs`](#srcjoinrs) — `Invite`, `InviteSpec`, `PendingInvite`, `ClaimError`, `InviteBook`, `JoinRequest`, `Accepted`, `JoinReply`, `Joined`
 - [`src/lease_seal.rs`](#srclease_sealrs) — `SessionKey`, `Sealed`
 - [`src/main.rs`](#srcmainrs) — `Cli`, `Command`
@@ -397,6 +397,17 @@ pub struct IrohDialer {
 }
 ```
 
+### struct `WakeDetector`
+
+Detects OS sleep/wake by comparing elapsed wall-clock time against elapsed monotonic time.
+
+```rust
+#[derive(Debug)]
+pub(crate) struct WakeDetector {
+    last: SyncMutex<(StdInstant, SystemTime)>,
+}
+```
+
 ### struct `Pool`
 
 One live connection per peer, a bi-stream per HTTP connection.
@@ -408,6 +419,7 @@ pub struct Pool<D: Dialer> {
     base: Duration,
     cap: Duration,
     peers: SyncMutex<HashMap<EndpointId, Arc<Slot<D::Conn>>>>,
+    wake: WakeDetector,
 }
 ```
 

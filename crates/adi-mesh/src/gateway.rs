@@ -68,7 +68,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Mutex as SyncMutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant, SystemTime};
 
 use adi_hive::config::Hive;
 use adi_hive::demand::{Demand, Wanted};
@@ -535,6 +535,11 @@ impl Gateway {
     /// [`Pool::retire_relayed`] on the calling side's pool, for the daemon's network-change follower (`roam.rs`) to drive.
     pub fn retire_relayed(&self, dialled_before: Instant) -> usize {
         self.pool.retire_relayed(dialled_before)
+    }
+
+    /// [`Pool::retire_all`] on the calling side's pool, for wake recovery (`roam.rs`) to drive.
+    pub fn retire_all(&self) -> usize {
+        self.pool.retire_all()
     }
 }
 
@@ -1130,62 +1135,109 @@ async fn handle_client(mut tcp: TcpStream, gateway: &Arc<Gateway>) -> anyhow::Re
         return Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?);
     };
 
-    let conn = match gateway.pool.get(key).await {
-        Ok(conn) => conn,
-        Err(e) => {
-            warn!(%host, %node, error = %e, "gateway: cannot reach the node");
-            let page = unreachable_page(&host, &node, &key.to_string(), &e.to_string());
-            return Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?);
-        }
-    };
-
-    let (mut send, mut recv) = match conn.open_bi().await {
-        Ok(streams) => streams,
-        Err(e) => {
-            // The pooled connection died between the liveness check and now; the next request
-            // re-dials it. Nothing to retry here — the browser will.
-            warn!(%host, %node, error = %e, "gateway: could not open a stream to the node");
-            let page = unreachable_page(&host, &node, &key.to_string(), &e.to_string());
-            return Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?);
-        }
-    };
-
     // Off the runtime: reading a held credential is a file read and a decrypt on the control
-    // panel's store, and this runs on the connection's own task.
+    // panel's store, and this runs on the connection's own task. Done before the dial/retry loop
+    // so a stale-connection retry does not re-read credentials.
     let head = {
         let gateway = Arc::clone(gateway);
         let node = node.clone();
         tokio::task::spawn_blocking(move || gateway.prefill_auth(&node, head)).await?
     };
 
-    protocol::write_http_request(&mut send, &service).await?;
-    let status = match protocol::read_http_status(&mut recv).await {
-        Ok(status) => status,
-        Err(e) => {
-            // The node hung up on the frame instead of answering it. The one way that happens
-            // to a well-formed request is a node too old for the name: a service of more than
-            // one label was not legal on the wire until this version, and such a peer closes
-            // the stream rather than replying. Without this the browser gets an empty response
-            // and nothing to act on.
-            warn!(%host, %node, %service, error = %e, "gateway: the node did not answer the frame");
-            let page = unanswered_page(&host, &node, &service, &e.to_string());
-            return Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?);
+    // At most one transparent retry when a *reused* pooled connection turns out to be half-open
+    // (e.g. after sleep, NAT rebinding, or a remote restart). Because the HTTP request itself is
+    // not written until after `HttpStatus::Ok`, retrying before that point is safe for every HTTP
+    // method, including non-idempotent POSTs.
+    for attempt in 0..2 {
+        let (conn, reused) = match gateway.pool.acquire(key).await {
+            Ok(acquired) => acquired,
+            Err(e) => {
+                warn!(%host, %node, error = %e, "gateway: cannot reach the node");
+                let page = unreachable_page(&host, &node, &key.to_string(), &e.to_string());
+                return Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?);
+            }
+        };
+        let can_retry = attempt == 0 && reused;
+
+        let (mut send, mut recv) = match conn.open_bi().await {
+            Ok(streams) => streams,
+            Err(e) => {
+                if can_retry {
+                    debug!(%host, %node, error = %e, "gateway: reused connection failed to open stream; re-dialling");
+                    gateway.pool.evict_if_same(key, &conn).await;
+                    continue;
+                }
+                warn!(%host, %node, error = %e, "gateway: could not open a stream to the node");
+                let page = unreachable_page(&host, &node, &key.to_string(), &e.to_string());
+                return Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?);
+            }
+        };
+
+        if let Err(e) = protocol::write_http_request(&mut send, &service).await {
+            if can_retry {
+                debug!(%host, %node, %service, error = %e, "gateway: reused connection failed writing request frame; re-dialling");
+                gateway.pool.evict_if_same(key, &conn).await;
+                continue;
+            }
+            return Err(e.into());
         }
-    };
-    match status {
-        HttpStatus::Ok => {
-            // The head verbatim otherwise, `Host` and target untouched — see the module docs.
-            send.write_all(&head).await?;
-            debug!(%host, %node, %service, "gateway: proxying");
-            tunnel::splice(tcp, send, recv).await;
-            Ok(())
-        }
-        refused => {
-            info!(%host, %node, %service, reason = refused.reason(), "gateway: node refused");
-            let page = refused_page(&host, &node, &key.to_string(), refused.reason());
-            Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?)
-        }
+
+        let status = if can_retry {
+            match tokio::time::timeout(REUSED_STATUS_TIMEOUT, protocol::read_http_status(&mut recv))
+                .await
+            {
+                Ok(Ok(status)) => status,
+                Ok(Err(e)) => {
+                    info!(
+                        %host, %node, %service, error = %e,
+                        "gateway: stale pooled connection dropped before reply; evicting and re-dialling"
+                    );
+                    gateway.pool.evict_if_same(key, &conn).await;
+                    continue;
+                }
+                Err(_) => {
+                    info!(
+                        %host, %node, %service,
+                        timeout_ms = REUSED_STATUS_TIMEOUT.as_millis(),
+                        "gateway: stale pooled connection timed out before reply; evicting and re-dialling"
+                    );
+                    gateway.pool.evict_if_same(key, &conn).await;
+                    continue;
+                }
+            }
+        } else {
+            match protocol::read_http_status(&mut recv).await {
+                Ok(status) => status,
+                Err(e) => {
+                    // The node hung up on the frame instead of answering it. The one way that
+                    // happens to a well-formed request is a node too old for the name: a service
+                    // of more than one label was not legal on the wire until this version, and
+                    // such a peer closes the stream rather than replying. Without this the browser
+                    // gets an empty response and nothing to act on.
+                    warn!(%host, %node, %service, error = %e, "gateway: the node did not answer the frame");
+                    let page = unanswered_page(&host, &node, &service, &e.to_string());
+                    return Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?);
+                }
+            }
+        };
+
+        return match status {
+            HttpStatus::Ok => {
+                // The head verbatim otherwise, `Host` and target untouched — see the module docs.
+                send.write_all(&head).await?;
+                debug!(%host, %node, %service, "gateway: proxying");
+                tunnel::splice(tcp, send, recv).await;
+                Ok(())
+            }
+            refused => {
+                info!(%host, %node, %service, reason = refused.reason(), "gateway: node refused");
+                let page = refused_page(&host, &node, &key.to_string(), refused.reason());
+                Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?)
+            }
+        };
     }
+
+    unreachable!("attempt loop either returns or retries once on a fresh connection")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1268,6 +1320,59 @@ fn relay_only(paths_are_direct: impl IntoIterator<Item = bool>) -> bool {
     any
 }
 
+/// How long to wait for the remote node's control-frame reply on a **reused** pooled connection
+/// before treating it as half-open, evicting it, and re-dialling once.
+const REUSED_STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Wall-clock vs monotonic-clock jump threshold that signals the machine slept.
+/// On macOS (`CLOCK_UPTIME_RAW`) and Linux (`CLOCK_MONOTONIC`), monotonic time pauses during
+/// system sleep while `SystemTime` keeps advancing.
+pub(crate) const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
+
+/// Detects OS sleep/wake by comparing elapsed wall-clock time against elapsed monotonic time.
+#[derive(Debug)]
+pub(crate) struct WakeDetector {
+    last: SyncMutex<(StdInstant, SystemTime)>,
+}
+
+impl WakeDetector {
+    pub(crate) fn new() -> Self {
+        Self {
+            last: SyncMutex::new((StdInstant::now(), SystemTime::now())),
+        }
+    }
+
+    /// Update the reference clocks and return the excess wall-clock jump if it looks like a wake.
+    pub(crate) fn check(&self) -> Option<Duration> {
+        let now_mono = StdInstant::now();
+        let now_wall = SystemTime::now();
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let (prev_mono, prev_wall) = *last;
+        *last = (now_mono, now_wall);
+        wake_jump(
+            prev_mono,
+            prev_wall,
+            now_mono,
+            now_wall,
+            WAKE_JUMP_THRESHOLD,
+        )
+    }
+}
+
+/// Pure clock-jump calculation for [`WakeDetector`].
+pub(crate) fn wake_jump(
+    prev_mono: StdInstant,
+    prev_wall: SystemTime,
+    now_mono: StdInstant,
+    now_wall: SystemTime,
+    threshold: Duration,
+) -> Option<Duration> {
+    let mono_elapsed = now_mono.saturating_duration_since(prev_mono);
+    let wall_elapsed = now_wall.duration_since(prev_wall).ok()?;
+    let jump = wall_elapsed.saturating_sub(mono_elapsed);
+    (jump >= threshold).then_some(jump)
+}
+
 /// Base delay after a peer's first failed dial.
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
 
@@ -1286,6 +1391,7 @@ pub struct Pool<D: Dialer> {
     base: Duration,
     cap: Duration,
     peers: SyncMutex<HashMap<EndpointId, Arc<Slot<D::Conn>>>>,
+    wake: WakeDetector,
 }
 
 /// One peer's slot. The lock is `tokio`'s because it is held across the dial.
@@ -1333,6 +1439,7 @@ impl<D: Dialer> Pool<D> {
             base,
             cap,
             peers: SyncMutex::new(HashMap::new()),
+            wake: WakeDetector::new(),
         }
     }
 
@@ -1342,6 +1449,29 @@ impl<D: Dialer> Pool<D> {
     /// The dial's own error, or a refusal while this peer is in backoff — a caller that gets one
     /// should render an error page, not retry in a loop.
     pub async fn get(&self, peer: EndpointId) -> anyhow::Result<Arc<D::Conn>> {
+        self.acquire(peer).await.map(|(conn, _)| conn)
+    }
+
+    /// Like [`Pool::get`], and also reports whether the connection was **reused** from the pool
+    /// (`true`) or freshly dialled (`false`).
+    ///
+    /// Checks for a system-wake clock jump first so the very first post-wake request retires stale
+    /// pre-sleep connections immediately rather than waiting for a QUIC loss timeout.
+    ///
+    /// # Errors
+    /// Same as [`Pool::get`].
+    pub async fn acquire(&self, peer: EndpointId) -> anyhow::Result<(Arc<D::Conn>, bool)> {
+        if let Some(jump) = self.wake.check() {
+            let retired = self.retire_all();
+            if retired > 0 {
+                info!(
+                    retired,
+                    jump_secs = jump.as_secs(),
+                    "pool: system wake detected; retired pre-sleep connections"
+                );
+            }
+        }
+
         let slot = {
             let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(peers.entry(peer).or_default())
@@ -1351,7 +1481,7 @@ impl<D: Dialer> Pool<D> {
 
         if let Some(conn) = &state.conn {
             if self.dialer.is_usable(conn) {
-                return Ok(Arc::clone(conn));
+                return Ok((Arc::clone(conn), true));
             }
             debug!(%peer, "pool: pooled connection is closed; re-dialling");
             state.conn = None;
@@ -1373,7 +1503,7 @@ impl<D: Dialer> Pool<D> {
                 state.dialled_at = Instant::now();
                 state.failures = 0;
                 state.retry_after = None;
-                Ok(conn)
+                Ok((conn, false))
             }
             Err(e) => {
                 state.failures = state.failures.saturating_add(1);
@@ -1382,6 +1512,52 @@ impl<D: Dialer> Pool<D> {
                 Err(e.context(format!("dialling {peer} (next attempt in {delay:.1?})")))
             }
         }
+    }
+
+    /// Evict `peer`'s pooled connection only if it is still the exact `stale` instance.
+    ///
+    /// Using pointer identity prevents a race where N concurrent callers fail on the same dead
+    /// connection: the first evicts it and dials fresh, and the remaining N-1 see the fresh
+    /// connection and leave it alone. Backoff state is untouched because a stale connection is not
+    /// a failed dial.
+    pub async fn evict_if_same(&self, peer: EndpointId, stale: &Arc<D::Conn>) -> bool {
+        let slot = {
+            let peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+            peers.get(&peer).cloned()
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let mut state = slot.state.lock().await;
+        if state.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, stale)) {
+            state.conn = None;
+            return true;
+        }
+        false
+    }
+
+    /// Retire every pooled connection regardless of path (e.g. after system sleep/wake), and clear
+    /// backoff so peers that failed while going to sleep can be dialled immediately.
+    ///
+    /// Like [`Pool::retire_relayed`], connections are dropped from the pool rather than forcibly
+    /// closed, and slots whose lock is currently held (actively dialling) are skipped.
+    pub fn retire_all(&self) -> usize {
+        let slots: Vec<_> = {
+            let peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+            peers.values().cloned().collect()
+        };
+        let mut retired = 0;
+        for slot in slots {
+            let Ok(mut state) = slot.state.try_lock() else {
+                continue;
+            };
+            if state.conn.take().is_some() {
+                retired += 1;
+            }
+            state.failures = 0;
+            state.retry_after = None;
+        }
+        retired
     }
 
     /// Drop every pooled connection that is relay-only and was dialled before `dialled_before`,
@@ -3085,6 +3261,115 @@ mod tests {
         assert!(
             !relay_only([]),
             "no open path is a closing connection, not a relayed one"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_distinguishes_fresh_from_reused_and_evict_if_same_is_pointer_exact() {
+        let pool = Pool::new(CountingDialer::default());
+        let peer = some_key();
+
+        let (first, reused) = pool.acquire(peer).await.expect("dialled");
+        assert!(!reused, "first call dials fresh");
+
+        let (again, reused) = pool.acquire(peer).await.expect("reused");
+        assert!(reused, "second call reuses pooled connection");
+        assert!(Arc::ptr_eq(&first, &again));
+
+        assert!(
+            pool.evict_if_same(peer, &first).await,
+            "evicts the matching stale connection"
+        );
+        let (second, reused) = pool.acquire(peer).await.expect("re-dialled");
+        assert!(!reused, "after eviction, next call dials fresh");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(pool.dialer.count(), 2);
+
+        assert!(
+            !pool.evict_if_same(peer, &first).await,
+            "stale pointer from a concurrent caller must not evict the fresh replacement"
+        );
+        let (still_second, reused) = pool.acquire(peer).await.expect("still reused");
+        assert!(reused);
+        assert!(Arc::ptr_eq(&second, &still_second));
+        assert_eq!(pool.dialer.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn retire_all_drops_every_connection_and_clears_backoff() {
+        let pool = Pool::new(CountingDialer::default());
+        let direct = some_key();
+        let relayed = some_key();
+        let first_direct = pool.get(direct).await.expect("dialled");
+        let first_relayed = pool.get(relayed).await.expect("dialled");
+        first_relayed.relayed.store(true, Ordering::SeqCst);
+
+        assert_eq!(pool.retire_all(), 2);
+        let (second_direct, reused) = pool.acquire(direct).await.expect("re-dialled");
+        assert!(!reused);
+        assert!(!Arc::ptr_eq(&first_direct, &second_direct));
+
+        // Backoff is also cleared so a peer that failed while entering sleep can re-dial on wake.
+        let failing = Pool::with_backoff(
+            CountingDialer {
+                fail: true,
+                ..CountingDialer::default()
+            },
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        let peer = some_key();
+        assert!(failing.get(peer).await.is_err());
+        assert_eq!(failing.dialer.count(), 1);
+        assert_eq!(failing.retire_all(), 0);
+        assert!(failing.get(peer).await.is_err());
+        assert_eq!(
+            failing.dialer.count(),
+            2,
+            "cleared backoff lets the post-wake request try immediately"
+        );
+    }
+
+    #[test]
+    fn wake_jump_detects_sleep_and_ignores_normal_time_or_backward_clock() {
+        let t0_mono = StdInstant::now();
+        let t0_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let threshold = Duration::from_secs(10);
+
+        // Normal awake passage: both clocks advance 30s -> no jump.
+        assert_eq!(
+            wake_jump(
+                t0_mono,
+                t0_wall,
+                t0_mono + Duration::from_secs(30),
+                t0_wall + Duration::from_secs(30),
+                threshold,
+            ),
+            None
+        );
+
+        // Sleep for 6 minutes: monotonic advances 1s, wall advances 361s -> 360s jump.
+        assert_eq!(
+            wake_jump(
+                t0_mono,
+                t0_wall,
+                t0_mono + Duration::from_secs(1),
+                t0_wall + Duration::from_secs(361),
+                threshold,
+            ),
+            Some(Duration::from_secs(360))
+        );
+
+        // Backward NTP adjustment -> no jump.
+        assert_eq!(
+            wake_jump(
+                t0_mono,
+                t0_wall,
+                t0_mono + Duration::from_secs(5),
+                t0_wall - Duration::from_secs(60),
+                threshold,
+            ),
+            None
         );
     }
 
