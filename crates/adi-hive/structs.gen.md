@@ -4,7 +4,7 @@
 
 > adi-family reverse proxy: routes inbound HTTP by Host header to a local upstream (nginx-style), run in the foreground under a supervisor
 
-31 structs · 9 enums across 7 files.
+33 structs · 9 enums across 7 files.
 
 ## Index
 
@@ -14,7 +14,7 @@
 - [`src/runner.rs`](#srcrunnerrs) — `Running`, `Supervisor`, `Awake`, `Drained`, `Ended`, `Woke`
 - [`src/shared.rs`](#srcsharedrs) — `Entry`, `Wake`, `Mine`, `Reader`, `Pending`
 - [`src/status.rs`](#srcstatusrs) — `Status`
-- [`src/tls.rs`](#srctlsrs) — `CaMeta`, `LeafMeta`, `Tls`
+- [`src/tls.rs`](#srctlsrs) — `CaMeta`, `LeafMeta`, `Tls`, `CachedLeaf`, `DynamicCertResolver`
 
 ---
 
@@ -588,6 +588,29 @@ pub struct Tls {
     pub config: Arc<ServerConfig>,
     pub ca_path: PathBuf,
     pub ca_is_new: bool,
+}
+```
+
+### struct `CachedLeaf`
+
+```rust
+struct CachedLeaf {
+    key: Arc<CertifiedKey>,
+    issued_unix: i64,
+}
+```
+
+### struct `DynamicCertResolver`
+
+On-demand SNI certificate resolver for the front door.
+
+```rust
+struct DynamicCertResolver {
+    ca: CertifiedIssuer<'static, KeyPair>,
+    fallback: Arc<CertifiedKey>,
+    leaf_key: KeyPair,
+    signing_key: Arc<dyn SigningKey>,
+    cache: RwLock<HashMap<String, CachedLeaf>>,
 }
 ```
 

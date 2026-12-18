@@ -1794,4 +1794,82 @@ mod tests {
         assert!(page.contains("Bad Gateway"));
         assert!(!page.contains("http://"), "no external refs");
     }
+
+    #[tokio::test]
+    async fn serve_tls_mints_on_demand_for_any_adi_depth_and_refuses_outside_names() {
+        use rustls::pki_types::pem::PemObject as _;
+        use rustls::pki_types::{CertificateDer, ServerName};
+        use tokio_rustls::TlsConnector;
+
+        let dir = std::env::temp_dir().join(format!(
+            "adi-hive-tls-sni-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Start with only `app.adi` configured and no mesh nodes listed at all.
+        let ready = crate::tls::prepare(&dir, &["app.adi".into()], None).expect("initial tls");
+        let acceptor = TlsAcceptor::from(ready.config);
+        let (_route_tx, route_rx) = watch::channel(Arc::new(Router::new(&[], None)));
+        let demand = Arc::new(Demand::new(None, None));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_tls(listener, acceptor, route_rx, demand));
+
+        let mut roots = rustls::RootCertStore::empty();
+        let ca_pem = std::fs::read(&ready.ca_path).expect("read ca");
+        for cert in CertificateDer::pem_slice_iter(&ca_pem) {
+            roots.add(cert.expect("parse ca")).expect("add ca");
+        }
+        let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+
+        let handshake = |host: &'static str| {
+            let connector = connector.clone();
+            async move {
+                let tcp = TcpStream::connect(addr).await.expect("connect");
+                let name = ServerName::try_from(host).expect("server name");
+                connector.connect(name, tcp).await
+            }
+        };
+
+        for host in [
+            "app.adi",
+            "grafana.adi",
+            "admin.nosh.adi",
+            "hetzner-nosh.n.adi",
+            "app.hetzner-nosh.n.adi",
+            "app.nosh.hetzner-nosh.n.adi",
+            "deep.sub.service.hetzner-nosh.n.adi",
+            "localhost",
+            "127.0.0.53",
+        ] {
+            assert!(
+                handshake(host).await.is_ok(),
+                "{host} should verify against the local CA via on-demand SNI or base fallback"
+            );
+        }
+
+        // Repeat a host to exercise the in-memory cache hit path.
+        assert!(handshake("app.nosh.hetzner-nosh.n.adi").await.is_ok());
+
+        assert!(
+            handshake("example.com").await.is_err(),
+            "outside domain must never be minted or accepted"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

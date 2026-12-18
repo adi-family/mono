@@ -56,8 +56,9 @@
 //! the re-trust instruction logged at `warn`. Bump that constant with any future change to
 //! `ca_params`, and the same migration happens by itself.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Context as _;
 use rcgen::{
@@ -67,9 +68,11 @@ use rcgen::{
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::{CertifiedKey, SigningKey};
 use serde::{Deserialize, Serialize};
 use time::{Duration as TimeDuration, OffsetDateTime};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// How long a freshly minted leaf is valid. Kept close to the public-CA maximum (397 days) and
 /// well inside Apple's 825-day ceiling — a longer-lived leaf is rejected outright by the platform
@@ -173,12 +176,18 @@ pub fn prepare(dir: &Path, hosts: &[String], mesh: Option<&[String]>) -> anyhow:
     let (chain, key) = load_or_create_leaf(dir, &wanted, &ca, ca_is_new)?;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let fallback_signing_key = provider
+        .key_provider
+        .load_private_key(key)
+        .context("loading the leaf private key")?;
+    let fallback = Arc::new(CertifiedKey::new(chain, fallback_signing_key));
+    let resolver = DynamicCertResolver::new(ca, fallback, &provider)?;
+
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("selecting TLS protocol versions")?
         .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .context("installing the leaf certificate")?;
+        .with_cert_resolver(Arc::new(resolver));
     // The proxy speaks HTTP/1.1 only — it parses a request head and splices bytes. Advertising just
     // h1 keeps a browser from negotiating h2 over ALPN and framing everything in a way the proxy
     // would forward as garbage.
@@ -191,10 +200,146 @@ pub fn prepare(dir: &Path, hosts: &[String], mesh: Option<&[String]>) -> anyhow:
     })
 }
 
+/// Cap on the in-memory on-demand leaf cache so a burst of random `.adi` SNIs on loopback cannot
+/// grow memory without bound. When full, the cache is cleared and hot hosts repopulate on their
+/// next handshake (~0.2 ms each).
+const MAX_CACHED_LEAVES: usize = 512;
+
+struct CachedLeaf {
+    key: Arc<CertifiedKey>,
+    issued_unix: i64,
+}
+
+/// On-demand SNI certificate resolver for the front door.
+///
+/// Static SAN lists cannot cover arbitrary-depth remote names like `<sub.service>.<node>.n.adi`
+/// (RFC 6125 limits wildcards to a single leftmost label) and go stale whenever a new local `.adi`
+/// service or paired node appears. Because the local CA's X.509 name constraint (`adi`) already
+/// permits every `.adi` name at any depth, minting an exact-host leaf per SNI on first handshake
+/// covers all local and mesh hosts immediately without touching the trusted CA.
+struct DynamicCertResolver {
+    ca: CertifiedIssuer<'static, KeyPair>,
+    fallback: Arc<CertifiedKey>,
+    /// Shared ephemeral leaf keypair used for on-demand certs (in-memory only).
+    leaf_key: KeyPair,
+    signing_key: Arc<dyn SigningKey>,
+    cache: RwLock<HashMap<String, CachedLeaf>>,
+}
+
+impl std::fmt::Debug for DynamicCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cached = self.cache.read().map(|c| c.len()).unwrap_or(0);
+        f.debug_struct("DynamicCertResolver")
+            .field("cached_leaves", &cached)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DynamicCertResolver {
+    fn new(
+        ca: CertifiedIssuer<'static, KeyPair>,
+        fallback: Arc<CertifiedKey>,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> anyhow::Result<Self> {
+        let leaf_key = KeyPair::generate().context("generating dynamic leaf key")?;
+        let key_der = PrivateKeyDer::try_from(leaf_key.serialize_der())
+            .map_err(|e| anyhow::anyhow!("encoding dynamic leaf key: {e}"))?;
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key_der)
+            .context("loading dynamic leaf signing key")?;
+        Ok(Self {
+            ca,
+            fallback,
+            leaf_key,
+            signing_key,
+            cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn mint(&self, host: &str, now: OffsetDateTime) -> anyhow::Result<Arc<CertifiedKey>> {
+        let params = leaf_params(vec![host.to_string()], now)?;
+        let cert = params
+            .signed_by(&self.leaf_key, &self.ca)
+            .context("signing dynamic leaf certificate")?;
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        Ok(Arc::new(CertifiedKey::new(
+            vec![cert_der],
+            Arc::clone(&self.signing_key),
+        )))
+    }
+}
+
+impl ResolvesServerCert for DynamicCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let Some(raw_sni) = client_hello.server_name() else {
+            return Some(Arc::clone(&self.fallback));
+        };
+        let host = raw_sni.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !is_mintable_sni(&host) {
+            return Some(Arc::clone(&self.fallback));
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let now_unix = now.unix_timestamp();
+
+        if let Ok(cache) = self.cache.read()
+            && let Some(entry) = cache.get(&host)
+            && (now_unix - entry.issued_unix) / 86_400 < LEAF_DAYS - RENEW_WITHIN_DAYS
+        {
+            return Some(Arc::clone(&entry.key));
+        }
+
+        match self.mint(&host, now) {
+            Ok(cert_key) => {
+                debug!(%host, "minted on-demand front-door certificate");
+                if let Ok(mut cache) = self.cache.write() {
+                    if cache.len() >= MAX_CACHED_LEAVES {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        host,
+                        CachedLeaf {
+                            key: Arc::clone(&cert_key),
+                            issued_unix: now_unix,
+                        },
+                    );
+                }
+                Some(cert_key)
+            }
+            Err(e) => {
+                warn!(%host, error = %e, "could not mint on-demand certificate; falling back");
+                Some(Arc::clone(&self.fallback))
+            }
+        }
+    }
+}
+
+/// Whether `host` (already lowercased, without a trailing dot) is a valid DNS hostname inside the
+/// local CA's permitted subtrees (`*.adi` at any depth, or `localhost`).
+fn is_mintable_sni(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host != "localhost" && !host.ends_with(".adi") {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 /// Every SAN the leaf should carry: the configured hosts plus [`BASE_SANS`], plus the mesh names
 /// from [`mesh_sans`] when a gateway is configured. Deduped and sorted so the comparison against
-/// `cert.json` is order-insensitive.
-fn san_list(hosts: &[String], mesh: Option<&[String]>) -> Vec<String> {
+/// `cert.json` (and the reload loop's change check) is order-insensitive.
+#[must_use]
+pub fn san_list(hosts: &[String], mesh: Option<&[String]>) -> Vec<String> {
     let mut all: Vec<String> = BASE_SANS
         .iter()
         .map(|s| (*s).to_string())
@@ -346,6 +491,27 @@ fn ca_params() -> anyhow::Result<CertificateParams> {
     Ok(params)
 }
 
+/// Build leaf certificate parameters shared by both the on-disk fallback leaf and on-demand SNI
+/// leaves.
+fn leaf_params(sans: Vec<String>, now: OffsetDateTime) -> anyhow::Result<CertificateParams> {
+    let mut params = CertificateParams::new(sans).context("building leaf parameters")?;
+    params.distinguished_name = {
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(DnType::CommonName, "adi front door");
+        dn
+    };
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    // Emit Authority Key Identifier so OpenSSL / Node.js can pick the signing CA key when an
+    // older `adi local CA` with the same DN still sits in a system or cached trust store.
+    params.use_authority_key_identifier_extension = true;
+    // Backdate slightly: a client whose clock trails ours shouldn't see a not-yet-valid cert.
+    params.not_before = now - TimeDuration::hours(1);
+    params.not_after = now + TimeDuration::days(LEAF_DAYS);
+    Ok(params)
+}
+
 /// Read the leaf if it still covers `wanted` and isn't near expiry; otherwise mint a new one.
 fn load_or_create_leaf(
     dir: &Path,
@@ -360,23 +526,8 @@ fn load_or_create_leaf(
     if let Some(reason) = reissue_reason(&cert_path, &key_path, &meta_path, wanted, ca_is_new) {
         info!(hosts = ?wanted, %reason, "issuing a front-door certificate");
         let key = KeyPair::generate().context("generating the leaf key")?;
-        let mut params =
-            CertificateParams::new(wanted.to_vec()).context("building leaf parameters")?;
-        params.distinguished_name = {
-            let mut dn = rcgen::DistinguishedName::new();
-            dn.push(DnType::CommonName, "adi front door");
-            dn
-        };
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        // Emit Authority Key Identifier so OpenSSL / Node.js can pick the signing CA key when an
-        // older `adi local CA` with the same DN still sits in a system or cached trust store.
-        params.use_authority_key_identifier_extension = true;
         let now = OffsetDateTime::now_utc();
-        // Backdate slightly: a client whose clock trails ours shouldn't see a not-yet-valid cert.
-        params.not_before = now - TimeDuration::hours(1);
-        params.not_after = now + TimeDuration::days(LEAF_DAYS);
+        let params = leaf_params(wanted.to_vec(), now)?;
         let cert = params
             .signed_by(&key, ca)
             .context("signing the leaf certificate")?;
@@ -933,5 +1084,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_mintable_sni_allows_any_adi_depth_and_rejects_outside_or_malformed() {
+        for ok in [
+            "app.adi",
+            "grafana.adi",
+            "admin.nosh.adi",
+            "hetzner-nosh.n.adi",
+            "app.hetzner-nosh.n.adi",
+            "app.nosh.hetzner-nosh.n.adi",
+            "a.b.c.d.e.adi",
+            "localhost",
+        ] {
+            assert!(is_mintable_sni(ok), "{ok} should be mintable");
+        }
+
+        for bad in [
+            "",
+            "adi",
+            ".adi",
+            "*.adi",
+            "*.n.adi",
+            "a..adi",
+            "-bad.adi",
+            "bad-.adi",
+            "example.com",
+            "adi.example.com",
+            "127.0.0.53",
+            "has space.adi",
+        ] {
+            assert!(!is_mintable_sni(bad), "{bad} must not be mintable");
+        }
     }
 }

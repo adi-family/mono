@@ -179,7 +179,9 @@ async fn main() -> anyhow::Result<()> {
                     }
                     // Hot-swap the routing table when the host→upstream set changed, so a service
                     // added with a domain starts routing on the next connection — no restart, so
-                    // `app.adi` and every other proxied host stay up.
+                    // `app.adi` and every other proxied host stay up. TLS certificates are minted
+                    // on demand per SNI by `tls::prepare`'s resolver, so new hosts get valid HTTPS
+                    // immediately without reloading the TLS listener.
                     if table != *current {
                         info!(routes = table.len(), "routes changed; hot-swapping the proxy table");
                         let status = status::Status::new(bound.clone(), table.len());
@@ -300,13 +302,10 @@ async fn bind_tls(
         return None;
     }
     let hosts: Vec<String> = resolved.routes.iter().map(|r| r.host.clone()).collect();
-    // The mesh SANs are minted once, at start: a node paired later is covered from the next start,
-    // which is also when its petname reaches `proxy.mesh_nodes`.
-    let mesh = if resolved.mesh_gateway.is_some() {
-        Some(resolved.mesh_nodes.as_slice())
-    } else {
-        None
-    };
+    let mesh = resolved
+        .mesh_gateway
+        .is_some()
+        .then_some(resolved.mesh_nodes.as_slice());
     let ready = match tls::prepare(&path.with_file_name("tls"), &hosts, mesh) {
         Ok(ready) => ready,
         Err(e) => {
