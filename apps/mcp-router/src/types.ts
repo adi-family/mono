@@ -3,6 +3,10 @@ export interface Env {
   ROUTER_URL?: string;
   SHARD_COUNT?: string;
   OPENAI_APPS_CHALLENGE?: string;
+  DEMO_REVIEW_USER?: string;
+  DEMO_REVIEW_PASS?: string;
+  DEMO_REVIEW_NODE_ID?: string;
+  DEMO_REVIEW_GRANT_ID?: string;
   NODE_SHARD: DurableObjectNamespace;
   MCP_STATE: D1Database;
 }

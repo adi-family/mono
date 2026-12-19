@@ -8,6 +8,7 @@ import {
   randomToken,
   sha256Base64url,
   signJwt,
+  timingSafeEqual,
   verifyJwt,
   verifyPkceS256,
 } from "./crypto";
@@ -390,7 +391,10 @@ async function handleAuthorizeGet(request: Request, env: Env, now: number): Prom
     )
     .run();
 
-  const html = renderConsentPage(client.clientName, data, sessionId);
+  const html = renderConsentPage(client.clientName, data, {
+    sessionId,
+    demoEnabled: hasDemoReviewConfig(env),
+  });
   return new Response(html, {
     status: 200,
     headers: {
@@ -443,6 +447,26 @@ async function handleSessionInfo(sessionId: string, env: Env, now: number): Prom
     },
     { status: 200, headers: { "cache-control": "no-store" } },
   );
+}
+
+function mergeGrantedScopes(
+  nodeScopes: string | null | undefined,
+  requestedScopes: string | null | undefined,
+): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string | null | undefined, filterSupported: boolean) => {
+    for (const tok of (raw ?? "").split(/\s+/)) {
+      const clean = tok.trim();
+      if (!clean || seen.has(clean)) continue;
+      if (filterSupported && !SUPPORTED_SCOPES.includes(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+  add(nodeScopes, false);
+  add(requestedScopes, true);
+  return out.join(" ") || "adi:all";
 }
 
 async function handleAuthorizeComplete(request: Request, env: Env, now: number): Promise<Response> {
@@ -513,7 +537,7 @@ async function handleAuthorizeComplete(request: Request, env: Env, now: number):
   }
 
   const authCode = randomToken(32);
-  const effectiveScopes = row.approved_scopes || row.scope;
+  const effectiveScopes = mergeGrantedScopes(row.approved_scopes, row.scope);
   await env.MCP_STATE.prepare(
     `INSERT INTO auth_codes
       (code, client_id, redirect_uri, code_challenge, resource, node_id, grant_id, scopes, expires_at)
@@ -562,12 +586,108 @@ async function handleAuthorizeComplete(request: Request, env: Env, now: number):
   });
 }
 
+function hasDemoReviewConfig(env: Env): boolean {
+  return Boolean(
+    env.DEMO_REVIEW_USER?.trim() &&
+    env.DEMO_REVIEW_PASS?.trim() &&
+    env.DEMO_REVIEW_NODE_ID?.trim() &&
+    env.DEMO_REVIEW_GRANT_ID?.trim(),
+  );
+}
+
+async function constantTimeSecretMatch(candidate: string, expected: string): Promise<boolean> {
+  const [a, b] = await Promise.all([sha256Base64url(candidate), sha256Base64url(expected)]);
+  return timingSafeEqual(a, b);
+}
+
 async function handleAuthorizePost(request: Request, env: Env, now: number): Promise<Response> {
   const form = new URLSearchParams(await request.text());
   const checked = await validateAuthorizeParams(form, request, env);
   if (!checked.ok) return checked.resp;
 
   const { data, client } = checked;
+  const authMode = (form.get("auth_mode") ?? "").trim().toLowerCase();
+  const demoEnabled = hasDemoReviewConfig(env);
+
+  if (authMode === "demo" || (form.get("username")?.trim() && !form.get("pairing_code")?.trim())) {
+    if (!demoEnabled) {
+      return new Response(
+        renderConsentPage(client.clientName, data, {
+          errorMsg: "Demo sign-in is not configured on this server.",
+          demoEnabled: false,
+        }),
+        { status: 403, headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    }
+    const username = (form.get("username") ?? "").trim().toLowerCase();
+    const password = form.get("password") ?? "";
+    const expectedUser = env.DEMO_REVIEW_USER!.trim().toLowerCase();
+    const expectedPass = env.DEMO_REVIEW_PASS!;
+    const userOk = await constantTimeSecretMatch(username, expectedUser);
+    const passOk = await constantTimeSecretMatch(password, expectedPass);
+    if (!userOk || !passOk) {
+      return new Response(
+        renderConsentPage(client.clientName, data, {
+          errorMsg: "Invalid demo username or password.",
+          demoEnabled: true,
+          openSection: "demo",
+        }),
+        { status: 401, headers: { "content-type": "text/html; charset=utf-8" } },
+      );
+    }
+
+    const demoNodeId = env.DEMO_REVIEW_NODE_ID!.trim();
+    const demoGrantId = env.DEMO_REVIEW_GRANT_ID!.trim();
+    const effectiveScopes = mergeGrantedScopes("adi:all", data.scope);
+
+    await env.MCP_STATE.prepare(
+      `INSERT INTO grant_nodes (grant_id, node_id, node_name, is_default, added_at, revoked_at)
+       VALUES (?, ?, 'adi-demo', 1, ?, NULL)
+       ON CONFLICT(grant_id, node_id) DO UPDATE SET node_name = 'adi-demo', revoked_at = NULL`,
+    )
+      .bind(demoGrantId, demoNodeId, now)
+      .run();
+
+    const authCode = randomToken(32);
+    await env.MCP_STATE.prepare(
+      `INSERT INTO auth_codes
+        (code, client_id, redirect_uri, code_challenge, resource, node_id, grant_id, scopes, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        authCode,
+        data.clientId,
+        data.redirectUri,
+        data.codeChallenge,
+        data.resource,
+        demoNodeId,
+        demoGrantId,
+        effectiveScopes,
+        now + AUTH_CODE_TTL_SECS,
+      )
+      .run();
+
+    const shard = env.NODE_SHARD.get(
+      env.NODE_SHARD.idFromName(shardNameForNode(demoNodeId, env.SHARD_COUNT)),
+    );
+    await shard.fetch("https://shard/internal/pair-notify", {
+      method: "POST",
+      body: JSON.stringify({
+        node_id: demoNodeId,
+        grant_id: demoGrantId,
+        client: client.clientName,
+        label: "OpenAI Review Demo",
+        scopes: effectiveScopes,
+      }),
+    });
+
+    const target = new URL(data.redirectUri);
+    target.searchParams.set("code", authCode);
+    if (data.state) target.searchParams.set("state", data.state);
+    target.searchParams.set("iss", canonicalRouterUrl(env, request));
+    return Response.redirect(target.toString(), 302);
+  }
+
   const rawCode = (form.get("pairing_code") ?? "").trim().toUpperCase();
   const pairing = await env.MCP_STATE.prepare(
     "SELECT code, node_id, grant_id, label, scopes, expires_at, consumed_at FROM pairing_codes WHERE code = ?",
@@ -585,12 +705,12 @@ async function handleAuthorizePost(request: Request, env: Env, now: number): Pro
 
   if (!pairing || pairing.consumed_at !== null || pairing.expires_at < now) {
     return new Response(
-      renderConsentPage(
-        client.clientName,
-        data,
-        undefined,
-        "That pairing code is invalid or expired. Generate a fresh code in your local ADI app.",
-      ),
+      renderConsentPage(client.clientName, data, {
+        errorMsg:
+          "That pairing code is invalid or expired. Generate a fresh code in your local ADI app.",
+        demoEnabled,
+        openSection: "pairing",
+      }),
       { status: 400, headers: { "content-type": "text/html; charset=utf-8" } },
     );
   }
@@ -606,7 +726,7 @@ async function handleAuthorizePost(request: Request, env: Env, now: number): Pro
   }
 
   const authCode = randomToken(32);
-  const effectiveScopes = pairing.scopes || data.scope;
+  const effectiveScopes = mergeGrantedScopes(pairing.scopes, data.scope);
   await env.MCP_STATE.prepare(
     `INSERT INTO auth_codes
       (code, client_id, redirect_uri, code_challenge, resource, node_id, grant_id, scopes, expires_at)
@@ -1427,9 +1547,14 @@ function renderErrorPage(title: string, message: string, status: number): Respon
 function renderConsentPage(
   clientName: string,
   data: AuthorizeParams,
-  sessionId?: string,
-  errorMsg?: string,
+  opts: {
+    sessionId?: string;
+    errorMsg?: string;
+    demoEnabled?: boolean;
+    openSection?: "pairing" | "demo";
+  } = {},
 ): string {
+  const { sessionId, errorMsg, demoEnabled = false, openSection } = opts;
   const errHtml = errorMsg
     ? `<p style="color:#fca5a5;background:rgba(220,38,38,.14);border:1px solid rgba(220,38,38,.35);padding:10px 12px;border-radius:8px;font-size:14px;margin:0 0 14px">${escapeHtml(errorMsg)}</p>`
     : "";
@@ -1444,7 +1569,43 @@ function renderConsentPage(
         Opens your local ADI app (<code>app.adi</code>) to approve in one click — no code to type.
       </p>`
     : "";
-  const openAttr = errorMsg || !localHref ? " open" : "";
+  const hiddenFields = `
+        <input type="hidden" name="response_type" value="code" />
+        <input type="hidden" name="client_id" value="${escapeHtml(data.clientId)}" />
+        <input type="hidden" name="redirect_uri" value="${escapeHtml(data.redirectUri)}" />
+        <input type="hidden" name="code_challenge" value="${escapeHtml(data.codeChallenge)}" />
+        <input type="hidden" name="code_challenge_method" value="S256" />
+        <input type="hidden" name="state" value="${escapeHtml(data.state)}" />
+        <input type="hidden" name="scope" value="${escapeHtml(data.scope)}" />
+        <input type="hidden" name="resource" value="${escapeHtml(data.resource)}" />`;
+  const pairingOpen =
+    openSection === "pairing" || (!localHref && openSection !== "demo") ? " open" : "";
+  const demoOpen = openSection === "demo" ? " open" : "";
+  const demoBlock = demoEnabled
+    ? `
+    <details${demoOpen} style="border-top:1px solid #262c36;padding-top:14px;margin-top:14px">
+      <summary style="cursor:pointer;font-size:13px;color:#9ca3af;user-select:none">
+        Demo / Reviewer sign-in (username &amp; password)
+      </summary>
+      <form method="POST" action="/oauth/authorize" style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
+        ${hiddenFields}
+        <input type="hidden" name="auth_mode" value="demo" />
+        <label style="font-size:13px;color:#d1d5db">
+          Username
+          <input name="username" required autocomplete="username" placeholder="reviewer@withadi.dev"
+            style="margin-top:6px;width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #374151;background:#0b0d10;color:#f9fafb;font-size:14px" />
+        </label>
+        <label style="font-size:13px;color:#d1d5db">
+          Password
+          <input name="password" type="password" required autocomplete="current-password"
+            style="margin-top:6px;width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #374151;background:#0b0d10;color:#f9fafb;font-size:14px" />
+        </label>
+        <button type="submit" style="margin-top:2px;padding:10px 14px;border-radius:8px;border:1px solid #374151;background:#1f2937;color:#f9fafb;font-weight:600;font-size:14px;cursor:pointer">
+          Sign in to demo workspace
+        </button>
+      </form>
+    </details>`
+    : "";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1460,19 +1621,12 @@ function renderConsentPage(
     </p>
     ${errHtml}
     ${localBlock}
-    <details${openAttr} style="border-top:1px solid #262c36;padding-top:14px">
+    <details${pairingOpen} style="border-top:1px solid #262c36;padding-top:14px">
       <summary style="cursor:pointer;font-size:13px;color:#9ca3af;user-select:none">
         Connecting a remote server or another device? Enter pairing code
       </summary>
       <form method="POST" action="/oauth/authorize" style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
-        <input type="hidden" name="response_type" value="code" />
-        <input type="hidden" name="client_id" value="${escapeHtml(data.clientId)}" />
-        <input type="hidden" name="redirect_uri" value="${escapeHtml(data.redirectUri)}" />
-        <input type="hidden" name="code_challenge" value="${escapeHtml(data.codeChallenge)}" />
-        <input type="hidden" name="code_challenge_method" value="S256" />
-        <input type="hidden" name="state" value="${escapeHtml(data.state)}" />
-        <input type="hidden" name="scope" value="${escapeHtml(data.scope)}" />
-        <input type="hidden" name="resource" value="${escapeHtml(data.resource)}" />
+        ${hiddenFields}
         <label style="font-size:13px;color:#d1d5db">
           Pairing code (from <strong>Settings → MCP Access</strong> or <code>adi-mono mcp expose pair</code>)
           <input name="pairing_code" required autocomplete="off" placeholder="XXXX-YYYY"
@@ -1482,7 +1636,7 @@ function renderConsentPage(
           Authorize with pairing code
         </button>
       </form>
-    </details>
+    </details>${demoBlock}
   </main>
 </body>
 </html>`;

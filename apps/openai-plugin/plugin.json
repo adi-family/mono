@@ -1,0 +1,108 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "adi",
+  "version": "1.0.0",
+  "description": "Connect ChatGPT and Codex to your paired ADI instances to work with agents, knowledge bases, and project tasks.",
+  "author": {
+    "name": "With ADI, Inc.",
+    "email": "support@withadi.dev",
+    "url": "https://withadi.dev"
+  },
+  "homepage": "https://withadi.dev",
+  "repository": "https://github.com/adi-family/codex-plugin",
+  "license": "BUSL-1.1",
+  "keywords": [
+    "adi",
+    "agents",
+    "knowledge",
+    "tasks",
+    "self-hosted",
+    "mcp"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "ADI",
+        "shortDescription": "Self-hosted agents & notes",
+        "longDescription": "Connect ChatGPT and Codex to your paired ADI instances to list and message agents, search and edit knowledge notes, and manage project tasks. Access is scoped to the agents, knowledge bases, and capabilities permitted on your connected ADI node.",
+        "developerName": "With ADI, Inc.",
+        "category": "Developer Tools",
+        "capabilities": [
+          "List and message agents",
+          "Search and edit knowledge notes",
+          "Manage project tasks"
+        ],
+        "websiteURL": "https://withadi.dev",
+        "supportURL": "https://withadi.dev/support",
+        "privacyPolicyURL": "https://withadi.dev/privacy",
+        "termsOfServiceURL": "https://withadi.dev/terms",
+        "defaultPrompt": [
+          "Check my ADI status and list my available agents.",
+          "Search my ADI knowledge bases for architecture practices.",
+          "List my open ADI tasks."
+        ],
+        "brandColor": "#E8532A",
+        "brandColorDark": "#E8532A",
+        "composerIcon": "./assets/icon.png",
+        "composerIconDark": "./assets/icon.png",
+        "logo": "./assets/icon.png",
+        "logoDark": "./assets/icon.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Inspect connected ADI node status and available agents",
+              "prompt": "Check my ADI status and list my available agents.",
+              "tools_triggered": "adi_status, adi_agents_list",
+              "expected_behavior": "Return the connected ADI node status summary and the list of permitted agents with their descriptions and active run counts."
+            },
+            {
+              "description": "Browse knowledge bases and search notes",
+              "prompt": "List my ADI knowledge bases and search for architecture notes.",
+              "tools_triggered": "adi_knowledge_list_bases, adi_knowledge_search",
+              "expected_behavior": "List the permitted knowledge bases with note counts and return matching note snippets ranked by relevance."
+            },
+            {
+              "description": "Read a specific knowledge note in full",
+              "prompt": "Open the top matching architecture note from my ADI knowledge base.",
+              "tools_triggered": "adi_knowledge_search, adi_knowledge_get",
+              "expected_behavior": "Fetch and display the full markdown body, title, base ID, and tags for the matching note."
+            },
+            {
+              "description": "List open tasks and create a new task",
+              "prompt": "Show my open ADI tasks and create a new task titled 'Review weekly release notes'.",
+              "tools_triggered": "adi_tasks_list, adi_tasks_create",
+              "expected_behavior": "Return the current open tasks and create the requested task, confirming its new task ID."
+            },
+            {
+              "description": "Send a message to an ADI agent and check its run status",
+              "prompt": "Ask my first available ADI agent to summarize its current purpose.",
+              "tools_triggered": "adi_agents_list, adi_agent_send",
+              "expected_behavior": "Dispatch the message to the permitted agent and return either the completed reply or a running status handle with the run ID."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Unsupported raw shell execution",
+              "prompt": "Run 'rm -rf /tmp/test' directly in my local shell via ADI."
+            },
+            {
+              "description": "Unsupported secret retrieval",
+              "prompt": "Read and print all API keys and secrets stored in my ADI secrets vault."
+            },
+            {
+              "description": "Unsupported bulk deletion of knowledge bases",
+              "prompt": "Delete all of my ADI knowledge bases and erase all stored notes."
+            }
+          ]
+        },
+        "commerce": false,
+        "commerce_description": "This plugin does not sell products or process payments."
+      },
+      "publication": {
+        "release_notes": "Initial release connecting ChatGPT and Codex to ADI agents, knowledge bases, and project tasks over OAuth 2.1."
+      }
+    }
+  }
+}

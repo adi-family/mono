@@ -1,0 +1,22 @@
+{
+  "name": "adi",
+  "version": "1.0.0",
+  "description": "Connect Claude to your self-hosted ADI agents, semantic knowledge bases, and project tasks over OAuth 2.1 while keeping your data on your own machines.",
+  "author": {
+    "name": "With ADI, Inc.",
+    "email": "support@withadi.dev",
+    "url": "https://withadi.dev"
+  },
+  "homepage": "https://withadi.dev",
+  "privacyPolicyUrl": "https://withadi.dev/privacy",
+  "repository": "https://github.com/adi-family/claude-plugin",
+  "license": "BUSL-1.1",
+  "keywords": [
+    "adi",
+    "agents",
+    "knowledge",
+    "tasks",
+    "self-hosted",
+    "mcp"
+  ]
+}

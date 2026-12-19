@@ -165,7 +165,9 @@ describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
       refresh_token: string;
       scope: string;
     };
-    expect(tokens.scope).toBe("knowledge:read tasks:read");
+    expect(tokens.scope).toContain("knowledge:read");
+    expect(tokens.scope).toContain("tasks:read");
+    expect(tokens.scope).toContain("adi:all");
 
     // 5. Authenticated /mcp call against offline node returns clean 503 JSON-RPC error
     const mcpRes = await handleRequest(
@@ -769,6 +771,123 @@ describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
     expect(tokRes.status).toBe(200);
     const tokJson = (await tokRes.json()) as { access_token: string; scope: string };
     expect(tokJson.access_token).toBeTruthy();
-    expect(tokJson.scope).toBe("knowledge:read agents:chat");
+    expect(tokJson.scope).toContain("knowledge:read");
+    expect(tokJson.scope).toContain("agents:chat");
+    expect(tokJson.scope).toContain("adi:all");
+  });
+
+  it("authenticates OpenAI reviewers via DEMO_REVIEW_* username and password secrets", async () => {
+    const now = 1_800_003_000;
+    const demoEnv: Env = {
+      ...testEnv,
+      DEMO_REVIEW_USER: "reviewer@withadi.dev",
+      DEMO_REVIEW_PASS: "demo-pass-12345",
+      DEMO_REVIEW_NODE_ID: "node-aws-demo",
+      DEMO_REVIEW_GRANT_ID: "grant-aws-demo",
+    };
+
+    const dcr = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: "ChatGPT Review",
+            redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+          }),
+        }),
+        demoEnv,
+        now,
+      )
+    ).json()) as { client_id: string };
+
+    const verifier = "r".repeat(64);
+    const challenge = await sha256Base64url(verifier);
+
+    // 1. GET renders demo login form only when configured
+    const authUrl = new URL("https://mcp.withadi.dev/oauth/authorize");
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", dcr.client_id);
+    authUrl.searchParams.set(
+      "redirect_uri",
+      "https://chatgpt.com/connector_platform_oauth_redirect",
+    );
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("state", "st-demo-1");
+    authUrl.searchParams.set("resource", "https://mcp.withadi.dev/mcp");
+
+    const getRes = await handleRequest(new Request(authUrl.toString()), demoEnv, now);
+    expect(getRes.status).toBe(200);
+    expect(await getRes.text()).toContain("Demo / Reviewer sign-in");
+
+    // 2. Wrong password returns 401
+    const badRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          response_type: "code",
+          client_id: dcr.client_id,
+          redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          state: "st-demo-1",
+          resource: "https://mcp.withadi.dev/mcp",
+          auth_mode: "demo",
+          username: "reviewer@withadi.dev",
+          password: "wrong-password",
+        }).toString(),
+      }),
+      demoEnv,
+      now + 1,
+    );
+    expect(badRes.status).toBe(401);
+
+    // 3. Correct credentials redirect with OAuth code and mint valid JWT
+    const okRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          response_type: "code",
+          client_id: dcr.client_id,
+          redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          state: "st-demo-1",
+          resource: "https://mcp.withadi.dev/mcp",
+          auth_mode: "demo",
+          username: "REVIEWER@withadi.dev",
+          password: "demo-pass-12345",
+        }).toString(),
+      }),
+      demoEnv,
+      now + 2,
+    );
+    expect(okRes.status).toBe(302);
+    const code = new URL(okRes.headers.get("location")!).searchParams.get("code")!;
+    expect(code).toBeTruthy();
+
+    const tokRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+          client_id: dcr.client_id,
+          resource: "https://mcp.withadi.dev/mcp",
+        }).toString(),
+      }),
+      demoEnv,
+      now + 3,
+    );
+    expect(tokRes.status).toBe(200);
+    const tokJson = (await tokRes.json()) as { access_token: string; scope: string };
+    expect(tokJson.access_token).toBeTruthy();
+    expect(tokJson.scope).toBe("adi:all");
   });
 });

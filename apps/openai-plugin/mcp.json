@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "adi": {
+      "type": "streamable-http",
+      "url": "https://mcp.withadi.dev/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {
+              "mode": "cimd"
+            },
+            "authorizationServerBase": "https://mcp.withadi.dev",
+            "authorizationUrl": "https://mcp.withadi.dev/oauth/authorize",
+            "tokenUrl": "https://mcp.withadi.dev/oauth/token",
+            "resource": "https://mcp.withadi.dev/mcp",
+            "baseScopes": ["adi:all", "offline_access"]
+          }
+        }
+      }
+    }
+  }
+}

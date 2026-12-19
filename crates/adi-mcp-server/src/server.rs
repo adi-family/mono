@@ -63,6 +63,7 @@ impl McpServer {
 
     /// Process one raw Streamable HTTP JSON-RPC 2.0 body under `grant`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn handle_json(&self, body: &Value, grant: &GrantManifest) -> HttpOutcome {
         let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
             Ok(req) => req,

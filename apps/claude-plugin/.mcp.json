@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "adi": {
+      "type": "http",
+      "url": "https://mcp.withadi.dev/mcp"
+    }
+  }
+}

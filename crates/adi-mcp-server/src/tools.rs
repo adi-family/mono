@@ -207,7 +207,7 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "required": ["base", "id"],
                 "additionalProperties": false
             }),
-            annotations: WRITE_IDEMPOTENT,
+            annotations: DESTRUCTIVE_IDEMPOTENT,
             meta: None,
         });
     }
@@ -284,7 +284,7 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "required": ["id"],
                 "additionalProperties": false
             }),
-            annotations: WRITE_IDEMPOTENT,
+            annotations: DESTRUCTIVE_IDEMPOTENT,
             meta: None,
         });
         tools.push(ToolDefinition {
