@@ -20,6 +20,22 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.61.0 — 2026-12-19
+
+### Added
+
+- **ChatGPT & remote MCP integration (`adi-mcpd`, `mcp.withadi.dev`)**: added a Streamable HTTP MCP server (`adi-mcp-server`) and Hive daemon (`adi-mcpd`) exposing 19 annotated tools (agents, runs, knowledge, tasks, status, search/fetch) with Skybridge UI widgets, outbound WebSocket bridge to the OAuth 2.1 `mcp.withadi.dev` router, 1-click **Settings → MCP Access** setup and Fleet attach in the primary UI, `adi-mono mcp expose` CLI commands, and OpenAI & Claude plugin packages.
+- **Knowledge embedding similarity engine**: find semantically similar notes (`similar`), scan near-duplicate pairs (`pairs`), and compute semantic clusters and 2D similarity maps (`clusters`) via CLI, REST, GraphQL, and primary UI views.
+- **On-demand SNI TLS certificates in Hive**: `adi-hive` now mints SNI TLS certificates on demand for any `.adi` host.
+- **Week Timeline analytics tab**: added a Week Timeline tab with a chart division selector on the Analytics page.
+- **Live WebSocket push for chat, fleet, and diagnostics**: moved remote chat lists, agents, fleet state, and diagnostics onto `/api/ws` live push.
+
+### Fixed
+
+- **Sleep/wake mesh reconnection**: `adi-mesh` detects sleep/wake transitions and automatically retries stale pooled gateway connections.
+- **Stale lazy chunk recovery**: primary UI recovers from stale lazy-loaded chunks across upgrades, and `adi-app` returns `404` for missing static assets instead of the SPA shell.
+- **Test harness access logging**: `adi-events` suppresses default access log writes inside `cargo test` harnesses.
+
 ## 1.60.0 — 2026-12-17
 
 ### Added
