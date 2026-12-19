@@ -4,7 +4,7 @@ Connect Claude (Claude.ai, Claude Desktop, Cowork, and Claude Code) to your self
 
 ## Install in Claude Code
 ```text
-/plugin install adi --marketplace adi-family/claude-plugin
+/plugin install with-adi --marketplace adi-family/claude-plugin
 ```
 
 ## Capabilities
