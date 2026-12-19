@@ -24,6 +24,7 @@ export {
  */
 
 export type AnalyticsWindow = "1h" | "24h" | "7d" | "30d" | "all" | "custom";
+export type ActivityBucketDivision = "auto" | "hour" | "day";
 
 export type AnalyticsTimeRange = {
   window: AnalyticsWindow;
@@ -336,6 +337,7 @@ function buildActivityBuckets(
   since: number | null,
   until: number | null,
   nowMs: number,
+  division: ActivityBucketDivision = "auto",
 ): ActivityBucket[] {
   const end = until ?? nowMs;
   let start = since;
@@ -348,10 +350,19 @@ function buildActivityBuckets(
   }
   const spanTotal = Math.max(1, end - start);
 
-  // Pick a clean bucket size so we have roughly 12–32 readable bars.
+  // Pick bucket size from explicit division or auto-fit roughly 12–32 readable bars.
   let stepMs: number;
   let mode: "minute" | "hour" | "day";
-  if (spanTotal <= 2 * MS_PER_HOUR) {
+  let maxBuckets = 48;
+  if (division === "hour") {
+    stepMs = MS_PER_HOUR;
+    mode = "hour";
+    maxBuckets = 24 * 14; // Up to 14 days of hourly bars
+  } else if (division === "day") {
+    stepMs = MS_PER_DAY;
+    mode = "day";
+    maxBuckets = 90;
+  } else if (spanTotal <= 2 * MS_PER_HOUR) {
     stepMs = 5 * 60_000;
     mode = "minute";
   } else if (spanTotal <= 2 * MS_PER_DAY) {
@@ -363,17 +374,22 @@ function buildActivityBuckets(
     mode = "day";
   }
 
-  const first = Math.floor(start / stepMs) * stepMs;
-  const count = Math.max(1, Math.min(48, Math.floor((end - first) / stepMs) + 1));
+  let first = Math.floor(start / stepMs) * stepMs;
+  const rawCount = Math.floor((end - first) / stepMs) + 1;
+  if (rawCount > maxBuckets) {
+    // Anchor on the latest `maxBuckets` slots so recent activity is always shown.
+    first = Math.floor(end / stepMs) * stepMs - (maxBuckets - 1) * stepMs;
+  }
+  const count = Math.max(1, Math.min(maxBuckets, Math.floor((end - first) / stepMs) + 1));
+  const crossesDays = mode !== "day" && end - first > MS_PER_DAY;
   const buckets: ActivityBucket[] = [];
 
   for (let i = 0; i < count; i++) {
     const at = first + i * stepMs;
     const d = new Date(at);
-    const label =
-      mode === "day"
-        ? d.toLocaleDateString(undefined, { month: "short", day: "numeric" })
-        : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    const timeStr = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    const dateStr = d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    const label = mode === "day" ? dateStr : crossesDays ? `${dateStr}, ${timeStr}` : timeStr;
     const shortLabel =
       mode === "day"
         ? String(d.getDate())
@@ -409,6 +425,7 @@ export function computeAnalytics(
   projects: SettingsProject[] | undefined,
   range: AnalyticsTimeRange = { window: "7d" },
   nowMs = Date.now(),
+  activityDivision: ActivityBucketDivision = "auto",
 ): AnalyticsSummary {
   const { since, until } = resolveTimeBounds(range, nowMs);
   const defined = agentsState?.agents ?? [];
@@ -560,7 +577,7 @@ export function computeAnalytics(
     busyNow,
     agents: rows,
     idleAgents,
-    activityBuckets: buildActivityBuckets(filteredRuns, since, until, nowMs),
+    activityBuckets: buildActivityBuckets(filteredRuns, since, until, nowMs, activityDivision),
     outcomes,
   };
 }

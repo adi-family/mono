@@ -185,4 +185,19 @@ test("computeAnalytics outer-joins defined agents and respects global time range
   const sortedByCost = sortAnalyticsAgents(week.agents, "cost", true);
   assert.equal(sortedByCost[0].name, "coder");
   assert.equal(sortedByCost[1].name, "deleted-agent");
+
+  // Explicit hourly division over 7d yields ~169 hourly buckets instead of daily buckets
+  const hourlyWeek = computeAnalytics(
+    agentsState,
+    runsState,
+    [{ id: "p1", name: "Core" }],
+    { window: "7d" },
+    NOW,
+    "hour",
+  );
+  assert.ok(hourlyWeek.activityBuckets.length >= 168);
+  assert.equal(
+    hourlyWeek.activityBuckets.reduce((sum, b) => sum + b.runs, 0),
+    3,
+  );
 });
