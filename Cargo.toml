@@ -34,6 +34,8 @@ default-members = [
     "crates/adi-llm-gateway",
     "crates/adi-marketplace",
     "crates/adi-mcp",
+    "crates/adi-mcp-server",
+    "crates/adi-mcpd",
     "crates/adi-mesh",
     "crates/adi-mesh-ffi",
     "crates/adi-ports-manager",
@@ -82,6 +84,7 @@ adi-config = { path = "crates/adi-config" }
 adi-dashboards = { path = "crates/adi-dashboards" }
 adi-marketplace = { path = "crates/adi-marketplace" }
 adi-mcp = { path = "crates/adi-mcp" }
+adi-mcp-server = { path = "crates/adi-mcp-server" }
 adi-core = { path = "crates/adi-core" }
 adi-css = { path = "crates/adi-css" }
 adi-db = { path = "crates/adi-db" }

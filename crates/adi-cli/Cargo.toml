@@ -73,6 +73,7 @@ adi-marketplace = { workspace = true }
 # never this crate's own HTTP stack either; `adi-marketplace` above already justified blocking
 # reqwest + rustls in this binary, and this reuses it rather than pulling a second copy.
 adi-channels = { workspace = true }
+adi-mcp-server = { workspace = true }
 
 # The `analytics` command group (ADI-MONO-157): on/off, status, install id, forget — this is
 # `adi-usage`'s own settings/state under the store, not `adi-core`'s.

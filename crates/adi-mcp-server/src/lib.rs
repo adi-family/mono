@@ -1,0 +1,407 @@
+//! `adi-mcp-server` — ADI's remote MCP server library for `ChatGPT` Apps / Connectors and other
+//! external MCP clients.
+//!
+//! Exposes a Streamable HTTP JSON-RPC 2.0 server over ADI's agents, tasks, knowledge bases, and
+//! status surfaces, gated by per-client deny-by-default [`GrantManifest`] policies.
+
+pub mod bridge;
+pub mod error;
+pub mod grant;
+pub mod knowledge;
+pub mod node_api;
+pub mod node_id;
+pub mod protocol;
+pub mod server;
+pub mod service;
+mod tls;
+pub mod token;
+pub mod tools;
+pub mod turn;
+pub mod widgets;
+mod ws;
+
+pub use bridge::{
+    AuthorizeSessionInfo, BridgeClient, GrantNodeInfo, InviteResponse, JoinResponse, LiveBridge,
+    PairResponse, approve_session_with_router, fetch_authorize_session, invite_node_on_router,
+    join_grant_on_router, list_grant_nodes_on_router, pair_with_router, revoke_on_router,
+};
+
+pub use error::{Error, Result};
+pub use grant::{Capability, Grant, GrantManifest, Grants, ScopeList, new_grant_id};
+pub use knowledge::{AppKnowledgeClient, KnowledgeClient};
+pub use protocol::{
+    CallToolResult, DEFAULT_PROTOCOL_VERSION, JsonRpcRequest, JsonRpcResponse, NodeRpcFrame,
+    RouterRpcFrame, ToolAnnotations, ToolDefinition,
+};
+pub use server::{HttpOutcome, McpServer};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use adi_config::Config;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct StubKnowledge;
+
+    impl KnowledgeClient for StubKnowledge {
+        fn list_bases(&self) -> Result<Vec<Value>> {
+            Ok(vec![
+                json!({ "id": "project:adi/practices", "notes": 2 }),
+                json!({ "id": "agent:adi-agent/memory", "notes": 5 }),
+            ])
+        }
+
+        fn search(
+            &self,
+            query: &str,
+            bases: &[String],
+            _limit: usize,
+            text_only: bool,
+        ) -> Result<Value> {
+            Ok(json!({
+                "query": query,
+                "semantic": !text_only,
+                "bases": bases,
+                "hits": [{
+                    "id": "n1",
+                    "base": bases.first().cloned().unwrap_or_default(),
+                    "title": "MCP Architecture",
+                    "body": "Notes about ChatGPT MCP integration.",
+                    "score": 0.91,
+                    "chunk": 0
+                }]
+            }))
+        }
+
+        fn get_note(&self, base: &str, id: &str) -> Result<Value> {
+            Ok(json!({
+                "id": id,
+                "base": base,
+                "title": "MCP Architecture",
+                "body": "Full body of note."
+            }))
+        }
+
+        fn add_note(
+            &self,
+            base: &str,
+            title: &str,
+            body: &str,
+            tags: &[String],
+            _source: Option<&str>,
+        ) -> Result<Value> {
+            Ok(json!({ "base": base, "title": title, "body": body, "tags": tags }))
+        }
+
+        fn edit_note(
+            &self,
+            base: &str,
+            id: &str,
+            title: Option<&str>,
+            body: Option<&str>,
+            _tags: Option<&[String]>,
+            _source: Option<&str>,
+        ) -> Result<Value> {
+            Ok(json!({ "base": base, "id": id, "title": title, "body": body }))
+        }
+    }
+
+    fn server() -> (tempfile::TempDir, McpServer) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = McpServer::with_config(Config::with_root(dir.path()), Arc::new(StubKnowledge));
+        (dir, srv)
+    }
+
+    #[test]
+    fn initialize_and_notifications_follow_streamable_http() {
+        let (_dir, srv) = server();
+        let grant = GrantManifest::local_dev();
+
+        let init = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+            &grant,
+        );
+        assert_eq!(init.status, 200);
+        let body = init.body.expect("body");
+        assert_eq!(body["result"]["protocolVersion"], "2025-03-26");
+
+        let notif = srv.handle_json(
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            &grant,
+        );
+        assert_eq!(notif.status, 202);
+        assert!(notif.body.is_none());
+    }
+
+    #[test]
+    fn every_tool_carries_openai_boolean_annotations() {
+        let (_dir, srv) = server();
+        let res = srv.handle_json(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            &GrantManifest::local_dev(),
+        );
+        let tools = res.body.expect("body")["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .clone();
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let ann = &tool["annotations"];
+            assert!(ann["readOnlyHint"].is_boolean(), "{tool}");
+            assert!(ann["destructiveHint"].is_boolean(), "{tool}");
+            assert!(ann["openWorldHint"].is_boolean(), "{tool}");
+            assert!(ann["idempotentHint"].is_boolean(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn grant_enforces_knowledge_base_isolation_and_read_only_scope() {
+        let (_dir, srv) = server();
+        let grant = GrantManifest {
+            label: "ChatGPT ReadOnly".into(),
+            client: "chatgpt".into(),
+            capabilities: [Capability::KnowledgeRead].into_iter().collect(),
+            allowed_knowledge_bases: ScopeList::Allow {
+                ids: vec!["project:adi/practices".into()],
+            },
+            ..GrantManifest::default()
+        };
+
+        // Only allowed base is returned.
+        let list = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "adi_knowledge_list_bases", "arguments": {} }
+            }),
+            &grant,
+        );
+        let bases = list.body.expect("body")["result"]["structuredContent"]["bases"]
+            .as_array()
+            .expect("bases")
+            .clone();
+        assert_eq!(bases.len(), 1);
+        assert_eq!(bases[0]["id"], "project:adi/practices");
+
+        // Private agent memory is refused.
+        let denied = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_knowledge_get",
+                    "arguments": { "base": "agent:adi-agent/memory", "id": "secret" }
+                }
+            }),
+            &grant,
+        );
+        assert_eq!(denied.body.expect("body")["result"]["isError"], true);
+
+        // Write tool is refused.
+        let write_denied = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_create",
+                    "arguments": { "title": "Should fail" }
+                }
+            }),
+            &grant,
+        );
+        assert_eq!(write_denied.body.expect("body")["result"]["isError"], true);
+    }
+
+    #[test]
+    fn tasks_create_list_and_complete_round_trip() {
+        let (_dir, srv) = server();
+        let grant = GrantManifest::local_dev();
+
+        let created = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_create",
+                    "arguments": { "title": "Ship ChatGPT MCP", "project": "adi" }
+                }
+            }),
+            &grant,
+        );
+        let task_id = created.body.expect("body")["result"]["structuredContent"]["task"]["id"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+
+        let done = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_complete",
+                    "arguments": { "id": task_id, "result": { "ok": true } }
+                }
+            }),
+            &grant,
+        );
+        assert_eq!(
+            done.body.expect("body")["result"]["structuredContent"]["task"]["status"],
+            "done"
+        );
+    }
+
+    #[test]
+    fn skybridge_widget_resources_list_and_read() {
+        let (_dir, srv) = server();
+        let grant = GrantManifest::local_dev();
+        let list = srv.handle_json(
+            &json!({ "jsonrpc": "2.0", "id": 20, "method": "resources/list" }),
+            &grant,
+        );
+        let resources = list.body.expect("body")["result"]["resources"]
+            .as_array()
+            .expect("resources")
+            .clone();
+        assert_eq!(resources.len(), 3);
+
+        let read = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "resources/read",
+                "params": { "uri": widgets::URI_AGENT_RUN }
+            }),
+            &grant,
+        );
+        let contents = read.body.expect("body")["result"]["contents"]
+            .as_array()
+            .expect("contents")
+            .clone();
+        assert_eq!(contents[0]["mimeType"], widgets::SKYBRIDGE_MIME);
+        assert!(
+            contents[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("window.openai")
+        );
+    }
+
+    #[test]
+    fn list_and_search_tools_include_items_in_text_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::with_root(dir.path());
+        let agents = adi_agents::Agents::with_config(cfg.clone());
+        agents
+            .save(
+                "research-bot",
+                adi_agents::StoredAgentManifest {
+                    project: Some("adi".into()),
+                    tags: vec!["research".into()],
+                    ..Default::default()
+                },
+            )
+            .expect("save agent");
+
+        let srv = McpServer::with_config(cfg, Arc::new(StubKnowledge));
+        let grant = GrantManifest::local_dev();
+
+        // Create a task and verify adi_tasks_list text contains ID and title
+        let created = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_create",
+                    "arguments": { "title": "Verify MCP text output", "project": "adi" }
+                }
+            }),
+            &grant,
+        );
+        let task_id = created.body.expect("body")["result"]["structuredContent"]["task"]["id"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+
+        let tasks_list = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": { "name": "adi_tasks_list", "arguments": {} }
+            }),
+            &grant,
+        );
+        let tasks_text = tasks_list.body.expect("body")["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(tasks_text.contains(&task_id), "{tasks_text}");
+        assert!(
+            tasks_text.contains("Verify MCP text output"),
+            "{tasks_text}"
+        );
+
+        // Verify adi_agents_list text contains the agent's name, project, and tags
+        let agents_list = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": { "name": "adi_agents_list", "arguments": {} }
+            }),
+            &grant,
+        );
+        let agents_text = agents_list.body.expect("body")["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(agents_text.contains("research-bot"), "{agents_text}");
+        assert!(agents_text.contains("project=adi"), "{agents_text}");
+
+        // Verify knowledge bases & search text include actual base ids and hit titles
+        let bases = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": { "name": "adi_knowledge_list_bases", "arguments": {} }
+            }),
+            &grant,
+        );
+        let bases_text = bases.body.expect("body")["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(bases_text.contains("project:adi/practices"), "{bases_text}");
+
+        let search = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": { "name": "adi_knowledge_search", "arguments": { "query": "MCP" } }
+            }),
+            &grant,
+        );
+        let search_text = search.body.expect("body")["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(search_text.contains("MCP Architecture"), "{search_text}");
+    }
+}

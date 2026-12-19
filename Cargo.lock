@@ -54,6 +54,7 @@ dependencies = [
  "adi-events",
  "adi-knowledge",
  "adi-mcp",
+ "adi-mcp-server",
  "adi-mesh",
  "adi-osext",
  "adi-ports-manager",
@@ -140,6 +141,7 @@ dependencies = [
  "adi-indexer",
  "adi-knowledge",
  "adi-marketplace",
+ "adi-mcp-server",
  "adi-mesh",
  "adi-relay",
  "adi-secrets",
@@ -459,6 +461,49 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "toml",
+]
+
+[[package]]
+name = "adi-mcp-server"
+version = "0.1.0"
+dependencies = [
+ "adi-agents",
+ "adi-config",
+ "adi-ports-manager",
+ "adi-projects",
+ "adi-secrets",
+ "adi-tasks",
+ "base64 0.22.1",
+ "rand 0.10.2",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+ "webpki-roots",
+]
+
+[[package]]
+name = "adi-mcpd"
+version = "0.1.0"
+dependencies = [
+ "adi-config",
+ "adi-events",
+ "adi-mcp-server",
+ "adi-osext",
+ "adi-secrets",
+ "adi-webapp-api",
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -1,0 +1,774 @@
+import { applyD1Migrations, env } from "cloudflare:test";
+import { beforeAll, describe, expect, it } from "vitest";
+import { sha256Base64url } from "../src/crypto";
+import { handleRequest } from "../src/router";
+import type { Env } from "../src/types";
+
+const testEnv = env as Env & { TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1] };
+
+beforeAll(async () => {
+  await applyD1Migrations(testEnv.MCP_STATE, testEnv.TEST_MIGRATIONS);
+});
+
+describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
+  it("exposes RFC 9728, RFC 8414, and OpenAI domain challenge endpoints", async () => {
+    const prm = await handleRequest(
+      new Request("https://mcp.withadi.dev/.well-known/oauth-protected-resource"),
+      testEnv,
+    );
+    expect(prm.status).toBe(200);
+    const prmJson = (await prm.json()) as { resource: string; authorization_servers: string[] };
+    expect(prmJson.resource).toBe("https://mcp.withadi.dev/mcp");
+    expect(prmJson.authorization_servers).toEqual(["https://mcp.withadi.dev"]);
+
+    const asm = await handleRequest(
+      new Request("https://mcp.withadi.dev/.well-known/oauth-authorization-server"),
+      testEnv,
+    );
+    expect(asm.status).toBe(200);
+    const asmJson = (await asm.json()) as {
+      code_challenge_methods_supported: string[];
+      client_id_metadata_document_supported: boolean;
+    };
+    expect(asmJson.code_challenge_methods_supported).toEqual(["S256"]);
+    expect(asmJson.client_id_metadata_document_supported).toBe(true);
+
+    const challenge = await handleRequest(
+      new Request("https://mcp.withadi.dev/.well-known/openai-apps-challenge"),
+      testEnv,
+    );
+    expect(challenge.status).toBe(200);
+    expect(await challenge.text()).toBe("challenge-token-123");
+  });
+
+  it("challenges unauthenticated /mcp calls with RFC 9728 WWW-Authenticate", async () => {
+    const res = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      }),
+      testEnv,
+    );
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toContain(
+      'resource_metadata="https://mcp.withadi.dev/.well-known/oauth-protected-resource"',
+    );
+  });
+
+  it("completes DCR + node pairing + PKCE S256 OAuth + refresh + offline MCP error + revoke", async () => {
+    const now = 1_800_000_000;
+
+    // 1. Dynamic Client Registration (RFC 7591)
+    const dcrRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "ChatGPT",
+          redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(dcrRes.status).toBe(201);
+    const dcr = (await dcrRes.json()) as { client_id: string };
+
+    // 2. Local ADI node mints a pairing code
+    const pairRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          node_id: "node-test-offline",
+          grant_id: "grant-test-1",
+          label: "ChatGPT Test",
+          scopes: "knowledge:read tasks:read",
+        }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(pairRes.status).toBe(200);
+    const pair = (await pairRes.json()) as { pairing_code: string; node_token: string };
+    expect(pair.pairing_code).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+    // 3. PKCE S256 authorize POST
+    const verifier = "v".repeat(64);
+    const challenge = await sha256Base64url(verifier);
+    const authForm = new URLSearchParams({
+      response_type: "code",
+      client_id: dcr.client_id,
+      redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "csrf-xyz",
+      scope: "adi:all",
+      resource: "https://mcp.withadi.dev/mcp",
+      pairing_code: pair.pairing_code,
+    });
+    const authRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: authForm.toString(),
+      }),
+      testEnv,
+      now,
+    );
+    expect(authRes.status).toBe(302);
+    const redirect = new URL(authRes.headers.get("location")!);
+    expect(redirect.searchParams.get("state")).toBe("csrf-xyz");
+    expect(redirect.searchParams.get("iss")).toBe("https://mcp.withadi.dev");
+    const code = redirect.searchParams.get("code")!;
+    expect(code).toBeTruthy();
+
+    // 4. Token exchange (wrong verifier fails; right verifier succeeds)
+    const badTok = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: "x".repeat(64),
+          redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+          client_id: dcr.client_id,
+          resource: "https://mcp.withadi.dev/mcp",
+        }).toString(),
+      }),
+      testEnv,
+      now,
+    );
+    expect(badTok.status).toBe(400);
+
+    const tokRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+          client_id: dcr.client_id,
+          resource: "https://mcp.withadi.dev/mcp",
+        }).toString(),
+      }),
+      testEnv,
+      now,
+    );
+    expect(tokRes.status).toBe(200);
+    const tokens = (await tokRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      scope: string;
+    };
+    expect(tokens.scope).toBe("knowledge:read tasks:read");
+
+    // 5. Authenticated /mcp call against offline node returns clean 503 JSON-RPC error
+    const mcpRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(mcpRes.status).toBe(503);
+    const mcpJson = (await mcpRes.json()) as {
+      id: number;
+      error: { code: number; message: string };
+    };
+    expect(mcpJson.id).toBe(7);
+    expect(mcpJson.error.code).toBe(-32001);
+    expect(mcpJson.error.message).toContain("offline");
+
+    // 6. Refresh token rotates cleanly
+    const refreshRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokens.refresh_token,
+        }).toString(),
+      }),
+      testEnv,
+      now + 60,
+    );
+    expect(refreshRes.status).toBe(200);
+    const refreshed = (await refreshRes.json()) as { access_token: string; refresh_token: string };
+    expect(refreshed.refresh_token).not.toBe(tokens.refresh_token);
+
+    // 7. Revocation immediately blocks /mcp even with unexpired JWT
+    const revokeRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/revoke", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: refreshed.refresh_token }).toString(),
+      }),
+      testEnv,
+      now + 65,
+    );
+    expect(revokeRes.status).toBe(200);
+
+    const afterRevoke = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${refreshed.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/list" }),
+      }),
+      testEnv,
+      now + 70,
+    );
+    expect(afterRevoke.status).toBe(401);
+  });
+
+  it("tunnels authenticated /mcp JSON-RPC over a live hibernatable NodeShard WebSocket", async () => {
+    const now = 1_800_000_500;
+    const nodeId = "node-test-live-ws";
+
+    // Register client + pair + exchange OAuth token
+    const dcr = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: "ChatGPT Live",
+            redirect_uris: ["https://chatgpt.com/callback"],
+          }),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { client_id: string };
+
+    const pair = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/node/pair", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ node_id: nodeId, grant_id: "grant-live-1", scopes: "adi:all" }),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { pairing_code: string; node_token: string };
+
+    const verifier = "z".repeat(64);
+    const challenge = await sha256Base64url(verifier);
+    const authRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          response_type: "code",
+          client_id: dcr.client_id,
+          redirect_uri: "https://chatgpt.com/callback",
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          resource: "https://mcp.withadi.dev/mcp",
+          pairing_code: pair.pairing_code,
+        }).toString(),
+      }),
+      testEnv,
+      now,
+    );
+    const code = new URL(authRes.headers.get("location")!).searchParams.get("code")!;
+    const tokens = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            code_verifier: verifier,
+            redirect_uri: "https://chatgpt.com/callback",
+            client_id: dcr.client_id,
+            resource: "https://mcp.withadi.dev/mcp",
+          }).toString(),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { access_token: string };
+
+    // Connect simulated local ADI node WebSocket to NodeShard
+    const wsRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/connect", {
+        method: "GET",
+        headers: {
+          Upgrade: "websocket",
+          Authorization: `Bearer ${pair.node_token}`,
+        },
+      }),
+      testEnv,
+      now,
+    );
+    expect(wsRes.status).toBe(101);
+    const ws = wsRes.webSocket!;
+    ws.accept();
+    ws.addEventListener("message", (evt) => {
+      const frame = JSON.parse(String(evt.data)) as {
+        type: string;
+        id?: string;
+        grant_id?: string;
+      };
+      if (frame.type === "rpc_request" && frame.id) {
+        ws.send(
+          JSON.stringify({
+            type: "rpc_response",
+            id: frame.id,
+            status: 200,
+            body: {
+              jsonrpc: "2.0",
+              id: 42,
+              result: { ok: true, grant_id: frame.grant_id },
+            },
+          }),
+        );
+      }
+    });
+
+    // Send authenticated /mcp call and assert round-trip response from node
+    const mcpRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 42, method: "ping" }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(mcpRes.status).toBe(200);
+    const mcpJson = (await mcpRes.json()) as {
+      id: number;
+      result: { ok: boolean; grant_id: string };
+    };
+    expect(mcpJson.id).toBe(42);
+    expect(mcpJson.result).toEqual({ ok: true, grant_id: "grant-live-1" });
+    ws.close(1000, "test done");
+  });
+
+  it("routes headless remote nodes independently when the user's PC is offline", async () => {
+    const now = 1_800_001_000;
+
+    // 1. Register ChatGPT client + pair primary PC (stays OFFLINE throughout this test)
+    const dcr = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: "ChatGPT Fleet",
+            redirect_uris: ["https://chatgpt.com/callback"],
+          }),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { client_id: string };
+
+    const pcPair = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/node/pair", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            node_id: "node-pc-offline",
+            node_name: "macbook",
+            grant_id: "grant-fleet-1",
+            scopes: "adi:all",
+          }),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { pairing_code: string; node_token: string; grant_id: string };
+
+    const verifier = "f".repeat(64);
+    const challenge = await sha256Base64url(verifier);
+    const authRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          response_type: "code",
+          client_id: dcr.client_id,
+          redirect_uri: "https://chatgpt.com/callback",
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          resource: "https://mcp.withadi.dev/mcp",
+          pairing_code: pcPair.pairing_code,
+        }).toString(),
+      }),
+      testEnv,
+      now,
+    );
+    const code = new URL(authRes.headers.get("location")!).searchParams.get("code")!;
+    const tokens = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            code_verifier: verifier,
+            redirect_uri: "https://chatgpt.com/callback",
+            client_id: dcr.client_id,
+            resource: "https://mcp.withadi.dev/mcp",
+          }).toString(),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { access_token: string };
+
+    // 2. Mint a join code for a headless remote Linux server (`hetzner-adi`)
+    const inviteRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/grant/invite", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${pcPair.node_token}`,
+        },
+        body: JSON.stringify({ grant_id: pcPair.grant_id }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(inviteRes.status).toBe(200);
+    const invite = (await inviteRes.json()) as { join_code: string };
+
+    // 3. Headless server joins the grant and opens its own independent WebSocket
+    const joinRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/join", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          join_code: invite.join_code,
+          node_id: "node-hetzner-1",
+          node_name: "hetzner-adi",
+        }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(joinRes.status).toBe(200);
+    const joined = (await joinRes.json()) as { node_token: string; grant_id: string };
+    expect(joined.grant_id).toBe(pcPair.grant_id);
+
+    const wsRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/connect", {
+        method: "GET",
+        headers: {
+          Upgrade: "websocket",
+          Authorization: `Bearer ${joined.node_token}`,
+        },
+      }),
+      testEnv,
+      now,
+    );
+    expect(wsRes.status).toBe(101);
+    const ws = wsRes.webSocket!;
+    ws.accept();
+    ws.addEventListener("message", (evt) => {
+      const frame = JSON.parse(String(evt.data)) as {
+        type: string;
+        id?: string;
+        body?: { id?: unknown; method?: string; params?: { arguments?: Record<string, unknown> } };
+      };
+      if (frame.type !== "rpc_request" || !frame.id || !frame.body) return;
+      if (frame.body.method === "tools/list") {
+        ws.send(
+          JSON.stringify({
+            type: "rpc_response",
+            id: frame.id,
+            status: 200,
+            body: {
+              jsonrpc: "2.0",
+              id: frame.body.id,
+              result: {
+                tools: [
+                  {
+                    name: "adi_status",
+                    title: "Status",
+                    description: "Node status",
+                    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+                  },
+                ],
+              },
+            },
+          }),
+        );
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: "rpc_response",
+          id: frame.id,
+          status: 200,
+          body: {
+            jsonrpc: "2.0",
+            id: frame.body.id,
+            result: {
+              answered_by: "hetzner-adi",
+              received_args: frame.body.params?.arguments ?? {},
+            },
+          },
+        }),
+      );
+    });
+
+    // 4. `adi_nodes_list` works directly at the edge showing macbook offline & hetzner-adi online
+    const nodesRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 100,
+          method: "tools/call",
+          params: { name: "adi_nodes_list", arguments: {} },
+        }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(nodesRes.status).toBe(200);
+    const nodesBody = (await nodesRes.json()) as {
+      result: { structuredContent: { nodes: { node_name: string; online: boolean }[] } };
+    };
+    expect(nodesBody.result.structuredContent.nodes).toEqual([
+      expect.objectContaining({ node_name: "macbook", online: false }),
+      expect.objectContaining({ node_name: "hetzner-adi", online: true }),
+    ]);
+
+    // 5. `tools/list` fails over from offline PC to online headless node and injects `node` arg
+    const listRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 101, method: "tools/list" }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      result: { tools: { name: string; inputSchema?: { properties?: Record<string, unknown> } }[] };
+    };
+    expect(listJson.result.tools.map((t) => t.name)).toEqual(["adi_nodes_list", "adi_status"]);
+    expect(listJson.result.tools[1].inputSchema?.properties?.node).toBeDefined();
+
+    // 6. Calling a tool targeting `node: "hetzner-adi"` strips `node` and reaches the headless box
+    const targetedRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 102,
+          method: "tools/call",
+          params: { name: "adi_status", arguments: { node: "hetzner-adi" } },
+        }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(targetedRes.status).toBe(200);
+    const targetedJson = (await targetedRes.json()) as {
+      result: { answered_by: string; received_args: Record<string, unknown> };
+    };
+    expect(targetedJson.result).toEqual({ answered_by: "hetzner-adi", received_args: {} });
+
+    // 7. Explicitly targeting the offline PC returns a clean 503 offline error
+    const offlinePcRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 103,
+          method: "tools/call",
+          params: { name: "adi_status", arguments: { node: "macbook" } },
+        }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(offlinePcRes.status).toBe(503);
+
+    ws.close(1000, "fleet test done");
+  });
+
+  it("completes 1-click local app handoff without exposing any pairing code to the browser", async () => {
+    const now = 1_800_002_000;
+
+    // 1. Register client
+    const dcr = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: "ChatGPT Local Handoff",
+            redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+          }),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { client_id: string };
+
+    // 2. GET /oauth/authorize sets HttpOnly cookie and links to https://app.adi/mcp-connect?session=...
+    const verifier = "h".repeat(64);
+    const challenge = await sha256Base64url(verifier);
+    const authUrl = new URL("https://mcp.withadi.dev/oauth/authorize");
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", dcr.client_id);
+    authUrl.searchParams.set(
+      "redirect_uri",
+      "https://chatgpt.com/connector_platform_oauth_redirect",
+    );
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("state", "st-local-1");
+    authUrl.searchParams.set("scope", "adi:all");
+    authUrl.searchParams.set("resource", "https://mcp.withadi.dev/mcp");
+
+    const authGet = await handleRequest(new Request(authUrl.toString()), testEnv, now);
+    expect(authGet.status).toBe(200);
+    const setCookie = authGet.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("adi_oauth_sess=sess_");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Lax");
+    const cookiePair = setCookie.split(";")[0];
+
+    const html = await authGet.text();
+    const match = /https:\/\/app\.adi\/mcp-connect\?session=([A-Za-z0-9_-]+)/.exec(html);
+    expect(match).not.toBeNull();
+    const sessionId = match![1];
+
+    // 3. Local adi-mcpd verifies session metadata server-to-server
+    const infoRes = await handleRequest(
+      new Request(`https://mcp.withadi.dev/oauth/session/${sessionId}`),
+      testEnv,
+      now + 2,
+    );
+    expect(infoRes.status).toBe(200);
+    const info = (await infoRes.json()) as {
+      session_id: string;
+      client_name: string;
+      redirect_host: string;
+      approved: boolean;
+    };
+    expect(info.session_id).toBe(sessionId);
+    expect(info.client_name).toBe("ChatGPT Local Handoff");
+    expect(info.redirect_host).toBe("chatgpt.com");
+    expect(info.approved).toBe(false);
+
+    // 4. Local adi-mcpd approves server-to-server via POST /node/pair { session_id }
+    const approveRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          node_id: "node-local-mac",
+          node_name: "macbook",
+          grant_id: "grant-local-handoff",
+          label: "ChatGPT Local Handoff",
+          scopes: "knowledge:read agents:chat",
+          session_id: sessionId,
+        }),
+      }),
+      testEnv,
+      now + 5,
+    );
+    expect(approveRes.status).toBe(200);
+    const approved = (await approveRes.json()) as {
+      pairing_code: string;
+      complete_url: string;
+      node_token: string;
+    };
+    expect(approved.pairing_code).toBe("");
+    expect(approved.complete_url).toBe(
+      `https://mcp.withadi.dev/oauth/authorize/complete?session=${sessionId}`,
+    );
+
+    // 5. Completing without the browser's CSRF cookie is rejected (403)
+    const noCookieRes = await handleRequest(new Request(approved.complete_url), testEnv, now + 6);
+    expect(noCookieRes.status).toBe(403);
+
+    // 6. Completing in the same browser with the cookie redirects straight to ChatGPT with code
+    const completeRes = await handleRequest(
+      new Request(approved.complete_url, { headers: { cookie: cookiePair } }),
+      testEnv,
+      now + 7,
+    );
+    expect(completeRes.status).toBe(302);
+    const redirect = new URL(completeRes.headers.get("location")!);
+    expect(redirect.origin).toBe("https://chatgpt.com");
+    expect(redirect.searchParams.get("state")).toBe("st-local-1");
+    expect(redirect.searchParams.get("iss")).toBe("https://mcp.withadi.dev");
+    const authCode = redirect.searchParams.get("code")!;
+    expect(authCode).toBeTruthy();
+
+    // 7. Replaying /oauth/authorize/complete fails (single-use)
+    const replayRes = await handleRequest(
+      new Request(approved.complete_url, { headers: { cookie: cookiePair } }),
+      testEnv,
+      now + 8,
+    );
+    expect(replayRes.status).toBe(400);
+
+    // 8. Token exchange succeeds with PKCE verifier
+    const tokRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: authCode,
+          code_verifier: verifier,
+          redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+          client_id: dcr.client_id,
+          resource: "https://mcp.withadi.dev/mcp",
+        }).toString(),
+      }),
+      testEnv,
+      now + 9,
+    );
+    expect(tokRes.status).toBe(200);
+    const tokJson = (await tokRes.json()) as { access_token: string; scope: string };
+    expect(tokJson.access_token).toBeTruthy();
+    expect(tokJson.scope).toBe("knowledge:read agents:chat");
+  });
+});

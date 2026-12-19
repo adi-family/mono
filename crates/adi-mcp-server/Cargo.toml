@@ -1,0 +1,37 @@
+[package]
+name = "adi-mcp-server"
+description = "Remote MCP Streamable HTTP server, tool surface, Skybridge widgets, grant policy store, hybrid agent waiter, and mcp-router WebSocket bridge for exposing ADI to ChatGPT and other MCP clients."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+adi-agents = { workspace = true }
+adi-config = { workspace = true }
+adi-ports-manager = { workspace = true }
+adi-projects = { workspace = true }
+adi-secrets = { workspace = true }
+adi-tasks = { workspace = true }
+
+base64 = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+
+[lints]
+workspace = true

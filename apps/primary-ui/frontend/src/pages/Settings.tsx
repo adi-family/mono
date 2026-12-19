@@ -8,6 +8,7 @@ import {
   Layers,
   LayoutDashboard,
   Package,
+  Plug,
   SlidersHorizontal,
   Users,
   Zap,
@@ -22,6 +23,7 @@ import { ControlPanelSettings } from "../components/settings/ControlPanelSetting
 import { EmbeddingBackendsSettings } from "../components/settings/EmbeddingBackendsSettings";
 import { HomeSettings } from "../components/settings/HomeSettings";
 import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
+import { McpAccessSettings } from "../components/settings/McpAccessSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
 import { SecretsSettings } from "../components/settings/SecretsSettings";
 import { SoftwareSettings } from "../components/settings/SoftwareSettings";
@@ -56,6 +58,12 @@ const sections: Section[] = [
     label: "Installed software",
     icon: Package,
     element: <SoftwareSettings />,
+  },
+  {
+    id: "mcp-access",
+    label: "ChatGPT & MCP",
+    icon: Plug,
+    element: <McpAccessSettings />,
   },
   {
     id: "preferences",

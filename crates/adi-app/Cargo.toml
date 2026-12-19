@@ -40,6 +40,8 @@ adi-agents = { workspace = true }
 
 # Address of the Hive-managed channels service; its process owns sockets and reply delivery.
 adi-channels = { workspace = true }
+# Address of the Hive-managed MCP server daemon (`mcp.adi`).
+adi-mcp-server = { workspace = true }
 
 # The knowledge base, with its default features — which is what turns the embedder on for this
 # binary. Deliberate, and the one place the panel pays for it: `adi-core` takes this crate

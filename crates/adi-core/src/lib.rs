@@ -11,6 +11,7 @@ pub mod diagnose;
 pub mod dns;
 pub mod install;
 pub mod launchd;
+pub mod mcp_bridge;
 pub mod paths;
 mod proc;
 pub mod projects;

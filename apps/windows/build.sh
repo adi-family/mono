@@ -121,8 +121,8 @@ PKG="$BUILD/$PKG_NAME"
 
 # The platform binaries — a CLI and four supervised daemons — plus the launcher, which is
 # the one a person opens.
-BINS=(adi-mono adi-dns adi-hive adi-app adi-channelsd adi-launcher)
-CRATES=(-p adi-cli -p adi-dns -p adi-hive -p adi-app -p adi-channelsd -p adi-launcher)
+BINS=(adi-mono adi-dns adi-hive adi-app adi-channelsd adi-mcpd adi-launcher)
+CRATES=(-p adi-cli -p adi-dns -p adi-hive -p adi-app -p adi-channelsd -p adi-mcpd -p adi-launcher)
 
 # The git tag is the source of truth (scripts/version.sh), same as the macOS and Linux builds.
 # Exported so the binaries compile it in as `BUILT_VERSION`, matching the VERSION file below.
@@ -186,7 +186,7 @@ done
 echo "==> assembling $PKG  (version $VERSION)"
 rm -rf "$PKG"
 mkdir -p "$PKG/bin"
-for b in adi-mono adi-dns adi-hive adi-app adi-channelsd; do
+for b in adi-mono adi-dns adi-hive adi-app adi-channelsd adi-mcpd; do
     cp "$OUT/$b.exe" "$PKG/bin/$b.exe"
 done
 # `adi-launcher` is the crate; `ADI` is the app. The name in the Start menu is the product's,

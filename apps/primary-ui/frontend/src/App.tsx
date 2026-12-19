@@ -57,6 +57,10 @@ const Settings = lazyWithRetry(() =>
   import("./pages/Settings").then((module) => ({ default: module.Settings })),
 );
 
+const McpConnect = lazyWithRetry(() =>
+  import("./pages/McpConnect").then((module) => ({ default: module.McpConnect })),
+);
+
 function HomeEntry() {
   const { key } = useLocation();
   // A fresh mobile visit starts with the inbox; Home remains reachable from the tabs.
@@ -119,6 +123,7 @@ export default function App() {
               <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />
               <Route path="/settings" element={<Settings />} />
               <Route path="/settings/:section" element={<Settings />} />
+              <Route path="/mcp-connect" element={<McpConnect />} />
               <Route path="/library" element={<Components />} />
               <Route path="/library/agents/layout-reviewer" element={<AgentChat />} />
               <Route path="/chats" element={<Interface />} />

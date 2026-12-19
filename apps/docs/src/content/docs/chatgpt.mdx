@@ -1,0 +1,54 @@
+---
+title: "ChatGPT & Remote MCP Integration"
+description: "Connect ChatGPT (Apps / Developer Mode) and other remote MCP clients to your local ADI node behind NAT without storing your data in the cloud."
+---
+
+ADI exposes a standards-compliant **Model Context Protocol (MCP)** Streamable HTTP server (`adi-mcpd`) so you can talk to your local ADI agents, search and update knowledge bases, and manage tasks directly from **ChatGPT** (or Claude, Cursor, and any other remote MCP host).
+
+## How it works
+
+1. Your local ADI machine runs `adi-mcpd` under Hive (`http://mcp.adi`).
+2. `adi-mcpd` keeps a persistent outbound WebSocket open to **`https://mcp.withadi.dev`** (a Cloudflare Worker using sharded hibernatable Durable Objects).
+3. ChatGPT authenticates via **OAuth 2.1 + PKCE (S256)** using a short-lived pairing code generated on your local machine — no ADI cloud account or password is required.
+4. `mcp.withadi.dev` is **zero-copy**: it holds only OAuth client and grant metadata, and tunnels JSON-RPC requests in memory to your local node. If your machine is asleep or offline, ChatGPT receives a clear offline error immediately.
+
+## Connecting ChatGPT
+
+### Via the ADI UI
+1. Open **Settings → ChatGPT & MCP** (`/settings/mcp-access`).
+2. Choose a label, pick read-only vs. full access, and restrict which agents and knowledge bases this grant may reach.
+3. Click **Generate Pairing Code** (valid for 10 minutes).
+4. In ChatGPT (**Settings → Apps / Developer Mode**), add `https://mcp.withadi.dev/mcp` and enter your pairing code on the consent screen.
+
+### Via CLI
+```bash
+adi-mono mcp expose pair --label "ChatGPT" --name macbook --all-agents --all-bases
+adi-mono mcp expose status
+adi-mono mcp expose grants
+adi-mono mcp expose pause <grant-id>
+adi-mono mcp expose revoke <grant-id>
+```
+
+## Headless Remote Instances (Without Your PC Running)
+
+Any remote Linux/cloud ADI server can maintain its **own independent outbound WebSocket tunnel** directly to `mcp.withadi.dev` under the same ChatGPT connection — so you can control your servers from ChatGPT even when your laptop is powered off:
+
+1. On an already-paired node (or in **Settings → ChatGPT & MCP → Add Headless Node**), mint a one-time join code:
+   ```bash
+   adi-mono mcp expose invite <grant-id>
+   ```
+2. On the headless remote server (over SSH):
+   ```bash
+   adi-mono mcp expose join <JOIN-CODE> --name hetzner-adi --all-agents --all-bases
+   ```
+3. In ChatGPT, use `adi_nodes_list` to see live online/offline status across all attached machines, and pass `node: "hetzner-adi"` to target a specific server — or omit `node` to fail over automatically to any online headless server when your PC is asleep.
+
+## Security & Blast-Radius Controls
+
+- **Deny-by-default grants**: Every grant is stored locally under `~/.adi/mono/mcp-bridge/grants/<id>.toml` and enforces capability, agent, knowledge-base, and project allowlists on your machine.
+- **No raw shell or secrets exposure**: ChatGPT never gets direct `Bash`, filesystem, or `adi-secrets` access; it only interacts with allowlisted agents and domain tools.
+- **Instant kill switch**: Pausing or revoking a grant in ADI takes effect immediately, even before an access token expires.
+
+## Self-Hosting (No `mcp.withadi.dev`)
+
+If you prefer to expose `adi-mcpd` directly behind your own HTTPS reverse proxy (Cloudflare Tunnel, Tailscale Funnel, or Caddy), set `ADI_MCP_LOCAL_TOKEN` in Hive's `mcp-bridge/hive.yaml` and route `https://<your-domain>/mcp` to `http://mcp.adi/mcp`.

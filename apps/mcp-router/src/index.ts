@@ -1,0 +1,10 @@
+import { handleRequest } from "./router";
+import type { Env } from "./types";
+
+export { NodeShard } from "./shard";
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    return handleRequest(request, env);
+  },
+};

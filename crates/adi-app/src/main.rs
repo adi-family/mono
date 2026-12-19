@@ -9,6 +9,7 @@ mod event_log;
 mod lease_worker;
 mod leases;
 mod live;
+mod mcp_bridge;
 mod node;
 mod primary_ui;
 mod prober;
@@ -249,6 +250,9 @@ async fn main() -> anyhow::Result<()> {
     // leaves the control panel usable; Hive owns the service's process and assigned port.
     if let Err(e) = adi_core::channels::ensure() {
         warn!(error = %e, "provisioning the Hive channel service failed");
+    }
+    if let Err(e) = adi_core::mcp_bridge::ensure() {
+        warn!(error = %e, "provisioning the Hive MCP bridge service failed");
     }
     // Initialize WAL before other users open the database; seed the shared Bun client.
     let db = Db::open();
@@ -640,6 +644,9 @@ async fn async_route(app: &App, req: &http::Request) -> Option<Response> {
     }
     if channels::matches(req.route_path()) {
         return Some(channels::forward(req).await);
+    }
+    if mcp_bridge::matches(req.route_path()) {
+        return Some(mcp_bridge::forward(req).await);
     }
     let response = match (req.method.as_str(), req.route_path()) {
         ("POST", "/api/graphql") => {

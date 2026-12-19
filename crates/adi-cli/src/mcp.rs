@@ -103,8 +103,111 @@ pub(crate) enum McpCommand {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// Expose this local ADI node to ChatGPT and other remote MCP clients (`adi-mcpd` / `mcp.withadi.dev`).
+    Expose {
+        #[command(subcommand)]
+        command: ExposeCommand,
+    },
     /// Help written for a language model rather than for a person. Bare `llm` prints it too.
     Llm(crate::llm_help::LlmHelp),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ExposeCommand {
+    /// Show the local MCP bridge status, node id, and connection to `mcp.withadi.dev`.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a scoped grant and print a short-lived pairing code for ChatGPT OAuth pairing.
+    Pair {
+        /// Human-readable label shown in Settings (default: `ChatGPT`).
+        #[arg(long, default_value = "ChatGPT")]
+        label: String,
+        /// Friendly name for this machine in ChatGPT (e.g. `macbook` or `hetzner-adi`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Client name (default: `chatgpt`).
+        #[arg(long, default_value = "chatgpt")]
+        client: String,
+        /// Restrict this grant to read-only capabilities (status, knowledge:read, tasks:read, agents:read).
+        #[arg(long)]
+        read_only: bool,
+        /// Specific agent names to allow (repeatable).
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        /// Allow all agents on this node.
+        #[arg(long, conflicts_with = "agents")]
+        all_agents: bool,
+        /// Specific knowledge base ids to allow (repeatable).
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        /// Allow all knowledge bases on this node.
+        #[arg(long, conflicts_with = "bases")]
+        all_bases: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mint a one-time join code to attach a headless remote ADI server to an existing grant.
+    Invite {
+        /// Existing grant id to invite another node into.
+        grant_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach this (headless or local) ADI node to an existing ChatGPT grant using a join code.
+    Join {
+        /// One-time join code produced by `adi-mono mcp expose invite <grant-id>`.
+        join_code: String,
+        /// Friendly name for this instance in ChatGPT (e.g. `hetzner-adi`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Make this node the default target for the grant.
+        #[arg(long)]
+        default: bool,
+        /// Restrict this node's grant to read-only capabilities.
+        #[arg(long)]
+        read_only: bool,
+        /// Specific agent names to allow on this node (repeatable).
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        /// Allow all agents on this node.
+        #[arg(long, conflicts_with = "agents")]
+        all_agents: bool,
+        /// Specific knowledge base ids to allow on this node (repeatable).
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        /// Allow all knowledge bases on this node.
+        #[arg(long, conflicts_with = "bases")]
+        all_bases: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all ADI instances attached to a grant with their live online/offline status.
+    Nodes {
+        grant_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all active and paused MCP grants on this node.
+    Grants {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause (or `--resume`) an existing MCP grant without deleting it.
+    Pause {
+        id: String,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an MCP grant locally and on `mcp.withadi.dev`.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Dispatch an `mcp` subcommand over the MCP server registry.
@@ -219,6 +322,217 @@ pub(crate) fn run_mcp(adi: Adi, command: McpCommand) -> Result<(), String> {
                 println!("Signed out of mcp server {id} ({scope_label}).");
             } else {
                 println!("No OAuth session stored for {id} ({scope_label}).");
+            }
+        }
+        McpCommand::Expose { command } => run_expose(command)?,
+    }
+    Ok(())
+}
+
+fn run_expose(command: ExposeCommand) -> Result<(), String> {
+    use adi_mcp_server::node_api::NodeApi;
+    use adi_mcp_server::{Capability, GrantManifest, ScopeList};
+
+    let api = NodeApi::local();
+    match command {
+        ExposeCommand::Status { json } => {
+            let status = api.status().map_err(|e| e.to_string())?;
+            if json {
+                print_json(&status);
+            } else {
+                println!("MCP bridge status:");
+                println!("  node_id:   {}", status.node_id);
+                println!("  connected: {}", status.connected);
+                println!("  mcp_url:   {}", status.mcp_url);
+                println!("  local_url: {}", status.local_url);
+                println!("  grants:    {}", status.grants_count);
+            }
+        }
+        ExposeCommand::Pair {
+            label,
+            name,
+            client,
+            read_only,
+            agents,
+            all_agents,
+            bases,
+            all_bases,
+            json,
+        } => {
+            let manifest = GrantManifest {
+                label,
+                client,
+                capabilities: if read_only {
+                    Capability::read_only()
+                } else {
+                    Capability::all()
+                },
+                allowed_agents: if all_agents {
+                    ScopeList::All
+                } else if agents.is_empty() {
+                    ScopeList::None
+                } else {
+                    ScopeList::Allow { ids: agents }
+                },
+                allowed_knowledge_bases: if all_bases {
+                    ScopeList::All
+                } else if bases.is_empty() {
+                    ScopeList::None
+                } else {
+                    ScopeList::Allow { ids: bases }
+                },
+                allowed_projects: ScopeList::All,
+                paused: false,
+                linked: false,
+                created_at: 0,
+                updated_at: 0,
+            };
+            let paired = api
+                .pair(None, name.as_deref(), &manifest)
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&paired);
+            } else {
+                println!("Pairing code: {}", paired.pairing_code);
+                println!("  grant_id:   {}", paired.grant_id);
+                println!("  mcp_url:    {}", paired.mcp_url);
+                println!("  expires_in: {}s", paired.expires_in);
+                println!(
+                    "\nIn ChatGPT (Settings -> Apps / Developer Mode), add `{}` and enter `{}` when prompted.",
+                    paired.mcp_url, paired.pairing_code
+                );
+            }
+        }
+        ExposeCommand::Invite { grant_id, json } => {
+            let invite = api.invite(&grant_id).map_err(|e| e.to_string())?;
+            if json {
+                print_json(&invite);
+            } else {
+                println!("Node join code: {}", invite.join_code);
+                println!("  grant_id:     {}", invite.grant_id);
+                println!("  expires_in:   {}s", invite.expires_in);
+                println!(
+                    "\nRun on your headless server:\n  adi-mono mcp expose join {} --name <server-name> --all-agents --all-bases",
+                    invite.join_code
+                );
+            }
+        }
+        ExposeCommand::Join {
+            join_code,
+            name,
+            default,
+            read_only,
+            agents,
+            all_agents,
+            bases,
+            all_bases,
+            json,
+        } => {
+            let manifest = GrantManifest {
+                label: name
+                    .as_deref()
+                    .map_or_else(|| "ChatGPT".to_string(), |n| format!("ChatGPT ({n})")),
+                client: "chatgpt".to_string(),
+                capabilities: if read_only {
+                    Capability::read_only()
+                } else {
+                    Capability::all()
+                },
+                allowed_agents: if all_agents {
+                    ScopeList::All
+                } else if agents.is_empty() {
+                    ScopeList::None
+                } else {
+                    ScopeList::Allow { ids: agents }
+                },
+                allowed_knowledge_bases: if all_bases {
+                    ScopeList::All
+                } else if bases.is_empty() {
+                    ScopeList::None
+                } else {
+                    ScopeList::Allow { ids: bases }
+                },
+                allowed_projects: ScopeList::All,
+                paused: false,
+                linked: true,
+                created_at: 0,
+                updated_at: 0,
+            };
+            let joined = api
+                .join(&join_code, name.as_deref(), default, &manifest)
+                .map_err(|e| e.to_string())?;
+            if json {
+                print_json(&joined);
+            } else {
+                println!(
+                    "Attached headless node `{}` ({}) to grant `{}`.",
+                    joined.node_name, joined.node_id, joined.grant_id
+                );
+                println!("  mcp_url: {}", joined.mcp_url);
+                println!(
+                    "This instance now connects directly to {} even when your PC is offline.",
+                    joined.mcp_url
+                );
+            }
+        }
+        ExposeCommand::Nodes { grant_id, json } => {
+            let nodes = api.grant_nodes(&grant_id).map_err(|e| e.to_string())?;
+            if json {
+                print_json(&nodes);
+            } else if nodes.is_empty() {
+                println!("No nodes attached to grant {grant_id}.");
+            } else {
+                for n in &nodes {
+                    let state = if n.online { "online" } else { "offline" };
+                    let def = if n.is_default { " (default)" } else { "" };
+                    println!("{}  [{}]{}  id={}", n.node_name, state, def, n.node_id);
+                }
+            }
+        }
+        ExposeCommand::Grants { json } => {
+            let grants = api.grants().map_err(|e| e.to_string())?;
+            if json {
+                print_json(&grants);
+            } else if grants.is_empty() {
+                println!("No MCP grants configured.");
+            } else {
+                for g in &grants {
+                    let state = if g.manifest.paused {
+                        "paused"
+                    } else if g.manifest.linked {
+                        "linked"
+                    } else {
+                        "pending"
+                    };
+                    println!(
+                        "{}  [{}]  {} ({})  scopes={}",
+                        g.id,
+                        state,
+                        g.manifest.label,
+                        g.manifest.client,
+                        g.manifest.scope_string()
+                    );
+                }
+            }
+        }
+        ExposeCommand::Pause { id, resume, json } => {
+            let grant = api.set_paused(&id, !resume).map_err(|e| e.to_string())?;
+            if json {
+                print_json(&grant);
+            } else if resume {
+                println!("Resumed MCP grant {}.", grant.id);
+            } else {
+                println!("Paused MCP grant {}.", grant.id);
+            }
+        }
+        ExposeCommand::Revoke { id, json } => {
+            let deleted = api.revoke(&id).map_err(|e| e.to_string())?;
+            if json {
+                print_json(&serde_json::json!({ "id": id, "deleted": deleted }));
+            } else if deleted {
+                println!("Revoked MCP grant {id}.");
+            } else {
+                println!("No such MCP grant: {id}.");
             }
         }
     }

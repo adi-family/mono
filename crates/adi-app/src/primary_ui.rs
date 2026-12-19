@@ -109,6 +109,7 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
             document,
             "/index.html"
                 | "/interface"
+                | "/mcp-connect"
                 | "/marketplace"
                 | "/marketplace/install"
                 | "/library"
@@ -236,6 +237,8 @@ mod tests {
             "/files",
             "/files/",
             "/files/projects/demo/config.toml",
+            "/mcp-connect",
+            "/mcp-connect/",
         ] {
             let asset = ui.read(path).unwrap_or_else(|| panic!("missing {path}"));
             assert_eq!(asset.relative, "index.html", "{path}");

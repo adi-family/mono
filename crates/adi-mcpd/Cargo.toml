@@ -1,0 +1,26 @@
+[package]
+name = "adi-mcpd"
+description = "Hive-managed local MCP server daemon and ChatGPT/MCP bridge control API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+adi-config = { workspace = true }
+adi-events = { workspace = true }
+adi-mcp-server = { workspace = true }
+adi-osext = { workspace = true, features = ["signals"] }
+adi-secrets = { workspace = true }
+adi-webapp-api = { workspace = true, features = ["server"] }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

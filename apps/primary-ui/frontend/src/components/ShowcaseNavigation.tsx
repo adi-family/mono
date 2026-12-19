@@ -1,10 +1,12 @@
 import { memo } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
   BookOpen,
   FolderOpen,
   ListTree,
   MessageSquare,
+  Plug,
   Settings,
   Store,
   type LucideIcon,
@@ -13,6 +15,7 @@ import { Link } from "react-router-dom";
 
 import { cn } from "@design-system/ui";
 
+import { loadMcpBridgeStatus, mcpBridgeStatusKey } from "../lib/mcp-bridge";
 import { AdiLogo } from "./AdiLogo";
 import { EventLogButton } from "./EventLog";
 
@@ -68,7 +71,18 @@ export const ShowcaseNavigation = memo(function ShowcaseNavigation({
   pathname: string;
 }) {
   const homeActive = isActiveRoute(pathname, "/", true);
-  const settingsActive = isActiveRoute(pathname, "/settings", false);
+  const mcpActive =
+    isActiveRoute(pathname, "/settings/mcp-access", true) ||
+    isActiveRoute(pathname, "/mcp-connect", true);
+  const settingsActive = isActiveRoute(pathname, "/settings", false) && !mcpActive;
+  const mcpStatus = useQuery({
+    queryKey: mcpBridgeStatusKey(undefined),
+    queryFn: () => loadMcpBridgeStatus(undefined),
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    retry: false,
+  });
+  const mcpConnected = Boolean(mcpStatus.data?.connected);
   return (
     <nav
       data-slot="global-navigation"
@@ -106,9 +120,25 @@ export const ShowcaseNavigation = memo(function ShowcaseNavigation({
           );
         })}
       </div>
-      {/* Background failures land in the event log, above Settings, rather than in the page. */}
+      {/* Background failures land in the event log, above MCP and Settings. */}
       <div className="contents md:mt-auto md:flex md:shrink-0 md:flex-col md:items-center md:gap-1">
         <EventLogButton tabClass={tabClass} />
+        <Link
+          to="/settings/mcp-access"
+          aria-label={mcpConnected ? "ChatGPT & MCP Access (connected)" : "ChatGPT & MCP Access"}
+          title={mcpConnected ? "ChatGPT & MCP Access (connected)" : "ChatGPT & MCP Access"}
+          aria-current={mcpActive ? "page" : undefined}
+          className={cn(tabClass(mcpActive), "relative")}
+        >
+          <TabIcon icon={Plug} active={mcpActive} />
+          {mcpConnected ? (
+            <span
+              aria-hidden="true"
+              className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-emerald-500"
+            />
+          ) : null}
+          <span className="md:sr-only">MCP</span>
+        </Link>
         {/* The new settings; its own page links on to the old ones for everything not moved yet. */}
         <Link
           to="/settings"

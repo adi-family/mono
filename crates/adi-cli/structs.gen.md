@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-8 structs · 31 enums across 26 files.
+8 structs · 32 enums across 26 files.
 
 ## Index
 
@@ -24,7 +24,7 @@
 - [`src/logs.rs`](#srclogsrs) — `LogsCommand`
 - [`src/main.rs`](#srcmainrs) — `Cli`, `Command`
 - [`src/marketplace.rs`](#srcmarketplacers) — `MarketplaceCommand`
-- [`src/mcp.rs`](#srcmcprs) — `McpCommand`
+- [`src/mcp.rs`](#srcmcprs) — `McpCommand`, `ExposeCommand`
 - [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`
 - [`src/projects.rs`](#srcprojectsrs) — `ProjectsCommand`, `WorkspaceCommand`, `HookCommand`, `WorkspaceRow`, `HookRow`
 - [`src/qr.rs`](#srcqrrs) — `Rendered`
@@ -1474,7 +1474,88 @@ pub(crate) enum McpCommand {
         #[arg(long)]
         agent: Option<String>,
     },
+    Expose {
+        #[command(subcommand)]
+        command: ExposeCommand,
+    },
     Llm(crate::llm_help::LlmHelp),
+}
+```
+
+### enum `ExposeCommand`
+
+```rust
+#[derive(Debug, Subcommand)]
+pub(crate) enum ExposeCommand {
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Pair {
+        #[arg(long, default_value = "ChatGPT")]
+        label: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "chatgpt")]
+        client: String,
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        #[arg(long, conflicts_with = "agents")]
+        all_agents: bool,
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        #[arg(long, conflicts_with = "bases")]
+        all_bases: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Invite {
+        grant_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Join {
+        join_code: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        default: bool,
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        #[arg(long, conflicts_with = "agents")]
+        all_agents: bool,
+        #[arg(long = "base")]
+        bases: Vec<String>,
+        #[arg(long, conflicts_with = "bases")]
+        all_bases: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Nodes {
+        grant_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Grants {
+        #[arg(long)]
+        json: bool,
+    },
+    Pause {
+        id: String,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Revoke {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 ```
 

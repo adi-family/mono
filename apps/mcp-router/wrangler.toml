@@ -1,0 +1,36 @@
+# Cloudflare Worker config for the MCP gateway & OAuth 2.1 Authorization Server (mcp.withadi.dev).
+#
+# Secrets (set via `wrangler secret put <NAME>`, never committed):
+#   ROUTER_SECRET           — HMAC key signing JWT access tokens and node bridge tokens
+#   OPENAI_APPS_CHALLENGE   — optional plain-text token for /.well-known/openai-apps-challenge
+#
+# Local dev: bun x wrangler dev
+# Deploy:    bun x wrangler d1 migrations apply adi-mcp-router-state --remote && bun x wrangler deploy
+
+name = "adi-mcp-router"
+main = "src/index.ts"
+compatibility_date = "2025-06-01"
+
+routes = [
+  { pattern = "mcp.withadi.dev", custom_domain = true },
+]
+
+[vars]
+ROUTER_URL = "https://mcp.withadi.dev"
+# Number of sharded hibernatable Durable Objects holding node WebSockets.
+# Packing multiple idle WebSockets per shard caps duration cost while hibernation keeps idle at $0.
+SHARD_COUNT = "64"
+
+[[durable_objects.bindings]]
+name = "NODE_SHARD"
+class_name = "NodeShard"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NodeShard"]
+
+[[d1_databases]]
+binding = "MCP_STATE"
+database_name = "adi-mcp-router-state"
+database_id = "e5329f4d-6b66-4590-922b-5bcc1ed662bd"
+migrations_dir = "migrations"
