@@ -67,11 +67,14 @@ impl JsonRpcResponse {
 
 /// `OpenAI` Apps SDK & MCP 2025 tool annotations.
 ///
-/// `OpenAI` strictly requires explicit boolean hints on every tool for `ChatGPT` Apps review.
+/// `OpenAI` and Anthropic directory reviews expect explicit boolean hints and a human-readable
+/// `title` inside `annotations` on every tool.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub read_only_hint: bool,
     pub destructive_hint: bool,
     pub open_world_hint: bool,

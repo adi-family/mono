@@ -19,5 +19,6 @@
     "tasks",
     "self-hosted",
     "mcp"
-  ]
+  ],
+  "icon": "./.claude-plugin/icon.png"
 }

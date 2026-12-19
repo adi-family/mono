@@ -156,10 +156,28 @@ mod tests {
         assert!(!tools.is_empty());
         for tool in tools {
             let ann = &tool["annotations"];
+            assert!(
+                ann.get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.trim().is_empty()),
+                "missing annotations.title on {tool}"
+            );
             assert!(ann["readOnlyHint"].is_boolean(), "{tool}");
             assert!(ann["destructiveHint"].is_boolean(), "{tool}");
             assert!(ann["openWorldHint"].is_boolean(), "{tool}");
             assert!(ann["idempotentHint"].is_boolean(), "{tool}");
+            if let Some(props) = tool["inputSchema"]["properties"].as_object() {
+                for (param, schema) in props {
+                    assert!(
+                        schema
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| !t.is_empty()),
+                        "missing type on parameter {param} of {}",
+                        tool["name"]
+                    );
+                }
+            }
         }
     }
 

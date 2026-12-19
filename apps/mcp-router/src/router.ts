@@ -1296,6 +1296,7 @@ const NODES_LIST_TOOL = {
     additionalProperties: false,
   },
   annotations: {
+    title: "List Connected ADI Nodes",
     readOnlyHint: true,
     destructiveHint: false,
     openWorldHint: false,

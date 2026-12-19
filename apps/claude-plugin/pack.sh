@@ -12,9 +12,8 @@ rm -f "$OUT_ZIP"
   cd "$ROOT"
   COPYFILE_DISABLE=1 zip -r -X "$OUT_ZIP" \
     .claude-plugin/plugin.json \
+    .claude-plugin/icon.png \
     .mcp.json \
-    assets/icon.png \
-    assets/icon.svg \
     skills \
     README.md \
     -x '*.DS_Store' '*/.DS_Store' '__MACOSX/*'

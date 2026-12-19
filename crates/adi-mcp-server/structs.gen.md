@@ -407,9 +407,11 @@ pub struct JsonRpcResponse {
 `OpenAI` Apps SDK & MCP 2025 tool annotations.
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub read_only_hint: bool,
     pub destructive_hint: bool,
     pub open_world_hint: bool,

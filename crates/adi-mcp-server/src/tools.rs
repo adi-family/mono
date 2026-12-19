@@ -19,6 +19,7 @@ use crate::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
 use crate::turn::{DEFAULT_WAIT_SECS, MAX_WAIT_SECS, TurnOutcome, wait_for_turn};
 
 const READ_ONLY: ToolAnnotations = ToolAnnotations {
+    title: None,
     read_only_hint: true,
     destructive_hint: false,
     open_world_hint: false,
@@ -26,6 +27,7 @@ const READ_ONLY: ToolAnnotations = ToolAnnotations {
 };
 
 const WRITE_NON_DESTRUCTIVE: ToolAnnotations = ToolAnnotations {
+    title: None,
     read_only_hint: false,
     destructive_hint: false,
     open_world_hint: false,
@@ -33,6 +35,7 @@ const WRITE_NON_DESTRUCTIVE: ToolAnnotations = ToolAnnotations {
 };
 
 const WRITE_IDEMPOTENT: ToolAnnotations = ToolAnnotations {
+    title: None,
     read_only_hint: false,
     destructive_hint: false,
     open_world_hint: false,
@@ -40,6 +43,7 @@ const WRITE_IDEMPOTENT: ToolAnnotations = ToolAnnotations {
 };
 
 const AGENT_OPEN_WORLD: ToolAnnotations = ToolAnnotations {
+    title: None,
     read_only_hint: false,
     destructive_hint: false,
     open_world_hint: true,
@@ -47,6 +51,7 @@ const AGENT_OPEN_WORLD: ToolAnnotations = ToolAnnotations {
 };
 
 const DESTRUCTIVE_IDEMPOTENT: ToolAnnotations = ToolAnnotations {
+    title: None,
     read_only_hint: false,
     destructive_hint: true,
     open_world_hint: false,
@@ -296,7 +301,11 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "result": { "description": "Optional structured completion payload." }
+                    "result": {
+                        "type": "object",
+                        "description": "Optional structured completion payload.",
+                        "additionalProperties": true
+                    }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -422,6 +431,12 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
             annotations: DESTRUCTIVE_IDEMPOTENT,
             meta: None,
         });
+    }
+
+    for tool in &mut tools {
+        if tool.annotations.title.is_none() {
+            tool.annotations.title = Some(tool.title.clone());
+        }
     }
 
     tools
