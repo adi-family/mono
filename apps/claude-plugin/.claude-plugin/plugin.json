@@ -8,6 +8,7 @@
     "url": "https://withadi.dev"
   },
   "homepage": "https://withadi.dev",
+  "documentationUrl": "https://docs.withadi.dev",
   "privacyPolicyUrl": "https://withadi.dev/privacy",
   "repository": "https://github.com/adi-family/claude-plugin",
   "license": "BUSL-1.1",
