@@ -1,26 +1,24 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Link2, Plug, RefreshCw, Server, Shield, Trash2 } from "lucide-react";
+import { Check, ChevronDown, Copy, Plug, RefreshCw, Server, Shield, Trash2 } from "lucide-react";
 
 import { Button, Card, SettingsSection, Switch } from "@design-system/ui";
 
+import { useChatFleet } from "../../lib/app-chat-selection";
 import { sourceName } from "../../lib/app-chat-sources";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
-  ALL_CAPABILITIES,
-  READ_ONLY_CAPABILITIES,
   inviteMcpNode,
   joinMcpGrant,
+  loadGrantNodes,
   loadMcpBridgeGrants,
   loadMcpBridgeStatus,
   mcpBridgeGrantsKey,
   mcpBridgeStatusKey,
-  pairMcpGrant,
   pauseMcpGrant,
   revokeMcpGrant,
   type InvitedMcpNode,
   type McpGrant,
-  type PairedMcpGrant,
   type ScopeList,
 } from "../../lib/mcp-bridge";
 import { LoadProblem, StatusBadge } from "./shared";
@@ -46,6 +44,190 @@ function CopyButton({ value, label = "Copy" }: { value: string; label?: string }
   );
 }
 
+function RemoteMachinesPanel({
+  grant,
+  source,
+  onError,
+}: {
+  grant: McpGrant;
+  source: string | undefined;
+  onError: (msg: string | null) => void;
+}) {
+  const queryClient = useQueryClient();
+  const { fleetNodes } = useChatFleet();
+  const [attachingNode, setAttachingNode] = useState<string | null>(null);
+  const [attachedNotice, setAttachedNotice] = useState<string | null>(null);
+  const [invite, setInvite] = useState<InvitedMcpNode | null>(null);
+  const [inviting, setInviting] = useState(false);
+
+  const nodesQuery = useQuery({
+    queryKey: ["mcp-bridge", "grant-nodes", source ?? "local", grant.id],
+    queryFn: () => loadGrantNodes(source, grant.id),
+    refetchInterval: 10_000,
+  });
+
+  const attachedNodes = nodesQuery.data ?? [];
+  const attachedNames = new Set(attachedNodes.map((n) => n.node_name.toLowerCase()));
+  const availableFleetNodes = fleetNodes.filter(
+    (n) => !n.locked && n.node !== source && !attachedNames.has(n.node.toLowerCase()),
+  );
+
+  async function handleAttachFleetNode(petname: string) {
+    setAttachingNode(petname);
+    setAttachedNotice(null);
+    onError(null);
+    try {
+      const minted = await inviteMcpNode(source, grant.id);
+      await joinMcpGrant(
+        petname,
+        minted.join_code,
+        {
+          label: grant.manifest.label || "ChatGPT",
+          client: grant.manifest.client || "chatgpt",
+          capabilities: grant.manifest.capabilities,
+          allowed_agents: grant.manifest.allowed_agents,
+          allowed_knowledge_bases: grant.manifest.allowed_knowledge_bases,
+          allowed_projects: grant.manifest.allowed_projects,
+          paused: false,
+          linked: true,
+        },
+        petname,
+      );
+      setAttachedNotice(
+        `Connected "${petname}". It now talks directly to mcp.withadi.dev even when this machine is offline.`,
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ["mcp-bridge", "grant-nodes", source ?? "local", grant.id],
+        }),
+        queryClient.invalidateQueries({ queryKey: mcpBridgeGrantsKey(petname) }),
+        queryClient.invalidateQueries({ queryKey: mcpBridgeStatusKey(petname) }),
+      ]);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAttachingNode(null);
+    }
+  }
+
+  async function handleGenerateSshCommand() {
+    setInviting(true);
+    onError(null);
+    try {
+      const minted = await inviteMcpNode(source, grant.id);
+      setInvite(minted);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInviting(false);
+    }
+  }
+
+  return (
+    <div className="mt-3 rounded-lg border border-border bg-muted/30 p-3.5 space-y-3">
+      <div className="space-y-1.5">
+        <div className="text-xs font-medium text-muted-foreground">Machines on this connection</div>
+        {nodesQuery.isPending ? (
+          <div className="text-xs text-muted-foreground">Loading machines…</div>
+        ) : attachedNodes.length === 0 ? (
+          <div className="text-xs text-muted-foreground">This machine only.</div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {attachedNodes.map((n) => (
+              <div
+                key={n.node_id}
+                className="flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-xs"
+              >
+                <span
+                  aria-hidden="true"
+                  className={
+                    n.online
+                      ? "size-1.5 rounded-full bg-emerald-500"
+                      : "size-1.5 rounded-full bg-muted-foreground/40"
+                  }
+                />
+                <span className="font-mono">{n.node_name}</span>
+                <span className="text-muted-foreground">{n.online ? "online" : "offline"}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {availableFleetNodes.length > 0 && (
+        <div className="space-y-1.5 border-t border-border pt-3">
+          <div className="text-xs font-medium text-muted-foreground">
+            Add from your ADI Fleet (1-click)
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {availableFleetNodes.map((node) => {
+              const busy = attachingNode === node.node;
+              return (
+                <Button
+                  key={node.node}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleAttachFleetNode(node.node)}
+                  disabled={attachingNode !== null}
+                  disabledReason={`Connecting ${attachingNode ?? node.node}…`}
+                >
+                  <Server className="h-3.5 w-3.5" />
+                  <span>{busy ? `Connecting ${node.node}…` : `Connect ${node.node}`}</span>
+                </Button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {attachedNotice && (
+        <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">
+          {attachedNotice}
+        </div>
+      )}
+
+      <div className="space-y-2 border-t border-border pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs text-muted-foreground">
+            Need to add a standalone / headless server not in your Fleet?
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleGenerateSshCommand}
+            disabled={inviting}
+            disabledReason="Generating join command…"
+          >
+            <Server className="h-3.5 w-3.5" />
+            <span>
+              {inviting ? "Generating…" : invite ? "Refresh SSH Command" : "Get SSH Command"}
+            </span>
+          </Button>
+        </div>
+
+        {invite && (
+          <div className="rounded-md border border-border bg-background p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-muted-foreground">
+                Run on the remote server (valid {Math.round(invite.expires_in / 60)} min):
+              </div>
+              <CopyButton
+                value={`adi-mono mcp expose join ${invite.join_code} --name server-1 --all-agents --all-bases`}
+                label="Copy Command"
+              />
+            </div>
+            <pre className="overflow-x-auto rounded bg-muted/60 px-2.5 py-2 text-xs font-mono">
+              {`adi-mono mcp expose join ${invite.join_code} --name server-1 --all-agents --all-bases`}
+            </pre>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function McpAccessSettings() {
   const [source] = useSettingsSource();
   const queryClient = useQueryClient();
@@ -62,18 +244,7 @@ export function McpAccessSettings() {
     refetchInterval: 10_000,
   });
 
-  const [label, setLabel] = useState("ChatGPT");
-  const [nodeName, setNodeName] = useState("");
-  const [readOnly, setReadOnly] = useState(false);
-  const [allAgents, setAllAgents] = useState(true);
-  const [agentList, setAgentList] = useState("");
-  const [allBases, setAllBases] = useState(true);
-  const [baseList, setBaseList] = useState("");
-  const [pairing, setPairing] = useState<PairedMcpGrant | null>(null);
-  const [invite, setInvite] = useState<InvitedMcpNode | null>(null);
-  const [joinCodeInput, setJoinCodeInput] = useState("");
-  const [joinSuccess, setJoinSuccess] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [expandedGrantId, setExpandedGrantId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   async function refreshAll() {
@@ -81,92 +252,6 @@ export function McpAccessSettings() {
       queryClient.invalidateQueries({ queryKey: mcpBridgeStatusKey(source) }),
       queryClient.invalidateQueries({ queryKey: mcpBridgeGrantsKey(source) }),
     ]);
-  }
-
-  async function handlePair() {
-    setBusy(true);
-    setActionError(null);
-    try {
-      const parseIds = (raw: string) =>
-        raw
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-      const allowed_agents: ScopeList = allAgents
-        ? { mode: "all" }
-        : parseIds(agentList).length
-          ? { mode: "allow", ids: parseIds(agentList) }
-          : { mode: "none" };
-      const allowed_knowledge_bases: ScopeList = allBases
-        ? { mode: "all" }
-        : parseIds(baseList).length
-          ? { mode: "allow", ids: parseIds(baseList) }
-          : { mode: "none" };
-
-      const result = await pairMcpGrant(
-        source,
-        {
-          label: label.trim() || "ChatGPT",
-          client: "chatgpt",
-          capabilities: readOnly ? READ_ONLY_CAPABILITIES : ALL_CAPABILITIES,
-          allowed_agents,
-          allowed_knowledge_bases,
-          allowed_projects: { mode: "all" },
-          paused: false,
-          linked: false,
-        },
-        nodeName.trim() || undefined,
-      );
-      setPairing(result);
-      await refreshAll();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleInvite(grant: McpGrant) {
-    setActionError(null);
-    try {
-      const invited = await inviteMcpNode(source, grant.id);
-      setInvite(invited);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function handleJoin() {
-    if (!joinCodeInput.trim()) return;
-    setBusy(true);
-    setActionError(null);
-    setJoinSuccess(null);
-    try {
-      const joined = await joinMcpGrant(
-        source,
-        joinCodeInput.trim(),
-        {
-          label: label.trim() || "ChatGPT",
-          client: "chatgpt",
-          capabilities: readOnly ? READ_ONLY_CAPABILITIES : ALL_CAPABILITIES,
-          allowed_agents: allAgents ? { mode: "all" } : { mode: "none" },
-          allowed_knowledge_bases: allBases ? { mode: "all" } : { mode: "none" },
-          allowed_projects: { mode: "all" },
-          paused: false,
-          linked: true,
-        },
-        nodeName.trim() || undefined,
-      );
-      setJoinCodeInput("");
-      setJoinSuccess(
-        `Attached "${joined.node_name}" directly to grant ${joined.grant_id}. It stays reachable in ChatGPT even when your PC is offline.`,
-      );
-      await refreshAll();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
   }
 
   async function handleTogglePause(grant: McpGrant) {
@@ -183,7 +268,7 @@ export function McpAccessSettings() {
     setActionError(null);
     try {
       await revokeMcpGrant(source, grant.id);
-      if (pairing?.grant_id === grant.id) setPairing(null);
+      if (expandedGrantId === grant.id) setExpandedGrantId(null);
       await refreshAll();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -197,7 +282,7 @@ export function McpAccessSettings() {
     <div className="space-y-6">
       <SettingsSection
         title="ChatGPT & Remote MCP Access"
-        description="Expose selected ADI agents, tasks, and knowledge bases to ChatGPT Apps / Connectors and other remote MCP clients while keeping all data on this machine."
+        description="Connect ChatGPT, Claude, or any remote MCP client to your ADI agents, tasks, and knowledge bases while keeping all data on your machine."
       >
         {statusQuery.isError && (
           <LoadProblem
@@ -212,12 +297,12 @@ export function McpAccessSettings() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Plug className="h-4 w-4 text-muted-foreground" />
-                <span className="font-medium text-sm">Remote MCP Bridge</span>
+                <span className="font-medium text-sm">MCP Endpoint</span>
                 <StatusBadge
-                  variant={status.connected ? "success" : "warning"}
-                  status={status.connected ? "connected" : "offline"}
+                  variant={status.connected ? "success" : "muted"}
+                  status={status.connected ? "connected" : "ready"}
                 >
-                  {status.connected ? "Connected" : "Idle / Not linked"}
+                  {status.connected ? "Connected" : "Ready to connect"}
                 </StatusBadge>
               </div>
               <Button type="button" variant="ghost" size="sm" onClick={refreshAll}>
@@ -225,264 +310,113 @@ export function McpAccessSettings() {
                 <span>Refresh</span>
               </Button>
             </div>
-            <div className="grid gap-2 text-xs text-muted-foreground sm:grid-cols-2">
-              <div className="flex items-center justify-between gap-2 rounded-md border border-border px-3 py-2">
-                <span className="truncate font-mono">{status.mcp_url}</span>
-                <CopyButton value={status.mcp_url} label="Copy URL" />
-              </div>
-              <div className="flex items-center justify-between gap-2 rounded-md border border-border px-3 py-2">
-                <span className="truncate font-mono">Node: {status.node_id}</span>
-                <CopyButton value={status.local_url} label="Local /mcp" />
-              </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-2">
+              <code className="truncate text-sm font-mono">{status.mcp_url}</code>
+              <CopyButton value={status.mcp_url} label="Copy URL" />
             </div>
+
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              Add this URL in <strong>ChatGPT</strong> (Settings → Apps / Developer Mode) or{" "}
+              <strong>Claude</strong> (Connectors). Click Connect and you’ll be redirected right
+              back here to approve in one click — no pairing code required.
+            </p>
           </Card>
         )}
 
-        <Card className="p-4 space-y-4">
-          <div className="flex items-center gap-2">
-            <Link2 className="h-4 w-4 text-muted-foreground" />
-            <h3 className="text-sm font-medium">Pair ChatGPT or an MCP Client</h3>
+        {actionError && (
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            {actionError}
           </div>
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="block space-y-1 text-xs">
-              <span className="text-muted-foreground">Connection label</span>
-              <input
-                type="text"
-                value={label}
-                onChange={(e) => setLabel(e.target.value)}
-                placeholder="ChatGPT — Personal"
-                className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm"
-              />
-            </label>
-
-            <label className="block space-y-1 text-xs">
-              <span className="text-muted-foreground">Machine name in ChatGPT</span>
-              <input
-                type="text"
-                value={nodeName}
-                onChange={(e) => setNodeName(e.target.value)}
-                placeholder="macbook or hetzner-adi"
-                className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm font-mono"
-              />
-            </label>
-
-            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-              <div>
-                <div className="text-sm font-medium">Read-only mode</div>
-                <div className="text-xs text-muted-foreground">
-                  Allow search/read only; block agent runs and writes
-                </div>
-              </div>
-              <Switch checked={readOnly} onCheckedChange={setReadOnly} />
-            </div>
-
-            <div className="space-y-2 rounded-md border border-border p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium">Allow all agents</span>
-                <Switch checked={allAgents} onCheckedChange={setAllAgents} />
-              </div>
-              {!allAgents && (
-                <input
-                  type="text"
-                  value={agentList}
-                  onChange={(e) => setAgentList(e.target.value)}
-                  placeholder="adi-agent, researcher (comma-separated)"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs font-mono"
-                />
-              )}
-            </div>
-
-            <div className="space-y-2 rounded-md border border-border p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium">Allow all knowledge bases</span>
-                <Switch checked={allBases} onCheckedChange={setAllBases} />
-              </div>
-              {!allBases && (
-                <input
-                  type="text"
-                  value={baseList}
-                  onChange={(e) => setBaseList(e.target.value)}
-                  placeholder="project:adi/practices, global/notes"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs font-mono"
-                />
-              )}
-            </div>
-          </div>
-
-          {actionError && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-              {actionError}
-            </div>
-          )}
-
-          <div className="flex items-center gap-3">
-            <Button
-              type="button"
-              onClick={handlePair}
-              disabled={busy}
-              disabledReason="Generating pairing code"
-            >
-              {busy ? "Generating…" : "Generate Pairing Code"}
-            </Button>
-          </div>
-
-          {pairing && (
-            <div className="rounded-lg border border-border bg-muted/40 p-4 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs text-muted-foreground">
-                    Pairing code (valid {Math.round(pairing.expires_in / 60)} min)
-                  </div>
-                  <div className="font-mono text-2xl font-semibold tracking-widest">
-                    {pairing.pairing_code}
-                  </div>
-                </div>
-                <CopyButton value={pairing.pairing_code} label="Copy Code" />
-              </div>
-              <p className="text-xs text-muted-foreground">
-                In ChatGPT (<strong>Settings → Apps / Developer Mode</strong>), add{" "}
-                <code className="font-mono">{pairing.mcp_url}</code> and enter this code on the
-                authorization prompt.
-              </p>
-            </div>
-          )}
-        </Card>
+        )}
 
         <Card className="p-4 space-y-3">
           <div className="flex items-center gap-2">
             <Shield className="h-4 w-4 text-muted-foreground" />
-            <h3 className="text-sm font-medium">Active Grants ({grants.length})</h3>
+            <h3 className="text-sm font-medium">Active Connections ({grants.length})</h3>
           </div>
 
           {grants.length === 0 ? (
             <p className="text-xs text-muted-foreground">
-              No remote MCP clients have been paired with this node yet.
+              No AI clients connected yet. Copy the MCP URL above and add it in ChatGPT or Claude to
+              connect.
             </p>
           ) : (
             <div className="divide-y divide-border">
-              {grants.map((grant) => (
-                <div
-                  key={grant.id}
-                  className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
-                >
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium text-sm">
-                        {grant.manifest.label || grant.id}
-                      </span>
-                      <StatusBadge
-                        variant={
-                          grant.manifest.paused
-                            ? "warning"
-                            : grant.manifest.linked
-                              ? "success"
-                              : "muted"
-                        }
-                        status={
-                          grant.manifest.paused
-                            ? "paused"
-                            : grant.manifest.linked
-                              ? "linked"
-                              : "pending"
-                        }
-                      >
-                        {grant.manifest.paused
-                          ? "Paused"
-                          : grant.manifest.linked
-                            ? "Linked"
-                            : "Pending"}
-                      </StatusBadge>
+              {grants.map((grant) => {
+                const expanded = expandedGrantId === grant.id;
+                return (
+                  <div key={grant.id} className="py-3 first:pt-0 last:pb-0">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-sm">
+                            {grant.manifest.label || grant.id}
+                          </span>
+                          <StatusBadge
+                            variant={
+                              grant.manifest.paused
+                                ? "warning"
+                                : grant.manifest.linked
+                                  ? "success"
+                                  : "muted"
+                            }
+                            status={
+                              grant.manifest.paused
+                                ? "paused"
+                                : grant.manifest.linked
+                                  ? "linked"
+                                  : "pending"
+                            }
+                          >
+                            {grant.manifest.paused
+                              ? "Paused"
+                              : grant.manifest.linked
+                                ? "Connected"
+                                : "Pending"}
+                          </StatusBadge>
+                        </div>
+                        <div className="text-xs text-muted-foreground font-mono">
+                          agents: {formatScope(grant.manifest.allowed_agents)} · knowledge:{" "}
+                          {formatScope(grant.manifest.allowed_knowledge_bases)}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          variant={expanded ? "secondary" : "outline"}
+                          size="sm"
+                          onClick={() => setExpandedGrantId(expanded ? null : grant.id)}
+                        >
+                          <Server className="h-3.5 w-3.5" />
+                          <span>Remote Machines</span>
+                          <ChevronDown
+                            className={`h-3.5 w-3.5 transition-transform ${expanded ? "rotate-180" : ""}`}
+                          />
+                        </Button>
+                        <Switch
+                          checked={!grant.manifest.paused}
+                          onCheckedChange={() => handleTogglePause(grant)}
+                          aria-label={`Toggle ${grant.manifest.label}`}
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleRevoke(grant)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                          <span>Revoke</span>
+                        </Button>
+                      </div>
                     </div>
-                    <div className="text-xs text-muted-foreground font-mono">
-                      {grant.id} · agents: {formatScope(grant.manifest.allowed_agents)} · bases:{" "}
-                      {formatScope(grant.manifest.allowed_knowledge_bases)}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleInvite(grant)}
-                    >
-                      <Server className="h-3.5 w-3.5" />
-                      <span>Add Headless Node</span>
-                    </Button>
-                    <Switch
-                      checked={!grant.manifest.paused}
-                      onCheckedChange={() => handleTogglePause(grant)}
-                      aria-label={`Toggle ${grant.manifest.label}`}
-                    />
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleRevoke(grant)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                      <span>Revoke</span>
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
 
-          {invite && (
-            <div className="rounded-lg border border-border bg-muted/40 p-4 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs text-muted-foreground">
-                    Headless node join code for {invite.grant_id} (valid{" "}
-                    {Math.round(invite.expires_in / 60)} min)
+                    {expanded && (
+                      <RemoteMachinesPanel grant={grant} source={source} onError={setActionError} />
+                    )}
                   </div>
-                  <div className="font-mono text-xl font-semibold tracking-widest">
-                    {invite.join_code}
-                  </div>
-                </div>
-                <CopyButton
-                  value={`adi-mono mcp expose join ${invite.join_code} --name server-1 --all-agents --all-bases`}
-                  label="Copy SSH Command"
-                />
-              </div>
-              <p className="text-xs text-muted-foreground">
-                Run on any remote/headless ADI machine so it connects directly to{" "}
-                <code className="font-mono">mcp.withadi.dev</code> even when your PC is off.
-              </p>
-            </div>
-          )}
-        </Card>
-
-        <Card className="p-4 space-y-3">
-          <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-muted-foreground" />
-            <h3 className="text-sm font-medium">Join Existing ChatGPT Connection</h3>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            Attach this machine directly to an existing ChatGPT grant using a join code from another
-            ADI node — no re-login in ChatGPT needed.
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={joinCodeInput}
-              onChange={(e) => setJoinCodeInput(e.target.value)}
-              placeholder="XXXX-YYYY"
-              className="rounded-md border border-border bg-background px-3 py-1.5 text-sm font-mono uppercase tracking-wider"
-            />
-            <Button
-              type="button"
-              onClick={handleJoin}
-              disabled={busy || !joinCodeInput.trim()}
-              disabledReason={busy ? "Joining grant" : "Enter a join code first"}
-            >
-              Attach Node
-            </Button>
-          </div>
-          {joinSuccess && (
-            <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">
-              {joinSuccess}
+                );
+              })}
             </div>
           )}
         </Card>
