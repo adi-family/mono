@@ -4,7 +4,9 @@
 //! to serve a build from disk. API handlers and shared DTOs live in `adi_webapp_api`.
 
 mod awaits;
+mod calls;
 mod channels;
+mod custom_chats;
 mod event_log;
 mod lease_worker;
 mod leases;
@@ -80,6 +82,7 @@ struct App {
     start: Instant,
     reads: Reads,
     live: live::Hub,
+    calls: calls::CallHub,
 }
 
 /// Owns the in-process mesh daemon; the mutex serializes start, stop, and join.
@@ -379,6 +382,7 @@ async fn main() -> anyhow::Result<()> {
         start,
         reads: Reads::default(),
         live: live::Hub::default(),
+        calls: calls::CallHub::default(),
     });
 
     live::start(Arc::clone(&app));
@@ -477,6 +481,11 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
     if req.method == "GET" && req.route_path() == "/api/ws" && req.is_websocket_upgrade() {
         record_api_access(&req, 101, started, 0);
         return live::serve(stream, &req, app).await;
+    }
+
+    if req.method == "GET" && req.route_path() == "/api/calls/ws" && req.is_websocket_upgrade() {
+        record_api_access(&req, 101, started, 0);
+        return calls::serve(stream, &req, app, fleet_sender(&req)).await;
     }
 
     // Binary responses bypass the JSON router.
@@ -626,7 +635,7 @@ async fn answer(app: &Arc<App>, req: http::Request) -> Arc<Response> {
 }
 
 /// Handle async routes, or return `None` for dispatch on the blocking pool.
-async fn async_route(app: &App, req: &http::Request) -> Option<Response> {
+async fn async_route(app: &Arc<App>, req: &http::Request) -> Option<Response> {
     // Preserve the query string for the remote router.
     if let Some((node, path)) = viewer::split_node_path(&req.path) {
         return Some(
@@ -677,6 +686,14 @@ async fn async_route(app: &App, req: &http::Request) -> Option<Response> {
         ("POST", "/api/secrets/refresh") => refresh_secret(&app.secrets, &req.body).await,
         ("POST", "/api/dashboards/transfer") => {
             transfer::transfer_dashboard(&app.projects, &app.ports, &req.body).await
+        }
+        ("GET", "/api/calls") => calls::list_active(app),
+        ("GET", "/api/custom-chats") => custom_chats::list(app).await,
+        ("GET", "/api/custom-chats/get") => {
+            custom_chats::get(app, req.query_param("id").as_deref().unwrap_or("")).await
+        }
+        ("POST", "/api/custom-chats/message") => {
+            custom_chats::message(app, &req.body, fleet_sender(req)).await
         }
         ("GET", "/api/fleet/dashboards") => viewer::fleet_dashboards(&app.secrets).await,
         ("GET", "/api/fleet/reach") => viewer::reach(&app.secrets).await,
@@ -1269,6 +1286,16 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             &req.body,
             user_scope(projects, fleet_sender(req)).as_deref(),
         ),
+        ("GET", "/api/custom-chats") => handlers::custom_chats_list(agents),
+        ("GET", "/api/custom-chats/get") => {
+            handlers::custom_chat_get(agents, req.query_param("id").as_deref().unwrap_or(""))
+        }
+        ("POST", "/api/custom-chats/create") => handlers::custom_chat_create(agents, &req.body),
+        ("POST", "/api/custom-chats/message") => {
+            handlers::custom_chat_message(agents, &req.body, fleet_sender(req))
+        }
+        ("POST", "/api/custom-chats/update") => handlers::custom_chat_update(agents, &req.body),
+        ("POST", "/api/custom-chats/delete") => handlers::custom_chat_delete(agents, &req.body),
         ("GET", "/api/leases/session") => leases::session(
             lease_session,
             user_scope(projects, fleet_sender(req)).as_deref(),

@@ -107,7 +107,33 @@ export function KnowledgeNoteActivityFeed({
         </Link>
       </div>
 
-      {/* Chronological comment-like feed */}
+      {/* Inline @agent comment composer at top */}
+      <InlineAgentComposer
+        resetKey={`${source ?? ""}:${note.base}/${note.id}`}
+        entityRef={noteRef}
+        source={source}
+        agents={agents}
+        launchableAgents={launchableAgents}
+        preferredAgent={preferredAgent}
+        preferredBadgeLabel="Owner"
+        inputLabel="Ask an agent about this knowledge note"
+        placeholderForAgent={(agent) =>
+          agent
+            ? `@${agent} ask about or update this note… (type @ to pick an agent)`
+            : "Type @agent and your question…"
+        }
+        dataSlot="knowledge-comment-composer"
+        menuPlacement="below"
+        onStarted={(conv) => {
+          setOptimisticConvs((prev) => [
+            conv,
+            ...prev.filter((c) => !(c.agent === conv.agent && c.run_id === conv.run_id)),
+          ]);
+          void queryClient.invalidateQueries({ queryKey: knowledgeConversationsKey(source) });
+        }}
+      />
+
+      {/* Reverse-chronological comment-like feed (newest first) */}
       {conversationsQuery.isPending && feedItems.length === 0 ? (
         <div className="text-muted-foreground flex items-center gap-2 py-2 text-xs">
           <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
@@ -148,31 +174,6 @@ export function KnowledgeNoteActivityFeed({
       ) : (
         <p className="text-muted-foreground py-1 text-xs">No activity recorded yet</p>
       )}
-
-      {/* Inline @agent comment composer */}
-      <InlineAgentComposer
-        resetKey={`${source ?? ""}:${note.base}/${note.id}`}
-        entityRef={noteRef}
-        source={source}
-        agents={agents}
-        launchableAgents={launchableAgents}
-        preferredAgent={preferredAgent}
-        preferredBadgeLabel="Owner"
-        inputLabel="Ask an agent about this knowledge note"
-        placeholderForAgent={(agent) =>
-          agent
-            ? `@${agent} ask about or update this note… (type @ to pick an agent)`
-            : "Type @agent and your question…"
-        }
-        dataSlot="knowledge-comment-composer"
-        onStarted={(conv) => {
-          setOptimisticConvs((prev) => [
-            ...prev.filter((c) => !(c.agent === conv.agent && c.run_id === conv.run_id)),
-            conv,
-          ]);
-          void queryClient.invalidateQueries({ queryKey: knowledgeConversationsKey(source) });
-        }}
-      />
     </section>
   );
 }

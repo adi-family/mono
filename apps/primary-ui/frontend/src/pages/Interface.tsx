@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { CallStage } from "../components/call/CallStage";
 import { ChatBody } from "../components/chat/ChatBody";
 import { ChatComposerDock } from "../components/chat/ChatComposerDock";
 import { ChatHeader } from "../components/chat/ChatHeader";
@@ -9,7 +10,9 @@ import { useChatComposer } from "../lib/app-chat-composer";
 import { useChatList } from "../lib/app-chat-list";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { sameConversation } from "../lib/app-chat-sources";
+import { conversationHref } from "../lib/app-chat-transcript";
 import { useChatThread } from "../lib/app-chat-thread";
+import { callRoomKeyForConversation } from "../lib/call-protocol";
 import { useChatPreferences } from "../lib/chat-preferences";
 
 export function Interface() {
@@ -166,6 +169,14 @@ export function Interface() {
         }}
         onRefresh={retry}
       />
+
+      {active && (
+        <CallStage
+          roomKey={callRoomKeyForConversation(active)}
+          title={title}
+          href={conversationHref(active)}
+        />
+      )}
 
       {/* A refresh that fails over a loaded transcript goes to the event log; only a user's own action reports here. */}
       {(actionError || sendError) && (

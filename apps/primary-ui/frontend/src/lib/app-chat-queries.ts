@@ -4,13 +4,32 @@ import type { ConversationRef } from "./app-chat";
 import { sourceKey, type ChatFilter, type ChatGroup } from "./app-chat-sources";
 
 export const chatRoute = "/chats";
+export const customChatRoutePrefix = "/chats/custom";
 
 export function isChatRoute(pathname: string): boolean {
   return pathname === chatRoute || pathname.startsWith(`${chatRoute}/`);
 }
 
+export function isCustomChatRoute(pathname: string): boolean {
+  return pathname === customChatRoutePrefix || pathname.startsWith(`${customChatRoutePrefix}/`);
+}
+
+export function customChatRouteId(pathname: string): string {
+  if (!pathname.startsWith(`${customChatRoutePrefix}/`)) return "";
+  const raw = pathname.slice(customChatRoutePrefix.length + 1).replace(/\/+$/, "");
+  if (!raw || raw.includes("/")) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export function chatRouteRunId(pathname: string): string {
   if (!pathname.startsWith(`${chatRoute}/`)) return "";
+  if (pathname === customChatRoutePrefix || pathname.startsWith(`${customChatRoutePrefix}/`)) {
+    return "";
+  }
   const raw = pathname.slice(chatRoute.length + 1).replace(/\/+$/, "");
   if (!raw) return "";
   try {
@@ -41,6 +60,9 @@ export const chatQueryKeys = {
   all: chatRoot,
   fleet: [...chatRoot, "fleet"] as const,
   userConfig: [...chatRoot, "user-config"] as const,
+  customChats: (source?: string) => [...chatRoot, "custom-chats", sourceKey(source)] as const,
+  customChat: (id: string, source?: string) =>
+    [...chatRoot, "custom-chat", sourceKey(source), id] as const,
   voice: [...chatRoot, "voice"] as const,
   agents: (source?: string) => [...chatRoot, "agents", sourceKey(source)] as const,
   allIndexes: [...chatRoot, "conversations"] as const,

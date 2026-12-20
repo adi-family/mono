@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 /// Handshake GUID from RFC 6455 §1.3.
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Bound inbound frames and reassembled subscription messages.
+/// Default bound on inbound frames and reassembled messages (`/api/ws`).
 const MAX_PAYLOAD: usize = 64 * 1024;
 
 const OP_CONTINUATION: u8 = 0x0;
@@ -19,8 +19,8 @@ const OP_PONG: u8 = 0xA;
 /// A reassembled message or control frame from the client.
 #[derive(Debug)]
 pub enum Frame {
-    /// Binary messages close the connection; the live protocol uses JSON text.
     Text(String),
+    Binary(Vec<u8>),
     Ping(Vec<u8>),
     Pong,
     Close,
@@ -58,16 +58,24 @@ pub struct Reader {
     buf: Vec<u8>,
     fragment: Vec<u8>,
     fragment_op: u8,
+    max_payload: usize,
 }
 
 impl Reader {
     /// Start with bytes the HTTP reader consumed past the upgrade request.
     #[must_use]
     pub fn new(prefix: Vec<u8>) -> Self {
+        Self::with_max_payload(prefix, MAX_PAYLOAD)
+    }
+
+    /// Start with a custom inbound payload cap (e.g. for binary media frames on `/api/calls/ws`).
+    #[must_use]
+    pub fn with_max_payload(prefix: Vec<u8>, max_payload: usize) -> Self {
         Self {
             buf: prefix,
             fragment: Vec::new(),
             fragment_op: 0,
+            max_payload,
         }
     }
 
@@ -93,7 +101,7 @@ impl Reader {
                 self.fragment_op = opcode;
             }
             anyhow::ensure!(
-                self.fragment.len() + payload.len() <= MAX_PAYLOAD,
+                self.fragment.len() + payload.len() <= self.max_payload,
                 "websocket message too large"
             );
             self.fragment.extend_from_slice(&payload);
@@ -101,10 +109,11 @@ impl Reader {
                 continue;
             }
             let message = std::mem::take(&mut self.fragment);
-            if self.fragment_op != OP_TEXT {
-                return Ok(Some(Frame::Close));
-            }
-            return Ok(Some(Frame::Text(String::from_utf8(message)?)));
+            return match self.fragment_op {
+                OP_TEXT => Ok(Some(Frame::Text(String::from_utf8(message)?))),
+                OP_BINARY => Ok(Some(Frame::Binary(message))),
+                _ => Ok(Some(Frame::Close)),
+            };
         }
     }
 
@@ -139,7 +148,7 @@ impl Reader {
             n => (n, 0),
         };
         anyhow::ensure!(
-            len <= MAX_PAYLOAD,
+            len <= self.max_payload,
             "websocket frame too large ({len} bytes)"
         );
         anyhow::ensure!(masked, "unmasked frame from a websocket client");
@@ -178,6 +187,14 @@ impl Reader {
 /// Fails if the socket write fails.
 pub async fn write_text<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> anyhow::Result<()> {
     write_frame(w, OP_TEXT, text.as_bytes()).await
+}
+
+/// Send a binary message.
+///
+/// # Errors
+/// Fails if the socket write fails.
+pub async fn write_binary<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> anyhow::Result<()> {
+    write_frame(w, OP_BINARY, data).await
 }
 
 /// Send a ping.

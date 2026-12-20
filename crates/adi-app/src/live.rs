@@ -410,7 +410,7 @@ pub async fn serve(
                 }
                 Ok(Some(ws::Frame::Ping(payload))) => ws::write_pong(&mut wr, &payload).await,
                 Ok(Some(ws::Frame::Pong)) => Ok(()),
-                Ok(Some(ws::Frame::Close) | None) => break Ok(()),
+                Ok(Some(ws::Frame::Binary(_) | ws::Frame::Close) | None) => break Ok(()),
                 Err(e) => Err(e),
             },
             message = rx.recv() => match message {

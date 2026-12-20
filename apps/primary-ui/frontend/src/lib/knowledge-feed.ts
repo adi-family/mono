@@ -127,9 +127,9 @@ export function buildKnowledgeNoteFeedItems(
   }
 
   items.sort((a, b) => {
-    if (a.atMs !== b.atMs) return a.atMs - b.atMs;
-    const aCreated = a.type === "event" && a.kind === "created" ? 0 : 1;
-    const bCreated = b.type === "event" && b.kind === "created" ? 0 : 1;
+    if (a.atMs !== b.atMs) return b.atMs - a.atMs;
+    const aCreated = a.type === "event" && a.kind === "created" ? 1 : 0;
+    const bCreated = b.type === "event" && b.kind === "created" ? 1 : 0;
     if (aCreated !== bCreated) return aCreated - bCreated;
     return a.key.localeCompare(b.key);
   });

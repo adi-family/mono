@@ -3,8 +3,10 @@ import { Link } from "react-router-dom";
 import { Button } from "@design-system/ui";
 
 import type { Agent, ConversationRef } from "../../lib/app-chat";
-import { appConversationHref } from "../../lib/app-chat-transcript";
+import { appConversationHref, conversationHref } from "../../lib/app-chat-transcript";
+import { callRoomKeyForConversation } from "../../lib/call-protocol";
 import { AgentAvatar } from "../AgentAvatar";
+import { CallButton } from "../call/CallButton";
 import { ChatTitle } from "../ChatTitle";
 
 export interface ChatHeaderProps {
@@ -75,6 +77,13 @@ export function ChatHeader({
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        {active && (
+          <CallButton
+            roomKey={callRoomKeyForConversation(active)}
+            title={title}
+            href={conversationHref(active)}
+          />
+        )}
         {active && running && (
           <Button
             type="button"

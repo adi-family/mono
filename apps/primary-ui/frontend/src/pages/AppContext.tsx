@@ -32,6 +32,8 @@ import { copyAdiRef, formatAdiRef, type AppAdiRef } from "../lib/adi-refs";
 import { getConversationIndex, savedConversationIndex, type Conversation } from "../lib/app-chat";
 import { newChatHref } from "../lib/app-chat-model";
 import {
+  APP_LAST_OPENED_KEY,
+  APP_OPENED_EVENT,
   appContextHref,
   computeAppProgressContext,
   readAppsLastOpened,
@@ -50,6 +52,7 @@ import { knowledgeKey, loadKnowledge } from "../lib/knowledge";
 import { setKnowledgeSource } from "../lib/knowledge-source";
 import {
   formatFullTimestamp,
+  formatRelativeAge,
   formatTimelineStamp,
   loadTasksWorkspace,
   tasksWorkspaceKey,
@@ -124,6 +127,7 @@ function AppCenterCard({
       <div className="flex items-start gap-3">
         <Link
           to={href}
+          onClick={() => onOpened(app.key)}
           className="bg-muted flex size-11 shrink-0 items-center justify-center rounded-xl"
         >
           <AppTileIcon
@@ -138,6 +142,7 @@ function AppCenterCard({
           <div className="flex items-center gap-2">
             <Link
               to={href}
+              onClick={() => onOpened(app.key)}
               className="text-foreground truncate text-sm font-semibold hover:underline"
             >
               {app.name}
@@ -171,6 +176,9 @@ function AppCenterCard({
             aria-label={`Open ${app.name}`}
             title={`Open ${app.name}`}
             onClick={() => onOpened(app.key)}
+            onAuxClick={(event) => {
+              if (event.button === 1) onOpened(app.key);
+            }}
             className="text-muted-foreground hover:bg-muted hover:text-foreground inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors"
           >
             <ExternalLink aria-hidden="true" className="size-3.5" />
@@ -180,15 +188,23 @@ function AppCenterCard({
 
       {/* Last opened footer */}
       <div className="text-muted-foreground flex items-center justify-between gap-2 pt-0.5 text-xs">
-        <span
-          className="inline-flex items-center gap-1.5 text-[11px]"
-          title={lastOpenedAt ? formatFullTimestamp(lastOpenedAt) : undefined}
-        >
-          <Clock aria-hidden="true" className="size-3 shrink-0 opacity-75" />
-          {lastOpenedAt ? `Last opened ${formatTimelineStamp(lastOpenedAt)}` : "Not opened yet"}
-        </span>
+        {lastOpenedAt ? (
+          <span
+            className="inline-flex items-center gap-1.5 text-[11px]"
+            title={formatFullTimestamp(lastOpenedAt)}
+          >
+            <Clock aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+            {(() => {
+              const age = formatRelativeAge(lastOpenedAt);
+              return age === "now" ? "Opened just now" : `Last opened ${age} ago`;
+            })()}
+          </span>
+        ) : (
+          <span />
+        )}
         <Link
           to={href}
+          onClick={() => onOpened(app.key)}
           className="text-foreground inline-flex items-center gap-1 text-xs font-medium hover:underline"
         >
           Details
@@ -206,6 +222,26 @@ function AppsOverview() {
 
   useEffect(() => {
     document.title = "App Center — ADI";
+  }, []);
+
+  useEffect(() => {
+    const refresh = () => setLastOpened(readAppsLastOpened());
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === APP_LAST_OPENED_KEY) refresh();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", refresh);
+    window.addEventListener(APP_OPENED_EVENT, refresh);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener(APP_OPENED_EVENT, refresh);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   const visibleApps = useMemo(() => {
@@ -341,6 +377,10 @@ function AppContextWorkspace({
       },
     [apps, appId, source],
   );
+
+  useEffect(() => {
+    recordAppOpened(matchedApp.key);
+  }, [matchedApp.key]);
 
   useEffect(() => {
     document.title = `${matchedApp.name} — App Center — ADI`;
@@ -674,6 +714,31 @@ function AppContextWorkspace({
               </Link>
             </div>
 
+            <InlineAgentComposer
+              resetKey={`${source ?? ""}:${matchedApp.id}`}
+              entityRef={appRef}
+              source={source}
+              agents={agents}
+              launchableAgents={launchableAgents}
+              preferredAgent={ctx.preferredAgent}
+              preferredBadgeLabel="Project"
+              inputLabel={`Ask an agent about ${matchedApp.name}`}
+              placeholderForAgent={(agent) =>
+                agent
+                  ? `@${agent} check progress or start work on ${matchedApp.name}…`
+                  : `Type @agent and ask about ${matchedApp.name}…`
+              }
+              dataSlot="app-comment-composer"
+              menuPlacement="below"
+              onStarted={(conv) => {
+                setOptimisticConvs((prev) => [
+                  conv,
+                  ...prev.filter((c) => !(c.agent === conv.agent && c.run_id === conv.run_id)),
+                ]);
+                void queryClient.invalidateQueries({ queryKey: appConversationsKey(source) });
+              }}
+            />
+
             {runningSummaries.length > 0 && (
               <div className="flex flex-col gap-2">
                 <h3 className="flex items-center gap-1.5 text-xs font-medium text-[#E8532A]">
@@ -712,35 +777,11 @@ function AppContextWorkspace({
             ) : (
               runningSummaries.length === 0 && (
                 <div className="border-border text-muted-foreground rounded-xl border border-dashed px-4 py-6 text-center text-xs">
-                  No agent conversations linked to {matchedApp.name} yet. Ask an agent below to
+                  No agent conversations linked to {matchedApp.name} yet. Ask an agent above to
                   start tracking work here.
                 </div>
               )
             )}
-
-            <InlineAgentComposer
-              resetKey={`${source ?? ""}:${matchedApp.id}`}
-              entityRef={appRef}
-              source={source}
-              agents={agents}
-              launchableAgents={launchableAgents}
-              preferredAgent={ctx.preferredAgent}
-              preferredBadgeLabel="Project"
-              inputLabel={`Ask an agent about ${matchedApp.name}`}
-              placeholderForAgent={(agent) =>
-                agent
-                  ? `@${agent} check progress or start work on ${matchedApp.name}…`
-                  : `Type @agent and ask about ${matchedApp.name}…`
-              }
-              dataSlot="app-comment-composer"
-              onStarted={(conv) => {
-                setOptimisticConvs((prev) => [
-                  conv,
-                  ...prev.filter((c) => !(c.agent === conv.agent && c.run_id === conv.run_id)),
-                ]);
-                void queryClient.invalidateQueries({ queryKey: appConversationsKey(source) });
-              }}
-            />
           </section>
 
           {/* Right: Tasks Progress + Knowledge Context */}

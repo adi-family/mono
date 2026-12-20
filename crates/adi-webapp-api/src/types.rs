@@ -3545,6 +3545,153 @@ pub struct UserConfig {
     /// Local agents are named `"<agent>"`; paired-node agents are named `"<node>:<agent>"`.
     #[serde(default)]
     pub featured_agents: Vec<String>,
+    /// Paired fleet users featured/starred in this user's Chats sidebar, in display order.
+    /// Each entry is the user's fleet petname (or `<node>:<petname>` when from a remote source).
+    #[serde(default)]
+    pub featured_users: Vec<String>,
+}
+
+/// Whether a participant or message sender in a custom chat room is an agent or a human user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomChatParticipantKind {
+    Agent,
+    User,
+}
+
+/// One participant (agent or paired fleet user) in a custom chat room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatParticipant {
+    pub kind: CustomChatParticipantKind,
+    /// Agent name (for `agent`) or fleet petname (for `user`).
+    pub id: String,
+    /// Display name shown in the UI.
+    #[serde(default)]
+    pub label: String,
+    /// Optional remote machine petname when an agent belongs to a paired peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Tracks one participating agent's underlying ADI conversation run for a custom chat room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatAgentLink {
+    pub agent: String,
+    /// Remote fleet node petname when this agent runs on a paired peer; `None` for this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub run_id: String,
+    /// Next turn sequence number in the agent's transcript to inspect for new replies.
+    #[serde(default)]
+    pub synced_turn_seq: usize,
+    /// Index in `CustomChatRoom::messages` after the last message forwarded to this agent.
+    #[serde(default)]
+    pub last_prompted_msg_idx: usize,
+}
+
+/// One persisted message inside a custom chat room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatMessage {
+    pub id: String,
+    pub sender_kind: CustomChatParticipantKind,
+    pub sender_id: String,
+    pub sender_label: String,
+    /// For remote agent messages, the paired fleet node petname that ran the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_source: Option<String>,
+    pub text: String,
+    /// Unix milliseconds when the message was recorded.
+    pub at: u64,
+    /// For agent messages, the underlying agent run id so the UI can link to the full trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// Full persisted state of a custom chat room (`custom-chats/<id>.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatRoom {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub participants: Vec<CustomChatParticipant>,
+    #[serde(default)]
+    pub messages: Vec<CustomChatMessage>,
+    #[serde(default)]
+    pub agent_links: Vec<CustomChatAgentLink>,
+    #[serde(default)]
+    pub hidden: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Summary row returned by `GET /api/custom-chats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatSummary {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub participants: Vec<CustomChatParticipant>,
+    #[serde(default)]
+    pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<CustomChatMessage>,
+    #[serde(default)]
+    pub running_agents: Vec<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// `GET /api/custom-chats` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatsState {
+    #[serde(default)]
+    pub rooms: Vec<CustomChatSummary>,
+}
+
+/// `GET /api/custom-chats/get`, `POST /api/custom-chats/create`, `message`, `update` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatRoomView {
+    pub room: CustomChatRoom,
+    #[serde(default)]
+    pub running_agents: Vec<String>,
+}
+
+/// `POST /api/custom-chats/create` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCustomChat {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub participants: Vec<CustomChatParticipant>,
+}
+
+/// `POST /api/custom-chats/message` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendCustomChatMessage {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_label: Option<String>,
+}
+
+/// `POST /api/custom-chats/update` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCustomChat {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participants: Option<Vec<CustomChatParticipant>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+/// `POST /api/custom-chats/delete` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatRef {
+    pub id: String,
 }
 
 /// One band of the sessions rail — see [`AllAgentRuns::groups`]. Under `?group=project`, a band

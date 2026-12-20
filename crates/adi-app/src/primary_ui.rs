@@ -86,6 +86,15 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
                 })
         });
     let chats = document == "/chats"
+        || document == "/chats/custom"
+        || document.strip_prefix("/chats/custom/").is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.starts_with('.')
+                && rest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
         || document.strip_prefix("/chats/").is_some_and(|rest| {
             !rest.is_empty()
                 && !rest.contains('/')
@@ -234,6 +243,9 @@ mod tests {
             "/chat/",
             "/chat/designer/run-one",
             "/chat/@studio/designer/run-two",
+            "/chats/custom",
+            "/chats/custom/cc-abc123",
+            "/chats/custom/cc-abc123/",
             "/settings",
             "/settings/",
             "/settings/triggers",
@@ -283,6 +295,8 @@ mod tests {
             "/interface/unknown",
             "/chatsy",
             "/chats/a/b",
+            "/chats/custom/a/b",
+            "/chats/custom/.hidden",
             "/chats/.hidden",
             "/library/unknown",
             "/chatty",

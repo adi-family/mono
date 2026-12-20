@@ -109,7 +109,7 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
             <div
               data-slot="app-agent-card"
               className={cn(
-                "hover:bg-foreground/5 flex w-full min-w-0 items-center gap-1 rounded-lg px-1 py-1.5 transition-colors",
+                "hover:bg-foreground/5 flex w-full min-w-0 items-center gap-1 rounded-lg py-1.5 pr-1 pl-2 transition-colors",
                 canDragAgent && "cursor-grab select-none active:cursor-grabbing",
                 isSelectedAgent && "bg-foreground/6",
               )}
@@ -146,31 +146,9 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
               <button
                 type="button"
                 draggable={false}
-                data-slot="app-conversation-group-toggle"
-                aria-expanded={!isCollapsed}
-                aria-label={
-                  isCollapsed
-                    ? `Expand ${agentMeta.displayName}`
-                    : `Collapse ${agentMeta.displayName}`
-                }
-                className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2"
-                onPointerDown={(event) => event.stopPropagation()}
-                onClick={toggleCollapsed}
-              >
-                <ChevronDown
-                  aria-hidden="true"
-                  className={cn(
-                    "size-3.5 shrink-0 transition-transform",
-                    isCollapsed && "-rotate-90",
-                  )}
-                />
-              </button>
-              <button
-                type="button"
-                draggable={false}
                 data-slot="app-agent-open"
                 className={cn(
-                  "focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-md pr-1 text-left outline-none focus-visible:ring-2",
+                  "focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2",
                   canDragAgent && "cursor-grab active:cursor-grabbing",
                   !agentMeta.launchable && "cursor-default",
                 )}
@@ -195,6 +173,28 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
                 }}
               >
                 <AgentCardContent agent={agentMeta} />
+              </button>
+              <button
+                type="button"
+                draggable={false}
+                data-slot="app-conversation-group-toggle"
+                aria-expanded={!isCollapsed}
+                aria-label={
+                  isCollapsed
+                    ? `Expand ${agentMeta.displayName}`
+                    : `Collapse ${agentMeta.displayName}`
+                }
+                className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2"
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={toggleCollapsed}
+              >
+                <ChevronDown
+                  aria-hidden="true"
+                  className={cn(
+                    "size-3.5 shrink-0 transition-transform",
+                    isCollapsed && "-rotate-90",
+                  )}
+                />
               </button>
             </div>
           )}

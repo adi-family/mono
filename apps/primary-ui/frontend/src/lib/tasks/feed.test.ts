@@ -58,12 +58,12 @@ describe("buildTaskFeedItems", () => {
     );
 
     assert.equal(items.length, 4);
-    assert.equal(items[0].type, "event");
-    assert.equal(items[1].type, "conversation");
-    assert.equal(items[1].conversation.run_id, "run-1");
-    assert.equal(items[2].type, "event");
-    assert.equal(items[3].type, "conversation");
-    assert.equal(items[3].conversation.run_id, "run-2");
+    assert.equal(items[0].type, "conversation");
+    assert.equal(items[0].conversation.run_id, "run-2");
+    assert.equal(items[1].type, "event");
+    assert.equal(items[2].type, "conversation");
+    assert.equal(items[2].conversation.run_id, "run-1");
+    assert.equal(items[3].type, "event");
   });
 });
 

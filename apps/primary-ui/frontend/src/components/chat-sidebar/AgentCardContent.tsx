@@ -94,10 +94,10 @@ export function AgentDragPreview({
       }}
       className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-grabbing items-center gap-2 rounded-lg border px-2 py-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
     >
+      <AgentCardContent agent={agent} interactive={false} />
       <ChevronDown
         className={cn("text-muted-foreground size-3.5 shrink-0", drag.collapsed && "-rotate-90")}
       />
-      <AgentCardContent agent={agent} interactive={false} />
     </div>,
     document.body,
   );

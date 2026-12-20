@@ -24,7 +24,7 @@ function toMillis(ts: number): number {
 
 /**
  * Merge task conversations (including optimistic just-started threads) and lifecycle
- * activity events into one chronological comment-style stream (oldest -> newest).
+ * activity events into one reverse-chronological comment-style stream (newest -> oldest).
  */
 export function buildTaskFeedItems(
   conversations: readonly TaskConversation[],
@@ -67,9 +67,9 @@ export function buildTaskFeedItems(
   });
 
   items.sort((a, b) => {
-    if (a.atMs !== b.atMs) return a.atMs - b.atMs;
-    const aCreated = a.type === "event" && a.event.kind === "created" ? 0 : 1;
-    const bCreated = b.type === "event" && b.event.kind === "created" ? 0 : 1;
+    if (a.atMs !== b.atMs) return b.atMs - a.atMs;
+    const aCreated = a.type === "event" && a.event.kind === "created" ? 1 : 0;
+    const bCreated = b.type === "event" && b.event.kind === "created" ? 1 : 0;
     if (aCreated !== bCreated) return aCreated - bCreated;
     return a.key.localeCompare(b.key);
   });

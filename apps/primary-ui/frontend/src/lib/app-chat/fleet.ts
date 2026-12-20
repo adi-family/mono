@@ -10,6 +10,11 @@ export function agentFeatureId(name: string, source?: string): string {
   return source ? `${source}:${name}` : name;
 }
 
+/** Stable identifier for a paired fleet user in `UserConfig.featured_users`. */
+export function userFeatureId(petname: string, source?: string): string {
+  return source ? `${source}:${petname}` : petname;
+}
+
 function fleetNodesOf(data: JsonObject): FleetNode[] {
   return array(data.nodes).map((value) => {
     const node = object(value);
@@ -31,31 +36,47 @@ export function savedFleetNodes(storage?: Storage): Saved<FleetNode[]> | undefin
   return readSaved(savedFleetKey, fromSaved(fleetNodesOf), storage);
 }
 
-function userConfigOf(data: JsonObject): UserConfig {
-  const list = Array.isArray(data.featured_agents) ? data.featured_agents : [];
+function dedupeStrings(raw: unknown): string[] {
+  const list = Array.isArray(raw) ? raw : [];
   const seen = new Set<string>();
-  const featured_agents: string[] = [];
+  const out: string[] = [];
   for (const item of list) {
     if (typeof item !== "string") continue;
     const trimmed = item.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
-    featured_agents.push(trimmed);
+    out.push(trimmed);
   }
-  return { featured_agents };
+  return out;
+}
+
+function userConfigOf(data: JsonObject): UserConfig {
+  return {
+    featured_agents: dedupeStrings(data.featured_agents),
+    featured_users: dedupeStrings(data.featured_users),
+  };
 }
 
 export async function getUserConfig(signal?: AbortSignal): Promise<UserConfig> {
   const config = userConfigOf(await request("/user/me/config", signal));
-  writeSaved(savedUserConfigKey, { featured_agents: config.featured_agents });
+  writeSaved(savedUserConfigKey, {
+    featured_agents: config.featured_agents,
+    featured_users: config.featured_users,
+  });
   return config;
 }
 
 export async function saveUserConfig(config: UserConfig): Promise<UserConfig> {
-  const payload = { featured_agents: config.featured_agents };
+  const payload = {
+    featured_agents: config.featured_agents,
+    featured_users: config.featured_users,
+  };
   writeSaved(savedUserConfigKey, payload);
   const saved = userConfigOf(await request("/user/me/config", undefined, payload));
-  writeSaved(savedUserConfigKey, { featured_agents: saved.featured_agents });
+  writeSaved(savedUserConfigKey, {
+    featured_agents: saved.featured_agents,
+    featured_users: saved.featured_users,
+  });
   return saved;
 }
 

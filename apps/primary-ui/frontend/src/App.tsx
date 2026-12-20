@@ -5,10 +5,12 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { Suspense } from "react";
 
 import { ChatMutationNotice } from "./components/ChatMutationNotice";
+import { FloatingCallBar } from "./components/call/FloatingCallBar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ShowcaseLayout } from "./components/ShowcaseLayout";
 import { Home } from "./pages/Home";
 import { AppChatProvider } from "./lib/app-chat-state";
+import { CallProvider } from "./lib/call-context";
 import { lazyWithRetry } from "./lib/lazy-retry";
 import { legacyChatDestination, legacyInterfaceDestination } from "./lib/primary-routes";
 
@@ -17,6 +19,9 @@ const Components = lazyWithRetry(() =>
 );
 const Interface = lazyWithRetry(() =>
   import("./pages/Interface").then((module) => ({ default: module.Interface })),
+);
+const CustomChat = lazyWithRetry(() =>
+  import("./pages/CustomChat").then((module) => ({ default: module.CustomChat })),
 );
 const EmbedMessanger = lazyWithRetry(() =>
   import("./pages/EmbedMessanger").then((module) => ({ default: module.EmbedMessanger })),
@@ -101,48 +106,53 @@ export default function App() {
   return (
     <ErrorBoundary>
       <AppChatProvider>
-        <TrailingSlashGuard />
-        <Suspense
-          fallback={
-            <p role="status" className="text-muted-foreground p-5 text-sm">
-              Loading…
-            </p>
-          }
-        >
-          <Routes>
-            <Route path="/index.html" element={<Navigate to="/" replace />} />
-            <Route path="/chat/*" element={<LegacyChatRedirect />} />
-            <Route path="/interface" element={<InterfaceRedirect />} />
-            <Route path="/embed/messanger" element={<EmbedMessanger />} />
-            <Route path="/embed/messanger/full" element={<EmbedMessanger />} />
-            <Route path="/embed/messenger" element={<EmbedMessanger />} />
-            <Route path="/embed/messenger/full" element={<EmbedMessanger />} />
-            <Route path="/embed/chat" element={<EmbedMessanger />} />
-            <Route element={<ShowcaseLayout />}>
-              <Route path="/" element={<HomeEntry />} />
-              <Route path="/apps" element={<AppContext />} />
-              <Route path="/apps/:appId" element={<AppContext />} />
-              <Route path="/tasks" element={<Tasks />} />
-              <Route path="/tasks/:taskId" element={<Tasks />} />
-              <Route path="/knowledge" element={<Knowledge />} />
-              <Route path="/files" element={<Files />} />
-              <Route path="/files/*" element={<Files />} />
-              <Route path="/analytics" element={<Analytics />} />
-              <Route path="/events" element={<Events />} />
-              <Route path="/marketplace" element={<Marketplace />} />
-              <Route path="/marketplace/install" element={<MarketplaceInstall />} />
-              <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />
-              <Route path="/settings" element={<Settings />} />
-              <Route path="/settings/:section" element={<Settings />} />
-              <Route path="/mcp-connect" element={<McpConnect />} />
-              <Route path="/library" element={<Components />} />
-              <Route path="/library/agents/layout-reviewer" element={<AgentChat />} />
-              <Route path="/chats" element={<Interface />} />
-              <Route path="/chats/:runId" element={<Interface />} />
-            </Route>
-          </Routes>
-        </Suspense>
-        <ChatMutationNotice />
+        <CallProvider>
+          <TrailingSlashGuard />
+          <Suspense
+            fallback={
+              <p role="status" className="text-muted-foreground p-5 text-sm">
+                Loading…
+              </p>
+            }
+          >
+            <Routes>
+              <Route path="/index.html" element={<Navigate to="/" replace />} />
+              <Route path="/chat/*" element={<LegacyChatRedirect />} />
+              <Route path="/interface" element={<InterfaceRedirect />} />
+              <Route path="/embed/messanger" element={<EmbedMessanger />} />
+              <Route path="/embed/messanger/full" element={<EmbedMessanger />} />
+              <Route path="/embed/messenger" element={<EmbedMessanger />} />
+              <Route path="/embed/messenger/full" element={<EmbedMessanger />} />
+              <Route path="/embed/chat" element={<EmbedMessanger />} />
+              <Route element={<ShowcaseLayout />}>
+                <Route path="/" element={<HomeEntry />} />
+                <Route path="/apps" element={<AppContext />} />
+                <Route path="/apps/:appId" element={<AppContext />} />
+                <Route path="/tasks" element={<Tasks />} />
+                <Route path="/tasks/:taskId" element={<Tasks />} />
+                <Route path="/knowledge" element={<Knowledge />} />
+                <Route path="/files" element={<Files />} />
+                <Route path="/files/*" element={<Files />} />
+                <Route path="/analytics" element={<Analytics />} />
+                <Route path="/events" element={<Events />} />
+                <Route path="/marketplace" element={<Marketplace />} />
+                <Route path="/marketplace/install" element={<MarketplaceInstall />} />
+                <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />
+                <Route path="/settings" element={<Settings />} />
+                <Route path="/settings/:section" element={<Settings />} />
+                <Route path="/mcp-connect" element={<McpConnect />} />
+                <Route path="/library" element={<Components />} />
+                <Route path="/library/agents/layout-reviewer" element={<AgentChat />} />
+                <Route path="/chats" element={<Interface />} />
+                <Route path="/chats/custom" element={<CustomChat />} />
+                <Route path="/chats/custom/:roomId" element={<CustomChat />} />
+                <Route path="/chats/:runId" element={<Interface />} />
+              </Route>
+            </Routes>
+          </Suspense>
+          <FloatingCallBar />
+          <ChatMutationNotice />
+        </CallProvider>
       </AppChatProvider>
     </ErrorBoundary>
   );

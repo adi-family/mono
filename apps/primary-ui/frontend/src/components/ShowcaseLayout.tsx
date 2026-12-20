@@ -4,7 +4,7 @@ import { Outlet, useLocation } from "react-router-dom";
 
 import { AppLayout, Button } from "@design-system/ui";
 
-import { chatRouteRunId, isChatRoute } from "../lib/app-chat-queries";
+import { chatRouteRunId, customChatRouteId, isChatRoute } from "../lib/app-chat-queries";
 import { useTheme } from "../lib/theme";
 import { ComponentSidebar } from "./ComponentSidebar";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -143,7 +143,10 @@ function resolveMobileScreen(section: RouteSection, pathname: string, search: st
     case "chats": {
       const params = new URLSearchParams(search);
       const isDetail =
-        Boolean(chatRouteRunId(pathname)) || params.has("agent") || params.has("run");
+        Boolean(chatRouteRunId(pathname)) ||
+        Boolean(customChatRouteId(pathname)) ||
+        params.has("agent") ||
+        params.has("run");
       return isDetail ? "conversation" : "chats";
     }
     case "files": {

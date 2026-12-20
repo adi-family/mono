@@ -116,7 +116,38 @@ export function TaskActivityFeed({
         </Link>
       </div>
 
-      {/* Chronological comment-like feed */}
+      {/* Inline @agent comment composer at top */}
+      <InlineAgentComposer
+        resetKey={`${source ?? ""}:${row.id}`}
+        entityRef={taskRef}
+        source={source}
+        agents={agents}
+        launchableAgents={launchableAgents}
+        preferredAgent={row.assignee}
+        preferredBadgeLabel="Assignee"
+        inputLabel="Ask an agent about this task"
+        placeholderForAgent={(agent) =>
+          agent
+            ? `@${agent} what can we do next? (type @ to pick an agent)`
+            : "Type @agent and your question…"
+        }
+        dataSlot="task-comment-composer"
+        menuPlacement="below"
+        onStarted={(conv) => {
+          const full: TaskConversation = {
+            ...conv,
+            turn_count: conv.turn_count ?? 1,
+          };
+          setOptimisticConvs((prev) => [
+            full,
+            ...prev.filter((c) => !(c.agent === full.agent && c.run_id === full.run_id)),
+          ]);
+          void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
+          void queryClient.invalidateQueries({ queryKey: taskConversationsKey(source) });
+        }}
+      />
+
+      {/* Reverse-chronological comment-like feed (newest first) */}
       {detailLoading && feedItems.length === 0 ? (
         <div className="text-muted-foreground flex items-center gap-2 py-2 text-xs">
           <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
@@ -174,36 +205,6 @@ export function TaskActivityFeed({
       ) : (
         <p className="text-muted-foreground py-1 text-xs">No activity recorded yet</p>
       )}
-
-      {/* Inline @agent comment composer */}
-      <InlineAgentComposer
-        resetKey={`${source ?? ""}:${row.id}`}
-        entityRef={taskRef}
-        source={source}
-        agents={agents}
-        launchableAgents={launchableAgents}
-        preferredAgent={row.assignee}
-        preferredBadgeLabel="Assignee"
-        inputLabel="Ask an agent about this task"
-        placeholderForAgent={(agent) =>
-          agent
-            ? `@${agent} what can we do next? (type @ to pick an agent)`
-            : "Type @agent and your question…"
-        }
-        dataSlot="task-comment-composer"
-        onStarted={(conv) => {
-          const full: TaskConversation = {
-            ...conv,
-            turn_count: conv.turn_count ?? 1,
-          };
-          setOptimisticConvs((prev) => [
-            ...prev.filter((c) => !(c.agent === full.agent && c.run_id === full.run_id)),
-            full,
-          ]);
-          void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
-          void queryClient.invalidateQueries({ queryKey: taskConversationsKey(source) });
-        }}
-      />
     </section>
   );
 }

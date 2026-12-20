@@ -4,11 +4,13 @@
 
 > The adi app: a Rust HTTP backend serving a control-panel SPA at / and a JSON API at /api, fronted by adi-hive at app.adi.
 
-30 structs · 1 enum · 2 type aliases across 11 files.
+37 structs · 2 enums · 2 type aliases across 13 files.
 
 ## Index
 
 - [`src/awaits.rs`](#srcawaitsrs) — `Posted`, `Isolated`
+- [`src/calls.rs`](#srccallsrs) — `CallPeerInfo`, `ActiveCallRoom`, `ActiveCallsResponse`, `ClientControl`, `PeerHandle`, `RoomState`, `CallHub`
+- [`src/custom_chats.rs`](#srccustom_chatsrs) — `RemoteRunId`
 - [`src/leases.rs`](#srcleasesrs) — `LeaseGranted`, `LeaseRevoked`, `Lease`, `LeaseTable`, `LeaseSummary`, `SessionInfo`, `SealedEntry`, `UnlockRequest`, `RenewRequest`
 - [`src/live.rs`](#srclivers) — `Watch`, `Topic`, `Inner`, `Hub`
 - [`src/main.rs`](#srcmainrs) — `App`, `MeshCtl`, `Reads`, `EmbeddedHit`
@@ -40,6 +42,110 @@ One sweep of this loop, run in isolation from its neighbours: a panic inside it 
 struct Isolated<'a> {
     store: &'a Events,
     label: &'static str,
+}
+```
+
+---
+
+## `src/calls.rs`
+
+### struct `CallPeerInfo`
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallPeerInfo {
+    pub slot: u16,
+    pub id: String,
+    pub name: String,
+    pub muted: bool,
+    pub video: bool,
+    pub screen: bool,
+    pub speaking: bool,
+    pub joined_at: u64,
+}
+```
+
+### struct `ActiveCallRoom`
+
+```rust
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveCallRoom {
+    pub room: String,
+    pub participants: Vec<CallPeerInfo>,
+}
+```
+
+### struct `ActiveCallsResponse`
+
+```rust
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveCallsResponse {
+    pub rooms: Vec<ActiveCallRoom>,
+}
+```
+
+### enum `ClientControl`
+
+```rust
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientControl {
+    State {
+        #[serde(default)]
+        muted: Option<bool>,
+        #[serde(default)]
+        video: Option<bool>,
+        #[serde(default)]
+        screen: Option<bool>,
+        #[serde(default)]
+        speaking: Option<bool>,
+    },
+    Rename {
+        name: String,
+    },
+}
+```
+
+### struct `PeerHandle`
+
+```rust
+struct PeerHandle {
+    info: CallPeerInfo,
+    control_tx: mpsc::Sender<String>,
+    media_tx: mpsc::Sender<Arc<Vec<u8>>>,
+}
+```
+
+### struct `RoomState`
+
+```rust
+#[derive(Default)]
+struct RoomState {
+    next_slot: u16,
+    peers: HashMap<u16, PeerHandle>,
+}
+```
+
+### struct `CallHub`
+
+```rust
+#[derive(Default)]
+pub struct CallHub {
+    rooms: Mutex<HashMap<String, RoomState>>,
+}
+```
+
+---
+
+## `src/custom_chats.rs`
+
+### struct `RemoteRunId`
+
+```rust
+#[derive(serde::Deserialize)]
+struct RemoteRunId {
+    #[serde(default)]
+    run_id: String,
 }
 ```
 
@@ -237,6 +343,7 @@ struct App {
     start: Instant,
     reads: Reads,
     live: live::Hub,
+    calls: calls::CallHub,
 }
 ```
 
@@ -434,6 +541,7 @@ A reassembled message or control frame from the client.
 #[derive(Debug)]
 pub enum Frame {
     Text(String),
+    Binary(Vec<u8>),
     Ping(Vec<u8>),
     Pong,
     Close,
@@ -450,6 +558,7 @@ pub struct Reader {
     buf: Vec<u8>,
     fragment: Vec<u8>,
     fragment_op: u8,
+    max_payload: usize,
 }
 ```
 

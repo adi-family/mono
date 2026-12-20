@@ -31,14 +31,18 @@ fn config_path(config: &Config, scope: Option<&str>) -> Option<PathBuf> {
     )
 }
 
-fn normalize(mut cfg: UserConfig) -> UserConfig {
+fn normalize_list(entries: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    cfg.featured_agents = cfg
-        .featured_agents
+    entries
         .into_iter()
         .map(|entry| entry.trim().to_string())
         .filter(|entry| !entry.is_empty() && seen.insert(entry.clone()))
-        .collect();
+        .collect()
+}
+
+fn normalize(mut cfg: UserConfig) -> UserConfig {
+    cfg.featured_agents = normalize_list(cfg.featured_agents);
+    cfg.featured_users = normalize_list(cfg.featured_users);
     cfg
 }
 
@@ -109,7 +113,7 @@ mod tests {
 
         let saved = save_user_config(
             &cfg,
-            br#"{"featured_agents":[" adi-agent ","hetzner-adi:adi-agent","adi-agent",""]}"#,
+            br#"{"featured_agents":[" adi-agent ","hetzner-adi:adi-agent","adi-agent",""],"featured_users":[" alice ","bob","alice",""]}"#,
             None,
         );
         assert_eq!(saved.status, 200);
@@ -118,15 +122,16 @@ mod tests {
             parsed.featured_agents,
             vec!["adi-agent", "hetzner-adi:adi-agent"]
         );
+        assert_eq!(parsed.featured_users, vec!["alice", "bob"]);
 
         let read_back = user_config(&cfg, None);
         assert_eq!(read_back.status, 200);
+        let read_back_parsed: UserConfig = serde_json::from_str(&read_back.body).expect("json");
         assert_eq!(
-            serde_json::from_str::<UserConfig>(&read_back.body)
-                .expect("json")
-                .featured_agents,
+            read_back_parsed.featured_agents,
             vec!["adi-agent", "hetzner-adi:adi-agent"]
         );
+        assert_eq!(read_back_parsed.featured_users, vec!["alice", "bob"]);
 
         let other = user_config(&cfg, Some("user-42"));
         assert_eq!(other.status, 200);

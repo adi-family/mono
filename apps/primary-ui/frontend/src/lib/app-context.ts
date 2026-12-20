@@ -34,7 +34,8 @@ export function appContextHref(appId: string, source?: string): string {
   return source ? `${base}?node=${encodeURIComponent(source)}` : base;
 }
 
-const APP_LAST_OPENED_KEY = "adi.apps.last-opened.v1";
+export const APP_LAST_OPENED_KEY = "adi.apps.last-opened.v1";
+export const APP_OPENED_EVENT = "adi:app-opened";
 
 export function readAppsLastOpened(): Record<string, number> {
   if (typeof window === "undefined") return {};
@@ -61,6 +62,7 @@ export function recordAppOpened(appKey: string, at = Date.now()): void {
     const map = readAppsLastOpened();
     map[appKey] = at;
     window.localStorage.setItem(APP_LAST_OPENED_KEY, JSON.stringify(map));
+    window.dispatchEvent(new CustomEvent(APP_OPENED_EVENT, { detail: { appKey, at } }));
   } catch {
     /* Ignore storage quota/unavailable errors. */
   }

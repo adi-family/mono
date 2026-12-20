@@ -16,6 +16,7 @@ import { useLocalStorageState } from "@design-system/ui";
 import { IS_PRIMARY_APP, appApiBase } from "./app-api";
 import {
   agentFeatureId,
+  userFeatureId,
   agentsFromWire,
   fleetNodesFromWire,
   getAgents,
@@ -46,6 +47,7 @@ import {
   chatRouteRunId,
   fleetPollMs,
   isChatRoute,
+  isCustomChatRoute,
   queryOutcomes,
 } from "./app-chat-queries";
 import {
@@ -157,7 +159,12 @@ function useSelectionState() {
     () => userConfigQuery.data?.featured_agents ?? [],
     [userConfigQuery.data],
   );
+  const featuredUsers = useMemo(
+    () => userConfigQuery.data?.featured_users ?? [],
+    [userConfigQuery.data],
+  );
   const featuredSet = useMemo(() => new Set(featuredAgents), [featuredAgents]);
+  const featuredUserSet = useMemo(() => new Set(featuredUsers), [featuredUsers]);
   const hasUserConfig = userConfigQuery.data !== undefined;
   const { states: remoteGraphqlStates } = useRemoteGraphqlStates(sourceList);
   const liveLegacyAgents = useLiveEndpoints(
@@ -330,15 +337,21 @@ function useSelectionState() {
     setLastLaunchedAgent(launched);
   }
 
-  function updateFeaturedAgents(next: string[]) {
-    const deduped = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
-    const optimistic: UserConfig = { featured_agents: deduped };
+  function saveNextUserConfig(optimistic: UserConfig) {
     queryClient.setQueryData(chatQueryKeys.userConfig, optimistic);
     void saveUserConfig(optimistic)
       .then((saved) => {
         queryClient.setQueryData(chatQueryKeys.userConfig, saved);
       })
       .catch(() => {});
+  }
+
+  function updateFeaturedAgents(next: string[]) {
+    const deduped = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
+    const currentUsers =
+      queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig)?.featured_users ??
+      featuredUsers;
+    saveNextUserConfig({ featured_agents: deduped, featured_users: currentUsers });
   }
 
   function toggleFeaturedAgent(item: Pick<Agent, "name" | "source">) {
@@ -348,6 +361,23 @@ function useSelectionState() {
       featuredAgents;
     const next = current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id];
     updateFeaturedAgents(next);
+  }
+
+  function updateFeaturedUsers(next: string[]) {
+    const deduped = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
+    const currentAgents =
+      queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig)?.featured_agents ??
+      featuredAgents;
+    saveNextUserConfig({ featured_agents: currentAgents, featured_users: deduped });
+  }
+
+  function toggleFeaturedUser(petname: string, source?: string) {
+    const id = userFeatureId(petname, source);
+    const current =
+      queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig)?.featured_users ??
+      featuredUsers;
+    const next = current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id];
+    updateFeaturedUsers(next);
   }
 
   return {
@@ -367,8 +397,12 @@ function useSelectionState() {
     fleetLoading: fleetQuery.isPending,
     fleetError,
     featuredAgents,
+    featuredUsers,
+    featuredUserSet,
     toggleFeaturedAgent,
     updateFeaturedAgents,
+    toggleFeaturedUser,
+    updateFeaturedUsers,
     agents,
     agentsBySource,
     agentResults,
@@ -383,7 +417,11 @@ function useSelectionState() {
     active,
     selectionKey,
     routeNamesConversation:
-      Boolean(routeRun) || params.has("agent") || params.has("run") || params.has("draft"),
+      Boolean(routeRun) ||
+      isCustomChatRoute(pathname) ||
+      params.has("agent") ||
+      params.has("run") ||
+      params.has("draft"),
     isCurrentSelection: (key: string) =>
       latestSelection.current.key === key && isChatRoute(latestSelection.current.pathname),
     openConversation,

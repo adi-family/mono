@@ -1,14 +1,30 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Search, Star, X } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
+import { Bot, Check, MessageSquarePlus, Search, Star, User, Users, X } from "lucide-react";
 
 import { Button, cn } from "@design-system/ui";
 
 import { AgentAvatar } from "./AgentAvatar";
-import type { Agent } from "../lib/app-chat";
+import { userFeatureId, type Agent } from "../lib/app-chat";
+import { errorText } from "../lib/app-chat-errors";
 import { isLaunchable } from "../lib/app-chat-model";
+import { chatQueryKeys } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { sourceName } from "../lib/app-chat-sources";
+import {
+  createCustomChat,
+  customChatHref,
+  findDirectUserRoom,
+  listCustomChats,
+  participantKey,
+  savedCustomChats,
+  type CustomChatParticipant,
+} from "../lib/custom-chats";
+import { loadUsers, normalizeRole, usersKey, type FleetNode } from "../lib/users";
+
+type FilterTab = "all" | "agents" | "users";
 
 function agentSubtitle(agent: Agent, multipleSources: boolean): string {
   const parts: string[] = [];
@@ -21,18 +37,78 @@ function agentSubtitle(agent: Agent, multipleSources: boolean): string {
   return parts.join(" · ");
 }
 
+function userDisplayLabel(node: FleetNode): string {
+  const nick = node.nickname.trim();
+  return nick || node.petname;
+}
+
+function userSubtitle(node: FleetNode): string {
+  const parts: string[] = [];
+  const nick = node.nickname.trim();
+  if (nick && nick !== node.petname) parts.push(`@${node.petname}`);
+  parts.push(normalizeRole(node.role) === "admin" ? "Admin" : "Member");
+  if (node.active) parts.push("Online");
+  return parts.join(" · ");
+}
+
+function userInitials(label: string): string {
+  const words = label
+    .trim()
+    .split(/[\s._-]+/)
+    .filter(Boolean);
+  if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  return label.trim().slice(0, 2).toUpperCase() || "U";
+}
+
 export function FindAgentDialog({
   anchor,
   onClose,
+  initialMode = "browse",
+  initialSelected,
 }: {
   anchor: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
+  initialMode?: "browse" | "custom";
+  initialSelected?: CustomChatParticipant[];
 }) {
-  const { newChatAgents, sources, agentsLoading, newConversationOn, toggleFeaturedAgent } =
-    useChatSelection();
+  const {
+    newChatAgents,
+    sources,
+    agentsLoading,
+    featuredUserSet,
+    newConversationOn,
+    toggleFeaturedAgent,
+    toggleFeaturedUser,
+  } = useChatSelection();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [query, setQuery] = useState("");
+  const [tab, setTab] = useState<FilterTab>("all");
+  const [customMode, setCustomMode] = useState(initialMode === "custom");
+  const [roomTitle, setRoomTitle] = useState("");
+  const [selected, setSelected] = useState<CustomChatParticipant[]>(() => initialSelected ?? []);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const multipleSources = Number(sources.local) + sources.nodes.length > 1;
+
+  // Custom chats and paired fleet users are always hosted on this machine (the multimachine hub),
+  // even when the user is currently viewing a thread on a remote node.
+  const usersQuery = useQuery({
+    queryKey: usersKey(undefined),
+    queryFn: loadUsers(undefined),
+    retry: false,
+    staleTime: 15_000,
+  });
+  const roomsQuery = useQuery({
+    queryKey: chatQueryKeys.customChats(undefined),
+    queryFn: ({ signal }) => listCustomChats(signal),
+    retry: false,
+    initialData: () => savedCustomChats()?.data,
+    initialDataUpdatedAt: () => savedCustomChats()?.savedAt,
+  });
+
+  const fleetUsers = usersQuery.data?.nodes ?? [];
 
   function close(restoreFocus = true) {
     onClose();
@@ -56,25 +132,119 @@ export function FindAgentDialog({
   });
 
   const search = query.trim().toLocaleLowerCase();
-  const matches = [...newChatAgents]
-    .filter((agent) => {
-      if (!search) return true;
-      return [agent.displayName ?? "", agent.name, agent.project ?? "", sourceName(agent.source)]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(search);
-    })
-    .sort((left, right) => {
-      const starredDiff = Number(Boolean(right.starred)) - Number(Boolean(left.starred));
-      if (starredDiff !== 0) return starredDiff;
-      const launchableDiff = Number(isLaunchable(right)) - Number(isLaunchable(left));
-      if (launchableDiff !== 0) return launchableDiff;
-      return (left.displayName ?? left.name).localeCompare(right.displayName ?? right.name);
-    });
+
+  const matchingAgents = useMemo(
+    () =>
+      [...newChatAgents]
+        .filter((agent) => {
+          if (!search) return true;
+          return [
+            agent.displayName ?? "",
+            agent.name,
+            agent.project ?? "",
+            sourceName(agent.source),
+          ]
+            .join(" ")
+            .toLocaleLowerCase()
+            .includes(search);
+        })
+        .sort((left, right) => {
+          const starredDiff = Number(Boolean(right.starred)) - Number(Boolean(left.starred));
+          if (starredDiff !== 0) return starredDiff;
+          const launchableDiff = Number(isLaunchable(right)) - Number(isLaunchable(left));
+          if (launchableDiff !== 0) return launchableDiff;
+          return (left.displayName ?? left.name).localeCompare(right.displayName ?? right.name);
+        }),
+    [newChatAgents, search],
+  );
+
+  const matchingUsers = useMemo(
+    () =>
+      [...fleetUsers]
+        .filter((node) => {
+          if (!search) return true;
+          return [node.nickname, node.petname, node.role, node.key]
+            .join(" ")
+            .toLocaleLowerCase()
+            .includes(search);
+        })
+        .sort((left, right) => {
+          const leftStarred = featuredUserSet.has(userFeatureId(left.petname));
+          const rightStarred = featuredUserSet.has(userFeatureId(right.petname));
+          const starredDiff = Number(rightStarred) - Number(leftStarred);
+          if (starredDiff !== 0) return starredDiff;
+          const activeDiff = Number(Boolean(right.active)) - Number(Boolean(left.active));
+          if (activeDiff !== 0) return activeDiff;
+          return userDisplayLabel(left).localeCompare(userDisplayLabel(right));
+        }),
+    [fleetUsers, search, featuredUserSet],
+  );
+
+  const selectedKeys = useMemo(() => new Set(selected.map((p) => participantKey(p))), [selected]);
+
+  function toggleParticipant(participant: CustomChatParticipant) {
+    const key = participantKey(participant);
+    setCreateError(null);
+    setSelected((current) =>
+      current.some((item) => participantKey(item) === key)
+        ? current.filter((item) => participantKey(item) !== key)
+        : [...current, participant],
+    );
+  }
+
+  async function openDirectUserChat(node: FleetNode) {
+    const label = userDisplayLabel(node);
+    const existing = findDirectUserRoom(roomsQuery.data ?? [], node.petname);
+    if (existing) {
+      navigate(customChatHref(existing.id));
+      close(false);
+      return;
+    }
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const view = await createCustomChat({
+        title: label,
+        participants: [{ kind: "user", id: node.petname, label }],
+      });
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+      navigate(customChatHref(view.room.id));
+      close(false);
+    } catch (error) {
+      setCreateError(errorText(error));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function handleCreateCustomChat() {
+    if (selected.length === 0 || creating) return;
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const view = await createCustomChat({
+        title: roomTitle.trim(),
+        participants: selected,
+      });
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+      navigate(customChatHref(view.room.id));
+      close(false);
+    } catch (error) {
+      setCreateError(errorText(error));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  const showAgents = tab === "all" || tab === "agents";
+  const showUsers = tab === "all" || tab === "users";
+  const visibleAgents = showAgents ? matchingAgents : [];
+  const visibleUsers = showUsers ? matchingUsers : [];
+  const hasAnyMatches = visibleAgents.length > 0 || visibleUsers.length > 0;
 
   return createPortal(
     <div
-      className="bg-background/60 fixed inset-0 z-50 flex items-start justify-center p-4 pt-[12vh] backdrop-blur-[1px]"
+      className="bg-background/60 fixed inset-0 z-50 flex items-start justify-center p-4 pt-[10vh] backdrop-blur-[1px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) close();
       }}
@@ -82,17 +252,17 @@ export function FindAgentDialog({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Find agent"
+        aria-label={customMode ? "Create custom chat" : "Find agent or user"}
         data-slot="find-agent-dialog"
-        className="bg-popover text-popover-foreground border-border flex max-h-[70vh] w-full max-w-md flex-col overflow-hidden rounded-xl border shadow-lg"
+        className="bg-popover text-popover-foreground border-border flex max-h-[76vh] w-full max-w-md flex-col overflow-hidden rounded-xl border shadow-lg"
       >
         <div className="border-border flex items-center gap-2 border-b px-3 py-2.5">
           <Search aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />
           <input
             ref={inputRef}
             type="search"
-            aria-label="Search agents"
-            placeholder="Find agent…"
+            aria-label="Search agents and users"
+            placeholder={customMode ? "Search agents and users to add…" : "Find agent or user…"}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             className="placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent text-sm outline-none"
@@ -109,81 +279,364 @@ export function FindAgentDialog({
           </Button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-          {matches.length > 0 ? (
-            <ul className="space-y-0.5">
-              {matches.map((item) => {
-                const launchable = isLaunchable(item);
-                const label = item.displayName ?? item.name;
-                const subtitle = agentSubtitle(item, multipleSources);
-                return (
-                  <li
-                    key={JSON.stringify([item.source ?? "", item.name])}
-                    className="flex items-center gap-1"
+        {/* Filter tabs + Custom Chat mode toggle */}
+        <div className="border-border/70 flex items-center justify-between gap-2 border-b px-3 py-1.5">
+          <div className="flex items-center gap-1" role="tablist" aria-label="Filter people">
+            {(
+              [
+                ["all", "All", matchingAgents.length + matchingUsers.length],
+                ["agents", "Agents", matchingAgents.length],
+                ["users", "Users", matchingUsers.length],
+              ] as const
+            ).map(([value, label, count]) => (
+              <button
+                key={value}
+                type="button"
+                role="tab"
+                aria-selected={tab === value}
+                className={cn(
+                  "rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  tab === value
+                    ? "bg-foreground/10 text-foreground"
+                    : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
+                )}
+                onClick={() => setTab(value)}
+              >
+                {label}
+                <span className="text-muted-foreground ml-1 tabular-nums">{count}</span>
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            data-slot="toggle-custom-chat-mode"
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+              customMode
+                ? "bg-primary text-primary-foreground"
+                : "bg-foreground/8 text-foreground hover:bg-foreground/14",
+            )}
+            onClick={() => {
+              setCustomMode((current) => !current);
+              setCreateError(null);
+            }}
+          >
+            <MessageSquarePlus aria-hidden="true" className="size-3.5" />
+            <span>{customMode ? "Custom chat" : "New custom chat"}</span>
+          </button>
+        </div>
+
+        {/* Custom chat builder header: title + selected participant pills */}
+        {customMode && (
+          <div className="border-border/70 bg-muted/30 space-y-2 border-b px-3 py-2.5">
+            <input
+              type="text"
+              aria-label="Custom chat name"
+              placeholder="Chat name (optional)"
+              value={roomTitle}
+              onChange={(event) => setRoomTitle(event.target.value)}
+              className="border-input bg-background/80 placeholder:text-muted-foreground focus-visible:ring-ring h-8 w-full rounded-md border px-2.5 text-xs outline-none focus-visible:ring-2"
+            />
+            {selected.length > 0 ? (
+              <div className="flex flex-wrap gap-1">
+                {selected.map((p) => (
+                  <span
+                    key={participantKey(p)}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                      p.kind === "agent"
+                        ? "border-primary/30 bg-primary/10 text-foreground"
+                        : "border-emerald-500/30 bg-emerald-500/10 text-foreground",
+                    )}
                   >
+                    {p.kind === "agent" ? (
+                      <Bot aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+                    ) : (
+                      <User aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+                    )}
+                    <span className="max-w-36 truncate">
+                      {p.label}
+                      {p.source ? ` · ${p.source}` : ""}
+                    </span>
                     <button
                       type="button"
-                      data-slot="find-agent-item"
-                      data-agent={item.name}
-                      data-source={item.source ?? ""}
-                      disabled={!launchable}
-                      className="hover:bg-accent focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50"
-                      onClick={() => {
-                        newConversationOn(item.source, item.name);
-                        close(false);
-                      }}
+                      aria-label={`Remove ${p.label}`}
+                      className="text-muted-foreground hover:text-foreground ml-0.5"
+                      onClick={() => toggleParticipant(p)}
                     >
-                      <AgentAvatar avatar={item.avatar} source={item.source} size="md" />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-xs font-semibold leading-5">
-                          {label}
-                        </span>
-                        {subtitle && (
-                          <span className="text-muted-foreground block truncate text-[11px] leading-4">
-                            {subtitle}
-                          </span>
-                        )}
-                      </span>
+                      <X aria-hidden="true" className="size-3" />
                     </button>
-                    <button
-                      type="button"
-                      data-slot="find-agent-star"
-                      aria-pressed={Boolean(item.starred)}
-                      aria-label={item.starred ? `Unstar ${label}` : `Star ${label}`}
-                      title={item.starred ? "Remove from starred" : "Add to starred"}
-                      className={cn(
-                        "hover:bg-accent focus-visible:ring-ring flex size-8 shrink-0 items-center justify-center rounded-lg outline-none transition-colors focus-visible:ring-2",
-                        item.starred
-                          ? "text-amber-500"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      onClick={() => {
-                        toggleFeaturedAgent(item);
-                      }}
-                    >
-                      <Star
-                        aria-hidden="true"
-                        className={cn("size-3.5", item.starred && "fill-current")}
-                      />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="text-muted-foreground text-[11px]">
+                Pick any combination of agents and users below.
+              </p>
+            )}
+          </div>
+        )}
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+          {hasAnyMatches ? (
+            <div className="space-y-2">
+              {visibleAgents.length > 0 && (
+                <div>
+                  {tab === "all" && (
+                    <p className="text-muted-foreground px-2 py-1 text-[10px] font-semibold tracking-wider uppercase">
+                      Agents
+                    </p>
+                  )}
+                  <ul className="space-y-0.5">
+                    {visibleAgents.map((item) => {
+                      const launchable = isLaunchable(item);
+                      const label = item.displayName ?? item.name;
+                      const subtitle = agentSubtitle(item, multipleSources);
+                      const participant: CustomChatParticipant = {
+                        kind: "agent",
+                        id: item.name,
+                        label,
+                        ...(item.source ? { source: item.source } : {}),
+                      };
+                      const isPicked = selectedKeys.has(participantKey(participant));
+                      return (
+                        <li
+                          key={JSON.stringify([item.source ?? "", item.name])}
+                          className="flex items-center gap-1"
+                        >
+                          <button
+                            type="button"
+                            data-slot="find-agent-item"
+                            data-agent={item.name}
+                            data-source={item.source ?? ""}
+                            disabled={!launchable || creating}
+                            className={cn(
+                              "hover:bg-accent focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50",
+                              customMode && isPicked && "bg-accent/70",
+                            )}
+                            onClick={() => {
+                              if (customMode) {
+                                toggleParticipant(participant);
+                              } else {
+                                newConversationOn(item.source, item.name);
+                                close(false);
+                              }
+                            }}
+                          >
+                            {customMode && (
+                              <span
+                                aria-hidden="true"
+                                className={cn(
+                                  "flex size-4 shrink-0 items-center justify-center rounded border transition-colors",
+                                  isPicked
+                                    ? "border-primary bg-primary text-primary-foreground"
+                                    : "border-muted-foreground/40",
+                                )}
+                              >
+                                {isPicked && <Check className="size-3" />}
+                              </span>
+                            )}
+                            <AgentAvatar avatar={item.avatar} source={item.source} size="md" />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-xs font-semibold leading-5">
+                                {label}
+                              </span>
+                              {subtitle && (
+                                <span className="text-muted-foreground block truncate text-[11px] leading-4">
+                                  {subtitle}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                          {!customMode && (
+                            <button
+                              type="button"
+                              data-slot="find-agent-star"
+                              aria-pressed={Boolean(item.starred)}
+                              aria-label={item.starred ? `Unstar ${label}` : `Star ${label}`}
+                              title={item.starred ? "Remove from starred" : "Add to starred"}
+                              className={cn(
+                                "hover:bg-accent focus-visible:ring-ring flex size-8 shrink-0 items-center justify-center rounded-lg outline-none transition-colors focus-visible:ring-2",
+                                item.starred
+                                  ? "text-amber-500"
+                                  : "text-muted-foreground hover:text-foreground",
+                              )}
+                              onClick={() => {
+                                toggleFeaturedAgent(item);
+                              }}
+                            >
+                              <Star
+                                aria-hidden="true"
+                                className={cn("size-3.5", item.starred && "fill-current")}
+                              />
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {visibleUsers.length > 0 && (
+                <div>
+                  {tab === "all" && (
+                    <p className="text-muted-foreground px-2 py-1 text-[10px] font-semibold tracking-wider uppercase">
+                      Users
+                    </p>
+                  )}
+                  <ul className="space-y-0.5">
+                    {visibleUsers.map((node) => {
+                      const label = userDisplayLabel(node);
+                      const subtitle = userSubtitle(node);
+                      const starred = featuredUserSet.has(userFeatureId(node.petname));
+                      const participant: CustomChatParticipant = {
+                        kind: "user",
+                        id: node.petname,
+                        label,
+                      };
+                      const isPicked = selectedKeys.has(participantKey(participant));
+                      return (
+                        <li key={node.petname} className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            data-slot="find-user-item"
+                            data-user={node.petname}
+                            disabled={creating}
+                            className={cn(
+                              "hover:bg-accent focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset disabled:cursor-not-allowed disabled:opacity-50",
+                              customMode && isPicked && "bg-accent/70",
+                            )}
+                            onClick={() => {
+                              if (customMode) {
+                                toggleParticipant(participant);
+                              } else {
+                                void openDirectUserChat(node);
+                              }
+                            }}
+                          >
+                            {customMode && (
+                              <span
+                                aria-hidden="true"
+                                className={cn(
+                                  "flex size-4 shrink-0 items-center justify-center rounded border transition-colors",
+                                  isPicked
+                                    ? "border-primary bg-primary text-primary-foreground"
+                                    : "border-muted-foreground/40",
+                                )}
+                              >
+                                {isPicked && <Check className="size-3" />}
+                              </span>
+                            )}
+                            <span className="relative flex size-7 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              {userInitials(label)}
+                              {node.active && (
+                                <span
+                                  aria-label="Online"
+                                  className="ring-popover absolute right-0 bottom-0 size-2 rounded-full bg-emerald-500 ring-2"
+                                />
+                              )}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-xs font-semibold leading-5">
+                                {label}
+                              </span>
+                              <span className="text-muted-foreground block truncate text-[11px] leading-4">
+                                {subtitle}
+                              </span>
+                            </span>
+                          </button>
+                          {!customMode && (
+                            <button
+                              type="button"
+                              data-slot="find-user-star"
+                              aria-pressed={starred}
+                              aria-label={starred ? `Unstar ${label}` : `Star ${label}`}
+                              title={starred ? "Remove from sidebar" : "Star user to sidebar"}
+                              className={cn(
+                                "hover:bg-accent focus-visible:ring-ring flex size-8 shrink-0 items-center justify-center rounded-lg outline-none transition-colors focus-visible:ring-2",
+                                starred
+                                  ? "text-amber-500"
+                                  : "text-muted-foreground hover:text-foreground",
+                              )}
+                              onClick={() => {
+                                toggleFeaturedUser(node.petname);
+                              }}
+                            >
+                              <Star
+                                aria-hidden="true"
+                                className={cn("size-3.5", starred && "fill-current")}
+                              />
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
           ) : (
             <p className="text-muted-foreground px-3 py-6 text-center text-xs">
-              {agentsLoading
-                ? "Loading agents…"
+              {agentsLoading || usersQuery.isPending
+                ? "Loading agents and users…"
                 : search
-                  ? "No agents match your search."
-                  : "No agents available."}
+                  ? "No agents or users match your search."
+                  : tab === "users"
+                    ? "No paired users yet. Pair a peer in Settings → Fleet."
+                    : "No agents or users available."}
             </p>
           )}
         </div>
-        <p className="border-border text-muted-foreground flex items-center gap-1.5 border-t px-3 py-2 text-[11px]">
-          <Star aria-hidden="true" className="size-3 shrink-0" />
-          <span>Star agents to show them in the sidebar.</span>
-        </p>
+
+        {createError && (
+          <p role="alert" className="text-destructive border-border border-t px-3 py-1.5 text-xs">
+            {createError}
+          </p>
+        )}
+
+        {customMode ? (
+          <div className="border-border flex items-center justify-between gap-2 border-t px-3 py-2">
+            <span className="text-muted-foreground text-[11px]">
+              {selected.length === 0
+                ? "Select at least 1 participant"
+                : `${selected.length} selected`}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => {
+                  setCustomMode(false);
+                  setCreateError(null);
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 text-xs"
+                disabled={selected.length === 0 || creating}
+                disabledReason={
+                  creating ? "Creating custom chat." : "Select at least one agent or user."
+                }
+                onClick={() => void handleCreateCustomChat()}
+              >
+                <Users aria-hidden="true" className="mr-1.5 size-3.5" />
+                {creating ? "Creating…" : "Create chat"}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <p className="border-border text-muted-foreground flex items-center gap-1.5 border-t px-3 py-2 text-[11px]">
+            <Star aria-hidden="true" className="size-3 shrink-0" />
+            <span>Star agents or users to pin them, or create a custom group chat.</span>
+          </p>
+        )}
       </div>
     </div>,
     document.body,

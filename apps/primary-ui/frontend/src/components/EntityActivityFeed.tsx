@@ -146,6 +146,8 @@ export interface InlineAgentComposerProps {
   inputLabel: string;
   placeholderForAgent: (fallbackAgent: string) => string;
   dataSlot?: string;
+  /** Direction for the @mention popover (`"below"` when composer is at top, `"above"` when at bottom). */
+  menuPlacement?: "above" | "below";
   onStarted: (conversation: EntityConversationSummary) => void;
 }
 
@@ -164,6 +166,7 @@ export function InlineAgentComposer({
   inputLabel,
   placeholderForAgent,
   dataSlot = "entity-comment-composer",
+  menuPlacement = "below",
   onStarted,
 }: InlineAgentComposerProps) {
   const [draft, setDraft] = useState("");
@@ -293,13 +296,16 @@ export function InlineAgentComposer({
   const errorId = `${dataSlot}-error`;
 
   return (
-    <div ref={composerBoxRef} className="relative mt-1">
+    <div ref={composerBoxRef} className="relative">
       {showMentionMenu && (
         <div
           role="listbox"
           aria-label="Mention an agent"
           data-slot="entity-agent-mention-menu"
-          className="bg-popover text-popover-foreground border-border absolute right-0 bottom-full left-0 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-lg border p-1 shadow-lg"
+          className={cn(
+            "bg-popover text-popover-foreground border-border absolute right-0 left-0 z-30 max-h-56 overflow-y-auto rounded-lg border p-1 shadow-lg",
+            menuPlacement === "above" ? "bottom-full mb-1.5" : "top-full mt-1.5",
+          )}
         >
           {mentionCandidates.map((agent, index) => {
             const active = index === clampedMentionIndex;

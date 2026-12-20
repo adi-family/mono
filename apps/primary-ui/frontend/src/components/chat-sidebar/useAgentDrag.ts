@@ -1,11 +1,11 @@
 import { useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 
 import { agentFeatureId } from "../../lib/app-chat";
-import { reorderAgentKeys, type ConversationSection } from "../../lib/app-chat-sidebar";
+import { reorderAgentKeys } from "../../lib/app-chat-sidebar";
 import type { AgentDragState } from "./sidebar-utils";
 
 interface UseAgentDragOptions {
-  sectionsRef: RefObject<ConversationSection[]>;
+  orderedKeysRef: RefObject<string[]>;
   query: string;
   effectiveAgentOrder: string[];
   featuredAgents: string[];
@@ -15,7 +15,7 @@ interface UseAgentDragOptions {
 }
 
 export function useAgentDrag({
-  sectionsRef,
+  orderedKeysRef,
   query,
   effectiveAgentOrder,
   featuredAgents,
@@ -32,20 +32,23 @@ export function useAgentDrag({
     sectionKey: string,
     isCollapsed: boolean,
   ) {
-    const sections = sectionsRef.current;
-    if (event.button !== 0 || query.trim() || sections.length <= 1) return;
+    const keys = orderedKeysRef.current;
+    if (event.button !== 0 || query.trim() || keys.length <= 1) return;
     onDragStart();
     const bounds = event.currentTarget.getBoundingClientRect();
     const startClientX = event.clientX;
     const startClientY = event.clientY;
     let moved = false;
-    let currentOrder = sections.map((section) => section.key);
+    let currentOrder = [...keys];
 
     const handleMove = (moveEvent: PointerEvent) => {
       const dx = moveEvent.clientX - startClientX;
       const dy = moveEvent.clientY - startClientY;
       if (!moved && Math.hypot(dx, dy) < 6) return;
-      moved = true;
+      if (!moved) {
+        moved = true;
+        window.getSelection()?.removeAllRanges();
+      }
 
       // Reorder live whenever the pointer crosses another agent section's vertical midpoint.
       const pointerY = moveEvent.clientY;
@@ -98,9 +101,14 @@ export function useAgentDrag({
           setAgentOrder(nextOrder);
           const featuredSet = new Set(featuredAgents);
           const orderedFeaturedIds = nextOrder
-            .map((key) => {
-              const parsed = JSON.parse(key) as [string, string];
-              return agentFeatureId(parsed[1], parsed[0] || undefined);
+            .flatMap((key) => {
+              if (!key.startsWith("[")) return [];
+              try {
+                const parsed = JSON.parse(key) as [string, string];
+                return [agentFeatureId(parsed[1], parsed[0] || undefined)];
+              } catch {
+                return [];
+              }
             })
             .filter((id) => featuredSet.has(id));
           if (orderedFeaturedIds.length > 0) {

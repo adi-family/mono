@@ -21,6 +21,7 @@ macro_rules! require {
 
 mod agents;
 mod channels;
+mod custom_chats;
 mod dashboards;
 mod db;
 mod diagnostics;
@@ -70,6 +71,7 @@ mod workspaces;
 
 pub use agents::*;
 pub use channels::*;
+pub use custom_chats::*;
 pub use dashboards::*;
 pub use db::*;
 pub use diagnostics::*;

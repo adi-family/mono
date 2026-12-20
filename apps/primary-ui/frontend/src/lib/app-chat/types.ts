@@ -12,6 +12,7 @@ export interface FleetNode {
 
 export interface UserConfig {
   featured_agents: string[];
+  featured_users: string[];
 }
 
 export interface AgentCapabilities {

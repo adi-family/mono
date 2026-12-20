@@ -155,6 +155,9 @@ export function AppTile({
   };
 
   const onOpenApp = () => recordAppOpened(app.key);
+  const onAuxOpenApp = (event: React.MouseEvent) => {
+    if (event.button === 1) recordAppOpened(app.key);
+  };
 
   if (!href) {
     return (
@@ -172,6 +175,7 @@ export function AppTile({
         target="_blank"
         rel="noopener noreferrer"
         onClick={onOpenApp}
+        onAuxClick={onAuxOpenApp}
       >
         {content}
       </Link>
@@ -185,6 +189,7 @@ export function AppTile({
       target="_blank"
       rel="noopener noreferrer"
       onClick={onOpenApp}
+      onAuxClick={onAuxOpenApp}
     >
       {content}
     </a>
