@@ -2083,6 +2083,15 @@ pub(crate) enum ToolsCommand {
     Path {
         id: String,
     },
+    Ui {
+        id: String,
+        #[arg(long)]
+        set: Option<String>,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        path: bool,
+    },
     Run {
         id: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

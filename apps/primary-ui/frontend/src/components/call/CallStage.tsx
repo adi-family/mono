@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   ChevronDown,
   ChevronUp,
   Headphones,
@@ -12,12 +13,14 @@ import {
   MonitorOff,
   PhoneCall,
   PhoneOff,
+  RefreshCw,
   Video,
   VideoOff,
 } from "lucide-react";
 
 import { Button, cn } from "@design-system/ui";
 
+import { CALL_BUFFER_MODES, CALL_BUFFER_PRESETS, isCallBufferMode } from "../../lib/call-buffer";
 import { useCall } from "../../lib/call-context";
 import { MEDIA_KIND_SCREEN, MEDIA_KIND_VIDEO, type CallPeerInfo } from "../../lib/call-protocol";
 
@@ -188,10 +191,13 @@ export function CallStage({
     activeRoomsByKey,
     joinCall,
     leaveCall,
+    reconnectCall,
     toggleMute,
     toggleDeafen,
     toggleVideo,
     toggleScreen,
+    bufferMode,
+    setBufferMode,
   } = useCall();
 
   const [collapsed, setCollapsed] = useState(false);
@@ -317,7 +323,7 @@ export function CallStage({
               "size-2 shrink-0 rounded-full",
               snap.status === "connected"
                 ? "bg-emerald-500"
-                : snap.status === "connecting"
+                : snap.status === "connecting" || snap.status === "reconnecting"
                   ? "animate-pulse bg-amber-500"
                   : "bg-destructive",
             )}
@@ -327,11 +333,49 @@ export function CallStage({
               ? "Call connected"
               : snap.status === "connecting"
                 ? "Connecting call…"
-                : "Call interrupted"}
+                : snap.status === "reconnecting"
+                  ? "Reconnecting call…"
+                  : "Call interrupted"}
           </span>
+          {snap.status === "error" && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 gap-1 rounded-full px-2 text-[11px]"
+              onClick={reconnectCall}
+            >
+              <RefreshCw aria-hidden="true" className="size-2.5" />
+              <span>Reconnect</span>
+            </Button>
+          )}
           <span className="text-muted-foreground tabular-nums">
             · {totalCount} {totalCount === 1 ? "person" : "people"} · {duration}
           </span>
+          {snap.status === "connected" &&
+            (snap.bufferStats.state !== "idle" || snap.participants.length > 0) && (
+              <span
+                data-slot="call-buffer-indicator"
+                title={`Audio jitter buffer (${CALL_BUFFER_PRESETS[snap.bufferMode].label}): ${snap.bufferStats.bufferedMs}ms buffered / ${snap.bufferStats.targetMs}ms target · jitter ${snap.bufferStats.jitterMs}ms · underruns ${snap.bufferStats.underruns}`}
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums",
+                  snap.bufferStats.state === "buffering"
+                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    : "bg-muted text-muted-foreground",
+                )}
+              >
+                <Activity
+                  aria-hidden="true"
+                  className={cn(
+                    "size-2.5",
+                    snap.bufferStats.state === "buffering" && "animate-pulse",
+                  )}
+                />
+                {snap.bufferStats.state === "buffering"
+                  ? `Buffering… ${snap.bufferStats.bufferedMs}/${snap.bufferStats.targetMs}ms`
+                  : `${snap.bufferStats.bufferedMs || snap.bufferStats.targetMs}ms buf`}
+              </span>
+            )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -510,6 +554,36 @@ export function CallStage({
           )}
           <span className="hidden sm:inline">{snap.deafened ? "Deafened" : "Audio"}</span>
         </Button>
+
+        <label
+          data-slot="call-buffer-mode"
+          title="Call jitter buffer preset — increase if audio sounds choppy on slow or mesh links"
+          className="bg-secondary text-secondary-foreground inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs"
+        >
+          <Activity aria-hidden="true" className="text-muted-foreground size-3.5 shrink-0" />
+          <span className="text-muted-foreground hidden sm:inline">Buffer</span>
+          <select
+            aria-label="Call buffer mode"
+            value={bufferMode}
+            onChange={(e) => {
+              if (isCallBufferMode(e.target.value)) {
+                setBufferMode(e.target.value);
+              }
+            }}
+            className="bg-transparent pr-1 text-xs font-medium outline-none"
+          >
+            {CALL_BUFFER_MODES.map((mode) => {
+              const preset = CALL_BUFFER_PRESETS[mode];
+              return (
+                <option key={mode} value={mode} className="bg-popover text-popover-foreground">
+                  {preset.adaptive
+                    ? `${preset.label} (adaptive)`
+                    : `${preset.label} (${preset.initialTargetMs}ms)`}
+                </option>
+              );
+            })}
+          </select>
+        </label>
 
         <Button
           type="button"

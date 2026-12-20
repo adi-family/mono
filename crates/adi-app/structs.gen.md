@@ -4,12 +4,12 @@
 
 > The adi app: a Rust HTTP backend serving a control-panel SPA at / and a JSON API at /api, fronted by adi-hive at app.adi.
 
-37 structs · 2 enums · 2 type aliases across 13 files.
+39 structs · 2 enums · 2 type aliases across 13 files.
 
 ## Index
 
 - [`src/awaits.rs`](#srcawaitsrs) — `Posted`, `Isolated`
-- [`src/calls.rs`](#srccallsrs) — `CallPeerInfo`, `ActiveCallRoom`, `ActiveCallsResponse`, `ClientControl`, `PeerHandle`, `RoomState`, `CallHub`
+- [`src/calls.rs`](#srccallsrs) — `CallPeerInfo`, `ActiveCallRoom`, `ActiveCallsResponse`, `ClientControl`, `PeerMediaQueueInner`, `PeerMediaQueue`, `PeerHandle`, `RoomState`, `CallHub`
 - [`src/custom_chats.rs`](#srccustom_chatsrs) — `RemoteRunId`
 - [`src/leases.rs`](#srcleasesrs) — `LeaseGranted`, `LeaseRevoked`, `Lease`, `LeaseTable`, `LeaseSummary`, `SessionInfo`, `SealedEntry`, `UnlockRequest`, `RenewRequest`
 - [`src/live.rs`](#srclivers) — `Watch`, `Topic`, `Inner`, `Hub`
@@ -106,13 +106,37 @@ enum ClientControl {
 }
 ```
 
+### struct `PeerMediaQueueInner`
+
+```rust
+#[derive(Default)]
+struct PeerMediaQueueInner {
+    audio: VecDeque<Arc<Vec<u8>>>,
+    visual_order: VecDeque<(u16, u8)>,
+    visual_frames: HashMap<(u16, u8), Arc<Vec<u8>>>,
+    closed: bool,
+}
+```
+
+### struct `PeerMediaQueue`
+
+Prioritized per-peer outbound media buffer: - Audio frames live in a dedicated bounded ring buffer (`AUDIO_QUEUE_CAP`, drop-oldest on   overflow) and are always drained ahead of visual frames so video/screen bursts never starve   or head-of-line-block voice. - Video and screen-share frames coalesce per `(sender_slot, kind)` so slow receivers always   get the latest visual frame instead of accumulating megabytes of stale frames.
+
+```rust
+#[derive(Default)]
+struct PeerMediaQueue {
+    inner: Mutex<PeerMediaQueueInner>,
+    notify: Notify,
+}
+```
+
 ### struct `PeerHandle`
 
 ```rust
 struct PeerHandle {
     info: CallPeerInfo,
     control_tx: mpsc::Sender<String>,
-    media_tx: mpsc::Sender<Arc<Vec<u8>>>,
+    media_queue: Arc<PeerMediaQueue>,
 }
 ```
 
@@ -123,6 +147,7 @@ struct PeerHandle {
 struct RoomState {
     next_slot: u16,
     peers: HashMap<u16, PeerHandle>,
+    latest_screen: HashMap<u16, Arc<Vec<u8>>>,
 }
 ```
 

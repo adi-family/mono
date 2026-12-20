@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-186 structs · 54 enums · 5 type aliases across 70 files.
+191 structs · 54 enums · 6 type aliases across 71 files.
 
 ## Index
 
@@ -51,6 +51,7 @@
 - [`src/llm/prober.rs`](#srcllmproberrs) — `Verdict`, `Checked`, `Prober`, `Outcome`
 - [`src/llm/settings.rs`](#srcllmsettingsrs) — `LlmSettings`
 - [`src/marker.rs`](#srcmarkerrs) — `Woke`, `Settled`, `Marker`
+- [`src/mcp_client.rs`](#srcmcp_clientrs) — `McpAppToolInfo`, `McpAppCsp`, `McpAppResource`, `AgentServerAppCatalog`, `PoolKey`, `PoolEntry`
 - [`src/mcp_servers.rs`](#srcmcp_serversrs) — `ResolvedMcpServer`, `ResolvedTransport`, `ResolvedHeader`
 - [`src/memo.rs`](#srcmemors) — `Stamp`, `Entry`, `Memo`
 - [`src/migrations.rs`](#srcmigrationsrs) — `Step`, `Pending`, `Plan`, `Applied`
@@ -2819,6 +2820,104 @@ pub enum Marker {
         #[serde(default, skip_serializing_if = "is_zero")]
         dropped: usize,
     },
+}
+```
+
+---
+
+## `src/mcp_client.rs`
+
+### struct `McpAppToolInfo`
+
+Parsed tool descriptor with MCP Apps UI binding metadata.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppToolInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_resource_uri: Option<String>,
+    #[serde(default)]
+    pub visibility: Vec<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+```
+
+### struct `McpAppCsp`
+
+Content Security Policy origin allowlists declared on a `ui://` resource.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppCsp {
+    #[serde(default)]
+    pub connect_domains: Vec<String>,
+    #[serde(default)]
+    pub resource_domains: Vec<String>,
+    #[serde(default)]
+    pub frame_domains: Vec<String>,
+    #[serde(default)]
+    pub base_uri_domains: Vec<String>,
+}
+```
+
+### struct `McpAppResource`
+
+Loaded `ui://` resource ready for the host frontend to mount in a sandboxed iframe.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppResource {
+    pub uri: String,
+    pub mime_type: String,
+    pub html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefers_border: Option<bool>,
+    #[serde(default)]
+    pub csp: McpAppCsp,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+```
+
+### struct `AgentServerAppCatalog`
+
+Per-server MCP App summary for one agent's attached MCP servers.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentServerAppCatalog {
+    pub server_id: String,
+    #[serde(default)]
+    pub tools: Vec<McpAppToolInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+```
+
+### type `PoolKey`
+
+```rust
+type PoolKey = (PathBuf, String, Option<String>);
+```
+
+### struct `PoolEntry`
+
+```rust
+struct PoolEntry {
+    resolved: ResolvedMcpServer,
+    hub: Hub,
+    last_used: Instant,
+    tools_cache: Option<(Instant, Vec<McpAppToolInfo>)>,
 }
 ```
 

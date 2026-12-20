@@ -10,6 +10,7 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { aggregateBufferStats, isCallBufferMode, type CallBufferMode } from "./call-buffer";
 import { CallClient, type CallSnapshot, type DecodedVisualFrame } from "./call-client";
 import { listActiveCalls, type ActiveCallRoom } from "./call-protocol";
 
@@ -33,35 +34,56 @@ interface CallContextValue {
     withVideo?: boolean;
   }) => Promise<void>;
   leaveCall: () => void;
+  reconnectCall: () => void;
   toggleMute: () => void;
   toggleDeafen: () => void;
   toggleVideo: () => Promise<void>;
   toggleScreen: () => Promise<void>;
+  bufferMode: CallBufferMode;
+  setBufferMode: (mode: CallBufferMode) => void;
   subscribeVisualFrames: (listener: VisualFrameListener) => () => void;
 }
 
 const CallContext = createContext<CallContextValue | null>(null);
 
 const ACTIVE_CALLS_QUERY_KEY = ["adi-active-calls"] as const;
+const BUFFER_MODE_STORAGE_KEY = "adi-call-buffer-mode";
 
-const initialSnapshot: CallSnapshot = {
-  status: "connecting",
-  self: null,
-  participants: [],
-  muted: false,
-  deafened: false,
-  video: false,
-  screen: false,
-  speaking: false,
-  localVideoStream: null,
-  localScreenStream: null,
-  error: null,
-  micNotice: null,
-};
+function loadStoredBufferMode(): CallBufferMode {
+  try {
+    const raw = window.localStorage.getItem(BUFFER_MODE_STORAGE_KEY);
+    if (isCallBufferMode(raw)) return raw;
+  } catch {
+    /* ignore storage failures */
+  }
+  return "auto";
+}
+
+function createInitialSnapshot(bufferMode: CallBufferMode): CallSnapshot {
+  return {
+    status: "connecting",
+    self: null,
+    participants: [],
+    muted: false,
+    deafened: false,
+    video: false,
+    screen: false,
+    speaking: false,
+    localVideoStream: null,
+    localScreenStream: null,
+    error: null,
+    micNotice: null,
+    bufferMode,
+    bufferStats: aggregateBufferStats(bufferMode, []),
+  };
+}
 
 export function CallProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [bufferMode, setBufferModeState] = useState<CallBufferMode>(loadStoredBufferMode);
+  const bufferModeRef = useRef<CallBufferMode>(bufferMode);
+  bufferModeRef.current = bufferMode;
   const clientRef = useRef<CallClient | null>(null);
   const listenersRef = useRef(new Set<VisualFrameListener>());
 
@@ -87,6 +109,10 @@ export function CallProvider({ children }: { children: ReactNode }) {
     void queryClient.invalidateQueries({ queryKey: ACTIVE_CALLS_QUERY_KEY });
   }, [queryClient]);
 
+  const reconnectCall = useCallback(() => {
+    clientRef.current?.reconnect();
+  }, []);
+
   useEffect(() => () => clientRef.current?.disconnect(), []);
 
   const joinCall = useCallback(
@@ -98,12 +124,13 @@ export function CallProvider({ children }: { children: ReactNode }) {
       }
 
       const startedAt = Date.now();
+      const mode = bufferModeRef.current;
       setActiveCall({
         roomKey: opts.roomKey,
         title: opts.title,
         href: opts.href,
         startedAt,
-        snapshot: initialSnapshot,
+        snapshot: createInitialSnapshot(mode),
       });
 
       const client = new CallClient(
@@ -128,7 +155,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
         },
       );
       clientRef.current = client;
-      await client.connect(opts.roomKey, { withVideo: opts.withVideo });
+      await client.connect(opts.roomKey, { withVideo: opts.withVideo, bufferMode: mode });
       void queryClient.invalidateQueries({ queryKey: ACTIVE_CALLS_QUERY_KEY });
     },
     [queryClient],
@@ -154,6 +181,17 @@ export function CallProvider({ children }: { children: ReactNode }) {
     await clientRef.current.setScreen(!activeCall.snapshot.screen);
   }, [activeCall]);
 
+  const setBufferMode = useCallback((mode: CallBufferMode) => {
+    setBufferModeState(mode);
+    bufferModeRef.current = mode;
+    try {
+      window.localStorage.setItem(BUFFER_MODE_STORAGE_KEY, mode);
+    } catch {
+      /* ignore storage failures */
+    }
+    clientRef.current?.setBufferMode(mode);
+  }, []);
+
   const subscribeVisualFrames = useCallback((listener: VisualFrameListener) => {
     listenersRef.current.add(listener);
     return () => {
@@ -167,10 +205,13 @@ export function CallProvider({ children }: { children: ReactNode }) {
       activeRoomsByKey,
       joinCall,
       leaveCall,
+      reconnectCall,
       toggleMute,
       toggleDeafen,
       toggleVideo,
       toggleScreen,
+      bufferMode,
+      setBufferMode,
       subscribeVisualFrames,
     }),
     [
@@ -178,10 +219,13 @@ export function CallProvider({ children }: { children: ReactNode }) {
       activeRoomsByKey,
       joinCall,
       leaveCall,
+      reconnectCall,
       toggleMute,
       toggleDeafen,
       toggleVideo,
       toggleScreen,
+      bufferMode,
+      setBufferMode,
       subscribeVisualFrames,
     ],
   );

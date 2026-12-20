@@ -27,7 +27,15 @@ export function FloatingCallBar() {
       aria-label="Active call controls"
       className="bg-popover/95 text-popover-foreground border-border fixed right-4 bottom-4 z-50 flex items-center gap-2 rounded-full border py-1.5 pr-2 pl-3 shadow-xl backdrop-blur-md"
     >
-      <span className="size-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+      <span
+        className={`size-2 shrink-0 animate-pulse rounded-full ${
+          snap.status === "connected"
+            ? "bg-emerald-500"
+            : snap.status === "error"
+              ? "bg-destructive"
+              : "bg-amber-500"
+        }`}
+      />
       <button
         type="button"
         className="flex max-w-44 items-center gap-1 text-left text-xs font-medium hover:underline"
