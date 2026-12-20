@@ -20,6 +20,15 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.62.0 — 2026-12-20
+
+### Added
+
+- **Multimachine custom chats & paired users in chat sidebar**: create persistent group or direct chat rooms combining any mix of local agents, paired-node agents, and paired fleet users via **Find agent or user**; star users to the sidebar; rename, hide/unhide, or delete rooms from right-click context menus; drag and drop custom chats and agents together in one unified sidebar list; and tag agents (`@agent`, `@node:agent`, or `@all`) with automatic agent-to-agent mention relay and interactive mention pills.
+- **Server-relayed voice, video & screen-share calls**: start or join live multi-participant calls in any single or group chat via `/api/calls/ws` (single upload per participant fanned out in memory by `adi-app`, working across local HTTPS and iroh mesh), with mute/deafen, camera video, screen share spotlight, and a floating call bar across pages.
+- **ADI Custom Links & Custom Blocks (`[[adi:...]]` / `![[adi:...]]`)**: structured inline chips and standalone card blocks for chats, tasks, knowledge notes, agents, files, and apps with dual plain/HTML clipboard copy and live inline-chip editing in the composer.
+- **App Center (`/apps`, `/apps/:appId`) & comment-style activity feeds**: dedicated App Center view with last-opened tracking and newest-first comment-style `@agent` activity feeds across apps, tasks, and knowledge notes.
+
 ## 1.61.0 — 2026-12-19
 
 ### Added
