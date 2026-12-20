@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Copy, LoaderCircle, Pencil, Star, X } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { Button, useStateWithDeps } from "@design-system/ui";
+import { copyAdiRef, formatAdiRef, type ChatAdiRef } from "../lib/adi-refs";
 import type { ConversationRef } from "../lib/app-chat";
 
 export function ChatTitle({
@@ -32,40 +33,24 @@ export function ChatTitle({
     const timer = window.setTimeout(() => setCopiedId(""), 2000);
     return () => window.clearTimeout(timer);
   }, [copiedId]);
+  const chatRef: ChatAdiRef | null = conversation
+    ? {
+        kind: "chat",
+        agent: conversation.agent,
+        runId: conversation.runId,
+        ...(conversation.source ? { source: conversation.source } : {}),
+        ...(title ? { label: title } : {}),
+      }
+    : null;
   async function copyId() {
-    if (!conversation) return;
-    const id = conversation.runId;
-    const fallback = () => {
-      const previousFocus = document.activeElement;
-      const input = document.createElement("textarea");
-      input.value = id;
-      input.style.position = "fixed";
-      input.style.opacity = "0";
-      input.setAttribute("aria-label", "Chat ID to copy");
-      document.body.append(input);
-      input.select();
-      try {
-        if (!document.execCommand("copy")) throw new Error("Copy failed");
-      } finally {
-        input.remove();
-        if (previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true });
-      }
-    };
+    if (!conversation || !chatRef) return;
     setError("");
-    try {
-      if (navigator.clipboard) {
-        try {
-          await navigator.clipboard.writeText(id);
-        } catch {
-          fallback();
-        }
-      } else {
-        fallback();
-      }
-      setCopiedId(id);
-    } catch {
+    const ok = await copyAdiRef(chatRef);
+    if (ok) {
+      setCopiedId(conversation.runId);
+    } else {
       setCopiedId("");
-      setError("Could not copy the chat ID. Try again.");
+      setError("Could not copy the chat reference. Try again.");
     }
   }
   const inFlight = useRef(false);
@@ -205,25 +190,25 @@ export function ChatTitle({
           <Star aria-hidden="true" className={starred ? "size-3 fill-current" : "size-3"} />
         </Button>
       )}
-      {conversation && (
+      {conversation && chatRef && (
         <Button
           type="button"
           size="icon"
           variant="ghost"
           className="text-muted-foreground size-6 shrink-0"
-          aria-label="Copy chat ID"
-          title={`Copy chat ID: ${conversation.runId}`}
+          aria-label="Copy chat reference"
+          title={`Copy chat reference: ${formatAdiRef(chatRef)}`}
           onClick={copyId}
         >
           {copiedId === conversation.runId ? (
-            <Check aria-hidden="true" className="size-3" />
+            <Check aria-hidden="true" className="size-3 text-emerald-500" />
           ) : (
             <Copy aria-hidden="true" className="size-3" />
           )}
         </Button>
       )}
       <span role="status" className="sr-only">
-        {copiedId && copiedId === conversation?.runId ? "Chat ID copied" : ""}
+        {copiedId && copiedId === conversation?.runId ? "Chat reference copied" : ""}
       </span>
       {error && (
         <p role="alert" className="text-destructive text-xs">

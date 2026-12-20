@@ -20,6 +20,7 @@ type RouteSection =
   | "knowledge"
   | "files"
   | "analytics"
+  | "events"
   | "marketplace"
   | "settings"
   | "library-agent"
@@ -84,6 +85,12 @@ const ROUTE_LAYOUT: Record<RouteSection, RouteLayoutConfig> = {
     joined: false,
     secondaryNav: "none",
   },
+  events: {
+    title: "Event log",
+    brand: "ADI",
+    joined: false,
+    secondaryNav: "none",
+  },
   marketplace: {
     title: "Marketplace",
     brand: "ADI",
@@ -115,6 +122,7 @@ const PREFIX_SECTIONS: ReadonlyArray<readonly [prefix: string, section: RouteSec
   ["/knowledge", "knowledge"],
   ["/files", "files"],
   ["/analytics", "analytics"],
+  ["/events", "events"],
   ["/marketplace", "marketplace"],
   ["/settings", "settings"],
 ];

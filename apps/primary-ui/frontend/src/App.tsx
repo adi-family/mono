@@ -53,12 +53,20 @@ const Analytics = lazyWithRetry(() =>
   import("./pages/Analytics").then((module) => ({ default: module.Analytics })),
 );
 
+const Events = lazyWithRetry(() =>
+  import("./pages/Events").then((module) => ({ default: module.Events })),
+);
+
 const Settings = lazyWithRetry(() =>
   import("./pages/Settings").then((module) => ({ default: module.Settings })),
 );
 
 const McpConnect = lazyWithRetry(() =>
   import("./pages/McpConnect").then((module) => ({ default: module.McpConnect })),
+);
+
+const AppContext = lazyWithRetry(() =>
+  import("./pages/AppContext").then((module) => ({ default: module.AppContext })),
 );
 
 function HomeEntry() {
@@ -112,12 +120,15 @@ export default function App() {
             <Route path="/embed/chat" element={<EmbedMessanger />} />
             <Route element={<ShowcaseLayout />}>
               <Route path="/" element={<HomeEntry />} />
+              <Route path="/apps" element={<AppContext />} />
+              <Route path="/apps/:appId" element={<AppContext />} />
               <Route path="/tasks" element={<Tasks />} />
               <Route path="/tasks/:taskId" element={<Tasks />} />
               <Route path="/knowledge" element={<Knowledge />} />
               <Route path="/files" element={<Files />} />
               <Route path="/files/*" element={<Files />} />
               <Route path="/analytics" element={<Analytics />} />
+              <Route path="/events" element={<Events />} />
               <Route path="/marketplace" element={<Marketplace />} />
               <Route path="/marketplace/install" element={<MarketplaceInstall />} />
               <Route path="/marketplace/:marketplace/:slug" element={<MarketplacePackage />} />

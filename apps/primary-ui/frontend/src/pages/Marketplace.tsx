@@ -355,10 +355,11 @@ function Catalog({ source }: { source?: string }) {
     <main aria-label="Marketplace" className="adi-store w-full">
       <div className="st-c st-front">
         <section className="st-intro">
-          <h1>Install things other people built — pinned to a commit you can read.</h1>
+          <h1>Marketplace</h1>
           <p className="st-lede">
-            Bundles of dashboards, agents, tools and services for ADI, each a git repository pinned
-            to one commit. Pick a package, explore what’s inside, and install it on {machine}.
+            Bundles of dashboards, agents, tools and services pinned to a git commit. Pick a
+            package, inspect what’s inside, and install it on{" "}
+            <span className="text-foreground font-medium">{machine}</span>.
           </p>
         </section>
 

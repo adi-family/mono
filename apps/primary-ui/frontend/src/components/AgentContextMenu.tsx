@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ImageIcon, Pencil, Star } from "lucide-react";
+import { Copy, ImageIcon, Pencil, Star } from "lucide-react";
 import { useForm } from "react-hook-form";
+import { copyAdiRef } from "../lib/adi-refs";
 import type { Agent } from "../lib/app-chat";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { AgentAvatarDialog } from "./AgentAvatarPicker";
@@ -142,6 +143,24 @@ export function AgentContextMenu({
         </form>
       ) : (
         <>
+          <button
+            role="menuitem"
+            type="button"
+            className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none"
+            onClick={() => {
+              void copyAdiRef({
+                kind: "agent",
+                name: target.agent.name,
+                ...(target.agent.source ? { source: target.agent.source } : {}),
+                label: target.agent.displayName ?? target.agent.name,
+              });
+              close();
+            }}
+          >
+            <Copy aria-hidden="true" className="size-3.5" />
+            Copy agent reference
+          </button>
+          <div className="bg-border my-1 h-px" role="separator" />
           <button
             role="menuitem"
             type="button"

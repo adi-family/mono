@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
+import { Link } from "react-router-dom";
 
 import type { ConversationFilter, ConversationGroup } from "../../lib/app-chat-sidebar";
 import { useChatThread } from "../../lib/app-chat-thread";
-import { setEventLogOpen } from "../../lib/event-log";
 
 function SidebarRetryButton() {
   const { refresh } = useChatThread();
@@ -73,14 +73,13 @@ export function SidebarEmptyState({
       {!isLoading && !hasQuery && indexFailing && (
         <span className="mt-1 flex flex-wrap gap-x-3">
           <SidebarRetryButton />
-          <button
-            type="button"
+          <Link
+            to="/events"
             data-slot="app-chat-open-event-log"
             className="focus-visible:ring-ring rounded underline underline-offset-4 outline-none focus-visible:ring-2"
-            onClick={() => setEventLogOpen(true)}
           >
             Open event log
-          </button>
+          </Link>
         </span>
       )}
       {!isLoading && !hasQuery && !indexFailing && filter !== "all" && (

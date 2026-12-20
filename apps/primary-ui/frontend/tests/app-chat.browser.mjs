@@ -540,7 +540,7 @@ try {
           title: main ? main.querySelector('header h1')?.textContent ?? '' : null,
           answers: ['Mock main answer', 'Mock other answer', 'Mock caught-up answer'].filter((text) => thread.includes(text)).join('|'),
           newChat: !!main?.querySelector('[data-slot="app-chat-agent"]'),
-          composerOff: main ? main.querySelector('textarea')?.disabled ?? null : null,
+          composerOff: main ? (() => { const el = main.querySelector('[data-slot="chat-composer-input"]'); return el ? (el.disabled ?? el.getAttribute('aria-disabled') === 'true') : null; })() : null,
         };
         const last = window.chatFrames[window.chatFrames.length - 1];
         if (!last || Object.keys(frame).some((key) => last[key] !== frame[key])) window.chatFrames.push(frame);
@@ -570,19 +570,19 @@ try {
     await open(main, "Mock main answer");
   });
 
-  await check("chat header copies the current thread ID over HTTP", async () => {
+  await check("chat header copies the formatted chat reference over HTTP", async () => {
     await open(main, "Mock main answer");
     await evaluate(`window.__copiedChatIds = []; window.__originalCopyCommand = document.execCommand; document.execCommand = (command) => { if (command === 'copy') { window.__copiedChatIds.push(document.activeElement.value); return true; } return false; }`);
     try {
-      await click('[aria-label="Copy chat ID"]');
-      await until(() => evaluate(`document.querySelector('[role="status"]')?.textContent === 'Chat ID copied'`), "copy confirmation");
-      assert.equal(await evaluate(`window.__copiedChatIds.at(-1)`), main.runId);
+      await click('[aria-label="Copy chat reference"]');
+      await until(() => evaluate(`document.querySelector('[role="status"]')?.textContent === 'Chat reference copied'`), "copy confirmation");
+      assert.equal(await evaluate(`window.__copiedChatIds.at(-1)`), `[[adi:chat:${main.agent}/${main.runId}|Design the chat]]`);
       await open(other, "Mock other answer");
-      await click('[aria-label="Copy chat ID"]');
-      await until(() => evaluate(`window.__copiedChatIds.at(-1) === ${JSON.stringify(other.runId)}`), "current chat ID copied");
+      await click('[aria-label="Copy chat reference"]');
+      await until(() => evaluate(`window.__copiedChatIds.at(-1) === ${JSON.stringify(`[[adi:chat:${other.agent}/${other.runId}|Another conversation]]`)}`), "current chat reference copied");
       await evaluate(`document.execCommand = () => false`);
-      await click('[aria-label="Copy chat ID"]');
-      await until(() => evaluate(`document.querySelector('[role="alert"]')?.textContent.includes('Could not copy the chat ID')`), "copy failure is visible");
+      await click('[aria-label="Copy chat reference"]');
+      await until(() => evaluate(`document.querySelector('[role="alert"]')?.textContent.includes('Could not copy the chat reference')`), "copy failure is visible");
     } finally {
       await evaluate(`document.execCommand = window.__originalCopyCommand`);
     }
@@ -1888,49 +1888,45 @@ try {
   await check("a failed background poll goes to the event log, not into the page", async () => {
     await open(main, "Mock main answer");
     const button = '[data-slot="event-log-button"]';
-    const panel = '[data-slot="event-log"]';
-    const item = `${panel} [data-slot="event-log-item"]`;
+    const chatsTab = '[data-slot="global-navigation"] a[aria-label="Chats"]';
+    const page = '[data-slot="event-log"]';
+    const item = `${page} [data-slot="event-log-item"]`;
     const rows = () => evaluate(`document.querySelectorAll('${item}').length`);
-    const closed = (description) => until(() => evaluate(`document.querySelector('${panel}') === null`), description);
     // Earlier scenarios refused edits on purpose and those are mirrored into the log. The log
     // cannot be emptied, so opening it once marks them read and gives the count to start from.
     await click(button);
-    await until(() => evaluate(`!!document.querySelector('${panel}')`), "the panel opens");
-    assert.ok(await evaluate(`${q(panel)}.textContent.includes('Fixture hide refused')`), "a refused edit was recorded alongside its toast");
+    await until(() => evaluate(`location.pathname === '/events' && !!document.querySelector('${page}')`), "the event log page opens");
+    assert.ok(await evaluate(`${q(page)}.textContent.includes('Fixture hide refused')`), "a refused edit was recorded alongside its toast");
     const before = await rows();
-    await key("Escape");
-    await closed("the panel closes");
+    await click(chatsTab);
+    await until(() => evaluate(`location.pathname.startsWith('/chats') && !!document.querySelector('${chat}')`), "navigating back returns to chats");
     assert.equal(await evaluate(`${q(button)}.dataset.unread`), undefined, "a log that was just read has nothing unread");
     failNextIndex = true;
-    await until(() => evaluate(`${q(button)}.dataset.unread === '1'`), "the rail button shows one unread event", 9000);
+    await until(() => evaluate(`${q(button)}.dataset.unread === '1'`), "the rail link shows one unread event", 9000);
     assert.equal(await evaluate(`!!document.querySelector('[data-slot="app-chat-sidebar"] [role="alert"]')`), false, "the sidebar shows no banner");
     assert.equal(await evaluate(`!!document.querySelector('${chat} > [role="alert"]')`), false, "the chat header shows no banner");
     assert.ok(await contains("Mock main answer"), "the transcript is untouched");
     assert.ok(await evaluate(`document.querySelectorAll('[data-slot="app-conversation-link"]').length > 0`), "the list keeps its rows");
+    await until(() => evaluate(`${q(button)}.dataset.unread === '2'`), "the next good poll logs a recovery too", 9000);
     await click(button);
-    await until(() => evaluate(`${q(item)}?.textContent.includes('Fixture index refused')`), "the panel lists the failure first");
-    assert.equal(await evaluate(`${q(item)}.dataset.level`), "error");
-    assert.ok(await evaluate(`${q(item)}.textContent.includes('This machine · Browser · Chats')`), "the row names the machine, where it was noticed and the area");
-    assert.ok(await evaluate(`!!${q(`${item} [data-slot="event-log-new"]`)}`), "the fresh row is marked new");
-    await until(async () => await rows() === before + 2 && await evaluate(`${q(item)}.dataset.level === 'info' && ${q(item)}.textContent.includes('Responding again')`), "the next good poll logs a recovery above it", 9000);
+    await until(() => evaluate(`location.pathname === '/events' && !!document.querySelector('${page}')`), "the event log page opens with new entries");
+    await until(async () => await rows() === before + 2 && await evaluate(`${q(item)}.dataset.level === 'info' && ${q(item)}.textContent.includes('Responding again')`), "recovery sits above the failure");
+    assert.ok(await evaluate(`${q(page)}.textContent.includes('Fixture index refused')`), "the page lists the failure");
+    assert.ok(await evaluate(`${q(page)}.textContent.includes('This machine · Browser · Chats')`), "the row names the machine, where it was noticed and the area");
     assert.equal(await evaluate(`document.querySelectorAll('${item} [data-slot="event-log-new"]').length`), 2, "only the two rows that arrived since the last look are marked new");
     // Search narrows what is listed, across messages and areas.
-    await type(`${panel} [aria-label="Search stored logs"]`, "index refused");
+    await type(`${page} [aria-label="Search stored logs"]`, "index refused");
     await until(async () => await rows() === 1 && await evaluate(`${q(item)}.textContent.includes('Fixture index refused')`), "search keeps the matching row");
-    await type(`${panel} [aria-label="Search stored logs"]`, "no such entry anywhere");
-    await until(() => evaluate(`${q(panel)}?.textContent.includes('Nothing to report')`), "a search with no match says so");
-    await type(`${panel} [aria-label="Search stored logs"]`, "");
+    await type(`${page} [aria-label="Search stored logs"]`, "no such entry anywhere");
+    await until(() => evaluate(`${q(page)}?.textContent.includes('Nothing to report')`), "a search with no match says so");
+    await type(`${page} [aria-label="Search stored logs"]`, "");
     await until(async () => await rows() === before + 2, "clearing the search lists everything again");
-    await evaluate(`${q(panel)}.focus()`);
-    await key("Escape");
-    await closed("Escape closes the panel");
-    assert.equal(await evaluate(`document.activeElement === ${q(button)}`), true, "focus returns to the rail button");
-    assert.equal(await evaluate(`${q(button)}.dataset.unread`), undefined, "closing marks everything read");
+    await click(chatsTab);
+    await until(() => evaluate(`location.pathname.startsWith('/chats')`), "leaving marks everything read");
+    assert.equal(await evaluate(`${q(button)}.dataset.unread`), undefined, "leaving marks everything read");
     await click(button);
-    await until(async () => await rows() === before + 2, "the panel reopens with every row");
+    await until(async () => await rows() === before + 2, "reopening shows every row");
     assert.equal(await evaluate(`document.querySelectorAll('${item} [data-slot="event-log-new"]').length`), 0, "nothing is new on a second look");
-    await key("Escape");
-    await closed("the panel closes again");
     const filed = requests.filter((request) => request.method === "POST" && request.path === "/api/app/diagnostics/report");
     assert.ok(filed.length >= 2, "each reported event is also filed with the machine's stored log");
   });

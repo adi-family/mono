@@ -3,3 +3,4 @@ export * from "./tasks/format";
 export * from "./tasks/tree";
 export * from "./tasks/filters";
 export * from "./tasks/api";
+export * from "./tasks/feed";

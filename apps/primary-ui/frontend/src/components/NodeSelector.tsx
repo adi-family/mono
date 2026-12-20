@@ -8,6 +8,7 @@ import { useAnalyticsSource } from "../lib/analytics-source";
 import { useChatFleet } from "../lib/app-chat-selection";
 import { appHref } from "../lib/app-api";
 import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources";
+import { useEventsSource } from "../lib/events-source";
 import { useFilesSource } from "../lib/files-source";
 import { useKnowledgeSource } from "../lib/knowledge-source";
 import { useMarketplaceSource } from "../lib/marketplace-source";
@@ -53,6 +54,7 @@ function singleMachineSelection(
 function useSelection(pathname: string): NodeSelection {
   const { sources, toggleSource } = useChatFleet();
   const [analyticsSource, setAnalyticsSource] = useAnalyticsSource();
+  const [eventsSource, setEventsSource] = useEventsSource();
   const [filesSource, setFilesSource] = useFilesSource();
   const [knowledgeSource, setKnowledgeSource] = useKnowledgeSource();
   const [marketplaceSource, setMarketplaceSource] = useMarketplaceSource();
@@ -72,6 +74,13 @@ function useSelection(pathname: string): NodeSelection {
       label: "Analytics machine",
       source: analyticsSource,
       choose: setAnalyticsSource,
+    },
+    {
+      prefix: "/events",
+      heading: "Event logs from",
+      label: "Event log machine",
+      source: eventsSource,
+      choose: setEventsSource,
     },
     {
       prefix: "/files",

@@ -195,11 +195,15 @@ pub(crate) fn block(config: &Config, agent: &StoredAgent, workdir: &Path) -> Str
     }
     let _ = write!(
         out,
-        "\n\nWhen you refer to a file inside the ADI store (`{}`), link to it in Markdown as \
-         `[label](/files?path=<relative-path>)` — for example \
-         `[adi-agent.toml](/files?path=agents/adi-agent.toml)` — using a path relative to the \
-         store root (URL-encoding spaces or special characters if any). The UI opens those links \
-         directly in the file editor.",
+        "\n\nADI custom links & blocks: users and agents can reference ADI entities with \
+         `[[adi:kind:target|Label]]` (inline pill) or `![[adi:kind:target|Label]]` (standalone card block; \
+         a `[[adi:...]]` token on its own line also renders as a card). Supported kinds: \
+         `chat:<agent>/<runId>` (or `chat:<runId>`), `task:<taskId>`, \
+         `knowledge:<base>/<noteId>` (or `knowledge:<base>`), `agent:<name>`, `app:<appId>`, and \
+         `file:<relative-path>[:line]` (relative to the ADI store `{}`). Append `@<node>` to the \
+         target for remote fleet machines. When you see one in a message, treat the target as that \
+         entity's canonical ID/path. Markdown links like `[adi-agent.toml](/files?path=agents/adi-agent.toml)` \
+         also open directly in the file editor.",
         config.root().display(),
     );
     out
@@ -365,6 +369,8 @@ mod tests {
         assert!(block.contains(WORKDIR_ENV), "{block}");
         assert!(block.contains(PROJECTS_DIR_ENV), "{block}");
         assert!(block.contains("/files?path="), "{block}");
+        assert!(block.contains("[[adi:kind:target|Label]]"), "{block}");
+        assert!(block.contains("![[adi:kind:target|Label]]"), "{block}");
         assert!(!block.contains("You are scoped to"), "{block}");
     }
 

@@ -13,6 +13,7 @@ import { formatAwait } from "../../lib/app-chat-awaits";
 import type { DraftImage } from "../../lib/app-chat-composer";
 import { AppChatAttachments } from "../AppChatTranscript";
 import { ChatMicrophone } from "../ChatMicrophone";
+import { RichComposerInput } from "../RichComposerInput";
 import { PendingMcpAuth } from "./PendingMcpAuth";
 
 export interface ChatComposerDockProps {
@@ -165,6 +166,7 @@ export function ChatComposerDock({
               : "Write a message…"
         }
         sendLabel={!active ? "Start thread" : running ? "Queue message" : "Send message"}
+        renderInput={(inputProps) => <RichComposerInput {...inputProps} />}
       >
         <ChatMicrophone
           key={selectionKey}

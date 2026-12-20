@@ -1,12 +1,20 @@
 import type { ReactNode } from "react";
-import { BookOpen, Bot, CircleCheck, FileCode, FileText } from "lucide-react";
+import {
+  BookOpen,
+  Bot,
+  CircleCheck,
+  FileCode,
+  FileText,
+  LayoutGrid,
+  MessageSquare,
+} from "lucide-react";
 import { Link, useInRouterContext } from "react-router-dom";
 
 import { cn } from "@design-system/ui";
 
 import { languageForPath } from "../lib/files";
 
-export type ResourceKind = "file" | "task" | "knowledge" | "agent";
+export type ResourceKind = "file" | "task" | "knowledge" | "agent" | "chat" | "app";
 
 export interface ResourceLabelProps {
   kind: ResourceKind;
@@ -17,6 +25,10 @@ export interface ResourceLabelProps {
   label?: string;
   /** Custom label content (e.g. from an explicit markdown link). */
   children?: ReactNode;
+  /** Optional visible compact entity identifier (e.g. chat runId, task ID, note ID). */
+  badgeId?: string;
+  /** Optional paired remote machine petname to display as a subtle node tag. */
+  node?: string;
   /** Optional full path used to pick a code vs text file icon. */
   filePath?: string;
   title?: string;
@@ -25,14 +37,25 @@ export interface ResourceLabelProps {
   className?: string;
   onClick?: () => void;
   "data-file-path"?: string;
+  "data-adi-token"?: string;
 }
 
-function ResourceIcon({ kind, filePath }: { kind: ResourceKind; filePath?: string }) {
-  if (kind === "task") return <CircleCheck aria-hidden="true" className="size-2.75" />;
-  if (kind === "knowledge") return <BookOpen aria-hidden="true" className="size-2.75" />;
-  if (kind === "agent") return <Bot aria-hidden="true" className="size-2.75" />;
+export function ResourceIcon({
+  kind,
+  filePath,
+  className = "size-2.75",
+}: {
+  kind: ResourceKind;
+  filePath?: string;
+  className?: string;
+}) {
+  if (kind === "chat") return <MessageSquare aria-hidden="true" className={className} />;
+  if (kind === "task") return <CircleCheck aria-hidden="true" className={className} />;
+  if (kind === "knowledge") return <BookOpen aria-hidden="true" className={className} />;
+  if (kind === "agent") return <Bot aria-hidden="true" className={className} />;
+  if (kind === "app") return <LayoutGrid aria-hidden="true" className={className} />;
   const Icon = filePath && languageForPath(filePath) === "plain" ? FileText : FileCode;
-  return <Icon aria-hidden="true" className="size-2.75" />;
+  return <Icon aria-hidden="true" className={className} />;
 }
 
 /**
@@ -50,7 +73,7 @@ export function splitResourcePath(path: string): { prefix: string; name: string 
 
 /**
  * V4 Glass Pill + Icon Bubble + Path-Dimmed clickable inline resource label.
- * Scales across Files, Tasks, Knowledge, and Agents.
+ * Scales across Files, Tasks, Knowledge, Agents, and Chats.
  */
 export function ResourceLabel({
   kind,
@@ -58,16 +81,20 @@ export function ResourceLabel({
   prefix,
   label,
   children,
+  badgeId,
+  node,
   filePath,
   title,
   newTab = false,
   className,
   onClick,
   "data-file-path": dataFilePath,
+  "data-adi-token": dataAdiToken,
 }: ResourceLabelProps) {
   const inRouter = useInRouterContext();
   const classes = cn("resource-label", `resource-label--${kind}`, className);
   const tabProps = newTab ? { target: "_blank", rel: "noopener noreferrer" } : {};
+  const slot = kind === "file" ? "chat-file-link" : "resource-label";
 
   const content = (
     <>
@@ -84,6 +111,12 @@ export function ResourceLabel({
           </>
         )}
       </span>
+      {badgeId ? (
+        <span className="resource-label__id" data-slot="resource-label-id">
+          {badgeId}
+        </span>
+      ) : null}
+      {node ? <span className="resource-label__node">@{node}</span> : null}
     </>
   );
 
@@ -93,9 +126,10 @@ export function ResourceLabel({
         to={to}
         title={title}
         {...tabProps}
-        data-slot="chat-file-link"
+        data-slot={slot}
         data-resource-kind={kind}
         data-file-path={dataFilePath}
+        data-adi-token={dataAdiToken}
         className={classes}
         onClick={onClick}
       >
@@ -109,9 +143,10 @@ export function ResourceLabel({
       href={to}
       title={title}
       {...tabProps}
-      data-slot="chat-file-link"
+      data-slot={slot}
       data-resource-kind={kind}
       data-file-path={dataFilePath}
+      data-adi-token={dataAdiToken}
       className={classes}
       onClick={onClick}
     >

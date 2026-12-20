@@ -16,6 +16,12 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
 import { Button } from "@design-system/ui";
+import {
+  ADI_REF_MIME,
+  buildAdiRefClipboardHtml,
+  parseAdiHref,
+  parseAdiRefToken,
+} from "../lib/adi-refs";
 import { copyText } from "../lib/copy-text";
 import {
   detectStoreFileLink,
@@ -24,6 +30,8 @@ import {
   type FileViewMode,
 } from "../lib/files";
 import { setFilesSource } from "../lib/files-source";
+import { remarkAdiRefs } from "../lib/remark-adi-refs";
+import { AdiRefChip, ResourceBlock } from "./ResourceBlock";
 import { ResourceLabel, splitResourcePath } from "./ResourceLabel";
 
 const InsidePreContext = createContext(false);
@@ -167,8 +175,24 @@ function InlineCode({
   return <code {...props}>{children}</code>;
 }
 
+type AdiRefElementProps = {
+  "data-token"?: string;
+  "data-display"?: "inline" | "block";
+};
+
 function createComponents(source?: string, linkStoreFiles = true): Components {
-  return {
+  const customComponents: Components & Record<string, unknown> = {
+    "adi-ref": (props: AdiRefElementProps) => {
+      const token = props["data-token"];
+      const display = props["data-display"] ?? "inline";
+      if (!token) return null;
+      const parsed = parseAdiRefToken(token);
+      if (!parsed) return <span>{token}</span>;
+      if (display === "block") {
+        return <ResourceBlock adiRef={parsed} source={source} />;
+      }
+      return <AdiRefChip adiRef={parsed} source={source} />;
+    },
     a: ({ node: _node, href, children, className, ...props }) => {
       if (!href) return <span>{children}</span>;
       const storeLink = linkStoreFiles ? parseStoreFileHref(href) : null;
@@ -185,6 +209,16 @@ function createComponents(source?: string, linkStoreFiles = true): Components {
             >
               {children}
             </StoreFileChip>
+          </InsideLinkContext.Provider>
+        );
+      }
+      const adiRef = linkStoreFiles ? parseAdiHref(href) : null;
+      if (adiRef) {
+        return (
+          <InsideLinkContext.Provider value={true}>
+            <AdiRefChip adiRef={adiRef} source={adiRef.source ?? source}>
+              {children}
+            </AdiRefChip>
           </InsideLinkContext.Provider>
         );
       }
@@ -219,6 +253,36 @@ function createComponents(source?: string, linkStoreFiles = true): Components {
     img: ({ node: _node, src, alt, ...props }) =>
       src ? <img {...props} src={src} alt={alt ?? ""} loading="lazy" /> : <span>{alt}</span>,
   };
+  return customComponents;
+}
+
+function extractSelectionWithAdiTokens(root: HTMLElement): string | null {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.commonAncestorContainer)) return null;
+
+  const ancestorEl =
+    range.commonAncestorContainer.nodeType === 1
+      ? (range.commonAncestorContainer as HTMLElement)
+      : range.commonAncestorContainer.parentElement;
+  const enclosingToken = ancestorEl?.closest<HTMLElement>("[data-adi-token]");
+  if (enclosingToken && root.contains(enclosingToken)) {
+    return enclosingToken.dataset.adiToken ?? null;
+  }
+
+  const temp = root.ownerDocument.createElement("div");
+  temp.appendChild(range.cloneContents());
+  const tokenNodes = temp.querySelectorAll<HTMLElement>("[data-adi-token]");
+  if (tokenNodes.length === 0) return null;
+
+  tokenNodes.forEach((node) => {
+    const token = node.dataset.adiToken;
+    if (token) {
+      node.replaceWith(root.ownerDocument.createTextNode(token));
+    }
+  });
+  return temp.textContent ?? null;
 }
 
 /** Message text only; execution output and tool arguments keep their literal formatting. */
@@ -230,7 +294,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   children: string;
   /** Paired machine petname when this message came from a remote node, or undefined for this machine. */
   source?: string;
-  /** Turn inline store file paths and `/files` links into interactive store file chips. Defaults to true. */
+  /** Turn ADI custom links/blocks, inline store file paths, and internal links into interactive chips. Defaults to true. */
   linkStoreFiles?: boolean;
 }) {
   const id = useId();
@@ -238,13 +302,32 @@ export const ChatMarkdown = memo(function ChatMarkdown({
     () => createComponents(source, linkStoreFiles),
     [source, linkStoreFiles],
   );
+  const remarkPlugins = useMemo(
+    () => (linkStoreFiles ? [remarkGfm, remarkBreaks, remarkAdiRefs] : [remarkGfm, remarkBreaks]),
+    [linkStoreFiles],
+  );
   return (
     <div
       data-slot="chat-markdown"
       className="chat-markdown min-w-0 whitespace-normal wrap-anywhere"
+      onCopy={(event) => {
+        const serialized = extractSelectionWithAdiTokens(event.currentTarget);
+        if (!serialized) return;
+        event.preventDefault();
+        event.clipboardData.setData("text/plain", serialized);
+        const singleRef = parseAdiRefToken(serialized);
+        if (singleRef) {
+          event.clipboardData.setData("text/html", buildAdiRefClipboardHtml(singleRef, serialized));
+          try {
+            event.clipboardData.setData(ADI_REF_MIME, JSON.stringify(singleRef));
+          } catch {
+            /* Ignore custom MIME restrictions. */
+          }
+        }
+      }}
     >
       <Markdown
-        remarkPlugins={[remarkGfm, remarkBreaks]}
+        remarkPlugins={remarkPlugins}
         remarkRehypeOptions={{ clobberPrefix: `message-${id.replace(/:/g, "")}-` }}
         components={components}
       >

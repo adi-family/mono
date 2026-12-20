@@ -1,21 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import {
-  Activity,
   AlertTriangle,
   Archive,
   ArrowLeft,
   Check,
   CheckCircle2,
-  CircleMinus,
   Clock,
   Copy,
   CornerUpLeft,
   Crosshair,
   Folder,
   ListTree,
-  LoaderCircle,
-  MessageSquare,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -26,22 +22,21 @@ import {
   User,
   X,
 } from "lucide-react";
-import { Link } from "react-router-dom";
 import { Button, cn } from "@design-system/ui";
 
 import { ChatMarkdown } from "../ChatMarkdown";
+import { copyAdiRef, formatAdiRef } from "../../lib/adi-refs";
 import { copyText } from "../../lib/copy-text";
 import { newChatHref } from "../../lib/app-chat-model";
-import { conversationHref } from "../../lib/app-chat-transcript";
 import {
   formatFullTimestamp,
   formatRelativeAge,
-  formatTimelineStamp,
   statusLabel,
   type EnrichedTask,
   type TaskActivity,
   type TaskDetailState,
 } from "../../lib/tasks";
+import { TaskActivityFeed } from "./TaskActivityFeed";
 import { TaskStatusIcon } from "./TaskStatusIcon";
 
 function ResultCompletionForm({
@@ -126,21 +121,6 @@ function ResultCompletionForm({
       </div>
     </form>
   );
-}
-
-function ActivityIcon({ kind }: { kind: string }) {
-  switch (kind) {
-    case "created":
-      return <Plus aria-hidden="true" strokeWidth={1.75} className="size-4" />;
-    case "subtask":
-      return <ListTree aria-hidden="true" strokeWidth={1.75} className="size-4" />;
-    case "message":
-      return <MessageSquare aria-hidden="true" strokeWidth={1.75} className="size-4" />;
-    case "updated":
-      return <Pencil aria-hidden="true" strokeWidth={1.75} className="size-4" />;
-    default:
-      return <CircleMinus aria-hidden="true" strokeWidth={1.75} className="size-4" />;
-  }
 }
 
 export function TaskDetailPane({
@@ -234,10 +214,17 @@ export function TaskDetailPane({
         ? [{ kind: "created", what: "Task created", at: row.created_at }]
         : [];
 
-  const newChatUrl = newChatHref(row.assignee?.trim() || "", source);
+  const taskRef = {
+    kind: "task" as const,
+    id: row.id,
+    ...(source ? { source } : {}),
+    ...(row.title ? { label: row.title } : {}),
+  };
+
+  const newChatUrl = newChatHref(row.assignee?.trim() || "", source, `${formatAdiRef(taskRef)} `);
 
   async function handleCopyId() {
-    if (await copyText(row.id)) {
+    if (await copyAdiRef(taskRef)) {
       setCopiedId(true);
       window.setTimeout(() => setCopiedId(false), 1500);
     }
@@ -267,7 +254,7 @@ export function TaskDetailPane({
           <button
             type="button"
             onClick={() => void handleCopyId()}
-            title="Copy task ID"
+            title={`Copy task reference: ${formatAdiRef(taskRef)}`}
             className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono text-xs transition-colors"
           >
             {row.id}
@@ -362,6 +349,18 @@ export function TaskDetailPane({
                 >
                   <Pencil aria-hidden="true" className="size-3.5" />
                   Edit task…
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void copyText(row.id);
+                  }}
+                  className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none"
+                >
+                  <Copy aria-hidden="true" className="size-3.5" />
+                  Copy raw task ID
                 </button>
                 <button
                   type="button"
@@ -638,122 +637,17 @@ export function TaskDetailPane({
         )}
       </div>
 
-      {/* 3c. Conversations: every thread linked to this task */}
-      <div data-region="task-conversations" className="flex flex-col">
-        <div className="text-muted-foreground mb-2 flex items-center gap-2">
-          <MessageSquare aria-hidden="true" strokeWidth={1.75} className="size-3.5" />
-          <h3 className="text-[13px] font-medium">Conversations</h3>
-          {conversations.length > 0 && (
-            <span className="text-muted-foreground/80 font-mono text-xs tabular-nums">
-              {conversations.length}
-            </span>
-          )}
-          <Link
-            to={newChatUrl}
-            data-slot="task-new-conversation"
-            className="text-muted-foreground hover:text-foreground hover:bg-muted/60 ml-auto inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] transition-colors"
-          >
-            <Plus aria-hidden="true" strokeWidth={2} className="size-3.5" />
-            New
-          </Link>
-        </div>
-        {detailLoading && !detail ? (
-          <div className="border-border text-muted-foreground flex items-center gap-2 border-t py-3 text-xs">
-            <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
-            Loading conversations…
-          </div>
-        ) : conversations.length > 0 ? (
-          conversations.map((conv) => (
-            <Link
-              key={`${conv.agent}:${conv.run_id}`}
-              to={conversationHref({ agent: conv.agent, runId: conv.run_id, source })}
-              data-slot="task-conversation-link"
-              className="border-border hover:bg-muted/40 grid w-full grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1 border-t py-2.5 text-left text-[13px] transition-colors"
-            >
-              <span className="relative flex items-center justify-center">
-                <MessageSquare
-                  aria-hidden="true"
-                  strokeWidth={1.75}
-                  className="text-muted-foreground size-4"
-                />
-                {conv.running && (
-                  <span
-                    aria-label="Running"
-                    className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-[#E8532A]"
-                  />
-                )}
-              </span>
-              <span className="text-foreground truncate font-medium">{conv.title}</span>
-              <span
-                className="text-muted-foreground font-mono text-xs tabular-nums"
-                title={formatFullTimestamp(conv.last_activity)}
-              >
-                {formatTimelineStamp(conv.last_activity)}
-              </span>
-              <span />
-              <span className="text-muted-foreground truncate text-xs">
-                {conv.preview || conv.agent}
-              </span>
-              <span className="text-muted-foreground text-right font-mono text-xs tabular-nums">
-                {conv.turn_count}
-              </span>
-            </Link>
-          ))
-        ) : (
-          <div className="border-border text-muted-foreground border-t py-2 text-[13px]">
-            No linked conversations yet
-          </div>
-        )}
-      </div>
-
-      {/* 3d. Activity timeline */}
-      <div data-region="task-activity" className="flex flex-col">
-        <div className="text-muted-foreground mb-2 flex items-center gap-2">
-          <Activity aria-hidden="true" strokeWidth={1.75} className="size-3.5" />
-          <h3 className="text-[13px] font-medium">Activity</h3>
-        </div>
-        {detailLoading && !detail ? (
-          <div className="text-muted-foreground flex items-center gap-2 py-2 text-xs">
-            <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
-            Loading activity…
-          </div>
-        ) : activity.length > 0 ? (
-          activity.map((item, idx) => (
-            <div
-              key={`${item.kind}-${item.at}-${idx}`}
-              className="text-muted-foreground grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-2.5 py-1.5 text-[13px]"
-            >
-              <ActivityIcon kind={item.kind} />
-              {item.agent && item.run_id ? (
-                <Link
-                  to={conversationHref({ agent: item.agent, runId: item.run_id, source })}
-                  className="hover:text-foreground truncate leading-snug underline-offset-2 hover:underline"
-                >
-                  {item.what}
-                </Link>
-              ) : item.related_task_id ? (
-                <button
-                  type="button"
-                  onClick={() => onOpenSubtask(item.related_task_id!)}
-                  className="hover:text-foreground truncate text-left leading-snug underline-offset-2 hover:underline"
-                >
-                  {item.what}
-                </button>
-              ) : (
-                <span className="leading-snug">{item.what}</span>
-              )}
-              <span
-                className="text-muted-foreground/80 font-mono text-xs tabular-nums"
-                title={formatFullTimestamp(item.at)}
-              >
-                {formatTimelineStamp(item.at)}
-              </span>
-            </div>
-          ))
-        ) : (
-          <p className="text-muted-foreground py-1.5 text-[13px]">No activity recorded</p>
-        )}
-      </div>
+      {/* 3c. Unified comment-style Activity & Conversations stream + inline @agent composer */}
+      <TaskActivityFeed
+        row={row}
+        taskRef={taskRef}
+        source={source}
+        conversations={conversations}
+        activity={activity}
+        detailLoading={detailLoading}
+        newChatUrl={newChatUrl}
+        onOpenSubtask={onOpenSubtask}
+      />
     </aside>
   );
 }

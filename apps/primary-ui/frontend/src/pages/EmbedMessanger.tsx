@@ -13,6 +13,7 @@ import {
 import { Button, ChatComposer, ChatThread, cn } from "@design-system/ui";
 
 import { appChatTranscriptEntries } from "../components/AppChatTranscript";
+import { RichComposerInput } from "../components/RichComposerInput";
 import {
   getAgents,
   getConversation,
@@ -479,6 +480,7 @@ export function EmbedMessanger() {
                   ? "Reply…"
                   : `Message ${targetAgent?.name ?? "assistant"}…`
             }
+            renderInput={(inputProps) => <RichComposerInput {...inputProps} />}
           />
         </div>
       </main>

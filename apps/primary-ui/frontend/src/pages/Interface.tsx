@@ -104,9 +104,23 @@ export function Interface() {
 
   async function edit(turn: AgentTurn) {
     if (!(await editMessage(turn))) return;
-    const input = composerArea.current?.querySelector("textarea");
-    input?.focus();
-    input?.setSelectionRange(input.value.length, input.value.length);
+    const input = composerArea.current?.querySelector<HTMLElement>(
+      "[data-slot=chat-composer-input]",
+    );
+    if (!input) return;
+    input.focus();
+    if (input instanceof HTMLTextAreaElement) {
+      input.setSelectionRange(input.value.length, input.value.length);
+    } else if (input.isContentEditable) {
+      const selection = window.getSelection();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(input);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    }
   }
 
   const showNoStarredAgents =

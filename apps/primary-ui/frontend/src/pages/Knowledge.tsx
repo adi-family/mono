@@ -13,6 +13,7 @@ import { KnowledgeSimilarityView } from "../components/knowledge/KnowledgeSimila
 import { useKnowledgeActions, type SearchMode } from "../components/knowledge/useKnowledgeActions";
 import { useKnowledgeData } from "../components/knowledge/useKnowledgeData";
 import { sourceName } from "../lib/app-chat-sources";
+import { copyAdiRef } from "../lib/adi-refs";
 import { copyText } from "../lib/copy-text";
 import {
   baseDisplayName,
@@ -375,6 +376,14 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
               actions.clearError();
               setNoteDialog({ mode: "create", baseId });
             }}
+            onCopyBaseRef={(base) =>
+              void copyAdiRef({
+                kind: "knowledge",
+                base: base.id,
+                ...(source ? { source } : {}),
+                label: labelForBase(base, base.id),
+              })
+            }
             onCopyBaseId={(baseId) => void copyText(baseId)}
             onDeleteBase={(base) => {
               actions.clearError();

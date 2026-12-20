@@ -15,8 +15,9 @@ import { Link } from "react-router-dom";
 
 import { Button, cn } from "@design-system/ui";
 
-import { copyText } from "../../lib/copy-text";
+import { copyAdiRef, formatAdiRef, type FileAdiRef } from "../../lib/adi-refs";
 import {
+  fileNameOf,
   filesHref,
   formatFileSize,
   pathBreadcrumbs,
@@ -26,6 +27,7 @@ import {
 import { ModeSwitcher } from "./ModeSwitcher";
 
 export function FilesHeader({
+  source,
   activePath,
   isDirectory,
   isBinaryKind,
@@ -50,6 +52,7 @@ export function FilesHeader({
   onReload,
   onSave,
 }: {
+  source?: string;
   activePath: string;
   isDirectory: boolean;
   isBinaryKind: boolean;
@@ -83,6 +86,12 @@ export function FilesHeader({
   }, [copiedPath]);
 
   const crumbs = pathBreadcrumbs(activePath);
+  const fileRef: FileAdiRef = {
+    kind: "file",
+    path: activePath,
+    ...(source ? { source } : {}),
+    label: fileNameOf(activePath),
+  };
 
   return (
     <>
@@ -131,16 +140,18 @@ export function FilesHeader({
             variant="ghost"
             size="icon"
             className="size-7 shrink-0"
-            aria-label="Copy file path"
-            title={copiedPath ? "Copied path" : "Copy file path"}
+            aria-label="Copy file reference"
+            title={
+              copiedPath ? "Copied file reference" : `Copy file reference: ${formatAdiRef(fileRef)}`
+            }
             onClick={() => {
-              void copyText(activePath).then((ok) => {
+              void copyAdiRef(fileRef).then((ok) => {
                 if (ok) setCopiedPath(true);
               });
             }}
           >
             {copiedPath ? (
-              <Check aria-hidden="true" className="size-3.5" />
+              <Check aria-hidden="true" className="size-3.5 text-emerald-500" />
             ) : (
               <Copy aria-hidden="true" className="size-3.5" />
             )}

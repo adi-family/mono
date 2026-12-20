@@ -125,6 +125,10 @@ test("the active source follows the route, then the last launch, then the first 
 test("new chat links carry the node only for a paired machine", () => {
   assert.equal(newChatHref("a b"), "/chats?agent=a+b");
   assert.equal(newChatHref("a", "studio"), "/chats?agent=a&node=studio");
+  assert.equal(
+    newChatHref("", "hetzner-nosh", "[[adi:task:T-1@hetzner-nosh|Fix]] "),
+    "/chats?agent=&node=hetzner-nosh&draft=%5B%5Badi%3Atask%3AT-1%40hetzner-nosh%7CFix%5D%5D+",
+  );
 });
 
 test("previews collapse whitespace and stop at a title's length", () => {

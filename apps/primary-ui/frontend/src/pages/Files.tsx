@@ -293,6 +293,7 @@ export function Files() {
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
     >
       <FilesHeader
+        source={source}
         activePath={activePath}
         isDirectory={isDirectory}
         isBinaryKind={isBinaryKind}

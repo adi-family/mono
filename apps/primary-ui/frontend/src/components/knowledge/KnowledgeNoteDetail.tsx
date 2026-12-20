@@ -17,6 +17,7 @@ import {
 import { Button, cn } from "@design-system/ui";
 
 import { ChatMarkdown } from "../ChatMarkdown";
+import { copyAdiRef, formatAdiRef, type KnowledgeAdiRef } from "../../lib/adi-refs";
 import { copyText } from "../../lib/copy-text";
 import {
   formatKnowledgeAge,
@@ -26,6 +27,7 @@ import {
   type KnowledgeNoteDto,
 } from "../../lib/knowledge";
 import type { SimilarityScope } from "../../lib/knowledge-similarity";
+import { KnowledgeNoteActivityFeed } from "./KnowledgeNoteActivityFeed";
 import { ScopeIcon } from "./ScopeIcon";
 import { SimilarNotesSection } from "./SimilarNotesSection";
 
@@ -95,8 +97,27 @@ export function KnowledgeNoteDetail({
     };
   }, [noteMenuOpen]);
 
+  const noteRef: KnowledgeAdiRef | null = selectedNote
+    ? {
+        kind: "knowledge",
+        base: selectedNote.base,
+        noteId: selectedNote.id,
+        ...(source ? { source } : {}),
+        ...(selectedNote.title ? { label: selectedNote.title } : {}),
+      }
+    : null;
+
   async function handleCopy(text: string) {
     const ok = await copyText(text);
+    if (ok) {
+      setCopiedNoteId(true);
+      window.setTimeout(() => setCopiedNoteId(false), 1800);
+    }
+  }
+
+  async function handleCopyRef() {
+    if (!noteRef) return;
+    const ok = await copyAdiRef(noteRef);
     if (ok) {
       setCopiedNoteId(true);
       window.setTimeout(() => setCopiedNoteId(false), 1800);
@@ -139,6 +160,30 @@ export function KnowledgeNoteDetail({
             <span className="truncate font-mono text-xs">{selectedNote.id}</span>
 
             <div className="ml-auto flex shrink-0 items-center gap-1">
+              {noteRef && (
+                <button
+                  type="button"
+                  aria-label="Copy knowledge reference"
+                  title={
+                    copiedNoteId
+                      ? "Copied reference"
+                      : `Copy knowledge reference: ${formatAdiRef(noteRef)}`
+                  }
+                  data-slot="knowledge-copy-ref"
+                  onClick={() => void handleCopyRef()}
+                  className="text-muted-foreground hover:bg-muted/60 hover:text-foreground inline-flex size-8 items-center justify-center rounded-md transition-colors"
+                >
+                  {copiedNoteId ? (
+                    <Check
+                      aria-hidden="true"
+                      strokeWidth={1.8}
+                      className="size-4 text-emerald-500"
+                    />
+                  ) : (
+                    <Copy aria-hidden="true" strokeWidth={1.8} className="size-4" />
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 aria-label="Edit note"
@@ -170,15 +215,27 @@ export function KnowledgeNoteDetail({
                       role="menuitem"
                       onClick={() => {
                         setNoteMenuOpen(false);
-                        void handleCopy(selectedNote.id);
+                        void handleCopyRef();
                       }}
                       className="hover:bg-accent flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs"
                     >
                       {copiedNoteId ? (
-                        <Check aria-hidden="true" className="size-3.5" />
+                        <Check aria-hidden="true" className="size-3.5 text-emerald-500" />
                       ) : (
                         <Copy aria-hidden="true" className="size-3.5" />
                       )}
+                      Copy note reference
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setNoteMenuOpen(false);
+                        void handleCopy(selectedNote.id);
+                      }}
+                      className="hover:bg-accent flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs"
+                    >
+                      <Copy aria-hidden="true" className="size-3.5 opacity-60" />
                       Copy note ID
                     </button>
                     <button
@@ -286,7 +343,7 @@ export function KnowledgeNoteDetail({
           {/* Note Body */}
           <div className="text-foreground/90 max-w-[680px] text-[15px] leading-relaxed">
             {selectedNote.body.trim() ? (
-              <ChatMarkdown>{selectedNote.body}</ChatMarkdown>
+              <ChatMarkdown source={source}>{selectedNote.body}</ChatMarkdown>
             ) : (
               <p className="text-muted-foreground italic">This note has no body.</p>
             )}
@@ -308,6 +365,18 @@ export function KnowledgeNoteDetail({
             onOpenSimilarity={onOpenSimilarity}
             onReembed={onReembed}
           />
+
+          {noteRef && (
+            <>
+              <div className="bg-border mt-2 h-px max-w-[680px]" />
+              <KnowledgeNoteActivityFeed
+                note={selectedNote}
+                noteBase={noteBase}
+                noteRef={noteRef}
+                source={source}
+              />
+            </>
+          )}
         </div>
       ) : (
         <div className="text-muted-foreground flex flex-1 flex-col items-start justify-center gap-3 p-4">

@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Eye, EyeOff, Pencil, Star } from "lucide-react";
+import { Copy, Eye, EyeOff, Pencil, Star } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { Button } from "@design-system/ui";
+import { copyAdiRef } from "../lib/adi-refs";
 import type { Conversation } from "../lib/app-chat";
+import { copyText } from "../lib/copy-text";
 import { useChatList } from "../lib/app-chat-list";
 
 export type ChatContextTarget = {
@@ -133,6 +135,37 @@ export function ChatContextMenu({
         </form>
       ) : (
         <>
+          <button
+            role="menuitem"
+            type="button"
+            className={itemClass}
+            onClick={() => {
+              void copyAdiRef({
+                kind: "chat",
+                agent: target.conversation.agent,
+                runId: target.conversation.runId,
+                ...(target.conversation.source ? { source: target.conversation.source } : {}),
+                ...(target.conversation.title ? { label: target.conversation.title } : {}),
+              });
+              close();
+            }}
+          >
+            <Copy aria-hidden="true" className="size-3.5" />
+            Copy chat reference
+          </button>
+          <button
+            role="menuitem"
+            type="button"
+            className={itemClass}
+            onClick={() => {
+              void copyText(target.conversation.runId);
+              close();
+            }}
+          >
+            <Copy aria-hidden="true" className="size-3.5 opacity-60" />
+            Copy raw chat ID
+          </button>
+          <div className="bg-border my-1 h-px" role="separator" />
           <button
             role="menuitem"
             type="button"

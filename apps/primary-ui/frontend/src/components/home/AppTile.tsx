@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, type LucideIcon } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Card, cn } from "@design-system/ui";
 
+import { recordAppOpened } from "../../lib/app-context";
 import type { HomeApp } from "../../lib/home-apps";
 
 export function appInitials(name: string) {
@@ -123,12 +124,6 @@ export function AppTile({
         )}
       >
         <AppTileIcon name={name} icon={icon} iconUrl={iconUrl} fallbackIconUrl={fallbackIconUrl} />
-        {href && (
-          <ArrowUpRight
-            className="text-muted-foreground absolute -top-1 -right-1 z-10 size-3.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
-            aria-hidden="true"
-          />
-        )}
       </span>
       <div className="w-full min-w-0">
         <h4
@@ -159,6 +154,8 @@ export function AppTile({
     onContextMenu,
   };
 
+  const onOpenApp = () => recordAppOpened(app.key);
+
   if (!href) {
     return (
       <div {...props} data-slot="home-app-unavailable">
@@ -174,13 +171,21 @@ export function AppTile({
         to={href}
         target="_blank"
         rel="noopener noreferrer"
+        onClick={onOpenApp}
       >
         {content}
       </Link>
     );
   }
   return (
-    <a {...props} data-slot="home-app-link" href={href} target="_blank" rel="noopener noreferrer">
+    <a
+      {...props}
+      data-slot="home-app-link"
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={onOpenApp}
+    >
       {content}
     </a>
   );

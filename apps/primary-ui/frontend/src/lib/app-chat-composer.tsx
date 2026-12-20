@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import {
   attachmentUrl,
@@ -89,6 +89,7 @@ function useComposerState() {
   const { conversations, sourceStates } = useChatList();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const location = useLocation();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const pendingDraftRef = useRef<string | null>(null);
   const [imageDrafts, setImageDrafts] = useState<Record<string, DraftImage[]>>({});
@@ -326,12 +327,36 @@ function useComposerState() {
   }, [settled, desktop, openingRecent, recentHref, recentSaved, selectionKey, navigate]);
 
   useEffect(() => {
-    if (enabled && !active && pendingDraftRef.current !== null) {
+    if (!enabled || active || !agent) return;
+
+    const params = new URLSearchParams(location.search);
+    const routeDraft = params.get("draft");
+    if (routeDraft) {
+      pendingDraftRef.current = null;
+      setDrafts((current) => ({ ...current, [selectionKey]: routeDraft }));
+      params.delete("draft");
+      const nextSearch = params.toString();
+      navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`, {
+        replace: true,
+      });
+      return;
+    }
+
+    if (pendingDraftRef.current !== null) {
       const text = pendingDraftRef.current;
       pendingDraftRef.current = null;
       setDrafts((current) => ({ ...current, [selectionKey]: text }));
     }
-  }, [enabled, active, selectionKey]);
+  }, [
+    enabled,
+    active,
+    agent,
+    selectionKey,
+    location.pathname,
+    location.search,
+    location.hash,
+    navigate,
+  ]);
 
   return {
     draft: drafts[selectionKey] ?? "",

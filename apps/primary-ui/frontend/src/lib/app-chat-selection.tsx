@@ -382,7 +382,8 @@ function useSelectionState() {
     runId,
     active,
     selectionKey,
-    routeNamesConversation: Boolean(routeRun) || params.has("agent") || params.has("run"),
+    routeNamesConversation:
+      Boolean(routeRun) || params.has("agent") || params.has("run") || params.has("draft"),
     isCurrentSelection: (key: string) =>
       latestSelection.current.key === key && isChatRoute(latestSelection.current.pathname),
     openConversation,

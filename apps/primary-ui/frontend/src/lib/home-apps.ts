@@ -32,6 +32,12 @@ export type HomeApp = {
   iconUrl: string | null;
   fallbackIconUrl?: string | null;
   notice?: string;
+  /** Optional project id this app/dashboard is filed under. */
+  project?: string;
+  /** Optional local `.adi` hostname (e.g. `nosh.adi`). */
+  host?: string;
+  /** Whether the app's frontend/backend service is currently running. */
+  running?: boolean;
 };
 
 export type HomeMachine = {
@@ -99,6 +105,7 @@ function resolveIconUrl(value: unknown): string | null {
 function appInfo(value: unknown, source: string): HomeApp | null {
   if (!object(value) || !text(value.id)) return null;
   const id = text(value.id);
+  const project = text(value.project) || undefined;
   return {
     id,
     key: JSON.stringify([source, id]),
@@ -112,6 +119,7 @@ function appInfo(value: unknown, source: string): HomeApp | null {
         ? defaultIcons[id]
         : null,
     iconUrl: resolveIconUrl(value.icon_url),
+    ...(project ? { project } : {}),
   };
 }
 
@@ -127,14 +135,19 @@ export function localApps(payload: unknown): HomeApp[] {
     const app = appInfo(value, "");
     if (!app || !object(value) || value.archived_at != null) return [];
     const host = text(value.host).toLowerCase();
-    if (host && validHost(host)) app.href = `${scheme}//${host}/`;
-    else if (
+    if (host && validHost(host)) {
+      app.host = host;
+      app.href = `${scheme}//${host}/`;
+    } else if (
       value.frontend_running === true &&
       Number.isInteger(value.frontend_port) &&
       Number(value.frontend_port) > 0 &&
       Number(value.frontend_port) <= 65535
     ) {
       app.href = `http://127.0.0.1:${value.frontend_port}/`;
+    }
+    if (typeof value.frontend_running === "boolean" || typeof value.backend_running === "boolean") {
+      app.running = value.frontend_running === true || value.backend_running === true;
     }
     // Only this showcase's own tile enters its local gallery. Remote copies open their node.
     if (app.id === "design-system" && host === "design-system.adi") app.href = "/library";
@@ -182,6 +195,7 @@ export function fleetMachines(payload: unknown): HomeMachine[] {
       : (Array.isArray(value.dashboards) ? value.dashboards : []).flatMap((row) => {
           const app = appInfo(row, node);
           if (!app || !object(row)) return [];
+          if (typeof row.running === "boolean") app.running = row.running;
           const url = remoteUrl(row.url, node);
           if (!url) app.notice = "No app address is available.";
           else if (row.allowed === true) app.href = url;
@@ -238,7 +252,7 @@ const localFields = [
   "frontend_running",
   "frontend_port",
 ];
-const remoteFields = ["id", "name", "description", "icon", "icon_url", "url", "allowed"];
+const remoteFields = ["id", "name", "description", "icon", "icon_url", "url", "allowed", "running"];
 const keep = (value: unknown, fields: string[]) =>
   object(value)
     ? Object.fromEntries(

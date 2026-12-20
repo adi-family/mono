@@ -33,3 +33,56 @@ describe("ChatMarkdown store file linking", () => {
     assert.ok(html.includes('href="/files?path=config/app.toml"'));
   });
 });
+
+describe("ChatMarkdown custom ADI links and blocks", () => {
+  it("renders inline adi wiki tokens as ResourceLabel pills with visible entity IDs", () => {
+    const html = renderMarkdown(
+      "Review [[adi:chat:coder/run-1|Fix auth]], [[adi:task:T-42|Ship it]], [[adi:knowledge:global/ops/deploy|Deploy steps]], [[adi:agent:reviewer|Lead Reviewer]], and [[adi:file:agents/adi-agent.toml:12|adi-agent.toml]].",
+    );
+    assert.ok(html.includes('data-resource-kind="chat"'));
+    assert.ok(html.includes('href="/chats/run-1"'));
+    assert.ok(html.includes('data-slot="resource-label-id">run-1</span>'));
+    assert.ok(html.includes('data-resource-kind="task"'));
+    assert.ok(html.includes('href="/tasks/T-42"'));
+    assert.ok(html.includes('data-slot="resource-label-id">T-42</span>'));
+    assert.ok(html.includes('data-resource-kind="knowledge"'));
+    assert.ok(html.includes('href="/knowledge?base=global%2Fops&amp;note=deploy"'));
+    assert.ok(html.includes('data-slot="resource-label-id">deploy</span>'));
+    assert.ok(html.includes('data-resource-kind="agent"'));
+    assert.ok(html.includes('href="/chats?agent=reviewer"'));
+    assert.ok(html.includes('data-slot="resource-label-id">@reviewer</span>'));
+    assert.ok(html.includes('data-resource-kind="file"'));
+    assert.ok(html.includes('href="/files?path=agents%2Fadi-agent.toml#L12"'));
+    assert.ok(!html.includes('data-slot="resource-block"'));
+  });
+
+  it("promotes standalone token paragraphs and explicit ![[adi:...]] embeds into ResourceBlock cards", () => {
+    const standaloneHtml = renderMarkdown("[[adi:chat:coder/run-7@studio|Debug deploy]]");
+    assert.ok(standaloneHtml.includes('data-slot="resource-block"'));
+    assert.ok(standaloneHtml.includes('data-resource-kind="chat"'));
+    assert.ok(standaloneHtml.includes("@studio"));
+    assert.ok(!standaloneHtml.includes("<p><div"));
+
+    const embedHtml = renderMarkdown("Context:\n\n![[adi:task:T-99|Release v2]]\n\nNext steps.");
+    assert.ok(embedHtml.includes('data-slot="resource-block"'));
+    assert.ok(embedHtml.includes('data-resource-kind="task"'));
+    assert.ok(embedHtml.includes("<p>Context:</p>"));
+    assert.ok(embedHtml.includes("<p>Next steps.</p>"));
+  });
+
+  it("leaves tokens inside inline code and non-adi wiki syntax untouched", () => {
+    const html = renderMarkdown(
+      "Use `[[adi:chat:coder/run-1|Example]]` or generic [[note:other]].",
+    );
+    assert.ok(!html.includes('data-resource-kind="chat"'));
+    assert.ok(!html.includes('data-resource-kind="knowledge"'));
+    assert.ok(html.includes("<code>[[adi:chat:coder/run-1|Example]]</code>"));
+    assert.ok(html.includes("[[note:other]]"));
+  });
+
+  it("upgrades explicit markdown links to internal ADI routes into ResourceLabel chips", () => {
+    const html = renderMarkdown("Open [Refactor auth](/tasks/T-5) and [Thread](/chats/run-2).");
+    assert.ok(html.includes('data-resource-kind="task"'));
+    assert.ok(html.includes('data-resource-kind="chat"'));
+  });
+});

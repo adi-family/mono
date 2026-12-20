@@ -1,4 +1,4 @@
-import { MessageSquare, Plus, Sparkles } from "lucide-react";
+import { LayoutGrid, MessageSquare, Plus, Sparkles } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Button } from "@design-system/ui";
@@ -35,6 +35,15 @@ export function HomeFloatingDock({
         >
           <MessageSquare className="size-4" aria-hidden="true" />
           List chats
+        </Link>
+        <Link
+          to="/apps"
+          data-slot="home-apps-progress"
+          aria-label="App Center"
+          className="text-foreground hover:bg-muted focus-visible:ring-ring inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-sm font-medium transition-colors outline-none focus-visible:ring-2"
+        >
+          <LayoutGrid className="size-4" aria-hidden="true" />
+          App Center
         </Link>
         <Button
           type="button"

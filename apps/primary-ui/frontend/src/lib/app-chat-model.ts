@@ -63,8 +63,12 @@ export function resolveActiveSource(
   return selectedSources(sources)[0];
 }
 
-export function newChatHref(agent: string, source?: string): string {
-  return `${chatRoute}?${new URLSearchParams({ agent, ...(source ? { node: source } : {}) })}`;
+export function newChatHref(agent: string, source?: string, draft?: string): string {
+  return `${chatRoute}?${new URLSearchParams({
+    agent,
+    ...(source ? { node: source } : {}),
+    ...(draft ? { draft } : {}),
+  })}`;
 }
 
 /** One line of text, short enough to stand in for a chat title. */

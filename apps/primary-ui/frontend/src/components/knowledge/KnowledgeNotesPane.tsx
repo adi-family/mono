@@ -63,6 +63,7 @@ export function KnowledgeNotesPane({
   onReembed,
   onOpenBaseSimilarity,
   onNewNote,
+  onCopyBaseRef,
   onCopyBaseId,
   onDeleteBase,
   onDismissNotice,
@@ -98,6 +99,7 @@ export function KnowledgeNotesPane({
   onReembed: (base: KnowledgeBaseDto) => void;
   onOpenBaseSimilarity: (base: KnowledgeBaseDto) => void;
   onNewNote: (baseId: string) => void;
+  onCopyBaseRef?: (base: KnowledgeBaseDto) => void;
   onCopyBaseId: (baseId: string) => void;
   onDeleteBase: (base: KnowledgeBaseDto) => void;
   onDismissNotice: () => void;
@@ -295,6 +297,20 @@ export function KnowledgeNotesPane({
                       <RefreshCw aria-hidden="true" className="size-3.5" />
                       Re-embed stale notes
                     </button>
+                    {onCopyBaseRef && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setBaseMenuOpen(false);
+                          onCopyBaseRef(activeBase);
+                        }}
+                        className="hover:bg-accent flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs"
+                      >
+                        <Copy aria-hidden="true" className="size-3.5" />
+                        Copy base reference
+                      </button>
+                    )}
                     <button
                       type="button"
                       role="menuitem"
@@ -304,7 +320,7 @@ export function KnowledgeNotesPane({
                       }}
                       className="hover:bg-accent flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs"
                     >
-                      <Copy aria-hidden="true" className="size-3.5" />
+                      <Copy aria-hidden="true" className="size-3.5 opacity-60" />
                       Copy base address
                     </button>
                     <div role="separator" className="bg-border my-1 h-px" />

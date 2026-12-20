@@ -4,6 +4,18 @@ import { ArrowUp, FileText, LoaderCircle, Paperclip, Square, X } from "lucide-re
 import { cn } from "../lib/cn";
 import { Button, type ButtonDisabledProps } from "./button";
 
+type ChatComposerInputRenderProps = {
+  value: string;
+  onChange: (value: string) => void;
+  disabled: boolean;
+  inputLabel: string;
+  placeholder: string;
+  ariaDescribedBy: string;
+  className: string;
+  sendOnEnter: boolean;
+  onSubmitShortcut: () => void;
+};
+
 type ChatComposerProps = Omit<React.ComponentProps<"form">, "onSubmit" | "onError" | "children"> &
   ButtonDisabledProps & {
     /** Controlled attachments; the host uploads files and supplies their preview URLs. */
@@ -30,6 +42,8 @@ type ChatComposerProps = Omit<React.ComponentProps<"form">, "onSubmit" | "onErro
     stopLabel?: string;
     errorMessage?: string;
     sendOnEnter?: boolean;
+    /** Optional custom input renderer (e.g. a rich inline-chip editor) replacing the default textarea. */
+    renderInput?: (props: ChatComposerInputRenderProps) => React.ReactNode;
     /** Optional tools, such as attachment or model controls. */
     children?: React.ReactNode;
     textareaProps?: Omit<
@@ -57,12 +71,25 @@ function ChatComposer({
   stopLabel = "Stop response",
   errorMessage = "Message could not be sent. Try again.",
   sendOnEnter = true,
+  renderInput,
   children,
   textareaProps = {},
   className,
+  ref,
   ...props
 }: ChatComposerProps) {
   const id = React.useId();
+  const formRef = React.useRef<HTMLFormElement | null>(null);
+  const setFormRef = React.useCallback(
+    (node: HTMLFormElement | null) => {
+      formRef.current = node;
+      if (typeof ref === "function") ref(node);
+      else if (ref && "current" in ref) {
+        (ref as React.MutableRefObject<HTMLFormElement | null>).current = node;
+      }
+    },
+    [ref],
+  );
   const fileInput = React.useRef<HTMLInputElement>(null);
   const [sending, setSending] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
@@ -98,7 +125,7 @@ function ChatComposer({
       return;
 
     event.currentTarget
-      .querySelector<HTMLTextAreaElement>("[data-slot=chat-composer-input]")
+      .querySelector<HTMLElement>("[data-slot=chat-composer-input]")
       ?.focus({ preventScroll: true });
     inFlight.current = true;
     setSending(true);
@@ -148,6 +175,7 @@ function ChatComposer({
 
   return (
     <form
+      ref={setFormRef}
       data-slot="chat-composer"
       className={cn("bg-background flex min-w-0 flex-col gap-2 rounded-xl border p-3", className)}
       {...props}
@@ -251,44 +279,69 @@ function ChatComposer({
           }}
         />
       )}
-      <textarea
-        data-slot="chat-composer-input"
-        rows={2}
-        aria-label={inputLabel}
-        placeholder={placeholder}
-        {...inputProps}
-        disabled={disabled}
-        value={value}
-        aria-describedby={[describedBy, helperId, failed && errorId, disabled && disabledId]
-          .filter(Boolean)
-          .join(" ")}
-        className={cn(
-          "text-foreground placeholder:text-muted-foreground focus-visible:ring-ring/50 field-sizing-content max-h-48 min-h-12 w-full resize-none rounded-md px-1 py-1 text-sm leading-6 outline-none focus-visible:ring-[3px] disabled:cursor-not-allowed disabled:opacity-50",
-          inputClassName,
-        )}
-        onChange={(event) => {
-          currentValue.current = event.target.value;
-          setFailed(false);
-          onValueChange(event.target.value);
-        }}
-        onKeyDown={(event) => {
-          onKeyDown?.(event);
-          if (
-            event.defaultPrevented ||
-            !sendOnEnter ||
-            event.key !== "Enter" ||
-            event.shiftKey ||
-            event.altKey ||
-            event.ctrlKey ||
-            event.metaKey ||
-            event.nativeEvent.isComposing ||
-            event.nativeEvent.keyCode === 229
-          )
-            return;
-          event.preventDefault();
-          event.currentTarget.form?.requestSubmit();
-        }}
-      />
+      {renderInput ? (
+        renderInput({
+          value,
+          onChange: (next) => {
+            currentValue.current = next;
+            setFailed(false);
+            onValueChange(next);
+          },
+          disabled,
+          inputLabel,
+          placeholder,
+          ariaDescribedBy: [describedBy, helperId, failed && errorId, disabled && disabledId]
+            .filter(Boolean)
+            .join(" "),
+          className: cn(
+            "text-foreground placeholder:text-muted-foreground focus-visible:ring-ring/50 max-h-48 min-h-12 w-full rounded-md px-1 py-1 text-sm leading-6 outline-none focus-visible:ring-[3px]",
+            inputClassName,
+          ),
+          sendOnEnter,
+          onSubmitShortcut: () => {
+            formRef.current?.requestSubmit();
+          },
+        })
+      ) : (
+        <textarea
+          data-slot="chat-composer-input"
+          rows={2}
+          aria-label={inputLabel}
+          placeholder={placeholder}
+          {...inputProps}
+          disabled={disabled}
+          value={value}
+          aria-describedby={[describedBy, helperId, failed && errorId, disabled && disabledId]
+            .filter(Boolean)
+            .join(" ")}
+          className={cn(
+            "text-foreground placeholder:text-muted-foreground focus-visible:ring-ring/50 field-sizing-content max-h-48 min-h-12 w-full resize-none rounded-md px-1 py-1 text-sm leading-6 outline-none focus-visible:ring-[3px] disabled:cursor-not-allowed disabled:opacity-50",
+            inputClassName,
+          )}
+          onChange={(event) => {
+            currentValue.current = event.target.value;
+            setFailed(false);
+            onValueChange(event.target.value);
+          }}
+          onKeyDown={(event) => {
+            onKeyDown?.(event);
+            if (
+              event.defaultPrevented ||
+              !sendOnEnter ||
+              event.key !== "Enter" ||
+              event.shiftKey ||
+              event.altKey ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.nativeEvent.isComposing ||
+              event.nativeEvent.keyCode === 229
+            )
+              return;
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }}
+        />
+      )}
       <div className="flex min-w-0 items-end justify-between gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {onFilesSelect && (
@@ -379,4 +432,4 @@ function ChatComposer({
   );
 }
 
-export { ChatComposer, type ChatComposerProps };
+export { ChatComposer, type ChatComposerInputRenderProps, type ChatComposerProps };

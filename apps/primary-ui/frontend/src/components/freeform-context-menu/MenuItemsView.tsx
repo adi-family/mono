@@ -1,17 +1,22 @@
 import {
+  Copy,
   Eye,
   EyeOff,
   FolderOpen,
   FolderPlus,
   Image,
   ImageOff,
+  LayoutGrid,
   Link2,
   Pencil,
   RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
+import { useNavigate } from "react-router-dom";
 
+import { copyAdiRef } from "../../lib/adi-refs";
+import { appContextHref } from "../../lib/app-context";
 import type { GridCell } from "../../lib/home-layout";
 import { MENU_ITEM_CLASS, type FreeformContextTarget } from "./types";
 
@@ -64,9 +69,47 @@ export function MenuItemsView({
   onUnhideAll,
   onResetLayout,
 }: MenuItemsViewProps) {
+  const navigate = useNavigate();
+
   if (target.kind === "app") {
     return (
       <>
+        {!target.shortcut && (
+          <>
+            <button
+              role="menuitem"
+              type="button"
+              data-slot="freeform-menu-app-context"
+              className={MENU_ITEM_CLASS}
+              onClick={() => {
+                onClose();
+                navigate(appContextHref(target.app.id, target.app.source || undefined));
+              }}
+            >
+              <LayoutGrid aria-hidden="true" className="size-3.5" />
+              Open in App Center
+            </button>
+            <button
+              role="menuitem"
+              type="button"
+              data-slot="freeform-menu-copy-app-ref"
+              className={MENU_ITEM_CLASS}
+              onClick={() => {
+                void copyAdiRef({
+                  kind: "app",
+                  id: target.app.id,
+                  ...(target.app.source ? { source: target.app.source } : {}),
+                  label: target.app.name,
+                });
+                onClose();
+              }}
+            >
+              <Copy aria-hidden="true" className="size-3.5" />
+              Copy app reference
+            </button>
+            <div role="separator" className="bg-border my-1 h-px" />
+          </>
+        )}
         <button
           role="menuitem"
           type="button"

@@ -101,8 +101,18 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
         });
+    let apps = document == "/apps"
+        || document.strip_prefix("/apps/").is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.starts_with('.')
+                && rest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        });
     let knowledge = document == "/knowledge";
     let analytics = document == "/analytics";
+    let events = document == "/events";
     let files = document == "/files" || path.starts_with("/files/");
     if path == "/"
         || matches!(
@@ -125,8 +135,10 @@ pub(crate) fn relative_path(path: &str) -> Option<&str> {
         || settings
         || chats
         || tasks
+        || apps
         || knowledge
         || analytics
+        || events
         || files
         || path.starts_with("/chat/")
     {
@@ -232,8 +244,16 @@ mod tests {
             "/tasks/",
             "/tasks/T-214",
             "/tasks/BUGBOUNTY-1195/",
+            "/apps",
+            "/apps/",
+            "/apps/nosh",
+            "/apps/debt-ledger/",
             "/knowledge",
             "/knowledge/",
+            "/analytics",
+            "/analytics/",
+            "/events",
+            "/events/",
             "/files",
             "/files/",
             "/files/projects/demo/config.toml",
@@ -273,8 +293,13 @@ mod tests {
             "/tasksy",
             "/tasks/a/b",
             "/tasks/with space",
+            "/appsy",
+            "/apps/a/b",
+            "/apps/with space",
             "/knowledgey",
             "/knowledge/a/b",
+            "/eventsy",
+            "/events/a",
         ] {
             assert!(ui.read(path).is_none(), "must preserve fallback for {path}");
         }
