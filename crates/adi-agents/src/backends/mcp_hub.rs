@@ -132,6 +132,68 @@ impl Hub {
         Ok(Value::Array(tools))
     }
 
+    /// Call `tool` on `server` and return the raw MCP `CallToolResult` JSON object.
+    ///
+    /// # Errors
+    /// A message when the transport or server fails.
+    pub(crate) fn call_raw(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+        deadline: Instant,
+    ) -> Result<Value, String> {
+        let client = self.client(server)?;
+        lock(&client).request(
+            "tools/call",
+            &json!({ "name": tool, "arguments": arguments }),
+            deadline,
+        )
+    }
+
+    /// List resources declared by `server` (`resources/list`), following pagination cursors.
+    ///
+    /// # Errors
+    /// A message when the server is unreachable or refuses `resources/list`.
+    pub(crate) fn list_resources(&self, server: &str, deadline: Instant) -> Result<Value, String> {
+        let client = self.client(server)?;
+        let mut client = lock(&client);
+        let mut resources = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let params = cursor
+                .as_ref()
+                .map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
+            let page = client.request("resources/list", &params, deadline)?;
+            if let Some(found) = page.get("resources").and_then(Value::as_array) {
+                resources.extend(found.iter().cloned());
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|next| !next.is_empty())
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(Value::Array(resources))
+    }
+
+    /// Read one resource by `uri` from `server` (`resources/read`).
+    ///
+    /// # Errors
+    /// A message when the server is unreachable or refuses `resources/read`.
+    pub(crate) fn read_resource(
+        &self,
+        server: &str,
+        uri: &str,
+        deadline: Instant,
+    ) -> Result<Value, String> {
+        let client = self.client(server)?;
+        lock(&client).request("resources/read", &json!({ "uri": uri }), deadline)
+    }
+
     /// Call `tool` on `server`.
     ///
     /// # Errors
@@ -144,12 +206,7 @@ impl Hub {
         arguments: &Value,
         deadline: Instant,
     ) -> Result<Outcome, String> {
-        let client = self.client(server)?;
-        let result = lock(&client).request(
-            "tools/call",
-            &json!({ "name": tool, "arguments": arguments }),
-            deadline,
-        )?;
+        let result = self.call_raw(server, tool, arguments, deadline)?;
         Ok(Outcome {
             text: content_text(&result),
             value: result
@@ -287,9 +344,15 @@ impl Client {
         };
         let hello = json!({
             "protocolVersion": PROTOCOL,
-            // Nothing: no roots, no sampling, no elicitation. A server that reads this knows not
-            // to ask for any of them.
-            "capabilities": {},
+            // Advertise MCP Apps UI support (`io.modelcontextprotocol/ui`) while declining roots,
+            // sampling, and elicitation so servers know what this client can host.
+            "capabilities": {
+                "extensions": {
+                    "io.modelcontextprotocol/ui": {
+                        "mimeTypes": ["text/html;profile=mcp-app"]
+                    }
+                }
+            },
             "clientInfo": { "name": "adi", "version": env!("CARGO_PKG_VERSION") },
         });
         let welcome = link

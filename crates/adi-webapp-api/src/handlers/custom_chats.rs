@@ -8,12 +8,12 @@
 //! - Single agent: that sole agent responds to every human message automatically.
 //! - Zero agents (user-only / DM room): messages persist without launching any agent.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use adi_agents::{Agents, Marker};
+use adi_agents::{Agents, Error as AgentError, Marker};
 use adi_config::Config;
 
 use super::agents::FleetSender;
@@ -27,9 +27,38 @@ use crate::types::{
 const MODULE_NAME: &str = "custom-chats";
 const MAX_ID_LEN: usize = 64;
 const MAX_CONTEXT_MESSAGES: usize = 20;
-/// Maximum consecutive agent-authored messages allowed to auto-trigger other agents before a
-/// human message is required to continue (prevents infinite ping-pong loops).
+/// Sender id used for room-level system notices (e.g. relay cap reached).
+pub const CUSTOM_CHAT_SYSTEM_SENDER_ID: &str = "system";
+/// Maximum agent-to-agent relay rounds allowed since the last human message before requiring a
+/// human message to continue (prevents infinite ping-pong loops).
 pub const MAX_AGENT_RELAY_HOPS: usize = 6;
+
+/// Summary of a pending question on one of the room's linked agent runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CustomChatPendingQuestion {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub run_id: String,
+    #[serde(default)]
+    pub headline: String,
+}
+
+/// Wire envelope extending [`CustomChatRoomView`] with optional diagnostic/interactive metadata
+/// while remaining 100% deserializable as [`CustomChatRoomView`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CustomChatRoomViewEnvelope {
+    #[serde(flatten)]
+    pub view: CustomChatRoomView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_questions: Vec<CustomChatPendingQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_id: Option<String>,
+}
 
 fn room_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -138,6 +167,111 @@ pub fn save_custom_chat_room(config: &Config, room: &CustomChatRoom) -> Result<(
     save_room_unlocked(config, room)
 }
 
+/// Merge an updated room snapshot with the latest on-disk version under `room_lock()` and save.
+///
+/// Prevents concurrent metadata edits (`title`, `hidden`, `participants`) or deletions from being
+/// overwritten by an in-flight sync/poll, while preserving newly appended messages and advancing
+/// `agent_links` progress monotonically. Returns `Ok(false)` if the room was deleted on disk.
+pub fn merge_and_save_custom_chat_room(
+    config: &Config,
+    base: &CustomChatRoom,
+    updated: &CustomChatRoom,
+) -> Result<bool, String> {
+    let _guard = room_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut disk) = load_room_unlocked(config, &updated.id)? else {
+        return Ok(false);
+    };
+
+    if updated.title != base.title {
+        disk.title = updated.title.clone();
+    }
+    if updated.hidden != base.hidden {
+        disk.hidden = updated.hidden;
+    }
+    if updated.participants != base.participants {
+        disk.participants = updated.participants.clone();
+    }
+
+    let mut known_msg_ids: HashSet<String> = disk.messages.iter().map(|m| m.id.clone()).collect();
+    for msg in &updated.messages {
+        if known_msg_ids.insert(msg.id.clone()) {
+            disk.messages.push(msg.clone());
+        }
+    }
+
+    for link in &updated.agent_links {
+        if let Some(existing) = disk.agent_links.iter_mut().find(|cur| {
+            cur.agent.eq_ignore_ascii_case(&link.agent)
+                && match (cur.source.as_deref(), link.source.as_deref()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }) {
+            if existing.run_id == link.run_id {
+                existing.synced_turn_seq = existing.synced_turn_seq.max(link.synced_turn_seq);
+                existing.last_prompted_msg_idx = existing
+                    .last_prompted_msg_idx
+                    .max(link.last_prompted_msg_idx);
+            } else {
+                *existing = link.clone();
+            }
+        } else {
+            disk.agent_links.push(link.clone());
+        }
+    }
+
+    prune_custom_chat_agent_links(&mut disk);
+    disk.updated_at = disk.updated_at.max(updated.updated_at);
+    save_room_unlocked(config, &disk)?;
+    Ok(true)
+}
+
+/// Remove any `agent_links` whose agent is no longer a participant in `room`.
+pub fn prune_custom_chat_agent_links(room: &mut CustomChatRoom) {
+    let participants = &room.participants;
+    room.agent_links.retain(|link| {
+        participants.iter().any(|p| {
+            p.kind == CustomChatParticipantKind::Agent
+                && p.id.eq_ignore_ascii_case(&link.agent)
+                && match (p.source.as_deref(), link.source.as_deref()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+    });
+}
+
+/// Apply an [`UpdateCustomChat`] mutation to `room`, normalizing participants, pruning removed
+/// `agent_links`, and resetting blank titles to participant names.
+pub fn apply_custom_chat_update(
+    room: &mut CustomChatRoom,
+    req: UpdateCustomChat,
+) -> Result<(), String> {
+    if let Some(participants) = req.participants {
+        let normalized = normalize_participants(participants);
+        if normalized.is_empty() {
+            return Err("custom chat must keep at least one participant".to_string());
+        }
+        room.participants = normalized;
+        prune_custom_chat_agent_links(room);
+    }
+    if let Some(title) = req.title {
+        let trimmed = title.trim();
+        room.title = if trimmed.is_empty() {
+            default_room_title(&room.participants)
+        } else {
+            trimmed.to_string()
+        };
+    }
+    if let Some(hidden) = req.hidden {
+        room.hidden = hidden;
+    }
+    room.updated_at = custom_chat_now_ms();
+    Ok(())
+}
+
 fn save_room_unlocked(config: &Config, room: &CustomChatRoom) -> Result<(), String> {
     let Some(path) = room_path(config, &room.id) else {
         return Err("invalid custom chat id".to_string());
@@ -210,33 +344,124 @@ fn default_room_title(participants: &[CustomChatParticipant]) -> String {
     }
 }
 
-/// Mask `[[adi:...]]` and `![[adi:...]]` spans so `@node` targets inside ADI refs never trigger
-/// `@mention` routing.
-fn mask_adi_refs(text: &str) -> String {
-    let bytes = text.as_bytes();
+/// Mask fenced code blocks (`` ``` `` / `~~~`), inline code spans (`` `...` ``), and
+/// `[[adi:...]]` / `![[adi:...]]` spans so `@mentions` inside code or ADI refs never trigger
+/// agent routing.
+fn mask_non_mention_spans(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for segment in text.split_inclusive('\n') {
+        let (line, newline) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+
+        let trimmed_start = line.trim_start_matches(' ');
+        let leading_spaces = line.len() - trimmed_start.len();
+
+        if let Some((fence_ch, fence_len)) = in_fence {
+            for _ in line.chars() {
+                out.push(' ');
+            }
+            out.push_str(newline);
+            if leading_spaces <= 3 {
+                let run = trimmed_start.chars().take_while(|&c| c == fence_ch).count();
+                if run >= fence_len && trimmed_start[run..].trim().is_empty() {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+
+        if leading_spaces <= 3 {
+            if let Some(first) = trimmed_start.chars().next()
+                && (first == '`' || first == '~')
+            {
+                let run = trimmed_start.chars().take_while(|&c| c == first).count();
+                let info = &trimmed_start[run..];
+                if run >= 3 && (first == '~' || !info.contains('`')) {
+                    in_fence = Some((first, run));
+                    for _ in line.chars() {
+                        out.push(' ');
+                    }
+                    out.push_str(newline);
+                    continue;
+                }
+            }
+        }
+
+        mask_inline_line(line, &mut out);
+        out.push_str(newline);
+    }
+
+    out
+}
+
+fn mask_inline_line(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let starts_ref = text[i..].starts_with("![[adi:") || text[i..].starts_with("[[adi:");
-        if starts_ref && let Some(rel_end) = text[i..].find("]]") {
+        // Mask `![[adi:...]]` and `[[adi:...]]`.
+        let starts_ref = line[i..].starts_with("![[adi:") || line[i..].starts_with("[[adi:");
+        if starts_ref && let Some(rel_end) = line[i..].find("]]") {
             let end = i + rel_end + 2;
-            for _ in i..end {
+            for _ in line[i..end].chars() {
                 out.push(' ');
             }
             i = end;
             continue;
         }
-        let ch = text[i..].chars().next().unwrap_or(' ');
+
+        // Mask inline code spans delimited by matching runs of `k` backticks.
+        if bytes[i] == b'`' {
+            let mut k = 0;
+            while i + k < bytes.len() && bytes[i + k] == b'`' {
+                k += 1;
+            }
+            let mut j = i + k;
+            let mut found_close = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let mut close_k = 0;
+                    while j + close_k < bytes.len() && bytes[j + close_k] == b'`' {
+                        close_k += 1;
+                    }
+                    if close_k == k {
+                        found_close = Some(j + close_k);
+                        break;
+                    }
+                    j += close_k;
+                } else {
+                    let ch = line[j..].chars().next().unwrap_or(' ');
+                    j += ch.len_utf8();
+                }
+            }
+            if let Some(end) = found_close {
+                for _ in line[i..end].chars() {
+                    out.push(' ');
+                }
+                i = end;
+                continue;
+            }
+            for _ in 0..k {
+                out.push('`');
+            }
+            i += k;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap_or(' ');
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
 }
 
-/// Extract `@handle` mentions from user message text (supporting `@agent` and `@node:agent`,
-/// while ignoring `[[adi:...]]` spans and emails).
+/// Extract `@handle` mentions from message text (supporting `@agent`, `@local:agent`, and
+/// `@node:agent`, while ignoring fenced code blocks, inline code, `[[adi:...]]` spans, emails,
+/// and npm scoped packages like `@scope/pkg`).
 fn extract_mentions(text: &str) -> Vec<String> {
-    let masked = mask_adi_refs(text);
+    let masked = mask_non_mention_spans(text);
     let chars: Vec<char> = masked.chars().collect();
     let mut mentions = Vec::new();
     let mut i = 0;
@@ -245,13 +470,18 @@ fn extract_mentions(text: &str) -> Vec<String> {
             let boundary_ok = i == 0
                 || !(chars[i - 1].is_ascii_alphanumeric()
                     || matches!(chars[i - 1], '_' | '-' | '@' | '.' | ':'));
-            if boundary_ok {
+            if boundary_ok && i + 1 < chars.len() && chars[i + 1].is_ascii_alphanumeric() {
                 let mut j = i + 1;
                 while j < chars.len()
                     && (chars[j].is_ascii_alphanumeric()
                         || matches!(chars[j], '_' | '-' | '.' | ':'))
                 {
                     j += 1;
+                }
+                // Skip npm-style scopes like `@tanstack/react-query` or path segments.
+                if j < chars.len() && chars[j] == '/' {
+                    i = j + 1;
+                    continue;
                 }
                 if j > i + 1 {
                     let token: String = chars[i + 1..j].iter().collect();
@@ -271,6 +501,11 @@ fn extract_mentions(text: &str) -> Vec<String> {
 
 fn participant_matches_mention(agent: &CustomChatParticipant, mention_lower: &str) -> bool {
     if let Some((node_part, id_part)) = mention_lower.split_once(':') {
+        if node_part == "local" {
+            return agent.source.is_none()
+                && (agent.id.eq_ignore_ascii_case(id_part)
+                    || agent.label.eq_ignore_ascii_case(id_part));
+        }
         return agent
             .source
             .as_deref()
@@ -281,14 +516,101 @@ fn participant_matches_mention(agent: &CustomChatParticipant, mention_lower: &st
     agent.id.eq_ignore_ascii_case(mention_lower) || agent.label.eq_ignore_ascii_case(mention_lower)
 }
 
+/// Preferred unambiguous `@mention` handle for `participant` inside a room.
+/// Uses `local:<id>` / `<source>:<id>` when another agent in the room shares the same id.
+#[must_use]
+pub fn custom_chat_mention_handle(
+    participant: &CustomChatParticipant,
+    participants: &[CustomChatParticipant],
+) -> String {
+    if participant.kind == CustomChatParticipantKind::Agent {
+        let same_id_count = participants
+            .iter()
+            .filter(|p| {
+                p.kind == CustomChatParticipantKind::Agent
+                    && p.id.eq_ignore_ascii_case(&participant.id)
+            })
+            .count();
+        if same_id_count > 1 {
+            return match participant
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(node) => format!("{node}:{}", participant.id),
+                None => format!("local:{}", participant.id),
+            };
+        }
+    }
+    participant.id.clone()
+}
+
 /// Count trailing agent-authored messages since the last human message in `room`.
 #[must_use]
 pub fn consecutive_agent_messages(room: &CustomChatRoom) -> usize {
     room.messages
         .iter()
         .rev()
-        .take_while(|msg| msg.sender_kind == CustomChatParticipantKind::Agent)
+        .take_while(|msg| {
+            msg.sender_kind == CustomChatParticipantKind::Agent
+                && msg.sender_id != CUSTOM_CHAT_SYSTEM_SENDER_ID
+        })
         .count()
+}
+
+/// Estimate the number of agent-to-agent relay rounds since the last human message in `room`.
+/// Unlike [`consecutive_agent_messages`], an `@all` fan-out to N agents does not consume N hops
+/// unless those agents themselves explicitly `@mention` other agents.
+#[must_use]
+pub fn relay_rounds_since_last_human(room: &CustomChatRoom) -> usize {
+    let start_idx = room
+        .messages
+        .iter()
+        .rposition(|msg| msg.sender_kind == CustomChatParticipantKind::User)
+        .map_or(0, |idx| idx + 1);
+    room.messages[start_idx..]
+        .iter()
+        .filter(|msg| {
+            msg.sender_kind == CustomChatParticipantKind::Agent
+                && msg.sender_id != CUSTOM_CHAT_SYSTEM_SENDER_ID
+                && !select_explicitly_mentioned_agents(
+                    &room.participants,
+                    &msg.text,
+                    Some((&msg.sender_id, msg.sender_source.as_deref())),
+                )
+                .is_empty()
+        })
+        .count()
+}
+
+/// Append a deduplicated room-level system notice (e.g. relay cap reached).
+/// Returns `true` if a new notice was appended.
+pub fn append_custom_chat_system_notice(room: &mut CustomChatRoom, text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if room.messages.last().is_some_and(|last| {
+        last.sender_id == CUSTOM_CHAT_SYSTEM_SENDER_ID && last.text.trim() == trimmed
+    }) {
+        return false;
+    }
+    let at = custom_chat_now_ms();
+    room.messages.push(CustomChatMessage {
+        id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
+        sender_kind: CustomChatParticipantKind::Agent,
+        sender_id: CUSTOM_CHAT_SYSTEM_SENDER_ID.to_string(),
+        sender_label: "System".to_string(),
+        sender_source: None,
+        text: trimmed.to_string(),
+        at,
+        run_id: None,
+    });
+    if at > room.updated_at {
+        room.updated_at = at;
+    }
+    true
 }
 
 fn same_agent(participant: &CustomChatParticipant, excluded: Option<(&str, Option<&str>)>) -> bool {
@@ -329,11 +651,23 @@ pub fn select_explicitly_mentioned_agents(
     let mut seen = HashSet::new();
     for mention in &mentions {
         let lower = mention.to_ascii_lowercase();
-        for agent in &agents {
+        let is_qualified = lower.contains(':');
+        let candidates: Vec<&CustomChatParticipant> = agents
+            .iter()
+            .copied()
+            .filter(|agent| participant_matches_mention(agent, &lower))
+            .collect();
+        // When an unqualified `@name` matches both a local agent and remote agents with the same
+        // name, prefer local-only so bare `@agent` never broadcasts across machines unintentionally.
+        let has_local_match = !is_qualified && candidates.iter().any(|a| a.source.is_none());
+        for agent in candidates {
+            if has_local_match && agent.source.is_some() {
+                continue;
+            }
             let key =
                 custom_chat_agent_key(&agent.id, agent.source.as_deref()).to_ascii_lowercase();
-            if participant_matches_mention(agent, &lower) && seen.insert(key) {
-                matched.push((*agent).clone());
+            if seen.insert(key) {
+                matched.push(agent.clone());
             }
         }
     }
@@ -371,21 +705,119 @@ pub fn custom_chat_sender_info(
     sender: Option<FleetSender<'_>>,
     override_label: Option<&str>,
 ) -> (String, String) {
-    let custom = override_label.map(str::trim).filter(|s| !s.is_empty());
     match sender {
         Some(s) => {
+            // Authenticated fleet senders cannot spoof their label via request body.
             let id = s.petname.trim().to_string();
-            let label = custom
-                .map(ToString::to_string)
-                .or_else(|| {
-                    let nick = s.nickname.trim();
-                    (!nick.is_empty()).then(|| nick.to_string())
-                })
-                .unwrap_or_else(|| id.clone());
+            let nick = s.nickname.trim();
+            let label = if !nick.is_empty() {
+                nick.to_string()
+            } else {
+                id.clone()
+            };
             (id, label)
         }
-        None => ("local".to_string(), custom.unwrap_or("You").to_string()),
+        None => {
+            let custom = override_label.map(str::trim).filter(|s| !s.is_empty());
+            ("local".to_string(), custom.unwrap_or("You").to_string())
+        }
     }
+}
+
+/// Stable viewer id matching `CustomChatMessage::sender_id` for the current caller.
+#[must_use]
+pub fn custom_chat_viewer_id(sender: Option<FleetSender<'_>>) -> String {
+    match sender {
+        Some(s) => s.petname.trim().to_string(),
+        None => "local".to_string(),
+    }
+}
+
+/// Resolve the caller's BYO user secret scope from the fleet registry (never from request body).
+#[must_use]
+pub fn custom_chat_user_scope(config: &Config, sender: Option<FleetSender<'_>>) -> Option<String> {
+    let sender = sender?;
+    let registry = adi_mesh::fleet::FleetRegistry::load_from(config).ok()?;
+    let record = registry.get(sender.petname)?;
+    record
+        .user
+        .clone()
+        .filter(|_| record.auth.user == sender.user)
+}
+
+/// Check whether `sender` is allowed to read or participate in `room`.
+/// Local callers and paired admin peers are always allowed; member peers must be listed as a
+/// `User` participant in the room.
+#[must_use]
+pub fn custom_chat_sender_allowed(
+    config: &Config,
+    room: &CustomChatRoom,
+    sender: Option<FleetSender<'_>>,
+) -> bool {
+    let Some(sender) = sender else {
+        return true;
+    };
+    if let Ok(registry) = adi_mesh::fleet::FleetRegistry::load_from(config)
+        && let Some(record) = registry.get(sender.petname)
+        && record.role == adi_mesh::fleet::Role::Admin
+    {
+        return true;
+    }
+    room.participants.iter().any(|p| {
+        p.kind == CustomChatParticipantKind::User && p.id.eq_ignore_ascii_case(sender.petname)
+    })
+}
+
+fn custom_chat_owner_instructions(
+    config: &Config,
+    sender: Option<FleetSender<'_>>,
+) -> Option<String> {
+    let sender = sender?;
+    let registry = adi_mesh::fleet::FleetRegistry::load_from(config).ok()?;
+    let record = registry.get(sender.petname).or_else(|| {
+        registry
+            .nodes
+            .values()
+            .find(|node| node.nickname == sender.nickname)
+    })?;
+    record
+        .agent_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn custom_chat_lease_for(
+    store: &Agents,
+    agent_name: &str,
+    user_scope: Option<&str>,
+) -> Option<adi_agents::LeaseRef> {
+    let user = user_scope?.trim();
+    if user.is_empty() {
+        return None;
+    }
+    let policy = adi_secrets::UserSecretsPolicy::load(store.config());
+    if !policy.enabled {
+        return None;
+    }
+    let agent = store.get(agent_name).ok()??;
+    let names: Vec<String> = agent
+        .manifest
+        .secrets
+        .iter()
+        .map(|attachment| attachment.name.clone())
+        .filter(|name| policy.overridable.contains(name))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(adi_agents::LeaseRef {
+        user: user.to_string(),
+        names,
+    })
 }
 
 #[must_use]
@@ -407,13 +839,17 @@ pub fn append_custom_chat_human_message(
     text: &str,
 ) {
     let (sender_id, sender_label) = custom_chat_sender_info(sender, override_label);
+    let sender_source = sender
+        .map(|s| s.petname.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let at = custom_chat_now_ms();
     room.messages.push(CustomChatMessage {
         id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
         sender_kind: CustomChatParticipantKind::User,
         sender_id,
         sender_label,
-        sender_source: None,
+        sender_source,
         text: text.to_string(),
         at,
         run_id: None,
@@ -496,13 +932,14 @@ pub fn apply_custom_chat_remote_turns(
 }
 
 /// Pull newly completed assistant turns from each **local** (`source == None`) linked agent run
-/// into `room.messages`, and return `(mutated, running_local_agent_keys)`.
-pub fn sync_local_room_agent_turns(
+/// into `room.messages`, and return `(mutated, running_local_agent_keys, pending_questions)`.
+pub fn sync_local_room_agent_turns_detailed(
     store: &Agents,
     room: &mut CustomChatRoom,
-) -> (bool, Vec<String>) {
+) -> (bool, Vec<String>, Vec<CustomChatPendingQuestion>) {
     let mut mutated = false;
     let mut running_agents = Vec::new();
+    let mut pending_questions = Vec::new();
 
     for idx in 0..room.agent_links.len() {
         if room.agent_links[idx].source.is_some() {
@@ -518,6 +955,14 @@ pub fn sync_local_room_agent_turns(
         let peek = store.peek_run(&agent, &run_id);
         if peek.running {
             running_agents.push(custom_chat_agent_key(&agent_name, None));
+        }
+        if let Some(ask) = store.pending_question(&agent.name, &run_id) {
+            pending_questions.push(CustomChatPendingQuestion {
+                agent: agent_name.clone(),
+                source: None,
+                run_id: run_id.clone(),
+                headline: ask.headline(),
+            });
         }
 
         let agent_label = agent_label_for(room, &agent_name, None);
@@ -563,6 +1008,16 @@ pub fn sync_local_room_agent_turns(
         room.agent_links[idx].synced_turn_seq = synced_seq;
     }
 
+    (mutated, running_agents, pending_questions)
+}
+
+/// Pull newly completed assistant turns from each **local** (`source == None`) linked agent run
+/// into `room.messages`, and return `(mutated, running_local_agent_keys)`.
+pub fn sync_local_room_agent_turns(
+    store: &Agents,
+    room: &mut CustomChatRoom,
+) -> (bool, Vec<String>) {
+    let (mutated, running_agents, _) = sync_local_room_agent_turns_detailed(store, room);
     (mutated, running_agents)
 }
 
@@ -579,7 +1034,7 @@ pub fn build_custom_chat_prompt(
         .iter()
         .map(|p| match p.kind {
             CustomChatParticipantKind::Agent => {
-                let handle = custom_chat_agent_key(&p.id, p.source.as_deref());
+                let handle = custom_chat_mention_handle(p, &room.participants);
                 format!("@{handle} (agent)")
             }
             CustomChatParticipantKind::User => format!("{} (user)", p.label),
@@ -596,7 +1051,13 @@ pub fn build_custom_chat_prompt(
         start_idx
     };
 
-    let self_handle = custom_chat_agent_key(agent_name, agent_source);
+    let self_participant = CustomChatParticipant {
+        kind: CustomChatParticipantKind::Agent,
+        id: agent_name.to_string(),
+        label: agent_name.to_string(),
+        source: agent_source.map(ToString::to_string),
+    };
+    let self_handle = custom_chat_mention_handle(&self_participant, &room.participants);
     let mut lines = Vec::new();
     lines.push(format!(
         "[Custom Chat: \"{}\" | id: {} | Participants: {}]",
@@ -611,11 +1072,17 @@ pub fn build_custom_chat_prompt(
 
     for msg in &room.messages[window_start..] {
         let prefix = match msg.sender_kind {
+            CustomChatParticipantKind::Agent if msg.sender_id == CUSTOM_CHAT_SYSTEM_SENDER_ID => {
+                "[System]".to_string()
+            }
             CustomChatParticipantKind::Agent => {
-                format!(
-                    "@{}",
-                    custom_chat_agent_key(&msg.sender_id, msg.sender_source.as_deref())
-                )
+                let p = CustomChatParticipant {
+                    kind: CustomChatParticipantKind::Agent,
+                    id: msg.sender_id.clone(),
+                    label: msg.sender_label.clone(),
+                    source: msg.sender_source.clone(),
+                };
+                format!("@{}", custom_chat_mention_handle(&p, &room.participants))
             }
             CustomChatParticipantKind::User => msg.sender_label.clone(),
         };
@@ -625,12 +1092,15 @@ pub fn build_custom_chat_prompt(
     lines.join("\n")
 }
 
-/// Dispatch a message to a **local** (`source == None`) agent in `room`.
-pub fn dispatch_local_custom_chat_agent(
+/// Dispatch a message to a **local** (`source == None`) agent in `room`, applying caller
+/// `user_scope` (BYO secret leases) and fleet `owner_instructions`.
+pub fn dispatch_local_custom_chat_agent_scoped(
     store: &Agents,
     room: &mut CustomChatRoom,
     agent_name: &str,
     markers: &[Marker],
+    sender: Option<FleetSender<'_>>,
+    user_scope: Option<&str>,
 ) -> Result<(), String> {
     let existing_idx = room
         .agent_links
@@ -641,30 +1111,43 @@ pub fn dispatch_local_custom_chat_agent(
         let run_id = room.agent_links[idx].run_id.clone();
         let start_idx = room.agent_links[idx].last_prompted_msg_idx;
         let prompt = build_custom_chat_prompt(room, agent_name, None, start_idx, false);
-        if store
-            .reply_as(
-                agent_name,
-                &run_id,
-                &prompt,
-                &[],
-                markers,
-                adi_agents::store::QueueMode::Regular,
-            )
-            .is_ok()
-        {
-            room.agent_links[idx].last_prompted_msg_idx = room.messages.len();
-            return Ok(());
+        match store.reply_as(
+            agent_name,
+            &run_id,
+            &prompt,
+            &[],
+            markers,
+            adi_agents::store::QueueMode::Regular,
+        ) {
+            Ok(_) => {
+                room.agent_links[idx].last_prompted_msg_idx = room.messages.len();
+                return Ok(());
+            }
+            Err(AgentError::NotFound(_)) => {
+                // Only fall back to launching a fresh run when the prior run no longer exists.
+            }
+            Err(err) => {
+                return Err(format!("could not reply to @{agent_name}: {err}"));
+            }
         }
     }
 
     let prompt = build_custom_chat_prompt(room, agent_name, None, 0, true);
+    let launched_by = match sender.filter(|s| !s.user.is_empty()) {
+        Some(s) => format!("{}:{}", adi_agents::launcher::HUMAN, s.user),
+        None => adi_agents::launcher::HUMAN.to_string(),
+    };
+    let owner_instructions = custom_chat_owner_instructions(store.config(), sender);
+    let lease = custom_chat_lease_for(store, agent_name, user_scope);
     let launch = store
         .launch_async(
             agent_name,
             &prompt,
             &adi_agents::LaunchOptions {
-                launched_by: Some(adi_agents::launcher::HUMAN),
+                launched_by: Some(&launched_by),
+                owner_instructions: owner_instructions.as_deref(),
                 markers,
+                lease,
                 ..adi_agents::LaunchOptions::default()
             },
         )
@@ -672,23 +1155,41 @@ pub fn dispatch_local_custom_chat_agent(
 
     let run_id = match launch {
         adi_agents::Launch::Process { run_id, .. } => run_id,
-        adi_agents::Launch::Pty { .. } => String::new(),
-    };
-    if !run_id.is_empty() {
-        let link = CustomChatAgentLink {
-            agent: agent_name.to_string(),
-            source: None,
-            run_id,
-            synced_turn_seq: 0,
-            last_prompted_msg_idx: room.messages.len(),
-        };
-        if let Some(idx) = existing_idx {
-            room.agent_links[idx] = link;
-        } else {
-            room.agent_links.push(link);
+        adi_agents::Launch::Pty { .. } => {
+            return Err(format!(
+                "@{agent_name} uses an interactive PTY backend and cannot participate in custom chat transcripts"
+            ));
         }
+    };
+    if run_id.trim().is_empty() {
+        return Err(format!(
+            "@{agent_name} launched without a conversation run id"
+        ));
+    }
+
+    let link = CustomChatAgentLink {
+        agent: agent_name.to_string(),
+        source: None,
+        run_id,
+        synced_turn_seq: 0,
+        last_prompted_msg_idx: room.messages.len(),
+    };
+    if let Some(idx) = existing_idx {
+        room.agent_links[idx] = link;
+    } else {
+        room.agent_links.push(link);
     }
     Ok(())
+}
+
+/// Dispatch a message to a **local** (`source == None`) agent in `room` (default local scope).
+pub fn dispatch_local_custom_chat_agent(
+    store: &Agents,
+    room: &mut CustomChatRoom,
+    agent_name: &str,
+    markers: &[Marker],
+) -> Result<(), String> {
+    dispatch_local_custom_chat_agent_scoped(store, room, agent_name, markers, None, None)
 }
 
 #[must_use]
@@ -745,13 +1246,20 @@ pub fn custom_chat_get(store: &Agents, id: &str) -> Response {
         Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
         Err(e) => return error(500, &e),
     };
-    let (mutated, running_agents) = sync_local_room_agent_turns(store, &mut room);
+    let (mutated, running_agents, pending_questions) =
+        sync_local_room_agent_turns_detailed(store, &mut room);
     if mutated {
         let _ = save_custom_chat_room(store.config(), &room);
     }
-    ok_json(&CustomChatRoomView {
-        room,
-        running_agents,
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents,
+        },
+        dispatch_errors: Vec::new(),
+        sync_errors: Vec::new(),
+        pending_questions,
+        viewer_id: Some("local".to_string()),
     })
 }
 
@@ -814,26 +1322,21 @@ pub fn custom_chat_message(
         Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
         Err(e) => return error(500, &e),
     };
+    if !custom_chat_sender_allowed(store.config(), &room, sender) {
+        return error(403, "you are not a participant in this custom chat");
+    }
 
-    let (_, mut running_agents) = sync_local_room_agent_turns(store, &mut room);
-
-    let (sender_id, sender_label) = custom_chat_sender_info(sender, req.sender_label.as_deref());
-    let at = custom_chat_now_ms();
-    room.messages.push(CustomChatMessage {
-        id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
-        sender_kind: CustomChatParticipantKind::User,
-        sender_id,
-        sender_label,
-        sender_source: None,
-        text: text.to_string(),
-        at,
-        run_id: None,
-    });
-    room.updated_at = at;
+    let (synced_mutated, mut running_agents, pending_questions) =
+        sync_local_room_agent_turns_detailed(store, &mut room);
+    let pre_human_snapshot = room.clone();
+    append_custom_chat_human_message(&mut room, sender, req.sender_label.as_deref(), text);
 
     let triggered = select_triggered_agents(&room.participants, text);
+    let triggered_count = triggered.len();
     let markers = custom_chat_sender_markers(sender);
+    let scope = custom_chat_user_scope(store.config(), sender);
     let mut dispatch_errors = Vec::new();
+    let mut dispatched_count = 0usize;
     for participant in triggered {
         if participant.source.is_some() {
             dispatch_errors.push(format!(
@@ -842,8 +1345,16 @@ pub fn custom_chat_message(
             ));
             continue;
         }
-        match dispatch_local_custom_chat_agent(store, &mut room, &participant.id, &markers) {
+        match dispatch_local_custom_chat_agent_scoped(
+            store,
+            &mut room,
+            &participant.id,
+            &markers,
+            sender,
+            scope.as_deref(),
+        ) {
             Ok(()) => {
+                dispatched_count += 1;
                 let key = custom_chat_agent_key(&participant.id, None);
                 if !running_agents.contains(&key) {
                     running_agents.push(key);
@@ -853,17 +1364,28 @@ pub fn custom_chat_message(
         }
     }
 
+    // On total dispatch failure, do not persist the human message so client retries never
+    // duplicate it; still persist any prior synced agent turns.
+    if triggered_count > 0 && dispatched_count == 0 && !dispatch_errors.is_empty() {
+        if synced_mutated {
+            let _ = save_custom_chat_room(store.config(), &pre_human_snapshot);
+        }
+        return error(502, &dispatch_errors.join("; "));
+    }
+
     if let Err(e) = save_custom_chat_room(store.config(), &room) {
         return error(500, &e);
     }
 
-    if !dispatch_errors.is_empty() && running_agents.is_empty() {
-        return error(502, &dispatch_errors.join("; "));
-    }
-
-    ok_json(&CustomChatRoomView {
-        room,
-        running_agents,
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents,
+        },
+        dispatch_errors,
+        sync_errors: Vec::new(),
+        pending_questions,
+        viewer_id: Some(custom_chat_viewer_id(sender)),
     })
 }
 
@@ -871,45 +1393,36 @@ pub fn custom_chat_message(
 #[must_use]
 pub fn custom_chat_update(store: &Agents, body: &[u8]) -> Response {
     let req = require!(body, UpdateCustomChat);
-    let id = req.id.trim();
-    if !valid_custom_chat_id(id) {
+    let id = req.id.trim().to_string();
+    if !valid_custom_chat_id(&id) {
         return error(400, "invalid custom chat id");
     }
 
     let _guard = room_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut room = match load_room_unlocked(store.config(), id) {
+    let mut room = match load_room_unlocked(store.config(), &id) {
         Ok(Some(room)) => room,
         Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
         Err(e) => return error(500, &e),
     };
 
-    if let Some(participants) = req.participants {
-        let normalized = normalize_participants(participants);
-        if normalized.is_empty() {
-            return error(400, "custom chat must keep at least one participant");
-        }
-        room.participants = normalized;
+    if let Err(msg) = apply_custom_chat_update(&mut room, req) {
+        return error(400, &msg);
     }
-    if let Some(title) = req.title {
-        let trimmed = title.trim();
-        room.title = if trimmed.is_empty() {
-            default_room_title(&room.participants)
-        } else {
-            trimmed.to_string()
-        };
-    }
-    if let Some(hidden) = req.hidden {
-        room.hidden = hidden;
-    }
-    room.updated_at = custom_chat_now_ms();
 
-    let (_, running_agents) = sync_local_room_agent_turns(store, &mut room);
+    let (_, running_agents, pending_questions) =
+        sync_local_room_agent_turns_detailed(store, &mut room);
     if let Err(e) = save_room_unlocked(store.config(), &room) {
         return error(500, &e);
     }
-    ok_json(&CustomChatRoomView {
-        room,
-        running_agents,
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents,
+        },
+        dispatch_errors: Vec::new(),
+        sync_errors: Vec::new(),
+        pending_questions,
+        viewer_id: Some("local".to_string()),
     })
 }
 
@@ -1130,5 +1643,242 @@ mod tests {
 
         let missing = custom_chat_get(&store, &room_id);
         assert_eq!(missing.status, 404);
+    }
+
+    #[test]
+    fn extract_mentions_skips_code_blocks_inline_code_and_npm_scopes() {
+        let text = concat!(
+            "Hey @alice, install @tanstack/react-query and `@inline-agent` or ``@double-tick``.\n",
+            "```ts\n",
+            "const x = '@fenced-backtick';\n",
+            "// @all should not trigger here\n",
+            "```\n",
+            "~~~\n",
+            "@fenced-tilde\n",
+            "~~~\n",
+            "Email bob@example.com or see [[adi:task:T-1@hetzner-nosh|Task]].\n",
+            "Ping @local:adi-agent and @hetzner-nosh:adi-agent."
+        );
+        assert_eq!(
+            extract_mentions(text),
+            vec!["alice", "local:adi-agent", "hetzner-nosh:adi-agent"]
+        );
+    }
+
+    #[test]
+    fn local_mention_disambiguation_and_bare_local_first() {
+        let multi = vec![
+            agent("adi-agent", None),
+            agent("adi-agent", Some("hetzner-nosh")),
+            agent("adi-agent", Some("studio")),
+            agent("ihor-base", Some("hetzner-nosh")),
+        ];
+
+        // @local:adi-agent matches ONLY the local agent.
+        assert_eq!(
+            keys(select_triggered_agents(
+                &multi,
+                "@local:adi-agent check this"
+            )),
+            vec!["adi-agent"]
+        );
+
+        // Bare @adi-agent prefers local-only instead of broadcasting to all remote copies.
+        assert_eq!(
+            keys(select_triggered_agents(&multi, "@adi-agent check this")),
+            vec!["adi-agent"]
+        );
+
+        // @local:adi-agent excluded as self never falls back to remote copies.
+        assert!(
+            select_explicitly_mentioned_agents(
+                &multi,
+                "@local:adi-agent note to self",
+                Some(("adi-agent", None))
+            )
+            .is_empty()
+        );
+
+        // Preferred handles disambiguate colliding local and remote agents.
+        assert_eq!(
+            custom_chat_mention_handle(&multi[0], &multi),
+            "local:adi-agent"
+        );
+        assert_eq!(
+            custom_chat_mention_handle(&multi[1], &multi),
+            "hetzner-nosh:adi-agent"
+        );
+        assert_eq!(custom_chat_mention_handle(&multi[3], &multi), "ihor-base");
+    }
+
+    #[test]
+    fn update_prunes_agent_links_for_removed_participants() {
+        let store = scratch_agents("prune-links");
+        let now = custom_chat_now_ms();
+        let room = CustomChatRoom {
+            id: "cc-prune".to_string(),
+            title: "Team".to_string(),
+            participants: vec![
+                agent("alpha", None),
+                agent("beta", Some("hetzner-nosh")),
+                user("alice", "Alice"),
+            ],
+            messages: Vec::new(),
+            agent_links: vec![
+                CustomChatAgentLink {
+                    agent: "alpha".to_string(),
+                    source: None,
+                    run_id: "run-1".to_string(),
+                    synced_turn_seq: 2,
+                    last_prompted_msg_idx: 1,
+                },
+                CustomChatAgentLink {
+                    agent: "beta".to_string(),
+                    source: Some("hetzner-nosh".to_string()),
+                    run_id: "run-2".to_string(),
+                    synced_turn_seq: 3,
+                    last_prompted_msg_idx: 1,
+                },
+            ],
+            hidden: false,
+            created_at: now,
+            updated_at: now,
+        };
+        save_custom_chat_room(store.config(), &room).expect("save");
+
+        let resp = custom_chat_update(
+            &store,
+            serde_json::to_vec(&UpdateCustomChat {
+                id: "cc-prune".to_string(),
+                title: None,
+                participants: Some(vec![agent("alpha", None), user("alice", "Alice")]),
+                hidden: None,
+            })
+            .expect("json")
+            .as_slice(),
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let view: CustomChatRoomView = serde_json::from_str(&resp.body).expect("view");
+        assert_eq!(view.room.agent_links.len(), 1);
+        assert_eq!(view.room.agent_links[0].agent, "alpha");
+    }
+
+    #[test]
+    fn sender_info_prevents_fleet_spoofing_and_sets_sender_source() {
+        let sender = FleetSender {
+            petname: "alice-laptop",
+            nickname: "Alice",
+            user: "alice",
+        };
+        let (id, label) = custom_chat_sender_info(Some(sender), Some("Spoofed Admin"));
+        assert_eq!(id, "alice-laptop");
+        assert_eq!(label, "Alice");
+
+        let now = custom_chat_now_ms();
+        let mut room = CustomChatRoom {
+            id: "cc-sender".to_string(),
+            title: "Room".to_string(),
+            participants: vec![user("alice-laptop", "Alice")],
+            messages: Vec::new(),
+            agent_links: Vec::new(),
+            hidden: false,
+            created_at: now,
+            updated_at: now,
+        };
+        append_custom_chat_human_message(&mut room, Some(sender), Some("Spoofed"), "hi");
+        assert_eq!(room.messages[0].sender_id, "alice-laptop");
+        assert_eq!(room.messages[0].sender_label, "Alice");
+        assert_eq!(
+            room.messages[0].sender_source.as_deref(),
+            Some("alice-laptop")
+        );
+    }
+
+    #[test]
+    fn relay_rounds_do_not_exhaust_on_at_all_fanout() {
+        let now = custom_chat_now_ms();
+        let participants: Vec<CustomChatParticipant> = (1..=8)
+            .map(|i| agent(&format!("agent-{i}"), None))
+            .collect();
+        let mut messages = vec![CustomChatMessage {
+            id: "h-1".to_string(),
+            sender_kind: CustomChatParticipantKind::User,
+            sender_id: "local".to_string(),
+            sender_label: "You".to_string(),
+            sender_source: None,
+            text: "@all status please".to_string(),
+            at: now,
+            run_id: None,
+        }];
+        for i in 1..=8 {
+            messages.push(CustomChatMessage {
+                id: format!("a-{i}"),
+                sender_kind: CustomChatParticipantKind::Agent,
+                sender_id: format!("agent-{i}"),
+                sender_label: format!("agent-{i}"),
+                sender_source: None,
+                text: format!("Agent {i} is healthy."),
+                at: now + i as u64,
+                run_id: Some(format!("run-{i}")),
+            });
+        }
+        let mut room = CustomChatRoom {
+            id: "cc-fanout".to_string(),
+            title: "Fanout".to_string(),
+            participants,
+            messages,
+            agent_links: Vec::new(),
+            hidden: false,
+            created_at: now,
+            updated_at: now,
+        };
+        // 8 agent replies with no @mentions => 0 relay rounds consumed!
+        assert_eq!(relay_rounds_since_last_human(&room), 0);
+
+        // One agent tagging another counts as 1 relay round.
+        room.messages.push(CustomChatMessage {
+            id: "a-9".to_string(),
+            sender_kind: CustomChatParticipantKind::Agent,
+            sender_id: "agent-1".to_string(),
+            sender_label: "agent-1".to_string(),
+            sender_source: None,
+            text: "@agent-2 can you double check?".to_string(),
+            at: now + 9,
+            run_id: Some("run-1".to_string()),
+        });
+        assert_eq!(relay_rounds_since_last_human(&room), 1);
+    }
+
+    #[test]
+    fn total_dispatch_failure_does_not_persist_duplicate_human_message() {
+        let store = scratch_agents("total-fail");
+        let created = custom_chat_create(
+            &store,
+            br#"{"title":"Missing","participants":[{"kind":"agent","id":"does-not-exist","label":"Ghost"}]}"#,
+        );
+        assert_eq!(created.status, 200);
+        let view: CustomChatRoomView = serde_json::from_str(&created.body).expect("view");
+        let room_id = view.room.id;
+
+        let posted = custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: room_id.clone(),
+                text: "hello ghost".to_string(),
+                sender_label: None,
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(posted.status, 502);
+
+        let after = load_custom_chat_room(store.config(), &room_id)
+            .expect("load")
+            .expect("room");
+        assert!(
+            after.messages.is_empty(),
+            "human message should not be persisted on total dispatch failure"
+        );
     }
 }

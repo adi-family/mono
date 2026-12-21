@@ -222,6 +222,9 @@ impl Adi {
         if let Err(error) = crate::channels::ensure() {
             eprintln!("adi: could not provision channels: {error}");
         }
+        if let Err(error) = crate::mcp_bridge::ensure() {
+            eprintln!("adi: could not provision mcp-bridge: {error}");
+        }
         for svc in self.services() {
             svc.enable();
         }
@@ -242,6 +245,9 @@ impl Adi {
         let _ = bun::ensure();
         if let Err(error) = crate::channels::ensure() {
             eprintln!("adi: could not provision channels: {error}");
+        }
+        if let Err(error) = crate::mcp_bridge::ensure() {
+            eprintln!("adi: could not provision mcp-bridge: {error}");
         }
         for svc in self.services() {
             svc.ensure_enabled();

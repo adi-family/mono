@@ -1,4 +1,4 @@
-import { findAdiRefMatches } from "../adi-refs";
+import { findAdiRefMatches, type AdiRef } from "../adi-refs";
 import type { Agent } from "../app-chat";
 import { isLaunchable } from "../app-chat-model";
 import type { TaskActivity, TaskConversation } from "./types";
@@ -86,21 +86,104 @@ export interface ActiveAtMention {
   query: string;
 }
 
-/** Detect an active `@agent` mention being typed at the end of the text (outside `[[adi:...]]`). */
-export function detectTrailingAtMention(text: string): ActiveAtMention | null {
+/**
+ * Detect an active `@agent` mention being typed at `caretOffset` (defaults to end of string),
+ * ignoring `@node` suffixes inside `[[adi:...]]` tokens.
+ */
+export function detectTrailingAtMention(
+  text: string,
+  caretOffset = text.length,
+): ActiveAtMention | null {
   if (!text) return null;
+  const cursor = Math.max(0, Math.min(text.length, caretOffset));
   const refs = findAdiRefMatches(text);
-  const lastRefEnd = refs.length > 0 ? refs[refs.length - 1].end : 0;
-  const tail = text.slice(lastRefEnd);
-  const match = tail.match(/(?:^|\s)@([a-zA-Z0-9._-]*)$/);
+  let lastRefEnd = 0;
+  for (const ref of refs) {
+    if (ref.start < cursor && cursor <= ref.end) {
+      return null;
+    }
+    if (ref.end <= cursor) {
+      lastRefEnd = ref.end;
+    }
+  }
+  const beforeCaret = text.slice(lastRefEnd, cursor);
+  const match = beforeCaret.match(/(?:^|\s)@([a-zA-Z0-9._-]*)$/);
   if (!match || match.index === undefined) return null;
   const atOffset = match[0].startsWith("@") ? 0 : 1;
   const start = lastRefEnd + match.index + atOffset;
+  const afterTail = text.slice(cursor).match(/^[a-zA-Z0-9._-]*/)?.[0] ?? "";
   return {
     start,
-    end: text.length,
+    end: cursor + afterTail.length,
     query: match[1] ?? "",
   };
+}
+
+function hasBoundedToken(text: string, token: string): boolean {
+  if (!text || !token) return false;
+  let idx = text.indexOf(token);
+  while (idx >= 0) {
+    const before = idx > 0 ? text[idx - 1] : "";
+    const after = text[idx + token.length] ?? "";
+    const beforeOk = !before || !/[a-zA-Z0-9._-]/.test(before);
+    const afterOk = !after || !/[a-zA-Z0-9._-]/.test(after);
+    if (beforeOk && afterOk) return true;
+    idx = text.indexOf(token, idx + token.length);
+  }
+  return false;
+}
+
+/**
+ * Determine whether `prompt` already carries an explicit reference to `entityRef` so we don't
+ * redundantly prepend `[[adi:...]]`, while avoiding false positives on common words or prefix
+ * collisions (e.g. `"check pulse status"` for `app:pulse`, or `"T-420"` for `task:T-42`).
+ */
+export function promptReferencesEntity(prompt: string, entityRef: AdiRef): boolean {
+  if (!prompt) return false;
+  for (const match of findAdiRefMatches(prompt)) {
+    const ref = match.ref;
+    if (ref.kind !== entityRef.kind) continue;
+    switch (entityRef.kind) {
+      case "task":
+        if (ref.kind === "task" && ref.id === entityRef.id) return true;
+        break;
+      case "app":
+        if (ref.kind === "app" && ref.id.toLowerCase() === entityRef.id.toLowerCase()) return true;
+        break;
+      case "knowledge":
+        if (
+          ref.kind === "knowledge" &&
+          ref.base === entityRef.base &&
+          (ref.noteId ?? "") === (entityRef.noteId ?? "")
+        ) {
+          return true;
+        }
+        break;
+      case "chat":
+        if (ref.kind === "chat" && ref.runId === entityRef.runId) return true;
+        break;
+      case "custom-chat":
+        if (ref.kind === "custom-chat" && ref.roomId === entityRef.roomId) return true;
+        break;
+      case "agent":
+        if (ref.kind === "agent" && ref.name.toLowerCase() === entityRef.name.toLowerCase()) {
+          return true;
+        }
+        break;
+      case "file":
+        if (ref.kind === "file" && ref.path === entityRef.path) return true;
+        break;
+    }
+  }
+
+  // Only allow bare bounded IDs for unambiguous structured identifiers (tasks and knowledge note addresses).
+  if (entityRef.kind === "task") {
+    return hasBoundedToken(prompt, entityRef.id);
+  }
+  if (entityRef.kind === "knowledge" && entityRef.noteId) {
+    return hasBoundedToken(prompt, `${entityRef.base}/${entityRef.noteId}`);
+  }
+  return false;
 }
 
 /** Sort and filter launchable agents for `@mention` suggestions (assignee first, then starred). */

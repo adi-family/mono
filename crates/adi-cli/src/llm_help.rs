@@ -228,6 +228,8 @@ name from their own PATH.
   An agent gets a tool through `adi-agents save <AGENT> --tool <ID>` — that flag replaces
   the agent's whole tool list, so restate the ones it already has.
   `run <ID> -- <ARGS>` runs a tool that is not on your PATH.
+  `ui <ID> [--set <FILE|->] [--clear] [--path]` manages a tool's optional `ui.html`
+  interactive snippet rendered automatically in chat when the tool runs.
   System tools (`sys-*`) are re-seeded by the platform; edits to them are overwritten.
 ";
 
@@ -310,17 +312,11 @@ webhook (`/api/hooks/<name>`), on a platform event, or kept alive in the backgro
 
 const INTRO_KNOWLEDGE: &str = r#"adi-knowledge (adi-mono knowledge) — bases of text notes, searched by meaning.
 
-  A base is `global/<name>`, `project:<id>/<name>` or `agent:<name>/<base>`; a bare scope
-  means its `default` base. An agent with a memory finds its name in `$ADI_MEMORY`.
-  Search before you write, and ask the question you have, not keywords:
+  Bases: `global/<name>`, `project:<id>/<name>`, `agent:<name>/<base>` (bare scope = `default`; own memory is `$ADI_MEMORY`).
+  Search before writing — ask a question, not keywords:
     adi-knowledge search "why does the front door 502" --full
-  `--full` prints each hit's body (no `get` needed); `--text` matches words, not meaning.
-  `similar <BASE> <ID>`, `pairs`, and `clusters` (alias `map`) compare stored embeddings
-  without loading a model — use `--base` to narrow scope, `--min-score` for the cosine floor,
-  and `--json` for structured output.
-  `add <BASE> -t "<title>"` takes the body from `-b`, or from stdin. One note per thing
-  learned, worded so it is still true next time. `--id` replaces the note with that id.
-  Another agent's `agent:` bases are read-only to you.
+  `--full` includes note bodies; `--text` matches words. `similar`, `pairs`, `clusters` (`map`) compare stored embeddings (`--base`, `--min-score`, `--json`).
+  `add <BASE> -t "<title>"` reads body from `-b` or stdin (`--id` replaces). Other agents' `agent:` bases are read-only.
 "#;
 
 const INTRO_INDEXER: &str = r#"adi-mono indexer — an index of one project's source code: its symbols, searchable by
@@ -381,6 +377,8 @@ const INTRO_MCP: &str = r"adi-mono mcp — MCP server definitions an agent may b
   to name a secret, or `bearer:NAME` for `Bearer <token>` from a secret holding the raw
   token — never write `Bearer` into the secret's own value.
   `show <ID>` says which secrets it needs and whether each is set.
+  `expose status|pair|invite|join` bridges this node to ChatGPT or remote MCP clients
+  via `mcp.withadi.dev` with scoped agent/knowledge grants.
 ";
 
 /// Render `group`'s `llm help`. `cli` is the whole `adi-mono` command tree, unbuilt — so the

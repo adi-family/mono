@@ -80,6 +80,7 @@ export function ChatHeader({
         {active && (
           <CallButton
             roomKey={callRoomKeyForConversation(active)}
+            source={active.source}
             title={title}
             href={conversationHref(active)}
           />

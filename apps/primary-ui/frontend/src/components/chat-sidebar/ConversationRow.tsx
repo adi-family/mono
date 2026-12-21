@@ -1,11 +1,13 @@
 import type { RefObject } from "react";
-import { Eye, EyeOff, MessageCircle, Star } from "lucide-react";
+import { Eye, EyeOff, MessageCircle, PhoneCall, Star } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
 import type { Conversation } from "../../lib/app-chat";
 import { conversationAge, type ConversationGroup } from "../../lib/app-chat-sidebar";
 import { conversationHref } from "../../lib/app-chat-transcript";
+import { useCall } from "../../lib/call-context";
+import { callRoomKeyForConversation } from "../../lib/call-protocol";
 import {
   conversationStatusDotClass,
   isContextMenuKey,
@@ -30,6 +32,11 @@ export function ConversationRow({
   now: number;
   actionsRef: RefObject<SidebarSectionActions>;
 }) {
+  const { isCallActiveFor } = useCall();
+  const inActiveCall = isCallActiveFor(
+    callRoomKeyForConversation(conversation),
+    conversation.source,
+  );
   const href = conversationHref(conversation);
   const age = conversationAge(conversation.lastActivity, now);
   const status = conversation.pendingQuestion
@@ -107,6 +114,12 @@ export function ConversationRow({
             <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
               {conversation.title}
             </span>
+            {inActiveCall && (
+              <PhoneCall
+                aria-label="Call active"
+                className="size-3 shrink-0 animate-pulse text-emerald-500"
+              />
+            )}
             {conversation.hidden && <EyeOff aria-label="Hidden chat" className="size-3 shrink-0" />}
             {conversation.starred && (
               <Star aria-label="Starred chat" className="size-3 shrink-0 fill-current" />
@@ -146,6 +159,12 @@ export function ConversationRow({
               <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">
                 {conversation.title}
               </span>
+              {inActiveCall && (
+                <PhoneCall
+                  aria-label="Call active"
+                  className="size-3 shrink-0 animate-pulse text-emerald-500"
+                />
+              )}
               {conversation.hidden && (
                 <EyeOff aria-label="Hidden chat" className="size-3 shrink-0" />
               )}

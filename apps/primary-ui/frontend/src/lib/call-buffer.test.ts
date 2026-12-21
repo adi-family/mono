@@ -98,6 +98,76 @@ describe("PeerAudioJitterBuffer", () => {
     assert.equal(buf.telemetry(t).underruns, underrunsBefore);
   });
 
+  it("treats 0.8s-1.15s conversational DTX pauses cleanly without false underruns or target inflation", () => {
+    const buf = new PeerAudioJitterBuffer("auto");
+    const initialTarget = buf.getTargetMs();
+    let t = 1.0;
+
+    // Simulate repeated phrases separated by 0.8s, 0.95s, and 1.15s pauses (650ms quiet DTX
+    // hangover + faded tail + 150ms..500ms silent DTX gap).
+    for (const totalPauseSec of [0.8, 0.95, 1.15]) {
+      // Active speech (8 chunks = 256ms)
+      for (let i = 0; i < 8; i += 1) {
+        buf.push(makeChunk(512, 0.4), 16_000, t);
+        t += 0.032;
+      }
+      assert.equal(buf.telemetry(t).state, "playing");
+
+      // 650ms low-level DTX hangover (~20 chunks)
+      for (let i = 0; i < 20; i += 1) {
+        buf.push(makeChunk(512, 0.001), 16_000, t);
+        t += 0.032;
+      }
+      // Final faded-out DTX tail chunk (linear fade to 0)
+      const tail = makeChunk(512, 0.002);
+      for (let i = 0; i < tail.length; i += 1) {
+        tail[i] *= 1 - i / (tail.length - 1);
+      }
+      buf.push(tail, 16_000, t);
+
+      // Silent DTX gap (150ms..500ms — inside the 500ms SILENCE_GAP_SEC window!).
+      const dtxGapSec = totalPauseSec - 0.65;
+      t += dtxGapSec;
+      // Intentionally do NOT call tick() for the first pause, and DO call tick() for later ones.
+      if (totalPauseSec > 0.9) {
+        buf.tick(t - 0.01);
+      }
+
+      // Next phrase starts: must NOT count as an underrun or inflate targetMs/jitterMs!
+      const targetBeforeResume = buf.getTargetMs();
+      buf.push(makeChunk(512, 0.45), 16_000, t);
+      t += 0.032;
+      const stats = buf.telemetry(t);
+      assert.equal(
+        stats.underruns,
+        0,
+        `pause of ${totalPauseSec}s (DTX gap ${dtxGapSec.toFixed(2)}s) must not trigger false underrun`,
+      );
+      assert.ok(
+        stats.targetMs <= targetBeforeResume && stats.targetMs <= initialTarget,
+        `pause of ${totalPauseSec}s must not inflate targetMs (got ${stats.targetMs}, before ${targetBeforeResume})`,
+      );
+      assert.ok(stats.jitterMs < 10, `jitterMs should stay low, got ${stats.jitterMs}`);
+    }
+  });
+
+  it("supports 24kHz audio chunks accurately", () => {
+    const buf = new PeerAudioJitterBuffer("low"); // 80ms target
+    let t = 5.0;
+    // 768 samples @ 24kHz = 32ms per chunk -> 3 chunks = 96ms >= 80ms
+    assert.equal(buf.push(makeChunk(768, 0.3), 24_000, t).length, 0);
+    t += 0.032;
+    assert.equal(buf.push(makeChunk(768, 0.3), 24_000, t).length, 0);
+    t += 0.032;
+    const actions = buf.push(makeChunk(768, 0.3), 24_000, t);
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].type, "schedule");
+    if (actions[0].type === "schedule") {
+      assert.equal(actions[0].sampleRate, 24_000);
+      assert.equal(actions[0].samples.length, 768 * 3);
+    }
+  });
+
   it("uses gentle playbackRate catch-up on bursts and emits reset on extreme backlog", () => {
     const buf = new PeerAudioJitterBuffer("low"); // target = 80ms
     // Prime with 3 chunks (96ms) arriving instantaneously (burst at t=0).

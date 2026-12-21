@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import {
+  AppWindow,
   ArrowLeft,
   Bot,
   ExternalLink,
@@ -9,11 +10,13 @@ import {
   MessageSquarePlus,
   Search,
   Square,
+  X,
 } from "lucide-react";
 import { Button, ChatComposer, ChatThread, cn } from "@design-system/ui";
 
 import { appChatTranscriptEntries } from "../components/AppChatTranscript";
 import { RichComposerInput } from "../components/RichComposerInput";
+import { loadTools, toolsKey } from "../lib/agents";
 import {
   getAgents,
   getConversation,
@@ -27,6 +30,11 @@ import {
 } from "../lib/app-chat";
 import { conversationAge } from "../lib/app-chat-sidebar";
 import { useChatPreferences } from "../lib/chat-preferences";
+import {
+  loadMcpAppAgentCatalog,
+  mcpAppAgentCatalogKey,
+  type McpAppModelContext,
+} from "../lib/mcp-apps";
 
 function parseAgentFilter(params: URLSearchParams): string[] {
   const raw = [
@@ -60,7 +68,9 @@ export function EmbedMessanger() {
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState(initialDraft);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [appContexts, setAppContexts] = useState<Record<string, McpAppModelContext>>({});
   const [mobileView, setMobileView] = useState<"list" | "thread">(
     initialRun || initialDraft ? "thread" : "list",
   );
@@ -68,11 +78,23 @@ export function EmbedMessanger() {
 
   const focusComposerEnd = () => {
     requestAnimationFrame(() => {
-      const textarea = composerBoxRef.current?.querySelector("textarea");
-      if (textarea) {
-        textarea.focus();
-        const len = textarea.value.length;
-        textarea.setSelectionRange(len, len);
+      const input = composerBoxRef.current?.querySelector<HTMLElement>(
+        '[data-slot="chat-composer-input"], [contenteditable="true"], textarea',
+      );
+      if (!input) return;
+      input.focus();
+      if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
+        const len = input.value.length;
+        input.setSelectionRange(len, len);
+      } else if (input.isContentEditable) {
+        const selection = window.getSelection();
+        if (selection) {
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          range.collapse(false);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
       }
     });
   };
@@ -149,6 +171,49 @@ export function EmbedMessanger() {
     refetchInterval: (q) => (q.state.data?.running ? 1_200 : 5_000),
   });
 
+  const mcpCatalogQuery = useQuery({
+    queryKey: mcpAppAgentCatalogKey(active?.agent ?? "", active?.source),
+    queryFn: ({ signal }) => loadMcpAppAgentCatalog(active!.agent, active!.source, signal),
+    enabled: Boolean(active?.agent),
+    staleTime: 60_000,
+    retry: 0,
+  });
+
+  const toolsQuery = useQuery({
+    queryKey: toolsKey(active?.source),
+    queryFn: loadTools(active?.source),
+    enabled: Boolean(active?.agent),
+    staleTime: 60_000,
+    retry: 0,
+  });
+
+  useEffect(() => {
+    setAppContexts({});
+  }, [active?.agent, active?.runId]);
+
+  const handleUpdateModelContext = useCallback(
+    (context: McpAppModelContext | null, key?: string) => {
+      const slotKey =
+        key ??
+        context?.frameKey ??
+        (context ? `${context.serverId}:${context.toolName}` : undefined);
+      setAppContexts((prev) => {
+        if (!context) {
+          if (!slotKey) return {};
+          if (!(slotKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[slotKey];
+          return next;
+        }
+        const entryKey = slotKey ?? `${context.serverId}:${context.toolName}`;
+        return { ...prev, [entryKey]: context };
+      });
+    },
+    [],
+  );
+
+  const activeAppContexts = Object.entries(appContexts);
+
   const snapshot = threadQuery.data ?? null;
   const wasRunningRef = useRef(false);
 
@@ -194,28 +259,56 @@ export function EmbedMessanger() {
     return availableAgents.find((a) => a.name === name) ?? null;
   }, [active?.agent, selectedNewAgent, availableAgents]);
 
-  const sendMessage = async () => {
-    const text = draft.trim();
-    if (!text || sending) return;
+  const sendMessage = async (overrideText?: string) => {
+    const isProgrammatic = overrideText !== undefined;
+    const rawText = (overrideText ?? draft).trim();
+    if (!rawText) {
+      if (isProgrammatic) throw new Error("Message cannot be empty.");
+      return;
+    }
+    if (sendingRef.current) {
+      throw new Error("A message is already being sent.");
+    }
+    let text = rawText;
+    if (!isProgrammatic && activeAppContexts.length > 0) {
+      const blocks = activeAppContexts.map(([, ctx]) => {
+        const parts: string[] = [];
+        if (ctx.text.trim()) parts.push(ctx.text.trim());
+        if (ctx.structuredContent) {
+          parts.push(`\`\`\`json\n${JSON.stringify(ctx.structuredContent, null, 2)}\n\`\`\``);
+        }
+        return `[Context from MCP App ${ctx.toolName} (${ctx.serverId})]\n${parts.join("\n")}`;
+      });
+      text = `${blocks.join("\n\n")}\n\n${rawText}`;
+    }
     setSendError(null);
+    sendingRef.current = true;
     setSending(true);
     try {
       if (active) {
         const updated = await replyToConversation(active, text);
-        setDraft("");
+        if (!isProgrammatic) {
+          setDraft("");
+          setAppContexts({});
+        }
         qc.setQueryData(["embed-thread", active.agent, active.runId], updated);
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
       } else {
         const agentName = selectedNewAgent || availableAgents[0]?.name || agentFilter[0];
         if (!agentName) throw new Error("No agent selected.");
         const created = await startConversation(agentName, text);
-        setDraft("");
+        if (!isProgrammatic) {
+          setDraft("");
+          setAppContexts({});
+        }
         openConversation(created);
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
       }
     } catch (err) {
       setSendError(err instanceof Error ? err.message : "Failed to send message.");
+      throw err;
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -398,6 +491,10 @@ export function EmbedMessanger() {
                 conversations,
                 onOpenConversation: openConversation,
                 preferences,
+                mcpAppServers: mcpCatalogQuery.data?.servers,
+                adiTools: toolsQuery.data?.tools,
+                onSendMessage: (text) => sendMessage(text),
+                onUpdateModelContext: handleUpdateModelContext,
               })}
             </ChatThread>
           ) : (
@@ -459,10 +556,40 @@ export function EmbedMessanger() {
               {sendError}
             </p>
           )}
+          {activeAppContexts.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5">
+              {activeAppContexts.map(([ctxKey, ctx]) => {
+                const preview =
+                  ctx.text.trim() ||
+                  (ctx.structuredContent ? JSON.stringify(ctx.structuredContent) : "");
+                return (
+                  <div
+                    key={ctxKey}
+                    className="bg-muted/60 border-border inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px]"
+                  >
+                    <AppWindow
+                      className="text-muted-foreground size-3 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="shrink-0 font-medium">{ctx.toolName}</span>
+                    {preview && <span className="text-muted-foreground truncate">{preview}</span>}
+                    <button
+                      type="button"
+                      aria-label={`Clear ${ctx.toolName} context`}
+                      onClick={() => handleUpdateModelContext(null, ctxKey)}
+                      className="text-muted-foreground hover:text-foreground ml-1 rounded-full p-0.5"
+                    >
+                      <X className="size-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
           <ChatComposer
             value={draft}
             onValueChange={setDraft}
-            onSend={() => void sendMessage()}
+            onSend={() => void sendMessage().catch(() => {})}
             {...(sending
               ? { disabled: true, disabledReason: "Sending message…" }
               : needsSetup

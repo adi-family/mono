@@ -388,10 +388,10 @@ test("a saved catalog keeps only the fields Home reads", () => {
   const stored = Object.values(homeCatalogKeys)
     .map((key) => storage.getItem(key) ?? "")
     .join("\n");
-  for (const kept of ["editor.adi", "http://crm.studio.n.adi/"]) assert.ok(stored.includes(kept));
+  for (const kept of ["editor.adi", "private", "http://crm.studio.n.adi/"])
+    assert.ok(stored.includes(kept));
   for (const dropped of [
     "/Users/someone",
-    "private",
     "routes",
     "backend_port",
     "secret",

@@ -196,8 +196,72 @@ test("computeAnalytics outer-joins defined agents and respects global time range
     "hour",
   );
   assert.ok(hourlyWeek.activityBuckets.length >= 168);
+  assert.equal(hourlyWeek.activityBucketsTruncated, false);
   assert.equal(
     hourlyWeek.activityBuckets.reduce((sum, b) => sum + b.runs, 0),
     3,
   );
+});
+
+test("buildActivityBuckets aligns daily buckets to local midnight and reports truncation", () => {
+  const lateLocalMs = new Date(2026, 11, 11, 23, 30, 0).getTime();
+  const runsState: AllAgentRuns = {
+    agents: [
+      {
+        name: "coder",
+        runs: [
+          {
+            run_id: "late-run",
+            started_at: lateLocalMs,
+            running: false,
+            outcome: { is_error: false, cost_micro_usd: 100_000 },
+          },
+        ],
+      },
+    ],
+  };
+
+  const daily = computeAnalytics(
+    undefined,
+    runsState,
+    undefined,
+    { window: "7d" },
+    lateLocalMs,
+    "day",
+  );
+  assert.equal(daily.activityBucketsTruncated, false);
+  for (const bucket of daily.activityBuckets) {
+    const d = new Date(Number(bucket.key));
+    assert.equal(d.getHours(), 0);
+    assert.equal(d.getMinutes(), 0);
+    assert.equal(d.getSeconds(), 0);
+  }
+  // Run at 23:30 local time lands in the last (Dec 11) local day bucket
+  const lastBucket = daily.activityBuckets[daily.activityBuckets.length - 1];
+  assert.equal(new Date(Number(lastBucket.key)).getDate(), 11);
+  assert.equal(lastBucket.runs, 1);
+
+  // 30d in hourly mode exceeds 14-day (336-bucket) cap -> truncated = true
+  const hourlyMonth = computeAnalytics(
+    undefined,
+    runsState,
+    undefined,
+    { window: "30d" },
+    lateLocalMs,
+    "hour",
+  );
+  assert.equal(hourlyMonth.activityBuckets.length, 24 * 14);
+  assert.equal(hourlyMonth.activityBucketsTruncated, true);
+
+  // 120d custom range in daily mode exceeds 90-bucket cap -> truncated = true
+  const longDaily = computeAnalytics(
+    undefined,
+    runsState,
+    undefined,
+    { window: "custom", since: lateLocalMs - 120 * DAY_MS, until: lateLocalMs },
+    lateLocalMs,
+    "day",
+  );
+  assert.equal(longDaily.activityBuckets.length, 90);
+  assert.equal(longDaily.activityBucketsTruncated, true);
 });

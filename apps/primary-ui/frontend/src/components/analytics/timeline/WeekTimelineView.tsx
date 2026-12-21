@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { LoaderCircle } from "lucide-react";
+import { AlertCircle, LoaderCircle } from "lucide-react";
 
 import { Button, useLocalStorageState } from "@design-system/ui";
 
@@ -49,6 +49,7 @@ export type WeekTimelineViewProps = {
   projects?: SettingsProject[];
   runsLoading: boolean;
   runsError?: unknown;
+  agentsError?: unknown;
   nowMs: number;
   onRetryRuns: () => void;
 };
@@ -61,10 +62,13 @@ export function WeekTimelineView({
   projects,
   runsLoading,
   runsError,
+  agentsError,
   nowMs,
   onRetryRuns,
 }: WeekTimelineViewProps) {
   const viewId = source ?? "local";
+  const projectStorageKey = source ? `${TIMELINE_PROJECT_KEY}:${source}` : TIMELINE_PROJECT_KEY;
+  const agentStorageKey = source ? `${TIMELINE_AGENT_KEY}:${source}` : TIMELINE_AGENT_KEY;
 
   const [preset, setPreset] = useLocalStorageState<TimelinePeriodPreset>(
     TIMELINE_PRESET_KEY,
@@ -81,12 +85,12 @@ export function WeekTimelineView({
   const [customTo, setCustomTo] = useState(() => formatLocalDateKey(nowMs));
 
   const [projectFilter, setProjectFilter] = useLocalStorageState<string>(
-    TIMELINE_PROJECT_KEY,
+    projectStorageKey,
     "all",
     timelineFilterStringCodec,
   );
   const [agentFilter, setAgentFilter] = useLocalStorageState<string>(
-    TIMELINE_AGENT_KEY,
+    agentStorageKey,
     "all",
     timelineFilterStringCodec,
   );
@@ -265,7 +269,10 @@ export function WeekTimelineView({
 
   const initialLoading = (tasksQuery.isPending && !tasksQuery.data) || (runsLoading && !runsState);
   const initialFailed =
-    (tasksQuery.isError && !tasksQuery.data) || (Boolean(runsError) && !runsState);
+    (tasksQuery.isError && !tasksQuery.data) ||
+    (Boolean(runsError) && !runsState) ||
+    (Boolean(agentsError) && !agentsState && !runsState);
+  const partialError = tasksQuery.error ?? runsError ?? agentsError;
 
   if (initialLoading) {
     return (
@@ -277,7 +284,7 @@ export function WeekTimelineView({
   }
 
   if (initialFailed) {
-    const err = tasksQuery.error ?? runsError;
+    const err = partialError;
     return (
       <div role="alert" className="rounded-xl border p-6">
         <p className="font-medium">Couldn’t load week timeline for {machine}.</p>
@@ -300,6 +307,33 @@ export function WeekTimelineView({
 
   return (
     <div data-region="week-timeline" className="space-y-6">
+      {partialError ? (
+        <div
+          role="alert"
+          className="border-destructive/30 bg-destructive/10 text-destructive flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              Some timeline data on {machine} couldn’t refresh:{" "}
+              {partialError instanceof Error ? partialError.message : "The request failed."}
+            </span>
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 shrink-0 px-2.5 text-xs"
+            onClick={() => {
+              void tasksQuery.refetch();
+              onRetryRuns();
+            }}
+          >
+            Retry
+          </Button>
+        </div>
+      ) : null}
+
       <TimelinePeriodBar
         period={period}
         bounds={summary.bounds}

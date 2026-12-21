@@ -1,53 +1,68 @@
 ---
-title: "ChatGPT & Remote MCP Integration"
-description: "Connect ChatGPT (Apps / Developer Mode) and other remote MCP clients to your local ADI node behind NAT without storing your data in the cloud."
+title: "ChatGPT, Claude & Remote MCP Integration"
+description: "Connect ChatGPT, Claude, and other remote MCP clients to your local and headless ADI nodes behind NAT without storing your data in the cloud."
 ---
 
-ADI exposes a standards-compliant **Model Context Protocol (MCP)** Streamable HTTP server (`adi-mcpd`) so you can talk to your local ADI agents, search and update knowledge bases, and manage tasks directly from **ChatGPT** (or Claude, Cursor, and any other remote MCP host).
+ADI exposes a standards-compliant **Model Context Protocol (MCP)** Streamable HTTP server (`adi-mcpd`) with interactive **MCP Apps** widgets so you can talk to your local ADI agents, browse and search semantic knowledge bases, and manage tasks directly from **ChatGPT**, **Claude**, Cursor, or any other remote MCP host.
 
 ## How it works
 
 1. Your local ADI machine runs `adi-mcpd` under Hive (`http://mcp.adi`).
 2. `adi-mcpd` keeps a persistent outbound WebSocket open to **`https://mcp.withadi.dev`** (a Cloudflare Worker using sharded hibernatable Durable Objects).
-3. ChatGPT authenticates via **OAuth 2.1 + PKCE (S256)** using a short-lived pairing code generated on your local machine — no ADI cloud account or password is required.
-4. `mcp.withadi.dev` is **zero-copy**: it holds only OAuth client and grant metadata, and tunnels JSON-RPC requests in memory to your local node. If your machine is asleep or offline, ChatGPT receives a clear offline error immediately.
+3. Remote clients authenticate via **OAuth 2.1 + PKCE (S256)** using a 1-click local app approval (or a short-lived pairing code for remote/headless machines) — no ADI cloud account or password is required.
+4. `mcp.withadi.dev` is **zero-copy**: it holds only OAuth client and grant metadata, and tunnels JSON-RPC requests in memory to your node. If all paired machines are asleep or offline, `adi_nodes_list` still reports live machine status and tool calls return a clear offline error immediately.
 
-## Connecting ChatGPT
+## Connecting ChatGPT or Claude (1-Click Flow)
 
-### Via the ADI UI
-1. Open **Settings → ChatGPT & MCP** (`/settings/mcp-access`).
-2. Choose a label, pick read-only vs. full access, and restrict which agents and knowledge bases this grant may reach.
-3. Click **Generate Pairing Code** (valid for 10 minutes).
-4. In ChatGPT (**Settings → Apps / Developer Mode**), add `https://mcp.withadi.dev/mcp` and enter your pairing code on the consent screen.
+1. Open **Settings → ChatGPT & Remote MCP** (`/settings/mcp-access`) and copy your MCP URL (`https://mcp.withadi.dev/mcp`).
+2. Add the URL in your AI client:
+   - **ChatGPT**: Install the ADI plugin or open **Settings → Apps / Developer Mode** and add `https://mcp.withadi.dev/mcp`.
+   - **Claude**: Install the ADI Claude plugin or open **Settings → Connectors** and add `https://mcp.withadi.dev/mcp`.
+3. Click **Connect**. On the consent page, click **Connect with ADI on this computer →** (which opens `https://app.adi/mcp-connect`, with an HTTP fallback if local TLS is not trusted yet).
+4. Review the verified callback host, optionally choose a label or enable **Read-only access**, and click **Approve & Connect**.
 
-### Via CLI
-```bash
-adi-mono mcp expose pair --label "ChatGPT" --name macbook --all-agents --all-bases
-adi-mono mcp expose status
-adi-mono mcp expose grants
-adi-mono mcp expose pause <grant-id>
-adi-mono mcp expose revoke <grant-id>
-```
+### Manual Pairing Code (Another Device or Headless Machine)
 
-## Headless Remote Instances (Without Your PC Running)
+If your AI client runs in a different browser or on another device than your ADI machine:
 
-Any remote Linux/cloud ADI server can maintain its **own independent outbound WebSocket tunnel** directly to `mcp.withadi.dev` under the same ChatGPT connection — so you can control your servers from ChatGPT even when your laptop is powered off:
+- **In the ADI UI**: Open **Settings → ChatGPT & Remote MCP**, expand **Manual pairing code**, pick your label, read-only toggle, and allowed agents / knowledge bases / projects, then click **Generate Pairing Code** (valid 10 minutes).
+- **Via CLI**:
+  ```bash
+  adi-mono mcp expose pair --label "ChatGPT" --name macbook --all-agents --all-bases
+  # Optional fine-grained scoping:
+  adi-mono mcp expose pair --label "Read-Only" --read-only --project adi --agent research-bot --base project:adi/practices
+  adi-mono mcp expose pair --label "Tasks Only" --capability tasks:read,tasks:write --project adi
 
-1. On an already-paired node (or in **Settings → ChatGPT & MCP → Add Headless Node**), mint a one-time join code:
-   ```bash
-   adi-mono mcp expose invite <grant-id>
-   ```
-2. On the headless remote server (over SSH):
-   ```bash
-   adi-mono mcp expose join <JOIN-CODE> --name hetzner-adi --all-agents --all-bases
-   ```
-3. In ChatGPT, use `adi_nodes_list` to see live online/offline status across all attached machines, and pass `node: "hetzner-adi"` to target a specific server — or omit `node` to fail over automatically to any online headless server when your PC is asleep.
+  adi-mono mcp expose status
+  adi-mono mcp expose grants
+  adi-mono mcp expose pause <grant-id>
+  adi-mono mcp expose revoke <grant-id>
+  ```
+- Paste the generated pairing code into the consent screen's **Enter pairing code** section.
+
+## Multi-Node & Headless Remote Instances (Without Your PC Running)
+
+Any remote Linux/cloud ADI server can maintain its **own independent outbound WebSocket tunnel** directly to `mcp.withadi.dev` under the same OAuth connection — so you can control your servers from ChatGPT or Claude even when your laptop is powered off:
+
+- **1-click Fleet attach (UI)**: In **Settings → ChatGPT & Remote MCP**, expand **Remote Machines** on a connection and click **Connect &lt;machine&gt;** for any paired Fleet node. You can also detach individual machines from the same panel.
+- **Standalone / SSH server**:
+  1. Mint a one-time join code (in the UI via **Get SSH Command**, or on CLI):
+     ```bash
+     adi-mono mcp expose invite <grant-id>
+     ```
+  2. Run on the headless remote server:
+     ```bash
+     adi-mono mcp expose join <JOIN-CODE> --name hetzner-adi --all-agents --all-bases
+     ```
+     Pass `--read-only`, `--project <id>`, or `--capability <scope>` to further restrict the remote node.
+  3. In ChatGPT or Claude, call `adi_nodes_list` to inspect live online/offline status across attached machines, and pass `node: "hetzner-adi"` to target a specific server — or omit `node` to fail over automatically to any online node when your PC is asleep.
 
 ## Security & Blast-Radius Controls
 
-- **Deny-by-default grants**: Every grant is stored locally under `~/.adi/mono/mcp-bridge/grants/<id>.toml` and enforces capability, agent, knowledge-base, and project allowlists on your machine.
-- **No raw shell or secrets exposure**: ChatGPT never gets direct `Bash`, filesystem, or `adi-secrets` access; it only interacts with allowlisted agents and domain tools.
-- **Instant kill switch**: Pausing or revoking a grant in ADI takes effect immediately, even before an access token expires.
+- **Deny-by-default grants**: Every grant is stored locally under `~/.adi/mono/mcp-bridge/grants/<id>.toml` and enforces capability, agent, knowledge-base, and project allowlists on your machine. You can edit a grant's scope anytime in **Settings → ChatGPT & Remote MCP → Scope**.
+- **Scope intersection**: OAuth tokens always carry the intersection of the client's requested scopes and your node's approved scopes — a read-only grant can never be widened back to write access.
+- **No raw shell or secrets exposure**: Remote clients never get direct `Bash`, filesystem, or `adi-secrets` access; they only interact with allowlisted agents and domain tools.
+- **Instant kill switch**: Pausing or revoking a grant in ADI takes effect immediately, revoking tokens and closing the bridge when no grants remain.
 
 ## Self-Hosting (No `mcp.withadi.dev`)
 

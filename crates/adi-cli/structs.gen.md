@@ -1500,6 +1500,8 @@ pub(crate) enum ExposeCommand {
         client: String,
         #[arg(long)]
         read_only: bool,
+        #[arg( long = "capability", value_delimiter = ',', conflicts_with = "read_only" )]
+        capabilities: Vec<String>,
         #[arg(long = "agent")]
         agents: Vec<String>,
         #[arg(long, conflicts_with = "agents")]
@@ -1508,6 +1510,8 @@ pub(crate) enum ExposeCommand {
         bases: Vec<String>,
         #[arg(long, conflicts_with = "bases")]
         all_bases: bool,
+        #[arg(long = "project", alias = "projects", value_delimiter = ',')]
+        projects: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1524,6 +1528,8 @@ pub(crate) enum ExposeCommand {
         default: bool,
         #[arg(long)]
         read_only: bool,
+        #[arg( long = "capability", value_delimiter = ',', conflicts_with = "read_only" )]
+        capabilities: Vec<String>,
         #[arg(long = "agent")]
         agents: Vec<String>,
         #[arg(long, conflicts_with = "agents")]
@@ -1532,6 +1538,8 @@ pub(crate) enum ExposeCommand {
         bases: Vec<String>,
         #[arg(long, conflicts_with = "bases")]
         all_bases: bool,
+        #[arg(long = "project", alias = "projects", value_delimiter = ',')]
+        projects: Vec<String>,
         #[arg(long)]
         json: bool,
     },

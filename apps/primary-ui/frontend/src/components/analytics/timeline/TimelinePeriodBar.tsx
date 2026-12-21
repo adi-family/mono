@@ -3,12 +3,13 @@ import { Calendar, CalendarRange, ChevronLeft, ChevronRight, Search, User, X } f
 import { Button, Input, cn } from "@design-system/ui";
 
 import type { ProjectOption } from "../../../lib/tasks";
-import type {
-  TimelineActivityFilter,
-  TimelineBounds,
-  TimelineFilters,
-  TimelinePeriod,
-  TimelinePeriodPreset,
+import {
+  formatLocalDateKey,
+  type TimelineActivityFilter,
+  type TimelineBounds,
+  type TimelineFilters,
+  type TimelinePeriod,
+  type TimelinePeriodPreset,
 } from "../../../lib/week-timeline";
 import { FilterDropdown, ProjectFilterDropdown } from "../../tasks/TaskStatusIcon";
 
@@ -179,11 +180,22 @@ export function TimelinePeriodBar({
             <Input
               type="date"
               className="h-7 w-auto font-mono text-xs"
-              value={period.customTo}
+              value={bounds.clamped ? formatLocalDateKey(bounds.endMs) : period.customTo}
               onChange={(e) => onCustomToChange(e.target.value)}
             />
           </label>
-          <span className="text-muted-foreground text-[11px]">Up to 90 days</span>
+          {bounds.clamped ? (
+            <span
+              role="status"
+              data-slot="timeline-range-clamped"
+              className="rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              Clamped to 90 days ({formatLocalDateKey(bounds.startMs)} –{" "}
+              {formatLocalDateKey(bounds.endMs)})
+            </span>
+          ) : (
+            <span className="text-muted-foreground text-[11px]">Up to 90 days</span>
+          )}
         </div>
       )}
 

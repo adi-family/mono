@@ -95,6 +95,36 @@ describe("adi-refs token parsing and formatting", () => {
     assert.equal(adiRefHref(fileRef!), "/files?path=agents%2Fadi-agent.toml#L42");
   });
 
+  it("encodes ?node=<source> in hrefs for remote task, knowledge, file, app, and custom-chat refs", () => {
+    const taskRef = parseAdiRefToken("[[adi:task:T-42@studio|Deploy]]")!;
+    assert.equal(adiRefHref(taskRef), "/tasks/T-42?node=studio");
+
+    const kbRef = parseAdiRefToken("[[adi:knowledge:global/ops/deploy@studio|Deploy]]")!;
+    assert.equal(adiRefHref(kbRef), "/knowledge?base=global%2Fops&note=deploy&node=studio");
+
+    const fileRef = parseAdiRefToken("[[adi:file:agents/a.toml:7@studio|a.toml]]")!;
+    assert.equal(adiRefHref(fileRef), "/files?path=agents%2Fa.toml&node=studio#L7");
+
+    const appRef = parseAdiRefToken("[[adi:app:pulse@studio|Pulse]]")!;
+    assert.equal(adiRefHref(appRef), "/apps/pulse?node=studio");
+
+    const roomRef = parseAdiRefToken("[[adi:custom-chat:room-9@studio|Ops room]]")!;
+    assert.deepEqual(roomRef, {
+      kind: "custom-chat",
+      roomId: "room-9",
+      source: "studio",
+      label: "Ops room",
+    });
+    assert.equal(formatAdiRef(roomRef), "[[adi:custom-chat:room-9@studio|Ops room]]");
+    assert.equal(adiRefHref(roomRef), "/chats/custom/room-9?node=studio");
+    assert.equal(adiRefRawId(roomRef), "room-9");
+    assert.deepEqual(parseAdiRefJson(JSON.stringify(roomRef)), roomRef);
+
+    const aliasRoom = parseAdiRefToken("[[adi:room:standup|Daily standup]]")!;
+    assert.equal(aliasRoom.kind, "custom-chat");
+    assert.equal(formatAdiRef(aliasRoom), "[[adi:custom-chat:standup|Daily standup]]");
+  });
+
   it("rejects non-adi wiki links, unknown kinds, and path traversal", () => {
     assert.equal(parseAdiRefToken("[[chat:run-1|No adi prefix]]"), null);
     assert.equal(parseAdiRefToken("[[task:T-1|No adi prefix]]"), null);
@@ -145,6 +175,23 @@ describe("adi-refs URL parsing, display badges, and clipboard HTML codec", () =>
       kind: "file",
       path: "agents/a.toml",
       line: 12,
+    });
+    assert.deepEqual(parseAdiHref("/files?path=agents/a.toml&node=studio#L12"), {
+      kind: "file",
+      path: "agents/a.toml",
+      source: "studio",
+      line: 12,
+    });
+    assert.deepEqual(parseAdiHref("/chats/custom/room-7?node=studio", "Ops"), {
+      kind: "custom-chat",
+      roomId: "room-7",
+      source: "studio",
+      label: "Ops",
+    });
+    assert.deepEqual(parseAdiHref("https://app.hetzner.n.adi/chats/custom/team-sync"), {
+      kind: "custom-chat",
+      roomId: "team-sync",
+      source: "hetzner",
     });
     assert.equal(parseAdiHref("https://example.com/tasks/T-42"), null);
   });

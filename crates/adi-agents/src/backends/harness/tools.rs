@@ -3441,7 +3441,7 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         .expect("the cell runs");
         assert_eq!(
             asked,
-            "`await Edit({ new_string, old_string, path, replace_all? })` | true | true | Read Write Edit Bash Glob Grep Await Ask Report",
+            "`await Edit({ new_string, old_string, path, replace_all? })` | true | true | Read Write Edit Bash Glob Grep Await Ask McpAuth Report",
             "each says how it is called, and the list is in the order the instructions give it"
         );
 
@@ -3508,7 +3508,7 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         let unknown = execute_inner("Fetch", &json!({}), &ctx, soon).expect_err("no such tool");
         assert_eq!(
             unknown,
-            "no tool named Fetch — the functions there are: Read, Write, Edit, Bash, Glob, Grep, Await, Ask, Report"
+            "no tool named Fetch — the functions there are: Read, Write, Edit, Bash, Glob, Grep, Await, Ask, McpAuth, Report"
         );
         assert!(
             !dir.join("conv-1.ts-kernel").exists(),

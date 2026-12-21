@@ -1,10 +1,13 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { AppWindow, X } from "lucide-react";
 
 import { CallStage } from "../components/call/CallStage";
 import { ChatBody } from "../components/chat/ChatBody";
 import { ChatComposerDock } from "../components/chat/ChatComposerDock";
 import { ChatHeader } from "../components/chat/ChatHeader";
 import { NoStarredAgentsGuide } from "../components/chat/NoStarredAgentsGuide";
+import { loadTools, toolsKey } from "../lib/agents";
 import type { AgentTurn } from "../lib/app-chat";
 import { useChatComposer } from "../lib/app-chat-composer";
 import { useChatList } from "../lib/app-chat-list";
@@ -14,6 +17,11 @@ import { conversationHref } from "../lib/app-chat-transcript";
 import { useChatThread } from "../lib/app-chat-thread";
 import { callRoomKeyForConversation } from "../lib/call-protocol";
 import { useChatPreferences } from "../lib/chat-preferences";
+import {
+  loadMcpAppAgentCatalog,
+  mcpAppAgentCatalogKey,
+  type McpAppModelContext,
+} from "../lib/mcp-apps";
 
 export function Interface() {
   const {
@@ -58,16 +66,83 @@ export function Interface() {
     pendingSend,
     sendError,
     sendMessage,
+    sendProgrammaticMessage,
     editMessage,
     openingRecent,
   } = useChatComposer();
   const composerArea = useRef<HTMLDivElement>(null);
+  const [appContexts, setAppContexts] = useState<Record<string, McpAppModelContext>>({});
 
   const selected = agents.find((item) => item.name === agent);
   const activeAgent = active
     ? (agents.find((item) => item.name === active.agent && item.source === active.source) ??
       agents.find((item) => item.name === active.agent))
     : selected;
+
+  const mcpCatalogQuery = useQuery({
+    queryKey: mcpAppAgentCatalogKey(active?.agent ?? "", active?.source),
+    queryFn: ({ signal }) => loadMcpAppAgentCatalog(active!.agent, active!.source, signal),
+    enabled: Boolean(active?.agent),
+    staleTime: 60_000,
+    retry: 0,
+  });
+
+  const toolsQuery = useQuery({
+    queryKey: toolsKey(active?.source),
+    queryFn: loadTools(active?.source),
+    enabled: Boolean(active?.agent),
+    staleTime: 60_000,
+    retry: 0,
+  });
+
+  useEffect(() => {
+    setAppContexts({});
+  }, [selectionKey]);
+
+  const sendProgrammaticRef = useRef(sendProgrammaticMessage);
+  sendProgrammaticRef.current = sendProgrammaticMessage;
+  const handleAppSendMessage = useCallback((text: string) => sendProgrammaticRef.current(text), []);
+
+  const handleUpdateModelContext = useCallback(
+    (context: McpAppModelContext | null, key?: string) => {
+      const slotKey =
+        key ??
+        context?.frameKey ??
+        (context ? `${context.serverId}:${context.toolName}` : undefined);
+      setAppContexts((prev) => {
+        if (!context) {
+          if (!slotKey) return {};
+          if (!(slotKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[slotKey];
+          return next;
+        }
+        const entryKey = slotKey ?? `${context.serverId}:${context.toolName}`;
+        return { ...prev, [entryKey]: context };
+      });
+    },
+    [],
+  );
+
+  const activeAppContexts = Object.entries(appContexts);
+
+  async function handleComposerSend(text: string, mode?: Parameters<typeof sendMessage>[1]) {
+    if (activeAppContexts.length > 0 && text.trim()) {
+      const blocks = activeAppContexts.map(([, ctx]) => {
+        const parts: string[] = [];
+        if (ctx.text.trim()) parts.push(ctx.text.trim());
+        if (ctx.structuredContent) {
+          parts.push(`\`\`\`json\n${JSON.stringify(ctx.structuredContent, null, 2)}\n\`\`\``);
+        }
+        return `[Context from MCP App ${ctx.toolName} (${ctx.serverId})]\n${parts.join("\n")}`;
+      });
+      setAppContexts({});
+      await sendMessage(`${blocks.join("\n\n")}\n\n${text}`, mode);
+      return;
+    }
+    setAppContexts({});
+    await sendMessage(text, mode);
+  }
   const conversation = active && conversations.find((item) => sameConversation(item, active));
   const title = (() => {
     if (active) return conversation?.title || "Thread";
@@ -204,7 +279,39 @@ export function Interface() {
         }}
         onSubmitAnswer={submitAnswer}
         onRetry={retry}
+        mcpAppServers={mcpCatalogQuery.data?.servers}
+        adiTools={toolsQuery.data?.tools}
+        onSendMessage={disabledReason ? undefined : handleAppSendMessage}
+        onUpdateModelContext={handleUpdateModelContext}
       />
+
+      {activeAppContexts.length > 0 && (
+        <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center gap-1.5 px-4 pt-2 sm:px-5">
+          {activeAppContexts.map(([ctxKey, ctx]) => {
+            const preview =
+              ctx.text.trim() ||
+              (ctx.structuredContent ? JSON.stringify(ctx.structuredContent) : "");
+            return (
+              <div
+                key={ctxKey}
+                className="bg-muted/60 border-border inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs"
+              >
+                <AppWindow className="text-muted-foreground size-3 shrink-0" aria-hidden="true" />
+                <span className="shrink-0 font-medium">{ctx.toolName}</span>
+                {preview && <span className="text-muted-foreground truncate">{preview}</span>}
+                <button
+                  type="button"
+                  aria-label={`Clear ${ctx.toolName} context`}
+                  onClick={() => handleUpdateModelContext(null, ctxKey)}
+                  className="text-muted-foreground hover:text-foreground ml-1 rounded-full p-0.5"
+                >
+                  <X className="size-3" aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       <ChatComposerDock
         composerRef={composerArea}
@@ -222,7 +329,7 @@ export function Interface() {
         onAddImages={addImages}
         onRemoveImage={removeImage}
         imageError={imageError}
-        onSend={sendMessage}
+        onSend={handleComposerSend}
         onOpenConversation={openConversation}
         onCancelWaiting={(id) => {
           void cancelWaiting(id);

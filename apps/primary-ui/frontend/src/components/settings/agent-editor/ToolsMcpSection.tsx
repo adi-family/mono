@@ -1,7 +1,18 @@
 import { useState } from "react";
-import { Code, Terminal, Wrench } from "lucide-react";
+import {
+  AppWindow,
+  Code,
+  Eye,
+  LoaderCircle,
+  Play,
+  Save,
+  Terminal,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
 
-import { Badge, cn } from "@design-system/ui";
+import { Badge, Button, cn } from "@design-system/ui";
 
 import {
   disconnectMcpOAuth,
@@ -9,7 +20,11 @@ import {
   type AgentDraft,
   type AgentFormField,
   type McpServerDto,
+  type ToolDto,
 } from "../../../lib/agents";
+import { callMcpAppTool, loadMcpAppTools, type McpAppToolDto } from "../../../lib/mcp-apps";
+import { loadToolUi, saveToolUi } from "../../../lib/ui-snippets";
+import { InlineSnippetFrame, McpAppFrame } from "../../McpAppFrame";
 import { ComplexMultiSelect, type ComplexSelectItem } from "../ComplexMultiSelect";
 import { Section } from "../shared";
 import { SchemaFieldControl } from "./SchemaFieldControl";
@@ -18,28 +33,158 @@ import { SwitchRow } from "./SwitchRow";
 export function ToolsMcpSection({
   source,
   savedAgentName,
+  savedAgentMcp,
   draft,
+  activeTools = [],
   activeToolsCount,
   toolItems,
   toolsSchemaField,
   mcpServers,
   onRefetchMcp,
+  onRefetchTools,
   onUpdate,
   onSetArg,
 }: {
   source?: string;
   savedAgentName?: string;
+  savedAgentMcp?: string[];
   draft: AgentDraft;
+  activeTools?: ToolDto[];
   activeToolsCount: number;
   toolItems: ComplexSelectItem[];
   toolsSchemaField?: AgentFormField;
   mcpServers: McpServerDto[];
   onRefetchMcp: () => Promise<{ data?: { servers: McpServerDto[] } }>;
+  onRefetchTools?: () => Promise<unknown>;
   onUpdate: (patch: Partial<AgentDraft>) => void;
   onSetArg: (name: string, value: string) => void;
 }) {
   const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
   const [oauthError, setOauthError] = useState<string | null>(null);
+  const [inspectServerId, setInspectServerId] = useState<string | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspectedTools, setInspectedTools] = useState<McpAppToolDto[]>([]);
+  const [previewApp, setPreviewApp] = useState<{
+    serverId: string;
+    tool: McpAppToolDto;
+    result: unknown;
+  } | null>(null);
+  const [launchingTool, setLaunchingTool] = useState<string | null>(null);
+
+  // Inline `ui.html` snippet editor state for custom `adi-tools`.
+  const [uiEditorTool, setUiEditorTool] = useState<ToolDto | null>(null);
+  const [uiEditorPath, setUiEditorPath] = useState<string>("");
+  const [uiEditorDraft, setUiEditorDraft] = useState<string>("");
+  const [uiEditorHasSaved, setUiEditorHasSaved] = useState(false);
+  const [uiEditorLoading, setUiEditorLoading] = useState(false);
+  const [uiEditorSaving, setUiEditorSaving] = useState(false);
+  const [uiEditorError, setUiEditorError] = useState<string | null>(null);
+  const [uiEditorStatus, setUiEditorStatus] = useState<string | null>(null);
+  const [uiEditorPreview, setUiEditorPreview] = useState(false);
+
+  // Only pass `savedAgentName` to MCP App inspection when the server is already saved on this
+  // agent; otherwise use standalone preview (`undefined`) so inspecting unsaved or unchecked
+  // servers works cleanly without a 403 "not attached to agent" error.
+  const agentForServer = (serverId: string) =>
+    savedAgentName && savedAgentMcp?.includes(serverId) ? savedAgentName : undefined;
+
+  async function handleOpenToolUiEditor(tool: ToolDto) {
+    if (uiEditorTool?.id === tool.id) {
+      setUiEditorTool(null);
+      return;
+    }
+    setUiEditorTool(tool);
+    setUiEditorLoading(true);
+    setUiEditorError(null);
+    setUiEditorStatus(null);
+    setUiEditorPreview(false);
+    setUiEditorDraft("");
+    setUiEditorPath("");
+    setUiEditorHasSaved(Boolean(tool.has_ui));
+    try {
+      const ui = await loadToolUi(tool.id, source);
+      setUiEditorPath(ui.path);
+      setUiEditorDraft(ui.content);
+      setUiEditorHasSaved(ui.has_ui);
+    } catch (e) {
+      setUiEditorError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUiEditorLoading(false);
+    }
+  }
+
+  async function handleSaveToolUi(content: string) {
+    if (!uiEditorTool) return;
+    setUiEditorSaving(true);
+    setUiEditorError(null);
+    setUiEditorStatus(null);
+    try {
+      const saved = await saveToolUi(uiEditorTool.id, content, source);
+      setUiEditorPath(saved.path);
+      setUiEditorDraft(saved.content);
+      setUiEditorHasSaved(saved.has_ui);
+      setUiEditorStatus(saved.has_ui ? "Saved ui.html" : "Cleared ui.html");
+      await onRefetchTools?.();
+    } catch (e) {
+      setUiEditorError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUiEditorSaving(false);
+    }
+  }
+
+  async function handleInspectApps(serverId: string) {
+    if (inspectServerId === serverId) {
+      setInspectServerId(null);
+      setPreviewApp(null);
+      return;
+    }
+    setInspectServerId(serverId);
+    setInspectLoading(true);
+    setInspectError(null);
+    setInspectedTools([]);
+    setPreviewApp(null);
+    try {
+      const resp = await loadMcpAppTools(serverId, agentForServer(serverId), source, true);
+      setInspectedTools(resp.tools.filter((t) => Boolean(t.ui_resource_uri)));
+    } catch (e) {
+      setInspectError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setInspectLoading(false);
+    }
+  }
+
+  async function handleLaunchApp(serverId: string, tool: McpAppToolDto) {
+    if (!tool.ui_resource_uri) return;
+    setLaunchingTool(tool.name);
+    setInspectError(null);
+    try {
+      const result = await callMcpAppTool(
+        serverId,
+        tool.name,
+        {},
+        agentForServer(serverId),
+        source,
+      );
+      setPreviewApp({ serverId, tool, result });
+    } catch (e) {
+      // Even if empty-arg launch fails, still open the app so interactive views can render.
+      setPreviewApp({
+        serverId,
+        tool,
+        result: {
+          content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
+          isError: true,
+        },
+      });
+    } finally {
+      setLaunchingTool(null);
+    }
+  }
+
+  const selectedCustomTools = activeTools.filter(
+    (tool) => !tool.system && draft.bin_tools.includes(tool.id),
+  );
 
   const toggleInList = (list: string[], value: string) =>
     list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
@@ -168,6 +313,152 @@ export function ToolsMcpSection({
             selectedIds={draft.bin_tools}
             onChange={(nextIds) => onUpdate({ bin_tools: nextIds })}
           />
+          {selectedCustomTools.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] font-medium text-muted-foreground">
+                  Custom tool UI templates (<code>ui.html</code>)
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {selectedCustomTools.map((tool) => {
+                  const isEditing = uiEditorTool?.id === tool.id;
+                  return (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      onClick={() => void handleOpenToolUiEditor(tool)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors",
+                        isEditing
+                          ? "border-primary bg-primary/10 text-foreground"
+                          : "border-border/70 bg-background/70 text-foreground hover:bg-muted",
+                      )}
+                    >
+                      <AppWindow className="size-3 text-muted-foreground" aria-hidden="true" />
+                      <span className="font-mono text-[11px]">{tool.bin_name || tool.name}</span>
+                      {tool.has_ui && (
+                        <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                          UI
+                        </Badge>
+                      )}
+                      <span className="text-muted-foreground text-[11px]">
+                        {isEditing ? "Close" : tool.has_ui ? "Edit UI" : "Add UI"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {uiEditorTool && (
+                <div className="mt-2 space-y-2 rounded-md border border-border/70 bg-background p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-foreground">
+                        {uiEditorTool.name} — <code>ui.html</code>
+                      </p>
+                      {uiEditorPath && (
+                        <p className="text-muted-foreground truncate font-mono text-[11px]">
+                          {uiEditorPath}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 gap-1 px-2 text-xs"
+                        disabled={!uiEditorDraft.trim()}
+                        disabledReason="Enter HTML markup to preview"
+                        onClick={() => setUiEditorPreview((v) => !v)}
+                      >
+                        <Eye className="size-3" aria-hidden="true" />
+                        {uiEditorPreview ? "Hide preview" : "Preview"}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="size-7"
+                        aria-label="Close UI editor"
+                        onClick={() => setUiEditorTool(null)}
+                      >
+                        <X className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  </div>
+                  {uiEditorLoading ? (
+                    <p className="text-muted-foreground flex items-center gap-1.5 text-xs">
+                      <LoaderCircle className="size-3 animate-spin" aria-hidden="true" />
+                      Loading ui.html…
+                    </p>
+                  ) : (
+                    <>
+                      <textarea
+                        value={uiEditorDraft}
+                        onChange={(e) => {
+                          setUiEditorDraft(e.target.value);
+                          setUiEditorStatus(null);
+                        }}
+                        rows={8}
+                        spellCheck={false}
+                        placeholder="<div>&#10;  <p id=&quot;out&quot;>Waiting for tool output…</p>&#10;  <script>window.adiSnippet.onData(d => { document.getElementById('out').textContent = JSON.stringify(d, null, 2); });</script>&#10;</div>"
+                        className="border-input bg-background text-foreground placeholder:text-muted-foreground focus-visible:ring-ring w-full rounded-md border p-2 font-mono text-xs focus-visible:ring-1 focus-visible:outline-none"
+                      />
+                      {uiEditorPreview && uiEditorDraft.trim() && (
+                        <InlineSnippetFrame
+                          title={`${uiEditorTool.name} (preview)`}
+                          badge={`tool:${uiEditorTool.id}`}
+                          html={uiEditorDraft}
+                        />
+                      )}
+                      {uiEditorError && (
+                        <p className="text-destructive text-xs" role="alert">
+                          {uiEditorError}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs text-emerald-600 dark:text-emerald-400">
+                          {uiEditorStatus ?? ""}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {uiEditorHasSaved && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive"
+                              disabled={uiEditorSaving}
+                              disabledReason="Saving UI template…"
+                              onClick={() => void handleSaveToolUi("")}
+                            >
+                              <Trash2 className="size-3" aria-hidden="true" />
+                              Clear UI
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-7 gap-1 px-2.5 text-xs"
+                            disabled={uiEditorSaving}
+                            disabledReason="Saving UI template…"
+                            onClick={() => void handleSaveToolUi(uiEditorDraft)}
+                          >
+                            {uiEditorSaving ? (
+                              <LoaderCircle className="size-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Save className="size-3" aria-hidden="true" />
+                            )}
+                            Save UI
+                          </Button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -218,87 +509,163 @@ export function ToolsMcpSection({
                       )}
                       {isAgentOverride && <Badge variant="success">Connected (agent)</Badge>}
                       {isGlobalInherited && <Badge variant="success">Connected (global)</Badge>}
-                      {(isHttpNoSecret || oauthConnected) && (
-                        <span className="ml-auto flex items-center gap-1">
-                          {isAgentOverride && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                void handleMcpDisconnect(server.id, savedAgentName);
-                              }}
-                              className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
-                            >
-                              {busy ? "Removing…" : "Clear override"}
-                            </button>
-                          )}
-                          {isGlobalInherited && savedAgentName && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                void handleMcpSignIn(server.id, savedAgentName);
-                              }}
-                              className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
-                            >
-                              {busy ? "Waiting…" : "Override"}
-                            </button>
-                          )}
-                          {isGlobalInherited && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                void handleMcpDisconnect(server.id, undefined);
-                              }}
-                              className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-muted-foreground hover:bg-muted disabled:opacity-50"
-                            >
-                              Disconnect
-                            </button>
-                          )}
-                          {!oauthConnected && (
-                            <>
-                              {savedAgentName && (
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={(e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    void handleMcpSignIn(server.id, savedAgentName);
-                                  }}
-                                  className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
-                                >
-                                  {busy ? "Waiting…" : "Sign in (agent)"}
-                                </button>
-                              )}
+                      <span className="ml-auto flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleInspectApps(server.id);
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted"
+                        >
+                          <AppWindow className="size-3" aria-hidden="true" />
+                          {inspectServerId === server.id ? "Hide Apps" : "Apps"}
+                        </button>
+                        {(isHttpNoSecret || oauthConnected) && (
+                          <>
+                            {isAgentOverride && (
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={(e) => {
                                   e.preventDefault();
                                   e.stopPropagation();
-                                  void handleMcpSignIn(server.id, undefined);
+                                  void handleMcpDisconnect(server.id, savedAgentName);
+                                }}
+                                className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                              >
+                                {busy ? "Removing…" : "Clear override"}
+                              </button>
+                            )}
+                            {isGlobalInherited && savedAgentName && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  void handleMcpSignIn(server.id, savedAgentName);
+                                }}
+                                className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                              >
+                                {busy ? "Waiting…" : "Override"}
+                              </button>
+                            )}
+                            {isGlobalInherited && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  void handleMcpDisconnect(server.id, undefined);
                                 }}
                                 className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-muted-foreground hover:bg-muted disabled:opacity-50"
                               >
-                                {busy ? "Waiting…" : "Global"}
+                                Disconnect
                               </button>
-                            </>
-                          )}
-                        </span>
-                      )}
+                            )}
+                            {!oauthConnected && (
+                              <>
+                                {savedAgentName && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      void handleMcpSignIn(server.id, savedAgentName);
+                                    }}
+                                    className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                                  >
+                                    {busy ? "Waiting…" : "Sign in (agent)"}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void handleMcpSignIn(server.id, undefined);
+                                  }}
+                                  className="rounded border border-border/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-muted-foreground hover:bg-muted disabled:opacity-50"
+                                >
+                                  {busy ? "Waiting…" : "Global"}
+                                </button>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </span>
                     </span>
                     {server.description && (
                       <span className="text-muted-foreground mt-0.5 block text-xs">
                         {server.description}
                       </span>
+                    )}
+                    {inspectServerId === server.id && (
+                      <div
+                        className="mt-2 space-y-2 border-t border-border/60 pt-2"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                      >
+                        {inspectLoading ? (
+                          <p className="text-muted-foreground flex items-center gap-1.5 text-xs">
+                            <LoaderCircle className="size-3 animate-spin" aria-hidden="true" />
+                            Discovering MCP Apps…
+                          </p>
+                        ) : inspectError ? (
+                          <p className="text-destructive text-xs" role="alert">
+                            {inspectError}
+                          </p>
+                        ) : inspectedTools.length === 0 ? (
+                          <p className="text-muted-foreground text-xs">
+                            No MCP App UI resources declared by this server.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {inspectedTools.map((tool) => (
+                              <div
+                                key={tool.name}
+                                className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/60 px-2.5 py-1.5 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-foreground">
+                                    {tool.title || tool.name}
+                                  </div>
+                                  <div className="text-muted-foreground truncate font-mono text-[11px]">
+                                    {tool.ui_resource_uri}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={launchingTool === tool.name}
+                                  onClick={() => void handleLaunchApp(server.id, tool)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded border border-border/70 px-2 py-1 font-sans text-[11px] font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                                >
+                                  <Play className="size-3" aria-hidden="true" />
+                                  {launchingTool === tool.name ? "Opening…" : "Open"}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {previewApp?.serverId === server.id && previewApp.tool.ui_resource_uri && (
+                          <McpAppFrame
+                            serverId={server.id}
+                            resourceUri={previewApp.tool.ui_resource_uri}
+                            toolName={previewApp.tool.name}
+                            toolTitle={previewApp.tool.title}
+                            rawToolResult={previewApp.result}
+                            agent={agentForServer(server.id)}
+                            source={source}
+                          />
+                        )}
+                      </div>
                     )}
                   </span>
                 </label>

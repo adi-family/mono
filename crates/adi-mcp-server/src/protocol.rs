@@ -163,6 +163,8 @@ pub enum RouterRpcFrame {
     },
     /// Heartbeat ping.
     Ping,
+    /// Heartbeat pong (e.g. from Cloudflare DO WebSocket auto-response).
+    Pong,
 }
 
 /// Frame sent from the local ADI node back to `apps/mcp-router` over WebSocket.
@@ -176,6 +178,8 @@ pub enum NodeRpcFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<Value>,
     },
+    /// Heartbeat ping sent by the node to detect half-open tunnels.
+    Ping,
     /// Heartbeat pong.
     Pong,
 }

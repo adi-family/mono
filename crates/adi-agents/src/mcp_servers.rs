@@ -119,6 +119,71 @@ pub fn resolve(
         .collect()
 }
 
+/// Resolve one registered server by id, either against an agent's attached secrets + per-agent
+/// OAuth scope (`agent = Some(...)`), or standalone against global + server-project secrets +
+/// global OAuth (`agent = None`).
+///
+/// # Errors
+/// Returns a user-facing error if the server does not exist or names secrets that cannot be
+/// resolved.
+pub fn resolve_one(
+    config: &Config,
+    server_id: &str,
+    agent: Option<(&str, &[SecretAttachment])>,
+) -> Result<ResolvedMcpServer, String> {
+    let store = McpServers::with_config(config.clone());
+    let server = store
+        .get(server_id)
+        .map_err(|e| format!("failed to read MCP server {server_id}: {e}"))?
+        .ok_or_else(|| format!("MCP server `{server_id}` not found"))?;
+    let secrets_store = adi_secrets::Secrets::with_config(config.clone());
+    let project_secrets = if agent.is_none() {
+        secrets_store
+            .resolve(server.manifest.project.as_deref())
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let lookup = |name: &str| -> Option<String> {
+        if let Some((_, attachments)) = agent {
+            let attachment = attachments.iter().find(|a| a.name == name)?;
+            secrets_store
+                .reveal(attachment.project.as_deref(), name)
+                .ok()
+                .flatten()
+        } else {
+            project_secrets.get(name).cloned()
+        }
+    };
+    let mut transport = resolve_transport(&server.manifest.transport, &lookup)
+        .ok_or_else(|| format!("MCP server `{server_id}` is missing required secrets"))?;
+    if let ResolvedTransport::Http { headers, .. } = &mut transport {
+        let has_auth = headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"));
+        if !has_auth {
+            let token = if let Some((agent_name, _)) = agent {
+                store.resolve_oauth_token(&server.id, agent_name)
+            } else {
+                store.resolve_oauth_token(&server.id, "")
+            };
+            if let Some(token) = token {
+                headers.insert(
+                    "Authorization".to_string(),
+                    ResolvedHeader::Prefixed {
+                        prefix: adi_mcp::BEARER_PREFIX.to_string(),
+                        raw: token,
+                    },
+                );
+            }
+        }
+    }
+    Ok(ResolvedMcpServer {
+        id: server.id,
+        transport,
+    })
+}
+
 fn resolve_transport(
     transport: &Transport,
     lookup: &impl Fn(&str) -> Option<String>,

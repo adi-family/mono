@@ -7,6 +7,7 @@ import {
   detectTrailingAtMention,
   filterMentionAgents,
   parseTaskAgentPrompt,
+  promptReferencesEntity,
 } from "./feed";
 
 function makeAgent(name: string, extras: Partial<Agent> = {}): Agent {
@@ -84,6 +85,57 @@ describe("@agent mention detection and prompt parsing", () => {
       end: 38,
       query: "cod",
     });
+  });
+
+  it("supports caretOffset (selectionStart) for mid-string @mentions", () => {
+    const text = "please ask @cod to review this";
+    assert.deepEqual(detectTrailingAtMention(text, 15), {
+      start: 11,
+      end: 15,
+      query: "cod",
+    });
+    // Mid-token caret extends end across the rest of the partial mention token.
+    assert.deepEqual(detectTrailingAtMention("ask @coder now", 7), {
+      start: 4,
+      end: 10,
+      query: "co",
+    });
+    // Caret inside [[adi:...@node]] must not trigger an agent mention.
+    const withRef = "check [[adi:task:T-1@studio|Fix]] later";
+    assert.equal(detectTrailingAtMention(withRef, 26), null);
+  });
+
+  it("distinguishes real entity references from plain words and prefix collisions", () => {
+    assert.equal(promptReferencesEntity("check pulse status", { kind: "app", id: "pulse" }), false);
+    assert.equal(
+      promptReferencesEntity("[[adi:app:pulse|Pulse]] check status", { kind: "app", id: "pulse" }),
+      true,
+    );
+    assert.equal(promptReferencesEntity("compare with T-420", { kind: "task", id: "T-42" }), false);
+    assert.equal(
+      promptReferencesEntity("compare with T-42 now", { kind: "task", id: "T-42" }),
+      true,
+    );
+    assert.equal(
+      promptReferencesEntity("see [[adi:task:T-42|Auth]]", { kind: "task", id: "T-42" }),
+      true,
+    );
+    assert.equal(
+      promptReferencesEntity("check global/ops/deploy-steps-v2", {
+        kind: "knowledge",
+        base: "global/ops",
+        noteId: "deploy-steps",
+      }),
+      false,
+    );
+    assert.equal(
+      promptReferencesEntity("check global/ops/deploy-steps now", {
+        kind: "knowledge",
+        base: "global/ops",
+        noteId: "deploy-steps",
+      }),
+      true,
+    );
   });
 
   it("sorts mention candidates by match prefix, task assignee, starred, then name", () => {

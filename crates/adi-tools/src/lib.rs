@@ -64,6 +64,7 @@ use tool::validate_id;
 const TOOLS_MODULE: &str = "tools";
 const MANIFEST_FILE: &str = "config.toml";
 const SCRIPT_STEM: &str = "script";
+const UI_FILE: &str = "ui.html";
 const BIN_DIR: &str = ".bin";
 /// The parent of the per-agent bin dirs (`tools/.agent-bin/<agent>`). Dot-prefixed so
 /// [`Tools::list`] skips it, and separate from [`BIN_DIR`] so regenerating one never wipes the other.
@@ -200,6 +201,63 @@ impl Tools {
         }
     }
 
+    /// Where a tool's optional UI snippet template lives (`tools/<id>/ui.html`).
+    ///
+    /// # Errors
+    /// [`Error::InvalidId`] for an unsafe id, [`Error::NotFound`] when the tool isn't registered.
+    pub fn ui_path(&self, id: &str) -> Result<PathBuf> {
+        let tool = self.require(id)?;
+        Ok(self.dir().join(&tool.id).join(UI_FILE))
+    }
+
+    /// Check directly on disk whether `tools/<resolved_id>/ui.html` is a non-empty file.
+    fn ui_file_exists(&self, resolved_id: &str) -> bool {
+        std::fs::metadata(self.dir().join(resolved_id).join(UI_FILE))
+            .ok()
+            .is_some_and(|meta| meta.is_file() && meta.len() > 0)
+    }
+
+    /// True if `id` has a non-empty `ui.html` snippet template on disk.
+    #[must_use]
+    pub fn has_ui(&self, id: &str) -> bool {
+        self.ui_path(id)
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|meta| meta.is_file() && meta.len() > 0)
+    }
+
+    /// Read a tool's optional `ui.html` snippet template, or `Ok(None)` if it has none.
+    ///
+    /// # Errors
+    /// [`Error::InvalidId`], [`Error::NotFound`], or [`Error::Io`].
+    pub fn read_ui(&self, id: &str) -> Result<Option<String>> {
+        let path = self.ui_path(id)?;
+        match std::fs::read_to_string(&path) {
+            Ok(content) if !content.trim().is_empty() => Ok(Some(content)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    /// Write or clear a tool's `ui.html` snippet template. Blank content removes the file.
+    ///
+    /// # Errors
+    /// [`Error::InvalidId`], [`Error::NotFound`], or [`Error::Io`].
+    pub fn write_ui(&self, id: &str, content: &str) -> Result<()> {
+        let path = self.ui_path(id)?;
+        if content.trim().is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(Error::Io(e)),
+            }
+        } else {
+            std::fs::write(&path, content)?;
+            Ok(())
+        }
+    }
+
     /// Every registered tool, sorted by id. A tool dir without a `config.toml` isn't registered
     /// yet and is skipped; a missing `tools/` dir yields an empty list.
     ///
@@ -227,9 +285,11 @@ impl Tools {
             if !file.exists() {
                 continue;
             }
+            let has_ui = self.ui_file_exists(&id);
             tools.push(Tool {
                 id,
                 manifest: file.load()?,
+                has_ui,
             });
         }
         tools.sort_by(|a, b| a.id.cmp(&b.id));
@@ -248,9 +308,11 @@ impl Tools {
         if !file.exists() {
             return Ok(None);
         }
+        let has_ui = self.ui_file_exists(&id);
         Ok(Some(Tool {
             id,
             manifest: file.load()?,
+            has_ui,
         }))
     }
 
@@ -285,6 +347,7 @@ impl Tools {
         let tool = Tool {
             id: id.clone(),
             manifest,
+            has_ui: false,
         };
         self.manifest_file(&id).save(&tool.manifest)?;
         let body = content.unwrap_or_else(|| starter(runtime, tool.display_name()));
@@ -338,7 +401,11 @@ impl Tools {
         };
         self.manifest_file(&id).save(&manifest)?;
         self.sync_bin()?;
-        Ok(Tool { id, manifest })
+        Ok(Tool {
+            id,
+            manifest,
+            has_ui: false,
+        })
     }
 
     /// The tool's script text — the owned `script.<ext>`, or the linked file's contents.
@@ -465,9 +532,11 @@ impl Tools {
         std::fs::rename(self.dir().join(&tool.id), self.dir().join(to))?;
         Aliases::record(&self.module(), &tool.id, to)?;
         self.sync_bin()?;
+        let has_ui = self.ui_file_exists(to);
         Ok(Tool {
             id: to.to_string(),
             manifest: tool.manifest,
+            has_ui,
         })
     }
 
@@ -562,6 +631,7 @@ impl Tools {
             let tool = Tool {
                 id: sys.id.to_string(),
                 manifest,
+                has_ui: false,
             };
             write_file(&self.script_path_of(&tool), &sys.script())?;
             created = true;
@@ -1373,5 +1443,50 @@ mod tests {
         let all = store.list().expect("list");
         assert_eq!(all.len(), 1, "only the real tool is listed");
         assert_eq!(all[0].manifest.name, "real");
+    }
+
+    #[test]
+    fn ui_template_read_write_clear_and_has_ui_flag() {
+        let store = scratch("ui-template");
+        let tool = store
+            .create_file("deploy-status", None, "sh", None, None)
+            .expect("create");
+
+        assert!(!tool.has_ui);
+        assert!(!store.has_ui(&tool.id));
+        assert_eq!(store.read_ui(&tool.id).expect("read empty"), None);
+
+        let path = store.ui_path(&tool.id).expect("ui path");
+        assert!(path.ends_with(format!("{}/ui.html", tool.id)));
+
+        let html = "<div><strong>Status:</strong> OK</div>\n";
+        store.write_ui(&tool.id, html).expect("write ui");
+        assert!(store.has_ui(&tool.id));
+        assert_eq!(
+            store.read_ui(&tool.id).expect("read ui").as_deref(),
+            Some(html)
+        );
+        assert!(store.get(&tool.id).expect("get").expect("present").has_ui);
+        let listed = store.list().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].has_ui);
+
+        // Clearing with blank/whitespace removes ui.html and flips has_ui back to false.
+        store.write_ui(&tool.id, "   \n\t  ").expect("clear ui");
+        assert!(!store.has_ui(&tool.id));
+        assert!(!path.exists(), "clearing should remove ui.html from disk");
+        assert_eq!(store.read_ui(&tool.id).expect("read cleared"), None);
+        assert!(!store.get(&tool.id).expect("get").expect("present").has_ui);
+
+        // Clearing an already-absent file is idempotent.
+        store.write_ui(&tool.id, "").expect("clear again");
+
+        // Unknown tool errors with NotFound.
+        assert!(matches!(store.ui_path("ghost"), Err(Error::NotFound(_))));
+        assert!(matches!(store.read_ui("ghost"), Err(Error::NotFound(_))));
+        assert!(matches!(
+            store.write_ui("ghost", "<p>hi</p>"),
+            Err(Error::NotFound(_))
+        ));
     }
 }

@@ -226,21 +226,56 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     opcode: u8,
     payload: &[u8],
 ) -> anyhow::Result<()> {
-    let mut head = Vec::with_capacity(10);
-    head.push(0x80 | opcode); // FIN: this server never fragments what it sends
+    let mut head = [0u8; 10];
+    head[0] = 0x80 | opcode; // FIN: this server never fragments what it sends
     let len = payload.len();
-    if len < 126 {
+    let head_len = if len < 126 {
         #[allow(clippy::cast_possible_truncation)]
-        head.push(len as u8);
+        {
+            head[1] = len as u8;
+        }
+        2
     } else if let Ok(len) = u16::try_from(len) {
-        head.push(126);
-        head.extend_from_slice(&len.to_be_bytes());
+        head[1] = 126;
+        head[2..4].copy_from_slice(&len.to_be_bytes());
+        4
     } else {
-        head.push(127);
-        head.extend_from_slice(&(len as u64).to_be_bytes());
+        head[1] = 127;
+        head[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+        10
+    };
+
+    // Write the 2-10 byte header and payload slice directly via vectored I/O so large binary
+    // media frames (up to 2 MiB) are never copied per recipient.
+    let mut h_off = 0usize;
+    let mut p_off = 0usize;
+    while h_off < head_len || p_off < payload.len() {
+        let written = if h_off < head_len && p_off < payload.len() {
+            let bufs = [
+                std::io::IoSlice::new(&head[h_off..head_len]),
+                std::io::IoSlice::new(&payload[p_off..]),
+            ];
+            w.write_vectored(&bufs).await?
+        } else if h_off < head_len {
+            w.write(&head[h_off..head_len]).await?
+        } else {
+            w.write(&payload[p_off..]).await?
+        };
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write websocket frame",
+            )
+            .into());
+        }
+        if h_off < head_len {
+            let take = written.min(head_len - h_off);
+            h_off += take;
+            p_off += written - take;
+        } else {
+            p_off += written;
+        }
     }
-    head.extend_from_slice(payload);
-    w.write_all(&head).await?;
     w.flush().await?;
     Ok(())
 }
@@ -401,5 +436,37 @@ mod tests {
         let mut out = Vec::new();
         write_text(&mut out, "hi").await.unwrap();
         assert_eq!(out, vec![0x80 | OP_TEXT, 2, b'h', b'i']);
+    }
+
+    #[tokio::test]
+    async fn writes_extended_length_binary_frames_without_copy_corruption() {
+        // 16-bit extended length (126..=65535)
+        let med = vec![0xAB; 300];
+        let mut out = Vec::new();
+        write_binary(&mut out, &med).await.unwrap();
+        assert_eq!(out.len(), 4 + 300);
+        assert_eq!(&out[..4], &[0x80 | OP_BINARY, 126, 0x01, 0x2C]);
+        assert_eq!(&out[4..], &med[..]);
+
+        // 64-bit extended length (> 65535)
+        let large = vec![0xCD; 70_000];
+        let mut out_large = Vec::new();
+        write_binary(&mut out_large, &large).await.unwrap();
+        assert_eq!(out_large.len(), 10 + 70_000);
+        assert_eq!(out_large[0], 0x80 | OP_BINARY);
+        assert_eq!(out_large[1], 127);
+        assert_eq!(
+            u64::from_be_bytes(out_large[2..10].try_into().unwrap()),
+            70_000
+        );
+        assert_eq!(&out_large[10..], &large[..]);
+    }
+
+    #[tokio::test]
+    async fn reader_with_max_payload_consumes_pipelined_prefix_bytes() {
+        let bytes = client_text("{\"type\":\"ping\"}", [0x11, 0x22, 0x33, 0x44]);
+        let mut reader = Reader::with_max_payload(bytes, 1024);
+        let frame = reader.next(&mut [].as_slice()).await.unwrap();
+        assert!(matches!(frame, Some(Frame::Text(t)) if t == "{\"type\":\"ping\"}"));
     }
 }

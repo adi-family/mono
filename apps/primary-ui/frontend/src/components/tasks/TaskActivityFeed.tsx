@@ -20,6 +20,8 @@ import {
   formatTimelineStamp,
   taskConversationsKey,
   taskDetailKey,
+  tasksWorkspaceKey,
+  updateTask,
   type TaskActivity,
   type TaskConversation,
   type TaskRow,
@@ -29,6 +31,8 @@ import {
   InlineAgentComposer,
   useSourceAgents,
 } from "../EntityActivityFeed";
+
+const FEED_PAGE_SIZE = 15;
 
 function ActivityEventIcon({ kind }: { kind: string }) {
   switch (kind) {
@@ -58,8 +62,9 @@ export interface TaskActivityFeedProps {
 
 /**
  * Comment-thread-style unified task activity log + inline `@agent` prompt composer.
- * Shows lifecycle events and rich conversation cards in chronological order, and lets
- * the user kick off a new linked conversation directly via `@agent <prompt>`.
+ * Shows lifecycle events and rich conversation cards in reverse-chronological order, lets
+ * the user kick off a new linked conversation via `@agent <prompt>` or append a plain note,
+ * and polls while runs are active.
  */
 export function TaskActivityFeed({
   row,
@@ -73,9 +78,11 @@ export function TaskActivityFeed({
 }: TaskActivityFeedProps) {
   const queryClient = useQueryClient();
   const [optimisticConvs, setOptimisticConvs] = useState<TaskConversation[]>([]);
+  const [visibleLimit, setVisibleLimit] = useState(FEED_PAGE_SIZE);
 
   useEffect(() => {
     setOptimisticConvs([]);
+    setVisibleLimit(FEED_PAGE_SIZE);
   }, [row.id, source]);
 
   const { agents, launchableAgents, agentsByName } = useSourceAgents(source);
@@ -88,6 +95,32 @@ export function TaskActivityFeed({
     () => feedItems.filter((item) => item.type === "conversation").length,
     [feedItems],
   );
+  const hasRunning = useMemo(
+    () => feedItems.some((item) => item.type === "conversation" && item.conversation.running),
+    [feedItems],
+  );
+
+  // Poll task detail while any linked conversation is running so cards settle once finished.
+  useEffect(() => {
+    if (!hasRunning) return;
+    const timer = window.setInterval(() => {
+      void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
+    }, 3_000);
+    return () => window.clearInterval(timer);
+  }, [hasRunning, queryClient, row.id, source]);
+
+  const visibleItems = feedItems.slice(0, visibleLimit);
+  const remainingCount = Math.max(0, feedItems.length - visibleItems.length);
+
+  async function handleAddNote(noteText: string) {
+    const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+    const entry = `**Note (${stamp} UTC):** ${noteText}`;
+    const existing = row.details?.trimEnd() ?? "";
+    const nextDetails = existing ? `${existing}\n\n${entry}` : entry;
+    await updateTask(source, { id: row.id, details: nextDetails });
+    void queryClient.invalidateQueries({ queryKey: tasksWorkspaceKey(source) });
+    void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
+  }
 
   return (
     <section
@@ -116,7 +149,7 @@ export function TaskActivityFeed({
         </Link>
       </div>
 
-      {/* Inline @agent comment composer at top */}
+      {/* Inline @agent comment composer + plain note mode at top */}
       <InlineAgentComposer
         resetKey={`${source ?? ""}:${row.id}`}
         entityRef={taskRef}
@@ -131,8 +164,10 @@ export function TaskActivityFeed({
             ? `@${agent} what can we do next? (type @ to pick an agent)`
             : "Type @agent and your question…"
         }
+        notePlaceholder="Add a plain note to this task's details (no agent run)…"
         dataSlot="task-comment-composer"
         menuPlacement="below"
+        onAddNote={handleAddNote}
         onStarted={(conv) => {
           const full: TaskConversation = {
             ...conv,
@@ -155,7 +190,7 @@ export function TaskActivityFeed({
         </div>
       ) : feedItems.length > 0 ? (
         <div className="flex flex-col gap-2.5">
-          {feedItems.map((item) =>
+          {visibleItems.map((item) =>
             item.type === "conversation" ? (
               <ConversationCommentCard
                 key={item.key}
@@ -163,6 +198,17 @@ export function TaskActivityFeed({
                 agent={agentsByName.get(item.conversation.agent)}
                 source={source}
                 dataSlot="task-conversation-link"
+                onStopped={() => {
+                  setOptimisticConvs((prev) =>
+                    prev.map((c) =>
+                      c.agent === item.conversation.agent && c.run_id === item.conversation.run_id
+                        ? { ...c, running: false }
+                        : c,
+                    ),
+                  );
+                  void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
+                  void queryClient.invalidateQueries({ queryKey: taskConversationsKey(source) });
+                }}
               />
             ) : (
               <div
@@ -200,6 +246,15 @@ export function TaskActivityFeed({
                 </span>
               </div>
             ),
+          )}
+          {remainingCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((prev) => prev + FEED_PAGE_SIZE)}
+              className="border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground mt-1 self-center rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
+            >
+              Show more ({remainingCount} remaining)
+            </button>
           )}
         </div>
       ) : (

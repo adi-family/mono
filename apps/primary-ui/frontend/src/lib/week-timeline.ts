@@ -74,6 +74,7 @@ export interface TimelineBounds {
   isCurrent: boolean;
   canStepForward: boolean;
   dayCount: number;
+  clamped: boolean;
 }
 
 export interface TimelineFilters {
@@ -155,6 +156,7 @@ export interface TimelineProjectBreakdown {
   tasksCompleted: number;
   tasksCreated: number;
   tasksActive: number;
+  tasksArchived: number;
   sessionsCount: number;
   turns: number;
   durationMs: number;
@@ -427,6 +429,7 @@ export function resolveTimelineBounds(period: TimelinePeriod, nowMs = Date.now()
       isCurrent: period.offset === 0,
       canStepForward: period.offset < 0,
       dayCount: 7,
+      clamped: false,
     };
   }
 
@@ -451,6 +454,7 @@ export function resolveTimelineBounds(period: TimelinePeriod, nowMs = Date.now()
       isCurrent: period.offset === 0,
       canStepForward: period.offset < 0,
       dayCount: 14,
+      clamped: false,
     };
   }
 
@@ -476,6 +480,7 @@ export function resolveTimelineBounds(period: TimelinePeriod, nowMs = Date.now()
       isCurrent: period.offset === 0,
       canStepForward: period.offset < 0,
       dayCount,
+      clamped: false,
     };
   }
 
@@ -484,10 +489,9 @@ export function resolveTimelineBounds(period: TimelinePeriod, nowMs = Date.now()
   const parsedTo = parseLocalDateKey(period.customTo) ?? todayStart;
   const startMs = Math.min(parsedFrom, parsedTo);
   const rawEndDay = Math.max(parsedFrom, parsedTo);
-  const clampedDays = Math.min(
-    MAX_CUSTOM_DAYS,
-    Math.max(1, Math.round((rawEndDay - startMs) / MS_PER_DAY) + 1),
-  );
+  const rawDays = Math.max(1, Math.round((rawEndDay - startMs) / MS_PER_DAY) + 1);
+  const clamped = rawDays > MAX_CUSTOM_DAYS;
+  const clampedDays = Math.min(MAX_CUSTOM_DAYS, rawDays);
   const endDate = new Date(startMs);
   endDate.setDate(endDate.getDate() + clampedDays - 1);
   const endMs = endOfLocalDay(endDate.getTime());
@@ -495,10 +499,13 @@ export function resolveTimelineBounds(period: TimelinePeriod, nowMs = Date.now()
     startMs,
     endMs,
     label: formatDateRangeLabel(startMs, endMs),
-    sublabel: `${clampedDays} ${clampedDays === 1 ? "day" : "days"}`,
+    sublabel: clamped
+      ? `${clampedDays} days (max ${MAX_CUSTOM_DAYS}d)`
+      : `${clampedDays} ${clampedDays === 1 ? "day" : "days"}`,
     isCurrent: startMs <= todayStart && endMs >= todayStart,
     canStepForward: false,
     dayCount: clampedDays,
+    clamped,
   };
 }
 
@@ -864,12 +871,12 @@ export function computeWeekTimeline(params: {
     for (const run of group.runs) {
       const startedAtMs = toUnixMs(run.started_at);
       const lastActivityMs = toUnixMs(run.last_activity) || startedAtMs;
-      const inCurrent =
-        (startedAtMs >= bounds.startMs && startedAtMs <= bounds.endMs) ||
-        (lastActivityMs >= bounds.startMs && lastActivityMs <= bounds.endMs);
-      const inPrev =
-        (startedAtMs >= prevBounds.startMs && startedAtMs <= prevBounds.endMs) ||
-        (lastActivityMs >= prevBounds.startMs && lastActivityMs <= prevBounds.endMs);
+      // Assign each session cleanly to one period using its start timestamp (falling back to
+      // last activity if start is absent) so cross-boundary sessions and spend are never
+      // double-counted across current and previous periods.
+      const anchorMs = startedAtMs > 0 ? startedAtMs : lastActivityMs;
+      const inCurrent = anchorMs >= bounds.startMs && anchorMs <= bounds.endMs;
+      const inPrev = anchorMs >= prevBounds.startMs && anchorMs <= prevBounds.endMs;
 
       if (!inCurrent && !inPrev) continue;
 
@@ -905,8 +912,7 @@ export function computeWeekTimeline(params: {
       }
       if (!inCurrent) continue;
 
-      const eventAtMs =
-        startedAtMs >= bounds.startMs && startedAtMs <= bounds.endMs ? startedAtMs : lastActivityMs;
+      const eventAtMs = anchorMs;
       const dayKey = formatLocalDateKey(eventAtMs);
       const durationMs = runDurationMs(run, startedAtMs, lastActivityMs);
       const turns = run.outcome?.num_turns ?? 0;
@@ -1008,6 +1014,7 @@ export function computeWeekTimeline(params: {
     switch (ev.eventKind) {
       case "completed":
         bucket.tasksCompleted += 1;
+        if (ev.createdSameDay) bucket.tasksCreated += 1;
         break;
       case "created":
         bucket.tasksCreated += 1;
@@ -1017,9 +1024,11 @@ export function computeWeekTimeline(params: {
         break;
       case "archived":
         bucket.tasksArchived += 1;
+        if (ev.createdSameDay) bucket.tasksCreated += 1;
         break;
       case "gave_up":
         bucket.tasksGaveUp += 1;
+        if (ev.createdSameDay) bucket.tasksCreated += 1;
         break;
     }
 
@@ -1118,6 +1127,7 @@ export function computeWeekTimeline(params: {
       tasksCompleted: 0,
       tasksCreated: 0,
       tasksActive: 0,
+      tasksArchived: 0,
       sessionsCount: 0,
       turns: 0,
       durationMs: 0,
@@ -1132,9 +1142,20 @@ export function computeWeekTimeline(params: {
       ev.task.row.project ?? null,
       resolveProjectName(ev.task.row.project),
     );
-    if (ev.eventKind === "completed") entry.tasksCompleted += 1;
-    else if (ev.eventKind === "created") entry.tasksCreated += 1;
-    else if (ev.eventKind === "updated" || ev.eventKind === "gave_up") entry.tasksActive += 1;
+    if (ev.eventKind === "completed") {
+      entry.tasksCompleted += 1;
+      if (ev.createdSameDay) entry.tasksCreated += 1;
+    } else if (ev.eventKind === "created") {
+      entry.tasksCreated += 1;
+    } else if (ev.eventKind === "archived") {
+      entry.tasksArchived += 1;
+      if (ev.createdSameDay) entry.tasksCreated += 1;
+    } else if (ev.eventKind === "gave_up") {
+      entry.tasksActive += 1;
+      if (ev.createdSameDay) entry.tasksCreated += 1;
+    } else if (ev.eventKind === "updated") {
+      entry.tasksActive += 1;
+    }
   }
   for (const s of periodSessions) {
     const entry = ensureProject(s.projectId, s.projectName);
@@ -1148,6 +1169,10 @@ export function computeWeekTimeline(params: {
     (a, b) =>
       b.tasksCompleted - a.tasksCompleted ||
       b.sessionsCount - a.sessionsCount ||
+      b.tasksCreated +
+        b.tasksActive +
+        b.tasksArchived -
+        (a.tasksCreated + a.tasksActive + a.tasksArchived) ||
       b.costMicroUsd - a.costMicroUsd ||
       a.projectName.localeCompare(b.projectName),
   );
@@ -1228,7 +1253,69 @@ export function computeWeekTimeline(params: {
     } else if (filters.activity === "sessions") {
       tasks = [];
     }
-    return { ...day, tasks, sessions };
+
+    let tasksCompleted = 0;
+    let tasksCreated = 0;
+    let tasksUpdated = 0;
+    let tasksArchived = 0;
+    let tasksGaveUp = 0;
+    for (const t of tasks) {
+      const createdInSlice =
+        t.createdSameDay &&
+        filters.activity !== "completed" &&
+        (!selectedBucket ||
+          (t.createdAtMs >= selectedBucket.startMs && t.createdAtMs <= selectedBucket.endMs));
+      switch (t.eventKind) {
+        case "completed":
+          tasksCompleted += 1;
+          if (createdInSlice) tasksCreated += 1;
+          break;
+        case "created":
+          tasksCreated += 1;
+          break;
+        case "updated":
+          tasksUpdated += 1;
+          break;
+        case "archived":
+          tasksArchived += 1;
+          if (createdInSlice) tasksCreated += 1;
+          break;
+        case "gave_up":
+          tasksGaveUp += 1;
+          if (createdInSlice) tasksCreated += 1;
+          break;
+      }
+    }
+
+    let sessionsRunning = 0;
+    let sessionsErrored = 0;
+    let turns = 0;
+    let durationMs = 0;
+    let costMicroUsd = 0;
+    for (const s of sessions) {
+      if (s.running) sessionsRunning += 1;
+      if (s.isError) sessionsErrored += 1;
+      turns += s.turns;
+      durationMs += s.durationMs;
+      costMicroUsd += s.costMicroUsd;
+    }
+
+    return {
+      ...day,
+      tasksCompleted,
+      tasksCreated,
+      tasksUpdated,
+      tasksArchived,
+      tasksGaveUp,
+      sessionsCount: sessions.length,
+      sessionsRunning,
+      sessionsErrored,
+      turns,
+      durationMs,
+      costMicroUsd,
+      tasks,
+      sessions,
+    };
   };
 
   const visibleDays = days
@@ -1408,11 +1495,16 @@ export function buildTimelineChartBuckets(
     for (let slot = 0; slot < slotCount; slot += 1) {
       const startHour = slot * stepHours;
       const endHour = startHour + stepHours;
-      const startMs = new Date(y, m, dd, startHour, 0, 0, 0).getTime();
-      const endMs =
+      const rawStartMs = new Date(y, m, dd, startHour, 0, 0, 0).getTime();
+      const rawEndMs =
         endHour >= 24
           ? new Date(y, m, dd, 23, 59, 59, 999).getTime()
           : new Date(y, m, dd, endHour, 0, 0, 0).getTime() - 1;
+      // Guard against DST spring-forward where a nonexistent wall-clock hour (e.g. 02:00)
+      // would otherwise yield rawEndMs < rawStartMs.
+      const skippedDstSlot = rawEndMs < rawStartMs;
+      const startMs = rawStartMs;
+      const endMs = skippedDstSlot ? startMs : rawEndMs;
       const timeRangeLabel = `${pad2(startHour)}:00–${pad2(endHour)}:00`;
       const shortLabel = stepHours === 1 ? pad2(startHour) : `${pad2(startHour)}–${pad2(endHour)}`;
 
@@ -1425,7 +1517,7 @@ export function buildTimelineChartBuckets(
         shortLabel,
         dayBoundaryLabel: slot === 0 ? `${day.weekdayShort} ${day.dayNumber}` : undefined,
         isToday: day.isToday,
-        isCurrentBucket: nowMs >= startMs && nowMs <= endMs,
+        isCurrentBucket: !skippedDstSlot && nowMs >= startMs && nowMs <= endMs,
         isFuture: startMs > nowMs,
         tasksCompleted: 0,
         tasksCreated: 0,
@@ -1441,10 +1533,17 @@ export function buildTimelineChartBuckets(
       const h = new Date(item.eventAtMs).getHours();
       const slot = Math.min(slotCount - 1, Math.floor(h / stepHours));
       const b = dayBuckets[slot];
-      if (!b) continue;
-      if (item.eventKind === "completed") b.tasksCompleted += 1;
-      else if (item.eventKind === "created") b.tasksCreated += 1;
-      else if (item.eventKind === "updated") b.tasksUpdated += 1;
+      if (b) {
+        if (item.eventKind === "completed") b.tasksCompleted += 1;
+        else if (item.eventKind === "created") b.tasksCreated += 1;
+        else if (item.eventKind === "updated") b.tasksUpdated += 1;
+      }
+      if (item.createdSameDay && item.eventKind !== "created") {
+        const ch = new Date(item.createdAtMs).getHours();
+        const cSlot = Math.min(slotCount - 1, Math.floor(ch / stepHours));
+        const cb = dayBuckets[cSlot];
+        if (cb) cb.tasksCreated += 1;
+      }
     }
 
     for (const session of day.sessions) {

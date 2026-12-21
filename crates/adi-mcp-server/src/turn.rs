@@ -21,6 +21,7 @@ pub const DEFAULT_WAIT_SECS: u64 = 35;
 
 const FIRST_POLL: Duration = Duration::from_millis(250);
 const MAX_POLL: Duration = Duration::from_secs(2);
+const STARTUP_GRACE: Duration = Duration::from_secs(2);
 
 /// Settled result of waiting on an agent turn within one MCP tool call.
 #[derive(Debug, Clone)]
@@ -100,7 +101,16 @@ pub fn wait_for_turn(
             .find(|t| t.role == "assistant" && !t.text.trim().is_empty())
             .map(|t| t.text.clone());
 
-        if started.elapsed() >= budget || state.is_none() {
+        let has_user_turn = turns
+            .iter()
+            .any(|t| t.role == "user" && !t.pending && t.at >= since_ms);
+        let not_running = state != Some(RunLifecycle::Running)
+            && (has_user_turn || started.elapsed() >= STARTUP_GRACE);
+
+        if started.elapsed() >= budget || state.is_none() || not_running {
+            if let Some(ask) = agents.pending_question(agent_name, run_id) {
+                return TurnOutcome::NeedsInput { ask };
+            }
             return TurnOutcome::Running {
                 state,
                 latest_assistant_text,

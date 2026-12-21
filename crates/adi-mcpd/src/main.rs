@@ -13,8 +13,9 @@ use std::sync::Arc;
 use adi_config::Config;
 use adi_mcp_server::{
     GrantManifest, Grants, LiveBridge, McpServer, approve_session_with_router,
-    fetch_authorize_session, invite_node_on_router, join_grant_on_router,
-    list_grant_nodes_on_router, new_grant_id, pair_with_router, revoke_on_router, service, token,
+    detach_grant_node_on_router, fetch_authorize_session, invite_node_on_router,
+    join_grant_on_router, list_grant_nodes_on_router, new_grant_id, pair_with_router,
+    revoke_on_router, service, token,
 };
 use adi_secrets::Secrets;
 use adi_webapp_api::handlers::Response;
@@ -88,6 +89,12 @@ struct PauseGrantBody {
 #[derive(Debug, Deserialize)]
 struct DeleteGrantBody {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DetachNodeBody {
+    grant_id: String,
+    node_id: String,
 }
 
 impl Service {
@@ -193,6 +200,9 @@ impl Service {
         if req.method == "POST" && route == "/api/mcp-bridge/join" {
             return self.handle_join(&req).await;
         }
+        if req.method == "POST" && route == "/api/mcp-bridge/grants/revoke" {
+            return self.handle_revoke(&req).await;
+        }
 
         let svc = Arc::clone(self);
         let resp = tokio::task::spawn_blocking(move || svc.dispatch_control(&req))
@@ -229,16 +239,29 @@ impl Service {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or_else(service::default_node_name, ToString::to_string);
+            let previous = svc.grants.get(&id)?;
+            let existing_token = token::load(&svc.secrets).ok().flatten();
             let saved = svc.grants.save(&id, manifest)?;
             let scopes = saved.manifest.scope_string();
-            let pair = pair_with_router(
+            let pair = match pair_with_router(
                 &svc.router_url,
                 svc.server.node_id(),
                 &node_name,
                 &saved.id,
                 &saved.manifest.label,
                 &scopes,
-            )?;
+                existing_token.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(prev) = previous {
+                        let _ = svc.grants.save(&id, prev.manifest);
+                    } else {
+                        let _ = svc.grants.delete(&saved.id);
+                    }
+                    return Err(err);
+                }
+            };
             token::save(&svc.secrets, &pair.node_token)?;
             Ok((saved, pair))
         })
@@ -295,6 +318,7 @@ impl Service {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or_else(service::default_node_name, ToString::to_string);
+            let existing_token = token::load(&svc.secrets).ok().flatten();
             let saved = svc.grants.save(&id, manifest)?;
             let scopes = saved.manifest.scope_string();
             let pair = match approve_session_with_router(
@@ -305,6 +329,7 @@ impl Service {
                 &saved.id,
                 &saved.manifest.label,
                 &scopes,
+                existing_token.as_deref(),
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -370,12 +395,14 @@ impl Service {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or_else(service::default_node_name, ToString::to_string);
+            let existing_token = token::load(&svc.secrets).ok().flatten();
             let joined = join_grant_on_router(
                 &svc.router_url,
                 body.join_code.trim(),
                 svc.server.node_id(),
                 &node_name,
                 body.is_default,
+                existing_token.as_deref(),
             )?;
             token::save(&svc.secrets, &joined.node_token)?;
             let mut manifest = body.manifest;
@@ -411,12 +438,48 @@ impl Service {
         }
     }
 
+    async fn handle_revoke(self: &Arc<Self>, req: &http::Request) -> HttpReply {
+        let body: DeleteGrantBody = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpReply::json(handlers::error(400, &format!("invalid request: {e}")));
+            }
+        };
+        let id = body.id.trim().to_string();
+        let svc = Arc::clone(self);
+        let result =
+            tokio::task::spawn_blocking(move || -> adi_mcp_server::Result<(bool, bool)> {
+                let node_token = token::load(&svc.secrets).ok().flatten();
+                revoke_on_router(
+                    &svc.router_url,
+                    node_token.as_deref(),
+                    &id,
+                    svc.server.node_id(),
+                );
+                let deleted = svc.grants.delete(&id)?;
+                let no_grants_left = svc.grants.list().is_ok_and(|g| g.is_empty());
+                Ok((deleted, no_grants_left))
+            })
+            .await;
+
+        match result {
+            Ok(Ok((deleted, no_grants_left))) => {
+                if no_grants_left {
+                    self.bridge.stop().await;
+                }
+                HttpReply::json(handlers::ok_json(&json!({ "deleted": deleted })))
+            }
+            Ok(Err(e)) => HttpReply::json(handlers::error(400, &e.to_string())),
+            Err(e) => HttpReply::json(handlers::error(500, &format!("revoke task failed: {e}"))),
+        }
+    }
+
     async fn handle_mcp(self: &Arc<Self>, req: &http::Request) -> HttpReply {
         if req.method == "OPTIONS" {
-            return HttpReply::empty(204);
+            return HttpReply::empty_cors(204);
         }
         if req.method != "POST" {
-            return HttpReply::json(handlers::error(
+            return HttpReply::json_cors(handlers::error(
                 405,
                 "Streamable HTTP MCP endpoint expects POST /mcp",
             ));
@@ -424,13 +487,13 @@ impl Service {
 
         let grant = match self.authorize_local_mcp(req) {
             Ok(grant) => grant,
-            Err(resp) => return HttpReply::json(resp),
+            Err(resp) => return HttpReply::json_cors(resp),
         };
 
         let body: Value = match serde_json::from_slice(&req.body) {
             Ok(val) => val,
             Err(e) => {
-                return HttpReply::json(Response {
+                return HttpReply::json_cors(Response {
                     status: 400,
                     body: json!({
                         "jsonrpc": "2.0",
@@ -455,11 +518,11 @@ impl Service {
             });
 
         match outcome.body {
-            Some(val) => HttpReply::json(Response {
+            Some(val) => HttpReply::json_cors(Response {
                 status: outcome.status,
                 body: val.to_string(),
             }),
-            None => HttpReply::empty(outcome.status),
+            None => HttpReply::empty_cors(outcome.status),
         }
     }
 
@@ -552,6 +615,36 @@ impl Service {
                     Err(e) => handlers::error(502, &e.to_string()),
                 }
             }
+            ("POST", "/api/mcp-bridge/nodes/detach") => {
+                let body: DetachNodeBody = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return handlers::error(400, &format!("invalid request: {e}")),
+                };
+                let grant_id = body.grant_id.trim();
+                let target_node_id = body.node_id.trim();
+                if grant_id.is_empty() || target_node_id.is_empty() {
+                    return handlers::error(400, "grant_id and node_id are required");
+                }
+                let Ok(Some(node_token)) = token::load(&self.secrets) else {
+                    return handlers::error(
+                        400,
+                        "this node has no mcp-router token yet; pair a grant first",
+                    );
+                };
+                match detach_grant_node_on_router(
+                    &self.router_url,
+                    &node_token,
+                    grant_id,
+                    target_node_id,
+                ) {
+                    Ok(detached) => handlers::ok_json(&json!({
+                        "detached": detached,
+                        "grant_id": grant_id,
+                        "node_id": target_node_id,
+                    })),
+                    Err(e) => handlers::error(502, &e.to_string()),
+                }
+            }
             ("POST", "/api/mcp-bridge/grants/save") => {
                 let body: SaveGrantBody = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
@@ -578,26 +671,19 @@ impl Service {
                     Err(e) => handlers::error(404, &e.to_string()),
                 }
             }
-            ("POST", "/api/mcp-bridge/grants/revoke") => {
-                let body: DeleteGrantBody = match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => return handlers::error(400, &format!("invalid request: {e}")),
-                };
-                let id = body.id.trim();
-                revoke_on_router(&self.router_url, id, self.server.node_id());
-                match self.grants.delete(id) {
-                    Ok(deleted) => handlers::ok_json(&json!({ "deleted": deleted })),
-                    Err(e) => handlers::error(400, &e.to_string()),
-                }
-            }
             _ => handlers::error(404, "no such mcp-bridge endpoint"),
         }
     }
 }
 
+const MCP_CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\n\
+Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, X-Adi-Grant-Id\r\n";
+
 struct HttpReply {
     status: u16,
     body: Option<String>,
+    cors: bool,
 }
 
 impl HttpReply {
@@ -605,11 +691,24 @@ impl HttpReply {
         Self {
             status: resp.status,
             body: Some(resp.body),
+            cors: false,
         }
     }
 
-    fn empty(status: u16) -> Self {
-        Self { status, body: None }
+    fn json_cors(resp: Response) -> Self {
+        Self {
+            status: resp.status,
+            body: Some(resp.body),
+            cors: true,
+        }
+    }
+
+    fn empty_cors(status: u16) -> Self {
+        Self {
+            status,
+            body: None,
+            cors: true,
+        }
     }
 }
 
@@ -625,15 +724,41 @@ fn listen_addr(port: Option<&str>) -> anyhow::Result<SocketAddr> {
     Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
-async fn write_empty(stream: &mut TcpStream, status: u16) -> anyhow::Result<()> {
-    let reason = match status {
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
         202 => "Accepted",
         204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
         _ => "OK",
-    };
-    let head =
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+}
+
+async fn write_empty(stream: &mut TcpStream, status: u16, cors: bool) -> anyhow::Result<()> {
+    let reason = status_reason(status);
+    let extra = if cors { MCP_CORS_HEADERS } else { "" };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn write_json_cors(stream: &mut TcpStream, status: u16, body: &str) -> anyhow::Result<()> {
+    let reason = status_reason(status);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n{MCP_CORS_HEADERS}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -644,8 +769,9 @@ async fn serve(mut stream: TcpStream, service: Arc<Service>) -> anyhow::Result<(
     };
     let reply = service.answer(req).await;
     match reply.body {
+        Some(body) if reply.cors => write_json_cors(&mut stream, reply.status, &body).await,
         Some(body) => http::write_json(&mut stream, reply.status, &body).await,
-        None => write_empty(&mut stream, reply.status).await,
+        None => write_empty(&mut stream, reply.status, reply.cors).await,
     }
 }
 

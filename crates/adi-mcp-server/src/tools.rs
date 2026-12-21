@@ -60,7 +60,20 @@ const DESTRUCTIVE_IDEMPOTENT: ToolAnnotations = ToolAnnotations {
 
 fn output_template(uri: &str) -> Value {
     json!({
+        "ui": {
+            "resourceUri": uri,
+            "visibility": ["model", "app"],
+        },
         "openai/outputTemplate": uri,
+        "openai/widgetAccessible": true,
+    })
+}
+
+fn app_accessible() -> Value {
+    json!({
+        "ui": {
+            "visibility": ["model", "app"],
+        },
         "openai/widgetAccessible": true,
     })
 }
@@ -103,6 +116,27 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
             meta: None,
         });
         tools.push(ToolDefinition {
+            name: "adi_knowledge_list_notes".into(),
+            title: "List Knowledge Notes".into(),
+            description: "List notes inside a permitted knowledge base, newest first, optionally filtered by tags.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "base": { "type": "string", "description": "Knowledge base id (e.g. `project:adi/practices`)." },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of tags every returned note must carry."
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                },
+                "required": ["base"],
+                "additionalProperties": false
+            }),
+            annotations: READ_ONLY,
+            meta: None,
+        });
+        tools.push(ToolDefinition {
             name: "adi_knowledge_search".into(),
             title: "Search Knowledge".into(),
             description: "Search ADI knowledge notes semantically (or by text match) across permitted knowledge bases.".into(),
@@ -138,8 +172,13 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: READ_ONLY,
-            meta: None,
+            meta: Some(app_accessible()),
         });
+    }
+
+    if grant.capabilities.contains(&Capability::KnowledgeRead)
+        || grant.capabilities.contains(&Capability::TasksRead)
+    {
         // OpenAI ChatGPT Connector / Deep Research conventional search & fetch tools.
         tools.push(ToolDefinition {
             name: "search".into(),
@@ -221,13 +260,14 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
         tools.push(ToolDefinition {
             name: "adi_tasks_list".into(),
             title: "List Tasks".into(),
-            description: "List ADI tasks, optionally filtered by project, status (`open`, `done`, `archived`), or tag.".into(),
+            description: "List ADI tasks, optionally filtered by project, status (`open`, `done`, `archived`), tag, or parent task id.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
                     "status": { "type": "string", "enum": ["open", "done", "archived"] },
                     "tag": { "type": "string" },
+                    "parent": { "type": "string", "description": "Optional parent task id to list subtasks of." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
                 },
                 "additionalProperties": false
@@ -248,7 +288,7 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: READ_ONLY,
-            meta: None,
+            meta: Some(app_accessible()),
         });
     }
 
@@ -276,13 +316,14 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
         tools.push(ToolDefinition {
             name: "adi_tasks_update".into(),
             title: "Update Task".into(),
-            description: "Edit mutable fields of an existing ADI task.".into(),
+            description: "Edit mutable fields or status (`open`, `done`, `archived`) of an existing ADI task.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
                     "title": { "type": "string" },
                     "details": { "type": "string" },
+                    "status": { "type": "string", "enum": ["open", "done", "archived"] },
                     "tag": { "type": "string" },
                     "assignee": { "type": "string" }
                 },
@@ -290,7 +331,7 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: DESTRUCTIVE_IDEMPOTENT,
-            meta: None,
+            meta: Some(app_accessible()),
         });
         tools.push(ToolDefinition {
             name: "adi_tasks_complete".into(),
@@ -311,7 +352,7 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: WRITE_IDEMPOTENT,
-            meta: None,
+            meta: Some(app_accessible()),
         });
     }
 
@@ -319,12 +360,12 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
         tools.push(ToolDefinition {
             name: "adi_agents_list".into(),
             title: "List Agents".into(),
-            description: "List ADI agents permitted for this connection with their names, projects, backends, tags, and active/total run counts. Optionally filter by `project` or `search`.".into(),
+            description: "List ADI agents permitted for this connection with their names, descriptions, projects, backends, tags, and active/total run counts. Optionally filter by `project` or `search`.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Optional project id filter." },
-                    "search": { "type": "string", "description": "Optional substring filter over agent name, project, or tags." },
+                    "search": { "type": "string", "description": "Optional substring filter over agent name, description, project, or tags." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200 }
                 },
                 "additionalProperties": false
@@ -335,14 +376,13 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
         tools.push(ToolDefinition {
             name: "adi_agent_runs".into(),
             title: "List Agent Runs".into(),
-            description: "List recent conversation runs for a permitted ADI agent (returns run_id, state, title, and last activity so you can inspect or continue a run).".into(),
+            description: "List recent conversation runs for a permitted ADI agent, or across all permitted agents when `agent` is omitted (returns agent, run_id, state, title, and last activity).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "agent": { "type": "string", "description": "Permitted ADI agent name." },
+                    "agent": { "type": "string", "description": "Optional permitted ADI agent name. Omit to list recent runs across all permitted agents." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
                 },
-                "required": ["agent"],
                 "additionalProperties": false
             }),
             annotations: READ_ONLY,
@@ -410,7 +450,7 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: WRITE_NON_DESTRUCTIVE,
-            meta: None,
+            meta: Some(app_accessible()),
         });
     }
 
@@ -429,7 +469,7 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: DESTRUCTIVE_IDEMPOTENT,
-            meta: None,
+            meta: Some(app_accessible()),
         });
     }
 
@@ -478,6 +518,7 @@ fn dispatch(
     match name {
         "adi_status" => handle_status(ctx, grant),
         "adi_knowledge_list_bases" => handle_knowledge_list_bases(ctx, grant),
+        "adi_knowledge_list_notes" => handle_knowledge_list_notes(ctx, grant, args),
         "adi_knowledge_search" => handle_knowledge_search(ctx, grant, args),
         "adi_knowledge_get" => handle_knowledge_get(ctx, grant, args),
         "adi_knowledge_add" => handle_knowledge_add(ctx, grant, args),
@@ -564,7 +605,10 @@ fn handle_status(ctx: &ToolContext<'_>, grant: &GrantManifest) -> Result<CallToo
         .agents
         .list()?
         .into_iter()
-        .filter(|a| grant.allowed_agents.allows(&a.name))
+        .filter(|a| {
+            grant.allowed_agents.allows(&a.name)
+                && grant.require_project(a.manifest.project.as_deref()).is_ok()
+        })
         .count();
     let open_tasks = ctx
         .tasks
@@ -631,6 +675,44 @@ fn handle_knowledge_list_bases(
         }
     }
     Ok(CallToolResult::ok(summary, json!({ "bases": bases })))
+}
+
+fn handle_knowledge_list_notes(
+    ctx: &ToolContext<'_>,
+    grant: &GrantManifest,
+    args: &Value,
+) -> Result<CallToolResult> {
+    grant.require_capability(Capability::KnowledgeRead)?;
+    let base = req_str(args, "base")?;
+    grant.require_knowledge_base(base)?;
+    let tags = opt_string_vec(args, "tags");
+    let limit = usize::try_from(opt_u64(args, "limit", 50).clamp(1, 200)).unwrap_or(50);
+    let result = ctx
+        .knowledge
+        .list_notes(base, tags.as_deref(), Some(limit))?;
+    let notes = result
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut summary = format!("Found {} note(s) in `{base}`:", notes.len());
+    for note in &notes {
+        let id = note.get("id").and_then(Value::as_str).unwrap_or("?");
+        let title = note.get("title").and_then(Value::as_str).unwrap_or(id);
+        let note_tags: Vec<&str> = note
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let _ = write!(summary, "\n- {id} — {title}");
+        if !note_tags.is_empty() {
+            let _ = write!(summary, " [{}]", note_tags.join(", "));
+        }
+    }
+    Ok(CallToolResult::ok(
+        summary,
+        json!({ "base": base, "notes": notes }),
+    ))
 }
 
 fn allowed_search_bases(
@@ -789,11 +871,22 @@ fn handle_connector_search(
     grant: &GrantManifest,
     args: &Value,
 ) -> Result<CallToolResult> {
-    grant.require_capability(Capability::KnowledgeRead)?;
+    if grant.paused {
+        return Err(Error::Forbidden("this MCP grant is paused".to_string()));
+    }
+    let can_knowledge = grant.capabilities.contains(&Capability::KnowledgeRead);
+    let can_tasks = grant.capabilities.contains(&Capability::TasksRead);
+    if !can_knowledge && !can_tasks {
+        return Err(Error::Forbidden(
+            "grant requires `knowledge:read` or `tasks:read` to use `search`".to_string(),
+        ));
+    }
     let query = req_str(args, "query")?;
+    let app_host = crate::service::app_host();
     let mut results = Vec::new();
 
-    if let Ok(bases) = allowed_search_bases(ctx, grant, None)
+    if can_knowledge
+        && let Ok(bases) = allowed_search_bases(ctx, grant, None)
         && let Ok(found) = ctx.knowledge.search(query, &bases, 8, false)
         && let Some(hits) = found.get("hits").and_then(Value::as_array)
     {
@@ -808,14 +901,12 @@ fn handle_connector_search(
                 "id": format!("knowledge:{base}:{id}"),
                 "title": title,
                 "text": snippet,
-                "url": format!("http://app.adi/knowledge?base={base}&note={id}"),
+                "url": format!("http://{app_host}/knowledge?base={base}&note={id}"),
             }));
         }
     }
 
-    if grant.capabilities.contains(&Capability::TasksRead)
-        && let Ok(views) = ctx.tasks.list(None, None, None, None)
-    {
+    if can_tasks && let Ok(views) = ctx.tasks.list(None, None, None, None) {
         let needle = query.to_lowercase();
         for view in views {
             if grant.require_project(view.task.project.as_deref()).is_err() {
@@ -832,7 +923,7 @@ fn handle_connector_search(
                     "id": format!("task:{}", view.task.id),
                     "title": format!("{}: {}", view.task.id, view.task.title),
                     "text": view.task.details.unwrap_or_default(),
-                    "url": format!("http://app.adi/tasks/{}", view.task.id),
+                    "url": format!("http://{app_host}/tasks/{}", view.task.id),
                 }));
                 if results.len() >= 15 {
                     break;
@@ -854,6 +945,7 @@ fn handle_connector_fetch(
     args: &Value,
 ) -> Result<CallToolResult> {
     let raw_id = req_str(args, "id")?;
+    let app_host = crate::service::app_host();
     if let Some(rest) = raw_id.strip_prefix("knowledge:") {
         grant.require_capability(Capability::KnowledgeRead)?;
         let (base, note_id) = rest.rsplit_once(':').ok_or_else(|| {
@@ -867,7 +959,7 @@ fn handle_connector_fetch(
             "id": raw_id,
             "title": title,
             "text": body,
-            "url": format!("http://app.adi/knowledge?base={base}&note={note_id}"),
+            "url": format!("http://{app_host}/knowledge?base={base}&note={note_id}"),
             "metadata": { "kind": "knowledge", "base": base, "note_id": note_id },
         });
         return Ok(CallToolResult::ok(
@@ -883,7 +975,7 @@ fn handle_connector_fetch(
             "id": raw_id,
             "title": format!("{}: {}", view.task.id, view.task.title),
             "text": view.task.details.clone().unwrap_or_default(),
-            "url": format!("http://app.adi/tasks/{}", view.task.id),
+            "url": format!("http://{app_host}/tasks/{}", view.task.id),
             "metadata": task_json(&view),
         });
         return Ok(CallToolResult::ok(
@@ -933,9 +1025,14 @@ fn handle_tasks_list(
 ) -> Result<CallToolResult> {
     grant.require_capability(Capability::TasksRead)?;
     let project = opt_str(args, "project");
-    grant.require_project(project)?;
+    if let Some(p) = project {
+        grant.require_project(Some(p))?;
+    } else if matches!(grant.allowed_projects, crate::grant::ScopeList::None) {
+        grant.require_project(None)?;
+    }
     let status = opt_str(args, "status").map(parse_status).transpose()?;
     let tag = opt_str(args, "tag");
+    let parent = opt_str(args, "parent");
     let limit = usize::try_from(opt_u64(args, "limit", 50).clamp(1, 200)).unwrap_or(50);
 
     let mut views = ctx.tasks.list(
@@ -948,6 +1045,7 @@ fn handle_tasks_list(
     let matched: Vec<&TaskView> = views
         .iter()
         .filter(|v| grant.require_project(v.task.project.as_deref()).is_ok())
+        .filter(|v| parent.is_none_or(|p| v.task.parent.as_deref() == Some(p)))
         .take(limit)
         .collect();
     let filtered: Vec<Value> = matched.iter().map(|v| task_json(v)).collect();
@@ -1043,13 +1141,23 @@ fn handle_tasks_create(
     grant.require_capability(Capability::TasksWrite)?;
     let title = req_str(args, "title")?;
     let project = opt_str(args, "project");
-    grant.require_project(project)?;
+    let parent = opt_str(args, "parent");
+    let effective_project = if let Some(parent_id) = parent {
+        let parent_view = ctx.tasks.get(parent_id)?;
+        grant.require_project(parent_view.task.project.as_deref())?;
+        project
+            .map(ToString::to_string)
+            .or_else(|| parent_view.task.project.clone())
+    } else {
+        project.map(ToString::to_string)
+    };
+    grant.require_project(effective_project.as_deref())?;
     let created = ctx.tasks.create_full(NewTask {
         title: title.to_string(),
         details: opt_str(args, "details").map(ToString::to_string),
-        project: project.map(ToString::to_string),
+        project: effective_project,
         tag: opt_str(args, "tag").map(ToString::to_string),
-        parent: opt_str(args, "parent").map(ToString::to_string),
+        parent: parent.map(ToString::to_string),
         assignee: opt_str(args, "assignee").map(ToString::to_string),
         ..NewTask::default()
     })?;
@@ -1069,17 +1177,31 @@ fn handle_tasks_update(
     let id = req_str(args, "id")?;
     let existing = ctx.tasks.get(id)?;
     grant.require_project(existing.task.project.as_deref())?;
-    let updated = ctx.tasks.update(
-        id,
-        TaskPatch {
-            title: opt_str(args, "title").map(ToString::to_string),
-            details: opt_str(args, "details").map(ToString::to_string),
-            tag: opt_str(args, "tag").map(ToString::to_string),
-            assignee: opt_str(args, "assignee").map(ToString::to_string),
-            cwd: None,
-            parent: None,
-        },
-    )?;
+    let patch = TaskPatch {
+        title: opt_str(args, "title").map(ToString::to_string),
+        details: opt_str(args, "details").map(ToString::to_string),
+        tag: opt_str(args, "tag").map(ToString::to_string),
+        assignee: opt_str(args, "assignee").map(ToString::to_string),
+        cwd: None,
+        parent: None,
+    };
+    let status = opt_str(args, "status").map(parse_status).transpose()?;
+    let mut updated = if patch.title.is_some()
+        || patch.details.is_some()
+        || patch.tag.is_some()
+        || patch.assignee.is_some()
+    {
+        ctx.tasks.update(id, patch)?
+    } else {
+        existing
+    };
+    if let Some(next_status) = status {
+        updated = match next_status {
+            TaskStatus::Open => ctx.tasks.reopen(id)?,
+            TaskStatus::Done => ctx.tasks.complete(id, None)?,
+            TaskStatus::Archived => ctx.tasks.archive(id, false)?,
+        };
+    }
     let summary = format!("Updated task {}: {}", updated.task.id, updated.task.title);
     Ok(CallToolResult::ok(
         summary,
@@ -1120,8 +1242,29 @@ fn format_ask_text(ask: &Ask) -> String {
     out
 }
 
+fn extract_agent_description(args: &adi_agents::RawAgentArguments) -> Option<String> {
+    for key in ["description", "system_prompt", "append_system_prompt"] {
+        if let Some(raw) = args.get(key).and_then(Value::as_str) {
+            let first = raw
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("");
+            if !first.is_empty() {
+                let mut truncated: String = first.chars().take(180).collect();
+                if first.chars().count() > 180 {
+                    truncated.push('…');
+                }
+                return Some(truncated);
+            }
+        }
+    }
+    None
+}
+
 struct AgentRow {
     name: String,
+    description: Option<String>,
     project: Option<String>,
     backend: Option<String>,
     tags: Vec<String>,
@@ -1137,6 +1280,11 @@ fn handle_agents_list(
 ) -> Result<CallToolResult> {
     grant.require_capability(Capability::AgentsRead)?;
     let project_filter = opt_str(args, "project");
+    if let Some(p) = project_filter {
+        grant.require_project(Some(p))?;
+    } else if matches!(grant.allowed_projects, crate::grant::ScopeList::None) {
+        grant.require_project(None)?;
+    }
     let search_filter = opt_str(args, "search").map(str::to_lowercase);
     let limit = usize::try_from(opt_u64(args, "limit", 200).clamp(1, 500)).unwrap_or(200);
 
@@ -1144,11 +1292,21 @@ fn handle_agents_list(
         .agents
         .list()?
         .into_iter()
-        .filter(|a| grant.allowed_agents.allows(&a.name))
-        .filter(|a| project_filter.is_none_or(|p| a.manifest.project.as_deref() == Some(p)))
         .filter(|a| {
+            grant.allowed_agents.allows(&a.name)
+                && grant.require_project(a.manifest.project.as_deref()).is_ok()
+        })
+        .filter(|a| project_filter.is_none_or(|p| a.manifest.project.as_deref() == Some(p)))
+        .map(|a| {
+            let description = extract_agent_description(&a.manifest.arguments);
+            (a, description)
+        })
+        .filter(|(a, description)| {
             search_filter.as_deref().is_none_or(|q| {
                 a.name.to_lowercase().contains(q)
+                    || description
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(q))
                     || a.manifest
                         .project
                         .as_deref()
@@ -1156,7 +1314,7 @@ fn handle_agents_list(
                     || a.manifest.tags.iter().any(|t| t.to_lowercase().contains(q))
             })
         })
-        .map(|a| {
+        .map(|(a, description)| {
             let runs = ctx.agents.runs(&a);
             let active = runs
                 .iter()
@@ -1165,6 +1323,7 @@ fn handle_agents_list(
             let backend = a.manifest.backend.as_ref().map(ToString::to_string);
             AgentRow {
                 name: a.name,
+                description,
                 project: a.manifest.project,
                 backend,
                 tags: a.manifest.tags,
@@ -1204,8 +1363,12 @@ fn handle_agents_list(
             details.push(format!("tags={}", row.tags.join(",")));
         }
         let _ = write!(summary, " ({})", details.join(", "));
+        if let Some(desc) = &row.description {
+            let _ = write!(summary, " — {desc}");
+        }
         agents.push(json!({
             "name": row.name,
+            "description": row.description,
             "project": row.project,
             "backend": row.backend,
             "tags": row.tags,
@@ -1233,25 +1396,80 @@ fn handle_agent_runs(
     args: &Value,
 ) -> Result<CallToolResult> {
     grant.require_capability(Capability::AgentsRead)?;
-    let agent_name = req_str(args, "agent")?;
-    grant.require_agent(agent_name)?;
     let limit = usize::try_from(opt_u64(args, "limit", 20).clamp(1, 100)).unwrap_or(20);
 
-    let agent = ctx
-        .agents
-        .get(agent_name)?
-        .ok_or_else(|| Error::NotFound(format!("agent `{agent_name}` not found")))?;
-    let mut runs = ctx.agents.runs(&agent);
-    runs.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
-    let total = runs.len();
-    runs.truncate(limit);
+    if let Some(agent_name) = opt_str(args, "agent") {
+        grant.require_agent(agent_name)?;
+        let agent = ctx
+            .agents
+            .get(agent_name)?
+            .ok_or_else(|| Error::NotFound(format!("agent `{agent_name}` not found")))?;
+        grant.require_project(agent.manifest.project.as_deref())?;
+        let mut runs = ctx.agents.runs(&agent);
+        runs.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+        let total = runs.len();
+        runs.truncate(limit);
+
+        let mut summary = format!(
+            "Agent `{agent_name}` has {total} run(s) (showing {}):",
+            runs.len()
+        );
+        let mut out = Vec::with_capacity(runs.len());
+        for r in runs {
+            let state = format!("{:?}", r.state).to_lowercase();
+            let label = r
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(r.message.as_str());
+            let short_label: String = label.trim().chars().take(100).collect();
+            let _ = write!(
+                summary,
+                "\n- {} [{}] {}",
+                r.run_id,
+                state,
+                short_label.replace('\n', " ")
+            );
+            out.push(json!({
+                "agent": agent_name,
+                "run_id": r.run_id,
+                "state": state,
+                "title": r.title,
+                "message": r.message,
+                "started_at": r.started_at,
+                "last_activity": r.last_activity,
+            }));
+        }
+        return Ok(CallToolResult::ok(
+            summary,
+            json!({ "agent": agent_name, "total": total, "runs": out }),
+        ));
+    }
+
+    // No `agent` filter provided: aggregate recent runs across all permitted agents.
+    let mut all_runs = Vec::new();
+    for agent in ctx.agents.list()? {
+        if !grant.allowed_agents.allows(&agent.name)
+            || grant
+                .require_project(agent.manifest.project.as_deref())
+                .is_err()
+        {
+            continue;
+        }
+        for r in ctx.agents.runs(&agent) {
+            all_runs.push((agent.name.clone(), r));
+        }
+    }
+    all_runs.sort_by(|a, b| b.1.last_activity.cmp(&a.1.last_activity));
+    let total = all_runs.len();
+    all_runs.truncate(limit);
 
     let mut summary = format!(
-        "Agent `{agent_name}` has {total} run(s) (showing {}):",
-        runs.len()
+        "Found {total} run(s) across permitted agents (showing {}):",
+        all_runs.len()
     );
-    let mut out = Vec::with_capacity(runs.len());
-    for r in runs {
+    let mut out = Vec::with_capacity(all_runs.len());
+    for (agent_name, r) in all_runs {
         let state = format!("{:?}", r.state).to_lowercase();
         let label = r
             .title
@@ -1261,12 +1479,13 @@ fn handle_agent_runs(
         let short_label: String = label.trim().chars().take(100).collect();
         let _ = write!(
             summary,
-            "\n- {} [{}] {}",
+            "\n- [{agent_name}] {} [{}] {}",
             r.run_id,
             state,
             short_label.replace('\n', " ")
         );
         out.push(json!({
+            "agent": agent_name,
             "run_id": r.run_id,
             "state": state,
             "title": r.title,
@@ -1277,7 +1496,7 @@ fn handle_agent_runs(
     }
     Ok(CallToolResult::ok(
         summary,
-        json!({ "agent": agent_name, "total": total, "runs": out }),
+        json!({ "total": total, "runs": out }),
     ))
 }
 
@@ -1298,6 +1517,7 @@ fn handle_agent_status(
         .agents
         .get(agent_name)?
         .ok_or_else(|| Error::NotFound(format!("agent `{agent_name}` not found")))?;
+    grant.require_project(agent.manifest.project.as_deref())?;
 
     if wait_secs > 0 {
         // Optional short long-poll until a non-running state or pending question appears.
@@ -1389,6 +1609,11 @@ fn handle_agent_send(
     let agent_name = req_str(args, "agent")?;
     let message = req_str(args, "message")?;
     grant.require_agent(agent_name)?;
+    let agent = ctx
+        .agents
+        .get(agent_name)?
+        .ok_or_else(|| Error::NotFound(format!("agent `{agent_name}` not found")))?;
+    grant.require_project(agent.manifest.project.as_deref())?;
 
     let wait_secs = opt_u64(args, "wait_seconds", DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS);
     let from = Marker::From {
@@ -1492,6 +1717,11 @@ fn handle_agent_answer(
     let agent_name = req_str(args, "agent")?;
     let run_id = req_str(args, "run_id")?;
     grant.require_agent(agent_name)?;
+    let agent = ctx
+        .agents
+        .get(agent_name)?
+        .ok_or_else(|| Error::NotFound(format!("agent `{agent_name}` not found")))?;
+    grant.require_project(agent.manifest.project.as_deref())?;
     let ask_id = opt_str(args, "ask_id");
     let replies = opt_string_vec(args, "replies").unwrap_or_default();
     if replies.is_empty() {
@@ -1519,6 +1749,11 @@ fn handle_agent_stop(
     let agent_name = req_str(args, "agent")?;
     let run_id = req_str(args, "run_id")?;
     grant.require_agent(agent_name)?;
+    let agent = ctx
+        .agents
+        .get(agent_name)?
+        .ok_or_else(|| Error::NotFound(format!("agent `{agent_name}` not found")))?;
+    grant.require_project(agent.manifest.project.as_deref())?;
     let stopped = ctx.agents.stop_run(agent_name, run_id)?;
     Ok(CallToolResult::ok(
         if stopped {

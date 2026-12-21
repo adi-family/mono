@@ -206,14 +206,15 @@ export function AgentEditor({
   const toolItems = useMemo<ComplexSelectItem[]>(() => {
     const known: ComplexSelectItem[] = activeTools.map((tool) => {
       const label = tool.bin_name || tool.name;
+      const baseBadge = tool.system
+        ? "system"
+        : tool.project
+          ? projectLabel(tool.project, projects)
+          : undefined;
       return {
         id: tool.id,
         label,
-        badge: tool.system
-          ? "system"
-          : tool.project
-            ? projectLabel(tool.project, projects)
-            : undefined,
+        badge: tool.has_ui ? (baseBadge ? `${baseBadge} · UI` : "UI") : baseBadge,
         group: tool.system ? "System" : "Custom",
         description: tool.description ?? undefined,
         keywords: [
@@ -221,6 +222,7 @@ export function AgentEditor({
           tool.bin_name,
           tool.id,
           ...(tool.system ? ["system"] : ["custom"]),
+          ...(tool.has_ui ? ["ui", "snippet"] : []),
           ...(tool.description ? [tool.description] : []),
         ],
       };
@@ -435,12 +437,15 @@ export function AgentEditor({
       <ToolsMcpSection
         source={source}
         savedAgentName={savedAgentName}
+        savedAgentMcp={agent?.mcp}
         draft={draft}
+        activeTools={activeTools}
         activeToolsCount={activeTools.length}
         toolItems={toolItems}
         toolsSchemaField={toolsSchemaField}
         mcpServers={mcpServers}
         onRefetchMcp={() => mcpQuery.refetch()}
+        onRefetchTools={() => toolsQuery.refetch()}
         onUpdate={update}
         onSetArg={setArg}
       />

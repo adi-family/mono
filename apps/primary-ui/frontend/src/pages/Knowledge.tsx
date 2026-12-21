@@ -40,9 +40,17 @@ import { useKnowledgeSource } from "../lib/knowledge-source";
 const NOTES_PAGE_SIZE = 200;
 
 export function Knowledge() {
-  const [source] = useKnowledgeSource();
+  const [source, setSource] = useKnowledgeSource();
+  const [searchParams] = useSearchParams();
+  const urlNode = searchParams.get("node")?.trim() || undefined;
+  useEffect(() => {
+    if (urlNode && urlNode !== source) {
+      setSource(urlNode);
+    }
+  }, [urlNode, source, setSource]);
+  const effectiveSource = urlNode ?? source;
   // Another machine has its own knowledge bases: reset local selection when switching machines.
-  return <KnowledgeWorkspace key={source ?? ""} source={source} />;
+  return <KnowledgeWorkspace key={effectiveSource ?? ""} source={effectiveSource} />;
 }
 
 function KnowledgeWorkspace({ source }: { source?: string }) {
@@ -73,21 +81,48 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         : "bases",
   );
 
-  const [similarityScope, setSimilarityScope] = useLocalStorageState<SimilarityScope>(
+  const [storedSimilarityScope, setStoredSimilarityScope] = useLocalStorageState<SimilarityScope>(
     SIMILARITY_SCOPE_KEY,
     "all",
     similarityScopeCodec,
   );
+  const [similarityScopeState, setSimilarityScopeState] = useState<SimilarityScope>(() =>
+    initialViewParam === "similarity" && initialBase ? "base" : storedSimilarityScope,
+  );
+  const setSimilarityScope = useCallback(
+    (next: SimilarityScope) => {
+      setSimilarityScopeState(next);
+      setStoredSimilarityScope(next);
+    },
+    [setStoredSimilarityScope],
+  );
+  const similarityScope = similarityScopeState;
+
   const [similarityThreshold, setSimilarityThreshold] = useLocalStorageState<number>(
     SIMILARITY_THRESHOLD_KEY,
     DEFAULT_SIMILARITY_THRESHOLD,
     similarityThresholdCodec,
   );
-  const [similarityTab, setSimilarityTab] = useLocalStorageState<SimilarityTab>(
+
+  const [storedSimilarityTab, setStoredSimilarityTab] = useLocalStorageState<SimilarityTab>(
     SIMILARITY_TAB_KEY,
-    initialTabParam === "map" ? "map" : "pairs",
+    "pairs",
     similarityTabCodec,
   );
+  const [similarityTabState, setSimilarityTabState] = useState<SimilarityTab>(() =>
+    initialTabParam === "map" || initialTabParam === "pairs"
+      ? initialTabParam
+      : storedSimilarityTab,
+  );
+  const setSimilarityTab = useCallback(
+    (next: SimilarityTab) => {
+      setSimilarityTabState(next);
+      setStoredSimilarityTab(next);
+    },
+    [setStoredSimilarityTab],
+  );
+  const similarityTab = similarityTabState;
+
   const [similarityColorBy, setSimilarityColorBy] = useLocalStorageState<SimilarityMapColorBy>(
     SIMILARITY_COLOR_BY_KEY,
     "cluster",
@@ -146,8 +181,56 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [data.isHome, data.isGlobalSearch]);
 
-  // Keep URL search params synchronized without polluting browser history on every keystroke.
+  // Bidirectional URL sync: react to external searchParams changes (same-page cross-links,
+  // browser Back/Forward) without overwriting them with stale state, and sync local changes back.
+  const urlSearchStr = searchParams.toString();
+  const lastSyncedUrlRef = useRef<string>(urlSearchStr);
+
   useEffect(() => {
+    if (lastSyncedUrlRef.current !== urlSearchStr) {
+      lastSyncedUrlRef.current = urlSearchStr;
+      const urlBase = searchParams.get("base");
+      const urlNote = searchParams.get("note");
+      const urlQuery = searchParams.get("q") ?? "";
+      const urlView = searchParams.get("view");
+      const urlTab = searchParams.get("tab");
+
+      if (urlQuery) {
+        setGlobalQuery(urlQuery);
+        setMobilePane("notes");
+      } else if (urlView === "similarity") {
+        setGlobalQuery("");
+        setBaseQuery("");
+        setView("similarity");
+        if (urlTab === "map" || urlTab === "pairs") {
+          setSimilarityTab(urlTab);
+        }
+        if (urlBase) {
+          setSelectedBaseId(urlBase);
+          setSimilarityScope("base");
+        } else {
+          setSimilarityScope("all");
+        }
+        setMobilePane("notes");
+      } else if (urlBase) {
+        setGlobalQuery("");
+        setBaseQuery("");
+        setView("base");
+        setSelectedBaseId(urlBase);
+        setSelectedNoteKey(urlNote ? `${urlBase}\0${urlNote}` : null);
+        setNotesLimit(NOTES_PAGE_SIZE);
+        setMobilePane(urlNote ? "note" : "notes");
+      } else {
+        setGlobalQuery("");
+        setBaseQuery("");
+        setView("home");
+        setSelectedBaseId(null);
+        setSelectedNoteKey(null);
+        setMobilePane("bases");
+      }
+      return;
+    }
+
     const next = new URLSearchParams();
     if (data.trimmedGlobal) {
       next.set("q", data.trimmedGlobal);
@@ -166,20 +249,23 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         }
       }
     }
-    const currentStr = searchParams.toString();
     const nextStr = next.toString();
-    if (currentStr !== nextStr) {
+    if (urlSearchStr !== nextStr) {
+      lastSyncedUrlRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
   }, [
+    urlSearchStr,
+    searchParams,
     view,
     similarityTab,
     similarityScope,
     selectedBaseId,
     selectedNoteKey,
     data.trimmedGlobal,
-    searchParams,
     setSearchParams,
+    setSimilarityTab,
+    setSimilarityScope,
   ]);
 
   const goHome = useCallback(() => {
@@ -317,6 +403,9 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
       ) : data.isSimilarity ? (
         <KnowledgeSimilarityView
           source={source}
+          mobileVisible={mobilePane !== "bases"}
+          notice={notice}
+          onDismissNotice={() => setNotice(null)}
           bases={data.bases}
           baseById={data.baseById}
           activeBase={data.activeBase}

@@ -22,8 +22,9 @@ mod ws;
 
 pub use bridge::{
     AuthorizeSessionInfo, BridgeClient, GrantNodeInfo, InviteResponse, JoinResponse, LiveBridge,
-    PairResponse, approve_session_with_router, fetch_authorize_session, invite_node_on_router,
-    join_grant_on_router, list_grant_nodes_on_router, pair_with_router, revoke_on_router,
+    PairResponse, approve_session_with_router, detach_grant_node_on_router,
+    fetch_authorize_session, invite_node_on_router, join_grant_on_router,
+    list_grant_nodes_on_router, pair_with_router, revoke_on_router,
 };
 
 pub use error::{Error, Result};
@@ -53,6 +54,23 @@ mod tests {
                 json!({ "id": "project:adi/practices", "notes": 2 }),
                 json!({ "id": "agent:adi-agent/memory", "notes": 5 }),
             ])
+        }
+
+        fn list_notes(
+            &self,
+            base: &str,
+            _tags: Option<&[String]>,
+            _limit: Option<usize>,
+        ) -> Result<Value> {
+            Ok(json!({
+                "base": base,
+                "notes": [{
+                    "id": "n1",
+                    "base": base,
+                    "title": "MCP Architecture",
+                    "tags": ["mcp", "architecture"]
+                }]
+            }))
         }
 
         fn search(
@@ -283,9 +301,53 @@ mod tests {
     }
 
     #[test]
-    fn skybridge_widget_resources_list_and_read() {
+    fn mcp_app_resources_list_read_and_capabilities() {
         let (_dir, srv) = server();
         let grant = GrantManifest::local_dev();
+
+        let init = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {
+                        "extensions": {
+                            "io.modelcontextprotocol/ui": {
+                                "mimeTypes": ["text/html;profile=mcp-app"]
+                            }
+                        }
+                    }
+                }
+            }),
+            &grant,
+        );
+        let init_body = init.body.expect("init body");
+        assert_eq!(
+            init_body["result"]["capabilities"]["extensions"][widgets::MCP_APP_EXTENSION]["mimeTypes"]
+                [0],
+            widgets::MCP_APP_MIME
+        );
+
+        let tools_res = srv.handle_json(
+            &json!({ "jsonrpc": "2.0", "id": 18, "method": "tools/list" }),
+            &grant,
+        );
+        let tools_arr = tools_res.body.expect("tools body")["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .clone();
+        let tasks_tool = tools_arr
+            .iter()
+            .find(|t| t["name"] == "adi_tasks_list")
+            .expect("adi_tasks_list");
+        assert_eq!(tasks_tool["_meta"]["ui"]["resourceUri"], widgets::URI_TASKS);
+        assert_eq!(
+            tasks_tool["_meta"]["openai/outputTemplate"],
+            widgets::URI_TASKS
+        );
+
         let list = srv.handle_json(
             &json!({ "jsonrpc": "2.0", "id": 20, "method": "resources/list" }),
             &grant,
@@ -295,6 +357,11 @@ mod tests {
             .expect("resources")
             .clone();
         assert_eq!(resources.len(), 3);
+        for res in &resources {
+            assert_eq!(res["mimeType"], widgets::MCP_APP_MIME);
+            assert_eq!(res["_meta"]["ui"]["prefersBorder"], true);
+            assert!(res["_meta"]["ui"]["csp"]["connectDomains"].is_array());
+        }
 
         let read = srv.handle_json(
             &json!({
@@ -309,13 +376,11 @@ mod tests {
             .as_array()
             .expect("contents")
             .clone();
-        assert_eq!(contents[0]["mimeType"], widgets::SKYBRIDGE_MIME);
-        assert!(
-            contents[0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("window.openai")
-        );
+        assert_eq!(contents[0]["mimeType"], widgets::MCP_APP_MIME);
+        let html = contents[0]["text"].as_str().unwrap();
+        assert!(html.contains("ui/initialize"));
+        assert!(html.contains("ui/notifications/tool-result"));
+        assert!(html.contains("window.openai"));
     }
 
     #[test]
@@ -421,5 +486,263 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(search_text.contains("MCP Architecture"), "{search_text}");
+    }
+
+    #[test]
+    fn negotiates_skybridge_mime_for_legacy_clients_and_mcp_app_for_ui_clients() {
+        let (_dir, srv) = server();
+        let legacy_grant = GrantManifest {
+            client: "chatgpt-legacy".into(),
+            ..GrantManifest::local_dev()
+        };
+        let init_legacy = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {}
+                }
+            }),
+            &legacy_grant,
+        );
+        assert!(init_legacy.body.expect("init")["result"]["capabilities"]["extensions"].is_null());
+
+        let list_legacy = srv.handle_json(
+            &json!({ "jsonrpc": "2.0", "id": 41, "method": "resources/list" }),
+            &legacy_grant,
+        );
+        assert_eq!(
+            list_legacy.body.expect("list")["result"]["resources"][0]["mimeType"],
+            widgets::SKYBRIDGE_MIME
+        );
+
+        let read_legacy = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "resources/read",
+                "params": { "uri": widgets::URI_TASKS }
+            }),
+            &legacy_grant,
+        );
+        assert_eq!(
+            read_legacy.body.expect("read")["result"]["contents"][0]["mimeType"],
+            widgets::SKYBRIDGE_MIME
+        );
+    }
+
+    #[test]
+    fn project_scoping_new_tools_and_tasks_only_search_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::with_root(dir.path());
+        let agents = adi_agents::Agents::with_config(cfg.clone());
+        let mut args_a = adi_agents::RawAgentArguments::new();
+        args_a.insert(
+            "system_prompt".into(),
+            json!("Helps maintain the ADI project.\nSecond line."),
+        );
+        agents
+            .save(
+                "adi-bot",
+                adi_agents::StoredAgentManifest {
+                    project: Some("adi".into()),
+                    arguments: args_a,
+                    ..Default::default()
+                },
+            )
+            .expect("save adi-bot");
+        agents
+            .save(
+                "secret-bot",
+                adi_agents::StoredAgentManifest {
+                    project: Some("other".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("save secret-bot");
+
+        let srv = McpServer::with_config(cfg, Arc::new(StubKnowledge));
+        let scoped = GrantManifest {
+            label: "Scoped".into(),
+            client: "chatgpt".into(),
+            capabilities: Capability::all(),
+            allowed_agents: ScopeList::All,
+            allowed_knowledge_bases: ScopeList::Allow {
+                ids: vec!["project:adi/practices".into()],
+            },
+            allowed_projects: ScopeList::Allow {
+                ids: vec!["adi".into()],
+            },
+            ..GrantManifest::default()
+        };
+
+        // Unscoped project rejected under Allow { ["adi"] }
+        assert!(scoped.require_project(None).is_err());
+        assert!(scoped.require_project(Some("other")).is_err());
+        assert!(scoped.require_project(Some("adi")).is_ok());
+
+        // adi_agents_list filters by allowed_projects and includes description
+        let agents_res = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": { "name": "adi_agents_list", "arguments": {} }
+            }),
+            &scoped,
+        );
+        let agents_arr = agents_res.body.expect("body")["result"]["structuredContent"]["agents"]
+            .as_array()
+            .expect("agents")
+            .clone();
+        assert_eq!(agents_arr.len(), 1);
+        assert_eq!(agents_arr[0]["name"], "adi-bot");
+        assert_eq!(
+            agents_arr[0]["description"],
+            "Helps maintain the ADI project."
+        );
+
+        // adi_knowledge_list_notes works
+        let notes_res = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_knowledge_list_notes",
+                    "arguments": { "base": "project:adi/practices" }
+                }
+            }),
+            &scoped,
+        );
+        assert_eq!(
+            notes_res.body.expect("body")["result"]["structuredContent"]["notes"][0]["title"],
+            "MCP Architecture"
+        );
+
+        // adi_agent_runs without agent works across permitted agents
+        let runs_res = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "tools/call",
+                "params": { "name": "adi_agent_runs", "arguments": {} }
+            }),
+            &scoped,
+        );
+        assert_ne!(runs_res.body.expect("body")["result"]["isError"], true);
+
+        // Parent task + subtask filter + status update via adi_tasks_update
+        let parent = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 53,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_create",
+                    "arguments": { "title": "Parent task", "project": "adi" }
+                }
+            }),
+            &scoped,
+        );
+        let parent_id = parent.body.expect("body")["result"]["structuredContent"]["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let child = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 54,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_create",
+                    "arguments": { "title": "Subtask alpha", "parent": parent_id }
+                }
+            }),
+            &scoped,
+        );
+        let child_id = child.body.expect("body")["result"]["structuredContent"]["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let sub_list = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_list",
+                    "arguments": { "parent": parent_id }
+                }
+            }),
+            &scoped,
+        );
+        let sub_arr = sub_list.body.expect("body")["result"]["structuredContent"]["tasks"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(sub_arr.len(), 1);
+        assert_eq!(sub_arr[0]["id"], child_id);
+
+        // Update status to done then back to open via adi_tasks_update
+        let mark_done = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 56,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_update",
+                    "arguments": { "id": child_id, "status": "done" }
+                }
+            }),
+            &scoped,
+        );
+        assert_eq!(
+            mark_done.body.expect("body")["result"]["structuredContent"]["task"]["status"],
+            "done"
+        );
+        let reopen = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 57,
+                "method": "tools/call",
+                "params": {
+                    "name": "adi_tasks_update",
+                    "arguments": { "id": child_id, "status": "open" }
+                }
+            }),
+            &scoped,
+        );
+        assert_eq!(
+            reopen.body.expect("body")["result"]["structuredContent"]["task"]["status"],
+            "open"
+        );
+
+        // TasksRead-only grant can call `search` (tasks only)
+        let tasks_only = GrantManifest {
+            capabilities: [Capability::TasksRead].into_iter().collect(),
+            allowed_projects: ScopeList::Allow {
+                ids: vec!["adi".into()],
+            },
+            ..GrantManifest::default()
+        };
+        let search_tasks = srv.handle_json(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 58,
+                "method": "tools/call",
+                "params": { "name": "search", "arguments": { "query": "Subtask alpha" } }
+            }),
+            &tasks_only,
+        );
+        let results = search_tasks.body.expect("body")["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(results.len(), 1);
+        assert!(results[0]["id"].as_str().unwrap().starts_with("task:"));
     }
 }

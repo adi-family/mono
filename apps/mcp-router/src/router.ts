@@ -26,10 +26,15 @@ const JOIN_CODE_TTL_SECS = 15 * 60;
 const AUTH_CODE_TTL_SECS = 5 * 60;
 const ACCESS_TOKEN_TTL_SECS = 60 * 60;
 const REFRESH_TOKEN_TTL_SECS = 60 * 24 * 60 * 60;
+const NODE_TOKEN_TTL_SECS = 365 * 24 * 60 * 60;
 
-const SUPPORTED_SCOPES = [
-  "adi:all",
-  "adi:read",
+const READ_ONLY_CAP_SCOPES = [
+  "status:read",
+  "knowledge:read",
+  "tasks:read",
+  "agents:read",
+] as const;
+const ALL_CAP_SCOPES = [
   "status:read",
   "knowledge:read",
   "knowledge:write",
@@ -38,8 +43,9 @@ const SUPPORTED_SCOPES = [
   "agents:read",
   "agents:chat",
   "agents:stop",
-  "offline_access",
-];
+] as const;
+
+const SUPPORTED_SCOPES = ["adi:all", "adi:read", ...ALL_CAP_SCOPES, "offline_access"];
 
 export async function handleRequest(
   request: Request,
@@ -146,10 +152,13 @@ export async function handleRequest(
     return await handleNodeJoin(request, env, now);
   }
   if (request.method === "GET" && path === "/grant/nodes") {
-    return await handleGrantNodes(request, env);
+    return await handleGrantNodes(request, env, now);
+  }
+  if (request.method === "POST" && path === "/grant/nodes/detach") {
+    return await handleGrantNodeDetach(request, env, now);
   }
   if (request.method === "GET" && path === "/node/connect") {
-    return await handleNodeConnect(request, env);
+    return await handleNodeConnect(request, env, now);
   }
 
   // Streamable HTTP MCP endpoint.
@@ -394,6 +403,7 @@ async function handleAuthorizeGet(request: Request, env: Env, now: number): Prom
   const html = renderConsentPage(client.clientName, data, {
     sessionId,
     demoEnabled: hasDemoReviewConfig(env),
+    localAppUrl: env.LOCAL_APP_URL,
   });
   return new Response(html, {
     status: 200,
@@ -411,7 +421,7 @@ async function handleSessionInfo(sessionId: string, env: Env, now: number): Prom
     return Response.json({ error: "missing session id" }, { status: 400 });
   }
   const row = await env.MCP_STATE.prepare(
-    `SELECT id, client_name, redirect_uri, scope, approved_node_id, expires_at, consumed_at
+    `SELECT id, client_name, redirect_uri, state, scope, approved_node_id, expires_at, consumed_at
      FROM authorize_sessions WHERE id = ?`,
   )
     .bind(cleanId)
@@ -419,6 +429,7 @@ async function handleSessionInfo(sessionId: string, env: Env, now: number): Prom
       id: string;
       client_name: string;
       redirect_uri: string;
+      state: string;
       scope: string;
       approved_node_id: string | null;
       expires_at: number;
@@ -441,6 +452,8 @@ async function handleSessionInfo(sessionId: string, env: Env, now: number): Prom
       session_id: row.id,
       client_name: row.client_name,
       redirect_host: redirectHost,
+      redirect_uri: row.redirect_uri,
+      state: row.state,
       scope: row.scope,
       expires_in: Math.max(0, row.expires_at - now),
       approved: row.approved_node_id !== null,
@@ -449,24 +462,60 @@ async function handleSessionInfo(sessionId: string, env: Env, now: number): Prom
   );
 }
 
+function expandCapabilityScopes(raw: string | null | undefined): {
+  caps: Set<string>;
+  offlineAccess: boolean;
+} {
+  const caps = new Set<string>();
+  let offlineAccess = false;
+  for (const tok of (raw ?? "").split(/[\s,]+/)) {
+    const clean = tok.trim();
+    if (!clean) continue;
+    if (clean === "offline_access") {
+      offlineAccess = true;
+    } else if (clean === "adi:all" || clean === "mcp:all") {
+      for (const c of ALL_CAP_SCOPES) caps.add(c);
+    } else if (clean === "adi:read" || clean === "mcp:read") {
+      for (const c of READ_ONLY_CAP_SCOPES) caps.add(c);
+    } else if ((ALL_CAP_SCOPES as readonly string[]).includes(clean)) {
+      caps.add(clean);
+    }
+  }
+  return { caps, offlineAccess };
+}
+
+/**
+ * Compute the **intersection** of what the user's node approved (`nodeScopes`) and what the OAuth
+ * client requested (`requestedScopes`), so read-only approvals can never be widened back to
+ * `adi:all`. If the client sent no ADI capability scopes (e.g. only `offline_access` or unknown
+ * vendor scopes), the user's approved node scopes apply.
+ */
 function mergeGrantedScopes(
   nodeScopes: string | null | undefined,
   requestedScopes: string | null | undefined,
 ): string {
+  const node = expandCapabilityScopes(nodeScopes);
+  const req = expandCapabilityScopes(requestedScopes);
+
+  const effectiveCaps =
+    req.caps.size === 0
+      ? [...ALL_CAP_SCOPES].filter((c) => node.caps.has(c))
+      : [...ALL_CAP_SCOPES].filter((c) => node.caps.has(c) && req.caps.has(c));
+
   const out: string[] = [];
-  const seen = new Set<string>();
-  const add = (raw: string | null | undefined, filterSupported: boolean) => {
-    for (const tok of (raw ?? "").split(/\s+/)) {
-      const clean = tok.trim();
-      if (!clean || seen.has(clean)) continue;
-      if (filterSupported && !SUPPORTED_SCOPES.includes(clean)) continue;
-      seen.add(clean);
-      out.push(clean);
-    }
-  };
-  add(nodeScopes, false);
-  add(requestedScopes, true);
-  return out.join(" ") || "adi:all";
+  if (effectiveCaps.length === ALL_CAP_SCOPES.length) {
+    out.push("adi:all");
+  } else if (effectiveCaps.length > 0) {
+    out.push(...effectiveCaps);
+  } else {
+    // Non-empty sentinel so downstream `with_scope_intersection` parses to an empty capability set
+    // rather than treating an empty string as "unconstrained".
+    out.push("none");
+  }
+  if (req.offlineAccess || node.offlineAccess) {
+    out.push("offline_access");
+  }
+  return out.join(" ");
 }
 
 async function handleAuthorizeComplete(request: Request, env: Env, now: number): Promise<Response> {
@@ -608,13 +657,19 @@ async function handleAuthorizePost(request: Request, env: Env, now: number): Pro
   const { data, client } = checked;
   const authMode = (form.get("auth_mode") ?? "").trim().toLowerCase();
   const demoEnabled = hasDemoReviewConfig(env);
+  const preservedSessionId =
+    form.get("session_id")?.trim() ||
+    parseCookie(request.headers.get("cookie"), SESSION_COOKIE_NAME) ||
+    undefined;
 
   if (authMode === "demo" || (form.get("username")?.trim() && !form.get("pairing_code")?.trim())) {
     if (!demoEnabled) {
       return new Response(
         renderConsentPage(client.clientName, data, {
+          sessionId: preservedSessionId,
           errorMsg: "Demo sign-in is not configured on this server.",
           demoEnabled: false,
+          localAppUrl: env.LOCAL_APP_URL,
         }),
         { status: 403, headers: { "content-type": "text/html; charset=utf-8" } },
       );
@@ -628,9 +683,11 @@ async function handleAuthorizePost(request: Request, env: Env, now: number): Pro
     if (!userOk || !passOk) {
       return new Response(
         renderConsentPage(client.clientName, data, {
+          sessionId: preservedSessionId,
           errorMsg: "Invalid demo username or password.",
           demoEnabled: true,
           openSection: "demo",
+          localAppUrl: env.LOCAL_APP_URL,
         }),
         { status: 401, headers: { "content-type": "text/html; charset=utf-8" } },
       );
@@ -706,10 +763,12 @@ async function handleAuthorizePost(request: Request, env: Env, now: number): Pro
   if (!pairing || pairing.consumed_at !== null || pairing.expires_at < now) {
     return new Response(
       renderConsentPage(client.clientName, data, {
+        sessionId: preservedSessionId,
         errorMsg:
           "That pairing code is invalid or expired. Generate a fresh code in your local ADI app.",
         demoEnabled,
         openSection: "pairing",
+        localAppUrl: env.LOCAL_APP_URL,
       }),
       { status: 400, headers: { "content-type": "text/html; charset=utf-8" } },
     );
@@ -824,9 +883,14 @@ async function handleToken(request: Request, env: Env, now: number): Promise<Res
       return oauthError("invalid_grant", "PKCE verification failed");
     }
 
-    await env.MCP_STATE.prepare("UPDATE auth_codes SET consumed_at = ? WHERE code = ?")
+    const consumed = await env.MCP_STATE.prepare(
+      "UPDATE auth_codes SET consumed_at = ? WHERE code = ? AND consumed_at IS NULL",
+    )
       .bind(now, code)
       .run();
+    if ((consumed.meta.changes ?? 0) === 0) {
+      return oauthError("invalid_grant", "authorization code was already used");
+    }
 
     return issueTokenPair(env, origin, {
       nodeId: row.node_id,
@@ -872,10 +936,15 @@ async function handleToken(request: Request, env: Env, now: number): Promise<Res
       return oauthError("invalid_grant", "grant has been revoked");
     }
 
-    // Rotate refresh token on every use.
-    await env.MCP_STATE.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ?")
+    // Rotate refresh token atomically on every use.
+    const rotated = await env.MCP_STATE.prepare(
+      "UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+    )
       .bind(now, hash)
       .run();
+    if ((rotated.meta.changes ?? 0) === 0) {
+      return oauthError("invalid_grant", "refresh_token was already used or revoked");
+    }
 
     return issueTokenPair(env, origin, {
       nodeId: row.node_id,
@@ -954,13 +1023,31 @@ async function handleRevoke(request: Request, env: Env, now: number): Promise<Re
   const grantIdParam = form.get("grant_id")?.trim();
 
   if (grantIdParam) {
-    const nodeId = form.get("node_id")?.trim() ?? "";
+    const auth = await authenticateNode(request, env, now);
+    if (!auth.ok) return auth.resp;
+
+    const member = await env.MCP_STATE.prepare(
+      "SELECT node_id FROM grant_nodes WHERE grant_id = ? AND node_id = ? AND revoked_at IS NULL",
+    )
+      .bind(grantIdParam, auth.nodeId)
+      .first();
+    if (!member) {
+      return Response.json({ error: "node does not belong to this grant" }, { status: 403 });
+    }
+
     await env.MCP_STATE.prepare(
       "INSERT OR REPLACE INTO revoked_grants (grant_id, node_id, revoked_at) VALUES (?, ?, ?)",
     )
-      .bind(grantIdParam, nodeId, now)
+      .bind(grantIdParam, auth.nodeId, now)
       .run();
-    await env.MCP_STATE.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE grant_id = ?")
+    await env.MCP_STATE.prepare(
+      "UPDATE refresh_tokens SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL",
+    )
+      .bind(now, grantIdParam)
+      .run();
+    await env.MCP_STATE.prepare(
+      "UPDATE grant_nodes SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL",
+    )
       .bind(now, grantIdParam)
       .run();
     return Response.json({ revoked: true });
@@ -979,7 +1066,9 @@ async function handleRevoke(request: Request, env: Env, now: number): Promise<Re
       )
         .bind(rt.grant_id, rt.node_id, now)
         .run();
-      await env.MCP_STATE.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE grant_id = ?")
+      await env.MCP_STATE.prepare(
+        "UPDATE refresh_tokens SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL",
+      )
         .bind(now, rt.grant_id)
         .run();
     } else {
@@ -990,10 +1079,34 @@ async function handleRevoke(request: Request, env: Env, now: number): Promise<Re
         )
           .bind(claims.grant_id, claims.sub, now)
           .run();
+        await env.MCP_STATE.prepare(
+          "UPDATE refresh_tokens SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL",
+        )
+          .bind(now, claims.grant_id)
+          .run();
       }
     }
   }
   return Response.json({ revoked: true });
+}
+
+async function isNodeRegistered(env: Env, nodeId: string): Promise<boolean> {
+  const existingNode = await env.MCP_STATE.prepare("SELECT node_id FROM nodes WHERE node_id = ?")
+    .bind(nodeId)
+    .first();
+  if (existingNode) return true;
+  const existingGrantNode = await env.MCP_STATE.prepare(
+    "SELECT node_id FROM grant_nodes WHERE node_id = ? LIMIT 1",
+  )
+    .bind(nodeId)
+    .first();
+  if (existingGrantNode) return true;
+  const existingPairing = await env.MCP_STATE.prepare(
+    "SELECT node_id FROM pairing_codes WHERE node_id = ? LIMIT 1",
+  )
+    .bind(nodeId)
+    .first();
+  return Boolean(existingPairing);
 }
 
 async function handleNodePair(request: Request, env: Env, now: number): Promise<Response> {
@@ -1014,17 +1127,49 @@ async function handleNodePair(request: Request, env: Env, now: number): Promise<
   if (!nodeId) {
     return Response.json({ error: "node_id is required" }, { status: 400 });
   }
+
+  // If this node_id is already registered, require its valid bearer node_token so an attacker
+  // cannot hijack an existing node_id and mint a token for it.
+  if (await isNodeRegistered(env, nodeId)) {
+    const auth = await authenticateNode(request, env, now);
+    if (!auth.ok) return auth.resp;
+    if (auth.nodeId !== nodeId) {
+      return Response.json(
+        { error: "node token does not match requested node_id" },
+        { status: 403 },
+      );
+    }
+  }
+
   const nodeName = body.node_name?.trim() || nodeId;
-  const grantId = body.grant_id?.trim() || `grant_${randomToken(12)}`;
+  const grantId = body.grant_id?.trim() || `grant_${randomToken(18)}`;
   const label = body.label?.trim() || "ChatGPT";
   const scopes = body.scopes?.trim() || "adi:all";
   const sessionId = body.session_id?.trim() || "";
+
+  // Prevent overwriting or hijacking a grant owned by another node, or reviving a revoked grant.
+  const revoked = await env.MCP_STATE.prepare(
+    "SELECT grant_id FROM revoked_grants WHERE grant_id = ?",
+  )
+    .bind(grantId)
+    .first();
+  if (revoked) {
+    return Response.json({ error: "grant_id has been revoked" }, { status: 403 });
+  }
+  const otherOwner = await env.MCP_STATE.prepare(
+    "SELECT node_id FROM grant_nodes WHERE grant_id = ? AND node_id != ? LIMIT 1",
+  )
+    .bind(grantId, nodeId)
+    .first();
+  if (otherOwner) {
+    return Response.json({ error: "grant_id belongs to another node" }, { status: 403 });
+  }
 
   if (sessionId) {
     const updated = await env.MCP_STATE.prepare(
       `UPDATE authorize_sessions
        SET approved_node_id = ?, approved_grant_id = ?, approved_label = ?, approved_scopes = ?
-       WHERE id = ? AND consumed_at IS NULL AND expires_at >= ?`,
+       WHERE id = ? AND consumed_at IS NULL AND approved_node_id IS NULL AND expires_at >= ?`,
     )
       .bind(nodeId, grantId, label, scopes, sessionId, now)
       .run();
@@ -1048,6 +1193,14 @@ async function handleNodePair(request: Request, env: Env, now: number): Promise<
   }
 
   await env.MCP_STATE.prepare(
+    `INSERT INTO nodes (node_id, created_at, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(node_id) DO UPDATE SET updated_at = excluded.updated_at`,
+  )
+    .bind(nodeId, now, now)
+    .run();
+
+  await env.MCP_STATE.prepare(
     `INSERT INTO grant_nodes (grant_id, node_id, node_name, is_default, added_at, revoked_at)
      VALUES (?, ?, ?, 1, ?, NULL)
      ON CONFLICT(grant_id, node_id) DO UPDATE SET node_name = excluded.node_name, revoked_at = NULL`,
@@ -1056,7 +1209,7 @@ async function handleNodePair(request: Request, env: Env, now: number): Promise<
     .run();
 
   const nodeToken = await signJwt<NodeTokenClaims>(
-    { typ: "node", node_id: nodeId, iat: now },
+    { typ: "node", node_id: nodeId, iat: now, exp: now + NODE_TOKEN_TTL_SECS },
     env.ROUTER_SECRET,
   );
   const origin = canonicalRouterUrl(env, request);
@@ -1079,6 +1232,7 @@ async function handleNodePair(request: Request, env: Env, now: number): Promise<
 async function authenticateNode(
   request: Request,
   env: Env,
+  now = Math.floor(Date.now() / 1000),
 ): Promise<{ ok: true; nodeId: string } | { ok: false; resp: Response }> {
   const url = new URL(request.url);
   const rawToken =
@@ -1087,7 +1241,12 @@ async function authenticateNode(
     return { ok: false, resp: Response.json({ error: "missing node token" }, { status: 401 }) };
   }
   const claims = await verifyJwt<NodeTokenClaims>(rawToken, env.ROUTER_SECRET);
-  if (!claims || claims.typ !== "node" || !claims.node_id) {
+  if (
+    !claims ||
+    claims.typ !== "node" ||
+    !claims.node_id ||
+    (typeof claims.exp === "number" && claims.exp <= now)
+  ) {
     return { ok: false, resp: Response.json({ error: "invalid node token" }, { status: 401 }) };
   }
   return { ok: true, nodeId: claims.node_id };
@@ -1095,7 +1254,7 @@ async function authenticateNode(
 
 /** Mint a short-lived join code so a headless remote ADI server can attach to an existing grant. */
 async function handleGrantInvite(request: Request, env: Env, now: number): Promise<Response> {
-  const auth = await authenticateNode(request, env);
+  const auth = await authenticateNode(request, env, now);
   if (!auth.ok) return auth.resp;
 
   let body: { grant_id?: string };
@@ -1146,6 +1305,19 @@ async function handleNodeJoin(request: Request, env: Env, now: number): Promise<
   if (!rawCode || !nodeId) {
     return Response.json({ error: "join_code and node_id are required" }, { status: 400 });
   }
+
+  // Require proof of ownership when re-joining an already registered node_id.
+  if (await isNodeRegistered(env, nodeId)) {
+    const auth = await authenticateNode(request, env, now);
+    if (!auth.ok) return auth.resp;
+    if (auth.nodeId !== nodeId) {
+      return Response.json(
+        { error: "node token does not match requested node_id" },
+        { status: 403 },
+      );
+    }
+  }
+
   const nodeName = body.node_name?.trim() || nodeId;
 
   const row = await env.MCP_STATE.prepare(
@@ -1173,6 +1345,14 @@ async function handleNodeJoin(request: Request, env: Env, now: number): Promise<
   }
 
   await env.MCP_STATE.prepare(
+    `INSERT INTO nodes (node_id, created_at, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(node_id) DO UPDATE SET updated_at = excluded.updated_at`,
+  )
+    .bind(nodeId, now, now)
+    .run();
+
+  await env.MCP_STATE.prepare(
     `INSERT INTO grant_nodes (grant_id, node_id, node_name, is_default, added_at, revoked_at)
      VALUES (?, ?, ?, ?, ?, NULL)
      ON CONFLICT(grant_id, node_id) DO UPDATE SET
@@ -1184,7 +1364,7 @@ async function handleNodeJoin(request: Request, env: Env, now: number): Promise<
     .run();
 
   const nodeToken = await signJwt<NodeTokenClaims>(
-    { typ: "node", node_id: nodeId, iat: now },
+    { typ: "node", node_id: nodeId, iat: now, exp: now + NODE_TOKEN_TTL_SECS },
     env.ROUTER_SECRET,
   );
 
@@ -1197,8 +1377,8 @@ async function handleNodeJoin(request: Request, env: Env, now: number): Promise<
   });
 }
 
-async function handleGrantNodes(request: Request, env: Env): Promise<Response> {
-  const auth = await authenticateNode(request, env);
+async function handleGrantNodes(request: Request, env: Env, now: number): Promise<Response> {
+  const auth = await authenticateNode(request, env, now);
   if (!auth.ok) return auth.resp;
   const grantId = new URL(request.url).searchParams.get("grant_id")?.trim();
   if (!grantId) {
@@ -1216,8 +1396,68 @@ async function handleGrantNodes(request: Request, env: Env): Promise<Response> {
   return Response.json({ grant_id: grantId, nodes });
 }
 
-async function handleNodeConnect(request: Request, env: Env): Promise<Response> {
-  const auth = await authenticateNode(request, env);
+/** Detach a single ADI node from a multi-node grant by setting `grant_nodes.revoked_at`. */
+async function handleGrantNodeDetach(request: Request, env: Env, now: number): Promise<Response> {
+  const auth = await authenticateNode(request, env, now);
+  if (!auth.ok) return auth.resp;
+
+  let body: { grant_id?: string; node_id?: string };
+  try {
+    body = (await request.json()) as { grant_id?: string; node_id?: string };
+  } catch {
+    return Response.json({ error: "invalid JSON body" }, { status: 400 });
+  }
+  const grantId = body.grant_id?.trim();
+  const targetNodeId = body.node_id?.trim();
+  if (!grantId || !targetNodeId) {
+    return Response.json({ error: "grant_id and node_id are required" }, { status: 400 });
+  }
+
+  const member = await env.MCP_STATE.prepare(
+    "SELECT node_id FROM grant_nodes WHERE grant_id = ? AND node_id = ? AND revoked_at IS NULL",
+  )
+    .bind(grantId, auth.nodeId)
+    .first();
+  if (!member) {
+    return Response.json({ error: "node does not belong to this grant" }, { status: 403 });
+  }
+
+  const res = await env.MCP_STATE.prepare(
+    `UPDATE grant_nodes
+     SET revoked_at = ?, is_default = 0
+     WHERE grant_id = ? AND node_id = ? AND revoked_at IS NULL`,
+  )
+    .bind(now, grantId, targetNodeId)
+    .run();
+  const detached = (res.meta.changes ?? 0) > 0;
+
+  if (detached) {
+    const existingDefault = await env.MCP_STATE.prepare(
+      "SELECT node_id FROM grant_nodes WHERE grant_id = ? AND revoked_at IS NULL AND is_default = 1 LIMIT 1",
+    )
+      .bind(grantId)
+      .first();
+    if (!existingDefault) {
+      const nextDefault = await env.MCP_STATE.prepare(
+        "SELECT node_id FROM grant_nodes WHERE grant_id = ? AND revoked_at IS NULL ORDER BY added_at ASC LIMIT 1",
+      )
+        .bind(grantId)
+        .first<{ node_id: string }>();
+      if (nextDefault) {
+        await env.MCP_STATE.prepare(
+          "UPDATE grant_nodes SET is_default = 1 WHERE grant_id = ? AND node_id = ?",
+        )
+          .bind(grantId, nextDefault.node_id)
+          .run();
+      }
+    }
+  }
+
+  return Response.json({ detached, grant_id: grantId, node_id: targetNodeId });
+}
+
+async function handleNodeConnect(request: Request, env: Env, now: number): Promise<Response> {
+  const auth = await authenticateNode(request, env, now);
   if (!auth.ok) return auth.resp;
 
   const shard = env.NODE_SHARD.get(
@@ -1252,10 +1492,18 @@ async function listGrantNodesWithStatus(
     .bind(grantId)
     .all<{ node_id: string; node_name: string; is_default: number }>();
 
-  const list =
-    rows.results.length > 0
-      ? rows.results
-      : [{ node_id: fallbackNodeId, node_name: fallbackNodeId, is_default: 1 }];
+  let list = rows.results;
+  if (list.length === 0) {
+    const anyRow = await env.MCP_STATE.prepare(
+      "SELECT node_id FROM grant_nodes WHERE grant_id = ? LIMIT 1",
+    )
+      .bind(grantId)
+      .first();
+    // Only fall back to the JWT subject for legacy grants that predate the `grant_nodes` table.
+    if (!anyRow) {
+      list = [{ node_id: fallbackNodeId, node_name: fallbackNodeId, is_default: 1 }];
+    }
+  }
 
   return Promise.all(
     list.map(async (item) => {
@@ -1359,6 +1607,9 @@ function selectTargetNode(
   if (onlineDefault) return { ok: true, node: onlineDefault };
   const anyOnline = nodes.find((n) => n.online);
   if (anyOnline) return { ok: true, node: anyOnline };
+  if (nodes.length === 0) {
+    return { ok: false, message: "No ADI nodes are currently attached to this connection." };
+  }
   return { ok: true, node: nodes[0] };
 }
 
@@ -1426,7 +1677,50 @@ async function handleMcp(request: Request, env: Env, now: number): Promise<Respo
 
   const nodes = await listGrantNodesWithStatus(env, claims.grant_id, claims.sub);
   const method = typeof body.method === "string" ? body.method : "";
-  const rpcId = "id" in body ? (body.id ?? null) : null;
+  const hasId = "id" in body && body.id !== undefined;
+  const rpcId = hasId ? (body.id ?? null) : null;
+  const anyOnline = nodes.some((n) => n.online);
+
+  // Handle notifications, initialize, ping, and tools/list at the edge when all nodes are offline
+  // so clients can connect and call `adi_nodes_list` to inspect offline machine status.
+  if (!anyOnline) {
+    if (!hasId) {
+      return new Response(null, { status: 202 });
+    }
+    if (method === "initialize") {
+      const params = (body.params ?? {}) as { protocolVersion?: unknown };
+      const protocol =
+        typeof params.protocolVersion === "string" && params.protocolVersion.trim()
+          ? params.protocolVersion.trim()
+          : "2025-11-25";
+      return Response.json({
+        jsonrpc: "2.0",
+        id: rpcId,
+        result: {
+          protocolVersion: protocol,
+          capabilities: {
+            tools: { listChanged: false },
+          },
+          serverInfo: {
+            name: "adi-mcp-router",
+            version: "1.0.0",
+          },
+          instructions:
+            "All paired ADI nodes are currently offline. Call `adi_nodes_list` to see which machines are attached and ask the user to open ADI on one of them.",
+        },
+      });
+    }
+    if (method === "ping") {
+      return Response.json({ jsonrpc: "2.0", id: rpcId, result: {} });
+    }
+    if (method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: rpcId,
+        result: { tools: [NODES_LIST_TOOL] },
+      });
+    }
+  }
 
   // Handle `adi_nodes_list` directly at the edge so it works even if all local PCs are offline.
   if (method === "tools/call") {
@@ -1553,21 +1847,31 @@ function renderConsentPage(
     errorMsg?: string;
     demoEnabled?: boolean;
     openSection?: "pairing" | "demo";
+    localAppUrl?: string;
   } = {},
 ): string {
-  const { sessionId, errorMsg, demoEnabled = false, openSection } = opts;
+  const { sessionId, errorMsg, demoEnabled = false, openSection, localAppUrl } = opts;
   const errHtml = errorMsg
     ? `<p style="color:#fca5a5;background:rgba(220,38,38,.14);border:1px solid rgba(220,38,38,.35);padding:10px 12px;border-radius:8px;font-size:14px;margin:0 0 14px">${escapeHtml(errorMsg)}</p>`
     : "";
+  const appBase = (localAppUrl?.trim() || "https://app.adi").replace(/\/+$/, "");
   const localHref = sessionId
-    ? `https://app.adi/mcp-connect?session=${encodeURIComponent(sessionId)}`
+    ? `${appBase}/mcp-connect?session=${encodeURIComponent(sessionId)}`
     : "";
+  const httpFallbackHref =
+    sessionId && appBase.startsWith("https://")
+      ? `http://${appBase.slice("https://".length)}/mcp-connect?session=${encodeURIComponent(sessionId)}`
+      : "";
   const localBlock = localHref
     ? `<a href="${escapeHtml(localHref)}" style="display:block;text-align:center;text-decoration:none;padding:12px 16px;border-radius:10px;background:#2563eb;color:#fff;font-weight:600;font-size:15px;margin-bottom:8px">
         Connect with ADI on this computer →
       </a>
       <p style="margin:0 0 18px;color:#9ca3af;font-size:12.5px;line-height:1.45;text-align:center">
-        Opens your local ADI app (<code>app.adi</code>) to approve in one click — no code to type.
+        Opens your local ADI app to approve in one click — no code to type.${
+          httpFallbackHref
+            ? ` <a href="${escapeHtml(httpFallbackHref)}" style="color:#93c5fd;text-decoration:underline">HTTP fallback</a>`
+            : ""
+        }
       </p>`
     : "";
   const hiddenFields = `
@@ -1578,7 +1882,11 @@ function renderConsentPage(
         <input type="hidden" name="code_challenge_method" value="S256" />
         <input type="hidden" name="state" value="${escapeHtml(data.state)}" />
         <input type="hidden" name="scope" value="${escapeHtml(data.scope)}" />
-        <input type="hidden" name="resource" value="${escapeHtml(data.resource)}" />`;
+        <input type="hidden" name="resource" value="${escapeHtml(data.resource)}" />${
+          sessionId
+            ? `\n        <input type="hidden" name="session_id" value="${escapeHtml(sessionId)}" />`
+            : ""
+        }`;
   const pairingOpen =
     openSection === "pairing" || (!localHref && openSection !== "demo") ? " open" : "";
   const demoOpen = openSection === "demo" ? " open" : "";

@@ -30,6 +30,7 @@ import {
   type EnrichedTask,
   type TaskRow,
 } from "../../../lib/tasks";
+import { setTasksSource } from "../../../lib/tasks-source";
 import { ChatMarkdown } from "../../ChatMarkdown";
 import { TaskStatusIcon } from "../../tasks/TaskStatusIcon";
 
@@ -133,7 +134,10 @@ export function TimelineTaskDrawer({
 
           <div className="flex shrink-0 items-center gap-1.5">
             <Button asChild variant="outline" size="sm">
-              <Link to={`/tasks/${encodeURIComponent(row.id)}`}>
+              <Link
+                to={`/tasks/${encodeURIComponent(row.id)}`}
+                onClick={() => setTasksSource(source)}
+              >
                 Open in Tasks
                 <ExternalLink className="size-3.5" aria-hidden="true" />
               </Link>
@@ -222,7 +226,7 @@ export function TimelineTaskDrawer({
                 Details
               </h3>
               <div className="rounded-lg border p-3.5 text-xs">
-                <ChatMarkdown>{row.details}</ChatMarkdown>
+                <ChatMarkdown source={source}>{row.details}</ChatMarkdown>
               </div>
             </section>
           )}
@@ -266,6 +270,30 @@ export function TimelineTaskDrawer({
             </section>
           )}
 
+          {/* Detail load error banner */}
+          {detailQuery.isError && (
+            <div
+              role="alert"
+              className="border-destructive/30 bg-destructive/10 text-destructive flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs"
+            >
+              <span className="min-w-0">
+                Couldn’t load task sessions and activity:{" "}
+                {detailQuery.error instanceof Error
+                  ? detailQuery.error.message
+                  : "The request failed."}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2.5 text-xs"
+                onClick={() => void detailQuery.refetch()}
+              >
+                Retry
+              </Button>
+            </div>
+          )}
+
           {/* Linked conversations */}
           <section className="space-y-2">
             <h3 className="text-muted-foreground flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider">
@@ -276,6 +304,10 @@ export function TimelineTaskDrawer({
               <p className="text-muted-foreground flex items-center gap-2 text-xs">
                 <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" />
                 Loading task sessions & timeline…
+              </p>
+            ) : detailQuery.isError && !detailQuery.data ? (
+              <p className="text-muted-foreground text-xs">
+                Session list unavailable while task details failed to load.
               </p>
             ) : conversations.length === 0 ? (
               <p className="text-muted-foreground text-xs">
@@ -324,7 +356,11 @@ export function TimelineTaskDrawer({
               <Activity className="size-3.5" aria-hidden="true" />
               Activity history ({activity.length})
             </h3>
-            {activity.length === 0 && !detailQuery.isPending ? (
+            {detailQuery.isError && !detailQuery.data ? (
+              <p className="text-muted-foreground text-xs">
+                Activity history unavailable while task details failed to load.
+              </p>
+            ) : activity.length === 0 && !detailQuery.isPending ? (
               <p className="text-muted-foreground text-xs">No recorded activity events.</p>
             ) : (
               <ol className="space-y-2 border-l pl-3.5 text-xs">

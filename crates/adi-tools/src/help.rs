@@ -232,6 +232,7 @@ mod tests {
                 name: "greet".to_string(),
                 ..Manifest::default()
             },
+            has_ui: false,
         }
     }
 

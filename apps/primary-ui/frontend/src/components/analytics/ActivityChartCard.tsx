@@ -17,6 +17,7 @@ export type ActivityChartCardProps = {
   buckets: ActivityBucket[];
   periodLabel: string;
   division: ActivityBucketDivision;
+  truncated?: boolean;
   onDivisionChange: (division: ActivityBucketDivision) => void;
 };
 
@@ -24,6 +25,7 @@ export function ActivityChartCard({
   buckets,
   periodLabel,
   division,
+  truncated = false,
   onDivisionChange,
 }: ActivityChartCardProps) {
   const [chartMode, setChartMode] = useState<ChartMode>("runs");
@@ -145,7 +147,7 @@ export function ActivityChartCard({
           })}
         </div>
       </div>
-      <div className="text-muted-foreground mt-2 flex items-center justify-between text-[11px] tabular-nums">
+      <div className="text-muted-foreground mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
         <span>{buckets[0]?.label}</span>
         <span>
           Peak:{" "}
@@ -153,6 +155,7 @@ export function ActivityChartCard({
             ? `${maxBucketValue} ${maxBucketValue === 1 ? "run" : "runs"}`
             : formatMoney(maxBucketValue)}
           {isScrollable ? ` · ${buckets.length} buckets` : ""}
+          {truncated ? ` · Showing latest ${buckets.length} buckets` : ""}
         </span>
         <span>{buckets[buckets.length - 1]?.label}</span>
       </div>

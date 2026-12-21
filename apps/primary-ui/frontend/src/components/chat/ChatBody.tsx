@@ -1,6 +1,7 @@
 import { LoaderCircle } from "lucide-react";
 import { Button, ChatMessage, ChatMessageContent, ChatThread } from "@design-system/ui";
 
+import type { ToolDto } from "../../lib/agents";
 import type {
   AgentAsk,
   AgentPeek,
@@ -10,6 +11,7 @@ import type {
 } from "../../lib/app-chat";
 import type { OptimisticSend } from "../../lib/app-chat-composer";
 import type { ChatPreferences } from "../../lib/chat-preferences";
+import type { McpAppModelContext, McpAppServerCatalogDto } from "../../lib/mcp-apps";
 import { appChatTranscriptEntries } from "../AppChatTranscript";
 import { ChatMarkdown } from "../ChatMarkdown";
 import { NewChatSetup } from "../NewChatSetup";
@@ -32,6 +34,10 @@ export interface ChatBodyProps {
   onEditMessage: (turn: AgentTurn) => void;
   onSubmitAnswer: (id: string, replies: string[]) => Promise<void>;
   onRetry: () => void;
+  mcpAppServers?: McpAppServerCatalogDto[];
+  adiTools?: ToolDto[];
+  onSendMessage?: (text: string) => void | Promise<void>;
+  onUpdateModelContext?: (context: McpAppModelContext | null, frameKey?: string) => void;
 }
 
 export function ChatBody({
@@ -51,6 +57,10 @@ export function ChatBody({
   onEditMessage,
   onSubmitAnswer,
   onRetry,
+  mcpAppServers,
+  adiTools,
+  onSendMessage,
+  onUpdateModelContext,
 }: ChatBodyProps) {
   if ((active && snapshot) || (!active && pendingSend?.isNewThread)) {
     return (
@@ -86,6 +96,10 @@ export function ChatBody({
                 ? "The chat is being reset to an earlier message."
                 : undefined,
               preferences,
+              mcpAppServers,
+              adiTools,
+              onSendMessage,
+              onUpdateModelContext,
             })}
             {pendingSend && !pendingSend.isNewThread && (
               <ChatMessage key="optimistic-reply" from="user">

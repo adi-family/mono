@@ -52,6 +52,10 @@ pub struct AuthorizeSessionInfo {
     pub session_id: String,
     pub client_name: String,
     pub redirect_host: String,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
     pub scope: String,
     pub expires_in: u64,
     pub approved: bool,
@@ -488,6 +492,7 @@ pub enum RouterRpcFrame {
         scopes: String,
     },
     Ping,
+    Pong,
 }
 ```
 
@@ -505,6 +510,7 @@ pub enum NodeRpcFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<Value>,
     },
+    Ping,
     Pong,
 }
 ```
@@ -537,6 +543,7 @@ pub struct McpServer {
     projects: Projects,
     knowledge: Arc<dyn KnowledgeClient>,
     node_id: String,
+    client_ui_mime: Arc<RwLock<HashMap<String, &'static str>>>,
 }
 ```
 
@@ -564,6 +571,7 @@ pub struct ToolContext<'a> {
 ```rust
 struct AgentRow {
     name: String,
+    description: Option<String>,
     project: Option<String>,
     backend: Option<String>,
     tags: Vec<String>,

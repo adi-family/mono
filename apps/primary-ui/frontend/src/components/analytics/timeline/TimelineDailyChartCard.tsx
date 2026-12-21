@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from "react";
-import { BarChart3 } from "lucide-react";
+import { BarChart3, ChevronLeft, ChevronRight } from "lucide-react";
 
 import { Card, cn } from "@design-system/ui";
 
@@ -55,10 +55,42 @@ export const TimelineDailyChartCard = memo(function TimelineDailyChartCard({
 
   const isSubDay = division === "hour" || division === "4h";
   const showDayZoomStrip = isSubDay && days.length > 1 && days.length <= 14;
+  const showCompactDayPicker = isSubDay && days.length > 14;
+  // For multi-week/month ranges, hourly mode focuses a single day so the chart stays readable
+  // instead of rendering hundreds or thousands of unnavigable bars.
+  const requiresSingleDayFocus =
+    (division === "hour" && days.length > 14) || (division === "4h" && days.length > 31);
+
+  const defaultFocusDayKey = useMemo(() => {
+    if (days.length === 0) return null;
+    const today = days.find((d) => d.isToday);
+    if (today) return today.dayKey;
+    for (let i = days.length - 1; i >= 0; i -= 1) {
+      const d = days[i];
+      if (d.tasksCompleted > 0 || d.tasksCreated > 0 || d.sessionsCount > 0) return d.dayKey;
+    }
+    for (let i = days.length - 1; i >= 0; i -= 1) {
+      if (!days[i].isFuture) return days[i].dayKey;
+    }
+    return days[days.length - 1].dayKey;
+  }, [days]);
+
+  const effectiveFocusDayKey = useMemo(() => {
+    if (!isSubDay) return null;
+    if (selectedDayKey && days.some((d) => d.dayKey === selectedDayKey)) {
+      return selectedDayKey;
+    }
+    return requiresSingleDayFocus ? defaultFocusDayKey : null;
+  }, [isSubDay, selectedDayKey, days, requiresSingleDayFocus, defaultFocusDayKey]);
+
+  const focusedDayIndex = useMemo(
+    () => (effectiveFocusDayKey ? days.findIndex((d) => d.dayKey === effectiveFocusDayKey) : -1),
+    [days, effectiveFocusDayKey],
+  );
 
   const buckets = useMemo(
-    () => buildTimelineChartBuckets(days, division, nowMs, isSubDay ? selectedDayKey : null),
-    [days, division, nowMs, isSubDay, selectedDayKey],
+    () => buildTimelineChartBuckets(days, division, nowMs, effectiveFocusDayKey),
+    [days, division, nowMs, effectiveFocusDayKey],
   );
 
   const { maxTasks, maxSessions } = useMemo(() => {
@@ -94,12 +126,12 @@ export const TimelineDailyChartCard = memo(function TimelineDailyChartCard({
   const isScrollableDense = buckets.length > 48;
 
   const activeScopeLabel = useMemo(() => {
-    if (isSubDay && selectedDayKey) {
-      const day = days.find((d) => d.dayKey === selectedDayKey);
+    if (isSubDay && effectiveFocusDayKey) {
+      const day = days.find((d) => d.dayKey === effectiveFocusDayKey);
       if (day) return day.fullLabel;
     }
     return periodLabel;
-  }, [isSubDay, selectedDayKey, days, periodLabel]);
+  }, [isSubDay, effectiveFocusDayKey, days, periodLabel]);
 
   return (
     <Card data-slot="timeline-daily-chart" className="gap-0 p-5">
@@ -251,6 +283,88 @@ export const TimelineDailyChartCard = memo(function TimelineDailyChartCard({
         </div>
       )}
 
+      {/* Compact day picker when viewing Hourly or 4h across > 14 days */}
+      {showCompactDayPicker && (
+        <div
+          data-slot="timeline-day-zoom"
+          className="mt-3.5 flex flex-wrap items-center gap-2 text-xs"
+        >
+          <span className="text-muted-foreground text-[11px]">Focus day:</span>
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              aria-label="Previous day"
+              disabled={focusedDayIndex <= 0}
+              onClick={() => {
+                if (focusedDayIndex > 0) {
+                  onSelectBucket(null);
+                  onSelectDay(days[focusedDayIndex - 1].dayKey);
+                }
+              }}
+              className="border-input bg-background text-muted-foreground hover:bg-muted hover:text-foreground inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ChevronLeft className="size-3.5" aria-hidden="true" />
+            </button>
+            <select
+              aria-label="Select focus day"
+              value={effectiveFocusDayKey ?? ""}
+              onChange={(e) => {
+                const next = e.target.value;
+                onSelectBucket(null);
+                onSelectDay(next === "" ? null : next);
+              }}
+              className="border-input bg-background text-foreground h-7 rounded-md border px-2 text-xs outline-none"
+            >
+              {!requiresSingleDayFocus && <option value="">All {days.length} days</option>}
+              {days.map((day) => {
+                const activitySummary =
+                  day.tasksCompleted > 0 || day.sessionsCount > 0
+                    ? ` (${day.tasksCompleted}✓ · ${day.sessionsCount}s)`
+                    : "";
+                return (
+                  <option key={day.dayKey} value={day.dayKey}>
+                    {day.fullLabel}
+                    {day.isToday ? " · Today" : ""}
+                    {activitySummary}
+                  </option>
+                );
+              })}
+            </select>
+            <button
+              type="button"
+              aria-label="Next day"
+              disabled={focusedDayIndex < 0 || focusedDayIndex >= days.length - 1}
+              onClick={() => {
+                if (focusedDayIndex >= 0 && focusedDayIndex < days.length - 1) {
+                  onSelectBucket(null);
+                  onSelectDay(days[focusedDayIndex + 1].dayKey);
+                }
+              }}
+              className="border-input bg-background text-muted-foreground hover:bg-muted hover:text-foreground inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ChevronRight className="size-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          {selectedDayKey && (
+            <button
+              type="button"
+              onClick={() => {
+                onSelectDay(null);
+                onSelectBucket(null);
+              }}
+              className="text-muted-foreground hover:text-foreground cursor-pointer rounded-md px-2 py-0.5 text-[11px] underline-offset-4 hover:underline"
+            >
+              Clear day filter
+            </button>
+          )}
+          {requiresSingleDayFocus && !selectedDayKey && (
+            <span className="text-muted-foreground text-[11px]">
+              Auto-focused to 1 day ({days.length}d range)
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Bars */}
       {isDetailedGrid ? (
         <div
@@ -397,7 +511,10 @@ export const TimelineDailyChartCard = memo(function TimelineDailyChartCard({
             }
           >
             {buckets.map((bucket, idx) => {
-              const isSelected = selectedBucket?.key === bucket.key;
+              const isSelected =
+                division === "day"
+                  ? selectedDayKey === bucket.dayKey && !selectedBucket
+                  : selectedBucket?.key === bucket.key;
               const tasksPct =
                 maxTasks > 0
                   ? Math.max(
@@ -428,7 +545,7 @@ export const TimelineDailyChartCard = memo(function TimelineDailyChartCard({
                     "group relative flex min-w-0 flex-1 cursor-pointer flex-col items-center pt-1 pb-1 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                     isDayBoundary && "border-border/70 border-l",
                     isSelected
-                      ? "bg-primary/12 rounded-sm"
+                      ? "bg-primary/15 ring-1 ring-primary/50 rounded-sm"
                       : bucket.isCurrentBucket
                         ? "bg-muted/60 rounded-sm"
                         : "hover:bg-muted/40",

@@ -25,6 +25,8 @@ use crate::{tls, ws};
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Response from `POST <router>/node/pair`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +48,10 @@ pub struct AuthorizeSessionInfo {
     pub session_id: String,
     pub client_name: String,
     pub redirect_host: String,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
     pub scope: String,
     pub expires_in: u64,
     pub approved: bool,
@@ -97,9 +103,17 @@ pub fn pair_with_router(
     grant_id: &str,
     label: &str,
     scopes: &str,
+    existing_node_token: Option<&str>,
 ) -> Result<PairResponse> {
     pair_request(
-        router_url, node_id, node_name, grant_id, label, scopes, None,
+        router_url,
+        node_id,
+        node_name,
+        grant_id,
+        label,
+        scopes,
+        None,
+        existing_node_token,
     )
 }
 
@@ -144,6 +158,7 @@ pub fn approve_session_with_router(
     grant_id: &str,
     label: &str,
     scopes: &str,
+    existing_node_token: Option<&str>,
 ) -> Result<PairResponse> {
     let clean = sanitize_session_id(session_id)?;
     pair_request(
@@ -154,6 +169,7 @@ pub fn approve_session_with_router(
         label,
         scopes,
         Some(clean),
+        existing_node_token,
     )
 }
 
@@ -172,6 +188,7 @@ fn sanitize_session_id(raw: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pair_request(
     router_url: &str,
     node_id: &str,
@@ -180,6 +197,7 @@ fn pair_request(
     label: &str,
     scopes: &str,
     session_id: Option<&str>,
+    existing_node_token: Option<&str>,
 ) -> Result<PairResponse> {
     let url = format!("{}/node/pair", router_url.trim_end_matches('/'));
     let mut payload = json!({
@@ -192,9 +210,11 @@ fn pair_request(
     if let Some(sid) = session_id {
         payload["session_id"] = json!(sid);
     }
-    let resp = blocking_client()?
-        .post(&url)
-        .json(&payload)
+    let mut req = blocking_client()?.post(&url).json(&payload);
+    if let Some(tok) = existing_node_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
         .send()
         .map_err(|e| Error::Upstream(format!("calling {url}: {e}")))?;
     let status = resp.status();
@@ -249,16 +269,19 @@ pub fn join_grant_on_router(
     node_id: &str,
     node_name: &str,
     is_default: bool,
+    existing_node_token: Option<&str>,
 ) -> Result<JoinResponse> {
     let url = format!("{}/node/join", router_url.trim_end_matches('/'));
-    let resp = blocking_client()?
-        .post(&url)
-        .json(&json!({
-            "join_code": join_code,
-            "node_id": node_id,
-            "node_name": node_name,
-            "is_default": is_default,
-        }))
+    let mut req = blocking_client()?.post(&url).json(&json!({
+        "join_code": join_code,
+        "node_id": node_id,
+        "node_name": node_name,
+        "is_default": is_default,
+    }));
+    if let Some(tok) = existing_node_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
         .send()
         .map_err(|e| Error::Upstream(format!("calling {url}: {e}")))?;
     let status = resp.status();
@@ -302,16 +325,58 @@ pub fn list_grant_nodes_on_router(
     Ok(serde_json::from_value(raw)?)
 }
 
-/// Best-effort grant revocation on `mcp-router` (`POST /oauth/revoke`).
-pub fn revoke_on_router(router_url: &str, grant_id: &str, node_id: &str) {
+/// Detach a single ADI node from `grant_id` on `mcp-router` (`POST /grant/nodes/detach`).
+///
+/// # Errors
+/// Returns [`Error::Upstream`] when `mcp-router` is unreachable or rejects the request.
+pub fn detach_grant_node_on_router(
+    router_url: &str,
+    node_token: &str,
+    grant_id: &str,
+    target_node_id: &str,
+) -> Result<bool> {
+    let url = format!("{}/grant/nodes/detach", router_url.trim_end_matches('/'));
+    let resp = blocking_client()?
+        .post(&url)
+        .bearer_auth(node_token)
+        .json(&json!({ "grant_id": grant_id, "node_id": target_node_id }))
+        .send()
+        .map_err(|e| Error::Upstream(format!("calling {url}: {e}")))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .map_err(|e| Error::Upstream(format!("reading {url}: {e}")))?;
+    if !status.is_success() {
+        return Err(Error::Upstream(format!("{url} returned {status}: {text}")));
+    }
+    let val: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::Upstream(format!("invalid detach response: {e}")))?;
+    Ok(val
+        .get("detached")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false))
+}
+
+/// Best-effort authenticated grant revocation on `mcp-router` (`POST /oauth/revoke`).
+pub fn revoke_on_router(router_url: &str, node_token: Option<&str>, grant_id: &str, node_id: &str) {
     let url = format!("{}/oauth/revoke", router_url.trim_end_matches('/'));
-    if let Ok(client) = blocking_client()
-        && let Err(e) = client
-            .post(&url)
-            .json(&json!({ "grant_id": grant_id, "node_id": node_id }))
-            .send()
-    {
-        warn!(%url, %grant_id, error = %e, "best-effort mcp-router revoke failed");
+    let Ok(client) = blocking_client() else {
+        return;
+    };
+    let mut req = client
+        .post(&url)
+        .json(&json!({ "grant_id": grant_id, "node_id": node_id }));
+    if let Some(tok) = node_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    match req.send() {
+        Ok(resp) if !resp.status().is_success() => {
+            warn!(%url, %grant_id, status = %resp.status(), "mcp-router revoke returned non-success");
+        }
+        Err(e) => {
+            warn!(%url, %grant_id, error = %e, "best-effort mcp-router revoke failed");
+        }
+        Ok(_) => {}
     }
 }
 
@@ -384,6 +449,7 @@ impl BridgeClient {
     {
         enum Outbound {
             Text(String),
+            Ping(Vec<u8>),
             Pong(Vec<u8>),
         }
         let (mut read_half, mut write_half) = tokio::io::split(stream);
@@ -394,6 +460,7 @@ impl BridgeClient {
             while let Some(msg) = rx.recv().await {
                 let res = match msg {
                     Outbound::Text(text) => ws::write_text(&mut write_half, &text).await,
+                    Outbound::Ping(payload) => ws::write_ping(&mut write_half, &payload).await,
                     Outbound::Pong(payload) => ws::write_pong(&mut write_half, &payload).await,
                 };
                 if res.is_err() {
@@ -413,6 +480,14 @@ impl BridgeClient {
             }
         });
 
+        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate initial tick so the first ping fires after HEARTBEAT_INTERVAL.
+        heartbeat.tick().await;
+        let mut last_activity = tokio::time::Instant::now();
+        let ping_json = serde_json::to_string(&NodeRpcFrame::Ping)
+            .unwrap_or_else(|_| r#"{"type":"ping"}"#.to_string());
+
         loop {
             let next = tokio::select! {
                 _ = stop.changed() => {
@@ -421,6 +496,28 @@ impl BridgeClient {
                     let _ = forwarder.await;
                     let _ = writer_task.await;
                     return Ok(());
+                }
+                _ = heartbeat.tick() => {
+                    if last_activity.elapsed() >= LIVENESS_TIMEOUT {
+                        warn!(router = %self.router_url, "mcp-router websocket heartbeat timed out; reconnecting");
+                        drop(text_tx);
+                        drop(tx);
+                        let _ = forwarder.await;
+                        let _ = writer_task.await;
+                        return Err(Error::Protocol("mcp-router websocket heartbeat timed out".into()));
+                    }
+                    // Send both an RFC 6455 control ping and an application-level JSON ping
+                    // (answered at zero wake-up cost by Cloudflare's DO WebSocket auto-response).
+                    if tx.send(Outbound::Ping(b"adi".to_vec())).await.is_err()
+                        || tx.send(Outbound::Text(ping_json.clone())).await.is_err()
+                    {
+                        drop(text_tx);
+                        drop(tx);
+                        let _ = forwarder.await;
+                        let _ = writer_task.await;
+                        return Err(Error::Protocol("mcp-router websocket writer closed".into()));
+                    }
+                    continue;
                 }
                 frame = reader.next(&mut read_half) => frame?,
             };
@@ -431,6 +528,7 @@ impl BridgeClient {
                 let _ = writer_task.await;
                 return Ok(());
             };
+            last_activity = tokio::time::Instant::now();
             match frame {
                 ws::Frame::Close => {
                     drop(text_tx);
@@ -463,6 +561,7 @@ impl BridgeClient {
                     }
                 });
             }
+            RouterRpcFrame::Pong => {}
             RouterRpcFrame::PairConfirmed {
                 grant_id,
                 client,
@@ -470,8 +569,8 @@ impl BridgeClient {
                 ..
             } => {
                 let grants = self.grants.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Ok(Some(mut existing)) = grants.get(&grant_id) {
+                tokio::task::spawn_blocking(move || match grants.get(&grant_id) {
+                    Ok(Some(mut existing)) => {
                         existing.manifest.linked = true;
                         if !client.trim().is_empty() {
                             existing.manifest.client = client;
@@ -479,7 +578,15 @@ impl BridgeClient {
                         if existing.manifest.label.trim().is_empty() && !label.trim().is_empty() {
                             existing.manifest.label = label;
                         }
-                        let _ = grants.save(&grant_id, existing.manifest);
+                        if let Err(error) = grants.save(&grant_id, existing.manifest) {
+                            warn!(%grant_id, %error, "failed to persist pair_confirmed grant update");
+                        }
+                    }
+                    Ok(None) => {
+                        warn!(%grant_id, %client, "received pair_confirmed for unknown local grant (e.g. demo or deleted grant)");
+                    }
+                    Err(error) => {
+                        warn!(%grant_id, %error, "failed to load grant on pair_confirmed");
                     }
                 });
             }
@@ -491,6 +598,8 @@ impl BridgeClient {
             } => {
                 let server = self.server.clone();
                 let grants = self.grants.clone();
+                let fallback_id = id.clone();
+                let fallback_rpc_id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
                 tokio::spawn(async move {
                     let response = tokio::task::spawn_blocking(move || {
                         let grant = match grants.require(&grant_id) {
@@ -516,11 +625,11 @@ impl BridgeClient {
                     })
                     .await
                     .unwrap_or_else(|e| NodeRpcFrame::RpcResponse {
-                        id: String::new(),
+                        id: fallback_id,
                         status: 500,
                         body: Some(json!({
                             "jsonrpc": "2.0",
-                            "id": null,
+                            "id": fallback_rpc_id,
                             "error": { "code": -32603, "message": e.to_string() }
                         })),
                     });

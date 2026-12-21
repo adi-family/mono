@@ -4,7 +4,7 @@
 
 > The knowledge base: scoped collections of text notes, embedded for meaning-ranked search. Pure library — `adi-mono knowledge` is its CLI.
 
-35 structs · 3 enums · 2 type aliases across 11 files.
+40 structs · 3 enums · 3 type aliases across 11 files.
 
 ## Index
 
@@ -17,7 +17,7 @@
 - [`src/lib.rs`](#srclibrs) — `Saved`, `ReembedReport`, `EmbedFailure`, `KnowledgeStore`
 - [`src/note.rs`](#srcnoters) — `Knowledge`, `EmbeddingState`, `NewKnowledge`, `KnowledgePatch`, `Filter`, `Hit`
 - [`src/scope.rs`](#srcscopers) — `Scope`, `BaseId`, `Access`, `Reader`
-- [`src/similarity.rs`](#srcsimilarityrs) — `SimilarNotesResult`, `SimilarPair`, `SimilarPairsResult`, `SimilarityPoint`, `SimilarityEdge`, `SimilarityMapResult`, `IndexedNote`
+- [`src/similarity.rs`](#srcsimilarityrs) — `SimilarNotesResult`, `SimilarPair`, `SimilarPairsResult`, `SimilarityPoint`, `SimilarityEdge`, `SimilarityMapResult`, `IndexedNote`, `CorpusCacheKey`, `SqliteBaseFingerprint`, `CachedCorpus`, `CacheEntry`, `TopKPair`, `RawNoteVectors`
 - [`src/tests.rs`](#srctestsrs) — `CountingEmbedder`, `BrokenEmbedder`
 
 ---
@@ -614,11 +614,82 @@ pub struct SimilarityMapResult {
 ### struct `IndexedNote`
 
 ```rust
+#[derive(Debug, Clone)]
 struct IndexedNote {
     base_idx: usize,
     id: String,
     chunks: Vec<Vec<f32>>,
 }
+```
+
+### struct `CorpusCacheKey`
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CorpusCacheKey {
+    store_dir: PathBuf,
+    bases: Vec<BaseId>,
+    loaded_model: Option<String>,
+}
+```
+
+### struct `SqliteBaseFingerprint`
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SqliteBaseFingerprint {
+    db_len: u64,
+    db_mtime: Option<SystemTime>,
+    db_change_counter: u32,
+    wal_len: u64,
+    wal_mtime: Option<SystemTime>,
+    wal_salt: [u8; 8],
+}
+```
+
+### struct `CachedCorpus`
+
+```rust
+#[derive(Debug, Clone)]
+struct CachedCorpus {
+    model: Option<String>,
+    total_embedded: usize,
+    cap: usize,
+    items: Vec<IndexedNote>,
+}
+```
+
+### struct `CacheEntry`
+
+```rust
+struct CacheEntry {
+    key: CorpusCacheKey,
+    fingerprints: Vec<SqliteBaseFingerprint>,
+    inserted_at: Instant,
+    corpus: Arc<CachedCorpus>,
+}
+```
+
+### struct `TopKPair`
+
+Pair entry stored in a bounded top-K `BinaryHeap`.
+
+```rust
+#[derive(Debug, Clone)]
+struct TopKPair {
+    score: f32,
+    i: usize,
+    j: usize,
+    chunk_a: u32,
+    chunk_b: u32,
+    tie_key: (String, String, String, String),
+}
+```
+
+### type `RawNoteVectors`
+
+```rust
+type RawNoteVectors = Vec<(String, Vec<Vec<f32>>)>;
 ```
 
 ---

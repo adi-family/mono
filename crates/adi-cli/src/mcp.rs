@@ -133,6 +133,15 @@ pub(crate) enum ExposeCommand {
         /// Restrict this grant to read-only capabilities (status, knowledge:read, tasks:read, agents:read).
         #[arg(long)]
         read_only: bool,
+        /// Explicit capability scopes to grant (repeatable or comma-separated, e.g. `status:read`,
+        /// `knowledge:read`, `knowledge:write`, `tasks:read`, `tasks:write`, `agents:read`,
+        /// `agents:chat`, `agents:stop`). Overrides default full capabilities.
+        #[arg(
+            long = "capability",
+            value_delimiter = ',',
+            conflicts_with = "read_only"
+        )]
+        capabilities: Vec<String>,
         /// Specific agent names to allow (repeatable).
         #[arg(long = "agent")]
         agents: Vec<String>,
@@ -145,6 +154,9 @@ pub(crate) enum ExposeCommand {
         /// Allow all knowledge bases on this node.
         #[arg(long, conflicts_with = "bases")]
         all_bases: bool,
+        /// Specific project ids to allow (repeatable or comma-separated). Omit to allow all projects.
+        #[arg(long = "project", alias = "projects", value_delimiter = ',')]
+        projects: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -168,6 +180,13 @@ pub(crate) enum ExposeCommand {
         /// Restrict this node's grant to read-only capabilities.
         #[arg(long)]
         read_only: bool,
+        /// Explicit capability scopes to grant on this node (repeatable or comma-separated).
+        #[arg(
+            long = "capability",
+            value_delimiter = ',',
+            conflicts_with = "read_only"
+        )]
+        capabilities: Vec<String>,
         /// Specific agent names to allow on this node (repeatable).
         #[arg(long = "agent")]
         agents: Vec<String>,
@@ -180,6 +199,9 @@ pub(crate) enum ExposeCommand {
         /// Allow all knowledge bases on this node.
         #[arg(long, conflicts_with = "bases")]
         all_bases: bool,
+        /// Specific project ids to allow on this node (repeatable or comma-separated). Omit to allow all projects.
+        #[arg(long = "project", alias = "projects", value_delimiter = ',')]
+        projects: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -331,7 +353,7 @@ pub(crate) fn run_mcp(adi: Adi, command: McpCommand) -> Result<(), String> {
 
 fn run_expose(command: ExposeCommand) -> Result<(), String> {
     use adi_mcp_server::node_api::NodeApi;
-    use adi_mcp_server::{Capability, GrantManifest, ScopeList};
+    use adi_mcp_server::{GrantManifest, ScopeList};
 
     let api = NodeApi::local();
     match command {
@@ -353,20 +375,19 @@ fn run_expose(command: ExposeCommand) -> Result<(), String> {
             name,
             client,
             read_only,
+            capabilities,
             agents,
             all_agents,
             bases,
             all_bases,
+            projects,
             json,
         } => {
+            let caps = parse_expose_capabilities(read_only, &capabilities)?;
             let manifest = GrantManifest {
                 label,
                 client,
-                capabilities: if read_only {
-                    Capability::read_only()
-                } else {
-                    Capability::all()
-                },
+                capabilities: caps,
                 allowed_agents: if all_agents {
                     ScopeList::All
                 } else if agents.is_empty() {
@@ -381,7 +402,11 @@ fn run_expose(command: ExposeCommand) -> Result<(), String> {
                 } else {
                     ScopeList::Allow { ids: bases }
                 },
-                allowed_projects: ScopeList::All,
+                allowed_projects: if projects.is_empty() {
+                    ScopeList::All
+                } else {
+                    ScopeList::Allow { ids: projects }
+                },
                 paused: false,
                 linked: false,
                 created_at: 0,
@@ -422,22 +447,21 @@ fn run_expose(command: ExposeCommand) -> Result<(), String> {
             name,
             default,
             read_only,
+            capabilities,
             agents,
             all_agents,
             bases,
             all_bases,
+            projects,
             json,
         } => {
+            let caps = parse_expose_capabilities(read_only, &capabilities)?;
             let manifest = GrantManifest {
                 label: name
                     .as_deref()
                     .map_or_else(|| "ChatGPT".to_string(), |n| format!("ChatGPT ({n})")),
                 client: "chatgpt".to_string(),
-                capabilities: if read_only {
-                    Capability::read_only()
-                } else {
-                    Capability::all()
-                },
+                capabilities: caps,
                 allowed_agents: if all_agents {
                     ScopeList::All
                 } else if agents.is_empty() {
@@ -452,7 +476,11 @@ fn run_expose(command: ExposeCommand) -> Result<(), String> {
                 } else {
                     ScopeList::Allow { ids: bases }
                 },
-                allowed_projects: ScopeList::All,
+                allowed_projects: if projects.is_empty() {
+                    ScopeList::All
+                } else {
+                    ScopeList::Allow { ids: projects }
+                },
                 paused: false,
                 linked: true,
                 created_at: 0,
@@ -537,6 +565,46 @@ fn run_expose(command: ExposeCommand) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn parse_expose_capabilities(
+    read_only: bool,
+    raw: &[String],
+) -> Result<std::collections::BTreeSet<adi_mcp_server::Capability>, String> {
+    use adi_mcp_server::Capability;
+
+    if read_only {
+        return Ok(Capability::read_only());
+    }
+    if raw.is_empty() {
+        return Ok(Capability::all());
+    }
+    let mut caps = std::collections::BTreeSet::new();
+    for item in raw {
+        let token = item.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let normalized = match token {
+            "status" => "status:read",
+            "knowledge_read" => "knowledge:read",
+            "knowledge_write" => "knowledge:write",
+            "tasks_read" => "tasks:read",
+            "tasks_write" => "tasks:write",
+            "agents_read" => "agents:read",
+            "agents_chat" => "agents:chat",
+            "agents_stop" => "agents:stop",
+            other => other,
+        };
+        let parsed = Capability::from_scope_str(normalized);
+        if parsed.is_empty() {
+            return Err(format!(
+                "unknown capability `{token}` (expected status:read, knowledge:read, knowledge:write, tasks:read, tasks:write, agents:read, agents:chat, agents:stop, adi:read, or adi:all)"
+            ));
+        }
+        caps.extend(parsed);
+    }
+    Ok(caps)
 }
 
 /// Read `--transport`, or infer it from whichever of `--url`/`--command` was actually given, and
@@ -796,6 +864,61 @@ mod tests {
         assert!(
             build_transport(Some("carrier-pigeon"), None, vec![], None, vec![], vec![]).is_err()
         );
+    }
+
+    #[test]
+    fn expose_pair_and_join_accept_projects_and_capabilities() {
+        let McpCommand::Expose {
+            command:
+                ExposeCommand::Pair {
+                    projects,
+                    capabilities,
+                    read_only,
+                    ..
+                },
+        } = parse(&[
+            "expose",
+            "pair",
+            "--project",
+            "adi,website",
+            "--capability",
+            "tasks:read,knowledge_read",
+        ])
+        else {
+            panic!("expected expose pair");
+        };
+        assert!(!read_only);
+        assert_eq!(projects, vec!["adi".to_string(), "website".to_string()]);
+        let caps = parse_expose_capabilities(read_only, &capabilities).expect("caps");
+        assert!(caps.contains(&adi_mcp_server::Capability::TasksRead));
+        assert!(caps.contains(&adi_mcp_server::Capability::KnowledgeRead));
+        assert!(!caps.contains(&adi_mcp_server::Capability::TasksWrite));
+
+        let McpCommand::Expose {
+            command:
+                ExposeCommand::Join {
+                    join_code,
+                    projects,
+                    capabilities,
+                    ..
+                },
+        } = parse(&[
+            "expose",
+            "join",
+            "ABCD-1234",
+            "--projects",
+            "adi",
+            "--capability",
+            "status",
+        ])
+        else {
+            panic!("expected expose join");
+        };
+        assert_eq!(join_code, "ABCD-1234");
+        assert_eq!(projects, vec!["adi".to_string()]);
+        let join_caps = parse_expose_capabilities(false, &capabilities).expect("join caps");
+        assert_eq!(join_caps.len(), 1);
+        assert!(join_caps.contains(&adi_mcp_server::Capability::Status));
     }
 
     #[test]

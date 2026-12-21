@@ -4,13 +4,13 @@
 
 > The adi app: a Rust HTTP backend serving a control-panel SPA at / and a JSON API at /api, fronted by adi-hive at app.adi.
 
-39 structs · 2 enums · 2 type aliases across 13 files.
+41 structs · 3 enums · 2 type aliases across 13 files.
 
 ## Index
 
 - [`src/awaits.rs`](#srcawaitsrs) — `Posted`, `Isolated`
-- [`src/calls.rs`](#srccallsrs) — `CallPeerInfo`, `ActiveCallRoom`, `ActiveCallsResponse`, `ClientControl`, `PeerMediaQueueInner`, `PeerMediaQueue`, `PeerHandle`, `RoomState`, `CallHub`
-- [`src/custom_chats.rs`](#srccustom_chatsrs) — `RemoteRunId`
+- [`src/calls.rs`](#srccallsrs) — `CallPeerInfo`, `ActiveCallRoom`, `ActiveCallsResponse`, `ClientControl`, `WriterDirect`, `PeerMediaQueueInner`, `PeerMediaQueue`, `PeerHandle`, `RoomState`, `CallHub`
+- [`src/custom_chats.rs`](#srccustom_chatsrs) — `RemoteRunId`, `RelayState`, `SyncRoomResult`
 - [`src/leases.rs`](#srcleasesrs) — `LeaseGranted`, `LeaseRevoked`, `Lease`, `LeaseTable`, `LeaseSummary`, `SessionInfo`, `SealedEntry`, `UnlockRequest`, `RenewRequest`
 - [`src/live.rs`](#srclivers) — `Watch`, `Topic`, `Inner`, `Hub`
 - [`src/main.rs`](#srcmainrs) — `App`, `MeshCtl`, `Reads`, `EmbeddedHit`
@@ -103,6 +103,16 @@ enum ClientControl {
     Rename {
         name: String,
     },
+    Ping,
+}
+```
+
+### enum `WriterDirect`
+
+```rust
+enum WriterDirect {
+    Pong(Vec<u8>),
+    Text(String),
 }
 ```
 
@@ -171,6 +181,28 @@ pub struct CallHub {
 struct RemoteRunId {
     #[serde(default)]
     run_id: String,
+}
+```
+
+### struct `RelayState`
+
+```rust
+#[derive(Debug, Default, Clone)]
+struct RelayState {
+    last_human_msg_id: Option<String>,
+    relay_rounds: usize,
+}
+```
+
+### struct `SyncRoomResult`
+
+```rust
+#[derive(Debug, Default)]
+struct SyncRoomResult {
+    mutated: bool,
+    running_agents: Vec<String>,
+    pending_questions: Vec<CustomChatPendingQuestion>,
+    sync_errors: Vec<String>,
 }
 ```
 

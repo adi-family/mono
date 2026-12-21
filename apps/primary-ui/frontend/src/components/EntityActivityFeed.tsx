@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUp, ArrowUpRight, AtSign, Bot, LoaderCircle } from "lucide-react";
+import { ArrowUp, ArrowUpRight, AtSign, Bot, LoaderCircle, Square, StickyNote } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { Button, cn } from "@design-system/ui";
 
-import { adiRefRawId, formatAdiRef, type AdiRef } from "../lib/adi-refs";
-import { getAgents, savedAgents, startConversation, type Agent } from "../lib/app-chat";
+import { formatAdiRef, type AdiRef } from "../lib/adi-refs";
+import {
+  getAgents,
+  savedAgents,
+  startConversation,
+  stopConversation,
+  type Agent,
+} from "../lib/app-chat";
 import { chooseAgentName, isLaunchable } from "../lib/app-chat-model";
 import { chatQueryKeys } from "../lib/app-chat-queries";
 import { conversationHref } from "../lib/app-chat-transcript";
@@ -16,6 +22,7 @@ import {
   formatFullTimestamp,
   formatTimelineStamp,
   parseTaskAgentPrompt,
+  promptReferencesEntity,
 } from "../lib/tasks";
 import { AgentAvatar } from "./AgentAvatar";
 import { ChatMarkdown } from "./ChatMarkdown";
@@ -59,18 +66,45 @@ export function ConversationCommentCard({
   agent,
   source,
   dataSlot = "entity-conversation-link",
+  onStopped,
 }: {
   conv: EntityConversationSummary;
   agent: Agent | undefined;
   source?: string;
   dataSlot?: string;
+  onStopped?: () => void;
 }) {
   const navigate = useNavigate();
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState("");
   const href = conversationHref({ agent: conv.agent, runId: conv.run_id, source });
   const displayName = agent?.displayName ?? conv.agent;
   const trimmedTitle = conv.title.trim();
   const trimmedPreview = conv.preview.trim();
   const showPreview = Boolean(trimmedPreview && trimmedPreview !== trimmedTitle);
+
+  useEffect(() => {
+    if (!conv.running) {
+      setStopping(false);
+      setStopError("");
+    }
+  }, [conv.running]);
+
+  async function handleStop(event: React.MouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (stopping) return;
+    setStopping(true);
+    setStopError("");
+    try {
+      await stopConversation({ agent: conv.agent, runId: conv.run_id, source });
+      onStopped?.();
+    } catch (cause) {
+      setStopError(cause instanceof Error ? cause.message : "Could not stop the run.");
+    } finally {
+      setStopping(false);
+    }
+  }
 
   return (
     <div
@@ -102,6 +136,24 @@ export function ConversationCommentCard({
             Running
           </span>
         )}
+        {conv.running && (
+          <button
+            type="button"
+            data-slot="stop-conversation-run"
+            disabled={stopping}
+            onClick={(event) => void handleStop(event)}
+            aria-label={`Stop ${displayName} run`}
+            title="Stop running agent"
+            className="border-border bg-background/80 text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive inline-flex h-5 items-center gap-1 rounded-md border px-1.5 text-[10px] font-medium transition-colors disabled:opacity-50"
+          >
+            {stopping ? (
+              <LoaderCircle aria-hidden="true" className="size-2.5 motion-safe:animate-spin" />
+            ) : (
+              <Square aria-hidden="true" className="size-2.5 fill-current" />
+            )}
+            Stop
+          </button>
+        )}
         <span className="text-muted-foreground ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
           {typeof conv.turn_count === "number" && (
             <span>
@@ -129,6 +181,11 @@ export function ConversationCommentCard({
             <ChatMarkdown source={source}>{trimmedPreview}</ChatMarkdown>
           </div>
         )}
+        {stopError && (
+          <p role="alert" className="text-destructive text-[11px]">
+            {stopError}
+          </p>
+        )}
       </div>
     </div>
   );
@@ -149,11 +206,15 @@ export interface InlineAgentComposerProps {
   /** Direction for the @mention popover (`"below"` when composer is at top, `"above"` when at bottom). */
   menuPlacement?: "above" | "below";
   onStarted: (conversation: EntityConversationSummary) => void;
+  /** Optional plain-note handler (e.g. append note to task details without dispatching an agent). */
+  onAddNote?: (text: string) => Promise<void>;
+  notePlaceholder?: string;
 }
 
 /**
- * Comment-style inline `@agent` prompt composer. Supports `@agent` autocomplete,
- * `[[adi:...]]` pasted chips, Enter-to-run, and automatic prepending of `entityRef`.
+ * Comment-style inline `@agent` prompt composer. Supports `@agent` autocomplete (caret-aware),
+ * `[[adi:...]]` pasted chips and `[[` picker, Enter-to-run, automatic prepending of `entityRef`,
+ * and an optional plain "Add note" mode when `onAddNote` is supplied.
  */
 export function InlineAgentComposer({
   resetKey,
@@ -168,8 +229,12 @@ export function InlineAgentComposer({
   dataSlot = "entity-comment-composer",
   menuPlacement = "below",
   onStarted,
+  onAddNote,
+  notePlaceholder = "Add a plain note or status update (no agent run)…",
 }: InlineAgentComposerProps) {
+  const [mode, setMode] = useState<"agent" | "note">("agent");
   const [draft, setDraft] = useState("");
+  const [caretOffset, setCaretOffset] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -178,10 +243,14 @@ export function InlineAgentComposer({
 
   useEffect(() => {
     setDraft("");
+    setCaretOffset(0);
     setError("");
     setMentionDismissed(false);
     setMentionIndex(0);
+    setMode("agent");
   }, [resetKey]);
+
+  const effectiveMode = onAddNote ? mode : "agent";
 
   const fallbackAgent = useMemo(() => {
     const desired = preferredAgent?.trim() || undefined;
@@ -189,8 +258,11 @@ export function InlineAgentComposer({
   }, [launchableAgents, preferredAgent]);
 
   const activeMention = useMemo(
-    () => (mentionDismissed ? null : detectTrailingAtMention(draft)),
-    [draft, mentionDismissed],
+    () =>
+      effectiveMode === "agent" && !mentionDismissed
+        ? detectTrailingAtMention(draft, caretOffset)
+        : null,
+    [effectiveMode, draft, caretOffset, mentionDismissed],
   );
   const mentionCandidates = useMemo(
     () => (activeMention ? filterMentionAgents(agents, activeMention.query, preferredAgent) : []),
@@ -208,11 +280,21 @@ export function InlineAgentComposer({
   };
 
   function applyMention(agent: Agent) {
-    const mention = detectTrailingAtMention(draft);
-    const next = mention
-      ? `${draft.slice(0, mention.start)}@${agent.name} `
-      : `${draft ? `${draft.trimEnd()} ` : ""}@${agent.name} `;
+    const mention = detectTrailingAtMention(draft, caretOffset);
+    let next: string;
+    let nextCaret: number;
+    if (mention) {
+      const before = draft.slice(0, mention.start);
+      const after = draft.slice(mention.end).replace(/^ /, "");
+      const inserted = `@${agent.name} `;
+      next = `${before}${inserted}${after}`;
+      nextCaret = before.length + inserted.length;
+    } else {
+      next = `${draft ? `${draft.trimEnd()} ` : ""}@${agent.name} `;
+      nextCaret = next.length;
+    }
     setDraft(next);
+    setCaretOffset(nextCaret);
     setError("");
     setMentionDismissed(true);
     setMentionIndex(0);
@@ -224,14 +306,38 @@ export function InlineAgentComposer({
   }
 
   const parsedPreview = useMemo(
-    () => (draft.trim() ? parseTaskAgentPrompt(draft, agents, fallbackAgent) : null),
-    [draft, agents, fallbackAgent],
+    () =>
+      effectiveMode === "agent" && draft.trim()
+        ? parseTaskAgentPrompt(draft, agents, fallbackAgent)
+        : null,
+    [effectiveMode, draft, agents, fallbackAgent],
   );
   const resolvedAgentLabel =
     parsedPreview && parsedPreview.ok ? parsedPreview.agent : fallbackAgent;
 
   async function handleSubmit() {
     if (submitting) return;
+
+    if (effectiveMode === "note" && onAddNote) {
+      const trimmed = draft.trim();
+      if (!trimmed) {
+        setError("Write a note to save.");
+        return;
+      }
+      setSubmitting(true);
+      setError("");
+      try {
+        await onAddNote(trimmed);
+        setDraft("");
+        setCaretOffset(0);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "Could not save the note.");
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     const parsed = parseTaskAgentPrompt(draft, agents, fallbackAgent);
     if (!parsed.ok) {
       setError(parsed.error);
@@ -241,14 +347,14 @@ export function InlineAgentComposer({
     setSubmitting(true);
     setError("");
     try {
-      const rawId = adiRefRawId(entityRef);
-      const includesEntity = rawId ? parsed.prompt.includes(rawId) : false;
+      const includesEntity = promptReferencesEntity(parsed.prompt, entityRef);
       const message = includesEntity
         ? parsed.prompt
         : `${formatAdiRef(entityRef)}\n\n${parsed.prompt}`;
 
       const started = await startConversation(parsed.agent, message, { source });
       setDraft("");
+      setCaretOffset(0);
       setMentionDismissed(false);
 
       onStarted({
@@ -361,9 +467,13 @@ export function InlineAgentComposer({
         <RichComposerInput
           value={draft}
           onChange={handleDraftChange}
+          onCaretChange={setCaretOffset}
+          source={source}
           disabled={submitting}
-          inputLabel={inputLabel}
-          placeholder={placeholderForAgent(fallbackAgent)}
+          inputLabel={effectiveMode === "note" ? "Add a plain note" : inputLabel}
+          placeholder={
+            effectiveMode === "note" ? notePlaceholder : placeholderForAgent(fallbackAgent)
+          }
           ariaDescribedBy={error ? errorId : ""}
           className="text-foreground max-h-40 min-h-10 w-full rounded-md px-1 py-0.5 text-[13px] leading-5 outline-none"
           sendOnEnter={true}
@@ -373,55 +483,117 @@ export function InlineAgentComposer({
           onKeyDownIntercept={handleComposerKeyDown}
         />
 
-        <div className="flex items-center justify-between gap-2 pt-0.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
           <div className="flex min-w-0 items-center gap-1.5">
-            <button
-              type="button"
-              aria-label="Mention an agent"
-              title="Insert @agent mention"
-              disabled={submitting || launchableAgents.length === 0}
-              onClick={() => {
-                const next = draft.endsWith(" ") || !draft ? `${draft}@` : `${draft} @`;
-                setDraft(next);
-                setMentionDismissed(false);
-                setMentionIndex(0);
-                requestAnimationFrame(() => {
-                  composerBoxRef.current
-                    ?.querySelector<HTMLElement>("[data-slot=chat-composer-input]")
-                    ?.focus({ preventScroll: true });
-                });
-              }}
-              className="text-muted-foreground hover:bg-muted/70 hover:text-foreground inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors disabled:opacity-40"
-            >
-              <AtSign aria-hidden="true" className="size-3" />
-              <span>{resolvedAgentLabel || "agent"}</span>
-            </button>
+            {onAddNote && (
+              <div
+                role="tablist"
+                aria-label="Composer mode"
+                className="bg-muted/70 inline-flex rounded-md p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveMode === "agent"}
+                  disabled={submitting}
+                  onClick={() => {
+                    setMode("agent");
+                    setError("");
+                  }}
+                  className={cn(
+                    "inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors",
+                    effectiveMode === "agent"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <Bot aria-hidden="true" className="size-3" />
+                  Ask agent
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={effectiveMode === "note"}
+                  disabled={submitting}
+                  onClick={() => {
+                    setMode("note");
+                    setMentionDismissed(true);
+                    setError("");
+                  }}
+                  className={cn(
+                    "inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors",
+                    effectiveMode === "note"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <StickyNote aria-hidden="true" className="size-3" />
+                  Add note
+                </button>
+              </div>
+            )}
+
+            {effectiveMode === "agent" && (
+              <button
+                type="button"
+                aria-label="Mention an agent"
+                title="Insert @agent mention"
+                disabled={submitting || launchableAgents.length === 0}
+                onClick={() => {
+                  const next = draft.endsWith(" ") || !draft ? `${draft}@` : `${draft} @`;
+                  setDraft(next);
+                  setCaretOffset(next.length);
+                  setMentionDismissed(false);
+                  setMentionIndex(0);
+                  requestAnimationFrame(() => {
+                    composerBoxRef.current
+                      ?.querySelector<HTMLElement>("[data-slot=chat-composer-input]")
+                      ?.focus({ preventScroll: true });
+                  });
+                }}
+                className="text-muted-foreground hover:bg-muted/70 hover:text-foreground inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors disabled:opacity-40"
+              >
+                <AtSign aria-hidden="true" className="size-3" />
+                <span>{resolvedAgentLabel || "agent"}</span>
+              </button>
+            )}
             <span className="text-muted-foreground/75 hidden truncate text-[11px] sm:inline">
-              Enter to run · Shift+Enter for newline
+              {effectiveMode === "note"
+                ? "Enter to save · Appends to details"
+                : "Enter to run · [[ to link"}
             </span>
           </div>
 
           <Button
             type="submit"
-            size="icon"
-            className="size-7 shrink-0"
-            aria-label="Run agent"
+            size="sm"
+            className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+            aria-label={effectiveMode === "note" ? "Save note" : "Run agent"}
             disabled={
-              submitting || !draft.trim() || (!resolvedAgentLabel && !draft.trim().startsWith("@"))
+              submitting ||
+              !draft.trim() ||
+              (effectiveMode === "agent" && !resolvedAgentLabel && !draft.trim().startsWith("@"))
             }
             disabledReason={
               submitting
-                ? "Starting conversation…"
+                ? effectiveMode === "note"
+                  ? "Saving note…"
+                  : "Starting conversation…"
                 : !draft.trim()
-                  ? "Write a message to run an agent."
+                  ? effectiveMode === "note"
+                    ? "Write a note to save."
+                    : "Write a message to run an agent."
                   : "Choose an agent with @agent."
             }
           >
             {submitting ? (
               <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+            ) : effectiveMode === "note" ? (
+              <StickyNote aria-hidden="true" className="size-3" />
             ) : (
               <ArrowUp aria-hidden="true" className="size-3.5" />
             )}
+            <span>{effectiveMode === "note" ? "Save note" : "Run"}</span>
           </Button>
         </div>
       </form>

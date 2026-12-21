@@ -5,8 +5,6 @@
 //! knowledge bases.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use adi_config::{Config, Timestamped, now_unix};
 use serde::{Deserialize, Serialize};
@@ -283,19 +281,35 @@ impl GrantManifest {
         Ok(())
     }
 
-    /// Check whether this grant may access `project` (empty/none means unscoped task).
+    /// Check whether this grant may access `project`.
+    ///
+    /// Unscoped (`None` / empty) items are only permitted when `allowed_projects` is
+    /// [`ScopeList::All`]; restricted grants (`ScopeList::None` or `ScopeList::Allow`) deny
+    /// unscoped items as well as disallowed project ids.
     ///
     /// # Errors
     /// Returns [`Error::Forbidden`] if `project` is outside `allowed_projects`.
     pub fn require_project(&self, project: Option<&str>) -> Result<()> {
-        if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty())
-            && !self.allowed_projects.allows(p)
-        {
-            return Err(Error::Forbidden(format!(
-                "grant is not allowed to access project `{p}`"
-            )));
+        let normalized = project.map(str::trim).filter(|s| !s.is_empty());
+        match (&self.allowed_projects, normalized) {
+            (ScopeList::All, _) => Ok(()),
+            (ScopeList::None, _) => Err(Error::Forbidden(
+                "grant is not allowed to access any projects".to_string(),
+            )),
+            (ScopeList::Allow { ids }, Some(p)) => {
+                if ids.iter().any(|item| item == p) {
+                    Ok(())
+                } else {
+                    Err(Error::Forbidden(format!(
+                        "grant is not allowed to access project `{p}`"
+                    )))
+                }
+            }
+            (ScopeList::Allow { .. }, None) => Err(Error::Forbidden(
+                "grant is restricted to specific projects and cannot access unscoped items"
+                    .to_string(),
+            )),
         }
-        Ok(())
     }
 }
 
@@ -306,16 +320,10 @@ pub struct Grant {
     pub manifest: GrantManifest,
 }
 
-static ID_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Mint a sortable grant id (`<unix_millis>-<seq>`).
+/// Mint a cryptographically random, non-guessable grant id (UUID v4).
 #[must_use]
 pub fn new_grant_id() -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{ms:013}-{seq:04}")
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn validate_id(id: &str) -> Result<()> {
@@ -377,7 +385,12 @@ impl Grants {
                 out.push(grant);
             }
         }
-        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out.sort_by(|a, b| {
+            b.manifest
+                .created_at
+                .cmp(&a.manifest.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         Ok(out)
     }
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useForm } from "react-hook-form";
 import { Button } from "@design-system/ui";
+import { smartPasteAdiTextIntoTextarea } from "../../lib/adi-refs";
 import type { NewTaskInput, ProjectOption, TaskRow, UpdateTaskInput } from "../../lib/tasks";
 
 interface TaskFormValues {
@@ -42,6 +43,7 @@ export function TaskFormDialog({
   const {
     register,
     handleSubmit,
+    setValue,
     formState: { errors },
   } = useForm<TaskFormValues>({
     defaultValues:
@@ -213,9 +215,16 @@ export function TaskFormDialog({
           <span className="text-muted-foreground font-medium">Details</span>
           <textarea
             rows={4}
-            placeholder="Instructions, context, or acceptance notes (Markdown supported)"
+            placeholder="Instructions, context, or acceptance notes (Markdown & pasted ADI links supported)"
             className={`${inputClass} resize-y`}
             {...register("details")}
+            onPaste={(event) => {
+              const next = smartPasteAdiTextIntoTextarea(event.clipboardData, event.currentTarget);
+              if (next !== null) {
+                event.preventDefault();
+                setValue("details", next, { shouldDirty: true });
+              }
+            }}
           />
         </label>
 

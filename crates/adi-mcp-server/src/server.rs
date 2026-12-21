@@ -1,6 +1,7 @@
 //! MCP Streamable HTTP JSON-RPC 2.0 server dispatcher.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 use adi_agents::Agents;
 use adi_config::Config;
@@ -33,6 +34,35 @@ pub struct McpServer {
     projects: Projects,
     knowledge: Arc<dyn KnowledgeClient>,
     node_id: String,
+    /// Negotiated widget MIME type per client key (`MCP_APP_MIME` vs legacy `SKYBRIDGE_MIME`).
+    client_ui_mime: Arc<RwLock<HashMap<String, &'static str>>>,
+}
+
+fn negotiate_ui_mime(params: Option<&Value>) -> &'static str {
+    let Some(caps) = params.and_then(|p| p.get("capabilities")) else {
+        return crate::widgets::MCP_APP_MIME;
+    };
+    let ext = caps
+        .get("extensions")
+        .and_then(|e| e.get(crate::widgets::MCP_APP_EXTENSION));
+    match ext {
+        Some(ui_ext) => {
+            let mimes = ui_ext.get("mimeTypes").and_then(Value::as_array);
+            let supports_mcp_app = mimes.is_none_or(|arr| {
+                arr.is_empty()
+                    || arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|m| m == crate::widgets::MCP_APP_MIME)
+            });
+            if supports_mcp_app {
+                crate::widgets::MCP_APP_MIME
+            } else {
+                crate::widgets::SKYBRIDGE_MIME
+            }
+        }
+        None => crate::widgets::SKYBRIDGE_MIME,
+    }
 }
 
 impl McpServer {
@@ -52,6 +82,7 @@ impl McpServer {
             projects: Projects::with_config(config),
             knowledge,
             node_id: nid,
+            client_ui_mime: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -59,6 +90,30 @@ impl McpServer {
     #[must_use]
     pub fn node_id(&self) -> &str {
         &self.node_id
+    }
+
+    fn ui_mime_for(&self, grant: &GrantManifest) -> &'static str {
+        let key = if grant.client.trim().is_empty() {
+            "default"
+        } else {
+            grant.client.trim()
+        };
+        self.client_ui_mime
+            .read()
+            .ok()
+            .and_then(|map| map.get(key).copied())
+            .unwrap_or(crate::widgets::MCP_APP_MIME)
+    }
+
+    fn set_ui_mime_for(&self, grant: &GrantManifest, mime: &'static str) {
+        let key = if grant.client.trim().is_empty() {
+            "default".to_string()
+        } else {
+            grant.client.trim().to_string()
+        };
+        if let Ok(mut map) = self.client_ui_mime.write() {
+            map.insert(key, mime);
+        }
     }
 
     /// Process one raw Streamable HTTP JSON-RPC 2.0 body under `grant`.
@@ -99,14 +154,24 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .filter(|v| !v.is_empty())
                     .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                let negotiated_mime = negotiate_ui_mime(req.params.as_ref());
+                self.set_ui_mime_for(grant, negotiated_mime);
+                let mut capabilities = json!({
+                    "tools": { "listChanged": false },
+                    "resources": { "listChanged": false },
+                });
+                if negotiated_mime == crate::widgets::MCP_APP_MIME {
+                    capabilities["extensions"] = json!({
+                        crate::widgets::MCP_APP_EXTENSION: {
+                            "mimeTypes": [crate::widgets::MCP_APP_MIME],
+                        }
+                    });
+                }
                 JsonRpcResponse::ok(
                     id,
                     json!({
                         "protocolVersion": protocol,
-                        "capabilities": {
-                            "tools": { "listChanged": false },
-                            "resources": { "listChanged": false },
-                        },
+                        "capabilities": capabilities,
                         "serverInfo": {
                             "name": SERVER_NAME,
                             "version": SERVER_VERSION,
@@ -150,7 +215,11 @@ impl McpServer {
                 JsonRpcResponse::ok(id, serde_json::to_value(result).unwrap_or(Value::Null))
             }
             "resources/list" => {
-                JsonRpcResponse::ok(id, json!({ "resources": crate::widgets::list_resources() }))
+                let mime = self.ui_mime_for(grant);
+                JsonRpcResponse::ok(
+                    id,
+                    json!({ "resources": crate::widgets::list_resources_for_mime(mime) }),
+                )
             }
             "resources/read" => {
                 let uri = req
@@ -159,7 +228,8 @@ impl McpServer {
                     .and_then(|p| p.get("uri"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                match crate::widgets::read_resource(uri) {
+                let mime = self.ui_mime_for(grant);
+                match crate::widgets::read_resource_for_mime(uri, mime) {
                     Some(content) => JsonRpcResponse::ok(id, content),
                     None => JsonRpcResponse::err(id, -32602, format!("resource not found: {uri}")),
                 }

@@ -270,6 +270,123 @@ function useComposerState() {
   }
 
   /**
+   * Send a programmatic message (e.g. from an MCP App or interactive snippet `ui/message`) without
+   * clearing the user's active composer draft or stealing staged composer attachments, and awaiting
+   * the actual HTTP delivery so failures reject instead of producing false "Sent" receipts.
+   */
+  async function sendProgrammaticMessage(
+    message: string,
+    mode: "regular" | "asap" = "regular",
+  ): Promise<void> {
+    const key = selectionKey;
+    if (invalidSource) throw new Error(invalidSourceMessage);
+    if (!agent) throw new Error("Choose an agent before sending a message.");
+    if (sending.current.has(key))
+      throw new Error("A message is already being sent to this conversation.");
+    if (!message.trim()) throw new Error("Message cannot be empty.");
+
+    const targetActive = active;
+    const targetAgent = agent;
+    const targetSource = activeSource;
+    const baselineSeq = latestTurnSeq(snapshot?.saved ? undefined : snapshot);
+
+    sendErrors.dismiss(key);
+    sending.current.add(key);
+    setPendingSends((current) => ({
+      ...current,
+      [key]: {
+        key,
+        agent: targetAgent,
+        source: targetSource,
+        text: message,
+        images: [],
+        mode,
+        isNewThread: !targetActive,
+      },
+    }));
+
+    try {
+      if (targetActive) {
+        adoptResponse(
+          await deliverReply(targetActive, message, { attachments: [], mode }, baselineSeq),
+        );
+      } else {
+        const created = await startConversation(targetAgent, message, {
+          source: targetSource,
+          attachments: [],
+        });
+        recordLaunch({
+          agent: created.agent,
+          ...(created.source ? { source: created.source } : {}),
+        });
+        const now = Date.now();
+        const optimisticPeek: AgentPeek = {
+          name: created.agent,
+          run_id: created.runId,
+          running: true,
+          answerable: true,
+          interactive: false,
+          caps: {},
+          cwd: "",
+          output: "",
+          turns: [
+            {
+              role: "user",
+              text: message,
+              seq: 1,
+              at: now,
+              pending: false,
+              queued: false,
+              images: [],
+              steps: [],
+            },
+            {
+              role: "assistant",
+              text: "",
+              seq: 2,
+              at: now,
+              pending: true,
+              queued: false,
+              images: [],
+              steps: [],
+            },
+          ],
+          total_turns: 2,
+          state: "running",
+          awaits: [],
+        };
+        queryClient.setQueryData(chatQueryKeys.snapshot(created, snapshotPageSize), optimisticPeek);
+        const createdKey = selectionKeyOf(created, created.agent, created.source);
+        // Carry the user's untouched composer draft onto the newly opened thread.
+        setDrafts((current) => {
+          const existingDraft = current[key];
+          if (!existingDraft) return current;
+          return { ...current, [createdKey]: current[createdKey] || existingDraft };
+        });
+        if (isCurrentSelection(key)) openConversation(created);
+      }
+      setPendingSends((current) => {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      void refresh();
+    } catch (error) {
+      setPendingSends((current) => {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      sendErrors.report(key, errorText(error));
+      throw error;
+    } finally {
+      sending.current.delete(key);
+    }
+  }
+
+  /**
    * Resets the conversation to just before a sent message and puts that message, with its
    * attachments, back in the composer. Resolves to whether the conversation was reset.
    */
@@ -377,6 +494,7 @@ function useComposerState() {
     removeImage: (id: string) =>
       updateImages(selectionKey, (images) => images.filter((image) => image.id !== id)),
     sendMessage,
+    sendProgrammaticMessage,
     editMessage,
     /** The newest conversation is about to replace an unaddressed chat page. */
     openingRecent,

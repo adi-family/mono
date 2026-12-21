@@ -225,6 +225,7 @@ export type AnalyticsSummary = {
   agents: AgentAnalyticsRow[];
   idleAgents: AgentAnalyticsRow[];
   activityBuckets: ActivityBucket[];
+  activityBucketsTruncated: boolean;
   outcomes: OutcomeBucket[];
 };
 
@@ -332,13 +333,31 @@ function inTimeBounds(ts: number, since: number | null, until: number | null): b
   return true;
 }
 
+function findBucketIndex(starts: readonly number[], ts: number): number {
+  const n = starts.length - 1;
+  if (n <= 0 || ts < starts[0] || ts >= starts[n]) return -1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ts < starts[mid]) {
+      hi = mid - 1;
+    } else if (ts >= starts[mid + 1]) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
+
 function buildActivityBuckets(
   runs: AgentRunInfo[],
   since: number | null,
   until: number | null,
   nowMs: number,
   division: ActivityBucketDivision = "auto",
-): ActivityBucket[] {
+): { buckets: ActivityBucket[]; truncated: boolean } {
   const end = until ?? nowMs;
   let start = since;
   if (start === null) {
@@ -351,16 +370,17 @@ function buildActivityBuckets(
   const spanTotal = Math.max(1, end - start);
 
   // Pick bucket size from explicit division or auto-fit roughly 12–32 readable bars.
-  let stepMs: number;
+  let stepMs = MS_PER_DAY;
   let mode: "minute" | "hour" | "day";
+  let daysPerBucket = 1;
   let maxBuckets = 48;
   if (division === "hour") {
     stepMs = MS_PER_HOUR;
     mode = "hour";
     maxBuckets = 24 * 14; // Up to 14 days of hourly bars
   } else if (division === "day") {
-    stepMs = MS_PER_DAY;
     mode = "day";
+    daysPerBucket = 1;
     maxBuckets = 90;
   } else if (spanTotal <= 2 * MS_PER_HOUR) {
     stepMs = 5 * 60_000;
@@ -370,18 +390,73 @@ function buildActivityBuckets(
     mode = "hour";
   } else {
     const days = Math.ceil(spanTotal / MS_PER_DAY);
-    stepMs = days <= 31 ? MS_PER_DAY : Math.ceil(days / 30) * MS_PER_DAY;
+    daysPerBucket = days <= 31 ? 1 : Math.ceil(days / 30);
     mode = "day";
+  }
+
+  if (mode === "day") {
+    // Align daily buckets to local midnight so days match the user's calendar and stay DST-safe.
+    const startDay = new Date(start);
+    startDay.setHours(0, 0, 0, 0);
+    const endDay = new Date(end);
+    endDay.setHours(0, 0, 0, 0);
+
+    const totalCalDays = Math.max(
+      1,
+      Math.round((endDay.getTime() - startDay.getTime()) / MS_PER_DAY) + 1,
+    );
+    const rawCount = Math.ceil(totalCalDays / daysPerBucket);
+    const truncated = rawCount > maxBuckets;
+    const count = Math.max(1, Math.min(maxBuckets, rawCount));
+
+    const anchor = truncated ? endDay : startDay;
+    const baseYear = anchor.getFullYear();
+    const baseMonth = anchor.getMonth();
+    const baseDate = truncated ? anchor.getDate() - (count - 1) * daysPerBucket : anchor.getDate();
+
+    const starts: number[] = [];
+    const buckets: ActivityBucket[] = [];
+    for (let i = 0; i <= count; i++) {
+      starts.push(
+        new Date(baseYear, baseMonth, baseDate + i * daysPerBucket, 0, 0, 0, 0).getTime(),
+      );
+    }
+    for (let i = 0; i < count; i++) {
+      const at = starts[i];
+      const d = new Date(at);
+      const dateStr = d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      buckets.push({
+        key: String(at),
+        label: dateStr,
+        shortLabel: String(d.getDate()),
+        runs: 0,
+        costMicroUsd: 0,
+        errors: 0,
+      });
+    }
+
+    for (const run of runs) {
+      if (run.started_at <= 0) continue;
+      const idx = findBucketIndex(starts, run.started_at);
+      if (idx >= 0 && idx < buckets.length) {
+        buckets[idx].runs += 1;
+        buckets[idx].costMicroUsd += run.outcome?.cost_micro_usd ?? 0;
+        if (run.outcome?.is_error) buckets[idx].errors += 1;
+      }
+    }
+
+    return { buckets, truncated };
   }
 
   let first = Math.floor(start / stepMs) * stepMs;
   const rawCount = Math.floor((end - first) / stepMs) + 1;
-  if (rawCount > maxBuckets) {
+  const truncated = rawCount > maxBuckets;
+  if (truncated) {
     // Anchor on the latest `maxBuckets` slots so recent activity is always shown.
     first = Math.floor(end / stepMs) * stepMs - (maxBuckets - 1) * stepMs;
   }
   const count = Math.max(1, Math.min(maxBuckets, Math.floor((end - first) / stepMs) + 1));
-  const crossesDays = mode !== "day" && end - first > MS_PER_DAY;
+  const crossesDays = end - first > MS_PER_DAY;
   const buckets: ActivityBucket[] = [];
 
   for (let i = 0; i < count; i++) {
@@ -389,13 +464,9 @@ function buildActivityBuckets(
     const d = new Date(at);
     const timeStr = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
     const dateStr = d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-    const label = mode === "day" ? dateStr : crossesDays ? `${dateStr}, ${timeStr}` : timeStr;
+    const label = crossesDays ? `${dateStr}, ${timeStr}` : timeStr;
     const shortLabel =
-      mode === "day"
-        ? String(d.getDate())
-        : mode === "hour"
-          ? `${d.getHours()}h`
-          : `${String(d.getMinutes()).padStart(2, "0")}`;
+      mode === "hour" ? `${d.getHours()}h` : `${String(d.getMinutes()).padStart(2, "0")}`;
     buckets.push({
       key: String(at),
       label,
@@ -416,7 +487,7 @@ function buildActivityBuckets(
     }
   }
 
-  return buckets;
+  return { buckets, truncated };
 }
 
 export function computeAnalytics(
@@ -565,6 +636,8 @@ export function computeAnalytics(
     .filter((r) => r.defined && r.state === "never_run")
     .sort((a, b) => a.name.localeCompare(b.name));
 
+  const activity = buildActivityBuckets(filteredRuns, since, until, nowMs, activityDivision);
+
   return {
     definedAgents: rows.filter((r) => r.defined).length,
     busyAgents: rows.filter((r) => r.running > 0 || r.liveSession).length,
@@ -577,7 +650,8 @@ export function computeAnalytics(
     busyNow,
     agents: rows,
     idleAgents,
-    activityBuckets: buildActivityBuckets(filteredRuns, since, until, nowMs, activityDivision),
+    activityBuckets: activity.buckets,
+    activityBucketsTruncated: activity.truncated,
     outcomes,
   };
 }

@@ -1,6 +1,7 @@
 export interface Env {
   ROUTER_SECRET: string;
   ROUTER_URL?: string;
+  LOCAL_APP_URL?: string;
   SHARD_COUNT?: string;
   OPENAI_APPS_CHALLENGE?: string;
   DEMO_REVIEW_USER?: string;
@@ -26,6 +27,7 @@ export interface NodeTokenClaims {
   typ: "node";
   node_id: string;
   iat: number;
+  exp?: number;
 }
 
 export type RouterRpcFrame =
@@ -43,7 +45,8 @@ export type RouterRpcFrame =
       label: string;
       scopes: string;
     }
-  | { type: "ping" };
+  | { type: "ping" }
+  | { type: "pong" };
 
 export type NodeRpcFrame =
   | {
@@ -52,6 +55,7 @@ export type NodeRpcFrame =
       status: number;
       body?: unknown;
     }
+  | { type: "ping" }
   | { type: "pong" };
 
 /**

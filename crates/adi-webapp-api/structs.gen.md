@@ -4,7 +4,7 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-490 structs · 27 enums · 2 type aliases across 18 files.
+492 structs · 27 enums · 2 type aliases across 19 files.
 
 ## Index
 
@@ -12,6 +12,7 @@
 - [`src/graphql/knowledge.rs`](#srcgraphqlknowledgers) — `KnowledgeBaseGql`, `KnowledgeProviderGql`, `KnowledgeStateGql`, `KnowledgeNoteGql`, `KnowledgeNotesGql`, `KnowledgeHitGql`, `KnowledgeResultsGql`, `KnowledgeSavedGql`, `KnowledgeReembedGql`, `KnowledgeSimilarResponseGql`, `KnowledgeSimilarPairGql`, `KnowledgeSimilarPairsResponseGql`, `KnowledgeSimilarityPointGql`, `KnowledgeSimilarityEdgeGql`, `KnowledgeSimilarityMapResponseGql`, `CreateKnowledgeBaseInput`, `AddKnowledgeNoteInput`, `EditKnowledgeNoteInput`, `SearchKnowledgeInput`, `SimilarKnowledgeNotesInput`, `SimilarKnowledgePairsInput`, `KnowledgeSimilarityMapInput`, `KnowledgeQuery`, `KnowledgeMutation`
 - [`src/graphql/mod.rs`](#srcgraphqlmodrs) — `AppSchema`, `QueryRoot`, `MutationRoot`, `GraphqlContext`, `GraphqlCaller`, `LiveQueryCadence`, `HealthGql`, `ProjectGql`, `TaskGql`, `TaskConversationCountGql`, `TaskConversationGql`, `TaskActivityGql`, `TaskDetailGql`, `CreateProjectInput`, `CreateTaskInput`, `UpdateTaskInput`, `CoreQuery`, `CoreMutation`
 - [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `RunFilter`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
+- [`src/handlers/custom_chats.rs`](#srchandlerscustom_chatsrs) — `CustomChatPendingQuestion`, `CustomChatRoomViewEnvelope`
 - [`src/handlers/embedding_backends.rs`](#srchandlersembedding_backendsrs) — `InFlightGuard`
 - [`src/handlers/fleet.rs`](#srchandlersfleetrs) — `DroppedSources`, `DroppedSource`
 - [`src/handlers/guides.rs`](#srchandlersguidesrs) — `Guide`, `Shipped`
@@ -992,6 +993,46 @@ Every conversation with a wake registered, keyed by the pair that names one.
 
 ```rust
 struct Awaiting(std::collections::HashMap<(String, String), Vec<AgentAwait>>);
+```
+
+---
+
+## `src/handlers/custom_chats.rs`
+
+### struct `CustomChatPendingQuestion`
+
+Summary of a pending question on one of the room's linked agent runs.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CustomChatPendingQuestion {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub run_id: String,
+    #[serde(default)]
+    pub headline: String,
+}
+```
+
+### struct `CustomChatRoomViewEnvelope`
+
+Wire envelope extending `CustomChatRoomView` with optional diagnostic/interactive metadata while remaining 100% deserializable as `CustomChatRoomView`.
+
+```rust
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CustomChatRoomViewEnvelope {
+    #[serde(flatten)]
+    pub view: CustomChatRoomView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_questions: Vec<CustomChatPendingQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_id: Option<String>,
+}
 ```
 
 ---
@@ -6504,6 +6545,10 @@ pub struct NodeDashboard {
     pub icon: Option<String>,
     #[serde(default)]
     pub icon_url: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
 }
 ```
 

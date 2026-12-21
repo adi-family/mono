@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-191 structs · 54 enums · 6 type aliases across 71 files.
+191 structs · 55 enums · 6 type aliases across 71 files.
 
 ## Index
 
@@ -51,7 +51,7 @@
 - [`src/llm/prober.rs`](#srcllmproberrs) — `Verdict`, `Checked`, `Prober`, `Outcome`
 - [`src/llm/settings.rs`](#srcllmsettingsrs) — `LlmSettings`
 - [`src/marker.rs`](#srcmarkerrs) — `Woke`, `Settled`, `Marker`
-- [`src/mcp_client.rs`](#srcmcp_clientrs) — `McpAppToolInfo`, `McpAppCsp`, `McpAppResource`, `AgentServerAppCatalog`, `PoolKey`, `PoolEntry`
+- [`src/mcp_client.rs`](#srcmcp_clientrs) — `McpClientError`, `McpAppToolInfo`, `McpAppCsp`, `McpAppResource`, `AgentServerAppCatalog`, `PoolKey`, `PoolEntry`
 - [`src/mcp_servers.rs`](#srcmcp_serversrs) — `ResolvedMcpServer`, `ResolvedTransport`, `ResolvedHeader`
 - [`src/memo.rs`](#srcmemors) — `Stamp`, `Entry`, `Memo`
 - [`src/migrations.rs`](#srcmigrationsrs) — `Step`, `Pending`, `Plan`, `Applied`
@@ -2827,6 +2827,20 @@ pub enum Marker {
 
 ## `src/mcp_client.rs`
 
+### enum `McpClientError`
+
+Classified host-side MCP client failure so HTTP callers can map exact status codes.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpClientError {
+    BadRequest(String),
+    NotFound(String),
+    Forbidden(String),
+    Upstream(String),
+}
+```
+
 ### struct `McpAppToolInfo`
 
 Parsed tool descriptor with MCP Apps UI binding metadata.
@@ -2915,6 +2929,7 @@ type PoolKey = (PathBuf, String, Option<String>);
 ```rust
 struct PoolEntry {
     resolved: ResolvedMcpServer,
+    cwd: PathBuf,
     hub: Hub,
     last_used: Instant,
     tools_cache: Option<(Instant, Vec<McpAppToolInfo>)>,

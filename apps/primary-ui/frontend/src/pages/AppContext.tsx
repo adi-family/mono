@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
+  Archive,
   ArrowLeft,
   ArrowUpRight,
   BookOpen,
@@ -14,9 +15,16 @@ import {
   ListTree,
   LoaderCircle,
   MessageSquare,
+  MoreHorizontal,
+  Play,
+  Plus,
   RefreshCw,
+  RotateCcw,
+  Square,
+  Store,
+  Trash2,
 } from "lucide-react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Button, cn } from "@design-system/ui";
 
@@ -42,10 +50,18 @@ import {
 import { filesHref } from "../lib/files";
 import { setFilesSource } from "../lib/files-source";
 import {
+  archiveDashboardApp,
+  createDashboardApp,
+  deleteDashboardApp,
+  getAllDashboards,
+  getDashboardTemplates,
   getFleetMachines,
   getLocalApps,
   savedFleetMachines,
   savedLocalApps,
+  setDashboardAppProject,
+  startMarketplaceDashboard,
+  unarchiveDashboardApp,
   type HomeApp,
 } from "../lib/home-apps";
 import { knowledgeKey, loadKnowledge } from "../lib/knowledge";
@@ -60,8 +76,14 @@ import {
 } from "../lib/tasks";
 import { setTasksSource } from "../lib/tasks-source";
 
+const RECENT_CONVS_PAGE_SIZE = 15;
+const TASKS_PAGE_SIZE = 12;
+
 const appConversationsKey = (source: string | undefined) =>
   ["app-context-conversations", source ?? ""] as const;
+
+const fullDashboardsKey = (source: string | undefined) =>
+  ["apps-catalog-full", source ?? ""] as const;
 
 function toSummary(conv: Conversation): EntityConversationSummary {
   return {
@@ -74,55 +96,397 @@ function toSummary(conv: Conversation): EntityConversationSummary {
   };
 }
 
-function useAllCatalogApps() {
+function isAppArchived(app: HomeApp): boolean {
+  return app.archivedAt != null && !app.neverStarted;
+}
+
+function useAllCatalogApps(remoteSource?: string) {
   const [saved] = useState(() => ({ local: savedLocalApps(), fleet: savedFleetMachines() }));
   const local = useQuery({
     queryKey: ["home-apps", "local"],
     queryFn: ({ signal }) => getLocalApps(signal),
-    staleTime: 30_000,
+    staleTime: 15_000,
+    refetchInterval: 15_000,
     retry: false,
     initialData: saved.local?.data,
     initialDataUpdatedAt: saved.local?.savedAt,
   });
+  const localFull = useQuery({
+    queryKey: fullDashboardsKey(undefined),
+    queryFn: ({ signal }) => getAllDashboards(undefined, signal),
+    staleTime: 15_000,
+    refetchInterval: 15_000,
+    retry: false,
+  });
+  const remoteFull = useQuery({
+    queryKey: fullDashboardsKey(remoteSource),
+    queryFn: ({ signal }) => getAllDashboards(remoteSource, signal),
+    enabled: Boolean(remoteSource),
+    staleTime: 15_000,
+    refetchInterval: 15_000,
+    retry: false,
+  });
   const fleet = useQuery({
     queryKey: ["home-apps", "fleet"],
     queryFn: ({ signal }) => getFleetMachines(signal),
-    staleTime: 30_000,
+    staleTime: 15_000,
+    refetchInterval: 15_000,
     retry: false,
     initialData: saved.fleet?.data,
     initialDataUpdatedAt: saved.fleet?.savedAt,
   });
 
-  const apps = useMemo<HomeApp[]>(() => {
-    const localList = local.data ?? [];
+  const activeApps = useMemo<HomeApp[]>(() => {
+    const localList = localFull.data?.active ?? local.data ?? [];
     const remoteList = (fleet.data ?? []).flatMap((m) => m.apps);
     return [...localList, ...remoteList];
-  }, [local.data, fleet.data]);
+  }, [localFull.data?.active, local.data, fleet.data]);
+
+  const archivedApps = useMemo<HomeApp[]>(() => {
+    const list: HomeApp[] = [...(localFull.data?.archived ?? [])];
+    if (remoteSource && remoteFull.data?.archived) {
+      list.push(...remoteFull.data.archived);
+    }
+    return list;
+  }, [localFull.data?.archived, remoteSource, remoteFull.data?.archived]);
+
+  const remoteDetailedApps = useMemo<HomeApp[]>(() => {
+    if (!remoteSource || !remoteFull.data) return [];
+    return [...remoteFull.data.active, ...remoteFull.data.archived];
+  }, [remoteSource, remoteFull.data]);
+
+  const machines = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of fleet.data ?? []) {
+      if (m.apps.length > 0) set.add(m.id);
+    }
+    return [...set].sort();
+  }, [fleet.data]);
+
+  const isLoading =
+    (local.isPending && !local.data && localFull.isPending) ||
+    (fleet.isPending && !fleet.data) ||
+    (Boolean(remoteSource) && remoteFull.isPending && !fleet.data);
+
+  const isFetching =
+    local.isFetching || localFull.isFetching || fleet.isFetching || remoteFull.isFetching;
 
   return {
-    apps,
-    isLoading: (local.isPending && !local.data) || (fleet.isPending && !fleet.data),
+    apps: activeApps,
+    archivedApps,
+    remoteDetailedApps,
+    machines,
+    isLoading,
+    isFetching,
   };
+}
+
+function CreateAppDialog({
+  onClose,
+  onCreated,
+}: {
+  onClose: () => void;
+  onCreated: (app: { id: string; name: string }) => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [project, setProject] = useState("");
+  const [template, setTemplate] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const templatesQuery = useQuery({
+    queryKey: ["dashboard-templates"],
+    queryFn: ({ signal }) => getDashboardTemplates(undefined, signal),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const projectsQuery = useQuery({
+    queryKey: tasksWorkspaceKey(undefined),
+    queryFn: loadTasksWorkspace(undefined),
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog?.showModal();
+    return () => {
+      dialog?.close();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
+
+  const templates = templatesQuery.data ?? [];
+  const projects = (projectsQuery.data?.projects ?? []).filter((p) => !p.archived_at);
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    if (!name.trim()) {
+      setError("App name is required.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const created = await createDashboardApp({
+        name: name.trim(),
+        description: description.trim() || undefined,
+        project: project || undefined,
+        template: template || undefined,
+      });
+      onCreated(created);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not create app.");
+      setBusy(false);
+    }
+  }
+
+  const inputClass =
+    "border-input bg-background focus-visible:ring-ring/50 w-full rounded-md border px-3 py-2 text-sm outline-none focus-visible:ring-2";
+
+  return (
+    <dialog
+      ref={dialogRef}
+      data-slot="create-app-dialog"
+      aria-label="Create app"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}
+      className="bg-popover text-popover-foreground fixed top-1/2 left-1/2 m-0 max-h-[90dvh] w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border p-6 shadow-xl backdrop:bg-black/50"
+    >
+      <h2 className="mb-1 text-lg font-semibold">Create app</h2>
+      <p className="text-muted-foreground mb-4 text-xs">
+        Scaffold a new supervised ADI dashboard app on this machine.
+      </p>
+      <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3.5">
+        <label className="block space-y-1 text-xs">
+          <span className="text-muted-foreground font-medium">Name</span>
+          <input
+            autoFocus
+            type="text"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="e.g. Ops Monitor"
+            className={inputClass}
+          />
+        </label>
+
+        <label className="block space-y-1 text-xs">
+          <span className="text-muted-foreground font-medium">Description</span>
+          <input
+            type="text"
+            value={description}
+            onChange={(event) => setDescription(event.target.value)}
+            placeholder="Short summary (optional)"
+            className={inputClass}
+          />
+        </label>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">Template</span>
+            <select
+              value={template}
+              onChange={(event) => setTemplate(event.target.value)}
+              className={inputClass}
+            >
+              <option value="">Default template</option>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id} disabled={t.missing_requires.length > 0}>
+                  {t.label}
+                  {t.missing_requires.length > 0
+                    ? ` (missing: ${t.missing_requires.join(", ")})`
+                    : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">Project</span>
+            <select
+              value={project}
+              onChange={(event) => setProject(event.target.value)}
+              className={inputClass}
+            >
+              <option value="">Unfiled</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {error && (
+          <p role="alert" className="text-destructive text-xs">
+            {error}
+          </p>
+        )}
+
+        <div className="flex justify-end gap-2 pt-2">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            disabledReason="Wait for app creation to finish."
+            onClick={onClose}
+          >
+            Cancel
+          </Button>
+          <Button type="submit" disabled={busy} disabledReason="Creating app…">
+            {busy ? "Creating…" : "Create app"}
+          </Button>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
+function DeleteAppDialog({
+  app,
+  busy,
+  error,
+  onConfirm,
+  onClose,
+}: {
+  app: HomeApp;
+  busy: boolean;
+  error: string;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog?.showModal();
+    return () => {
+      dialog?.close();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      data-slot="delete-app-dialog"
+      aria-label={`Delete ${app.name}`}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}
+      className="bg-popover text-popover-foreground fixed top-1/2 left-1/2 m-0 max-h-[90dvh] w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border p-6 shadow-xl backdrop:bg-black/50"
+    >
+      <h2 className="mb-2 text-lg font-semibold">Delete {app.name}?</h2>
+      <p className="text-muted-foreground mb-4 text-sm leading-relaxed">
+        This stops its services and permanently removes{" "}
+        <code className="bg-muted rounded px-1 py-0.5 font-mono text-xs">dashboards/{app.id}</code>{" "}
+        and all its files. This cannot be undone.
+      </p>
+      {error && (
+        <p role="alert" className="text-destructive mb-3 text-xs">
+          {error}
+        </p>
+      )}
+      <div className="flex justify-end gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          disabled={busy}
+          disabledReason="Wait for deletion to finish."
+          onClick={onClose}
+        >
+          Cancel
+        </Button>
+        <Button
+          type="button"
+          variant="destructive"
+          disabled={busy}
+          disabledReason="Deleting app…"
+          onClick={onConfirm}
+        >
+          {busy ? "Deleting…" : "Delete permanently"}
+        </Button>
+      </div>
+    </dialog>
+  );
+}
+
+function AppStatusBadge({ app }: { app: HomeApp }) {
+  if (isAppArchived(app)) {
+    return (
+      <span className="bg-muted text-muted-foreground inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+        <Archive aria-hidden="true" className="size-3" />
+        Archived
+      </span>
+    );
+  }
+  if (app.neverStarted) {
+    return (
+      <span className="bg-amber-500/12 text-amber-700 dark:text-amber-400 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium">
+        <span className="size-1.5 rounded-full bg-amber-500" />
+        Not started
+      </span>
+    );
+  }
+  if (app.running === undefined) return null;
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+        app.running
+          ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+          : "bg-muted text-muted-foreground",
+      )}
+    >
+      <span
+        className={cn(
+          "size-1.5 rounded-full",
+          app.running ? "bg-emerald-500" : "bg-muted-foreground/50",
+        )}
+      />
+      {app.running ? "Running" : "Stopped"}
+    </span>
+  );
 }
 
 function AppCenterCard({
   app,
   source,
   lastOpenedAt,
+  busyAction,
   onOpened,
+  onQuickStart,
+  onQuickRestore,
 }: {
   app: HomeApp;
   source?: string;
   lastOpenedAt?: number;
+  busyAction?: boolean;
   onOpened: (appKey: string) => void;
+  onQuickStart?: (app: HomeApp) => void;
+  onQuickRestore?: (app: HomeApp) => void;
 }) {
   const href = appContextHref(app.id, source);
+  const archived = isAppArchived(app);
 
   return (
     <div
       data-slot="app-progress-card"
       data-app-id={app.id}
-      className="border-border bg-card/50 hover:border-foreground/20 flex flex-col gap-3 rounded-xl border p-4 transition-colors"
+      className={cn(
+        "border-border bg-card/50 hover:border-foreground/20 flex flex-col gap-3 rounded-xl border p-4 transition-colors",
+        archived && "opacity-75",
+      )}
     >
       <div className="flex items-start gap-3">
         <Link
@@ -139,7 +503,7 @@ function AppCenterCard({
           />
         </Link>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Link
               to={href}
               onClick={() => onOpened(app.key)}
@@ -147,14 +511,24 @@ function AppCenterCard({
             >
               {app.name}
             </Link>
-            {app.running !== undefined && (
-              <span
-                className={cn(
-                  "inline-flex size-2 shrink-0 rounded-full",
-                  app.running ? "bg-emerald-500" : "bg-muted-foreground/40",
-                )}
-                title={app.running ? "Service running" : "Service stopped"}
-              />
+            {archived ? (
+              <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[10px] font-medium">
+                Archived
+              </span>
+            ) : app.neverStarted ? (
+              <span className="bg-amber-500/12 text-amber-700 dark:text-amber-400 rounded px-1.5 py-0.5 text-[10px] font-medium">
+                New
+              </span>
+            ) : (
+              app.running !== undefined && (
+                <span
+                  className={cn(
+                    "inline-flex size-2 shrink-0 rounded-full",
+                    app.running ? "bg-emerald-500" : "bg-muted-foreground/40",
+                  )}
+                  title={app.running ? "Service running" : "Service stopped"}
+                />
+              )
             )}
             {source && (
               <span className="text-muted-foreground bg-muted rounded px-1.5 py-0.5 font-mono text-[10px]">
@@ -165,10 +539,12 @@ function AppCenterCard({
           {app.description ? (
             <p className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">{app.description}</p>
           ) : (
-            <p className="text-muted-foreground mt-0.5 truncate font-mono text-[11px]">{app.id}</p>
+            <p className="text-muted-foreground mt-0.5 truncate font-mono text-[11px]">
+              {app.host || app.id}
+            </p>
           )}
         </div>
-        {app.href && (
+        {!archived && !app.neverStarted && app.href && (
           <a
             href={app.href}
             target={app.href.startsWith("/") ? undefined : "_blank"}
@@ -186,38 +562,75 @@ function AppCenterCard({
         )}
       </div>
 
-      {/* Last opened footer */}
+      {/* Footer: last opened / project badge + quick lifecycle / details */}
       <div className="text-muted-foreground flex items-center justify-between gap-2 pt-0.5 text-xs">
-        {lastOpenedAt ? (
-          <span
-            className="inline-flex items-center gap-1.5 text-[11px]"
-            title={formatFullTimestamp(lastOpenedAt)}
+        <div className="flex min-w-0 items-center gap-2">
+          {lastOpenedAt ? (
+            <span
+              className="inline-flex items-center gap-1 text-[11px]"
+              title={formatFullTimestamp(lastOpenedAt)}
+            >
+              <Clock aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+              {(() => {
+                const age = formatRelativeAge(lastOpenedAt);
+                return age === "now" ? "Just now" : `${age} ago`;
+              })()}
+            </span>
+          ) : app.project ? (
+            <span className="bg-muted truncate rounded px-1.5 py-0.5 text-[10px]">
+              {app.project}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {app.neverStarted && onQuickStart && (
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() => onQuickStart(app)}
+              className="bg-primary text-primary-foreground hover:bg-primary/90 inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors disabled:opacity-50"
+            >
+              <Play aria-hidden="true" className="size-2.5 fill-current" />
+              Start
+            </button>
+          )}
+          {archived && onQuickRestore && (
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() => onQuickRestore(app)}
+              className="border-border hover:bg-muted text-foreground inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors disabled:opacity-50"
+            >
+              <RotateCcw aria-hidden="true" className="size-2.5" />
+              Restore
+            </button>
+          )}
+          <Link
+            to={href}
+            onClick={() => onOpened(app.key)}
+            className="text-foreground inline-flex items-center gap-1 text-xs font-medium hover:underline"
           >
-            <Clock aria-hidden="true" className="size-3 shrink-0 opacity-75" />
-            {(() => {
-              const age = formatRelativeAge(lastOpenedAt);
-              return age === "now" ? "Opened just now" : `Last opened ${age} ago`;
-            })()}
-          </span>
-        ) : (
-          <span />
-        )}
-        <Link
-          to={href}
-          onClick={() => onOpened(app.key)}
-          className="text-foreground inline-flex items-center gap-1 text-xs font-medium hover:underline"
-        >
-          Details
-          <ArrowUpRight aria-hidden="true" className="size-3" />
-        </Link>
+            Details
+            <ArrowUpRight aria-hidden="true" className="size-3" />
+          </Link>
+        </div>
       </div>
     </div>
   );
 }
 
+type StatusFilter = "all" | "running" | "stopped" | "archived";
+
 function AppsOverview() {
-  const { apps, isLoading } = useAllCatalogApps();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { apps, archivedApps, machines, isLoading, isFetching } = useAllCatalogApps();
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [machineFilter, setMachineFilter] = useState<string>("all");
+  const [showCreateDialog, setShowCreateDialog] = useState(false);
+  const [busyAppKey, setBusyAppKey] = useState<string | null>(null);
+  const [actionError, setActionError] = useState("");
   const [lastOpened, setLastOpened] = useState<Record<string, number>>(() => readAppsLastOpened());
 
   useEffect(() => {
@@ -244,24 +657,74 @@ function AppsOverview() {
     };
   }, []);
 
+  function invalidateCatalog() {
+    void queryClient.invalidateQueries({ queryKey: ["home-apps", "local"] });
+    void queryClient.invalidateQueries({ queryKey: ["home-apps", "fleet"] });
+    void queryClient.invalidateQueries({ queryKey: fullDashboardsKey(undefined) });
+  }
+
+  async function handleQuickStart(app: HomeApp) {
+    setBusyAppKey(app.key);
+    setActionError("");
+    try {
+      await startMarketplaceDashboard(app.id, app.source || undefined);
+      invalidateCatalog();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : "Could not start app.");
+    } finally {
+      setBusyAppKey(null);
+    }
+  }
+
+  async function handleQuickRestore(app: HomeApp) {
+    setBusyAppKey(app.key);
+    setActionError("");
+    try {
+      await unarchiveDashboardApp(app.id, app.source || undefined);
+      invalidateCatalog();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : "Could not restore app.");
+    } finally {
+      setBusyAppKey(null);
+    }
+  }
+
+  const counts = useMemo(() => {
+    const running = apps.filter((a) => a.running === true).length;
+    const stopped = apps.filter((a) => a.running !== true).length;
+    return {
+      all: apps.length,
+      running,
+      stopped,
+      archived: archivedApps.length,
+    };
+  }, [apps, archivedApps]);
+
   const visibleApps = useMemo(() => {
+    const base = statusFilter === "archived" ? archivedApps : apps;
     const q = search.trim().toLowerCase();
-    const filtered = q
-      ? apps.filter(
-          (app) =>
-            app.name.toLowerCase().includes(q) ||
-            app.id.toLowerCase().includes(q) ||
-            app.description.toLowerCase().includes(q) ||
-            app.source.toLowerCase().includes(q),
-        )
-      : apps;
+    const filtered = base.filter((app) => {
+      if (statusFilter === "running" && app.running !== true) return false;
+      if (statusFilter === "stopped" && app.running === true) return false;
+      if (machineFilter === "local" && app.source) return false;
+      if (machineFilter !== "all" && machineFilter !== "local" && app.source !== machineFilter)
+        return false;
+      if (!q) return true;
+      return (
+        app.name.toLowerCase().includes(q) ||
+        app.id.toLowerCase().includes(q) ||
+        app.description.toLowerCase().includes(q) ||
+        (app.project ?? "").toLowerCase().includes(q) ||
+        app.source.toLowerCase().includes(q)
+      );
+    });
     return [...filtered].sort((a, b) => {
       const aTime = lastOpened[a.key] ?? 0;
       const bTime = lastOpened[b.key] ?? 0;
       if (aTime !== bTime) return bTime - aTime;
       return a.name.localeCompare(b.name);
     });
-  }, [apps, search, lastOpened]);
+  }, [apps, archivedApps, statusFilter, machineFilter, search, lastOpened]);
 
   const handleOpened = (appKey: string) => {
     const now = Date.now();
@@ -289,19 +752,120 @@ function AppsOverview() {
                 App Center
               </h1>
               <p className="text-muted-foreground text-xs">
-                Recently opened apps and workspace context.
+                Manage apps, services, projects, and workspace context across machines.
               </p>
             </div>
           </div>
-          <input
-            type="search"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Filter apps…"
-            aria-label="Filter apps"
-            className="border-input bg-background focus-visible:ring-ring h-8 w-56 rounded-md border px-2.5 text-xs outline-none focus-visible:ring-2"
-          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Filter apps…"
+              aria-label="Filter apps"
+              className="border-input bg-background focus-visible:ring-ring h-8 w-48 rounded-md border px-2.5 text-xs outline-none focus-visible:ring-2"
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-8"
+              aria-label="Refresh apps"
+              title="Refresh apps"
+              onClick={invalidateCatalog}
+            >
+              <RefreshCw
+                aria-hidden="true"
+                className={cn("size-4", isFetching && "motion-safe:animate-spin")}
+              />
+            </Button>
+            <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
+              <Link to="/marketplace">
+                <Store aria-hidden="true" className="size-3.5" />
+                Marketplace
+              </Link>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 gap-1.5 text-xs"
+              onClick={() => setShowCreateDialog(true)}
+            >
+              <Plus aria-hidden="true" className="size-3.5" />
+              Create app
+            </Button>
+          </div>
         </header>
+
+        {/* Status & machine filter pills */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div
+            role="group"
+            aria-label="Filter by status"
+            className="flex flex-wrap items-center gap-1"
+          >
+            {(
+              [
+                { id: "all", label: "All", count: counts.all },
+                { id: "running", label: "Running", count: counts.running },
+                { id: "stopped", label: "Stopped", count: counts.stopped },
+                { id: "archived", label: "Archived", count: counts.archived },
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.id}
+                type="button"
+                aria-pressed={statusFilter === pill.id}
+                onClick={() => setStatusFilter(pill.id)}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors",
+                  statusFilter === pill.id
+                    ? "bg-foreground text-background"
+                    : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+              >
+                {pill.label}
+                <span className="font-mono text-[10px] opacity-75 tabular-nums">{pill.count}</span>
+              </button>
+            ))}
+          </div>
+
+          {machines.length > 0 && (
+            <div
+              role="group"
+              aria-label="Filter by machine"
+              className="flex flex-wrap items-center gap-1"
+            >
+              {[
+                { id: "all", label: "All machines" },
+                { id: "local", label: "This machine" },
+                ...machines.map((m) => ({ id: m, label: `@${m}` })),
+              ].map((pill) => (
+                <button
+                  key={pill.id}
+                  type="button"
+                  aria-pressed={machineFilter === pill.id}
+                  onClick={() => setMachineFilter(pill.id)}
+                  className={cn(
+                    "inline-flex h-7 items-center rounded-full px-2.5 text-xs font-medium transition-colors",
+                    machineFilter === pill.id
+                      ? "bg-foreground/12 text-foreground"
+                      : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                  )}
+                >
+                  {pill.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {actionError && (
+          <p role="alert" className="text-destructive text-xs">
+            {actionError}
+          </p>
+        )}
 
         {isLoading && visibleApps.length === 0 ? (
           <div className="text-muted-foreground flex items-center gap-2 py-8 text-sm">
@@ -309,8 +873,33 @@ function AppsOverview() {
             Loading apps…
           </div>
         ) : visibleApps.length === 0 ? (
-          <div className="border-border text-muted-foreground rounded-xl border border-dashed p-8 text-center text-sm">
-            No matching apps found.
+          <div className="border-border text-muted-foreground flex flex-col items-center gap-3 rounded-xl border border-dashed p-8 text-center text-sm">
+            <p>{statusFilter === "archived" ? "No archived apps." : "No matching apps found."}</p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {statusFilter !== "all" || machineFilter !== "all" || search ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setStatusFilter("all");
+                    setMachineFilter("all");
+                    setSearch("");
+                  }}
+                >
+                  Clear filters
+                </Button>
+              ) : (
+                <>
+                  <Button type="button" size="sm" onClick={() => setShowCreateDialog(true)}>
+                    Create app
+                  </Button>
+                  <Button asChild variant="outline" size="sm">
+                    <Link to="/marketplace">Browse Marketplace</Link>
+                  </Button>
+                </>
+              )}
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -320,12 +909,26 @@ function AppsOverview() {
                 app={app}
                 source={app.source || undefined}
                 lastOpenedAt={lastOpened[app.key]}
+                busyAction={busyAppKey === app.key}
                 onOpened={handleOpened}
+                onQuickStart={(target) => void handleQuickStart(target)}
+                onQuickRestore={(target) => void handleQuickRestore(target)}
               />
             ))}
           </div>
         )}
       </div>
+
+      {showCreateDialog && (
+        <CreateAppDialog
+          onClose={() => setShowCreateDialog(false)}
+          onCreated={(created) => {
+            setShowCreateDialog(false);
+            invalidateCatalog();
+            navigate(appContextHref(created.id));
+          }}
+        />
+      )}
     </main>
   );
 }
@@ -352,45 +955,84 @@ function AppContextWorkspace({
   source?: string;
   queryClient: ReturnType<typeof useQueryClient>;
 }) {
-  const { apps } = useAllCatalogApps();
+  const navigate = useNavigate();
+  const { apps, archivedApps, remoteDetailedApps, isLoading, isFetching } =
+    useAllCatalogApps(source);
   const [copiedRef, setCopiedRef] = useState(false);
   const [taskFilter, setTaskFilter] = useState<"open" | "all" | "done">("open");
+  const [recentLimit, setRecentLimit] = useState(RECENT_CONVS_PAGE_SIZE);
+  const [tasksLimit, setTasksLimit] = useState(TASKS_PAGE_SIZE);
   const [optimisticConvs, setOptimisticConvs] = useState<EntityConversationSummary[]>([]);
+  const [lifecycleBusy, setLifecycleBusy] = useState<string | null>(null);
+  const [lifecycleNotice, setLifecycleNotice] = useState<string>("");
+  const [lifecycleError, setLifecycleError] = useState<string>("");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setOptimisticConvs([]);
     setCopiedRef(false);
+    setRecentLimit(RECENT_CONVS_PAGE_SIZE);
+    setTasksLimit(TASKS_PAGE_SIZE);
+    setLifecycleNotice("");
+    setLifecycleError("");
+    setMenuOpen(false);
+    setConfirmDelete(false);
   }, [appId, source]);
 
-  const matchedApp = useMemo<HomeApp>(
-    () =>
-      apps.find((a) => a.id === appId && (a.source || undefined) === source) ??
-      apps.find((a) => a.id === appId) ?? {
-        id: appId,
-        key: JSON.stringify([source ?? "", appId]),
-        name: appId,
-        description: "",
-        source: source ?? "",
-        href: null,
-        icon: null,
-        iconUrl: null,
-      },
-    [apps, appId, source],
-  );
+  useEffect(() => {
+    setTasksLimit(TASKS_PAGE_SIZE);
+  }, [taskFilter]);
 
   useEffect(() => {
-    recordAppOpened(matchedApp.key);
-  }, [matchedApp.key]);
+    if (!menuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !menuRef.current?.contains(event.target)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
+
+  const matchedApp = useMemo<HomeApp | null>(() => {
+    const detailed = remoteDetailedApps.find((a) => a.id === appId);
+    const active = apps.find((a) => a.id === appId && (a.source || undefined) === source);
+    const archived = archivedApps.find((a) => a.id === appId && (a.source || undefined) === source);
+    if (detailed && active) {
+      // Combine remote full metadata (project, archivedAt, neverStarted) with fleet URL/href.
+      return {
+        ...detailed,
+        href: active.href ?? detailed.href,
+        host: active.host ?? detailed.host,
+      };
+    }
+    return active ?? detailed ?? archived ?? null;
+  }, [apps, archivedApps, remoteDetailedApps, appId, source]);
 
   useEffect(() => {
-    document.title = `${matchedApp.name} — App Center — ADI`;
-  }, [matchedApp.name]);
+    if (matchedApp) {
+      recordAppOpened(matchedApp.key);
+      document.title = `${matchedApp.name} — App Center — ADI`;
+    } else if (!isLoading) {
+      document.title = "App not found — App Center — ADI";
+    }
+  }, [matchedApp, isLoading]);
 
   const { agents, launchableAgents, agentsByName } = useSourceAgents(source);
 
   const tasksQuery = useQuery({
     queryKey: tasksWorkspaceKey(source),
     queryFn: loadTasksWorkspace(source),
+    enabled: Boolean(matchedApp),
     staleTime: 15_000,
     refetchInterval: 20_000,
     retry: false,
@@ -399,6 +1041,7 @@ function AppContextWorkspace({
   const conversationsQuery = useQuery({
     queryKey: appConversationsKey(source),
     queryFn: ({ signal }) => getConversationIndex(signal, source, { limit: 200 }),
+    enabled: Boolean(matchedApp),
     staleTime: 10_000,
     refetchInterval: 10_000,
     retry: false,
@@ -409,20 +1052,23 @@ function AppContextWorkspace({
   const knowledgeQuery = useQuery({
     queryKey: knowledgeKey(source),
     queryFn: loadKnowledge(source),
+    enabled: Boolean(matchedApp),
     staleTime: 30_000,
     retry: false,
   });
 
   const ctx = useMemo(
     () =>
-      computeAppProgressContext({
-        app: matchedApp,
-        projects: tasksQuery.data?.projects ?? [],
-        tasks: tasksQuery.data?.tasks ?? [],
-        conversations: conversationsQuery.data?.conversations ?? [],
-        agents,
-        knowledgeBases: knowledgeQuery.data?.bases ?? [],
-      }),
+      matchedApp
+        ? computeAppProgressContext({
+            app: matchedApp,
+            projects: tasksQuery.data?.projects ?? [],
+            tasks: tasksQuery.data?.tasks ?? [],
+            conversations: conversationsQuery.data?.conversations ?? [],
+            agents,
+            knowledgeBases: knowledgeQuery.data?.bases ?? [],
+          })
+        : null,
     [
       matchedApp,
       tasksQuery.data?.projects,
@@ -433,38 +1079,41 @@ function AppContextWorkspace({
     ],
   );
 
-  const appRef: AppAdiRef = useMemo(
-    () => ({
-      kind: "app",
-      id: matchedApp.id,
-      ...(source ? { source } : {}),
-      label: matchedApp.name,
-    }),
-    [matchedApp.id, matchedApp.name, source],
+  const appRef: AppAdiRef | null = useMemo(
+    () =>
+      matchedApp
+        ? {
+            kind: "app",
+            id: matchedApp.id,
+            ...(source ? { source } : {}),
+            label: matchedApp.name,
+          }
+        : null,
+    [matchedApp, source],
   );
 
-  const newChatUrl = newChatHref(ctx.preferredAgent ?? "", source, `${formatAdiRef(appRef)} `);
-
-  // Merge optimistic just-started conversations into running list (deduplicated).
   const runningSummaries = useMemo(() => {
+    if (!ctx) return [];
     const map = new Map<string, EntityConversationSummary>();
     for (const c of optimisticConvs) {
-      map.set(`${c.agent}:${c.run_id}`, c);
+      if (c.running) map.set(`${c.agent}:${c.run_id}`, c);
     }
     for (const c of ctx.runningConversations) {
       map.set(`${c.agent}:${c.runId}`, toSummary(c));
     }
     return [...map.values()].sort((a, b) => b.last_activity - a.last_activity);
-  }, [ctx.runningConversations, optimisticConvs]);
+  }, [ctx, optimisticConvs]);
 
   const recentSummaries = useMemo(() => {
+    if (!ctx) return [];
     const runningKeys = new Set(runningSummaries.map((c) => `${c.agent}:${c.run_id}`));
     return ctx.recentConversations
       .filter((c) => !runningKeys.has(`${c.agent}:${c.runId}`))
       .map(toSummary);
-  }, [ctx.recentConversations, runningSummaries]);
+  }, [ctx, runningSummaries]);
 
   const filteredTasks = useMemo(() => {
+    if (!ctx) return [];
     if (taskFilter === "all") return ctx.tasks.tasks;
     if (taskFilter === "done") {
       return ctx.tasks.tasks.filter((t) => uiStatusOf(t) === "done");
@@ -473,15 +1122,171 @@ function AppContextWorkspace({
       const s = uiStatusOf(t);
       return s === "open" || s === "blocked";
     });
-  }, [ctx.tasks.tasks, taskFilter]);
+  }, [ctx, taskFilter]);
 
-  const refreshing = tasksQuery.isFetching || conversationsQuery.isFetching;
+  if (!matchedApp) {
+    if (isLoading) {
+      return (
+        <main
+          data-slot="app-context-loading"
+          className="flex h-full min-h-0 flex-1 items-center justify-center p-8"
+        >
+          <div className="text-muted-foreground flex items-center gap-2 text-sm">
+            <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
+            Loading app…
+          </div>
+        </main>
+      );
+    }
 
-  function handleRefresh() {
+    return (
+      <main
+        data-slot="app-not-found"
+        aria-label="App not found"
+        className="flex h-full min-h-0 flex-1 items-center justify-center p-6"
+      >
+        <div className="border-border bg-card/40 flex max-w-md flex-col items-center gap-3 rounded-2xl border p-8 text-center">
+          <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-xl">
+            <LayoutGrid aria-hidden="true" className="size-5" />
+          </div>
+          <h1 className="text-base font-semibold">App not found</h1>
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            No app named{" "}
+            <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-[11px]">{appId}</code>
+            {source ? ` on @${source}` : " on this machine"} was found in the catalog. It may have
+            been deleted or moved to another machine.
+          </p>
+          <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+            <Button asChild size="sm">
+              <Link to="/apps">
+                <ArrowLeft aria-hidden="true" className="mr-1.5 size-3.5" />
+                Back to App Center
+              </Link>
+            </Button>
+            <Button asChild variant="outline" size="sm">
+              <Link to="/marketplace">
+                <Store aria-hidden="true" className="mr-1.5 size-3.5" />
+                Browse Marketplace
+              </Link>
+            </Button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  const resolvedCtx = ctx!;
+  const resolvedRef = appRef!;
+  const archived = isAppArchived(matchedApp);
+  const newChatUrl = newChatHref(
+    resolvedCtx.preferredAgent ?? "",
+    source,
+    `${formatAdiRef(resolvedRef)} `,
+  );
+
+  const refreshing = isFetching || tasksQuery.isFetching || conversationsQuery.isFetching;
+
+  function invalidateAll() {
+    void queryClient.invalidateQueries({ queryKey: ["home-apps", "local"] });
+    void queryClient.invalidateQueries({ queryKey: ["home-apps", "fleet"] });
+    void queryClient.invalidateQueries({ queryKey: fullDashboardsKey(undefined) });
+    if (source) {
+      void queryClient.invalidateQueries({ queryKey: fullDashboardsKey(source) });
+    }
     void queryClient.invalidateQueries({ queryKey: tasksWorkspaceKey(source) });
     void queryClient.invalidateQueries({ queryKey: appConversationsKey(source) });
     void queryClient.invalidateQueries({ queryKey: knowledgeKey(source) });
   }
+
+  function handleRefresh() {
+    invalidateAll();
+  }
+
+  async function runLifecycle(label: string, fn: () => Promise<void>, notice: string) {
+    if (lifecycleBusy) return;
+    setLifecycleBusy(label);
+    setLifecycleError("");
+    setLifecycleNotice("");
+    try {
+      await fn();
+      setLifecycleNotice(notice);
+      invalidateAll();
+    } catch (cause) {
+      setLifecycleError(cause instanceof Error ? cause.message : `Could not ${label} app.`);
+    } finally {
+      setLifecycleBusy(null);
+    }
+  }
+
+  async function handleStartOrRestore() {
+    if (matchedApp!.neverStarted) {
+      await runLifecycle(
+        "start",
+        () => startMarketplaceDashboard(matchedApp!.id, source),
+        "Starting app services…",
+      );
+    } else {
+      await runLifecycle(
+        "start",
+        () => unarchiveDashboardApp(matchedApp!.id, source),
+        "Restored app — supervisor is starting its services.",
+      );
+    }
+  }
+
+  async function handleStopOrArchive() {
+    await runLifecycle(
+      "stop",
+      () => archiveDashboardApp(matchedApp!.id, source),
+      "Stopped and archived app services.",
+    );
+  }
+
+  async function handleRestart() {
+    await runLifecycle(
+      "restart",
+      async () => {
+        await archiveDashboardApp(matchedApp!.id, source);
+        await new Promise((resolve) => window.setTimeout(resolve, 1_200));
+        await unarchiveDashboardApp(matchedApp!.id, source);
+      },
+      "Restarted app — supervisor is bringing services back up.",
+    );
+  }
+
+  async function handleProjectChange(nextProject: string) {
+    await runLifecycle(
+      "project",
+      () => setDashboardAppProject(matchedApp!.id, nextProject || null, source),
+      nextProject ? `Assigned to project ${nextProject}.` : "Unfiled from project.",
+    );
+  }
+
+  async function handleConfirmDelete() {
+    if (lifecycleBusy) return;
+    setLifecycleBusy("delete");
+    setLifecycleError("");
+    try {
+      if (!isAppArchived(matchedApp!)) {
+        await archiveDashboardApp(matchedApp!.id, source);
+      }
+      await deleteDashboardApp(matchedApp!.id, source);
+      setConfirmDelete(false);
+      invalidateAll();
+      navigate("/apps", { replace: true });
+    } catch (cause) {
+      setLifecycleError(cause instanceof Error ? cause.message : "Could not delete app.");
+    } finally {
+      setLifecycleBusy(null);
+    }
+  }
+
+  const availableProjects = (tasksQuery.data?.projects ?? []).filter((p) => !p.archived_at);
+  const visibleRecent = recentSummaries.slice(0, recentLimit);
+  const remainingRecent = Math.max(0, recentSummaries.length - visibleRecent.length);
+  const visibleTasks = filteredTasks.slice(0, tasksLimit);
+  const remainingTasks = Math.max(0, filteredTasks.length - visibleTasks.length);
+  const nodeQuery = source ? `?node=${encodeURIComponent(source)}` : "";
 
   return (
     <main
@@ -511,33 +1316,33 @@ function AppContextWorkspace({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="truncate text-lg font-semibold tracking-tight">{matchedApp.name}</h1>
-                {matchedApp.running !== undefined && (
-                  <span
-                    className={cn(
-                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
-                      matchedApp.running
-                        ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                        : "bg-muted text-muted-foreground",
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "size-1.5 rounded-full",
-                        matchedApp.running ? "bg-emerald-500" : "bg-muted-foreground/50",
-                      )}
-                    />
-                    {matchedApp.running ? "Running" : "Stopped"}
-                  </span>
-                )}
+                <AppStatusBadge app={matchedApp} />
                 {source && (
                   <span className="bg-muted text-muted-foreground rounded-md px-1.5 py-0.5 font-mono text-[11px]">
                     @{source}
                   </span>
                 )}
-                {ctx.primaryProject && (
-                  <span className="bg-muted text-muted-foreground rounded-md px-1.5 py-0.5 text-[11px]">
-                    Project: {ctx.primaryProject.name}
-                  </span>
+                {availableProjects.length > 0 ? (
+                  <select
+                    aria-label="Assigned project"
+                    value={matchedApp.project ?? ""}
+                    disabled={Boolean(lifecycleBusy)}
+                    onChange={(event) => void handleProjectChange(event.target.value)}
+                    className="bg-muted/70 text-foreground hover:bg-muted h-6 max-w-44 rounded-md border-0 px-2 text-[11px] font-medium outline-none disabled:opacity-50"
+                  >
+                    <option value="">No project</option>
+                    {availableProjects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        Project: {p.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  resolvedCtx.primaryProject && (
+                    <span className="bg-muted text-muted-foreground rounded-md px-1.5 py-0.5 text-[11px]">
+                      Project: {resolvedCtx.primaryProject.name}
+                    </span>
+                  )
                 )}
               </div>
               {matchedApp.description ? (
@@ -545,12 +1350,77 @@ function AppContextWorkspace({
                   {matchedApp.description}
                 </p>
               ) : (
-                <p className="text-muted-foreground mt-0.5 font-mono text-xs">{matchedApp.id}</p>
+                <p className="text-muted-foreground mt-0.5 font-mono text-xs">
+                  {matchedApp.host || matchedApp.id}
+                </p>
               )}
             </div>
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {/* Lifecycle primary controls */}
+            {archived || matchedApp.neverStarted ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 text-xs"
+                disabled={Boolean(lifecycleBusy)}
+                disabledReason="Updating app service…"
+                onClick={() => void handleStartOrRestore()}
+              >
+                {lifecycleBusy === "start" ? (
+                  <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+                ) : (
+                  <Play aria-hidden="true" className="size-3.5" />
+                )}
+                {matchedApp.neverStarted ? "Start app" : "Restore & start"}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs"
+                  disabled={Boolean(lifecycleBusy)}
+                  disabledReason="Updating app service…"
+                  title="Restart dashboard services"
+                  onClick={() => void handleRestart()}
+                >
+                  {lifecycleBusy === "restart" ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3.5 motion-safe:animate-spin"
+                    />
+                  ) : (
+                    <RotateCcw aria-hidden="true" className="size-3.5" />
+                  )}
+                  Restart
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs"
+                  disabled={Boolean(lifecycleBusy)}
+                  disabledReason="Updating app service…"
+                  title="Stop dashboard services and archive"
+                  onClick={() => void handleStopOrArchive()}
+                >
+                  {lifecycleBusy === "stop" ? (
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3.5 motion-safe:animate-spin"
+                    />
+                  ) : (
+                    <Square aria-hidden="true" className="size-3" />
+                  )}
+                  Stop
+                </Button>
+              </>
+            )}
+
             <Button
               type="button"
               variant="ghost"
@@ -558,10 +1428,12 @@ function AppContextWorkspace({
               className="size-8"
               aria-label="Copy app reference"
               title={
-                copiedRef ? "Copied app reference" : `Copy app reference: ${formatAdiRef(appRef)}`
+                copiedRef
+                  ? "Copied app reference"
+                  : `Copy app reference: ${formatAdiRef(resolvedRef)}`
               }
               onClick={() => {
-                void copyAdiRef(appRef).then((ok) => {
+                void copyAdiRef(resolvedRef).then((ok) => {
                   if (ok) {
                     setCopiedRef(true);
                     window.setTimeout(() => setCopiedRef(false), 1800);
@@ -590,14 +1462,18 @@ function AppContextWorkspace({
             </Button>
             <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 text-xs">
               <Link
-                to={filesHref(`dashboards/${matchedApp.id}`)}
+                to={filesHref(
+                  `dashboards/${matchedApp.id}`,
+                  undefined,
+                  source ? { source } : undefined,
+                )}
                 onClick={() => setFilesSource(source)}
               >
                 <FolderCode aria-hidden="true" className="size-3.5" />
                 Files
               </Link>
             </Button>
-            {matchedApp.href && (
+            {!archived && !matchedApp.neverStarted && matchedApp.href && (
               <Button asChild size="sm" className="h-8 gap-1.5 text-xs">
                 <a
                   href={matchedApp.href}
@@ -610,8 +1486,89 @@ function AppContextWorkspace({
                 </a>
               </Button>
             )}
+
+            {/* Overflow management menu (Archive / Restore / Delete) */}
+            <div ref={menuRef} className="relative">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-8"
+                aria-label="App management actions"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((prev) => !prev)}
+              >
+                <MoreHorizontal aria-hidden="true" className="size-4" />
+              </Button>
+              {menuOpen && (
+                <div
+                  role="menu"
+                  aria-label="App management"
+                  className="bg-popover text-popover-foreground border-border absolute top-full right-0 z-40 mt-1 w-48 rounded-lg border p-1 shadow-md"
+                >
+                  {archived ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={Boolean(lifecycleBusy)}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void handleStartOrRestore();
+                      }}
+                      className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none disabled:opacity-50"
+                    >
+                      <RotateCcw aria-hidden="true" className="size-3.5" />
+                      Unarchive & start
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={Boolean(lifecycleBusy)}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void handleStopOrArchive();
+                      }}
+                      className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none disabled:opacity-50"
+                    >
+                      <Archive aria-hidden="true" className="size-3.5" />
+                      Archive app
+                    </button>
+                  )}
+                  <div role="separator" className="bg-border my-1 h-px" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={Boolean(lifecycleBusy)}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setConfirmDelete(true);
+                    }}
+                    className="text-destructive hover:bg-destructive/10 focus:bg-destructive/10 flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none disabled:opacity-50"
+                  >
+                    <Trash2 aria-hidden="true" className="size-3.5" />
+                    Delete app…
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </header>
+
+        {(lifecycleNotice || lifecycleError) && (
+          <div
+            role={lifecycleError ? "alert" : "status"}
+            className={cn(
+              "rounded-lg border px-3 py-2 text-xs",
+              lifecycleError
+                ? "border-destructive/30 bg-destructive/10 text-destructive"
+                : "border-border bg-muted/40 text-muted-foreground",
+            )}
+          >
+            {lifecycleError || lifecycleNotice}
+          </div>
+        )}
 
         {/* Progress Summary Strip */}
         <section
@@ -645,18 +1602,18 @@ function AppContextWorkspace({
                 Tasks progress
               </span>
               <span className="font-mono text-[11px] font-medium tabular-nums">
-                {ctx.tasks.percent}%
+                {resolvedCtx.tasks.percent}%
               </span>
             </div>
             <div className="bg-muted h-1.5 w-full overflow-hidden rounded-full">
               <div
                 className="bg-primary h-full rounded-full transition-all"
-                style={{ width: `${ctx.tasks.percent}%` }}
+                style={{ width: `${resolvedCtx.tasks.percent}%` }}
               />
             </div>
             <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
-              {ctx.tasks.done} done · {ctx.tasks.open} open
-              {ctx.tasks.blocked > 0 ? ` · ${ctx.tasks.blocked} blocked` : ""}
+              {resolvedCtx.tasks.done} done · {resolvedCtx.tasks.open} open
+              {resolvedCtx.tasks.blocked > 0 ? ` · ${resolvedCtx.tasks.blocked} blocked` : ""}
             </span>
           </div>
 
@@ -669,9 +1626,9 @@ function AppContextWorkspace({
               <span className="font-mono text-xl font-semibold tabular-nums">
                 {runningSummaries.length + recentSummaries.length}
               </span>
-              {ctx.lastActivity > 0 && (
+              {resolvedCtx.lastActivity > 0 && (
                 <span className="text-muted-foreground text-xs">
-                  last {formatTimelineStamp(ctx.lastActivity)}
+                  last {formatTimelineStamp(resolvedCtx.lastActivity)}
                 </span>
               )}
             </div>
@@ -683,9 +1640,12 @@ function AppContextWorkspace({
               Knowledge
             </span>
             <div className="flex items-baseline gap-2">
-              <span className="font-mono text-xl font-semibold tabular-nums">{ctx.totalNotes}</span>
+              <span className="font-mono text-xl font-semibold tabular-nums">
+                {resolvedCtx.totalNotes}
+              </span>
               <span className="text-muted-foreground text-xs">
-                {ctx.knowledgeBases.length} {ctx.knowledgeBases.length === 1 ? "base" : "bases"}
+                {resolvedCtx.knowledgeBases.length}{" "}
+                {resolvedCtx.knowledgeBases.length === 1 ? "base" : "bases"}
               </span>
             </div>
           </div>
@@ -716,11 +1676,11 @@ function AppContextWorkspace({
 
             <InlineAgentComposer
               resetKey={`${source ?? ""}:${matchedApp.id}`}
-              entityRef={appRef}
+              entityRef={resolvedRef}
               source={source}
               agents={agents}
               launchableAgents={launchableAgents}
-              preferredAgent={ctx.preferredAgent}
+              preferredAgent={resolvedCtx.preferredAgent}
               preferredBadgeLabel="Project"
               inputLabel={`Ask an agent about ${matchedApp.name}`}
               placeholderForAgent={(agent) =>
@@ -752,6 +1712,16 @@ function AppContextWorkspace({
                     agent={agentsByName.get(conv.agent)}
                     source={source}
                     dataSlot="app-conversation-link"
+                    onStopped={() => {
+                      setOptimisticConvs((prev) =>
+                        prev.map((c) =>
+                          c.agent === conv.agent && c.run_id === conv.run_id
+                            ? { ...c, running: false }
+                            : c,
+                        ),
+                      );
+                      void queryClient.invalidateQueries({ queryKey: appConversationsKey(source) });
+                    }}
                   />
                 ))}
               </div>
@@ -764,7 +1734,7 @@ function AppContextWorkspace({
                     Recent conversations ({recentSummaries.length})
                   </h3>
                 )}
-                {recentSummaries.slice(0, 15).map((conv) => (
+                {visibleRecent.map((conv) => (
                   <ConversationCommentCard
                     key={`recent:${conv.agent}:${conv.run_id}`}
                     conv={conv}
@@ -773,6 +1743,15 @@ function AppContextWorkspace({
                     dataSlot="app-conversation-link"
                   />
                 ))}
+                {remainingRecent > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setRecentLimit((prev) => prev + RECENT_CONVS_PAGE_SIZE)}
+                    className="border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground mt-1 self-center rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
+                  >
+                    Show more ({remainingRecent} remaining)
+                  </button>
+                )}
               </div>
             ) : (
               runningSummaries.length === 0 && (
@@ -797,11 +1776,11 @@ function AppContextWorkspace({
                   <ListTree aria-hidden="true" className="text-muted-foreground size-3.5" />
                   Tasks
                   <span className="text-muted-foreground font-mono text-xs tabular-nums">
-                    ({ctx.tasks.done}/{ctx.tasks.activeTotal})
+                    ({resolvedCtx.tasks.done}/{resolvedCtx.tasks.activeTotal})
                   </span>
                 </h2>
                 <Link
-                  to="/tasks"
+                  to={`/tasks${nodeQuery}`}
                   onClick={() => setTasksSource(source)}
                   className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5 text-xs hover:underline"
                 >
@@ -829,33 +1808,44 @@ function AppContextWorkspace({
               </div>
 
               {filteredTasks.length > 0 ? (
-                <div className="divide-border flex flex-col divide-y">
-                  {filteredTasks.slice(0, 12).map((task) => {
-                    const status = uiStatusOf(task);
-                    return (
-                      <Link
-                        key={task.id}
-                        to={`/tasks/${encodeURIComponent(task.id)}`}
-                        onClick={() => setTasksSource(source)}
-                        className="hover:bg-muted/40 -mx-2 flex items-center gap-2 rounded-md px-2 py-2 text-xs transition-colors"
-                      >
-                        <TaskStatusIcon status={status} size="sm" />
-                        <span
-                          className={cn(
-                            "min-w-0 flex-1 truncate",
-                            status === "done" || status === "archived"
-                              ? "text-muted-foreground line-through"
-                              : "text-foreground font-medium",
-                          )}
+                <div className="flex flex-col gap-2">
+                  <div className="divide-border flex flex-col divide-y">
+                    {visibleTasks.map((task) => {
+                      const status = uiStatusOf(task);
+                      return (
+                        <Link
+                          key={task.id}
+                          to={`/tasks/${encodeURIComponent(task.id)}${nodeQuery}`}
+                          onClick={() => setTasksSource(source)}
+                          className="hover:bg-muted/40 -mx-2 flex items-center gap-2 rounded-md px-2 py-2 text-xs transition-colors"
                         >
-                          {task.title}
-                        </span>
-                        <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
-                          {task.id}
-                        </span>
-                      </Link>
-                    );
-                  })}
+                          <TaskStatusIcon status={status} size="sm" />
+                          <span
+                            className={cn(
+                              "min-w-0 flex-1 truncate",
+                              status === "done" || status === "archived"
+                                ? "text-muted-foreground line-through"
+                                : "text-foreground font-medium",
+                            )}
+                          >
+                            {task.title}
+                          </span>
+                          <span className="text-muted-foreground shrink-0 font-mono text-[11px]">
+                            {task.id}
+                          </span>
+                        </Link>
+                      );
+                    })}
+                  </div>
+                  {remainingTasks > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTasksLimit((prev) => prev + TASKS_PAGE_SIZE)}
+                      className="border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground self-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
+                    >
+                      Show more ({remainingTasks} remaining)
+                    </button>
+                  )}
                 </div>
               ) : (
                 <p className="text-muted-foreground py-2 text-xs">
@@ -878,7 +1868,7 @@ function AppContextWorkspace({
                   Knowledge
                 </h2>
                 <Link
-                  to="/knowledge"
+                  to={`/knowledge${nodeQuery}`}
                   onClick={() => setKnowledgeSource(source)}
                   className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5 text-xs hover:underline"
                 >
@@ -887,26 +1877,30 @@ function AppContextWorkspace({
                 </Link>
               </div>
 
-              {ctx.knowledgeBases.length > 0 ? (
+              {resolvedCtx.knowledgeBases.length > 0 ? (
                 <div className="divide-border flex flex-col divide-y">
-                  {ctx.knowledgeBases.map((base) => (
-                    <Link
-                      key={base.id}
-                      to={`/knowledge?base=${encodeURIComponent(base.id)}`}
-                      onClick={() => setKnowledgeSource(source)}
-                      className="hover:bg-muted/40 -mx-2 flex items-center justify-between gap-2 rounded-md px-2 py-2 text-xs transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-foreground truncate font-medium">{base.name}</div>
-                        <div className="text-muted-foreground truncate font-mono text-[11px]">
-                          {base.id}
+                  {resolvedCtx.knowledgeBases.map((base) => {
+                    const kbParams = new URLSearchParams({ base: base.id });
+                    if (source) kbParams.set("node", source);
+                    return (
+                      <Link
+                        key={base.id}
+                        to={`/knowledge?${kbParams.toString()}`}
+                        onClick={() => setKnowledgeSource(source)}
+                        className="hover:bg-muted/40 -mx-2 flex items-center justify-between gap-2 rounded-md px-2 py-2 text-xs transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-foreground truncate font-medium">{base.name}</div>
+                          <div className="text-muted-foreground truncate font-mono text-[11px]">
+                            {base.id}
+                          </div>
                         </div>
-                      </div>
-                      <span className="text-muted-foreground shrink-0 font-mono text-[11px] tabular-nums">
-                        {base.notes} {base.notes === 1 ? "note" : "notes"}
-                      </span>
-                    </Link>
-                  ))}
+                        <span className="text-muted-foreground shrink-0 font-mono text-[11px] tabular-nums">
+                          {base.notes} {base.notes === 1 ? "note" : "notes"}
+                        </span>
+                      </Link>
+                    );
+                  })}
                 </div>
               ) : (
                 <p className="text-muted-foreground py-1 text-xs">
@@ -917,6 +1911,16 @@ function AppContextWorkspace({
           </aside>
         </div>
       </div>
+
+      {confirmDelete && (
+        <DeleteAppDialog
+          app={matchedApp}
+          busy={lifecycleBusy === "delete"}
+          error={lifecycleError}
+          onConfirm={() => void handleConfirmDelete()}
+          onClose={() => setConfirmDelete(false)}
+        />
+      )}
     </main>
   );
 }

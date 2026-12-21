@@ -106,6 +106,7 @@ export default defineConfig({
 					label: 'Guides',
 					items: [
 						{ label: 'n8n → ADI → n8n', link: '/n8n-to-adi/' },
+						{ label: 'ChatGPT, Claude & Remote MCP', link: '/chatgpt/' },
 					],
 				},
 				{

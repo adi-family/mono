@@ -12,7 +12,6 @@ const MODULE: &str = "mcp-bridge";
 const CONFIG_FILE: &str = "hive.yaml";
 const ROUTES_FILE: &str = "routes.yaml";
 
-#[allow(dead_code)]
 pub(crate) fn routes_path() -> PathBuf {
     Config::open().module(MODULE).raw_path(ROUTES_FILE)
 }

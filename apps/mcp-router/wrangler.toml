@@ -3,6 +3,13 @@
 # Secrets (set via `wrangler secret put <NAME>`, never committed):
 #   ROUTER_SECRET           — HMAC key signing JWT access tokens and node bridge tokens
 #   OPENAI_APPS_CHALLENGE   — optional plain-text token for /.well-known/openai-apps-challenge
+#   DEMO_REVIEW_USER        — optional demo/reviewer username (enables review sign-in section)
+#   DEMO_REVIEW_PASS        — optional demo/reviewer password
+#   DEMO_REVIEW_NODE_ID     — optional ADI node_id backing the hosted demo workspace
+#   DEMO_REVIEW_GRANT_ID    — optional pre-provisioned grant_id on the demo ADI node
+#
+# Optional vars:
+#   LOCAL_APP_URL           — base URL for 1-click local app handoff (default: https://app.adi)
 #
 # Local dev: bun x wrangler dev
 # Deploy:    bun x wrangler d1 migrations apply adi-mcp-router-state --remote && bun x wrangler deploy

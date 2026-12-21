@@ -47,6 +47,7 @@ mod lease;
 mod limits;
 pub mod llm;
 pub mod marker;
+pub mod mcp_client;
 mod mcp_servers;
 mod memo;
 pub mod migrations;

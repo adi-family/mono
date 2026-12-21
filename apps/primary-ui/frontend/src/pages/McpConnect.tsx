@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, Plug, Shield } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -27,16 +27,20 @@ export function McpConnect() {
   });
 
   const [label, setLabel] = useState("");
+  const seededSessionRef = useRef<string | null>(null);
   const [readOnly, setReadOnly] = useState(false);
   const [approving, setApproving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [redirecting, setRedirecting] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
 
+  // Seed default label once per session so the user can freely clear and type a custom label.
   useEffect(() => {
-    if (sessionQuery.data?.client_name && !label) {
-      setLabel(sessionQuery.data.client_name);
+    if (sessionQuery.data && seededSessionRef.current !== sessionQuery.data.session_id) {
+      seededSessionRef.current = sessionQuery.data.session_id;
+      setLabel(sessionQuery.data.client_name || "");
     }
-  }, [sessionQuery.data?.client_name, label]);
+  }, [sessionQuery.data]);
 
   async function handleApprove() {
     if (!sessionId || !sessionQuery.data) return;
@@ -64,6 +68,25 @@ export function McpConnect() {
       setError(err instanceof Error ? err.message : String(err));
       setApproving(false);
     }
+  }
+
+  function handleCancel() {
+    const redirectUri = sessionQuery.data?.redirect_uri;
+    if (redirectUri) {
+      try {
+        const target = new URL(redirectUri);
+        target.searchParams.set("error", "access_denied");
+        target.searchParams.set("error_description", "User cancelled authorization");
+        if (sessionQuery.data?.state) {
+          target.searchParams.set("state", sessionQuery.data.state);
+        }
+        window.location.assign(target.toString());
+        return;
+      } catch {
+        // Fall through to inline cancelled state if redirect_uri cannot be parsed.
+      }
+    }
+    setCancelled(true);
   }
 
   return (
@@ -118,6 +141,37 @@ export function McpConnect() {
             <CheckCircle2 className="size-4 shrink-0" />
             <span>Approved! Returning to {sessionQuery.data.client_name}…</span>
           </div>
+        ) : cancelled ? (
+          <div className="space-y-4">
+            <div className="border-border bg-muted/40 rounded-lg border p-3.5 text-sm">
+              Connection request cancelled. No access was granted to {sessionQuery.data.client_name}
+              .
+            </div>
+            <div className="flex justify-end">
+              <Link to="/settings/mcp-access">
+                <Button type="button" variant="outline">
+                  Open MCP Access
+                </Button>
+              </Link>
+            </div>
+          </div>
+        ) : sessionQuery.data.approved ? (
+          <div className="space-y-4">
+            <div className="flex items-start gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3.5 text-sm">
+              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-500" />
+              <div>
+                This connection request for <strong>{sessionQuery.data.client_name}</strong> has
+                already been approved. You can close this tab or manage your connections in ADI.
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <Link to="/settings/mcp-access">
+                <Button type="button" variant="outline">
+                  Open MCP Access
+                </Button>
+              </Link>
+            </div>
+          </div>
         ) : (
           <div className="space-y-4">
             <div className="border-border bg-muted/40 rounded-lg border p-3.5 text-sm">
@@ -166,11 +220,9 @@ export function McpConnect() {
             ) : null}
 
             <div className="flex items-center justify-between gap-2 pt-1">
-              <Link to="/settings/mcp-access">
-                <Button type="button" variant="outline">
-                  Cancel
-                </Button>
-              </Link>
+              <Button type="button" variant="outline" onClick={handleCancel}>
+                Cancel
+              </Button>
               <Button
                 type="button"
                 onClick={handleApprove}

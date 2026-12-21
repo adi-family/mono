@@ -38,7 +38,15 @@ export const TimelineBreakdownsGrid = memo(function TimelineBreakdownsGrid({
   const visibleAgents = showAllAgents ? byAgent : byAgent.slice(0, INITIAL_LIMIT);
 
   const maxProjectWeight = byProject.reduce(
-    (max, item) => Math.max(max, item.tasksCompleted + item.sessionsCount),
+    (max, item) =>
+      Math.max(
+        max,
+        item.tasksCompleted +
+          item.tasksCreated +
+          item.tasksActive +
+          item.tasksArchived +
+          item.sessionsCount,
+      ),
     1,
   );
 
@@ -63,10 +71,13 @@ export const TimelineBreakdownsGrid = memo(function TimelineBreakdownsGrid({
             <ul className="divide-y">
               {visibleProjects.map((row) => {
                 const selected = activeProject === row.projectId;
-                const weightPct = Math.max(
-                  4,
-                  Math.round(((row.tasksCompleted + row.sessionsCount) / maxProjectWeight) * 100),
-                );
+                const rowWeight =
+                  row.tasksCompleted +
+                  row.tasksCreated +
+                  row.tasksActive +
+                  row.tasksArchived +
+                  row.sessionsCount;
+                const weightPct = Math.max(4, Math.round((rowWeight / maxProjectWeight) * 100));
                 return (
                   <li key={row.projectId}>
                     <button
@@ -79,12 +90,20 @@ export const TimelineBreakdownsGrid = memo(function TimelineBreakdownsGrid({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-xs font-medium">{row.projectName}</span>
-                        <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums">
+                        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 text-[11px] tabular-nums">
                           {row.tasksCompleted > 0 && (
                             <Badge variant="success">{row.tasksCompleted} done</Badge>
                           )}
                           {row.tasksCreated > 0 && (
                             <span className="text-muted-foreground">+{row.tasksCreated} new</span>
+                          )}
+                          {row.tasksActive > 0 && (
+                            <span className="text-muted-foreground">{row.tasksActive} updated</span>
+                          )}
+                          {row.tasksArchived > 0 && (
+                            <span className="text-muted-foreground">
+                              {row.tasksArchived} archived
+                            </span>
                           )}
                           {row.sessionsCount > 0 && (
                             <span className="text-muted-foreground">

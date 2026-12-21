@@ -14,6 +14,7 @@ const RPC_TIMEOUT_MS = 50_000;
 
 interface PendingRpc {
   nodeId: string;
+  socket: WebSocket;
   resolve: (value: { status: number; body?: unknown }) => void;
   reject: (reason: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -34,8 +35,33 @@ interface NotifyPairRequest {
   scopes: string;
 }
 
+const PING_FRAME = JSON.stringify({ type: "ping" });
+const PONG_FRAME = JSON.stringify({ type: "pong" });
+
 export class NodeShard extends DurableObject<Env> {
   private readonly pending = new Map<string, PendingRpc>();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    // Respond to client heartbeat pings at the edge without waking a hibernated DO.
+    if (
+      typeof this.ctx.setWebSocketAutoResponse === "function" &&
+      typeof WebSocketRequestResponsePair === "function"
+    ) {
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING_FRAME, PONG_FRAME));
+    }
+  }
+
+  private openSockets(nodeId: string): WebSocket[] {
+    return this.ctx
+      .getWebSockets(nodeId)
+      .filter((ws) => ws.readyState === undefined || ws.readyState === WebSocket.OPEN);
+  }
+
+  private latestOpenSocket(nodeId: string): WebSocket | undefined {
+    const open = this.openSockets(nodeId);
+    return open[open.length - 1];
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -54,7 +80,7 @@ export class NodeShard extends DurableObject<Env> {
     }
     if (url.pathname === "/internal/status") {
       const body = (await request.json()) as { node_id: string };
-      const sockets = this.ctx.getWebSockets(body.node_id);
+      const sockets = this.openSockets(body.node_id);
       return Response.json({ online: sockets.length > 0, connections: sockets.length });
     }
     return new Response("not found", { status: 404 });
@@ -87,8 +113,7 @@ export class NodeShard extends DurableObject<Env> {
 
   private async handleRpc(request: Request): Promise<Response> {
     const req = (await request.json()) as RpcForwardRequest;
-    const sockets = this.ctx.getWebSockets(req.node_id);
-    const socket = sockets[0];
+    const socket = this.latestOpenSocket(req.node_id);
     if (!socket) {
       return Response.json(
         {
@@ -118,7 +143,7 @@ export class NodeShard extends DurableObject<Env> {
         this.pending.delete(rpcId);
         reject(new Error("local ADI node did not respond within 50 seconds"));
       }, RPC_TIMEOUT_MS);
-      this.pending.set(rpcId, { nodeId: req.node_id, resolve, reject, timer });
+      this.pending.set(rpcId, { nodeId: req.node_id, socket, resolve, reject, timer });
     });
 
     try {
@@ -165,7 +190,7 @@ export class NodeShard extends DurableObject<Env> {
 
   private async handlePairNotify(request: Request): Promise<Response> {
     const req = (await request.json()) as NotifyPairRequest;
-    const socket = this.ctx.getWebSockets(req.node_id)[0];
+    const socket = this.latestOpenSocket(req.node_id);
     if (!socket) {
       return Response.json({ delivered: false });
     }
@@ -184,12 +209,20 @@ export class NodeShard extends DurableObject<Env> {
     }
   }
 
-  override async webSocketMessage(_ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") return;
     let parsed: NodeRpcFrame;
     try {
       parsed = JSON.parse(message) as NodeRpcFrame;
     } catch {
+      return;
+    }
+    if (parsed.type === "ping") {
+      try {
+        ws.send(PONG_FRAME);
+      } catch {
+        // Ignore closed socket.
+      }
       return;
     }
     if (parsed.type === "pong") return;
@@ -211,9 +244,10 @@ export class NodeShard extends DurableObject<Env> {
   }
 
   private failSocketsPending(ws: WebSocket, reason: string): void {
-    const tags = new Set(this.ctx.getTags(ws));
+    // Only fail RPCs dispatched on this exact WebSocket instance so closing a replaced socket
+    // never aborts in-flight RPCs on the newer replacement socket.
     for (const [id, entry] of this.pending.entries()) {
-      if (!tags.has(entry.nodeId)) continue;
+      if (entry.socket !== ws) continue;
       clearTimeout(entry.timer);
       this.pending.delete(id);
       entry.reject(new Error(reason));

@@ -147,6 +147,7 @@ export type ToolDto = {
   bin_name: string;
   project?: string | null;
   system?: boolean;
+  has_ui?: boolean;
   created_at: number;
   archived_at?: number | null;
 };

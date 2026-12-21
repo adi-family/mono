@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { TasksBoardPane } from "../components/tasks/TasksBoardPane";
 import { TasksDetailColumn } from "../components/tasks/TasksDetailColumn";
@@ -46,9 +46,17 @@ import {
 const PAGE_SIZE = 100;
 
 export function Tasks() {
-  const [source] = useTasksSource();
+  const [source, setSource] = useTasksSource();
+  const [searchParams] = useSearchParams();
+  const urlNode = searchParams.get("node")?.trim() || undefined;
+  useEffect(() => {
+    if (urlNode && urlNode !== source) {
+      setSource(urlNode);
+    }
+  }, [urlNode, source, setSource]);
+  const effectiveSource = urlNode ?? source;
   // Another machine has its own task tree: start afresh when switching machines.
-  return <TasksWorkspace key={source ?? ""} source={source} />;
+  return <TasksWorkspace key={effectiveSource ?? ""} source={effectiveSource} />;
 }
 
 function TasksWorkspace({ source }: { source?: string }) {

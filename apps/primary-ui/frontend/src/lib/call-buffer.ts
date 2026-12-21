@@ -130,6 +130,29 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
+ * Detect whether a PCM chunk ended in near-silence (e.g. after DTX hangover + linear fade-out).
+ * Used to distinguish intentional DTX pauses from genuine mid-speech network underruns.
+ */
+function isSilentDtxTail(samples: Float32Array): boolean {
+  if (samples.length === 0) return true;
+  const tailLen = Math.min(samples.length, 64);
+  const start = samples.length - tailLen;
+  const endCheckStart = Math.max(start, samples.length - 16);
+  let sumSq = 0;
+  let endPeak = 0;
+  for (let i = start; i < samples.length; i += 1) {
+    const s = samples[i];
+    sumSq += s * s;
+    if (i >= endCheckStart) {
+      const abs = Math.abs(s);
+      if (abs > endPeak) endPeak = abs;
+    }
+  }
+  const tailRms = Math.sqrt(sumSq / tailLen);
+  return endPeak < 0.0025 && tailRms < 0.006;
+}
+
+/**
  * Per-peer adaptive audio jitter & playout buffer.
  *
  * - Primes incoming PCM chunks to `targetMs` before starting playback (or recovering from underrun).
@@ -149,6 +172,7 @@ export class PeerAudioJitterBuffer {
   private lastArrivalSec: number | null = null;
   private lastChunkDurationSec = 0.032;
   private lastUnderrunAtSec = -Infinity;
+  private lastChunkEndedSilent = false;
 
   private primeQueue: Float32Array[] = [];
   private primeSampleRate = 16_000;
@@ -179,7 +203,7 @@ export class PeerAudioJitterBuffer {
     return Math.max(this.targetMs * 2.2, this.targetMs + 280);
   }
 
-  private updateJitter(nowSec: number, chunkDurationSec: number): number {
+  private updateJitter(nowSec: number, chunkDurationSec: number, prevEndedSilent: boolean): number {
     if (this.lastArrivalSec === null) {
       this.lastArrivalSec = nowSec;
       this.lastChunkDurationSec = chunkDurationSec;
@@ -191,8 +215,9 @@ export class PeerAudioJitterBuffer {
     this.lastArrivalSec = nowSec;
     this.lastChunkDurationSec = chunkDurationSec;
 
-    // Ignore long silence pauses (e.g. peer muted then unmuted) so jitter isn't artificially inflated.
-    if (gapSec > SILENCE_GAP_SEC) {
+    // Ignore long silence pauses (e.g. peer muted then unmuted) and clean DTX pauses after a
+    // faded-out silent tail so jitter and target buffer depth aren't artificially inflated.
+    if (gapSec > SILENCE_GAP_SEC || (prevEndedSilent && gapSec > expectedSec * 2.5)) {
       return gapSec;
     }
 
@@ -246,15 +271,18 @@ export class PeerAudioJitterBuffer {
 
     const chunkDurationSec = samples.length / sampleRate;
     const chunkDurationMs = chunkDurationSec * 1000;
-    const gapSec = this.updateJitter(nowSec, chunkDurationSec);
+    const prevEndedSilent = this.lastChunkEndedSilent;
+    this.lastChunkEndedSilent = isSilentDtxTail(samples);
+    const gapSec = this.updateJitter(nowSec, chunkDurationSec, prevEndedSilent);
     const actions: AudioPlayoutAction[] = [];
 
     if (this.state === "playing") {
       const leadMs = (this.nextPlayAtSec - nowSec) * 1000;
 
       if (leadMs <= UNDERRUN_FLOOR_MS) {
-        // If there was a genuine pause in speech (>500ms), treat as a clean resume rather than an underrun.
-        if (gapSec <= SILENCE_GAP_SEC) {
+        // Genuine underrun only when speech was active (not a >500ms silence gap and not a clean
+        // DTX fade-out tail whose playout naturally completed during a brief conversational pause).
+        if (gapSec <= SILENCE_GAP_SEC && !prevEndedSilent) {
           this.underruns += 1;
           this.lastUnderrunAtSec = nowSec;
           if (this.preset.adaptive) {
@@ -310,6 +338,14 @@ export class PeerAudioJitterBuffer {
       this.primeStartedAtSec = nowSec;
       this.primeQueue = [];
       this.primeQueuedMs = 0;
+    } else if (this.primeQueue.length > 0 && this.primeSampleRate !== sampleRate) {
+      // Sample rate switched mid-prime (e.g. 16kHz -> 24kHz): flush existing chunks cleanly first.
+      const flushed = this.flushPrimed(nowSec);
+      if (flushed) actions.push(flushed);
+      this.state = "buffering";
+      this.primeStartedAtSec = nowSec;
+      this.primeQueue = [];
+      this.primeQueuedMs = 0;
     }
 
     this.primeSampleRate = sampleRate;
@@ -341,7 +377,11 @@ export class PeerAudioJitterBuffer {
       return [];
     }
 
-    if (this.state === "playing" && nowSec - this.nextPlayAtSec > IDLE_AFTER_PLAYOUT_SEC) {
+    if (
+      this.state === "playing" &&
+      (nowSec - this.nextPlayAtSec > IDLE_AFTER_PLAYOUT_SEC ||
+        (this.lastChunkEndedSilent && nowSec >= this.nextPlayAtSec))
+    ) {
       this.state = "idle";
       this.nextPlayAtSec = 0;
     }
@@ -371,6 +411,7 @@ export class PeerAudioJitterBuffer {
     this.primeQueuedMs = 0;
     this.nextPlayAtSec = 0;
     this.lastArrivalSec = null;
+    this.lastChunkEndedSilent = false;
   }
 }
 

@@ -539,7 +539,7 @@ export function TaskDetailPane({
                   "max-h-48 overflow-hidden [mask-image:linear-gradient(to_bottom,black_65%,transparent)]",
               )}
             >
-              <ChatMarkdown>{detailsText}</ChatMarkdown>
+              <ChatMarkdown source={source}>{detailsText}</ChatMarkdown>
             </div>
             {isLongDetails && (
               <button

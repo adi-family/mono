@@ -10,12 +10,18 @@
 //! (each consuming up to 3 file descriptors in WAL mode), which would otherwise exhaust macOS's
 //! default per-process FD limit (`EMFILE`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 
 use crate::KnowledgeStore;
-use crate::backend::Query;
+use crate::backend::{Query, SQLITE, decode_vector};
 use crate::error::{Error, Result};
 use crate::note::{Hit, Knowledge};
 use crate::scope::BaseId;
@@ -147,10 +153,299 @@ pub struct SimilarityMapResult {
     pub edges: Vec<SimilarityEdge>,
 }
 
+/// SQLite file name inside a base directory, matching `backend::sqlite`.
+const SQLITE_DB_FILE: &str = "knowledge.db";
+
+/// Time-to-live for cached normalized similarity corpora (also invalidated immediately when
+/// SQLite database or WAL fingerprints change).
+const SIMILARITY_CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Maximum number of cached similarity corpora retained in process memory.
+const SIMILARITY_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone)]
 struct IndexedNote {
     base_idx: usize,
     id: String,
     chunks: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CorpusCacheKey {
+    store_dir: PathBuf,
+    bases: Vec<BaseId>,
+    loaded_model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SqliteBaseFingerprint {
+    db_len: u64,
+    db_mtime: Option<SystemTime>,
+    db_change_counter: u32,
+    wal_len: u64,
+    wal_mtime: Option<SystemTime>,
+    wal_salt: [u8; 8],
+}
+
+#[derive(Debug, Clone)]
+struct CachedCorpus {
+    model: Option<String>,
+    total_embedded: usize,
+    cap: usize,
+    items: Vec<IndexedNote>,
+}
+
+struct CacheEntry {
+    key: CorpusCacheKey,
+    fingerprints: Vec<SqliteBaseFingerprint>,
+    inserted_at: Instant,
+    corpus: Arc<CachedCorpus>,
+}
+
+static SIMILARITY_CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+
+fn similarity_cache() -> &'static Mutex<Vec<CacheEntry>> {
+    SIMILARITY_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn sqlite_base_fingerprint(db_path: &Path) -> SqliteBaseFingerprint {
+    let mut fp = SqliteBaseFingerprint {
+        db_len: 0,
+        db_mtime: None,
+        db_change_counter: 0,
+        wal_len: 0,
+        wal_mtime: None,
+        wal_salt: [0u8; 8],
+    };
+
+    if let Ok(meta) = std::fs::metadata(db_path) {
+        fp.db_len = meta.len();
+        fp.db_mtime = meta.modified().ok();
+        if fp.db_len >= 28
+            && let Ok(mut f) = std::fs::File::open(db_path)
+            && f.seek(SeekFrom::Start(24)).is_ok()
+        {
+            let mut buf = [0u8; 4];
+            if f.read_exact(&mut buf).is_ok() {
+                fp.db_change_counter = u32::from_be_bytes(buf);
+            }
+        }
+    }
+
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    if let Ok(meta) = std::fs::metadata(&wal_path) {
+        fp.wal_len = meta.len();
+        fp.wal_mtime = meta.modified().ok();
+        if fp.wal_len >= 24
+            && let Ok(mut f) = std::fs::File::open(&wal_path)
+            && f.seek(SeekFrom::Start(16)).is_ok()
+        {
+            let mut buf = [0u8; 8];
+            if f.read_exact(&mut buf).is_ok() {
+                fp.wal_salt = buf;
+            }
+        }
+    }
+
+    fp
+}
+
+/// Pair entry stored in a bounded top-K `BinaryHeap`.
+///
+/// Rust's `BinaryHeap` pops the *largest* element first, so `Ord` orders **worse** pairs as
+/// `Greater` (higher eviction priority) and **better** pairs as `Less`. Calling
+/// `BinaryHeap::into_sorted_vec` therefore yields pairs in best-first order directly.
+#[derive(Debug, Clone)]
+struct TopKPair {
+    score: f32,
+    i: usize,
+    j: usize,
+    chunk_a: u32,
+    chunk_b: u32,
+    tie_key: (String, String, String, String),
+}
+
+impl TopKPair {
+    fn cmp_quality(&self, other: &Self) -> Ordering {
+        // Better = higher score, or on ties, smaller (base_a, id_a, base_b, id_b).
+        // Since the heap pops the *worst* element, worse compares Greater.
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.tie_key.cmp(&other.tie_key))
+    }
+}
+
+impl PartialEq for TopKPair {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_quality(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TopKPair {}
+
+impl PartialOrd for TopKPair {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopKPair {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_quality(other)
+    }
+}
+
+fn push_bounded_pair(heap: &mut BinaryHeap<TopKPair>, limit: usize, candidate: TopKPair) {
+    if limit == 0 {
+        return;
+    }
+    if heap.len() < limit {
+        heap.push(candidate);
+        return;
+    }
+    if let Some(worst) = heap.peek()
+        && candidate < *worst
+    {
+        heap.pop();
+        heap.push(candidate);
+    }
+}
+
+/// Distribute `cap` slots fairly across bases using round-robin water-filling so earlier large
+/// bases cannot starve later bases.
+///
+/// The resulting quotas are prefix-consistent with round-robin interleaving: taking the first `k`
+/// items of a `cap`-sized interleaved list yields the exact same items as building with `cap = k`.
+fn compute_round_robin_quotas(counts: &[usize], cap: usize) -> Vec<usize> {
+    let mut quotas = vec![0usize; counts.len()];
+    let mut remaining = cap;
+    let mut active: Vec<usize> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &c)| (c > 0).then_some(idx))
+        .collect();
+
+    while remaining > 0 && !active.is_empty() {
+        let share = remaining / active.len();
+        if share == 0 {
+            for &idx in active.iter().take(remaining) {
+                quotas[idx] += 1;
+            }
+            break;
+        }
+        let mut next_active = Vec::with_capacity(active.len());
+        for idx in active {
+            let room = counts[idx] - quotas[idx];
+            let give = share.min(room);
+            quotas[idx] += give;
+            remaining -= give;
+            if quotas[idx] < counts[idx] {
+                next_active.push(idx);
+            }
+        }
+        active = next_active;
+    }
+    quotas
+}
+
+fn open_sqlite_readonly(db_path: &Path) -> Result<Option<Connection>> {
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(Some(conn))
+}
+
+/// Count embedded notes per model in a SQLite knowledge base without loading note bodies or
+/// decoding vector blobs.
+fn sqlite_model_counts(db_path: &Path) -> Result<BTreeMap<String, usize>> {
+    let Some(conn) = open_sqlite_readonly(db_path)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut stmt = match conn.prepare(
+        "select n.embed_model, count(*) from notes n \
+         where n.embed_model is not null and n.embed_model != '' \
+           and n.embed_hash is not null \
+           and exists (select 1 from vectors v where v.note_id = n.id) \
+         group by n.embed_model",
+    ) {
+        Ok(s) => s,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            return Ok(BTreeMap::new());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let rows = stmt.query_map([], |row| {
+        let model: String = row.get(0)?;
+        let count: i64 = row.get(1)?;
+        Ok((model, count.max(0) as usize))
+    })?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let (model, count) = row?;
+        if count > 0 {
+            counts.insert(model, count);
+        }
+    }
+    Ok(counts)
+}
+
+type RawNoteVectors = Vec<(String, Vec<Vec<f32>>)>;
+
+/// Load at most `limit` newest-updated embedded notes' chunk vectors for `model` from a SQLite
+/// base, avoiding decoding vector blobs for notes beyond the per-base quota.
+fn sqlite_top_vectors(db_path: &Path, model: &str, limit: usize) -> Result<RawNoteVectors> {
+    if model.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(conn) = open_sqlite_readonly(db_path)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = match conn.prepare(
+        "select v.note_id, v.vector from vectors v \
+         join ( \
+             select id, updated_at from notes \
+             where embed_model = ?1 \
+               and exists (select 1 from vectors v2 where v2.note_id = notes.id) \
+             order by updated_at desc, id asc \
+             limit ?2 \
+         ) top_n on top_n.id = v.note_id \
+         order by top_n.updated_at desc, v.note_id asc, v.chunk asc",
+    ) {
+        Ok(s) => s,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(params![model, sql_limit], |row| {
+        let id: String = row.get(0)?;
+        let blob: Vec<u8> = row.get(1)?;
+        Ok((id, decode_vector(&blob)))
+    })?;
+    let mut out: Vec<(String, Vec<Vec<f32>>)> = Vec::new();
+    for row in rows {
+        let (id, vec) = row?;
+        if vec.is_empty() {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.0 == id
+        {
+            last.1.push(vec);
+        } else {
+            out.push((id, vec![vec]));
+        }
+    }
+    Ok(out)
 }
 
 impl KnowledgeStore {
@@ -285,7 +580,8 @@ impl KnowledgeStore {
             });
         }
 
-        let Some(model) = self.pick_similarity_model(&search_bases, explicit)? else {
+        let corpus = self.load_similarity_corpus(&search_bases, explicit, MAX_PAIR_SCAN_NOTES)?;
+        let Some(model) = corpus.model.clone() else {
             return Ok(SimilarPairsResult {
                 model: None,
                 bases: search_bases,
@@ -296,53 +592,90 @@ impl KnowledgeStore {
             });
         };
 
-        let (mut items, total_embedded) =
-            self.collect_indexed_notes(&search_bases, &model, explicit)?;
-        items.truncate(MAX_PAIR_SCAN_NOTES);
+        let items = &corpus.items[..corpus.items.len().min(MAX_PAIR_SCAN_NOTES)];
         let scanned = items.len();
+        let total_embedded = corpus.total_embedded;
+        let base_names: Vec<String> = search_bases.iter().map(ToString::to_string).collect();
 
-        let mut raw_pairs: Vec<(f32, usize, usize, u32, u32)> = Vec::new();
+        // Bounded top-K heap so low min_score thresholds never allocate O(N^2) pairs in memory.
+        let mut heap: BinaryHeap<TopKPair> = BinaryHeap::with_capacity(limit.min(1024));
         for i in 0..items.len() {
             for j in (i + 1)..items.len() {
                 let (score, ca, cb) = best_chunk_pair(&items[i].chunks, &items[j].chunks);
-                if score > 0.0 && score >= floor {
-                    raw_pairs.push((score, i, j, ca, cb));
+                if score <= 0.0 || score < floor {
+                    continue;
                 }
+                if heap.len() == limit
+                    && let Some(worst) = heap.peek()
+                    && score < worst.score
+                {
+                    continue;
+                }
+                let base_i = base_names[items[i].base_idx].as_str();
+                let base_j = base_names[items[j].base_idx].as_str();
+                let (ai, bi, chunk_a, chunk_b, tie_key) =
+                    if (base_i, items[i].id.as_str()) <= (base_j, items[j].id.as_str()) {
+                        (
+                            i,
+                            j,
+                            ca,
+                            cb,
+                            (
+                                base_i.to_string(),
+                                items[i].id.clone(),
+                                base_j.to_string(),
+                                items[j].id.clone(),
+                            ),
+                        )
+                    } else {
+                        (
+                            j,
+                            i,
+                            cb,
+                            ca,
+                            (
+                                base_j.to_string(),
+                                items[j].id.clone(),
+                                base_i.to_string(),
+                                items[i].id.clone(),
+                            ),
+                        )
+                    };
+                push_bounded_pair(
+                    &mut heap,
+                    limit,
+                    TopKPair {
+                        score,
+                        i: ai,
+                        j: bi,
+                        chunk_a,
+                        chunk_b,
+                        tie_key,
+                    },
+                );
             }
         }
 
-        raw_pairs.sort_by(|x, y| {
-            y.0.partial_cmp(&x.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    search_bases[items[x.1].base_idx].cmp(&search_bases[items[y.1].base_idx])
-                })
-                .then_with(|| items[x.1].id.cmp(&items[y.1].id))
-                .then_with(|| {
-                    search_bases[items[x.2].base_idx].cmp(&search_bases[items[y.2].base_idx])
-                })
-                .then_with(|| items[x.2].id.cmp(&items[y.2].id))
-        });
-        raw_pairs.truncate(limit);
+        let top_pairs = heap.into_sorted_vec();
 
-        let mut keys: Vec<(usize, String)> = Vec::with_capacity(raw_pairs.len() * 2);
-        for &(_, i, j, _, _) in &raw_pairs {
-            keys.push((items[i].base_idx, items[i].id.clone()));
-            keys.push((items[j].base_idx, items[j].id.clone()));
+        let mut keys: Vec<(usize, String)> = Vec::with_capacity(top_pairs.len() * 2);
+        for pair in &top_pairs {
+            keys.push((items[pair.i].base_idx, items[pair.i].id.clone()));
+            keys.push((items[pair.j].base_idx, items[pair.j].id.clone()));
         }
         let cache = self.hydrate_notes(&search_bases, &keys, explicit)?;
 
-        let mut pairs = Vec::with_capacity(raw_pairs.len());
-        for (score, i, j, chunk_a, chunk_b) in raw_pairs {
-            let key_a = (items[i].base_idx, items[i].id.clone());
-            let key_b = (items[j].base_idx, items[j].id.clone());
+        let mut pairs = Vec::with_capacity(top_pairs.len());
+        for pair in top_pairs {
+            let key_a = (items[pair.i].base_idx, items[pair.i].id.clone());
+            let key_b = (items[pair.j].base_idx, items[pair.j].id.clone());
             if let (Some(a), Some(b)) = (cache.get(&key_a), cache.get(&key_b)) {
                 pairs.push(SimilarPair {
                     a: a.clone(),
                     b: b.clone(),
-                    score,
-                    chunk_a,
-                    chunk_b,
+                    score: pair.score,
+                    chunk_a: pair.chunk_a,
+                    chunk_b: pair.chunk_b,
                 });
             }
         }
@@ -385,7 +718,8 @@ impl KnowledgeStore {
             });
         }
 
-        let Some(model) = self.pick_similarity_model(&search_bases, explicit)? else {
+        let corpus = self.load_similarity_corpus(&search_bases, explicit, cap)?;
+        let Some(model) = corpus.model.clone() else {
             return Ok(SimilarityMapResult {
                 model: None,
                 bases: search_bases,
@@ -397,9 +731,8 @@ impl KnowledgeStore {
             });
         };
 
-        let (mut items, total_embedded) =
-            self.collect_indexed_notes(&search_bases, &model, explicit)?;
-        items.truncate(cap);
+        let total_embedded = corpus.total_embedded;
+        let items = &corpus.items[..corpus.items.len().min(cap)];
 
         if items.is_empty() {
             return Ok(SimilarityMapResult {
@@ -415,7 +748,7 @@ impl KnowledgeStore {
 
         // Compute one unit centroid vector per note for 2D PCA projection.
         let mut centroids: Vec<Vec<f32>> = Vec::with_capacity(items.len());
-        let mut kept_items: Vec<IndexedNote> = Vec::with_capacity(items.len());
+        let mut kept_items: Vec<&IndexedNote> = Vec::with_capacity(items.len());
         for item in items {
             if let Some(c) = centroid_unit(&item.chunks) {
                 centroids.push(c);
@@ -585,61 +918,282 @@ impl KnowledgeStore {
         Ok(out)
     }
 
-    /// Pick which embedding model's vectors to compare without triggering a model load.
+    /// Load (or retrieve from the in-process TTL/fingerprint cache) a fairly stratified corpus of
+    /// normalized note vectors across `bases`, capped at `cap` notes.
     ///
-    /// Prefers the already-loaded embedder's model name when one is loaded; otherwise chooses the
-    /// most frequent stored `embed_model` across `bases`, opening one base at a time.
-    fn pick_similarity_model(&self, bases: &[BaseId], explicit: bool) -> Result<Option<String>> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    /// - For SQLite bases, model discovery uses a lightweight metadata `GROUP BY` query without
+    ///   reading note bodies or decoding vectors, and vector loading fetches only each base's
+    ///   round-robin quota (`LIMIT ?`) so excess vectors are never decoded.
+    /// - Candidates are interleaved round-robin across bases (newest-updated first within each
+    ///   base), guaranteeing later bases are never starved and making cached corpora
+    ///   prefix-reusable across Pairs (`cap = 1000`) and Map (`cap = 300`).
+    fn load_similarity_corpus(
+        &self,
+        bases: &[BaseId],
+        explicit: bool,
+        cap: usize,
+    ) -> Result<Arc<CachedCorpus>> {
+        enum ResolvedBase {
+            Skipped,
+            Sqlite(PathBuf),
+            Other(crate::base::Base),
+        }
+
+        let mut resolved_bases = Vec::with_capacity(bases.len());
+        let mut all_sqlite = true;
+        let mut fingerprints = Vec::with_capacity(bases.len());
+
         for id in bases {
-            let Some(backend) = self.open_similarity_base(id, explicit)? else {
-                continue;
+            let stored = match self.require_base(id) {
+                Ok(b) => b,
+                Err(e) if explicit => return Err(e),
+                Err(e) => {
+                    tracing::warn!(base = %id, error = %e, "skipping unreadable base in similarity scan");
+                    resolved_bases.push(ResolvedBase::Skipped);
+                    continue;
+                }
             };
-            for note in backend.list(&Query::default())? {
-                if let Some(m) = note.embedding.model.as_deref()
-                    && !m.is_empty()
-                    && note.is_embedded()
-                {
-                    *counts.entry(m.to_string()).or_default() += 1;
+            self.reader.require_read(id)?;
+            if stored.manifest.provider == SQLITE {
+                let db_path = self.base_dir(id).join(SQLITE_DB_FILE);
+                fingerprints.push(sqlite_base_fingerprint(&db_path));
+                resolved_bases.push(ResolvedBase::Sqlite(db_path));
+            } else {
+                all_sqlite = false;
+                resolved_bases.push(ResolvedBase::Other(stored));
+            }
+        }
+
+        let loaded_model = self.embedder.model_name_if_known();
+        let cache_key = CorpusCacheKey {
+            store_dir: self.dir(),
+            bases: bases.to_vec(),
+            loaded_model: loaded_model.clone(),
+        };
+
+        if all_sqlite && let Ok(mut guard) = similarity_cache().lock() {
+            let now = Instant::now();
+            guard.retain(|e| now.duration_since(e.inserted_at) < SIMILARITY_CACHE_TTL);
+            if let Some(entry) = guard.iter().find(|e| {
+                e.key == cache_key
+                    && e.fingerprints == fingerprints
+                    && (e.corpus.cap >= cap || e.corpus.items.len() >= e.corpus.total_embedded)
+            }) {
+                return Ok(Arc::clone(&entry.corpus));
+            }
+        }
+
+        // Pass 1: Discover model counts and per-base counts without loading SQLite note bodies.
+        let mut total_model_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut per_base_model_counts: Vec<BTreeMap<String, usize>> =
+            vec![BTreeMap::new(); bases.len()];
+        let mut preloaded_other: HashMap<usize, RawNoteVectors> = HashMap::new();
+
+        for (base_idx, resolved) in resolved_bases.iter().enumerate() {
+            match resolved {
+                ResolvedBase::Skipped => {}
+                ResolvedBase::Sqlite(db_path) => {
+                    let counts = match sqlite_model_counts(db_path) {
+                        Ok(c) => c,
+                        Err(e) if explicit => return Err(e),
+                        Err(e) => {
+                            tracing::warn!(
+                                base = %bases[base_idx],
+                                error = %e,
+                                "skipping SQLite base whose metadata query failed"
+                            );
+                            continue;
+                        }
+                    };
+                    for (m, count) in counts {
+                        *total_model_counts.entry(m.clone()).or_default() += count;
+                        *per_base_model_counts[base_idx].entry(m).or_default() += count;
+                    }
+                }
+                ResolvedBase::Other(stored) => {
+                    let backend = match self.open_backend(stored) {
+                        Ok(b) => b,
+                        Err(e) if explicit => return Err(e),
+                        Err(e) => {
+                            tracing::warn!(
+                                base = %bases[base_idx],
+                                error = %e,
+                                "skipping base whose backend failed to open"
+                            );
+                            continue;
+                        }
+                    };
+                    let mut used_loaded = false;
+                    if let Some(loaded) = loaded_model.as_deref() {
+                        let vecs = backend.all_vectors(loaded)?;
+                        if !vecs.is_empty() {
+                            let count = vecs.len();
+                            *total_model_counts.entry(loaded.to_string()).or_default() += count;
+                            *per_base_model_counts[base_idx]
+                                .entry(loaded.to_string())
+                                .or_default() += count;
+                            preloaded_other.insert(base_idx, vecs);
+                            used_loaded = true;
+                        }
+                    }
+                    if !used_loaded {
+                        for note in backend.list(&Query::default())? {
+                            if let Some(m) = note.embedding.model.as_deref()
+                                && !m.is_empty()
+                                && note.is_embedded()
+                            {
+                                *total_model_counts.entry(m.to_string()).or_default() += 1;
+                                *per_base_model_counts[base_idx]
+                                    .entry(m.to_string())
+                                    .or_default() += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
-        if let Some(loaded) = self.embedder.model_name_if_known()
-            && counts.contains_key(&loaded)
-        {
-            return Ok(Some(loaded));
-        }
-        Ok(counts
-            .into_iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            .map(|(model, _)| model))
-    }
 
-    fn collect_indexed_notes(
-        &self,
-        bases: &[BaseId],
-        model: &str,
-        explicit: bool,
-    ) -> Result<(Vec<IndexedNote>, usize)> {
-        let mut items = Vec::new();
-        for (base_idx, id) in bases.iter().enumerate() {
-            let Some(backend) = self.open_similarity_base(id, explicit)? else {
+        let chosen_model = if let Some(loaded) = loaded_model.as_ref()
+            && total_model_counts.contains_key(loaded)
+        {
+            Some(loaded.clone())
+        } else {
+            total_model_counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(m, _)| m)
+        };
+
+        let Some(model) = chosen_model else {
+            let corpus = Arc::new(CachedCorpus {
+                model: None,
+                total_embedded: 0,
+                cap,
+                items: Vec::new(),
+            });
+            if all_sqlite {
+                insert_similarity_cache(cache_key, fingerprints, Arc::clone(&corpus));
+            }
+            return Ok(corpus);
+        };
+
+        let per_base_counts: Vec<usize> = per_base_model_counts
+            .iter()
+            .map(|counts| counts.get(&model).copied().unwrap_or(0))
+            .collect();
+        let mut total_embedded: usize = per_base_counts.iter().sum();
+        let quotas = compute_round_robin_quotas(&per_base_counts, cap);
+
+        // Pass 2: Load only up to each base's fair quota, one base at a time.
+        let mut per_base_queues: Vec<VecDeque<IndexedNote>> = Vec::with_capacity(bases.len());
+        for (base_idx, resolved) in resolved_bases.iter().enumerate() {
+            let quota = quotas[base_idx];
+            if quota == 0 {
+                per_base_queues.push(VecDeque::new());
                 continue;
+            }
+            let raw_notes: RawNoteVectors = match resolved {
+                ResolvedBase::Skipped => Vec::new(),
+                ResolvedBase::Sqlite(db_path) => match sqlite_top_vectors(db_path, &model, quota) {
+                    Ok(v) => v,
+                    Err(e) if explicit => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(
+                            base = %bases[base_idx],
+                            error = %e,
+                            "skipping SQLite base whose vector read failed"
+                        );
+                        Vec::new()
+                    }
+                },
+                ResolvedBase::Other(stored) => {
+                    let mut vecs = if loaded_model.as_deref() == Some(model.as_str())
+                        && let Some(cached) = preloaded_other.remove(&base_idx)
+                    {
+                        cached
+                    } else {
+                        match self.open_backend(stored) {
+                            Ok(b) => b.all_vectors(&model)?,
+                            Err(e) if explicit => return Err(e),
+                            Err(e) => {
+                                tracing::warn!(
+                                    base = %bases[base_idx],
+                                    error = %e,
+                                    "skipping base whose backend failed to open"
+                                );
+                                Vec::new()
+                            }
+                        }
+                    };
+                    vecs.truncate(quota);
+                    vecs
+                }
             };
-            for (note_id, raw_chunks) in backend.all_vectors(model)? {
+
+            let mut queue = VecDeque::with_capacity(raw_notes.len());
+            for (note_id, raw_chunks) in raw_notes {
                 let chunks = normalize_chunks(&raw_chunks);
-                if !chunks.is_empty() {
-                    items.push(IndexedNote {
+                if chunks.is_empty() {
+                    total_embedded = total_embedded.saturating_sub(1);
+                } else {
+                    queue.push_back(IndexedNote {
                         base_idx,
                         id: note_id,
                         chunks,
                     });
                 }
             }
+            per_base_queues.push(queue);
         }
-        let total = items.len();
-        Ok((items, total))
+
+        // Round-robin interleave across bases for prefix-consistent fairness.
+        let total_loaded: usize = per_base_queues.iter().map(VecDeque::len).sum();
+        let mut items = Vec::with_capacity(total_loaded);
+        loop {
+            let mut progressed = false;
+            for queue in &mut per_base_queues {
+                if let Some(note) = queue.pop_front() {
+                    items.push(note);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        let corpus = Arc::new(CachedCorpus {
+            model: Some(model),
+            total_embedded,
+            cap,
+            items,
+        });
+        if all_sqlite {
+            insert_similarity_cache(cache_key, fingerprints, Arc::clone(&corpus));
+        }
+        Ok(corpus)
     }
+}
+
+fn insert_similarity_cache(
+    key: CorpusCacheKey,
+    fingerprints: Vec<SqliteBaseFingerprint>,
+    corpus: Arc<CachedCorpus>,
+) {
+    let Ok(mut guard) = similarity_cache().lock() else {
+        return;
+    };
+    let now = Instant::now();
+    guard.retain(|e| now.duration_since(e.inserted_at) < SIMILARITY_CACHE_TTL && e.key != key);
+    if guard.len() >= SIMILARITY_CACHE_MAX_ENTRIES {
+        guard.remove(0);
+    }
+    guard.push(CacheEntry {
+        key,
+        fingerprints,
+        inserted_at: now,
+        corpus,
+    });
 }
 
 fn normalize_vec(v: &[f32]) -> Option<Vec<f32>> {
@@ -1154,5 +1708,163 @@ mod tests {
         let a = project_2d_pca(&vecs);
         let b = project_2d_pca(&vecs);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn bounded_top_k_heap_retains_best_pairs_with_deterministic_order() {
+        let mut heap = BinaryHeap::new();
+        let samples = [
+            (0.60, "b1", "c", "b1", "d"),
+            (0.95, "b1", "a", "b1", "b"),
+            (0.80, "b2", "b", "b2", "c"),
+            (0.80, "b1", "a", "b1", "c"),
+            (0.40, "b3", "x", "b3", "y"),
+            (0.90, "b1", "e", "b1", "f"),
+        ];
+        for (idx, (score, ba, ia, bb, ib)) in samples.into_iter().enumerate() {
+            push_bounded_pair(
+                &mut heap,
+                3,
+                TopKPair {
+                    score,
+                    i: idx,
+                    j: idx + 10,
+                    chunk_a: 0,
+                    chunk_b: 0,
+                    tie_key: (ba.into(), ia.into(), bb.into(), ib.into()),
+                },
+            );
+            assert!(heap.len() <= 3);
+        }
+
+        let sorted = heap.into_sorted_vec();
+        assert_eq!(sorted.len(), 3);
+        assert!((sorted[0].score - 0.95).abs() < 1e-6);
+        assert!((sorted[1].score - 0.90).abs() < 1e-6);
+        assert!((sorted[2].score - 0.80).abs() < 1e-6);
+        // Tie-breaker picks lexicographically smaller (b1, a, b1, c) over (b2, b, b2, c).
+        assert_eq!(sorted[2].tie_key.0, "b1");
+        assert_eq!(sorted[2].tie_key.1, "a");
+
+        // End-to-end check with low min_score and tight limit.
+        let (_dir, store) = store_with_hash();
+        let b = base("global/topk");
+        store.ensure_base(&b).unwrap();
+        for i in 0..6 {
+            store
+                .add(
+                    &b,
+                    NewKnowledge::new(
+                        format!("Shared topic note {i}"),
+                        format!("kubernetes pod deployment rollout strategy variant {i}"),
+                    ),
+                )
+                .unwrap();
+        }
+        let res = store.similar_pairs(&[], 0.0, 3).unwrap();
+        assert_eq!(res.pairs.len(), 3);
+        assert!(res.pairs[0].score >= res.pairs[1].score);
+        assert!(res.pairs[1].score >= res.pairs[2].score);
+    }
+
+    #[test]
+    fn multi_base_fairness_prevents_earlier_base_from_starving_later_bases() {
+        // Direct quota checks, including prefix consistency.
+        assert_eq!(compute_round_robin_quotas(&[10, 2, 10], 5), vec![2, 2, 1]);
+        assert_eq!(compute_round_robin_quotas(&[10, 2, 10], 8), vec![3, 2, 3]);
+        assert_eq!(compute_round_robin_quotas(&[1, 10, 10], 4), vec![1, 2, 1]);
+        assert_eq!(compute_round_robin_quotas(&[0, 5, 5], 4), vec![0, 2, 2]);
+
+        // End-to-end check: base A has 6 notes, base B has 4 notes, max_points = 4 -> 2 from each.
+        let (_dir, store) = store_with_hash();
+        let b1 = base("global/alpha");
+        let b2 = base("global/beta");
+        store.ensure_base(&b1).unwrap();
+        store.ensure_base(&b2).unwrap();
+
+        for i in 0..6 {
+            store
+                .add(
+                    &b1,
+                    NewKnowledge::new(
+                        format!("Alpha note {i}"),
+                        format!("alpha service architecture doc {i}"),
+                    ),
+                )
+                .unwrap();
+        }
+        for i in 0..4 {
+            store
+                .add(
+                    &b2,
+                    NewKnowledge::new(
+                        format!("Beta note {i}"),
+                        format!("beta deployment playbook doc {i}"),
+                    ),
+                )
+                .unwrap();
+        }
+
+        let map = store
+            .similarity_map(&[b1.clone(), b2.clone()], 0.0, 4)
+            .unwrap();
+        assert_eq!(map.total_embedded, 10);
+        assert_eq!(map.points.len(), 4);
+        let alpha_count = map
+            .points
+            .iter()
+            .filter(|p| p.knowledge.base.as_ref() == Some(&b1))
+            .count();
+        let beta_count = map
+            .points
+            .iter()
+            .filter(|p| p.knowledge.base.as_ref() == Some(&b2))
+            .count();
+        assert_eq!(
+            alpha_count, 2,
+            "expected 2 notes from alpha, got {alpha_count}"
+        );
+        assert_eq!(
+            beta_count, 2,
+            "expected 2 notes from beta, got {beta_count}"
+        );
+    }
+
+    #[test]
+    fn similarity_corpus_cache_invalidates_after_note_added() {
+        let (_dir, store) = store_with_hash();
+        let b = base("global/cache-test");
+        store.ensure_base(&b).unwrap();
+
+        store
+            .add(
+                &b,
+                NewKnowledge::new("First note", "rust async tokio runtime"),
+            )
+            .unwrap();
+        store
+            .add(
+                &b,
+                NewKnowledge::new("Second note", "rust async tokio executor"),
+            )
+            .unwrap();
+
+        let first = store.similar_pairs(&[], 0.1, 10).unwrap();
+        assert_eq!(first.total_embedded, 2);
+        // Switching to map reuses the cached corpus cleanly.
+        let map_before = store.similarity_map(&[], 0.1, 10).unwrap();
+        assert_eq!(map_before.total_embedded, 2);
+
+        // Adding a third note mutates SQLite/WAL fingerprint and invalidates the cache.
+        store
+            .add(
+                &b,
+                NewKnowledge::new("Third note", "rust async tokio tasks"),
+            )
+            .unwrap();
+
+        let after = store.similar_pairs(&[], 0.1, 10).unwrap();
+        assert_eq!(after.total_embedded, 3);
+        assert_eq!(after.scanned, 3);
     }
 }

@@ -56,6 +56,7 @@ fn watchable(method: &str, path: &str, body: &str) -> Option<Duration> {
             "/api/health" => Some(IDLE),
             "/api/agents"
             | "/api/agents/runs/all"
+            | "/api/calls"
             | "/api/dashboards"
             | "/api/dashboards/templates"
             | "/api/db"
@@ -574,6 +575,7 @@ mod tests {
     #[test]
     fn only_reads_are_watchable() {
         assert_eq!(watchable("GET", "/api/health", ""), Some(IDLE));
+        assert_eq!(watchable("GET", "/api/calls", ""), Some(SLOW));
         assert_eq!(watchable("GET", "/api/tasks", ""), Some(SLOW));
         assert_eq!(watchable("GET", "/api/llm/backends", ""), Some(SLOW));
         assert_eq!(watchable("POST", "/api/agents/peek", ""), Some(FAST));
@@ -615,6 +617,10 @@ mod tests {
     fn a_nodes_read_is_watchable_but_never_at_the_local_rate() {
         assert_eq!(
             watchable("GET", "/api/node/laptop-b/api/agents", ""),
+            Some(SLOW)
+        );
+        assert_eq!(
+            watchable("GET", "/api/node/laptop-b/api/calls", ""),
             Some(SLOW)
         );
         assert_eq!(

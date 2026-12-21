@@ -74,6 +74,8 @@ export interface AuthorizeSessionInfo {
   session_id: string;
   client_name: string;
   redirect_host: string;
+  redirect_uri?: string;
+  state?: string;
   scope: string;
   expires_in: number;
   approved: boolean;
@@ -196,6 +198,32 @@ export async function loadGrantNodes(
     `/mcp-bridge/nodes?grant_id=${encodeURIComponent(grantId)}`,
   );
   return data.nodes ?? [];
+}
+
+export function saveMcpGrant(
+  source: string | undefined,
+  id: string | undefined,
+  manifest: McpGrantManifest,
+): Promise<McpGrant> {
+  return requestJson<McpGrant>(source, "/mcp-bridge/grants/save", {
+    method: "POST",
+    body: JSON.stringify({ id, manifest }),
+  });
+}
+
+export function detachGrantNode(
+  source: string | undefined,
+  grantId: string,
+  nodeId: string,
+): Promise<{ detached: boolean; grant_id: string; node_id: string }> {
+  return requestJson<{ detached: boolean; grant_id: string; node_id: string }>(
+    source,
+    "/mcp-bridge/nodes/detach",
+    {
+      method: "POST",
+      body: JSON.stringify({ grant_id: grantId, node_id: nodeId }),
+    },
+  );
 }
 
 export function pauseMcpGrant(

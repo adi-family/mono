@@ -98,6 +98,8 @@ pub struct Tool {
     pub id: String,
     /// The parsed `config.toml` manifest.
     pub manifest: Manifest,
+    /// Whether the tool has a non-empty `ui.html` interactive snippet template on disk.
+    pub has_ui: bool,
 }
 
 impl Tool {
@@ -236,6 +238,7 @@ mod tests {
                 name: "!!!".to_string(),
                 ..Manifest::default()
             },
+            has_ui: false,
         };
         assert_eq!(tool.bin_name(), "abcd1234");
         assert!(!tool.is_archived());

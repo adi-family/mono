@@ -28,6 +28,10 @@ export function appChatTranscriptEntries({
   onEditMessage,
   editDisabledReason,
   preferences,
+  mcpAppServers,
+  adiTools,
+  onSendMessage,
+  onUpdateModelContext,
 }: AppChatTranscriptProps): ReactNode[] {
   const prefs = preferences ?? readChatPreferences();
   const entries: ReactNode[] = [];
@@ -106,7 +110,14 @@ export function appChatTranscriptEntries({
           {parts.map((part) =>
             part.kind === "message" ? (
               <ChatMessageContent key={part.key} className="whitespace-normal">
-                <ChatMarkdown source={conversation.source}>{part.text}</ChatMarkdown>
+                <ChatMarkdown
+                  source={conversation.source}
+                  allowSnippets
+                  onSendMessage={onSendMessage}
+                  onUpdateModelContext={onUpdateModelContext}
+                >
+                  {part.text}
+                </ChatMarkdown>
               </ChatMessageContent>
             ) : part.kind === "event" ? (
               <EventRow
@@ -123,6 +134,10 @@ export function appChatTranscriptEntries({
                     conversation={conversation}
                     conversations={conversations}
                     onOpenConversation={onOpenConversation}
+                    mcpAppServers={mcpAppServers}
+                    adiTools={adiTools}
+                    onSendMessage={onSendMessage}
+                    onUpdateModelContext={onUpdateModelContext}
                     turn={turn.seq}
                     stats={snapshot.stats}
                     preferences={prefs}

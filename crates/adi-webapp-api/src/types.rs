@@ -1258,6 +1258,9 @@ pub struct ToolDto {
     /// own category, protected from hard delete, and enabled per-agent like any other tool.
     #[serde(default)]
     pub system: bool,
+    /// Whether this tool has an attached `ui.html` interactive snippet template.
+    #[serde(default)]
+    pub has_ui: bool,
     pub created_at: u64,
     #[serde(default)]
     pub archived_at: Option<u64>,
@@ -1335,6 +1338,22 @@ pub struct ToolScript {
 /// edit it here).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteToolScript {
+    pub id: String,
+    pub content: String,
+}
+
+/// `POST /api/tools/ui/read` and `/ui/write` — a tool's optional `ui.html` snippet template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolUi {
+    pub id: String,
+    pub path: String,
+    pub content: String,
+    pub has_ui: bool,
+}
+
+/// Request body saving or clearing a tool's `ui.html` snippet template — `POST /api/tools/ui/write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteToolUi {
     pub id: String,
     pub content: String,
 }
@@ -1485,6 +1504,120 @@ pub struct McpOAuthRef {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+}
+
+/// Request body for `POST /api/mcp/app/tools` — list tools and MCP App bindings for one server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppToolsReq {
+    pub server_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// One MCP tool with parsed MCP Apps (`_meta.ui`) metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppToolDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_resource_uri: Option<String>,
+    #[serde(default)]
+    pub visibility: Vec<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Response from `POST /api/mcp/app/tools`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppToolsResp {
+    pub server_id: String,
+    pub tools: Vec<McpAppToolDto>,
+}
+
+/// Request body for `POST /api/mcp/app/agent-catalog` — discover UI-enabled tools across an
+/// agent's attached MCP servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppAgentCatalogReq {
+    pub agent: String,
+}
+
+/// Per-server MCP App discovery result in [`McpAppAgentCatalogResp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppServerCatalogDto {
+    pub server_id: String,
+    #[serde(default)]
+    pub tools: Vec<McpAppToolDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Response from `POST /api/mcp/app/agent-catalog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppAgentCatalogResp {
+    pub agent: String,
+    pub servers: Vec<McpAppServerCatalogDto>,
+}
+
+/// Request body for `POST /api/mcp/app/resource` and `POST /api/mcp/app/resource/raw`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppResourceReq {
+    pub server_id: String,
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// Content Security Policy allowlists declared by an MCP App `ui://` resource.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppCspDto {
+    #[serde(default)]
+    pub connect_domains: Vec<String>,
+    #[serde(default)]
+    pub resource_domains: Vec<String>,
+    #[serde(default)]
+    pub frame_domains: Vec<String>,
+    #[serde(default)]
+    pub base_uri_domains: Vec<String>,
+}
+
+/// Response from `POST /api/mcp/app/resource`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppResourceResp {
+    pub uri: String,
+    pub mime_type: String,
+    pub html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefers_border: Option<bool>,
+    #[serde(default)]
+    pub csp: McpAppCspDto,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+
+/// Request body for `POST /api/mcp/app/call` — execute an app-visible tool on the owning server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppCallReq {
+    pub server_id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// Response from `POST /api/mcp/app/call` and `POST /api/mcp/app/resource/raw`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAppRpcResp {
+    pub result: serde_json::Value,
 }
 
 // ---- agents (AgentDef definitions under ~/.adi/mono/agents) --------------------------
@@ -6036,6 +6169,13 @@ pub struct NodeDashboard {
     /// when served by the remote node).
     #[serde(default)]
     pub icon_url: Option<String>,
+    /// Local `.adi` host declared by the remote dashboard (e.g. `nosh.adi`), used for App Center
+    /// context correlation.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Project id this remote dashboard belongs to, when assigned.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 /// `POST /api/fleet/dashboards/unlock` — hand this machine a node's password so it can ask that

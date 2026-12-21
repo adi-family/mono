@@ -327,6 +327,8 @@ export const NodeSelector = memo(function NodeSelector({
   const selection = override ?? pageSelection;
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
+  // App Center manages machine filtering inline on /apps and scopes /apps/:appId to the app's own node.
+  if (!override && matchesRoute(pathname, "/apps")) return null;
   if (mobileOnly ? !isMobile : isMobile && hideOnMobile) return null;
 
   const names = selection.chosen.map(sourceName);

@@ -26,8 +26,9 @@
 //!   - Server → Other Clients: `[kind: u8][flags: u8][sender_slot_hi: u8][sender_slot_lo: u8][payload...]`
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use adi_webapp_api::handlers::{FleetSender, Response, error, ok_json};
 use serde::{Deserialize, Serialize};
@@ -41,15 +42,24 @@ use crate::{App, http, ws};
 /// Cap inbound media frames at 2 MiB (plenty for high-res screen frames while bounding memory).
 const MAX_MEDIA_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const CONTROL_CHANNEL_CAP: usize = 64;
+const DIRECT_WRITER_CHANNEL_CAP: usize = 16;
 /// Per-receiver audio ring capacity (96 × 32ms ≈ 3s of burst absorption, drop-oldest on overflow).
 const AUDIO_QUEUE_CAP: usize = 96;
 const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Disconnect half-open/stalled sockets if no inbound frame/pong arrives within 45s.
+const PONG_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
+/// Bound every outbound socket write so a stalled receiver cannot hang the writer task forever.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ROOM_LEN: usize = 160;
 const MAX_NAME_LEN: usize = 64;
 
 const MEDIA_KIND_AUDIO: u8 = 1;
 const MEDIA_KIND_VIDEO: u8 = 2;
 const MEDIA_KIND_SCREEN: u8 = 3;
+
+const AUDIO_FLAG_16K: u8 = 1;
+const AUDIO_FLAG_24K: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CallPeerInfo {
@@ -90,6 +100,12 @@ enum ClientControl {
     Rename {
         name: String,
     },
+    Ping,
+}
+
+enum WriterDirect {
+    Pong(Vec<u8>),
+    Text(String),
 }
 
 #[derive(Default)]
@@ -230,8 +246,9 @@ fn sanitize_name(raw: &str, fallback: &str) -> String {
 }
 
 /// Tag a client's `[kind, flags, payload...]` frame with the 2-byte big-endian `sender_slot`.
+/// Rejects empty payloads (`inbound.len() <= 2`), unknown kinds, and invalid audio rate flags.
 pub fn tag_media_frame(sender_slot: u16, inbound: &[u8]) -> Option<Vec<u8>> {
-    if inbound.len() < 2 {
+    if inbound.len() <= 2 {
         return None;
     }
     let kind = inbound[0];
@@ -242,6 +259,9 @@ pub fn tag_media_frame(sender_slot: u16, inbound: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let flags = inbound[1];
+    if kind == MEDIA_KIND_AUDIO && !matches!(flags, AUDIO_FLAG_16K | AUDIO_FLAG_24K) {
+        return None;
+    }
     let payload = &inbound[2..];
     let slot_bytes = sender_slot.to_be_bytes();
     let mut out = Vec::with_capacity(4 + payload.len());
@@ -251,6 +271,49 @@ pub fn tag_media_frame(sender_slot: u16, inbound: &[u8]) -> Option<Vec<u8>> {
     out.push(slot_bytes[1]);
     out.extend_from_slice(payload);
     Some(out)
+}
+
+/// Broadcast a JSON control message to every peer in `room` (except `skip_slot`).
+/// If a lagging peer's bounded control channel is full (or already closed), evict that peer
+/// immediately rather than silently dropping `peer_joined`/`peer_left`/`peer_state` and desyncing UI.
+fn broadcast_control_locked(room: &mut RoomState, skip_slot: Option<u16>, msg: &str) -> bool {
+    let mut pending_evictions = Vec::new();
+    for (&slot, peer) in &room.peers {
+        if Some(slot) == skip_slot {
+            continue;
+        }
+        if peer.control_tx.try_send(msg.to_string()).is_err() {
+            pending_evictions.push(slot);
+        }
+    }
+
+    let mut evicted_any = false;
+    while !pending_evictions.is_empty() {
+        let mut evicted_now = Vec::new();
+        for slot in pending_evictions.drain(..) {
+            if let Some(removed) = room.peers.remove(&slot) {
+                evicted_any = true;
+                room.latest_screen.remove(&slot);
+                removed.media_queue.close();
+                // Dropping `removed.control_tx` closes `control_rx`, terminating the lagging writer.
+                drop(removed);
+                evicted_now.push(slot);
+            }
+        }
+        for evicted_slot in evicted_now {
+            let left_msg = serde_json::json!({
+                "type": "peer_left",
+                "slot": evicted_slot,
+            })
+            .to_string();
+            for (&slot, peer) in &room.peers {
+                if peer.control_tx.try_send(left_msg.clone()).is_err() {
+                    pending_evictions.push(slot);
+                }
+            }
+        }
+    }
+    evicted_any
 }
 
 impl CallHub {
@@ -314,17 +377,15 @@ impl CallHub {
             joined_at: now_ms(),
         };
 
-        let existing: Vec<CallPeerInfo> = room.peers.values().map(|p| p.info.clone()).collect();
         let joined_msg = serde_json::json!({
             "type": "peer_joined",
             "peer": info,
         })
         .to_string();
-        for peer in room.peers.values() {
-            let _ = peer.control_tx.try_send(joined_msg.clone());
-        }
+        broadcast_control_locked(room, None, &joined_msg);
 
-        // Deliver the latest cached screen-share frame from any active sharers immediately.
+        // Snapshot surviving peers and cached screen frames after any lagging peers were evicted.
+        let existing: Vec<CallPeerInfo> = room.peers.values().map(|p| p.info.clone()).collect();
         for (&sharer_slot, frame) in &room.latest_screen {
             if sharer_slot != slot {
                 media_queue.push(MEDIA_KIND_SCREEN, sharer_slot, Arc::clone(frame));
@@ -343,14 +404,20 @@ impl CallHub {
         Some((info, existing, control_rx, media_queue))
     }
 
-    fn update_peer_state(&self, room_key: &str, slot: u16, mutate: impl FnOnce(&mut CallPeerInfo)) {
+    fn update_peer_state(
+        &self,
+        room_key: &str,
+        slot: u16,
+        mutate: impl FnOnce(&mut CallPeerInfo),
+    ) -> bool {
         let mut guard = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
         let Some(room) = guard.get_mut(room_key) else {
-            return;
+            return false;
         };
         let Some(peer) = room.peers.get_mut(&slot) else {
-            return;
+            return false;
         };
+        let before = peer.info.clone();
         mutate(&mut peer.info);
         let updated = peer.info.clone();
         if !updated.screen {
@@ -366,11 +433,15 @@ impl CallHub {
             "speaking": updated.speaking,
         })
         .to_string();
-        for (other_slot, other) in &room.peers {
-            if *other_slot != slot {
-                let _ = other.control_tx.try_send(msg.clone());
-            }
+        let evicted = broadcast_control_locked(room, Some(slot), &msg);
+        if room.peers.is_empty() {
+            guard.remove(room_key);
         }
+        evicted
+            || before.name != updated.name
+            || before.muted != updated.muted
+            || before.video != updated.video
+            || before.screen != updated.screen
     }
 
     fn relay_media(&self, room_key: &str, sender_slot: u16, inbound: &[u8]) {
@@ -383,7 +454,14 @@ impl CallHub {
         let Some(room) = guard.get_mut(room_key) else {
             return;
         };
-        if kind == MEDIA_KIND_SCREEN {
+        // Only cache screen frames while the sender is actively sharing; prevents a late in-flight
+        // frame from re-populating `latest_screen` after `screen = false` cleared it.
+        if kind == MEDIA_KIND_SCREEN
+            && room
+                .peers
+                .get(&sender_slot)
+                .is_some_and(|peer| peer.info.screen)
+        {
             room.latest_screen.insert(sender_slot, Arc::clone(&shared));
         }
         for (other_slot, other) in &room.peers {
@@ -398,28 +476,30 @@ impl CallHub {
         }
     }
 
-    fn leave(&self, room_key: &str, slot: u16) {
+    fn leave(&self, room_key: &str, slot: u16) -> bool {
         let mut guard = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
         let Some(room) = guard.get_mut(room_key) else {
-            return;
+            return false;
         };
         let Some(removed) = room.peers.remove(&slot) else {
-            return;
+            return false;
         };
         room.latest_screen.remove(&slot);
         removed.media_queue.close();
         if room.peers.is_empty() {
             guard.remove(room_key);
-            return;
+            return true;
         }
         let left_msg = serde_json::json!({
             "type": "peer_left",
             "slot": slot,
         })
         .to_string();
-        for other in room.peers.values() {
-            let _ = other.control_tx.try_send(left_msg.clone());
+        broadcast_control_locked(room, None, &left_msg);
+        if room.peers.is_empty() {
+            guard.remove(room_key);
         }
+        true
     }
 }
 
@@ -477,9 +557,10 @@ pub async fn serve(
         app.calls.leave(&room_key, slot);
         return Err(err);
     }
+    app.live.nudge();
 
-    let (mut rd, mut wr) = tokio::io::split(stream);
-    let mut reader = ws::Reader::with_max_payload(req.body.clone(), MAX_MEDIA_FRAME_BYTES);
+    let (mut rd, mut wr) = stream.into_split();
+    let mut reader = ws::Reader::with_max_payload(req.rest.clone(), MAX_MEDIA_FRAME_BYTES);
 
     let welcome = serde_json::json!({
         "type": "welcome",
@@ -488,81 +569,208 @@ pub async fn serve(
         "participants": existing_peers,
     })
     .to_string();
-    if let Err(err) = ws::write_text(&mut wr, &welcome).await {
+    if let Err(err) = tokio::time::timeout(WRITE_TIMEOUT, ws::write_text(&mut wr, &welcome))
+        .await
+        .map_err(|_| anyhow::anyhow!("call websocket welcome write timed out"))
+        .and_then(|res| res)
+    {
         app.calls.leave(&room_key, slot);
+        app.live.nudge();
         return Err(err);
     }
 
-    let mut ping = tokio::time::interval(PING_INTERVAL);
-    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // First tick fires immediately; consume it so the first ping is after PING_INTERVAL.
-    ping.tick().await;
+    let started = Instant::now();
+    let last_inbound_ms = Arc::new(AtomicU64::new(0));
+    let (direct_tx, mut direct_rx) = mpsc::channel::<WriterDirect>(DIRECT_WRITER_CHANNEL_CAP);
 
-    let result: anyhow::Result<()> = loop {
-        tokio::select! {
-            biased;
-            Some(ctrl) = control_rx.recv() => {
-                if let Err(err) = ws::write_text(&mut wr, &ctrl).await {
-                    break Err(err);
+    let writer_last_inbound = Arc::clone(&last_inbound_ms);
+    let writer_room = room_key.clone();
+    let mut writer_handle: tokio::task::JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(PING_INTERVAL);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // First tick fires immediately; consume it so the first ping is after PING_INTERVAL.
+        ping.tick().await;
+
+        let liveness_ms = u64::try_from(PONG_LIVENESS_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+        loop {
+            tokio::select! {
+                biased;
+                ctrl = control_rx.recv() => {
+                    match ctrl {
+                        Some(text) => {
+                            match tokio::time::timeout(WRITE_TIMEOUT, ws::write_text(&mut wr, &text)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => return Err(err),
+                                Err(_) => anyhow::bail!("call websocket control write timed out"),
+                            }
+                        }
+                        None => {
+                            let _ = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, ws::write_close(&mut wr)).await;
+                            return Ok(());
+                        }
+                    }
+                }
+                Some(direct) = direct_rx.recv() => {
+                    let step = match direct {
+                        WriterDirect::Pong(payload) => {
+                            tokio::time::timeout(WRITE_TIMEOUT, ws::write_pong(&mut wr, &payload)).await
+                        }
+                        WriterDirect::Text(text) => {
+                            tokio::time::timeout(WRITE_TIMEOUT, ws::write_text(&mut wr, &text)).await
+                        }
+                    };
+                    match step {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => anyhow::bail!("call websocket direct write timed out"),
+                    }
+                }
+                media = media_queue.recv() => {
+                    match media {
+                        Some(bytes) => {
+                            match tokio::time::timeout(WRITE_TIMEOUT, ws::write_binary(&mut wr, &bytes)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => return Err(err),
+                                Err(_) => anyhow::bail!("call websocket media write timed out"),
+                            }
+                        }
+                        None => return Ok(()),
+                    }
+                }
+                _ = ping.tick() => {
+                    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let last = writer_last_inbound.load(Ordering::Relaxed);
+                    if elapsed.saturating_sub(last) >= liveness_ms {
+                        debug!(room = %writer_room, slot, "disconnecting stale call peer after pong timeout");
+                        let _ = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, ws::write_close(&mut wr)).await;
+                        return Ok(());
+                    }
+                    match tokio::time::timeout(WRITE_TIMEOUT, ws::write_ping(&mut wr)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => anyhow::bail!("call websocket ping write timed out"),
+                    }
                 }
             }
-            frame = reader.next(&mut rd) => {
-                match frame {
-                    Ok(Some(ws::Frame::Binary(bytes))) => {
-                        app.calls.relay_media(&room_key, slot, &bytes);
-                    }
-                    Ok(Some(ws::Frame::Text(text))) => {
-                        if let Ok(ctrl) = serde_json::from_str::<ClientControl>(&text) {
-                            match ctrl {
-                                ClientControl::State { muted, video, screen, speaking } => {
-                                    app.calls.update_peer_state(&room_key, slot, |info| {
-                                        if let Some(v) = muted { info.muted = v; }
-                                        if let Some(v) = video { info.video = v; }
-                                        if let Some(v) = screen { info.screen = v; }
-                                        if let Some(v) = speaking { info.speaking = v; }
-                                    });
+        }
+    });
+
+    let reader_app = Arc::clone(app);
+    let reader_room = room_key.clone();
+    let reader_last_inbound = Arc::clone(&last_inbound_ms);
+    let mut reader_handle: tokio::task::JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
+        loop {
+            match reader.next(&mut rd).await {
+                Ok(Some(ws::Frame::Binary(bytes))) => {
+                    reader_last_inbound.store(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                    reader_app.calls.relay_media(&reader_room, slot, &bytes);
+                }
+                Ok(Some(ws::Frame::Text(text))) => {
+                    reader_last_inbound.store(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                    if let Ok(ctrl) = serde_json::from_str::<ClientControl>(&text) {
+                        match ctrl {
+                            ClientControl::State {
+                                muted,
+                                video,
+                                screen,
+                                speaking,
+                            } => {
+                                let should_nudge = reader_app.calls.update_peer_state(
+                                    &reader_room,
+                                    slot,
+                                    |info| {
+                                        if let Some(v) = muted {
+                                            info.muted = v;
+                                        }
+                                        if let Some(v) = video {
+                                            info.video = v;
+                                        }
+                                        if let Some(v) = screen {
+                                            info.screen = v;
+                                        }
+                                        if let Some(v) = speaking {
+                                            info.speaking = v;
+                                        }
+                                    },
+                                );
+                                if should_nudge {
+                                    reader_app.live.nudge();
                                 }
-                                ClientControl::Rename { name } => {
-                                    let clean = sanitize_name(&name, "");
-                                    if !clean.is_empty() {
-                                        app.calls.update_peer_state(&room_key, slot, |info| {
+                            }
+                            ClientControl::Rename { name } => {
+                                let clean = sanitize_name(&name, "");
+                                if !clean.is_empty()
+                                    && reader_app.calls.update_peer_state(
+                                        &reader_room,
+                                        slot,
+                                        |info| {
                                             info.name = clean;
-                                        });
-                                    }
+                                        },
+                                    )
+                                {
+                                    reader_app.live.nudge();
                                 }
+                            }
+                            ClientControl::Ping => {
+                                let _ = direct_tx.try_send(WriterDirect::Text(
+                                    "{\"type\":\"pong\"}".to_string(),
+                                ));
                             }
                         }
                     }
-                    Ok(Some(ws::Frame::Ping(payload))) => {
-                        if let Err(err) = ws::write_pong(&mut wr, &payload).await {
-                            break Err(err);
-                        }
+                }
+                Ok(Some(ws::Frame::Ping(payload))) => {
+                    reader_last_inbound.store(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                    if direct_tx.try_send(WriterDirect::Pong(payload)).is_err() {
+                        return Ok(());
                     }
-                    Ok(Some(ws::Frame::Pong)) => {}
-                    Ok(Some(ws::Frame::Close) | None) => {
-                        let _ = ws::write_close(&mut wr).await;
-                        break Ok(());
-                    }
-                    Err(err) => {
-                        debug!(room = %room_key, slot, error = %err, "call websocket closed with error");
-                        break Ok(());
-                    }
+                }
+                Ok(Some(ws::Frame::Pong)) => {
+                    reader_last_inbound.store(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                }
+                Ok(Some(ws::Frame::Close) | None) => {
+                    return Ok(());
+                }
+                Err(err) => {
+                    debug!(room = %reader_room, slot, error = %err, "call websocket closed with error");
+                    return Ok(());
                 }
             }
-            Some(media) = media_queue.recv() => {
-                if let Err(err) = ws::write_binary(&mut wr, &media).await {
-                    break Err(err);
-                }
+        }
+    });
+
+    let result: anyhow::Result<()> = tokio::select! {
+        r = &mut reader_handle => {
+            writer_handle.abort();
+            match r {
+                Ok(res) => res,
+                Err(_) => Ok(()),
             }
-            _ = ping.tick() => {
-                if let Err(err) = ws::write_ping(&mut wr).await {
-                    break Err(err);
-                }
+        }
+        w = &mut writer_handle => {
+            reader_handle.abort();
+            match w {
+                Ok(res) => res,
+                Err(_) => Ok(()),
             }
         }
     };
 
-    app.calls.leave(&room_key, slot);
+    if app.calls.leave(&room_key, slot) {
+        app.live.nudge();
+    }
     result
 }
 
@@ -581,11 +789,34 @@ mod tests {
     }
 
     #[test]
-    fn media_frame_tagging_preserves_header_and_payload() {
-        let tagged = tag_media_frame(0x0102, &[MEDIA_KIND_AUDIO, 1, 0xAA, 0xBB]).expect("tagged");
-        assert_eq!(tagged, vec![MEDIA_KIND_AUDIO, 1, 0x01, 0x02, 0xAA, 0xBB]);
-        assert!(tag_media_frame(1, &[99, 0, 1]).is_none());
+    fn media_frame_tagging_validates_kind_flags_and_non_empty_payload() {
+        let tagged = tag_media_frame(0x0102, &[MEDIA_KIND_AUDIO, AUDIO_FLAG_16K, 0xAA, 0xBB])
+            .expect("tagged 16k");
+        assert_eq!(
+            tagged,
+            vec![MEDIA_KIND_AUDIO, AUDIO_FLAG_16K, 0x01, 0x02, 0xAA, 0xBB]
+        );
+        let tagged_24k = tag_media_frame(0x0007, &[MEDIA_KIND_AUDIO, AUDIO_FLAG_24K, 0x10, 0x20])
+            .expect("tagged 24k");
+        assert_eq!(
+            tagged_24k,
+            vec![MEDIA_KIND_AUDIO, AUDIO_FLAG_24K, 0x00, 0x07, 0x10, 0x20]
+        );
+
+        // Invalid audio rate flags must be rejected.
+        assert!(tag_media_frame(1, &[MEDIA_KIND_AUDIO, 0, 0xAA]).is_none());
+        assert!(tag_media_frame(1, &[MEDIA_KIND_AUDIO, 3, 0xAA]).is_none());
+        assert!(tag_media_frame(1, &[MEDIA_KIND_AUDIO, 255, 0xAA]).is_none());
+
+        // Empty 0-byte payloads (len <= 2) must be rejected for all kinds.
+        assert!(tag_media_frame(1, &[MEDIA_KIND_AUDIO, AUDIO_FLAG_16K]).is_none());
+        assert!(tag_media_frame(1, &[MEDIA_KIND_VIDEO, 1]).is_none());
+        assert!(tag_media_frame(1, &[MEDIA_KIND_SCREEN, 1]).is_none());
         assert!(tag_media_frame(1, &[MEDIA_KIND_AUDIO]).is_none());
+        assert!(tag_media_frame(1, &[]).is_none());
+
+        // Unknown media kind must be rejected.
+        assert!(tag_media_frame(1, &[99, 1, 1]).is_none());
     }
 
     #[test]
@@ -686,7 +917,7 @@ mod tests {
     #[test]
     fn late_joiner_receives_cached_screen_frame_until_sharer_stops() {
         let hub = CallHub::default();
-        let (p1, _, _, _) = hub
+        let (p1, _, _ctrl1, _media1) = hub
             .join("custom:screen-room", "local".into(), "Alice".into())
             .unwrap();
         hub.update_peer_state("custom:screen-room", p1.slot, |info| {
@@ -699,7 +930,7 @@ mod tests {
         );
 
         // Peer 2 joins late and immediately gets Alice's cached screen frame.
-        let (p2, _, _, media2) = hub
+        let (p2, _, _ctrl2, media2) = hub
             .join("custom:screen-room", "bob".into(), "Bob".into())
             .unwrap();
         let cached = media2.try_recv().expect("cached screen frame");
@@ -710,7 +941,7 @@ mod tests {
         hub.update_peer_state("custom:screen-room", p1.slot, |info| {
             info.screen = false;
         });
-        let (p3, _, _, media3) = hub
+        let (p3, _, _ctrl3, media3) = hub
             .join("custom:screen-room", "carol".into(), "Carol".into())
             .unwrap();
         assert!(media3.try_recv().is_none());
@@ -718,5 +949,111 @@ mod tests {
         hub.leave("custom:screen-room", p1.slot);
         hub.leave("custom:screen-room", p2.slot);
         hub.leave("custom:screen-room", p3.slot);
+    }
+
+    #[test]
+    fn stale_screen_frame_is_not_cached_when_peer_screen_is_off() {
+        let hub = CallHub::default();
+        let (p1, _, _ctrl1, _media1) = hub
+            .join("custom:race-room", "local".into(), "Alice".into())
+            .unwrap();
+
+        // Peer 1 turns screen off (or never turned it on), yet a late in-flight screen frame arrives.
+        hub.relay_media("custom:race-room", p1.slot, &[MEDIA_KIND_SCREEN, 1, 9, 8]);
+
+        // A late joiner must NOT receive a cached screen frame for a peer whose `screen` is false.
+        let (p2, _, _ctrl2, media2) = hub
+            .join("custom:race-room", "bob".into(), "Bob".into())
+            .unwrap();
+        assert!(media2.try_recv().is_none());
+
+        // Turn screen on, send frame, then turn off and send one more late frame -> still not cached.
+        hub.update_peer_state("custom:race-room", p1.slot, |info| {
+            info.screen = true;
+        });
+        hub.relay_media("custom:race-room", p1.slot, &[MEDIA_KIND_SCREEN, 1, 1, 2]);
+        hub.update_peer_state("custom:race-room", p1.slot, |info| {
+            info.screen = false;
+        });
+        hub.relay_media("custom:race-room", p1.slot, &[MEDIA_KIND_SCREEN, 1, 3, 4]);
+
+        let (p3, _, _ctrl3, media3) = hub
+            .join("custom:race-room", "carol".into(), "Carol".into())
+            .unwrap();
+        assert!(media3.try_recv().is_none());
+
+        hub.leave("custom:race-room", p1.slot);
+        hub.leave("custom:race-room", p2.slot);
+        hub.leave("custom:race-room", p3.slot);
+    }
+
+    #[test]
+    fn peer_state_and_rename_broadcast_and_lagging_peer_is_evicted() {
+        let hub = CallHub::default();
+        let (p1, _, mut ctrl1, _m1) = hub
+            .join("custom:ctrl-room", "local".into(), "Alice".into())
+            .unwrap();
+        let (p2, _, mut ctrl2, _m2) = hub
+            .join("custom:ctrl-room", "bob".into(), "Bob".into())
+            .unwrap();
+        let (p3, _, mut ctrl3, _m3) = hub
+            .join("custom:ctrl-room", "carol".into(), "Carol".into())
+            .unwrap();
+        // Drain initial join messages for p1 and p3, but intentionally NEVER drain p2.
+        while ctrl1.try_recv().is_ok() {}
+        while ctrl3.try_recv().is_ok() {}
+
+        // Rename p1 and toggle state; p3 should receive the update.
+        let nudged = hub.update_peer_state("custom:ctrl-room", p1.slot, |info| {
+            info.name = "Alice Renamed".to_string();
+            info.muted = true;
+        });
+        assert!(nudged);
+        let state_msg = ctrl3.try_recv().expect("peer_state for carol");
+        assert!(state_msg.contains("\"peer_state\""));
+        assert!(state_msg.contains("\"Alice Renamed\""));
+        assert!(state_msg.contains("\"muted\":true"));
+
+        // Overflow p2's bounded control channel (while healthy p3 keeps reading) so p2 is evicted.
+        for i in 0..(CONTROL_CHANNEL_CAP + 8) {
+            hub.update_peer_state("custom:ctrl-room", p1.slot, |info| {
+                info.speaking = i % 2 == 0;
+            });
+            while ctrl3.try_recv().is_ok() {}
+        }
+
+        // p2 must be evicted from active participants and p1/p3 notified via peer_left.
+        let active = hub.list_active();
+        assert_eq!(active.rooms.len(), 1);
+        let slots: Vec<u16> = active.rooms[0]
+            .participants
+            .iter()
+            .map(|p| p.slot)
+            .collect();
+        assert!(!slots.contains(&p2.slot), "lagging peer must be evicted");
+        assert!(slots.contains(&p1.slot));
+        assert!(slots.contains(&p3.slot));
+
+        let mut saw_left = false;
+        while let Ok(msg) = ctrl1.try_recv() {
+            if msg.contains("\"peer_left\"") && msg.contains(&format!("\"slot\":{}", p2.slot)) {
+                saw_left = true;
+            }
+        }
+        assert!(
+            saw_left,
+            "healthy peer must receive peer_left for evicted peer"
+        );
+
+        // Draining p2's receiver must eventually return Disconnected because its sender was dropped.
+        while ctrl2.try_recv().is_ok() {}
+        assert!(matches!(
+            ctrl2.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        hub.leave("custom:ctrl-room", p1.slot);
+        hub.leave("custom:ctrl-room", p3.slot);
+        assert!(hub.list_active().rooms.is_empty());
     }
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { Button } from "@design-system/ui";
 
+import { smartPasteAdiTextIntoTextarea } from "../../lib/adi-refs";
 import {
   parseTagInput,
   type EditKnowledgeNoteInput,
@@ -58,6 +59,7 @@ export function NoteFormDialog({
     register,
     handleSubmit,
     setError,
+    setValue,
     formState: { errors },
   } = useForm<NoteFormValues>({
     defaultValues:
@@ -163,9 +165,16 @@ export function NoteFormDialog({
           <span className="text-muted-foreground font-medium">Body</span>
           <textarea
             rows={10}
-            placeholder="Write the note in Markdown…"
+            placeholder="Write the note in Markdown (paste ADI links to insert [[adi:...]] refs)…"
             className={`${inputClass} resize-y font-mono text-[13px] leading-relaxed`}
             {...register("body")}
+            onPaste={(event) => {
+              const next = smartPasteAdiTextIntoTextarea(event.clipboardData, event.currentTarget);
+              if (next !== null) {
+                event.preventDefault();
+                setValue("body", next, { shouldDirty: true });
+              }
+            }}
           />
         </label>
 

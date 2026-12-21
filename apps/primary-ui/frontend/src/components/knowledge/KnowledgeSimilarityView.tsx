@@ -1,6 +1,6 @@
 import { memo, useMemo } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ArrowLeft, GitCompareArrows, Network } from "lucide-react";
+import { ArrowLeft, GitCompareArrows, Network, X } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
@@ -31,6 +31,9 @@ const THRESHOLD_PRESETS = [
 
 export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
   source,
+  mobileVisible = true,
+  notice,
+  onDismissNotice,
   bases,
   baseById,
   activeBase,
@@ -50,6 +53,9 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
   onDeleteNote,
 }: {
   source?: string;
+  mobileVisible?: boolean;
+  notice?: string | null;
+  onDismissNotice?: () => void;
   bases: readonly KnowledgeBaseDto[];
   baseById: ReadonlyMap<string, KnowledgeBaseDto>;
   activeBase: KnowledgeBaseDto | null;
@@ -93,8 +99,9 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
             model: null,
             bases: targetBases,
             min_score: debouncedThreshold,
-            scanned: savedPairs.data.length,
-            total_embedded: savedPairs.data.length,
+            // Sentinel -1 indicates cached pair list does not carry scanned/total_embedded metadata yet.
+            scanned: -1,
+            total_embedded: -1,
             pairs: savedPairs.data,
           }
         : undefined,
@@ -120,12 +127,21 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
   });
 
   const activeModel = tab === "pairs" ? pairsQuery.data?.model : mapQuery.data?.model;
+  const pairsScanned =
+    pairsQuery.data && pairsQuery.data.scanned >= 0 ? pairsQuery.data.scanned : undefined;
+  const pairsTotalEmbedded =
+    pairsQuery.data && pairsQuery.data.total_embedded >= 0
+      ? pairsQuery.data.total_embedded
+      : undefined;
 
   return (
     <section
       data-region="knowledge-similarity"
       aria-label="Knowledge similarity"
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      className={cn(
+        "min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
+        mobileVisible ? "flex" : "hidden md:flex",
+      )}
     >
       {/* Header + controls */}
       <header className="border-border flex shrink-0 flex-col gap-3 border-b px-5 py-4 lg:px-6">
@@ -148,7 +164,9 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
               <h1 className="truncate text-base font-semibold">Embedding similarity</h1>
               <p className="text-muted-foreground truncate text-xs">
                 {tab === "pairs"
-                  ? `${pairsQuery.data?.pairs.length ?? 0} pairs ≥ ${Math.round(debouncedThreshold * 100)}% · ${pairsQuery.data?.scanned ?? 0} embedded notes scanned`
+                  ? `${pairsQuery.data?.pairs.length ?? 0} pairs ≥ ${Math.round(debouncedThreshold * 100)}%${
+                      pairsScanned !== undefined ? ` · ${pairsScanned} embedded notes scanned` : ""
+                    }`
                   : `${mapQuery.data?.points.length ?? 0} notes · ${mapQuery.data?.clusters ?? 0} clusters · ${mapQuery.data?.edges.length ?? 0} links`}
                 {activeModel ? ` · ${activeModel}` : ""}
               </p>
@@ -256,20 +274,40 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
             </div>
           </div>
         </div>
+        {notice && (
+          <div
+            role="status"
+            className="border-border bg-muted/50 text-foreground flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-xs"
+          >
+            <span>{notice}</span>
+            {onDismissNotice && (
+              <button
+                type="button"
+                aria-label="Dismiss notice"
+                onClick={onDismissNotice}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X aria-hidden="true" className="size-3.5" />
+              </button>
+            )}
+          </div>
+        )}
       </header>
 
       {/* Active tab body */}
       {tab === "pairs" ? (
         <KnowledgeSimilarityPairsView
+          source={source}
           pairs={pairsQuery.data?.pairs ?? []}
           isPending={pairsQuery.isPending}
           isFetching={pairsQuery.isFetching}
           error={pairsQuery.error}
           minScore={debouncedThreshold}
-          scanned={pairsQuery.data?.scanned ?? 0}
-          totalEmbedded={pairsQuery.data?.total_embedded ?? 0}
+          scanned={pairsScanned}
+          totalEmbedded={pairsTotalEmbedded}
           baseById={baseById}
           labelForBase={labelForBase}
+          onRetry={() => void pairsQuery.refetch()}
           onLowerThreshold={() =>
             onChangeThreshold(Math.max(MIN_SIMILARITY_THRESHOLD, +(threshold - 0.1).toFixed(2)))
           }
@@ -290,6 +328,7 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
           colorBy={colorBy}
           baseById={baseById}
           labelForBase={labelForBase}
+          onRetry={() => void mapQuery.refetch()}
           onChangeColorBy={onChangeColorBy}
           onOpenNote={onOpenNote}
           onEditNote={onEditNote}

@@ -293,7 +293,7 @@ test("computeWeekTimeline aggregates weekly tasks, sessions, comparisons, and fi
   assert.equal(summary.comparison.prevSessionsCount, 1); // r-prev
   assert.equal(summary.comparison.prevCostMicroUsd, 150_000);
 
-  // Verify day placement & same-day deduplication
+  // Verify day placement & same-day deduplication (and tasksCreated parity with top KPI)
   const mon = summary.days.find((d) => d.dayKey === "2026-12-14")!;
   assert.equal(mon.tasks.length, 1);
   assert.equal(mon.tasks[0].task.row.id, "t1");
@@ -304,6 +304,15 @@ test("computeWeekTimeline aggregates weekly tasks, sessions, comparisons, and fi
   assert.equal(wed.tasks[0].task.row.id, "t2");
   assert.equal(wed.tasks[0].eventKind, "completed");
   assert.equal(wed.tasks[0].createdSameDay, true);
+  assert.equal(wed.tasksCreated, 1);
+  assert.equal(
+    summary.days.reduce((sum, d) => sum + d.tasksCreated, 0),
+    summary.tasksCreated,
+  );
+  assert.equal(
+    summary.byProject.reduce((sum, p) => sum + p.tasksCreated, 0),
+    summary.tasksCreated,
+  );
 
   const thu = summary.days.find((d) => d.dayKey === "2026-12-17")!;
   assert.equal(thu.tasksCompleted, 1);
@@ -334,7 +343,7 @@ test("computeWeekTimeline aggregates weekly tasks, sessions, comparisons, and fi
   assert.equal(coreOnly.byProject.length, 1);
   assert.equal(coreOnly.byProject[0].projectId, "p-ui");
 
-  // Day filter + activity filter
+  // Day filter + activity filter recomputes day header counters from filtered items
   const thuCompletedOnly = computeWeekTimeline({
     tasks,
     taskChatCounts: { t1: 2 },
@@ -347,7 +356,12 @@ test("computeWeekTimeline aggregates weekly tasks, sessions, comparisons, and fi
   });
   assert.equal(thuCompletedOnly.visibleDays.length, 1);
   assert.equal(thuCompletedOnly.visibleDays[0].tasks.length, 1);
+  assert.equal(thuCompletedOnly.visibleDays[0].tasksCompleted, 1);
   assert.equal(thuCompletedOnly.visibleDays[0].sessions.length, 0);
+  assert.equal(thuCompletedOnly.visibleDays[0].sessionsCount, 0);
+  assert.equal(thuCompletedOnly.visibleDays[0].turns, 0);
+  assert.equal(thuCompletedOnly.visibleDays[0].durationMs, 0);
+  assert.equal(thuCompletedOnly.visibleDays[0].costMicroUsd, 0);
 
   // Hourly bucketing across whole week = 7 * 24 = 168 buckets, with exact hour placement
   const hourlyAll = buildTimelineChartBuckets(summary.days, "hour", NOW, null);
@@ -358,6 +372,11 @@ test("computeWeekTimeline aggregates weekly tasks, sessions, comparisons, and fi
   const thu14 = hourlyAll.find((b) => b.key === "2026-12-17T14");
   assert.equal(thu14?.sessionsCount, 1);
   assert.equal(thu14?.costMicroUsd, 400_000);
+  // Same-day created+done task t2 records creation at 11:00 and completion at 15:00
+  const wed11 = hourlyAll.find((b) => b.key === "2026-12-16T11");
+  const wed15 = hourlyAll.find((b) => b.key === "2026-12-16T15");
+  assert.equal(wed11?.tasksCreated, 1);
+  assert.equal(wed15?.tasksCompleted, 1);
 
   // Hourly bucketing zoomed into one day = 24 buckets
   const hourlyThu = buildTimelineChartBuckets(summary.days, "hour", NOW, "2026-12-17");
@@ -375,9 +394,10 @@ test("computeWeekTimeline aggregates weekly tasks, sessions, comparisons, and fi
   const weekly = buildTimelineChartBuckets(summary.days, "week", NOW, null);
   assert.equal(weekly.length, 1);
   assert.equal(weekly[0].tasksCompleted, 2);
+  assert.equal(weekly[0].tasksCreated, 3);
   assert.equal(weekly[0].sessionsCount, 2);
 
-  // Selecting an exact hourly bucket filters visibleDays down to items in that hour only
+  // Selecting an exact hourly bucket filters visibleDays and recomputes day header counters
   const hourFiltered = computeWeekTimeline({
     tasks,
     taskChatCounts: { t1: 2, t3: 1 },
@@ -398,6 +418,127 @@ test("computeWeekTimeline aggregates weekly tasks, sessions, comparisons, and fi
   });
   assert.equal(hourFiltered.visibleDays.length, 1);
   assert.equal(hourFiltered.visibleDays[0].tasks.length, 0);
+  assert.equal(hourFiltered.visibleDays[0].tasksCompleted, 0);
   assert.equal(hourFiltered.visibleDays[0].sessions.length, 1);
+  assert.equal(hourFiltered.visibleDays[0].sessionsCount, 1);
+  assert.equal(hourFiltered.visibleDays[0].costMicroUsd, 400_000);
   assert.equal(hourFiltered.visibleDays[0].sessions[0].runId, "r-thu");
+});
+
+test("cross-period sessions are assigned cleanly to one period without double-counting", () => {
+  // Week is Mon Dec 14 – Sun Dec 20; prev week is Mon Dec 7 – Sun Dec 13.
+  // Session starts Sun Dec 13 at 23:50 and finishes Mon Dec 14 at 00:10.
+  const runsState: AllAgentRuns = {
+    agents: [
+      {
+        name: "night-owl",
+        runs: [
+          {
+            run_id: "r-cross",
+            started_at: localMs(2026, 11, 13, 23, 50),
+            last_activity: localMs(2026, 11, 14, 0, 10),
+            title: "Overnight migration",
+            running: false,
+            outcome: {
+              is_error: false,
+              num_turns: 5,
+              cost_micro_usd: 300_000,
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const summary = computeWeekTimeline({
+    tasks: [],
+    taskChatCounts: {},
+    projects: [],
+    agentsState: undefined,
+    runsState,
+    period: defaultTimelinePeriod(NOW),
+    filters: DEFAULT_FILTERS,
+    nowMs: NOW,
+  });
+
+  // Counted in previous week (where it started), NOT double-counted in current week
+  assert.equal(summary.sessionsTotal, 0);
+  assert.equal(summary.totalCostMicroUsd, 0);
+  assert.equal(summary.comparison.prevSessionsCount, 1);
+  assert.equal(summary.comparison.prevCostMicroUsd, 300_000);
+});
+
+test("custom range over 90 days sets clamped flag and archived/active tasks appear in byProject", () => {
+  const clampedBounds = resolveTimelineBounds(
+    { preset: "custom", offset: 0, customFrom: "2026-01-01", customTo: "2026-06-30" },
+    NOW,
+  );
+  assert.equal(clampedBounds.clamped, true);
+  assert.equal(clampedBounds.dayCount, 90);
+
+  const unclampedBounds = resolveTimelineBounds(
+    { preset: "custom", offset: 0, customFrom: "2026-12-01", customTo: "2026-12-15" },
+    NOW,
+  );
+  assert.equal(unclampedBounds.clamped, false);
+  assert.equal(unclampedBounds.dayCount, 15);
+
+  const tasks: TaskRow[] = [
+    {
+      id: "t-arch",
+      title: "Old spike",
+      status: "archived",
+      effective: "archived",
+      project: "p-lab",
+      children_total: 0,
+      children_open: 0,
+      created_at: localSec(2026, 11, 16, 9, 0),
+      updated_at: localSec(2026, 11, 16, 10, 0),
+    },
+  ];
+  const summary = computeWeekTimeline({
+    tasks,
+    taskChatCounts: {},
+    projects: [{ id: "p-lab", name: "Lab" }],
+    agentsState: undefined,
+    runsState: undefined,
+    period: defaultTimelinePeriod(NOW),
+    filters: DEFAULT_FILTERS,
+    nowMs: NOW,
+  });
+  assert.equal(summary.tasksCreated, 1);
+  assert.equal(summary.byProject.length, 1);
+  assert.equal(summary.byProject[0].tasksArchived, 1);
+  assert.equal(summary.byProject[0].tasksCreated, 1);
+});
+
+test("hourly buckets never invert endMs < startMs across DST transitions", () => {
+  // Check across March and November (covers US & EU DST spring-forward/fall-back dates)
+  for (const [monthIndex, day] of [
+    [2, 8], // 2026-03-08 (US spring forward)
+    [2, 29], // 2026-03-29 (EU spring forward)
+    [9, 25], // 2026-10-25 (EU fall back)
+    [10, 1], // 2026-11-01 (US fall back)
+  ] as const) {
+    const dateMs = localMs(2026, monthIndex, day, 12, 0);
+    const key = formatLocalDateKey(dateMs);
+    const summary = computeWeekTimeline({
+      tasks: [],
+      taskChatCounts: {},
+      projects: [],
+      agentsState: undefined,
+      runsState: undefined,
+      period: { preset: "custom", offset: 0, customFrom: key, customTo: key },
+      filters: DEFAULT_FILTERS,
+      nowMs: dateMs,
+    });
+    const hourly = buildTimelineChartBuckets(summary.days, "hour", dateMs, key);
+    assert.equal(hourly.length, 24);
+    for (const bucket of hourly) {
+      assert.ok(
+        bucket.endMs >= bucket.startMs,
+        `inverted bucket ${bucket.key}: ${bucket.startMs} > ${bucket.endMs}`,
+      );
+    }
+  }
 });

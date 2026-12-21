@@ -594,8 +594,14 @@ services:
         gateway = mesh_gateway_addr(),
         mesh_nodes = mesh_nodes_line(mesh_nodes),
     );
-    crate::channels::with_import(&rendered, &crate::channels::routes_path().to_string_lossy())
-        .expect("generated front-door YAML has an imports sequence")
+    let with_channels =
+        crate::channels::with_import(&rendered, &crate::channels::routes_path().to_string_lossy())
+            .expect("generated front-door YAML has an imports sequence");
+    crate::channels::with_import(
+        &with_channels,
+        &crate::mcp_bridge::routes_path().to_string_lossy(),
+    )
+    .expect("generated front-door YAML has an imports sequence")
 }
 
 fn write_config() {

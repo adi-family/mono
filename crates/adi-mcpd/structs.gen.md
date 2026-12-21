@@ -4,11 +4,11 @@
 
 > Hive-managed local MCP server daemon and ChatGPT/MCP bridge control API
 
-9 structs across 1 file.
+10 structs across 1 file.
 
 ## Index
 
-- [`src/main.rs`](#srcmainrs) — `Service`, `SaveGrantBody`, `PairRequestBody`, `ApproveSessionBody`, `InviteRequestBody`, `JoinRequestBody`, `PauseGrantBody`, `DeleteGrantBody`, `HttpReply`
+- [`src/main.rs`](#srcmainrs) — `Service`, `SaveGrantBody`, `PairRequestBody`, `ApproveSessionBody`, `InviteRequestBody`, `JoinRequestBody`, `PauseGrantBody`, `DeleteGrantBody`, `DetachNodeBody`, `HttpReply`
 
 ---
 
@@ -110,12 +110,23 @@ struct DeleteGrantBody {
 }
 ```
 
+### struct `DetachNodeBody`
+
+```rust
+#[derive(Debug, Deserialize)]
+struct DetachNodeBody {
+    grant_id: String,
+    node_id: String,
+}
+```
+
 ### struct `HttpReply`
 
 ```rust
 struct HttpReply {
     status: u16,
     body: Option<String>,
+    cors: bool,
 }
 ```
 

@@ -474,7 +474,20 @@ fn answer(message: &Value, ctx: &Ctx<'_>, deadline: Instant) -> Value {
     if let Some(server) = named("mcp") {
         if message.get("list").and_then(Value::as_bool) == Some(true) {
             return match ctx.mcp.list(server, deadline) {
-                Ok(listed) => json!({ "ok": true, "value": listed }),
+                Ok(listed) => {
+                    // Hide MCP Apps tools whose `_meta.ui.visibility` omits `"model"` so
+                    // app-only tools never leak into `PyCode` / `TsCode` agents.
+                    let visible = match listed {
+                        Value::Array(items) => Value::Array(
+                            items
+                                .into_iter()
+                                .filter(crate::mcp_client::is_model_visible)
+                                .collect(),
+                        ),
+                        other => other,
+                    };
+                    json!({ "ok": true, "value": visible })
+                }
                 Err(e) => failed(&e),
             };
         }
@@ -529,7 +542,7 @@ mod tests {
     #[test]
     fn the_description_leads_with_what_became_of_the_other_tools() {
         let ts = describe("BASE.", Language::TypeScript);
-        assert!(ts.starts_with("**This is your only tool.** Your other tools — `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `Await`, `Ask`, `Report`, and each MCP server as `mcp.<server>` — are functions to `await` in this code."), "{ts}");
+        assert!(ts.starts_with("**This is your only tool.** Your other tools — `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `Await`, `Ask`, `McpAuth`, `Report`, and each MCP server as `mcp.<server>` — are functions to `await` in this code."), "{ts}");
         assert!(
             ts.contains("\"What your code can call\" in your instructions"),
             "{ts}"

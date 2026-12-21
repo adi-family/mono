@@ -13,6 +13,7 @@ import {
 
 import { Button } from "@design-system/ui";
 
+import { errorText } from "../lib/app-chat-errors";
 import { copyText } from "../lib/copy-text";
 import { customChatHref, type CustomChatSummary } from "../lib/custom-chats";
 import type { StarredUserItem } from "./chat-sidebar/CustomChatsSection";
@@ -58,6 +59,7 @@ export function CustomChatContextMenu({
   const [editing, setEditing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState(
     target.kind === "room" ? target.room.title : target.user.label,
   );
@@ -156,14 +158,19 @@ export function CustomChatContextMenu({
         editing ? (
           <form
             className="space-y-2 p-2"
-            onSubmit={(event) => {
+            onSubmit={async (event) => {
               event.preventDefault();
               if (busy) return;
               setBusy(true);
-              void onRenameRoom(target.room.id, nameDraft).finally(() => {
-                setBusy(false);
+              setActionError(null);
+              try {
+                await onRenameRoom(target.room.id, nameDraft);
                 close();
-              });
+              } catch (error) {
+                setActionError(errorText(error));
+              } finally {
+                setBusy(false);
+              }
             }}
           >
             <label className="block text-xs font-medium" htmlFor="context-custom-chat-name">
@@ -178,6 +185,11 @@ export function CustomChatContextMenu({
             <p className="text-muted-foreground text-[11px]">
               Leave empty to use participant names.
             </p>
+            {actionError && (
+              <p role="alert" className="text-destructive text-[11px]">
+                {actionError}
+              </p>
+            )}
             <div className="flex justify-end gap-1">
               <Button type="button" size="sm" variant="ghost" onClick={() => close()}>
                 Cancel
@@ -193,12 +205,20 @@ export function CustomChatContextMenu({
             <p className="text-muted-foreground text-[11px]">
               This removes the custom chat room and its saved messages.
             </p>
+            {actionError && (
+              <p role="alert" className="text-destructive text-[11px]">
+                {actionError}
+              </p>
+            )}
             <div className="flex justify-end gap-1">
               <Button
                 type="button"
                 size="sm"
                 variant="ghost"
-                onClick={() => setConfirmingDelete(false)}
+                onClick={() => {
+                  setActionError(null);
+                  setConfirmingDelete(false);
+                }}
               >
                 Cancel
               </Button>
@@ -208,13 +228,18 @@ export function CustomChatContextMenu({
                 variant="destructive"
                 disabled={busy}
                 disabledReason="Deleting custom chat."
-                onClick={() => {
+                onClick={async () => {
                   if (busy) return;
                   setBusy(true);
-                  void onDeleteRoom(target.room.id).finally(() => {
-                    setBusy(false);
+                  setActionError(null);
+                  try {
+                    await onDeleteRoom(target.room.id);
                     close(false);
-                  });
+                  } catch (error) {
+                    setActionError(errorText(error));
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
               >
                 Delete
@@ -266,6 +291,7 @@ export function CustomChatContextMenu({
               type="button"
               className={itemClass}
               onClick={() => {
+                setActionError(null);
                 setNameDraft(target.room.title);
                 setEditing(true);
               }}
@@ -277,10 +303,20 @@ export function CustomChatContextMenu({
               <button
                 role="menuitem"
                 type="button"
+                disabled={busy}
                 className={itemClass}
-                onClick={() => {
-                  void onHideRoom(target.room.id, false);
-                  close();
+                onClick={async () => {
+                  if (busy) return;
+                  setBusy(true);
+                  setActionError(null);
+                  try {
+                    await onHideRoom(target.room.id, false);
+                    close();
+                  } catch (error) {
+                    setActionError(errorText(error));
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
               >
                 <Eye aria-hidden="true" className="size-3.5" />
@@ -290,10 +326,20 @@ export function CustomChatContextMenu({
               <button
                 role="menuitem"
                 type="button"
+                disabled={busy}
                 className={itemClass}
-                onClick={() => {
-                  void onHideRoom(target.room.id, true);
-                  close();
+                onClick={async () => {
+                  if (busy) return;
+                  setBusy(true);
+                  setActionError(null);
+                  try {
+                    await onHideRoom(target.room.id, true);
+                    close();
+                  } catch (error) {
+                    setActionError(errorText(error));
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
               >
                 <EyeOff aria-hidden="true" className="size-3.5" />
@@ -304,11 +350,19 @@ export function CustomChatContextMenu({
               role="menuitem"
               type="button"
               className={`${itemClass} text-destructive hover:text-destructive focus:text-destructive`}
-              onClick={() => setConfirmingDelete(true)}
+              onClick={() => {
+                setActionError(null);
+                setConfirmingDelete(true);
+              }}
             >
               <Trash2 aria-hidden="true" className="size-3.5" />
               Delete chat
             </button>
+            {actionError && (
+              <p role="alert" className="text-destructive px-2 py-1 text-[11px]">
+                {actionError}
+              </p>
+            )}
           </>
         )
       ) : (

@@ -10,7 +10,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import { Bot, Check, Copy, User, Users, X } from "lucide-react";
+import { Bot, Check, Code, Copy, Eye, User, Users, X } from "lucide-react";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -30,13 +30,31 @@ import {
   type FileViewMode,
 } from "../lib/files";
 import { setFilesSource } from "../lib/files-source";
+import type { McpAppModelContext } from "../lib/mcp-apps";
 import { remarkAdiRefs } from "../lib/remark-adi-refs";
 import { remarkMentions } from "../lib/remark-mentions";
+import { parseFencedSnippetBlock, type ExtractedSnippet } from "../lib/ui-snippets";
+import { InlineSnippetFrame, ToolSnippetFrame } from "./McpAppFrame";
 import { AdiRefChip, ResourceBlock } from "./ResourceBlock";
 import { ResourceLabel, splitResourcePath } from "./ResourceLabel";
 
 const InsidePreContext = createContext(false);
 const InsideLinkContext = createContext(false);
+
+type MarkdownHostContextValue = {
+  source?: string;
+  linkStoreFiles: boolean;
+  allowSnippets: boolean;
+  mentions?: readonly ChatMentionTarget[];
+  onMentionClick?: (handle: string) => void;
+  onSendMessage?: (text: string) => void | Promise<void>;
+  onUpdateModelContext?: (context: McpAppModelContext | null, frameKey?: string) => void;
+};
+
+const MarkdownHostContext = createContext<MarkdownHostContextValue>({
+  linkStoreFiles: true,
+  allowSnippets: false,
+});
 
 function StoreFileChip({
   path,
@@ -55,7 +73,7 @@ function StoreFileChip({
   source?: string;
   children?: ReactNode;
 }) {
-  const to = filesHref(path, line, { mode, compare, ref: gitRef });
+  const to = filesHref(path, line, { mode, compare, ref: gitRef, source });
   const title = compare
     ? `Compare ${compare} against ${path} in Files`
     : mode === "diff" || gitRef
@@ -102,11 +120,40 @@ function StoreFileChip({
   );
 }
 
+function extractMarkdownSnippet(node: ExtraProps["node"]): ExtractedSnippet | null {
+  if (!node || !Array.isArray(node.children)) return null;
+  const codeNode = node.children.find(
+    (child) => child.type === "element" && child.tagName === "code",
+  );
+  if (!codeNode || codeNode.type !== "element") return null;
+  const rawClassName: unknown = codeNode.properties?.className;
+  const classes: string[] = Array.isArray(rawClassName)
+    ? rawClassName.map(String)
+    : typeof rawClassName === "string"
+      ? rawClassName.split(/\s+/)
+      : [];
+  const langClass = classes.find((cls) => cls.startsWith("language-"));
+  const lang = langClass ? langClass.slice("language-".length) : "";
+  const rawData = codeNode.data as { meta?: unknown } | undefined;
+  const meta = typeof rawData?.meta === "string" ? rawData.meta : "";
+  const body = codeNode.children
+    .map((child) => (child.type === "text" ? child.value : ""))
+    .join("");
+  return parseFencedSnippetBlock(lang, meta, body);
+}
+
 /**
- * A fenced block with a copy button at its top-right corner. The button belongs to the frame
- * around the block, not to the block, so it stays in the corner while the code scrolls.
+ * A fenced block with a copy button at its top-right corner. `adi-ui` / `adi-snippet` fences
+ * render as live sandboxed snippets with a Preview/Source toggle.
  */
-function CodeBlock({ node: _node, children, ...props }: ComponentProps<"pre"> & ExtraProps) {
+function CodeBlock({ node, children, ...props }: ComponentProps<"pre"> & ExtraProps) {
+  const { source, allowSnippets, onSendMessage, onUpdateModelContext } =
+    useContext(MarkdownHostContext);
+  const snippet = useMemo(
+    () => (allowSnippets ? extractMarkdownSnippet(node) : null),
+    [allowSnippets, node],
+  );
+  const [showSource, setShowSource] = useState(false);
   const block = useRef<HTMLPreElement>(null);
   const [outcome, setOutcome] = useState<"copied" | "failed" | null>(null);
   useEffect(() => {
@@ -121,8 +168,63 @@ function CodeBlock({ node: _node, children, ...props }: ComponentProps<"pre"> & 
   }
   const label =
     outcome === "copied" ? "Copied" : outcome === "failed" ? "Could not copy" : "Copy code";
+
+  if (snippet && !showSource) {
+    const sourceToggle = (
+      <Button
+        type="button"
+        size="icon"
+        variant="ghost"
+        className="size-6"
+        aria-label="View snippet source"
+        title="View source"
+        onClick={() => setShowSource(true)}
+      >
+        <Code className="size-3" aria-hidden="true" />
+      </Button>
+    );
+    return (
+      <div data-slot="chat-markdown-snippet" className="my-2.5">
+        {snippet.kind === "tool-template" ? (
+          <ToolSnippetFrame
+            toolId={snippet.toolId}
+            toolName={snippet.title}
+            overrideData={snippet.data}
+            source={source}
+            headerActions={sourceToggle}
+            onSendMessage={onSendMessage}
+            onUpdateModelContext={onUpdateModelContext}
+            className="my-0"
+          />
+        ) : (
+          <InlineSnippetFrame
+            title={snippet.title}
+            html={snippet.html}
+            data={snippet.data}
+            headerActions={sourceToggle}
+            onSendMessage={onSendMessage}
+            onUpdateModelContext={onUpdateModelContext}
+            className="my-0"
+          />
+        )}
+      </div>
+    );
+  }
+
   return (
     <div data-slot="chat-markdown-code" className="group/code relative">
+      {snippet && (
+        <div className="mb-1 flex justify-end">
+          <button
+            type="button"
+            onClick={() => setShowSource(false)}
+            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
+          >
+            <Eye className="size-3" aria-hidden="true" />
+            Preview
+          </button>
+        </div>
+      )}
       <InsidePreContext.Provider value={true}>
         <pre {...props} ref={block} tabIndex={0} role="region" aria-label="Code block">
           {children}
@@ -197,24 +299,36 @@ function resolveMentionTarget(
   handle: string,
   mentions: readonly ChatMentionTarget[] | undefined,
 ): ChatMentionTarget | undefined {
+  if (!mentions?.length) return undefined;
   const lower = handle.toLowerCase();
   if (lower === "all") {
-    return (
-      mentions?.find((m) => m.kind === "all") ?? {
+    const explicitAll = mentions.find((m) => m.kind === "all");
+    if (explicitAll) return explicitAll;
+    const agentCount = mentions.filter((m) => m.kind === "agent").length;
+    if (agentCount > 1) {
+      return {
         handle: "all",
         id: "all",
         label: "All agents",
         kind: "all",
-      }
-    );
+      };
+    }
+    return undefined;
   }
-  if (!mentions?.length) return undefined;
-  return mentions.find((m) => {
+  // Exact handle or explicit `local:<id>` / `<source>:<id>` match first.
+  const exact = mentions.find((m) => {
     if (m.handle.toLowerCase() === lower) return true;
-    if (m.id.toLowerCase() === lower) return true;
+    if (!m.source && `local:${m.id}`.toLowerCase() === lower) return true;
     if (m.source && `${m.source}:${m.id}`.toLowerCase() === lower) return true;
     return false;
   });
+  if (exact) return exact;
+  // Unqualified id/label match prefers local participant over remote on collisions.
+  const localById = mentions.find(
+    (m) => !m.source && (m.id.toLowerCase() === lower || m.label.toLowerCase() === lower),
+  );
+  if (localById) return localById;
+  return mentions.find((m) => m.id.toLowerCase() === lower || m.label.toLowerCase() === lower);
 }
 
 function MentionPill({
@@ -297,92 +411,117 @@ function MentionPill({
   );
 }
 
-function createComponents(
-  source?: string,
-  linkStoreFiles = true,
-  mentions?: readonly ChatMentionTarget[],
-  onMentionClick?: (handle: string) => void,
-): Components {
-  const customComponents: Components & Record<string, unknown> = {
-    "adi-ref": (props: AdiRefElementProps) => {
-      const token = props["data-token"];
-      const display = props["data-display"] ?? "inline";
-      if (!token) return null;
-      const parsed = parseAdiRefToken(token);
-      if (!parsed) return <span>{token}</span>;
-      if (display === "block") {
-        return <ResourceBlock adiRef={parsed} source={source} />;
-      }
-      return <AdiRefChip adiRef={parsed} source={source} />;
-    },
-    "adi-mention": (props: AdiMentionElementProps) => {
-      const handle = props["data-handle"];
-      if (!handle) return null;
-      const target = resolveMentionTarget(handle, mentions);
-      return <MentionPill handle={handle} target={target} onClick={onMentionClick} />;
-    },
-    a: ({ node: _node, href, children, className, ...props }) => {
-      if (!href) return <span>{children}</span>;
-      const storeLink = linkStoreFiles ? parseStoreFileHref(href) : null;
-      if (storeLink) {
-        return (
-          <InsideLinkContext.Provider value={true}>
-            <StoreFileChip
-              path={storeLink.path}
-              line={storeLink.line}
-              mode={storeLink.mode}
-              compare={storeLink.compare}
-              gitRef={storeLink.ref}
-              source={storeLink.source ?? source}
-            >
-              {children}
-            </StoreFileChip>
-          </InsideLinkContext.Provider>
-        );
-      }
-      const adiRef = linkStoreFiles ? parseAdiHref(href) : null;
-      if (adiRef) {
-        return (
-          <InsideLinkContext.Provider value={true}>
-            <AdiRefChip adiRef={adiRef} source={adiRef.source ?? source}>
-              {children}
-            </AdiRefChip>
-          </InsideLinkContext.Provider>
-        );
-      }
-      return (
-        <InsideLinkContext.Provider value={true}>
-          <a
-            {...props}
-            className={className}
-            href={href}
-            target={href.startsWith("#") ? undefined : "_blank"}
-            rel={href.startsWith("#") ? undefined : "noopener noreferrer"}
-          >
-            {children}
-          </a>
-        </InsideLinkContext.Provider>
-      );
-    },
-    pre: CodeBlock,
-    code: (props) => <InlineCode {...props} source={source} linkStoreFiles={linkStoreFiles} />,
-    // Sideways overscroll stays inside the table; a vertical wheel turn must still reach the transcript.
-    table: ({ node: _node, ...props }) => (
-      <div
-        data-slot="chat-markdown-table"
-        tabIndex={0}
-        role="region"
-        aria-label="Table"
-        className="max-w-full overflow-x-auto overscroll-x-contain rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-      >
-        <table {...props} />
-      </div>
-    ),
-    img: ({ node: _node, src, alt, ...props }) =>
-      src ? <img {...props} src={src} alt={alt ?? ""} loading="lazy" /> : <span>{alt}</span>,
-  };
-  return customComponents;
+function MarkdownAdiRef(props: AdiRefElementProps) {
+  const { source } = useContext(MarkdownHostContext);
+  const token = props["data-token"];
+  const display = props["data-display"] ?? "inline";
+  if (!token) return null;
+  const parsed = parseAdiRefToken(token);
+  if (!parsed) return <span>{token}</span>;
+  if (display === "block") {
+    return <ResourceBlock adiRef={parsed} source={source} />;
+  }
+  return <AdiRefChip adiRef={parsed} source={source} />;
 }
+
+function MarkdownAdiMention(props: AdiMentionElementProps) {
+  const { mentions, onMentionClick } = useContext(MarkdownHostContext);
+  const handle = props["data-handle"];
+  if (!handle) return null;
+  const target = resolveMentionTarget(handle, mentions);
+  // Leave unknown `@tokens` (like `@Override`, `@media`, `@dataclass`) as plain text instead of
+  // turning arbitrary prose annotations into clickable mention pills.
+  if (!target) return <>@{handle}</>;
+  return <MentionPill handle={handle} target={target} onClick={onMentionClick} />;
+}
+
+function MarkdownLink({
+  node: _node,
+  href,
+  children,
+  className,
+  ...props
+}: ComponentProps<"a"> & ExtraProps) {
+  const { source, linkStoreFiles } = useContext(MarkdownHostContext);
+  if (!href) return <span>{children}</span>;
+  const storeLink = linkStoreFiles ? parseStoreFileHref(href) : null;
+  if (storeLink) {
+    return (
+      <InsideLinkContext.Provider value={true}>
+        <StoreFileChip
+          path={storeLink.path}
+          line={storeLink.line}
+          mode={storeLink.mode}
+          compare={storeLink.compare}
+          gitRef={storeLink.ref}
+          source={storeLink.source ?? source}
+        >
+          {children}
+        </StoreFileChip>
+      </InsideLinkContext.Provider>
+    );
+  }
+  const adiRef = linkStoreFiles ? parseAdiHref(href) : null;
+  if (adiRef) {
+    return (
+      <InsideLinkContext.Provider value={true}>
+        <AdiRefChip adiRef={adiRef} source={adiRef.source ?? source}>
+          {children}
+        </AdiRefChip>
+      </InsideLinkContext.Provider>
+    );
+  }
+  return (
+    <InsideLinkContext.Provider value={true}>
+      <a
+        {...props}
+        className={className}
+        href={href}
+        target={href.startsWith("#") ? undefined : "_blank"}
+        rel={href.startsWith("#") ? undefined : "noopener noreferrer"}
+      >
+        {children}
+      </a>
+    </InsideLinkContext.Provider>
+  );
+}
+
+function MarkdownInlineCode(props: ComponentProps<"code"> & ExtraProps) {
+  const { source, linkStoreFiles } = useContext(MarkdownHostContext);
+  return <InlineCode {...props} source={source} linkStoreFiles={linkStoreFiles} />;
+}
+
+function MarkdownTable({ node: _node, ...props }: ComponentProps<"table"> & ExtraProps) {
+  return (
+    <div
+      data-slot="chat-markdown-table"
+      tabIndex={0}
+      role="region"
+      aria-label="Table"
+      className="max-w-full overflow-x-auto overscroll-x-contain rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+    >
+      <table {...props} />
+    </div>
+  );
+}
+
+function MarkdownImage({ node: _node, src, alt, ...props }: ComponentProps<"img"> & ExtraProps) {
+  return src ? <img {...props} src={src} alt={alt ?? ""} loading="lazy" /> : <span>{alt}</span>;
+}
+
+/**
+ * Module-level stable React Markdown component map. Reading host callbacks via context ensures
+ * interactive elements (like sandboxed `adi-ui` snippet iframes) never unmount on parent re-renders.
+ */
+const MARKDOWN_COMPONENTS: Components & Record<string, unknown> = {
+  "adi-ref": MarkdownAdiRef,
+  "adi-mention": MarkdownAdiMention,
+  a: MarkdownLink,
+  pre: CodeBlock,
+  code: MarkdownInlineCode,
+  table: MarkdownTable,
+  img: MarkdownImage,
+};
 
 function extractSelectionWithAdiTokens(root: HTMLElement): string | null {
   const selection = window.getSelection();
@@ -418,23 +557,48 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   children,
   source,
   linkStoreFiles = true,
+  allowSnippets = false,
   mentions,
   onMentionClick,
+  onSendMessage,
+  onUpdateModelContext,
 }: {
   children: string;
   /** Paired machine petname when this message came from a remote node, or undefined for this machine. */
   source?: string;
   /** Turn ADI custom links/blocks, inline store file paths, and internal links into interactive chips. Defaults to true. */
   linkStoreFiles?: boolean;
+  /** Render fenced `adi-ui` / `adi-snippet` blocks as live sandboxed iframes. Opt-in for trusted assistant outputs only. */
+  allowSnippets?: boolean;
   /** When provided, renders `@handle` and `@node:agent` tags as styled inline pills. */
   mentions?: readonly ChatMentionTarget[];
   /** Optional click handler for `@mention` pills (e.g. insert `@handle ` into the composer). */
   onMentionClick?: (handle: string) => void;
+  /** Optional handler when an embedded `adi-ui` / `adi-snippet` calls `ui/message`. */
+  onSendMessage?: (text: string) => void | Promise<void>;
+  /** Optional handler when an embedded `adi-ui` / `adi-snippet` calls `ui/update-model-context`. */
+  onUpdateModelContext?: (context: McpAppModelContext | null, frameKey?: string) => void;
 }) {
   const id = useId();
-  const components = useMemo(
-    () => createComponents(source, linkStoreFiles, mentions, onMentionClick),
-    [source, linkStoreFiles, mentions, onMentionClick],
+  const hostContext = useMemo<MarkdownHostContextValue>(
+    () => ({
+      source,
+      linkStoreFiles,
+      allowSnippets,
+      mentions,
+      onMentionClick,
+      onSendMessage,
+      onUpdateModelContext,
+    }),
+    [
+      source,
+      linkStoreFiles,
+      allowSnippets,
+      mentions,
+      onMentionClick,
+      onSendMessage,
+      onUpdateModelContext,
+    ],
   );
   const enableMentions = mentions !== undefined;
   const remarkPlugins = useMemo(() => {
@@ -463,13 +627,15 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         }
       }}
     >
-      <Markdown
-        remarkPlugins={remarkPlugins}
-        remarkRehypeOptions={{ clobberPrefix: `message-${id.replace(/:/g, "")}-` }}
-        components={components}
-      >
-        {children}
-      </Markdown>
+      <MarkdownHostContext.Provider value={hostContext}>
+        <Markdown
+          remarkPlugins={remarkPlugins}
+          remarkRehypeOptions={{ clobberPrefix: `message-${id.replace(/:/g, "")}-` }}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {children}
+        </Markdown>
+      </MarkdownHostContext.Provider>
     </div>
   );
 });

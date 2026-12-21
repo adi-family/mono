@@ -20,6 +20,7 @@ import {
   listCustomChats,
   participantKey,
   savedCustomChats,
+  updateCustomChat,
   type CustomChatParticipant,
 } from "../lib/custom-chats";
 import { loadUsers, normalizeRole, usersKey, type FleetNode } from "../lib/users";
@@ -104,6 +105,8 @@ export function FindAgentDialog({
     queryKey: chatQueryKeys.customChats(undefined),
     queryFn: ({ signal }) => listCustomChats(signal),
     retry: false,
+    staleTime: 30_000,
+    refetchOnMount: false,
     initialData: () => savedCustomChats()?.data,
     initialDataUpdatedAt: () => savedCustomChats()?.savedAt,
   });
@@ -193,9 +196,24 @@ export function FindAgentDialog({
   }
 
   async function openDirectUserChat(node: FleetNode) {
+    if (creating) return;
     const label = userDisplayLabel(node);
     const existing = findDirectUserRoom(roomsQuery.data ?? [], node.petname);
     if (existing) {
+      if (existing.hidden) {
+        setCreating(true);
+        setCreateError(null);
+        try {
+          await updateCustomChat({ id: existing.id, hidden: false });
+          await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+        } catch (error) {
+          setCreateError(errorText(error));
+          setCreating(false);
+          return;
+        } finally {
+          setCreating(false);
+        }
+      }
       navigate(customChatHref(existing.id));
       close(false);
       return;
@@ -336,6 +354,12 @@ export function FindAgentDialog({
               placeholder="Chat name (optional)"
               value={roomTitle}
               onChange={(event) => setRoomTitle(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  void handleCreateCustomChat();
+                }
+              }}
               className="border-input bg-background/80 placeholder:text-muted-foreground focus-visible:ring-ring h-8 w-full rounded-md border px-2.5 text-xs outline-none focus-visible:ring-2"
             />
             {selected.length > 0 ? (
@@ -379,6 +403,25 @@ export function FindAgentDialog({
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+          {showUsers && usersQuery.isError && visibleUsers.length === 0 && (
+            <div
+              role="alert"
+              className="border-destructive/30 bg-destructive/5 text-destructive mx-1 mb-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+            >
+              <span className="min-w-0 flex-1">
+                Could not load paired users: {errorText(usersQuery.error)}
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => void usersQuery.refetch()}
+              >
+                Retry
+              </Button>
+            </div>
+          )}
           {hasAnyMatches ? (
             <div className="space-y-2">
               {visibleAgents.length > 0 && (
@@ -581,11 +624,13 @@ export function FindAgentDialog({
             <p className="text-muted-foreground px-3 py-6 text-center text-xs">
               {agentsLoading || usersQuery.isPending
                 ? "Loading agents and users…"
-                : search
-                  ? "No agents or users match your search."
-                  : tab === "users"
-                    ? "No paired users yet. Pair a peer in Settings → Fleet."
-                    : "No agents or users available."}
+                : tab === "users" && usersQuery.isError
+                  ? `Could not load paired users: ${errorText(usersQuery.error)}`
+                  : search
+                    ? "No agents or users match your search."
+                    : tab === "users"
+                      ? "No paired users yet. Pair a peer in Settings → Fleet."
+                      : "No agents or users available."}
             </p>
           )}
         </div>
@@ -610,8 +655,12 @@ export function FindAgentDialog({
                 size="sm"
                 className="h-7 text-xs"
                 onClick={() => {
-                  setCustomMode(false);
-                  setCreateError(null);
+                  if (initialMode === "custom") {
+                    close();
+                  } else {
+                    setCustomMode(false);
+                    setCreateError(null);
+                  }
                 }}
               >
                 Cancel

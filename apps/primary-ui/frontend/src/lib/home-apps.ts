@@ -38,6 +38,15 @@ export type HomeApp = {
   host?: string;
   /** Whether the app's frontend/backend service is currently running. */
   running?: boolean;
+  /** Whether this app was installed from a marketplace and has never been started yet. */
+  neverStarted?: boolean;
+  /** Unix timestamp (seconds) if this dashboard has been archived, or undefined/null when active. */
+  archivedAt?: number | null;
+  /** Paired node petname if this dashboard was moved to another machine. */
+  movedTo?: string;
+  /** Individual service status flags when available on the local/proxied dashboard listing. */
+  frontendRunning?: boolean;
+  backendRunning?: boolean;
 };
 
 export type HomeMachine = {
@@ -127,33 +136,76 @@ function currentScheme(): "http:" | "https:" {
   return typeof location !== "undefined" && location.protocol === "https:" ? "https:" : "http:";
 }
 
+function parseDashboardRow(
+  value: unknown,
+  source: string,
+  scheme: "http:" | "https:",
+  includeArchived: boolean,
+): HomeApp | null {
+  const app = appInfo(value, source);
+  if (!app || !object(value)) return null;
+  const neverStarted = value.never_started === true;
+  const isArchived = value.archived_at != null;
+  if (isArchived && !neverStarted && !includeArchived) return null;
+
+  if (neverStarted) app.neverStarted = true;
+  if (typeof value.archived_at === "number") app.archivedAt = value.archived_at;
+  const movedTo = text(value.moved_to);
+  if (movedTo) app.movedTo = movedTo;
+
+  const host = text(value.host).toLowerCase();
+  if (host && validHost(host)) {
+    app.host = host;
+    app.href = `${scheme}//${host}/`;
+  } else if (
+    value.frontend_running === true &&
+    Number.isInteger(value.frontend_port) &&
+    Number(value.frontend_port) > 0 &&
+    Number(value.frontend_port) <= 65535
+  ) {
+    app.href = `http://127.0.0.1:${value.frontend_port}/`;
+  }
+  if (typeof value.frontend_running === "boolean") app.frontendRunning = value.frontend_running;
+  if (typeof value.backend_running === "boolean") app.backendRunning = value.backend_running;
+  if (typeof value.frontend_running === "boolean" || typeof value.backend_running === "boolean") {
+    app.running = value.frontend_running === true || value.backend_running === true;
+  }
+  // Only this showcase's own tile enters its local gallery. Remote copies open their node.
+  if (!source && app.id === "design-system" && host === "design-system.adi") app.href = "/library";
+  if (neverStarted && !app.href) app.notice = "Installed · Not started yet";
+  else if (!app.href) app.notice = "No app address is available.";
+  return app;
+}
+
 export function localApps(payload: unknown): HomeApp[] {
   if (!object(payload) || !Array.isArray(payload.dashboards))
     throw new Error("The app catalog could not be read.");
   const scheme = currentScheme();
   return payload.dashboards.flatMap((value) => {
-    const app = appInfo(value, "");
-    if (!app || !object(value) || value.archived_at != null) return [];
-    const host = text(value.host).toLowerCase();
-    if (host && validHost(host)) {
-      app.host = host;
-      app.href = `${scheme}//${host}/`;
-    } else if (
-      value.frontend_running === true &&
-      Number.isInteger(value.frontend_port) &&
-      Number(value.frontend_port) > 0 &&
-      Number(value.frontend_port) <= 65535
-    ) {
-      app.href = `http://127.0.0.1:${value.frontend_port}/`;
-    }
-    if (typeof value.frontend_running === "boolean" || typeof value.backend_running === "boolean") {
-      app.running = value.frontend_running === true || value.backend_running === true;
-    }
-    // Only this showcase's own tile enters its local gallery. Remote copies open their node.
-    if (app.id === "design-system" && host === "design-system.adi") app.href = "/library";
-    if (!app.href) app.notice = "No app address is available.";
-    return [app];
+    const app = parseDashboardRow(value, "", scheme, false);
+    return app ? [app] : [];
   });
+}
+
+export function allLocalApps(
+  payload: unknown,
+  source = "",
+): { active: HomeApp[]; archived: HomeApp[] } {
+  if (!object(payload) || !Array.isArray(payload.dashboards))
+    throw new Error("The app catalog could not be read.");
+  const scheme = currentScheme();
+  const active: HomeApp[] = [];
+  const archived: HomeApp[] = [];
+  for (const value of payload.dashboards) {
+    const app = parseDashboardRow(value, source, scheme, true);
+    if (!app) continue;
+    if (app.archivedAt != null && !app.neverStarted) {
+      archived.push(app);
+    } else {
+      active.push(app);
+    }
+  }
+  return { active, archived };
 }
 
 function remoteUrl(value: unknown, node: string): string | null {
@@ -195,6 +247,8 @@ export function fleetMachines(payload: unknown): HomeMachine[] {
       : (Array.isArray(value.dashboards) ? value.dashboards : []).flatMap((row) => {
           const app = appInfo(row, node);
           if (!app || !object(row)) return [];
+          const host = text(row.host).toLowerCase();
+          if (host && validHost(host)) app.host = host;
           if (typeof row.running === "boolean") app.running = row.running;
           const url = remoteUrl(row.url, node);
           if (!url) app.notice = "No app address is available.";
@@ -248,11 +302,25 @@ const localFields = [
   "icon",
   "icon_url",
   "host",
+  "project",
   "archived_at",
+  "never_started",
   "frontend_running",
+  "backend_running",
   "frontend_port",
 ];
-const remoteFields = ["id", "name", "description", "icon", "icon_url", "url", "allowed", "running"];
+const remoteFields = [
+  "id",
+  "name",
+  "description",
+  "icon",
+  "icon_url",
+  "host",
+  "project",
+  "url",
+  "allowed",
+  "running",
+];
 const keep = (value: unknown, fields: string[]) =>
   object(value)
     ? Object.fromEntries(
@@ -317,6 +385,127 @@ export const savedFleetMachines = (storage = browserStorage()) =>
 export async function getLocalApps(signal?: AbortSignal) {
   return saveLocalApps(await request("/dashboards", signal));
 }
+export async function getAllDashboards(source?: string, signal?: AbortSignal) {
+  const response = await fetch(`${appApiBase(source)}/dashboards`, { signal });
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error("ADI returned an unreadable response. Try again.");
+  }
+  if (!response.ok || (object(payload) && payload.ok === false)) {
+    throw new Error(
+      (object(payload) && text(payload.error)) || "The request could not be completed. Try again.",
+    );
+  }
+  if (!source) {
+    saveCatalog("local", payload as JsonObject, browserStorage(), Date.now());
+  }
+  return allLocalApps(payload, source ?? "");
+}
 export async function getFleetMachines(signal?: AbortSignal) {
   return saveFleetMachines(await request("/fleet/dashboards", signal));
+}
+
+async function postDashboardApi<T>(
+  path: string,
+  body: Record<string, unknown>,
+  source?: string,
+): Promise<T> {
+  const response = await fetch(`${appApiBase(source)}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error("ADI returned an unreadable response. Try again.");
+  }
+  if (!response.ok || (object(payload) && payload.ok === false)) {
+    throw new Error(
+      (object(payload) && text(payload.error)) || "The request could not be completed. Try again.",
+    );
+  }
+  return payload as T;
+}
+
+export interface DashboardTemplateOption {
+  id: string;
+  label: string;
+  missing_requires: string[];
+}
+
+export async function getDashboardTemplates(
+  source?: string,
+  signal?: AbortSignal,
+): Promise<DashboardTemplateOption[]> {
+  const response = await fetch(`${appApiBase(source)}/dashboards/templates`, { signal });
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error("ADI returned an unreadable response. Try again.");
+  }
+  if (!response.ok || !object(payload) || !Array.isArray(payload.templates)) {
+    throw new Error(
+      (object(payload) && text(payload.error)) || "Could not load dashboard templates.",
+    );
+  }
+  return payload.templates.flatMap((t) => {
+    if (!object(t) || !text(t.id)) return [];
+    return [
+      {
+        id: text(t.id),
+        label: text(t.label) || text(t.id),
+        missing_requires: Array.isArray(t.missing_requires)
+          ? t.missing_requires.filter((item): item is string => typeof item === "string")
+          : [],
+      },
+    ];
+  });
+}
+
+export async function createDashboardApp(
+  input: { name: string; description?: string; project?: string; template?: string },
+  source?: string,
+): Promise<{ id: string; name: string }> {
+  const payload = await postDashboardApi<{ dashboard?: { id?: string; name?: string } }>(
+    "/dashboards/create",
+    {
+      name: input.name.trim(),
+      ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+      ...(input.project?.trim() ? { project: input.project.trim() } : {}),
+      ...(input.template?.trim() ? { template: input.template.trim() } : {}),
+    },
+    source,
+  );
+  const id = payload.dashboard?.id?.trim();
+  if (!id) throw new Error("App was created but no ID was returned.");
+  return { id, name: payload.dashboard?.name?.trim() || id };
+}
+
+export async function startMarketplaceDashboard(id: string, source?: string): Promise<void> {
+  await postDashboardApi("/marketplace/start", { id }, source);
+}
+
+export async function archiveDashboardApp(id: string, source?: string): Promise<void> {
+  await postDashboardApi("/dashboards/archive", { id }, source);
+}
+
+export async function unarchiveDashboardApp(id: string, source?: string): Promise<void> {
+  await postDashboardApi("/dashboards/unarchive", { id }, source);
+}
+
+export async function setDashboardAppProject(
+  id: string,
+  project: string | null,
+  source?: string,
+): Promise<void> {
+  await postDashboardApi("/dashboards/project", { id, project: project || null }, source);
+}
+
+export async function deleteDashboardApp(id: string, source?: string): Promise<void> {
+  await postDashboardApi("/dashboards/delete", { id }, source);
 }

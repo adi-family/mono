@@ -259,11 +259,109 @@ pub(crate) fn split_node_path(path: &str) -> Option<(&str, &str)> {
     let cut = after.find('/')?;
     let (node, rest) = after.split_at(cut);
     let route = rest.split('?').next().unwrap_or(rest);
-    // WebSocket upgrades are unsupported. Reject nested forwarding so a third node's
-    // data cannot appear under the addressed node's name.
-    let reachable =
-        route.starts_with("/api/") && route != "/api/ws" && !route.starts_with(NODE_PREFIX);
+    // WebSocket upgrades are handled separately via `split_node_ws_path`. Reject nested
+    // forwarding so a third node's data cannot appear under the addressed node's name.
+    let reachable = route.starts_with("/api/")
+        && route != "/api/ws"
+        && route != "/api/calls/ws"
+        && !route.starts_with(NODE_PREFIX);
     (!node.is_empty() && reachable).then_some((node, rest))
+}
+
+/// Split a node WebSocket upgrade path (`/api/node/<node>/api/calls/ws?...`).
+pub(crate) fn split_node_ws_path(path: &str) -> Option<(&str, &str)> {
+    let after = path.strip_prefix(NODE_PREFIX)?;
+    let cut = after.find('/')?;
+    let (node, rest) = after.split_at(cut);
+    let route = rest.split('?').next().unwrap_or(rest);
+    (!node.is_empty() && route == "/api/calls/ws").then_some((node, rest))
+}
+
+/// Proxy a WebSocket upgrade (e.g. `/api/node/<node>/api/calls/ws?...`) through the local mesh
+/// gateway to a paired node, authenticating with the stored Basic-auth credential and bridging
+/// frames bidirectionally.
+pub(crate) async fn proxy_ws(
+    mut client: tokio::net::TcpStream,
+    req: &adi_webapp_api::http::Request,
+    secrets: &Secrets,
+    node: &str,
+    path: &str,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    if let Err(response) = node::require_paired(node) {
+        adi_webapp_api::http::write_json(&mut client, response.status, &response.body).await?;
+        return Ok(());
+    }
+    let Some(credential) = credentials(secrets).remove(node) else {
+        let response = handlers::error(
+            401,
+            &format!(
+                "{node} is locked here — give this machine its password on the Fleet page first"
+            ),
+        );
+        adi_webapp_api::http::write_json(&mut client, response.status, &response.body).await?;
+        return Ok(());
+    };
+    let Some(ws_key) = req.header("sec-websocket-key") else {
+        let response = handlers::error(400, "missing Sec-WebSocket-Key header");
+        adi_webapp_api::http::write_json(&mut client, response.status, &response.body).await?;
+        return Ok(());
+    };
+    let ws_version = req.header("sec-websocket-version").unwrap_or("13");
+    let gateway = adi_mesh::gateway::configured_addr();
+    let mut upstream = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::net::TcpStream::connect(gateway),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            let response = handlers::error(
+                503,
+                &format!(
+                    "the mesh gateway is not listening on {gateway}, so nothing here can reach \
+                     {node}: {e}"
+                ),
+            );
+            adi_webapp_api::http::write_json(&mut client, response.status, &response.body).await?;
+            return Ok(());
+        }
+        Err(_) => {
+            let response = handlers::error(
+                504,
+                &format!("timed out connecting to mesh gateway for {node}"),
+            );
+            adi_webapp_api::http::write_json(&mut client, response.status, &response.body).await?;
+            return Ok(());
+        }
+    };
+
+    let host = format!("{}.{}.{}", node::APP_SERVICE, node, node::MESH_ZONE);
+    let auth = credential.auth();
+    let mut head = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         Authorization: {auth}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: {ws_version}\r\n"
+    );
+    if let Some(proto) = req.header("sec-websocket-protocol") {
+        head.push_str(&format!("Sec-WebSocket-Protocol: {proto}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    upstream.write_all(head.as_bytes()).await?;
+    if !req.rest.is_empty() {
+        upstream.write_all(&req.rest).await?;
+    }
+    upstream.flush().await?;
+
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
 }
 
 /// Forward GET/POST to a paired node using its stored credential.
@@ -291,10 +389,17 @@ pub(crate) async fn proxy(
     };
     let auth = credential.auth();
 
-    // Periodic reads use a shorter timeout than user-initiated writes.
+    // Periodic reads use a shorter timeout than user-initiated writes; MCP App tool calls and
+    // catalog/resource fetches can legitimately run up to 45s on the remote node.
+    let route = path.split('?').next().unwrap_or(path);
+    let post_timeout = if route.starts_with("/api/mcp/app/") {
+        std::time::Duration::from_secs(60)
+    } else {
+        CONTROL_TIMEOUT
+    };
     let answered = match method {
         "GET" => node::get(node, path, &auth, LIST_TIMEOUT).await,
-        "POST" if path == "/api/agents/attachment" || path == "/api/agents/avatar" => {
+        "POST" if route == "/api/agents/attachment" || route == "/api/agents/avatar" => {
             node::post_bytes(
                 node,
                 path,
@@ -306,7 +411,7 @@ pub(crate) async fn proxy(
             )
             .await
         }
-        "POST" => node::post(node, path, &auth, body.to_vec(), CONTROL_TIMEOUT).await,
+        "POST" => node::post(node, path, &auth, body.to_vec(), post_timeout).await,
         other => {
             return handlers::error(
                 405,
@@ -467,6 +572,8 @@ fn assemble(petname: &str, dashboards: Vec<Dashboard>, grants: &[Grant]) -> Vec<
                 allowed,
                 icon: d.icon,
                 icon_url,
+                host: d.host,
+                project: d.project,
             }
         })
         .collect()
@@ -766,17 +873,23 @@ mod tests {
     #[test]
     fn nothing_but_a_nodes_api_is_reachable_through_it() {
         for path in [
-            "/api/agents",                   // not addressed to a node at all
-            "/api/node/",                    // no node
-            "/api/node/laptop-b",            // no path
-            "/api/node//api/agents",         // an empty node label
-            "/api/node/laptop-b/index.html", // the node's web app, which this cannot carry
-            "/api/node/laptop-b/api/ws",     // a socket upgrade, not a request
-            "/api/node/laptop-b/apiagents",  // a prefix that is not the segment
+            "/api/agents",                     // not addressed to a node at all
+            "/api/node/",                      // no node
+            "/api/node/laptop-b",              // no path
+            "/api/node//api/agents",           // an empty node label
+            "/api/node/laptop-b/index.html",   // the node's web app, which this cannot carry
+            "/api/node/laptop-b/api/ws",       // a socket upgrade, not a request
+            "/api/node/laptop-b/api/calls/ws", // handled by split_node_ws_path
+            "/api/node/laptop-b/apiagents",    // a prefix that is not the segment
             "/api/node/laptop-b/api/node/studio/api/agents",
         ] {
             assert_eq!(split_node_path(path), None, "{path} must not be forwarded");
         }
+        assert_eq!(
+            split_node_ws_path("/api/node/laptop-b/api/calls/ws?room=chat%3Aa%3Ab"),
+            Some(("laptop-b", "/api/calls/ws?room=chat%3Aa%3Ab"))
+        );
+        assert_eq!(split_node_ws_path("/api/node/laptop-b/api/ws"), None);
     }
 
     #[test]

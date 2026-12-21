@@ -3,7 +3,7 @@ import { conversationHref } from "./app-chat-transcript";
 import { copyText } from "./copy-text";
 import { filesHref, normalizeFilePath, parseStoreFileHref } from "./files";
 
-export type AdiRefKind = "chat" | "task" | "knowledge" | "agent" | "file" | "app";
+export type AdiRefKind = "chat" | "custom-chat" | "task" | "knowledge" | "agent" | "file" | "app";
 
 export interface AdiRefBase {
   kind: AdiRefKind;
@@ -19,6 +19,11 @@ export interface ChatAdiRef extends AdiRefBase {
   kind: "chat";
   runId: string;
   agent?: string;
+}
+
+export interface CustomChatAdiRef extends AdiRefBase {
+  kind: "custom-chat";
+  roomId: string;
 }
 
 export interface TaskAdiRef extends AdiRefBase {
@@ -49,7 +54,13 @@ export interface AppAdiRef extends AdiRefBase {
 }
 
 export type AdiRef =
-  ChatAdiRef | TaskAdiRef | KnowledgeAdiRef | AgentAdiRef | FileAdiRef | AppAdiRef;
+  | ChatAdiRef
+  | CustomChatAdiRef
+  | TaskAdiRef
+  | KnowledgeAdiRef
+  | AgentAdiRef
+  | FileAdiRef
+  | AppAdiRef;
 
 export interface AdiRefMatch {
   start: number;
@@ -86,6 +97,10 @@ const KIND_ALIASES: Record<string, AdiRefKind> = {
   chat: "chat",
   conversation: "chat",
   thread: "chat",
+  "custom-chat": "custom-chat",
+  custom_chat: "custom-chat",
+  room: "custom-chat",
+  "group-chat": "custom-chat",
   task: "task",
   knowledge: "knowledge",
   kb: "knowledge",
@@ -98,6 +113,7 @@ const KIND_ALIASES: Record<string, AdiRefKind> = {
 
 const KIND_LABELS: Record<AdiRefKind, string> = {
   chat: "Chat",
+  "custom-chat": "Room",
   task: "Task",
   knowledge: "Knowledge",
   agent: "Agent",
@@ -178,6 +194,10 @@ function parseTarget(
         }
       }
       return { kind: "chat", runId: target, ...baseProps };
+    }
+    case "custom-chat": {
+      if (/\s/.test(target) || target.includes("/")) return null;
+      return { kind: "custom-chat", roomId: target, ...baseProps };
     }
     case "task": {
       if (/\s/.test(target)) return null;
@@ -279,6 +299,8 @@ function targetStringForRef(ref: AdiRef): string {
   switch (ref.kind) {
     case "chat":
       return `${ref.agent ? `${ref.agent}/` : ""}${ref.runId}${nodeSuffix}`;
+    case "custom-chat":
+      return `${ref.roomId}${nodeSuffix}`;
     case "task":
       return `${ref.id}${nodeSuffix}`;
     case "knowledge":
@@ -309,6 +331,8 @@ export function adiRefRawId(ref: AdiRef): string {
   switch (ref.kind) {
     case "chat":
       return ref.runId;
+    case "custom-chat":
+      return ref.roomId;
     case "task":
       return ref.id;
     case "knowledge":
@@ -325,22 +349,26 @@ export function adiRefRawId(ref: AdiRef): string {
 /** Compute the canonical in-app URL for an `AdiRef`. */
 export function adiRefHref(ref: AdiRef, fallbackSource?: string): string {
   const source = ref.source ?? fallbackSource;
+  const nodeQuery = source ? `?node=${encodeURIComponent(source)}` : "";
   switch (ref.kind) {
     case "chat":
       return conversationHref({ agent: ref.agent ?? "", runId: ref.runId, source });
+    case "custom-chat":
+      return `/chats/custom/${encodeURIComponent(ref.roomId)}${nodeQuery}`;
     case "task":
-      return `/tasks/${encodeURIComponent(ref.id)}`;
+      return `/tasks/${encodeURIComponent(ref.id)}${nodeQuery}`;
     case "knowledge": {
       const params = new URLSearchParams({ base: ref.base });
       if (ref.noteId) params.set("note", ref.noteId);
+      if (source) params.set("node", source);
       return `/knowledge?${params.toString()}`;
     }
     case "agent":
       return newChatHref(ref.name, source);
     case "file":
-      return filesHref(ref.path, ref.line);
+      return filesHref(ref.path, ref.line, source ? { source } : undefined);
     case "app":
-      return `/apps/${encodeURIComponent(ref.id)}${source ? `?node=${encodeURIComponent(source)}` : ""}`;
+      return `/apps/${encodeURIComponent(ref.id)}${nodeQuery}`;
   }
 }
 
@@ -376,6 +404,23 @@ export function describeAdiRef(ref: AdiRef, fallbackSource?: string): AdiRefDisp
         subtitle,
         href,
         title: `Open chat ${name}${source ? ` (${source})` : ""} — ${ref.runId}`,
+        token,
+        source,
+        newTab: false,
+      };
+    }
+    case "custom-chat": {
+      const name = ref.label || ref.roomId;
+      const badgeId = ref.label && ref.label !== ref.roomId ? ref.roomId : undefined;
+      return {
+        kind: "custom-chat",
+        kindLabel,
+        prefix: "",
+        name,
+        ...(badgeId ? { badgeId } : {}),
+        subtitle: ref.roomId,
+        href,
+        title: `Open room ${name}${source ? ` (${source})` : ""} — ${ref.roomId}`,
         token,
         source,
         newTab: false,
@@ -532,6 +577,23 @@ export function parseAdiHref(href: string, label?: string): AdiRef | null {
   const queryNode = url.searchParams.get("node")?.trim() || undefined;
   const source = queryNode || hostSource;
 
+  if (pathname.startsWith("/chats/custom/")) {
+    const rawId = pathname.slice("/chats/custom/".length);
+    if (!rawId || rawId.includes("/")) return null;
+    try {
+      const roomId = decodeURIComponent(rawId).trim();
+      if (!roomId) return null;
+      return {
+        kind: "custom-chat",
+        roomId,
+        ...(source ? { source } : {}),
+        ...(cleanLabel ? { label: cleanLabel } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   if (pathname.startsWith("/chats/")) {
     const rawId = pathname.slice("/chats/".length);
     if (!rawId || rawId.includes("/")) return null;
@@ -654,6 +716,10 @@ export function parseAdiRefJson(raw: string): AdiRef | null {
         const agent =
           typeof parsed.agent === "string" && parsed.agent.trim() ? parsed.agent.trim() : undefined;
         return { kind: "chat", runId: parsed.runId.trim(), ...(agent ? { agent } : {}), ...common };
+      }
+      case "custom-chat": {
+        if (typeof parsed.roomId !== "string" || !parsed.roomId.trim()) return null;
+        return { kind: "custom-chat", roomId: parsed.roomId.trim(), ...common };
       }
       case "task": {
         if (typeof parsed.id !== "string" || !parsed.id.trim()) return null;
@@ -849,4 +915,36 @@ export function extractPastedAdiText(clipboardData: DataTransfer | null): {
   }
 
   return null;
+}
+
+/**
+ * Smart paste helper for standard `<textarea>` fields (e.g. task details, knowledge note body).
+ * Converts clipboard ADI ref payloads or standalone internal ADI URLs into canonical `[[adi:...]]`
+ * tokens while leaving normal plain-text pastes untouched.
+ */
+export function smartPasteAdiTextIntoTextarea(
+  clipboardData: DataTransfer | null,
+  textarea: HTMLTextAreaElement,
+): string | null {
+  if (!clipboardData) return null;
+  const plain = clipboardData.getData("text/plain");
+  const extracted = extractPastedAdiText(clipboardData);
+  if (!extracted) return null;
+  // Only intercept when we actually upgraded a URL/custom MIME/HTML payload into a canonical token.
+  if (extracted.text === plain) return null;
+
+  const start = textarea.selectionStart ?? textarea.value.length;
+  const end = textarea.selectionEnd ?? start;
+  const before = textarea.value.slice(0, start);
+  const after = textarea.value.slice(end);
+  const nextValue = `${before}${extracted.text}${after}`;
+  const nextCaret = start + extracted.text.length;
+
+  requestAnimationFrame(() => {
+    if (document.activeElement === textarea || textarea.isConnected) {
+      textarea.setSelectionRange(nextCaret, nextCaret);
+    }
+  });
+
+  return nextValue;
 }

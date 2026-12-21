@@ -10,8 +10,8 @@ use adi_tools::Error as ToolStoreError;
 use adi_tools::{Tool, Tools};
 
 use crate::types::{
-    LinkTool, NewTool, RunTool, ToolDto, ToolRef, ToolRunResult, ToolScript, ToolsState,
-    WriteToolScript,
+    LinkTool, NewTool, RunTool, ToolDto, ToolRef, ToolRunResult, ToolScript, ToolUi, ToolsState,
+    WriteToolScript, WriteToolUi,
 };
 
 use super::response::{FromBody, Response, error, mutate, ok_json};
@@ -123,6 +123,51 @@ pub fn write_tool_script(store: &Tools, body: &[u8]) -> Response {
     script_response(store, req.id.trim())
 }
 
+/// The largest `ui.html` snippet template we'll accept on a write (1 MiB).
+const MAX_UI_BYTES: usize = 1024 * 1024;
+
+/// `POST /api/tools/ui/read` — read a tool's optional `ui.html` snippet template.
+#[must_use]
+pub fn read_tool_ui(store: &Tools, body: &[u8]) -> Response {
+    let req = require!(body, ToolRef);
+    ui_response(store, req.id.trim())
+}
+
+/// `POST /api/tools/ui/write` — save or clear (when blank) a tool's `ui.html` snippet template.
+#[must_use]
+pub fn write_tool_ui(store: &Tools, body: &[u8]) -> Response {
+    let req = require!(body, WriteToolUi);
+    if req.content.len() > MAX_UI_BYTES {
+        return error(
+            413,
+            &format!("UI snippet too large to save (max {MAX_UI_BYTES} bytes)"),
+        );
+    }
+    if let Err(e) = store.write_ui(req.id.trim(), &req.content) {
+        return Response::from(&e);
+    }
+    ui_response(store, req.id.trim())
+}
+
+fn ui_response(store: &Tools, id: &str) -> Response {
+    let path = match store.ui_path(id) {
+        Ok(path) => path.display().to_string(),
+        Err(e) => return Response::from(&e),
+    };
+    match store.read_ui(id) {
+        Ok(content) => {
+            let has_ui = content.is_some();
+            ok_json(&ToolUi {
+                id: id.to_string(),
+                path,
+                content: content.unwrap_or_default(),
+                has_ui,
+            })
+        }
+        Err(e) => Response::from(&e),
+    }
+}
+
 /// `POST /api/tools/run` — run a tool once and return its captured output plus the fresh list.
 /// A project-scoped tool runs in its project directory (resolved via `projects`), a global tool
 /// in the store root.
@@ -192,6 +237,7 @@ fn tool_dto(tool: Tool) -> ToolDto {
     let runtime = tool.runtime().to_string();
     let linked = tool.is_linked();
     let system = tool.is_system();
+    let has_ui = tool.has_ui;
     ToolDto {
         id: tool.id,
         name: tool.manifest.name,
@@ -202,6 +248,7 @@ fn tool_dto(tool: Tool) -> ToolDto {
         bin_name,
         project: tool.manifest.project,
         system,
+        has_ui,
         created_at: tool.manifest.created_at,
         archived_at: tool.manifest.archived_at,
     }
@@ -254,10 +301,110 @@ impl FromBody for WriteToolScript {
     }
 }
 
+impl FromBody for WriteToolUi {
+    const EXPECTED: &'static str = "expected JSON body { \"id\": \"…\", \"content\": \"…\" }";
+
+    fn is_complete(&self) -> bool {
+        !self.id.trim().is_empty()
+    }
+}
+
 impl FromBody for RunTool {
     const EXPECTED: &'static str = "expected JSON body { \"id\": \"…\", \"args\"?: [\"…\"] }";
 
     fn is_complete(&self) -> bool {
         !self.id.trim().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adi_config::Config;
+
+    fn scratch(tag: &str) -> Tools {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-webapp-api-tools-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Tools::with_config(Config::with_root(dir))
+    }
+
+    #[test]
+    fn tool_ui_read_write_clear_and_413_cap() {
+        let store = scratch("ui-rw");
+        let tool = store
+            .create_file("deploy-status", None, "sh", None, None)
+            .expect("create");
+
+        // Initially absent.
+        let read_req = serde_json::to_vec(&ToolRef {
+            id: tool.id.clone(),
+        })
+        .expect("ser");
+        let resp = read_tool_ui(&store, &read_req);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let ui: ToolUi = serde_json::from_str(&resp.body).expect("parse");
+        assert!(!ui.has_ui);
+        assert!(ui.content.is_empty());
+
+        // Write valid HTML.
+        let html = "<div>Deploy OK</div>";
+        let write_req = serde_json::to_vec(&WriteToolUi {
+            id: tool.id.clone(),
+            content: html.to_string(),
+        })
+        .expect("ser");
+        let resp = write_tool_ui(&store, &write_req);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let ui: ToolUi = serde_json::from_str(&resp.body).expect("parse");
+        assert!(ui.has_ui);
+        assert_eq!(ui.content, html);
+
+        // Read back matches and tools() reports has_ui: true.
+        let resp = read_tool_ui(&store, &read_req);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let ui: ToolUi = serde_json::from_str(&resp.body).expect("parse");
+        assert!(ui.has_ui);
+        assert_eq!(ui.content, html);
+
+        let list_resp = tools(&store);
+        let state: ToolsState = serde_json::from_str(&list_resp.body).expect("state");
+        assert_eq!(state.tools.len(), 1);
+        assert!(state.tools[0].has_ui);
+
+        // Oversized payload is refused with 413 without overwriting existing content.
+        let huge_req = serde_json::to_vec(&WriteToolUi {
+            id: tool.id.clone(),
+            content: "a".repeat(MAX_UI_BYTES + 1),
+        })
+        .expect("ser");
+        let resp = write_tool_ui(&store, &huge_req);
+        assert_eq!(resp.status, 413, "{}", resp.body);
+        assert_eq!(
+            store.read_ui(&tool.id).expect("still intact").as_deref(),
+            Some(html)
+        );
+
+        // Clearing with blank removes ui.html.
+        let clear_req = serde_json::to_vec(&WriteToolUi {
+            id: tool.id.clone(),
+            content: "   ".to_string(),
+        })
+        .expect("ser");
+        let resp = write_tool_ui(&store, &clear_req);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let ui: ToolUi = serde_json::from_str(&resp.body).expect("parse");
+        assert!(!ui.has_ui);
+        assert!(ui.content.is_empty());
+
+        // Missing tool returns 404.
+        let missing = serde_json::to_vec(&ToolRef {
+            id: "no-such-tool".to_string(),
+        })
+        .expect("ser");
+        assert_eq!(read_tool_ui(&store, &missing).status, 404);
     }
 }

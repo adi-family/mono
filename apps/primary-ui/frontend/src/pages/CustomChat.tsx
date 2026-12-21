@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
+  AlertCircle,
+  AppWindow,
   ArrowLeft,
   ArrowUpRight,
   AtSign,
@@ -10,10 +12,12 @@ import {
   Copy,
   Eye,
   EyeOff,
+  HelpCircle,
   Link2,
   Loader2,
   Pencil,
   RefreshCw,
+  Square,
   Trash2,
   User,
   UserPlus,
@@ -36,11 +40,15 @@ import { CallButton } from "../components/call/CallButton";
 import { CallStage } from "../components/call/CallStage";
 import { ChatMarkdown, type ChatMentionTarget } from "../components/ChatMarkdown";
 import { ChatMicrophone } from "../components/ChatMicrophone";
-import { RichComposerInput } from "../components/RichComposerInput";
+import { RichComposerInput, serializeRichComposer } from "../components/RichComposerInput";
 import { copyAdiRef } from "../lib/adi-refs";
+import { AppChatError, stopConversation } from "../lib/app-chat";
 import { errorText } from "../lib/app-chat-errors";
+import { useChatList } from "../lib/app-chat-list";
+import { isLaunchable } from "../lib/app-chat-model";
 import { chatQueryKeys } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
+import { sourceName } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { callRoomKeyForCustomChat } from "../lib/call-protocol";
 import { copyText } from "../lib/copy-text";
@@ -50,14 +58,17 @@ import {
   deleteCustomChat,
   detectCustomChatAtMention,
   getCustomChat,
+  isOwnCustomChatMessage,
   participantKey,
   participantMentionHandle,
+  removeSavedCustomChat,
   roomReplyRuleHint,
   savedCustomChat,
   sendCustomChatMessage,
   updateCustomChat,
   type CustomChatParticipant,
 } from "../lib/custom-chats";
+import type { McpAppModelContext } from "../lib/mcp-apps";
 import { formatRelativeAge } from "../lib/tasks/format";
 import { loadUsers, usersKey } from "../lib/users";
 
@@ -77,15 +88,43 @@ function initialsOf(label: string): string {
   return label.trim().slice(0, 2).toUpperCase() || "U";
 }
 
+/**
+ * Compute the caret's character offset in the serialized plain text of `RichComposerInput`.
+ * Falls back to `fallbackLength` when the selection is outside the editor.
+ */
+function richComposerCaretOffset(root: HTMLElement | null, fallbackLength: number): number {
+  if (!root) return fallbackLength;
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return fallbackLength;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.endContainer)) return fallbackLength;
+  try {
+    const prefixRange = root.ownerDocument.createRange();
+    prefixRange.setStart(root, 0);
+    prefixRange.setEnd(range.endContainer, range.endOffset);
+    const temp = root.ownerDocument.createElement("div");
+    temp.appendChild(prefixRange.cloneContents());
+    return serializeRichComposer(temp).length;
+  } catch {
+    return fallbackLength;
+  }
+}
+
 export function CustomChat() {
   const { roomId = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const source = searchParams.get("node")?.trim() || undefined;
   const { hash } = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { newChatAgents } = useChatSelection();
+  const { conversations } = useChatList();
 
   const [draft, setDraft] = useState("");
+  const [caretOffset, setCaretOffset] = useState(0);
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -96,10 +135,34 @@ export function CustomChat() {
   const [savingMeta, setSavingMeta] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [appContext, setAppContext] = useState<McpAppModelContext | null>(null);
+  const [knownViewerId, setKnownViewerId] = useState<string | null>(null);
 
   const composerRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | null>(null);
   const highlightedMessageId = hash.startsWith("#") ? hash.slice(1) : "";
+
+  const askingUser = useMemo(() => {
+    const match = conversations.find((c) => (c.source ?? undefined) === source && c.askingUser);
+    return match?.askingUser ?? null;
+  }, [conversations, source]);
+
+  // Reset all transient local state whenever switching rooms or hubs.
+  useEffect(() => {
+    setDraft("");
+    setCaretOffset(0);
+    setDismissedMentionKey(null);
+    setSendError(null);
+    setMentionIndex(0);
+    setEditingTitle(false);
+    setTitleDraft("");
+    setManagingParticipants(false);
+    setParticipantSearch("");
+    setConfirmDelete(false);
+    setAppContext(null);
+    setStopping(false);
+    setKnownViewerId(null);
+  }, [roomId, source]);
 
   function flashCopied(key: string) {
     setCopiedKey(key);
@@ -118,29 +181,48 @@ export function CustomChat() {
   );
 
   const roomQuery = useQuery({
-    queryKey: chatQueryKeys.customChat(roomId, undefined),
-    queryFn: ({ signal }) => getCustomChat(roomId, signal),
+    queryKey: chatQueryKeys.customChat(roomId, source),
+    queryFn: ({ signal }) => getCustomChat(roomId, signal, source),
     enabled: Boolean(roomId),
     retry: false,
     refetchInterval: (query) => {
+      if (query.state.error instanceof AppChatError && query.state.error.status === 404) {
+        return false;
+      }
       const running = query.state.data?.running_agents.length ?? 0;
       return running > 0 ? 1_500 : 5_000;
     },
-    initialData: () => (roomId ? savedCustomChat(roomId)?.data : undefined),
-    initialDataUpdatedAt: () => (roomId ? savedCustomChat(roomId)?.savedAt : undefined),
+    initialData: () => (roomId ? savedCustomChat(roomId, source)?.data : undefined),
+    initialDataUpdatedAt: () => (roomId ? savedCustomChat(roomId, source)?.savedAt : undefined),
   });
 
+  const isNotFound =
+    roomQuery.isError && roomQuery.error instanceof AppChatError && roomQuery.error.status === 404;
+
+  // Evict stale cached copy when the server confirms the room was deleted (404).
+  useEffect(() => {
+    if (!isNotFound || !roomId) return;
+    removeSavedCustomChat(roomId, source);
+  }, [isNotFound, roomId, source]);
+
   const fleetUsersQuery = useQuery({
-    queryKey: usersKey(undefined),
-    queryFn: loadUsers(undefined),
+    queryKey: usersKey(source),
+    queryFn: loadUsers(source),
     enabled: managingParticipants,
     staleTime: 15_000,
     retry: false,
   });
 
   const view = roomQuery.data;
-  const room = view?.room;
+  const room = isNotFound ? undefined : view?.room;
   const runningAgents = view?.running_agents ?? [];
+  const pendingQuestions = view?.pending_questions ?? [];
+  const syncErrors = view?.sync_errors ?? [];
+  const effectiveViewerId = view?.viewer_id ?? knownViewerId;
+
+  useEffect(() => {
+    if (view?.viewer_id) setKnownViewerId(view.viewer_id);
+  }, [view?.viewer_id]);
 
   useEffect(() => {
     if (room?.title) document.title = `${room.title} — ADI`;
@@ -151,6 +233,25 @@ export function CustomChat() {
     const target = document.getElementById(highlightedMessageId);
     target?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [highlightedMessageId, room?.id, room?.messages.length]);
+
+  const syncCaretFromDom = useCallback(() => {
+    const editable = composerRef.current?.querySelector<HTMLElement>(
+      "[data-slot=chat-composer-input]",
+    );
+    setCaretOffset(richComposerCaretOffset(editable ?? null, draft.length));
+  }, [draft.length]);
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const editable = composerRef.current?.querySelector<HTMLElement>(
+        "[data-slot=chat-composer-input]",
+      );
+      if (!editable || document.activeElement !== editable) return;
+      setCaretOffset(richComposerCaretOffset(editable, draft.length));
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => document.removeEventListener("selectionchange", onSelectionChange);
+  }, [draft.length]);
 
   const agentsByKey = useMemo(
     () => new Map(newChatAgents.map((a) => [agentRunningKey(a.name, a.source), a])),
@@ -208,7 +309,22 @@ export function CustomChat() {
     return targets;
   }, [room]);
 
-  const activeMention = useMemo(() => detectCustomChatAtMention(draft), [draft]);
+  const rawActiveMention = useMemo(
+    () => detectCustomChatAtMention(draft, caretOffset),
+    [draft, caretOffset],
+  );
+  const activeMentionKey = rawActiveMention
+    ? `${rawActiveMention.start}:${rawActiveMention.query}`
+    : null;
+  const activeMention =
+    rawActiveMention && activeMentionKey !== dismissedMentionKey ? rawActiveMention : null;
+
+  useEffect(() => {
+    if (dismissedMentionKey && dismissedMentionKey !== activeMentionKey) {
+      setDismissedMentionKey(null);
+    }
+  }, [activeMentionKey, dismissedMentionKey]);
+
   const filteredMentions = useMemo(() => {
     if (!activeMention) return [];
     const q = activeMention.query.toLowerCase();
@@ -231,39 +347,126 @@ export function CustomChat() {
   function applyMention(option: MentionOption) {
     if (!activeMention) return;
     const prefix = draft.slice(0, activeMention.start);
-    setDraft(`${prefix}@${option.handle} `);
+    const suffix = draft.slice(activeMention.end);
+    const insertion = `@${option.handle} `;
+    const nextDraft = `${prefix}${insertion}${suffix.startsWith(" ") ? suffix.slice(1) : suffix}`;
+    setDraft(nextDraft);
+    setCaretOffset(prefix.length + insertion.length);
+    setDismissedMentionKey(null);
     focusComposer();
   }
 
   function insertMentionHandle(handle: string) {
     setDraft((current) => {
       const trimmed = current.trimEnd();
-      return trimmed ? `${trimmed} @${handle} ` : `@${handle} `;
+      const next = trimmed ? `${trimmed} @${handle} ` : `@${handle} `;
+      setCaretOffset(next.length);
+      return next;
     });
     focusComposer();
   }
 
   function appendDraftText(text: string) {
-    setDraft((current) => [current.trimEnd(), text.trim()].filter(Boolean).join(" "));
+    setDraft((current) => {
+      const next = [current.trimEnd(), text.trim()].filter(Boolean).join(" ");
+      setCaretOffset(next.length);
+      return next;
+    });
   }
 
-  async function handleSend(message: string) {
-    if (!room || sending) return;
-    const text = message.trim();
-    if (!text) return;
-    setSending(true);
+  const sendRoomMessage = useCallback(
+    async (message: string, { fromComposer }: { fromComposer: boolean }) => {
+      if (!room) {
+        throw new Error("Custom chat is not loaded.");
+      }
+      if (sending) {
+        throw new Error("A message is already being sent.");
+      }
+      const trimmed = message.trim();
+      if (!trimmed) {
+        if (!fromComposer) throw new Error("Message text is empty.");
+        return;
+      }
+
+      const previousContext = appContext;
+      const textToSend =
+        fromComposer && previousContext
+          ? `[Context from MCP App ${previousContext.toolName} (${previousContext.serverId})]\n${previousContext.text}\n\n${trimmed}`
+          : trimmed;
+
+      setSending(true);
+      setSendError(null);
+      const previousDraft = draft;
+      if (fromComposer) {
+        setDraft("");
+        setCaretOffset(0);
+        setAppContext(null);
+      }
+
+      try {
+        const updated = await sendCustomChatMessage({ id: room.id, text: textToSend }, source);
+        if (updated.viewer_id) setKnownViewerId(updated.viewer_id);
+        queryClient.setQueryData(chatQueryKeys.customChat(room.id, source), updated);
+        void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
+        if (updated.dispatch_errors?.length) {
+          setSendError(
+            `Message saved, but some agents failed: ${updated.dispatch_errors.join("; ")}`,
+          );
+        }
+      } catch (error) {
+        if (fromComposer) {
+          setDraft(previousDraft);
+          setCaretOffset(previousDraft.length);
+          setAppContext(previousContext);
+        }
+        setSendError(errorText(error));
+        throw error;
+      } finally {
+        setSending(false);
+      }
+    },
+    [room, sending, appContext, draft, source, queryClient],
+  );
+
+  const handleComposerSend = useCallback(
+    (message: string) => sendRoomMessage(message, { fromComposer: true }),
+    [sendRoomMessage],
+  );
+
+  const handleSnippetSend = useCallback(
+    (message: string) => sendRoomMessage(message, { fromComposer: false }),
+    [sendRoomMessage],
+  );
+
+  async function handleStopRunningAgents() {
+    if (!room || stopping || runningAgents.length === 0) return;
+    const runningSet = new Set(runningAgents.map((key) => key.toLowerCase()));
+    const linksToStop = (room.agent_links ?? []).filter((link) =>
+      runningSet.has(agentRunningKey(link.agent, link.source).toLowerCase()),
+    );
+    if (linksToStop.length === 0) return;
+    setStopping(true);
     setSendError(null);
-    const previousDraft = draft;
-    setDraft("");
     try {
-      const updated = await sendCustomChatMessage({ id: room.id, text });
-      queryClient.setQueryData(chatQueryKeys.customChat(room.id, undefined), updated);
-      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
-    } catch (error) {
-      setDraft(previousDraft);
-      setSendError(errorText(error));
+      const results = await Promise.allSettled(
+        linksToStop.map((link) =>
+          stopConversation({
+            agent: link.agent,
+            runId: link.run_id,
+            source: link.source ?? source,
+          }),
+        ),
+      );
+      const failures = results
+        .filter((res): res is PromiseRejectedResult => res.status === "rejected")
+        .map((res) => errorText(res.reason));
+      if (failures.length > 0) {
+        setSendError(`Could not stop all running agents: ${failures.join("; ")}`);
+      }
+      await roomQuery.refetch();
+      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
     } finally {
-      setSending(false);
+      setStopping(false);
     }
   }
 
@@ -271,12 +474,13 @@ export function CustomChat() {
     if (!room || savingMeta) return;
     const next = titleDraft.trim();
     setEditingTitle(false);
-    if (!next || next === room.title) return;
+    if (next && next === room.title) return;
     setSavingMeta(true);
+    setSendError(null);
     try {
-      const updated = await updateCustomChat({ id: room.id, title: next });
-      queryClient.setQueryData(chatQueryKeys.customChat(room.id, undefined), updated);
-      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+      const updated = await updateCustomChat({ id: room.id, title: next }, source);
+      queryClient.setQueryData(chatQueryKeys.customChat(room.id, source), updated);
+      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
     } catch (error) {
       setSendError(errorText(error));
     } finally {
@@ -295,9 +499,12 @@ export function CustomChat() {
     setSavingMeta(true);
     setSendError(null);
     try {
-      const updated = await updateCustomChat({ id: room.id, participants: nextParticipants });
-      queryClient.setQueryData(chatQueryKeys.customChat(room.id, undefined), updated);
-      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+      const updated = await updateCustomChat(
+        { id: room.id, participants: nextParticipants },
+        source,
+      );
+      queryClient.setQueryData(chatQueryKeys.customChat(room.id, source), updated);
+      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
     } catch (error) {
       setSendError(errorText(error));
     } finally {
@@ -311,9 +518,9 @@ export function CustomChat() {
     setSavingMeta(true);
     setSendError(null);
     try {
-      const updated = await updateCustomChat({ id: room.id, hidden: nextHidden });
-      queryClient.setQueryData(chatQueryKeys.customChat(room.id, undefined), updated);
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+      const updated = await updateCustomChat({ id: room.id, hidden: nextHidden }, source);
+      queryClient.setQueryData(chatQueryKeys.customChat(room.id, source), updated);
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
       if (nextHidden) navigate("/chats", { replace: true });
     } catch (error) {
       setSendError(errorText(error));
@@ -325,9 +532,12 @@ export function CustomChat() {
   async function handleDeleteRoom() {
     if (!room || savingMeta) return;
     setSavingMeta(true);
+    setSendError(null);
     try {
-      await deleteCustomChat(room.id);
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+      await deleteCustomChat(room.id, source);
+      removeSavedCustomChat(room.id, source);
+      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(room.id, source) });
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
       navigate("/chats", { replace: true });
     } catch (error) {
       setSendError(errorText(error));
@@ -335,30 +545,74 @@ export function CustomChat() {
     }
   }
 
-  const candidateParticipants = useMemo<CustomChatParticipant[]>(() => {
+  const candidateParticipants = useMemo<
+    Array<{ participant: CustomChatParticipant; unavailable?: boolean }>
+  >(() => {
     const q = participantSearch.trim().toLowerCase();
-    const list: CustomChatParticipant[] = [];
+    const seen = new Set<string>();
+    const list: Array<{ participant: CustomChatParticipant; unavailable?: boolean }> = [];
+
+    const liveAgentKeys = new Set<string>();
     for (const agent of newChatAgents) {
+      if (!isLaunchable(agent)) continue;
       const label = agent.displayName ?? agent.name;
-      if (q && !`${label} ${agent.name}`.toLowerCase().includes(q)) continue;
-      list.push({
+      const participant: CustomChatParticipant = {
         kind: "agent",
         id: agent.name,
         label,
         ...(agent.source ? { source: agent.source } : {}),
-      });
+      };
+      const key = participantKey(participant);
+      liveAgentKeys.add(key);
+      if (
+        q &&
+        !`${label} ${agent.name} ${agent.source ?? ""} ${sourceName(agent.source)}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        continue;
+      }
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({ participant });
     }
+
+    const liveUserKeys = new Set<string>();
     for (const node of fleetUsersQuery.data?.nodes ?? []) {
       const label = node.nickname.trim() || node.petname;
-      if (q && !`${label} ${node.petname}`.toLowerCase().includes(q)) continue;
-      list.push({
+      const participant: CustomChatParticipant = {
         kind: "user",
         id: node.petname,
         label,
-      });
+      };
+      const key = participantKey(participant);
+      liveUserKeys.add(key);
+      if (q && !`${label} ${node.petname}`.toLowerCase().includes(q)) continue;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({ participant });
     }
+
+    // Always include existing room participants so offline, deleted, or non-launchable members
+    // can still be viewed and removed.
+    for (const existing of room?.participants ?? []) {
+      const key = participantKey(existing);
+      if (seen.has(key)) continue;
+      if (
+        q &&
+        !`${existing.label} ${existing.id} ${existing.source ?? ""} ${sourceName(existing.source)}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        continue;
+      }
+      seen.add(key);
+      const isLive = existing.kind === "agent" ? liveAgentKeys.has(key) : liveUserKeys.has(key);
+      list.unshift({ participant: existing, unavailable: !isLive });
+    }
+
     return list;
-  }, [newChatAgents, fleetUsersQuery.data, participantSearch]);
+  }, [newChatAgents, fleetUsersQuery.data, participantSearch, room?.participants]);
 
   if (!roomId) {
     return (
@@ -387,7 +641,11 @@ export function CustomChat() {
     return (
       <main className="flex h-full flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
         <p className="text-sm font-medium">
-          {roomQuery.error ? errorText(roomQuery.error) : "Custom chat not found."}
+          {isNotFound
+            ? "This custom chat was deleted or not found."
+            : roomQuery.error
+              ? errorText(roomQuery.error)
+              : "Custom chat not found."}
         </p>
         <Button type="button" variant="outline" size="sm" onClick={() => navigate("/chats")}>
           Back to chats
@@ -397,10 +655,20 @@ export function CustomChat() {
   }
 
   const currentParticipantKeys = new Set(room.participants.map((p) => participantKey(p)));
+  const pendingQuestionByAgentKey = new Map(
+    pendingQuestions.map((pq) => [agentRunningKey(pq.agent, pq.source).toLowerCase(), pq]),
+  );
   const roomAgents = room.participants.filter((p) => p.kind === "agent");
-  const roomPath = customChatHref(room.id);
+  const roomPath = customChatHref(room.id, source);
   const roomUrl = `${window.location.origin}${roomPath}`;
   const callRoomKey = callRoomKeyForCustomChat(room.id);
+  const canStopAny =
+    runningAgents.length > 0 &&
+    (room.agent_links ?? []).some((link) =>
+      runningAgents.some(
+        (key) => key.toLowerCase() === agentRunningKey(link.agent, link.source).toLowerCase(),
+      ),
+    );
 
   const composerDisabledReason = voiceBusy
     ? "Finish dictation before sending your message."
@@ -460,6 +728,7 @@ export function CustomChat() {
                   type="text"
                   autoFocus
                   value={titleDraft}
+                  placeholder="Leave empty to use participant names"
                   onChange={(event) => setTitleDraft(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === "Escape") setEditingTitle(false);
@@ -482,6 +751,11 @@ export function CustomChat() {
             ) : (
               <div className="flex items-center gap-1.5">
                 <h1 className="truncate text-sm font-semibold">{room.title}</h1>
+                {source && (
+                  <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[10px] font-medium">
+                    {source}
+                  </span>
+                )}
                 <button
                   type="button"
                   aria-label="Rename custom chat"
@@ -503,6 +777,21 @@ export function CustomChat() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {canStopAny && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 px-2.5 text-xs"
+                disabled={stopping}
+                disabledReason="Stopping running agents."
+                onClick={() => void handleStopRunningAgents()}
+              >
+                <Square aria-hidden="true" className="size-3 fill-current" />
+                <span>{stopping ? "Stopping…" : "Stop"}</span>
+              </Button>
+            )}
+
             <CallButton roomKey={callRoomKey} title={room.title} href={roomPath} />
 
             <Button
@@ -619,6 +908,9 @@ export function CustomChat() {
             const runKey = agentRunningKey(p.id, p.source);
             const handle = participantMentionHandle(p, room.participants);
             const isRunning = isAgent && runningAgents.includes(runKey);
+            const pendingQ = isAgent
+              ? pendingQuestionByAgentKey.get(runKey.toLowerCase())
+              : undefined;
             return (
               <button
                 key={participantKey(p)}
@@ -643,7 +935,14 @@ export function CustomChat() {
                     · {p.source}
                   </span>
                 )}
-                {isRunning && <span className="size-1.5 animate-pulse rounded-full bg-amber-500" />}
+                {pendingQ ? (
+                  <span
+                    title={pendingQ.headline || "Waiting for your input"}
+                    className="size-1.5 rounded-full bg-orange-500"
+                  />
+                ) : (
+                  isRunning && <span className="size-1.5 animate-pulse rounded-full bg-amber-500" />
+                )}
               </button>
             );
           })}
@@ -679,8 +978,31 @@ export function CustomChat() {
                 Done
               </Button>
             </div>
+            {fleetUsersQuery.isPending && (
+              <p className="text-muted-foreground mb-1.5 flex items-center gap-1.5 text-[11px]">
+                <Loader2 aria-hidden="true" className="size-3 animate-spin" />
+                Loading paired users…
+              </p>
+            )}
+            {fleetUsersQuery.isError && (
+              <div
+                role="alert"
+                className="border-destructive/30 bg-destructive/5 text-destructive mb-1.5 flex items-center justify-between gap-2 rounded border px-2 py-1 text-[11px]"
+              >
+                <span className="min-w-0 flex-1">
+                  Could not load paired users: {errorText(fleetUsersQuery.error)}
+                </span>
+                <button
+                  type="button"
+                  className="shrink-0 font-medium underline underline-offset-2"
+                  onClick={() => void fleetUsersQuery.refetch()}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
             <div className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
-              {candidateParticipants.map((candidate) => {
+              {candidateParticipants.map(({ participant: candidate, unavailable }) => {
                 const key = participantKey(candidate);
                 const included = currentParticipantKeys.has(key);
                 const isLastRemaining = included && room.participants.length <= 1;
@@ -719,6 +1041,11 @@ export function CustomChat() {
                           · {candidate.source}
                         </span>
                       )}
+                      {unavailable && (
+                        <span className="text-muted-foreground ml-1 text-[10px] font-normal">
+                          (offline)
+                        </span>
+                      )}
                     </span>
                   </button>
                 );
@@ -728,11 +1055,75 @@ export function CustomChat() {
         )}
       </header>
 
+      {/* Non-404 refresh error banner even when cached room exists */}
+      {roomQuery.isError && !isNotFound && (
+        <div
+          role="alert"
+          className="border-destructive/30 bg-destructive/8 text-destructive flex shrink-0 items-center justify-between gap-2 border-b px-4 py-1.5 text-xs"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="truncate">Could not refresh chat: {errorText(roomQuery.error)}</span>
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-xs"
+            onClick={() => void roomQuery.refetch()}
+          >
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {/* Remote peek / sync warning banner */}
+      {syncErrors.length > 0 && (
+        <div
+          role="status"
+          className="border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300 flex shrink-0 items-center gap-2 border-b px-4 py-1.5 text-xs"
+        >
+          <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">
+            Some remote agents could not be reached: {syncErrors.join("; ")}
+          </span>
+        </div>
+      )}
+
+      {/* Pending question attention banner linking to the agent trace */}
+      {pendingQuestions.length > 0 && (
+        <div className="border-orange-500/30 bg-orange-500/10 text-orange-800 dark:text-orange-200 flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-1.5 text-xs">
+          <HelpCircle aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="font-medium">Needs input:</span>
+          {pendingQuestions.map((pq) => {
+            const href = conversationHref({
+              agent: pq.agent,
+              runId: pq.run_id,
+              ...((pq.source ?? source) ? { source: pq.source ?? source } : {}),
+            });
+            const handle = agentRunningKey(pq.agent, pq.source);
+            return (
+              <Link
+                key={`${handle}:${pq.run_id}`}
+                to={href}
+                className="border-orange-500/40 bg-background/70 hover:bg-background inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors"
+              >
+                <span>@{handle}</span>
+                {pq.headline && (
+                  <span className="max-w-48 truncate font-normal opacity-80">· {pq.headline}</span>
+                )}
+                <ArrowUpRight aria-hidden="true" className="size-3" />
+              </Link>
+            );
+          })}
+        </div>
+      )}
+
       <CallStage roomKey={callRoomKey} title={room.title} href={roomPath} />
 
       {/* Transcript using the exact same ChatThread / ChatMessage / ChatMessageContent components */}
       <ChatThread
-        key={room.id}
+        key={`${source ?? ""}:${room.id}`}
         label="Custom chat messages"
         aria-live="off"
         contentClassName="mx-auto w-full max-w-4xl"
@@ -774,10 +1165,31 @@ export function CustomChat() {
           </div>
         ) : (
           room.messages.map((msg) => {
+            if (msg.sender_id === "system") {
+              return (
+                <div
+                  key={msg.id}
+                  id={msg.id}
+                  role="note"
+                  className="text-muted-foreground my-2 flex items-center justify-center gap-1.5 px-4 text-center text-xs"
+                >
+                  <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
+                  <span>{msg.text}</span>
+                </div>
+              );
+            }
+
             const isAgent = msg.sender_kind === "agent";
-            const isOwnUser = !isAgent && msg.sender_id === "local";
+            const isOwnUser = isOwnCustomChatMessage(msg, {
+              viewerId: effectiveViewerId,
+              source,
+              askingUser,
+            });
             const msgHandle = agentRunningKey(msg.sender_id, msg.sender_source);
-            const agentMeta = isAgent ? agentsByKey.get(msgHandle) : undefined;
+            const effectiveAgentSource = msg.sender_source ?? source;
+            const agentMeta = isAgent
+              ? agentsByKey.get(agentRunningKey(msg.sender_id, effectiveAgentSource))
+              : undefined;
             const participantMatch = room.participants.find(
               (p) =>
                 p.kind === msg.sender_kind &&
@@ -792,7 +1204,7 @@ export function CustomChat() {
                 ? conversationHref({
                     agent: msg.sender_id,
                     runId: msg.run_id,
-                    ...(msg.sender_source ? { source: msg.sender_source } : {}),
+                    ...(effectiveAgentSource ? { source: effectiveAgentSource } : {}),
                   })
                 : null;
             const msgLink = `${roomUrl}#${msg.id}`;
@@ -862,7 +1274,7 @@ export function CustomChat() {
                         kind: "chat",
                         agent: msg.sender_id,
                         runId: msg.run_id!,
-                        ...(msg.sender_source ? { source: msg.sender_source } : {}),
+                        ...(effectiveAgentSource ? { source: effectiveAgentSource } : {}),
                         label: `${msg.sender_label} · ${room.title}`,
                       });
                       flashCopied(`ref:${msg.id}`);
@@ -899,6 +1311,7 @@ export function CustomChat() {
                   <div className="min-w-0">
                     <ChatMessageContent className="whitespace-normal">
                       <ChatMarkdown
+                        source={source}
                         mentions={markdownMentions}
                         onMentionClick={insertMentionHandle}
                       >
@@ -961,9 +1374,12 @@ export function CustomChat() {
                   </div>
                   <ChatMessageContent className="whitespace-normal">
                     <ChatMarkdown
-                      source={msg.sender_source}
+                      source={effectiveAgentSource}
+                      allowSnippets={isAgent}
                       mentions={markdownMentions}
                       onMentionClick={insertMentionHandle}
+                      onSendMessage={isAgent ? handleSnippetSend : undefined}
+                      onUpdateModelContext={isAgent ? setAppContext : undefined}
                     >
                       {msg.text}
                     </ChatMarkdown>
@@ -982,19 +1398,56 @@ export function CustomChat() {
             className="w-full"
             data-pending="true"
           >
-            <ChatTypingIndicator
-              label={`${runningAgents.map((a) => `@${a}`).join(", ")} ${
-                runningAgents.length === 1 ? "is" : "are"
-              } responding`}
-            />
+            <div className="flex items-center gap-2">
+              <ChatTypingIndicator
+                label={`${runningAgents.map((a) => `@${a}`).join(", ")} ${
+                  runningAgents.length === 1 ? "is" : "are"
+                } responding`}
+              />
+              {canStopAny && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 gap-1 px-2 text-[11px]"
+                  disabled={stopping}
+                  disabledReason="Stopping running agents…"
+                  onClick={() => void handleStopRunningAgents()}
+                >
+                  <Square aria-hidden="true" className="size-2.5 fill-current" />
+                  Stop
+                </Button>
+              )}
+            </div>
           </ChatMessage>
         )}
       </ChatThread>
+
+      {/* MCP App model context chip (matches Interface.tsx) */}
+      {appContext && (
+        <div className="mx-auto flex w-full max-w-4xl items-center gap-2 px-3 pt-2 sm:px-4">
+          <div className="bg-muted/60 border-border inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs">
+            <AppWindow className="text-muted-foreground size-3 shrink-0" aria-hidden="true" />
+            <span className="font-medium">{appContext.toolName}</span>
+            <span className="text-muted-foreground truncate">{appContext.text}</span>
+            <button
+              type="button"
+              aria-label="Clear MCP App context"
+              onClick={() => setAppContext(null)}
+              className="text-muted-foreground hover:text-foreground ml-1 rounded-full p-0.5"
+            >
+              <X className="size-3" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Shared ChatComposer dock (exact same input + microphone + ADI link chips as everywhere) */}
       <div
         ref={composerRef}
         className="relative mx-auto w-full max-w-4xl shrink-0 px-3 pb-3 pt-2 sm:px-4 sm:pb-4"
+        onKeyUp={syncCaretFromDom}
+        onClick={syncCaretFromDom}
       >
         {filteredMentions.length > 0 && (
           <div
@@ -1042,10 +1495,13 @@ export function CustomChat() {
         )}
 
         <ChatComposer
-          key={room.id}
+          key={`${source ?? ""}:${room.id}`}
           value={draft}
-          onValueChange={setDraft}
-          onSend={handleSend}
+          onValueChange={(next) => {
+            setDraft(next);
+            window.requestAnimationFrame(syncCaretFromDom);
+          }}
+          onSend={handleComposerSend}
           disabled={Boolean(composerDisabledReason)}
           disabledReason={composerDisabledReason || "The chat is unavailable."}
           placeholder={
@@ -1079,7 +1535,7 @@ export function CustomChat() {
                 }
                 if (event.key === "Escape") {
                   event.preventDefault();
-                  setDraft((current) => current.replace(/@[^\s]*$/, ""));
+                  if (activeMentionKey) setDismissedMentionKey(activeMentionKey);
                   return true;
                 }
                 return false;
@@ -1088,7 +1544,7 @@ export function CustomChat() {
           )}
         >
           <ChatMicrophone
-            key={room.id}
+            key={`${source ?? ""}:${room.id}`}
             onText={appendDraftText}
             disabledReason={sending ? "Sending message." : ""}
             onBusyChange={setVoiceBusy}

@@ -1,6 +1,19 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronDown, Copy, Plug, RefreshCw, Server, Shield, Trash2 } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  Copy,
+  KeyRound,
+  Pencil,
+  Plug,
+  RefreshCw,
+  Server,
+  Shield,
+  Trash2,
+  X,
+} from "lucide-react";
 
 import { Button, Card, SettingsSection, Switch } from "@design-system/ui";
 
@@ -8,6 +21,9 @@ import { useChatFleet } from "../../lib/app-chat-selection";
 import { sourceName } from "../../lib/app-chat-sources";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
+  ALL_CAPABILITIES,
+  READ_ONLY_CAPABILITIES,
+  detachGrantNode,
   inviteMcpNode,
   joinMcpGrant,
   loadGrantNodes,
@@ -15,18 +31,54 @@ import {
   loadMcpBridgeStatus,
   mcpBridgeGrantsKey,
   mcpBridgeStatusKey,
+  pairMcpGrant,
   pauseMcpGrant,
   revokeMcpGrant,
+  saveMcpGrant,
   type InvitedMcpNode,
+  type McpCapability,
   type McpGrant,
+  type PairedMcpGrant,
   type ScopeList,
 } from "../../lib/mcp-bridge";
 import { LoadProblem, StatusBadge } from "./shared";
+
+const WRITE_CAPABILITIES: McpCapability[] = [
+  "knowledge_write",
+  "tasks_write",
+  "agents_chat",
+  "agents_stop",
+];
+
+function isReadOnlyGrant(capabilities: McpCapability[]): boolean {
+  return !capabilities.some((c) => WRITE_CAPABILITIES.includes(c));
+}
 
 function formatScope(scope: ScopeList): string {
   if (scope.mode === "all") return "All";
   if (scope.mode === "none") return "None";
   return scope.ids.length ? scope.ids.join(", ") : "None";
+}
+
+function scopeToInput(scope: ScopeList): string {
+  if (scope.mode === "all") return "*";
+  if (scope.mode === "none") return "";
+  return scope.ids.join(", ");
+}
+
+function parseScopeInput(raw: string): ScopeList {
+  const trimmed = raw.trim();
+  if (trimmed === "*" || trimmed.toLowerCase() === "all") {
+    return { mode: "all" };
+  }
+  if (!trimmed || trimmed.toLowerCase() === "none") {
+    return { mode: "none" };
+  }
+  const ids = trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return ids.length > 0 ? { mode: "allow", ids } : { mode: "none" };
 }
 
 function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
@@ -56,6 +108,7 @@ function RemoteMachinesPanel({
   const queryClient = useQueryClient();
   const { fleetNodes } = useChatFleet();
   const [attachingNode, setAttachingNode] = useState<string | null>(null);
+  const [detachingNodeId, setDetachingNodeId] = useState<string | null>(null);
   const [attachedNotice, setAttachedNotice] = useState<string | null>(null);
   const [invite, setInvite] = useState<InvitedMcpNode | null>(null);
   const [inviting, setInviting] = useState(false);
@@ -66,20 +119,53 @@ function RemoteMachinesPanel({
     refetchInterval: 10_000,
   });
 
+  // When viewing a remote node's settings, inspect local bridge status so the local machine itself
+  // can also be attached in one click if it isn't already on this grant.
+  const localStatusQuery = useQuery({
+    queryKey: mcpBridgeStatusKey(undefined),
+    queryFn: () => loadMcpBridgeStatus(undefined),
+    enabled: source !== undefined,
+  });
+
   const attachedNodes = nodesQuery.data ?? [];
   const attachedNames = new Set(attachedNodes.map((n) => n.node_name.toLowerCase()));
-  const availableFleetNodes = fleetNodes.filter(
-    (n) => !n.locked && n.node !== source && !attachedNames.has(n.node.toLowerCase()),
-  );
+  const attachedIds = new Set(attachedNodes.map((n) => n.node_id));
 
-  async function handleAttachFleetNode(petname: string) {
-    setAttachingNode(petname);
+  const availableTargets: { key: string; targetSource: string | undefined; displayName: string }[] =
+    [];
+  if (
+    source !== undefined &&
+    localStatusQuery.data &&
+    !attachedIds.has(localStatusQuery.data.node_id)
+  ) {
+    availableTargets.push({
+      key: "__local__",
+      targetSource: undefined,
+      displayName: "This machine",
+    });
+  }
+  for (const n of fleetNodes) {
+    if (!n.locked && n.node !== source && !attachedNames.has(n.node.toLowerCase())) {
+      availableTargets.push({
+        key: n.node,
+        targetSource: n.node,
+        displayName: n.node,
+      });
+    }
+  }
+
+  async function handleAttachTarget(target: {
+    key: string;
+    targetSource: string | undefined;
+    displayName: string;
+  }) {
+    setAttachingNode(target.key);
     setAttachedNotice(null);
     onError(null);
     try {
       const minted = await inviteMcpNode(source, grant.id);
       await joinMcpGrant(
-        petname,
+        target.targetSource,
         minted.join_code,
         {
           label: grant.manifest.label || "ChatGPT",
@@ -91,22 +177,39 @@ function RemoteMachinesPanel({
           paused: false,
           linked: true,
         },
-        petname,
+        target.targetSource,
       );
       setAttachedNotice(
-        `Connected "${petname}". It now talks directly to mcp.withadi.dev even when this machine is offline.`,
+        `Connected "${target.displayName}". It now talks directly to mcp.withadi.dev even when other machines are offline.`,
       );
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: ["mcp-bridge", "grant-nodes", source ?? "local", grant.id],
         }),
-        queryClient.invalidateQueries({ queryKey: mcpBridgeGrantsKey(petname) }),
-        queryClient.invalidateQueries({ queryKey: mcpBridgeStatusKey(petname) }),
+        queryClient.invalidateQueries({ queryKey: mcpBridgeGrantsKey(target.targetSource) }),
+        queryClient.invalidateQueries({ queryKey: mcpBridgeStatusKey(target.targetSource) }),
       ]);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
       setAttachingNode(null);
+    }
+  }
+
+  async function handleDetachNode(nodeId: string, nodeName: string) {
+    setDetachingNodeId(nodeId);
+    setAttachedNotice(null);
+    onError(null);
+    try {
+      await detachGrantNode(source, grant.id, nodeId);
+      setAttachedNotice(`Detached "${nodeName}" from this connection.`);
+      await queryClient.invalidateQueries({
+        queryKey: ["mcp-bridge", "grant-nodes", source ?? "local", grant.id],
+      });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDetachingNodeId(null);
     }
   }
 
@@ -123,12 +226,27 @@ function RemoteMachinesPanel({
     }
   }
 
+  const readOnlyFlag = isReadOnlyGrant(grant.manifest.capabilities) ? " --read-only" : "";
+  const sshJoinCmd = invite
+    ? `adi-mono mcp expose join ${invite.join_code} --name <machine-name>${readOnlyFlag} --all-agents --all-bases`
+    : "";
+
   return (
     <div className="mt-3 rounded-lg border border-border bg-muted/30 p-3.5 space-y-3">
       <div className="space-y-1.5">
         <div className="text-xs font-medium text-muted-foreground">Machines on this connection</div>
         {nodesQuery.isPending ? (
           <div className="text-xs text-muted-foreground">Loading machines…</div>
+        ) : nodesQuery.isError ? (
+          <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              Could not load attached machines:{" "}
+              {nodesQuery.error instanceof Error
+                ? nodesQuery.error.message
+                : String(nodesQuery.error)}
+            </span>
+          </div>
         ) : attachedNodes.length === 0 ? (
           <div className="text-xs text-muted-foreground">This machine only.</div>
         ) : (
@@ -148,32 +266,46 @@ function RemoteMachinesPanel({
                 />
                 <span className="font-mono">{n.node_name}</span>
                 <span className="text-muted-foreground">{n.online ? "online" : "offline"}</span>
+                {attachedNodes.length > 1 && (
+                  <button
+                    type="button"
+                    title={`Detach ${n.node_name}`}
+                    aria-label={`Detach ${n.node_name}`}
+                    disabled={detachingNodeId === n.node_id}
+                    onClick={() => handleDetachNode(n.node_id, n.node_name)}
+                    className="ml-1 inline-flex items-center rounded p-0.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
               </div>
             ))}
           </div>
         )}
       </div>
 
-      {availableFleetNodes.length > 0 && (
+      {availableTargets.length > 0 && (
         <div className="space-y-1.5 border-t border-border pt-3">
           <div className="text-xs font-medium text-muted-foreground">
             Add from your ADI Fleet (1-click)
           </div>
           <div className="flex flex-wrap gap-2">
-            {availableFleetNodes.map((node) => {
-              const busy = attachingNode === node.node;
+            {availableTargets.map((target) => {
+              const busy = attachingNode === target.key;
               return (
                 <Button
-                  key={node.node}
+                  key={target.key}
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => handleAttachFleetNode(node.node)}
+                  onClick={() => handleAttachTarget(target)}
                   disabled={attachingNode !== null}
-                  disabledReason={`Connecting ${attachingNode ?? node.node}…`}
+                  disabledReason={`Connecting ${target.displayName}…`}
                 >
                   <Server className="h-3.5 w-3.5" />
-                  <span>{busy ? `Connecting ${node.node}…` : `Connect ${node.node}`}</span>
+                  <span>
+                    {busy ? `Connecting ${target.displayName}…` : `Connect ${target.displayName}`}
+                  </span>
                 </Button>
               );
             })}
@@ -213,16 +345,125 @@ function RemoteMachinesPanel({
               <div className="text-xs text-muted-foreground">
                 Run on the remote server (valid {Math.round(invite.expires_in / 60)} min):
               </div>
-              <CopyButton
-                value={`adi-mono mcp expose join ${invite.join_code} --name server-1 --all-agents --all-bases`}
-                label="Copy Command"
-              />
+              <CopyButton value={sshJoinCmd} label="Copy Command" />
             </div>
             <pre className="overflow-x-auto rounded bg-muted/60 px-2.5 py-2 text-xs font-mono">
-              {`adi-mono mcp expose join ${invite.join_code} --name server-1 --all-agents --all-bases`}
+              {sshJoinCmd}
             </pre>
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+function GrantScopeEditor({
+  grant,
+  source,
+  onSaved,
+  onCancel,
+  onError,
+}: {
+  grant: McpGrant;
+  source: string | undefined;
+  onSaved: () => Promise<void>;
+  onCancel: () => void;
+  onError: (msg: string | null) => void;
+}) {
+  const [label, setLabel] = useState(grant.manifest.label || "");
+  const [readOnly, setReadOnly] = useState(isReadOnlyGrant(grant.manifest.capabilities));
+  const [agentsRaw, setAgentsRaw] = useState(scopeToInput(grant.manifest.allowed_agents));
+  const [basesRaw, setBasesRaw] = useState(scopeToInput(grant.manifest.allowed_knowledge_bases));
+  const [projectsRaw, setProjectsRaw] = useState(scopeToInput(grant.manifest.allowed_projects));
+  const [saving, setSaving] = useState(false);
+
+  async function handleSave() {
+    setSaving(true);
+    onError(null);
+    try {
+      await saveMcpGrant(source, grant.id, {
+        ...grant.manifest,
+        label: label.trim() || grant.manifest.label || "MCP Client",
+        capabilities: readOnly ? READ_ONLY_CAPABILITIES : ALL_CAPABILITIES,
+        allowed_agents: parseScopeInput(agentsRaw),
+        allowed_knowledge_bases: parseScopeInput(basesRaw),
+        allowed_projects: parseScopeInput(projectsRaw),
+      });
+      await onSaved();
+      onCancel();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="mt-3 rounded-lg border border-border bg-muted/30 p-3.5 space-y-3">
+      <div className="text-xs font-medium text-muted-foreground">Edit connection scope</div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="block space-y-1 text-xs">
+          <span className="text-muted-foreground">Label</span>
+          <input
+            type="text"
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            className="border-input bg-background w-full rounded-md border px-2.5 py-1.5 text-xs outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
+        </label>
+        <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5">
+          <div>
+            <div className="text-xs font-medium">Read-only</div>
+            <div className="text-[11px] text-muted-foreground">Disable writes &amp; agent chat</div>
+          </div>
+          <Switch checked={readOnly} onCheckedChange={setReadOnly} aria-label="Read-only scope" />
+        </div>
+        <label className="block space-y-1 text-xs">
+          <span className="text-muted-foreground">Allowed agents (`*` or comma-separated)</span>
+          <input
+            type="text"
+            value={agentsRaw}
+            onChange={(e) => setAgentsRaw(e.target.value)}
+            placeholder="* or agent-a, agent-b"
+            className="border-input bg-background w-full rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
+        </label>
+        <label className="block space-y-1 text-xs">
+          <span className="text-muted-foreground">
+            Allowed knowledge bases (`*` or comma-separated)
+          </span>
+          <input
+            type="text"
+            value={basesRaw}
+            onChange={(e) => setBasesRaw(e.target.value)}
+            placeholder="* or project:adi/practices"
+            className="border-input bg-background w-full rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
+        </label>
+        <label className="block space-y-1 text-xs sm:col-span-2">
+          <span className="text-muted-foreground">Allowed projects (`*` or comma-separated)</span>
+          <input
+            type="text"
+            value={projectsRaw}
+            onChange={(e) => setProjectsRaw(e.target.value)}
+            placeholder="* or adi, website"
+            className="border-input bg-background w-full rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
+        </label>
+      </div>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="outline" size="sm" onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          onClick={handleSave}
+          disabled={saving}
+          disabledReason="Saving grant…"
+        >
+          {saving ? "Saving…" : "Save Scope"}
+        </Button>
       </div>
     </div>
   );
@@ -245,13 +486,48 @@ export function McpAccessSettings() {
   });
 
   const [expandedGrantId, setExpandedGrantId] = useState<string | null>(null);
+  const [editingGrantId, setEditingGrantId] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Collapsible manual pairing code generator (for headless/remote or cross-browser pairing).
+  const [showManualPair, setShowManualPair] = useState(false);
+  const [pairLabel, setPairLabel] = useState("ChatGPT");
+  const [pairReadOnly, setPairReadOnly] = useState(false);
+  const [pairAgents, setPairAgents] = useState("*");
+  const [pairBases, setPairBases] = useState("*");
+  const [pairProjects, setPairProjects] = useState("*");
+  const [pairing, setPairing] = useState(false);
+  const [pairedResult, setPairedResult] = useState<PairedMcpGrant | null>(null);
 
   async function refreshAll() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: mcpBridgeStatusKey(source) }),
       queryClient.invalidateQueries({ queryKey: mcpBridgeGrantsKey(source) }),
     ]);
+  }
+
+  async function handleGeneratePairingCode() {
+    setPairing(true);
+    setActionError(null);
+    try {
+      const res = await pairMcpGrant(source, {
+        label: pairLabel.trim() || "ChatGPT",
+        client: "chatgpt",
+        capabilities: pairReadOnly ? READ_ONLY_CAPABILITIES : ALL_CAPABILITIES,
+        allowed_agents: parseScopeInput(pairAgents),
+        allowed_knowledge_bases: parseScopeInput(pairBases),
+        allowed_projects: parseScopeInput(pairProjects),
+        paused: false,
+        linked: false,
+      });
+      setPairedResult(res);
+      await refreshAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPairing(false);
+    }
   }
 
   async function handleTogglePause(grant: McpGrant) {
@@ -269,6 +545,8 @@ export function McpAccessSettings() {
     try {
       await revokeMcpGrant(source, grant.id);
       if (expandedGrantId === grant.id) setExpandedGrantId(null);
+      if (editingGrantId === grant.id) setEditingGrantId(null);
+      setConfirmRevokeId(null);
       await refreshAll();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -321,6 +599,112 @@ export function McpAccessSettings() {
               <strong>Claude</strong> (Connectors). Click Connect and you’ll be redirected right
               back here to approve in one click — no pairing code required.
             </p>
+
+            <div className="border-t border-border pt-3">
+              <button
+                type="button"
+                onClick={() => setShowManualPair((v) => !v)}
+                className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>Manual pairing code (for another device or browser)</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${showManualPair ? "rotate-180" : ""}`}
+                />
+              </button>
+
+              {showManualPair && (
+                <div className="mt-3 space-y-3 rounded-lg border border-border bg-muted/30 p-3.5">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block space-y-1 text-xs">
+                      <span className="text-muted-foreground">Connection label</span>
+                      <input
+                        type="text"
+                        value={pairLabel}
+                        onChange={(e) => setPairLabel(e.target.value)}
+                        placeholder="ChatGPT"
+                        className="border-input bg-background w-full rounded-md border px-2.5 py-1.5 text-xs outline-none focus:ring-2 focus:ring-blue-500/40"
+                      />
+                    </label>
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5">
+                      <div>
+                        <div className="text-xs font-medium">Read-only</div>
+                        <div className="text-[11px] text-muted-foreground">
+                          Search &amp; inspect only
+                        </div>
+                      </div>
+                      <Switch
+                        checked={pairReadOnly}
+                        onCheckedChange={setPairReadOnly}
+                        aria-label="Manual pairing read-only"
+                      />
+                    </div>
+                    <label className="block space-y-1 text-xs">
+                      <span className="text-muted-foreground">Agents (`*` or comma-separated)</span>
+                      <input
+                        type="text"
+                        value={pairAgents}
+                        onChange={(e) => setPairAgents(e.target.value)}
+                        className="border-input bg-background w-full rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500/40"
+                      />
+                    </label>
+                    <label className="block space-y-1 text-xs">
+                      <span className="text-muted-foreground">
+                        Knowledge bases (`*` or comma-separated)
+                      </span>
+                      <input
+                        type="text"
+                        value={pairBases}
+                        onChange={(e) => setPairBases(e.target.value)}
+                        className="border-input bg-background w-full rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500/40"
+                      />
+                    </label>
+                    <label className="block space-y-1 text-xs sm:col-span-2">
+                      <span className="text-muted-foreground">
+                        Projects (`*` or comma-separated)
+                      </span>
+                      <input
+                        type="text"
+                        value={pairProjects}
+                        onChange={(e) => setPairProjects(e.target.value)}
+                        className="border-input bg-background w-full rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500/40"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      Code expires in 10 minutes and can be used once.
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={handleGeneratePairingCode}
+                      disabled={pairing}
+                      disabledReason="Generating pairing code…"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      <span>{pairing ? "Generating…" : "Generate Pairing Code"}</span>
+                    </Button>
+                  </div>
+
+                  {pairedResult && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2">
+                      <div className="space-y-0.5">
+                        <div className="text-[11px] text-muted-foreground">
+                          Enter this code on the consent page (valid{" "}
+                          {Math.round(pairedResult.expires_in / 60)} min):
+                        </div>
+                        <div className="font-mono text-base font-semibold tracking-widest">
+                          {pairedResult.pairing_code}
+                        </div>
+                      </div>
+                      <CopyButton value={pairedResult.pairing_code} label="Copy Code" />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </Card>
         )}
 
@@ -345,11 +729,14 @@ export function McpAccessSettings() {
             <div className="divide-y divide-border">
               {grants.map((grant) => {
                 const expanded = expandedGrantId === grant.id;
+                const editing = editingGrantId === grant.id;
+                const confirmingRevoke = confirmRevokeId === grant.id;
+                const readOnly = isReadOnlyGrant(grant.manifest.capabilities);
                 return (
                   <div key={grant.id} className="py-3 first:pt-0 last:pb-0">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="space-y-0.5 min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-medium text-sm">
                             {grant.manifest.label || grant.id}
                           </span>
@@ -375,18 +762,39 @@ export function McpAccessSettings() {
                                 ? "Connected"
                                 : "Pending"}
                           </StatusBadge>
+                          {readOnly && (
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              Read-only
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-muted-foreground font-mono">
                           agents: {formatScope(grant.manifest.allowed_agents)} · knowledge:{" "}
-                          {formatScope(grant.manifest.allowed_knowledge_bases)}
+                          {formatScope(grant.manifest.allowed_knowledge_bases)} · projects:{" "}
+                          {formatScope(grant.manifest.allowed_projects)}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          variant={editing ? "secondary" : "outline"}
+                          size="sm"
+                          onClick={() => {
+                            setEditingGrantId(editing ? null : grant.id);
+                            if (!editing) setExpandedGrantId(null);
+                          }}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          <span>Scope</span>
+                        </Button>
                         <Button
                           type="button"
                           variant={expanded ? "secondary" : "outline"}
                           size="sm"
-                          onClick={() => setExpandedGrantId(expanded ? null : grant.id)}
+                          onClick={() => {
+                            setExpandedGrantId(expanded ? null : grant.id);
+                            if (!expanded) setEditingGrantId(null);
+                          }}
                         >
                           <Server className="h-3.5 w-3.5" />
                           <span>Remote Machines</span>
@@ -399,17 +807,48 @@ export function McpAccessSettings() {
                           onCheckedChange={() => handleTogglePause(grant)}
                           aria-label={`Toggle ${grant.manifest.label}`}
                         />
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleRevoke(grant)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                          <span>Revoke</span>
-                        </Button>
+                        {confirmingRevoke ? (
+                          <div className="flex items-center gap-1">
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="sm"
+                              onClick={() => handleRevoke(grant)}
+                            >
+                              Confirm Revoke
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setConfirmRevokeId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setConfirmRevokeId(grant.id)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                            <span>Revoke</span>
+                          </Button>
+                        )}
                       </div>
                     </div>
+
+                    {editing && (
+                      <GrantScopeEditor
+                        grant={grant}
+                        source={source}
+                        onSaved={refreshAll}
+                        onCancel={() => setEditingGrantId(null)}
+                        onError={setActionError}
+                      />
+                    )}
 
                     {expanded && (
                       <RemoteMachinesPanel grant={grant} source={source} onError={setActionError} />

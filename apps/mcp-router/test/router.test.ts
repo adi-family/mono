@@ -165,12 +165,24 @@ describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
       refresh_token: string;
       scope: string;
     };
-    expect(tokens.scope).toContain("knowledge:read");
-    expect(tokens.scope).toContain("tasks:read");
-    expect(tokens.scope).toContain("adi:all");
+    expect(tokens.scope).toBe("knowledge:read tasks:read");
+    expect(tokens.scope).not.toContain("adi:all");
 
-    // 5. Authenticated /mcp call against offline node returns clean 503 JSON-RPC error
-    const mcpRes = await handleRequest(
+    // 5a. When all nodes are offline, initialize & tools/list still succeed at the edge with adi_nodes_list
+    const initOffline = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "initialize" }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(initOffline.status).toBe(200);
+    const listOffline = await handleRequest(
       new Request("https://mcp.withadi.dev/mcp", {
         method: "POST",
         headers: {
@@ -182,12 +194,37 @@ describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
       testEnv,
       now,
     );
+    expect(listOffline.status).toBe(200);
+    const listOfflineJson = (await listOffline.json()) as {
+      id: number;
+      result: { tools: { name: string }[] };
+    };
+    expect(listOfflineJson.result.tools.map((t) => t.name)).toEqual(["adi_nodes_list"]);
+
+    // 5b. Authenticated /mcp tool call against offline node returns clean 503 JSON-RPC error
+    const mcpRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 77,
+          method: "tools/call",
+          params: { name: "adi_status", arguments: {} },
+        }),
+      }),
+      testEnv,
+      now,
+    );
     expect(mcpRes.status).toBe(503);
     const mcpJson = (await mcpRes.json()) as {
       id: number;
       error: { code: number; message: string };
     };
-    expect(mcpJson.id).toBe(7);
+    expect(mcpJson.id).toBe(77);
     expect(mcpJson.error.code).toBe(-32001);
     expect(mcpJson.error.message).toContain("offline");
 
@@ -771,9 +808,8 @@ describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
     expect(tokRes.status).toBe(200);
     const tokJson = (await tokRes.json()) as { access_token: string; scope: string };
     expect(tokJson.access_token).toBeTruthy();
-    expect(tokJson.scope).toContain("knowledge:read");
-    expect(tokJson.scope).toContain("agents:chat");
-    expect(tokJson.scope).toContain("adi:all");
+    expect(tokJson.scope).toBe("knowledge:read agents:chat");
+    expect(tokJson.scope).not.toContain("adi:all");
   });
 
   it("authenticates OpenAI reviewers via DEMO_REVIEW_* username and password secrets", async () => {
@@ -889,5 +925,357 @@ describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
     const tokJson = (await tokRes.json()) as { access_token: string; scope: string };
     expect(tokJson.access_token).toBeTruthy();
     expect(tokJson.scope).toBe("adi:all");
+  });
+
+  it("protects /node/pair, /oauth/revoke, /grant/nodes/detach, and preserves sessionId on consent errors", async () => {
+    const now = 1_800_004_000;
+
+    // 1. Register node A + grant A
+    const pairA = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          node_id: "node-sec-a",
+          node_name: "mac-a",
+          grant_id: "grant-sec-a",
+          scopes: "status:read knowledge:read tasks:read agents:read",
+        }),
+      }),
+      testEnv,
+      now,
+    );
+    expect(pairA.status).toBe(200);
+    const a = (await pairA.json()) as { node_token: string; pairing_code: string };
+
+    // 2. Unauthenticated re-pair of existing node_id is rejected (401)
+    const hijackNode = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ node_id: "node-sec-a", grant_id: "grant-sec-hijack" }),
+      }),
+      testEnv,
+      now + 1,
+    );
+    expect(hijackNode.status).toBe(401);
+
+    // 3. Another node cannot overwrite grant-sec-a (403)
+    const hijackGrant = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ node_id: "node-sec-b", grant_id: "grant-sec-a" }),
+      }),
+      testEnv,
+      now + 2,
+    );
+    expect(hijackGrant.status).toBe(403);
+
+    // 4. Legitimate re-pair with node A's token succeeds and rotates token
+    const pairA2 = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/pair", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${a.node_token}`,
+        },
+        body: JSON.stringify({ node_id: "node-sec-a", grant_id: "grant-sec-a2" }),
+      }),
+      testEnv,
+      now + 3,
+    );
+    expect(pairA2.status).toBe(200);
+
+    // 5. Unauthenticated /oauth/revoke by grant_id is rejected (401)
+    const unauthRevoke = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/revoke", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ grant_id: "grant-sec-a" }),
+      }),
+      testEnv,
+      now + 4,
+    );
+    expect(unauthRevoke.status).toBe(401);
+
+    // 6. Invite node C into grant-sec-a, then detach node C cleanly
+    const inv = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/grant/invite", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${a.node_token}`,
+          },
+          body: JSON.stringify({ grant_id: "grant-sec-a" }),
+        }),
+        testEnv,
+        now + 5,
+      )
+    ).json()) as { join_code: string };
+
+    const joinC = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/join", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          join_code: inv.join_code,
+          node_id: "node-sec-c",
+          node_name: "server-c",
+        }),
+      }),
+      testEnv,
+      now + 6,
+    );
+    expect(joinC.status).toBe(200);
+
+    const detachRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/grant/nodes/detach", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${a.node_token}`,
+        },
+        body: JSON.stringify({ grant_id: "grant-sec-a", node_id: "node-sec-c" }),
+      }),
+      testEnv,
+      now + 7,
+    );
+    expect(detachRes.status).toBe(200);
+    expect((await detachRes.json()) as { detached: boolean }).toMatchObject({ detached: true });
+
+    const nodesAfterDetach = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/grant/nodes?grant_id=grant-sec-a", {
+          headers: { authorization: `Bearer ${a.node_token}` },
+        }),
+        testEnv,
+        now + 8,
+      )
+    ).json()) as { nodes: { node_id: string }[] };
+    expect(nodesAfterDetach.nodes.map((n) => n.node_id)).toEqual(["node-sec-a"]);
+
+    // 7. Authenticated revoke by grant_id succeeds
+    const authRevoke = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/revoke", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${a.node_token}`,
+        },
+        body: JSON.stringify({ grant_id: "grant-sec-a" }),
+      }),
+      testEnv,
+      now + 9,
+    );
+    expect(authRevoke.status).toBe(200);
+
+    // 8. Consent error preserves session_id link (and includes HTTP fallback)
+    const dcr = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: "Consent Retry Client",
+            redirect_uris: ["https://chatgpt.com/callback"],
+          }),
+        }),
+        testEnv,
+        now + 10,
+      )
+    ).json()) as { client_id: string };
+
+    const challenge = await sha256Base64url("k".repeat(64));
+    const getConsent = await handleRequest(
+      new Request(
+        `https://mcp.withadi.dev/oauth/authorize?response_type=code&client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent("https://chatgpt.com/callback")}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent("https://mcp.withadi.dev/mcp")}`,
+      ),
+      testEnv,
+      now + 10,
+    );
+    const getHtml = await getConsent.text();
+    const sidMatch = /https:\/\/app\.adi\/mcp-connect\?session=([A-Za-z0-9_-]+)/.exec(getHtml);
+    expect(sidMatch).not.toBeNull();
+    const sid = sidMatch![1];
+    expect(getHtml).toContain(`http://app.adi/mcp-connect?session=${sid}`);
+
+    const badPair = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          response_type: "code",
+          client_id: dcr.client_id,
+          redirect_uri: "https://chatgpt.com/callback",
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          resource: "https://mcp.withadi.dev/mcp",
+          session_id: sid,
+          pairing_code: "XXXX-YYYY",
+        }).toString(),
+      }),
+      testEnv,
+      now + 11,
+    );
+    expect(badPair.status).toBe(400);
+    const retryHtml = await badPair.text();
+    expect(retryHtml).toContain(`https://app.adi/mcp-connect?session=${sid}`);
+  });
+
+  it("revokes refresh tokens when revoking by access token and handles WS ping/reconnect safely", async () => {
+    const now = 1_800_005_000;
+    const nodeId = "node-reconnect-test";
+
+    const dcr = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: "WS Test",
+            redirect_uris: ["https://chatgpt.com/callback"],
+          }),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { client_id: string };
+
+    const pair = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/node/pair", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ node_id: nodeId, grant_id: "grant-ws-race", scopes: "adi:all" }),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { pairing_code: string; node_token: string };
+
+    const verifier = "w".repeat(64);
+    const challenge = await sha256Base64url(verifier);
+    const authRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          response_type: "code",
+          client_id: dcr.client_id,
+          redirect_uri: "https://chatgpt.com/callback",
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          resource: "https://mcp.withadi.dev/mcp",
+          pairing_code: pair.pairing_code,
+        }).toString(),
+      }),
+      testEnv,
+      now,
+    );
+    const code = new URL(authRes.headers.get("location")!).searchParams.get("code")!;
+    const tokens = (await (
+      await handleRequest(
+        new Request("https://mcp.withadi.dev/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            code_verifier: verifier,
+            redirect_uri: "https://chatgpt.com/callback",
+            client_id: dcr.client_id,
+            resource: "https://mcp.withadi.dev/mcp",
+          }).toString(),
+        }),
+        testEnv,
+        now,
+      )
+    ).json()) as { access_token: string; refresh_token: string };
+
+    // Connect socket 1, then immediately reconnect with socket 2 (triggers close on socket 1)
+    const wsRes1 = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/connect", {
+        headers: { Upgrade: "websocket", Authorization: `Bearer ${pair.node_token}` },
+      }),
+      testEnv,
+      now,
+    );
+    const ws1 = wsRes1.webSocket!;
+    ws1.accept();
+
+    const wsRes2 = await handleRequest(
+      new Request("https://mcp.withadi.dev/node/connect", {
+        headers: { Upgrade: "websocket", Authorization: `Bearer ${pair.node_token}` },
+      }),
+      testEnv,
+      now + 1,
+    );
+    const ws2 = wsRes2.webSocket!;
+    ws2.accept();
+
+    // Ping/pong auto-response works on socket 2
+    const pongPromise = new Promise<string>((resolve) => {
+      ws2.addEventListener("message", (evt) => {
+        const raw = String(evt.data);
+        const frame = JSON.parse(raw) as { type: string; id?: string };
+        if (frame.type === "pong") resolve(raw);
+        if (frame.type === "rpc_request" && frame.id) {
+          ws2.send(
+            JSON.stringify({
+              type: "rpc_response",
+              id: frame.id,
+              status: 200,
+              body: { jsonrpc: "2.0", id: 99, result: { ok: true } },
+            }),
+          );
+        }
+      });
+    });
+    ws2.send(JSON.stringify({ type: "ping" }));
+    expect(JSON.parse(await pongPromise)).toEqual({ type: "pong" });
+
+    // RPC on socket 2 succeeds even as socket 1 closes
+    const rpcRes = await handleRequest(
+      new Request("https://mcp.withadi.dev/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" }),
+      }),
+      testEnv,
+      now + 2,
+    );
+    expect(rpcRes.status).toBe(200);
+    ws2.close(1000, "done");
+
+    // Revoking by access_token also marks refresh_tokens.revoked_at
+    const rev = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/revoke", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: tokens.access_token }).toString(),
+      }),
+      testEnv,
+      now + 3,
+    );
+    expect(rev.status).toBe(200);
+
+    const refreshAfter = await handleRequest(
+      new Request("https://mcp.withadi.dev/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokens.refresh_token,
+        }).toString(),
+      }),
+      testEnv,
+      now + 4,
+    );
+    expect(refreshAfter.status).toBe(400);
   });
 });

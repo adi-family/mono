@@ -26,6 +26,17 @@ pub trait KnowledgeClient: Send + Sync + Debug {
     /// Returns [`Error::Upstream`] when the knowledge service is unreachable or rejects the call.
     fn list_bases(&self) -> Result<Vec<Value>>;
 
+    /// List notes in a single knowledge base, newest first.
+    ///
+    /// # Errors
+    /// Returns [`Error::Upstream`] or [`Error::NotFound`].
+    fn list_notes(
+        &self,
+        base: &str,
+        tags: Option<&[String]>,
+        limit: Option<usize>,
+    ) -> Result<Value>;
+
     /// Search notes semantically (or by substring when `text_only` is true) across `bases`.
     ///
     /// # Errors
@@ -157,6 +168,23 @@ impl KnowledgeClient for AppKnowledgeClient {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn list_notes(
+        &self,
+        base: &str,
+        tags: Option<&[String]>,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        self.request(
+            reqwest::Method::POST,
+            "/api/knowledge/notes",
+            Some(&json!({
+                "base": base,
+                "tags": tags.unwrap_or(&[]),
+                "limit": limit,
+            })),
+        )
     }
 
     fn search(

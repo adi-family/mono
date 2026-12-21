@@ -488,6 +488,14 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
         return calls::serve(stream, &req, app, fleet_sender(&req)).await;
     }
 
+    if req.method == "GET"
+        && req.is_websocket_upgrade()
+        && let Some((node, rest)) = viewer::split_node_ws_path(&req.path)
+    {
+        record_api_access(&req, 101, started, 0);
+        return viewer::proxy_ws(stream, &req, &app.secrets, node, rest).await;
+    }
+
     // Binary responses bypass the JSON router.
     if req.method == "GET"
         && let Some(id) = req.route_path().strip_prefix("/api/agents/attachment/")
@@ -688,12 +696,23 @@ async fn async_route(app: &Arc<App>, req: &http::Request) -> Option<Response> {
             transfer::transfer_dashboard(&app.projects, &app.ports, &req.body).await
         }
         ("GET", "/api/calls") => calls::list_active(app),
-        ("GET", "/api/custom-chats") => custom_chats::list(app).await,
+        ("GET", "/api/custom-chats") => custom_chats::list_for(app, fleet_sender(req)).await,
         ("GET", "/api/custom-chats/get") => {
-            custom_chats::get(app, req.query_param("id").as_deref().unwrap_or("")).await
+            custom_chats::get_for(
+                app,
+                req.query_param("id").as_deref().unwrap_or(""),
+                fleet_sender(req),
+            )
+            .await
         }
         ("POST", "/api/custom-chats/message") => {
             custom_chats::message(app, &req.body, fleet_sender(req)).await
+        }
+        ("POST", "/api/custom-chats/update") => {
+            custom_chats::update(app, &req.body, fleet_sender(req)).await
+        }
+        ("POST", "/api/custom-chats/delete") => {
+            custom_chats::delete(app, &req.body, fleet_sender(req)).await
         }
         ("GET", "/api/fleet/dashboards") => viewer::fleet_dashboards(&app.secrets).await,
         ("GET", "/api/fleet/reach") => viewer::reach(&app.secrets).await,
@@ -819,10 +838,18 @@ const SHARED_POSTS: &[&str] = &[
     "/api/agents/peek",
     "/api/agents/run/peek",
     "/api/agents/runs",
+    "/api/knowledge/similar",
+    "/api/knowledge/similar/map",
+    "/api/knowledge/similar/pairs",
     "/api/llm/calls",
     "/api/llm/summary",
+    "/api/mcp/app/agent-catalog",
+    "/api/mcp/app/resource",
+    "/api/mcp/app/resources",
+    "/api/mcp/app/tools",
     "/api/projects/hook/log",
     "/api/projects/workspaces",
+    "/api/tools/ui/read",
     "/api/triggers/log",
     "/api/workflows/runs",
     "/api/workflows/run/detail",
@@ -978,6 +1005,12 @@ fn member_blocked(method: &str, path: &str, body: &[u8], petname: &str) -> Optio
                     | "/api/secrets/policy"
                     | "/api/mcp/oauth/start"
                     | "/api/mcp/oauth/disconnect"
+                    | "/api/mcp/app/call"
+                    | "/api/mcp/app/resource/raw"
+                    | "/api/tools/ui/write"
+                    | "/api/custom-chats/create"
+                    | "/api/custom-chats/update"
+                    | "/api/custom-chats/delete"
             ))
         || (method == "POST" && path == "/api/agents/limit")
         || (method == "POST" && path == "/api/hive/create");
@@ -1181,6 +1214,8 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/tools/remove") => handlers::remove_tool(tools, &req.body),
         ("POST", "/api/tools/script/read") => handlers::read_tool_script(tools, &req.body),
         ("POST", "/api/tools/script/write") => handlers::write_tool_script(tools, &req.body),
+        ("POST", "/api/tools/ui/read") => handlers::read_tool_ui(tools, &req.body),
+        ("POST", "/api/tools/ui/write") => handlers::write_tool_ui(tools, &req.body),
         ("POST", "/api/tools/run") => handlers::run_tool(tools, projects, &req.body),
 
         ("GET", "/api/mcp") => {
@@ -1190,6 +1225,12 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/mcp/remove") => handlers::remove_mcp_server(mcp, &req.body),
         ("POST", "/api/mcp/oauth/start") => handlers::start_mcp_oauth(mcp, &req.body),
         ("POST", "/api/mcp/oauth/disconnect") => handlers::disconnect_mcp_oauth(mcp, &req.body),
+        ("POST", "/api/mcp/app/tools") => handlers::mcp_app_tools(mcp, &req.body),
+        ("POST", "/api/mcp/app/agent-catalog") => handlers::mcp_app_agent_catalog(mcp, &req.body),
+        ("POST", "/api/mcp/app/resource") => handlers::mcp_app_resource(mcp, &req.body),
+        ("POST", "/api/mcp/app/resources") => handlers::mcp_app_resources(mcp, &req.body),
+        ("POST", "/api/mcp/app/resource/raw") => handlers::mcp_app_resource_raw(mcp, &req.body),
+        ("POST", "/api/mcp/app/call") => handlers::mcp_app_call(mcp, &req.body),
 
         // `query` uses a read-only connection; writes go through `exec`.
         ("GET", "/api/db") => handlers::db_state(db),
@@ -1286,16 +1327,7 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             &req.body,
             user_scope(projects, fleet_sender(req)).as_deref(),
         ),
-        ("GET", "/api/custom-chats") => handlers::custom_chats_list(agents),
-        ("GET", "/api/custom-chats/get") => {
-            handlers::custom_chat_get(agents, req.query_param("id").as_deref().unwrap_or(""))
-        }
         ("POST", "/api/custom-chats/create") => handlers::custom_chat_create(agents, &req.body),
-        ("POST", "/api/custom-chats/message") => {
-            handlers::custom_chat_message(agents, &req.body, fleet_sender(req))
-        }
-        ("POST", "/api/custom-chats/update") => handlers::custom_chat_update(agents, &req.body),
-        ("POST", "/api/custom-chats/delete") => handlers::custom_chat_delete(agents, &req.body),
         ("GET", "/api/leases/session") => leases::session(
             lease_session,
             user_scope(projects, fleet_sender(req)).as_deref(),

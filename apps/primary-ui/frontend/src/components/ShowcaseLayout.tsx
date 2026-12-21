@@ -15,6 +15,7 @@ import { NodeSelector } from "./NodeSelector";
 
 type RouteSection =
   | "home"
+  | "apps"
   | "chats"
   | "tasks"
   | "knowledge"
@@ -47,6 +48,13 @@ const ROUTE_LAYOUT: Record<RouteSection, RouteLayoutConfig> = {
     joined: false,
     secondaryNav: "none",
     contentClassName: "flex",
+  },
+  apps: {
+    title: "Apps",
+    brand: "ADI",
+    joined: false,
+    secondaryNav: "none",
+    contentClassName: JOINED_CONTENT_CLASS,
   },
   chats: {
     title: "Chats",
@@ -118,6 +126,7 @@ const ROUTE_LAYOUT: Record<RouteSection, RouteLayoutConfig> = {
 };
 
 const PREFIX_SECTIONS: ReadonlyArray<readonly [prefix: string, section: RouteSection]> = [
+  ["/apps", "apps"],
   ["/tasks", "tasks"],
   ["/knowledge", "knowledge"],
   ["/files", "files"],

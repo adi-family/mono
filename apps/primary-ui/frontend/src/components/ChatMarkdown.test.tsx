@@ -86,3 +86,42 @@ describe("ChatMarkdown custom ADI links and blocks", () => {
     assert.ok(html.includes('data-resource-kind="chat"'));
   });
 });
+
+describe("ChatMarkdown mention resolution", () => {
+  it("leaves unknown @tokens as plain text and resolves @local: disambiguation", () => {
+    const mentions = [
+      { handle: "local:alpha", id: "alpha", label: "Alpha", kind: "agent" as const },
+      {
+        handle: "studio:alpha",
+        id: "alpha",
+        label: "Alpha",
+        kind: "agent" as const,
+        source: "studio",
+      },
+    ];
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ChatMarkdown mentions={mentions}>
+          {"Check @Override and ask @local:alpha or @studio:alpha plus @all."}
+        </ChatMarkdown>
+      </MemoryRouter>,
+    );
+    assert.ok(!html.includes('data-mention-handle="Override"'));
+    assert.ok(html.includes("@Override"));
+    assert.ok(html.includes('data-mention-handle="local:alpha"'));
+    assert.ok(html.includes('data-mention-handle="studio:alpha"'));
+    assert.ok(html.includes('data-mention-handle="all"'));
+  });
+
+  it("does not turn @all into a pill in single-agent rooms", () => {
+    const mentions = [{ handle: "alpha", id: "alpha", label: "Alpha", kind: "agent" as const }];
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ChatMarkdown mentions={mentions}>{"Hello @all and @alpha."}</ChatMarkdown>
+      </MemoryRouter>,
+    );
+    assert.ok(!html.includes('data-mention-handle="all"'));
+    assert.ok(html.includes("@all"));
+    assert.ok(html.includes('data-mention-handle="alpha"'));
+  });
+});

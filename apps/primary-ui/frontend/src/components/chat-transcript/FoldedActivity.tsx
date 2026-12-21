@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ChatToolCall, ChatToolOutput } from "@design-system/ui";
 
@@ -6,9 +6,11 @@ import { getSteps, type AgentStep } from "../../lib/app-chat";
 import { groupErrorCount } from "../../lib/app-chat-activity";
 import { activityStatus, toolDisplayName } from "../../lib/app-chat-transcript";
 import { eventDisplayMode } from "../../lib/chat-preferences";
+import { matchMcpToolStep } from "../../lib/mcp-apps";
+import { matchAdiToolInvocation } from "../../lib/ui-snippets";
 import { EventRow } from "./EventRow";
-import { ToolActivity } from "./ToolActivity";
-import type { ActivityProps, FoldedStep } from "./types";
+import { ToolActivity, ToolStepFrames, toolStepHasUiFrames } from "./ToolActivity";
+import type { ActivityProps, FoldedStep, ToolStep } from "./types";
 
 /** One read of a run's calls: the run they belong to, and the request that answered them. */
 type LoadedSteps = { run: string; key: string; steps: AgentStep[] };
@@ -28,8 +30,31 @@ export function FoldedActivity({ step, ...props }: ActivityProps & { step: Folde
   const runKey = JSON.stringify([source ?? "", agent, runId, turn, from]);
   const requestKey = JSON.stringify([runKey, to, count, status]);
 
+  // Detect whether this folded group includes a known MCP App tool, a UI-enabled `adi-tools` tool,
+  // or a preview hinting at an emitted snippet so we can surface its interactive frame even while
+  // the raw step list remains collapsed.
+  const mayHaveAppUi = useMemo(() => {
+    for (const toolName of step.tools) {
+      if (matchMcpToolStep(toolName, props.mcpAppServers)) return true;
+      if (
+        props.adiTools?.some(
+          (t) => t.has_ui && !t.archived_at && (t.id === toolName || t.bin_name === toolName),
+        )
+      ) {
+        return true;
+      }
+    }
+    if (step.preview) {
+      if (matchAdiToolInvocation("Bash", step.preview, props.adiTools)) return true;
+      if (/adi-ui|adi-snippet|ADI_SNIPPET:/i.test(step.preview)) return true;
+    }
+    return false;
+  }, [step.tools, step.preview, props.mcpAppServers, props.adiTools]);
+
+  const shouldLoad = open || mayHaveAppUi;
+
   useEffect(() => {
-    if (!open) return;
+    if (!shouldLoad) return;
     if (failed.current?.key === requestKey && failed.current.attempt === attempt) return;
     setError(null);
     // A settled run reads the same every time; one that is running is read again when reopened.
@@ -63,7 +88,7 @@ export function FoldedActivity({ step, ...props }: ActivityProps & { step: Folde
       controller.abort();
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [open, attempt, runKey, requestKey, agent, runId, source, turn, from, to, status]);
+  }, [shouldLoad, attempt, runKey, requestKey, agent, runId, source, turn, from, to, status]);
 
   // The calls of an earlier read stay up until the next one answers. Swapping them for a loading
   // line, or for a failure, would build every row again and close the ones the reader had opened.
@@ -88,44 +113,69 @@ export function FoldedActivity({ step, ...props }: ActivityProps & { step: Folde
   const actionCount = steps ? steps.length : step.count;
   const countLabel = `${actionCount} ${actionCount === 1 ? "action" : "actions"}`;
   const title = [countLabel, names].filter(Boolean).join(" · ");
+  const surfacedUiTools = useMemo(() => {
+    if (!tools?.length) return [];
+    return tools.filter((item): item is ToolStep =>
+      toolStepHasUiFrames(item, props.mcpAppServers, props.adiTools),
+    );
+  }, [tools, props.mcpAppServers, props.adiTools]);
+
   return (
-    <ChatToolCall
-      title={title}
-      kind="actions"
-      status={groupStatus}
-      group={{ errorCount }}
-      statusLabels={{ cancelled: "No result returned" }}
-      open={open}
-      onOpenChange={setOpen}
-      className="border-border border-l-2 pl-3"
-    >
-      <div className="space-y-1 px-3 py-2">
-        {/* Keyed by a call's place in the turn, so a refresh updates the rows already drawn. */}
-        {steps?.map((item, index) => (
-          <Activity key={from + index} {...props} step={item} />
-        ))}
-        {error ? (
-          <p className="text-muted-foreground text-xs" role="alert">
-            {error}{" "}
-            <button
-              type="button"
-              onClick={() => setAttempt((value) => value + 1)}
-              className="text-foreground focus-visible:ring-ring/50 rounded-sm underline underline-offset-2 outline-none focus-visible:ring-2"
-            >
-              Retry
-            </button>
-          </p>
-        ) : !steps ? (
-          <p className="text-muted-foreground text-xs" role="status">
-            Loading activity…
-          </p>
-        ) : (
-          !steps.length && (
-            <p className="text-muted-foreground text-xs">No activity details available.</p>
-          )
-        )}
-      </div>
-    </ChatToolCall>
+    <>
+      <ChatToolCall
+        title={title}
+        kind="actions"
+        status={groupStatus}
+        group={{ errorCount }}
+        statusLabels={{ cancelled: "No result returned" }}
+        open={open}
+        onOpenChange={setOpen}
+        className="border-border border-l-2 pl-3"
+      >
+        <div className="space-y-1 px-3 py-2">
+          {/* Keyed by a call's place in the turn, so a refresh updates the rows already drawn. */}
+          {steps?.map((item, index) => (
+            <Activity key={from + index} {...props} step={item} />
+          ))}
+          {error ? (
+            <p className="text-muted-foreground text-xs" role="alert">
+              {error}{" "}
+              <button
+                type="button"
+                onClick={() => setAttempt((value) => value + 1)}
+                className="text-foreground focus-visible:ring-ring/50 rounded-sm underline underline-offset-2 outline-none focus-visible:ring-2"
+              >
+                Retry
+              </button>
+            </p>
+          ) : !steps ? (
+            <p className="text-muted-foreground text-xs" role="status">
+              Loading activity…
+            </p>
+          ) : (
+            !steps.length && (
+              <p className="text-muted-foreground text-xs">No activity details available.</p>
+            )
+          )}
+        </div>
+      </ChatToolCall>
+      {/* Surface interactive MCP App / Tool Snippet outputs even while the step list is folded. */}
+      {!open && surfacedUiTools.length > 0 && (
+        <div className="space-y-2">
+          {surfacedUiTools.map((toolStep, index) => (
+            <ToolStepFrames
+              key={`${from}:ui:${toolStep.name}:${index}`}
+              step={toolStep}
+              conversation={props.conversation}
+              mcpAppServers={props.mcpAppServers}
+              adiTools={props.adiTools}
+              onSendMessage={props.onSendMessage}
+              onUpdateModelContext={props.onUpdateModelContext}
+            />
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 

@@ -111,6 +111,7 @@ const PairRow = memo(function PairRow({
 });
 
 const CompareNoteCard = memo(function CompareNoteCard({
+  source,
   label,
   note,
   base,
@@ -119,6 +120,7 @@ const CompareNoteCard = memo(function CompareNoteCard({
   onEditNote,
   onDeleteNote,
 }: {
+  source?: string;
   label: string;
   note: KnowledgeNoteDto;
   base: KnowledgeBaseDto | undefined;
@@ -193,7 +195,7 @@ const CompareNoteCard = memo(function CompareNoteCard({
 
       <div className="text-foreground/90 min-h-0 flex-1 overflow-y-auto px-4 py-3 text-[13.5px] leading-relaxed">
         {note.body.trim() ? (
-          <ChatMarkdown>{note.body}</ChatMarkdown>
+          <ChatMarkdown source={source}>{note.body}</ChatMarkdown>
         ) : (
           <p className="text-muted-foreground italic">This note has no body.</p>
         )}
@@ -203,6 +205,7 @@ const CompareNoteCard = memo(function CompareNoteCard({
 });
 
 export const KnowledgeSimilarityPairsView = memo(function KnowledgeSimilarityPairsView({
+  source,
   pairs,
   isPending,
   isFetching,
@@ -212,20 +215,23 @@ export const KnowledgeSimilarityPairsView = memo(function KnowledgeSimilarityPai
   totalEmbedded,
   baseById,
   labelForBase,
+  onRetry,
   onLowerThreshold,
   onOpenNote,
   onEditNote,
   onDeleteNote,
 }: {
+  source?: string;
   pairs: readonly KnowledgeSimilarPairDto[];
   isPending: boolean;
   isFetching: boolean;
   error: unknown;
   minScore: number;
-  scanned: number;
-  totalEmbedded: number;
+  scanned?: number;
+  totalEmbedded?: number;
   baseById: ReadonlyMap<string, KnowledgeBaseDto>;
   labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
+  onRetry: () => void;
   onLowerThreshold: () => void;
   onOpenNote: (baseId: string, noteId: string) => void;
   onEditNote: (note: KnowledgeNoteDto) => void;
@@ -253,7 +259,7 @@ export const KnowledgeSimilarityPairsView = memo(function KnowledgeSimilarityPai
     setSelectedPairKey(key);
   }, []);
 
-  if (error) {
+  if (error && pairs.length === 0) {
     return (
       <div className="flex flex-1 items-center justify-center p-8">
         <div role="alert" className="max-w-md rounded-xl border p-6 text-sm">
@@ -261,160 +267,193 @@ export const KnowledgeSimilarityPairsView = memo(function KnowledgeSimilarityPai
           <p className="text-muted-foreground mt-1 text-xs">
             {error instanceof Error ? error.message : "The similarity scan failed."}
           </p>
+          <Button type="button" variant="outline" size="sm" className="mt-4" onClick={onRetry}>
+            Try again
+          </Button>
         </div>
       </div>
     );
   }
 
+  const notEnoughEmbedded = totalEmbedded !== undefined && totalEmbedded < 2;
+
   return (
     <div
       data-region="knowledge-similarity-pairs"
-      className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      {/* Left list of pairs */}
-      <section
-        aria-label="Similar note pairs"
-        className="border-border flex min-h-0 min-w-0 flex-col overflow-hidden border-b lg:w-[390px] lg:shrink-0 lg:border-r lg:border-b-0"
-      >
-        <div className="border-border flex shrink-0 items-center gap-2 border-b px-4 py-2.5">
-          <label className="border-input bg-background focus-within:ring-ring/50 text-muted-foreground flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg border px-2.5 focus-within:ring-2">
-            <Search aria-hidden="true" className="size-3.5 shrink-0" />
-            <input
-              type="search"
-              aria-label="Filter similar pairs"
-              placeholder="Filter pairs by title, tag, or base…"
-              value={filterQuery}
-              onChange={(event) => setFilterQuery(event.target.value)}
-              className="text-foreground placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent text-xs outline-none"
-            />
-            {filterQuery && (
-              <button
-                type="button"
-                aria-label="Clear filter"
-                onClick={() => setFilterQuery("")}
-                className="text-muted-foreground hover:text-foreground inline-flex size-4 items-center justify-center"
-              >
-                <X aria-hidden="true" className="size-3" />
-              </button>
-            )}
-          </label>
-          {isFetching && (
-            <LoaderCircle
-              aria-hidden="true"
-              className="text-muted-foreground size-3.5 shrink-0 motion-safe:animate-spin"
-            />
-          )}
+      {error ? (
+        <div
+          role="alert"
+          className="border-destructive/30 bg-destructive/10 text-destructive flex shrink-0 items-center justify-between gap-3 border-b px-5 py-2 text-xs"
+        >
+          <span className="min-w-0 truncate">
+            Showing cached pairs — refresh failed:{" "}
+            {error instanceof Error ? error.message : "The similarity scan failed."}
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-6 shrink-0 px-2 text-[11px]"
+            onClick={onRetry}
+          >
+            Retry
+          </Button>
         </div>
+      ) : null}
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          {isPending && stablePairs.length === 0 ? (
-            <div
-              role="status"
-              className="text-muted-foreground flex items-center gap-2 px-5 py-10 text-xs"
-            >
-              <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
-              Scanning stored embeddings…
-            </div>
-          ) : stablePairs.length === 0 ? (
-            <div className="flex flex-col items-start gap-2.5 px-5 py-10 text-xs">
-              <p className="text-foreground font-medium">
-                {filterQuery
-                  ? `No pairs match “${filterQuery}”.`
-                  : totalEmbedded < 2
-                    ? "Not enough embedded notes to compare"
-                    : `No note pairs at or above ${Math.round(minScore * 100)}% similarity`}
-              </p>
-              <p className="text-muted-foreground leading-relaxed">
-                {totalEmbedded < 2
-                  ? "Embed at least two notes to discover overlapping or duplicate knowledge."
-                  : `Scanned ${scanned} embedded notes. Lower the similarity threshold to broaden results.`}
-              </p>
-              {!filterQuery && totalEmbedded >= 2 && minScore > 0.35 && (
-                <Button
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+        {/* Left list of pairs */}
+        <section
+          aria-label="Similar note pairs"
+          className="border-border flex min-h-0 min-w-0 flex-col overflow-hidden border-b lg:w-[390px] lg:shrink-0 lg:border-r lg:border-b-0"
+        >
+          <div className="border-border flex shrink-0 items-center gap-2 border-b px-4 py-2.5">
+            <label className="border-input bg-background focus-within:ring-ring/50 text-muted-foreground flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg border px-2.5 focus-within:ring-2">
+              <Search aria-hidden="true" className="size-3.5 shrink-0" />
+              <input
+                type="search"
+                aria-label="Filter similar pairs"
+                placeholder="Filter pairs by title, tag, or base…"
+                value={filterQuery}
+                onChange={(event) => setFilterQuery(event.target.value)}
+                className="text-foreground placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent text-xs outline-none"
+              />
+              {filterQuery && (
+                <button
                   type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={onLowerThreshold}
+                  aria-label="Clear filter"
+                  onClick={() => setFilterQuery("")}
+                  className="text-muted-foreground hover:text-foreground inline-flex size-4 items-center justify-center"
                 >
-                  Lower threshold to {Math.max(30, Math.round((minScore - 0.1) * 100))}%
-                </Button>
+                  <X aria-hidden="true" className="size-3" />
+                </button>
               )}
+            </label>
+            {isFetching && (
+              <LoaderCircle
+                aria-hidden="true"
+                className="text-muted-foreground size-3.5 shrink-0 motion-safe:animate-spin"
+              />
+            )}
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {(isPending || (isFetching && totalEmbedded === undefined)) &&
+            stablePairs.length === 0 ? (
+              <div
+                role="status"
+                className="text-muted-foreground flex items-center gap-2 px-5 py-10 text-xs"
+              >
+                <LoaderCircle aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+                Scanning stored embeddings…
+              </div>
+            ) : stablePairs.length === 0 ? (
+              <div className="flex flex-col items-start gap-2.5 px-5 py-10 text-xs">
+                <p className="text-foreground font-medium">
+                  {filterQuery
+                    ? `No pairs match “${filterQuery}”.`
+                    : notEnoughEmbedded
+                      ? "Not enough embedded notes to compare"
+                      : `No note pairs at or above ${Math.round(minScore * 100)}% similarity`}
+                </p>
+                <p className="text-muted-foreground leading-relaxed">
+                  {notEnoughEmbedded
+                    ? "Embed at least two notes to discover overlapping or duplicate knowledge."
+                    : scanned !== undefined
+                      ? `Scanned ${scanned} embedded notes. Lower the similarity threshold to broaden results.`
+                      : "Lower the similarity threshold to broaden results."}
+                </p>
+                {!filterQuery && !notEnoughEmbedded && minScore > 0.35 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={onLowerThreshold}
+                  >
+                    Lower threshold to {Math.max(30, Math.round((minScore - 0.1) * 100))}%
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <div role="list" aria-label="Similar pairs">
+                {stablePairs.map((pair) => {
+                  const key = pairKey(pair);
+                  return (
+                    <PairRow
+                      key={key}
+                      pair={pair}
+                      isSelected={selectedPair ? pairKey(selectedPair) === key : false}
+                      baseById={baseById}
+                      labelForBase={labelForBase}
+                      onSelect={handleSelectPair}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Right side-by-side comparison pane */}
+        <section
+          aria-label="Pair comparison"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-5 lg:p-6"
+        >
+          {selectedPair ? (
+            <div className="flex min-h-0 flex-1 flex-col gap-4">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span
+                  className={cn(
+                    "rounded-md border px-2 py-0.5 font-mono text-xs font-semibold tabular-nums",
+                    similarityBadgeClass(selectedPair.score),
+                  )}
+                >
+                  {similarityPercent(selectedPair.score)}% similar
+                </span>
+                {selectedPair.score >= DUPLICATE_SCORE_THRESHOLD && (
+                  <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+                    Potential duplicate
+                  </span>
+                )}
+                <span className="text-muted-foreground text-xs">
+                  Best chunk match: #{selectedPair.chunk_a + 1} ↔ #{selectedPair.chunk_b + 1}
+                </span>
+              </div>
+
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 xl:grid-cols-2">
+                <CompareNoteCard
+                  source={source}
+                  label="Note A"
+                  note={selectedPair.a}
+                  base={baseById.get(selectedPair.a.base)}
+                  labelForBase={labelForBase}
+                  onOpenNote={onOpenNote}
+                  onEditNote={onEditNote}
+                  onDeleteNote={onDeleteNote}
+                />
+                <CompareNoteCard
+                  source={source}
+                  label="Note B"
+                  note={selectedPair.b}
+                  base={baseById.get(selectedPair.b.base)}
+                  labelForBase={labelForBase}
+                  onOpenNote={onOpenNote}
+                  onEditNote={onEditNote}
+                  onDeleteNote={onDeleteNote}
+                />
+              </div>
             </div>
           ) : (
-            <div role="list" aria-label="Similar pairs">
-              {stablePairs.map((pair) => {
-                const key = pairKey(pair);
-                return (
-                  <PairRow
-                    key={key}
-                    pair={pair}
-                    isSelected={selectedPair ? pairKey(selectedPair) === key : false}
-                    baseById={baseById}
-                    labelForBase={labelForBase}
-                    onSelect={handleSelectPair}
-                  />
-                );
-              })}
+            <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2 text-center text-sm">
+              <ArrowLeftRight aria-hidden="true" className="size-6 opacity-40" />
+              <p>Select a pair on the left to compare both notes side by side.</p>
             </div>
           )}
-        </div>
-      </section>
-
-      {/* Right side-by-side comparison pane */}
-      <section
-        aria-label="Pair comparison"
-        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-5 lg:p-6"
-      >
-        {selectedPair ? (
-          <div className="flex min-h-0 flex-1 flex-col gap-4">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span
-                className={cn(
-                  "rounded-md border px-2 py-0.5 font-mono text-xs font-semibold tabular-nums",
-                  similarityBadgeClass(selectedPair.score),
-                )}
-              >
-                {similarityPercent(selectedPair.score)}% similar
-              </span>
-              {selectedPair.score >= DUPLICATE_SCORE_THRESHOLD && (
-                <span className="rounded-md bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">
-                  Potential duplicate
-                </span>
-              )}
-              <span className="text-muted-foreground text-xs">
-                Best chunk match: #{selectedPair.chunk_a + 1} ↔ #{selectedPair.chunk_b + 1}
-              </span>
-            </div>
-
-            <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 xl:grid-cols-2">
-              <CompareNoteCard
-                label="Note A"
-                note={selectedPair.a}
-                base={baseById.get(selectedPair.a.base)}
-                labelForBase={labelForBase}
-                onOpenNote={onOpenNote}
-                onEditNote={onEditNote}
-                onDeleteNote={onDeleteNote}
-              />
-              <CompareNoteCard
-                label="Note B"
-                note={selectedPair.b}
-                base={baseById.get(selectedPair.b.base)}
-                labelForBase={labelForBase}
-                onOpenNote={onOpenNote}
-                onEditNote={onEditNote}
-                onDeleteNote={onDeleteNote}
-              />
-            </div>
-          </div>
-        ) : (
-          <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2 text-center text-sm">
-            <ArrowLeftRight aria-hidden="true" className="size-6 opacity-40" />
-            <p>Select a pair on the left to compare both notes side by side.</p>
-          </div>
-        )}
-      </section>
+        </section>
+      </div>
     </div>
   );
 });

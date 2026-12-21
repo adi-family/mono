@@ -5,13 +5,13 @@ import { findMentionMatches, remarkMentions } from "./remark-mentions";
 import type { MdastNode } from "./remark-adi-refs";
 
 describe("remark-mentions", () => {
-  it("extracts @agent, @node:agent, and @all while trimming trailing punctuation", () => {
+  it("extracts @agent, @local:agent, @node:agent, and @all while trimming trailing punctuation", () => {
     const matches = findMentionMatches(
-      "@bugbounty-adi-agent, you're tagged! Check with @hetzner-nosh:ihor-base: and @all.",
+      "@bugbounty-adi-agent, you're tagged! Check with @local:adi-agent, @hetzner-nosh:ihor-base: and @all.",
     );
     assert.deepEqual(
       matches.map((m) => m.handle),
-      ["bugbounty-adi-agent", "hetzner-nosh:ihor-base", "all"],
+      ["bugbounty-adi-agent", "local:adi-agent", "hetzner-nosh:ihor-base", "all"],
     );
   });
 

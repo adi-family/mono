@@ -17,9 +17,11 @@ import {
   MEDIA_KIND_AUDIO,
   MEDIA_KIND_SCREEN,
   MEDIA_KIND_VIDEO,
+  audioSampleRateFromFlag,
   callWsUrl,
   imageMimeFromFlag,
   int16BytesToFloat32,
+  normalizeCallSource,
   packOutboundMediaFrame,
   unpackInboundMediaFrame,
   type CallPeerInfo,
@@ -41,6 +43,10 @@ export interface CallSnapshot {
   video: boolean;
   screen: boolean;
   speaking: boolean;
+  audioLocked: boolean;
+  audioInputDeviceId: string;
+  videoInputDeviceId: string;
+  audioOutputDeviceId: string;
   localVideoStream: MediaStream | null;
   localScreenStream: MediaStream | null;
   error: string | null;
@@ -70,6 +76,14 @@ type ExtendedDisplayMediaOptions = DisplayMediaStreamOptions & {
   systemAudio?: "include" | "exclude";
 };
 
+type SinkAwareAudioElement = HTMLAudioElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+type SinkAwareAudioContext = AudioContext & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
 const PCM_CHUNK_SAMPLES = 512; // 32ms @ 16kHz (~32 KB/s)
 
 // Keep visual backpressure ceilings strictly below audio so video/screen never starve voice.
@@ -91,6 +105,10 @@ const SCREEN_DIFF_HEIGHT = 36;
 const PLAYOUT_TICK_MS = 30;
 const STATS_EMIT_INTERVAL_MS = 400;
 const MAX_RECONNECT_ATTEMPTS = 10;
+const MAX_INITIAL_RECONNECT_ATTEMPTS = 2;
+const CLIENT_HEARTBEAT_INTERVAL_MS = 15_000;
+const CLIENT_DEAD_SOCKET_TIMEOUT_MS = 35_000;
+const HEARTBEAT_TIMEOUT_CLOSE_CODE = 4008;
 
 const WORKLET_CODE = `
 class AdiPcmCapture extends AudioWorkletProcessor {
@@ -119,9 +137,49 @@ function supportsWebpEncode(): boolean {
   return cachedWebpSupport;
 }
 
+function describeCameraError(err: unknown): string {
+  if (err instanceof DOMException) {
+    if (err.name === "NotAllowedError" || err.name === "SecurityError") {
+      return "Camera permission was denied. Allow camera access in your browser settings and try again.";
+    }
+    if (err.name === "NotFoundError") {
+      return "No camera device was found.";
+    }
+    if (err.name === "NotReadableError") {
+      return "Camera is currently in use by another application.";
+    }
+  }
+  return "Could not access camera.";
+}
+
+function describeScreenError(err: unknown): string | null {
+  if (err instanceof DOMException) {
+    if (err.name === "AbortError") {
+      return null;
+    }
+    if (err.name === "NotAllowedError") {
+      // macOS TCC denial typically includes "system" / "platform"; picker cancellation is generic.
+      if (/system|platform|screen recording|os/i.test(err.message)) {
+        return "Screen recording permission was denied by the OS. Grant permission in System Settings → Privacy & Security → Screen Recording, then retry.";
+      }
+      return null;
+    }
+    if (err.name === "NotReadableError") {
+      return "Could not capture the selected screen or window — check Screen Recording permissions in System Settings.";
+    }
+    if (err.name === "NotFoundError") {
+      return "No capturable screen or window was found.";
+    }
+    if (err.name === "SecurityError") {
+      return "Screen sharing requires a secure context (HTTPS or localhost).";
+    }
+  }
+  return err instanceof Error && err.message ? err.message : "Could not start screen sharing.";
+}
+
 /**
  * Browser media engine for server-relayed ADI calls:
- * - Single WebSocket connection per call with exponential-backoff auto-reconnect
+ * - Single WebSocket connection per call with app-level heartbeat and smart reconnect
  * - Anti-aliased streaming PCM16 capture with VAD/DTX silence gating and optional screen audio mixing
  * - Echo-safe `<audio>` AEC output routing + dynamics limiter + adaptive per-peer jitter buffers
  * - Background-tab-safe Web Worker timers, adaptive camera quality, and static-frame screen diffing
@@ -130,10 +188,14 @@ export class CallClient {
   private ws: WebSocket | null = null;
   private closed = false;
   private roomKey = "";
+  private source: string | undefined;
   private displayName: string | undefined;
   private pendingInitialVideo = false;
+  private hasConnectedOnce = false;
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
+  private lastServerActivityAt = 0;
+  private lastPingSentAt = 0;
 
   private audioCtx: AudioContext | null = null;
   private playbackLimiter: DynamicsCompressorNode | null = null;
@@ -164,11 +226,15 @@ export class CallClient {
   private peerPlayback = new Map<number, PeerPlaybackState>();
   private decodeSlots = new Map<string, PendingDecodeSlot<RawVisualFrame>>();
   private visualQueues = new Map<string, VisualPlayoutQueue<DecodedVisualFrame>>();
+  private lastRawVisual = new Map<string, RawVisualFrame>();
+  private visualGen = 0;
+  private visualConsumersActive = false;
 
   private ticker: WorkerTicker | null = null;
   private playoutTimerId: number | null = null;
   private lastStatsEmitAt = 0;
 
+  private videoToggleGen = 0;
   private videoStream: MediaStream | null = null;
   private videoTimerId: number | null = null;
   private videoBusy = false;
@@ -176,6 +242,7 @@ export class CallClient {
   private videoCanvas: HTMLCanvasElement | null = null;
   private videoController = new AdaptiveVideoController();
 
+  private screenToggleGen = 0;
   private screenStream: MediaStream | null = null;
   private screenTimerId: number | null = null;
   private screenBusy = false;
@@ -198,6 +265,10 @@ export class CallClient {
     video: false,
     screen: false,
     speaking: false,
+    audioLocked: false,
+    audioInputDeviceId: "",
+    videoInputDeviceId: "",
+    audioOutputDeviceId: "",
     localVideoStream: null,
     localScreenStream: null,
     error: null,
@@ -208,18 +279,30 @@ export class CallClient {
 
   private readonly onSnapshot: (snapshot: CallSnapshot) => void;
   private readonly onVisualFrame: (frame: DecodedVisualFrame) => void;
+  private readonly onBufferStats?: (stats: CallBufferStats) => void;
 
   constructor(
     onSnapshot: (snapshot: CallSnapshot) => void,
     onVisualFrame: (frame: DecodedVisualFrame) => void,
+    onBufferStats?: (stats: CallBufferStats) => void,
   ) {
     this.onSnapshot = onSnapshot;
     this.onVisualFrame = onVisualFrame;
+    this.onBufferStats = onBufferStats;
   }
 
   private emit(patch: Partial<CallSnapshot>) {
     this.snapshot = { ...this.snapshot, ...patch };
     this.onSnapshot(this.snapshot);
+  }
+
+  private emitBufferStats(stats: CallBufferStats) {
+    this.snapshot = { ...this.snapshot, bufferStats: stats };
+    if (this.onBufferStats) {
+      this.onBufferStats(stats);
+    } else {
+      this.onSnapshot(this.snapshot);
+    }
   }
 
   private sendControl(payload: Record<string, unknown>) {
@@ -240,37 +323,47 @@ export class CallClient {
 
   async connect(
     roomKey: string,
-    options?: { displayName?: string; withVideo?: boolean; bufferMode?: CallBufferMode },
+    options?: {
+      source?: string;
+      displayName?: string;
+      withVideo?: boolean;
+      bufferMode?: CallBufferMode;
+    },
   ) {
     this.closed = false;
     this.roomKey = roomKey;
-    this.displayName = options?.displayName;
+    this.source = normalizeCallSource(options?.source);
+    this.displayName = options?.displayName?.trim() || undefined;
     this.pendingInitialVideo = Boolean(options?.withVideo);
+    this.hasConnectedOnce = false;
     this.reconnectAttempt = 0;
 
     if (options?.bufferMode) {
       this.bufferMode = options.bufferMode;
     }
+    const initialStats = aggregateBufferStats(this.bufferMode, []);
     this.emit({
       status: "connecting",
       error: null,
       micNotice: null,
       bufferMode: this.bufferMode,
-      bufferStats: aggregateBufferStats(this.bufferMode, []),
+      bufferStats: initialStats,
     });
+    this.onBufferStats?.(initialStats);
 
     this.installLifecycleListeners();
 
     // Initialize Web Audio inside the user gesture call stack so playback & AEC aren't blocked.
     await this.ensureAudioContext();
     await this.startMicrophone();
+    if (this.closed) return;
     this.startPlayoutLoop();
     void this.acquireWakeLock();
 
     this.openSocket();
   }
 
-  /** Manually trigger a reconnect if auto-reconnect exhausted its retry budget. */
+  /** Manually trigger a reconnect if auto-reconnect exhausted its retry budget or failed fast. */
   reconnect() {
     if (this.closed || !this.roomKey) return;
     if (this.reconnectTimer !== null) {
@@ -280,6 +373,47 @@ export class CallClient {
     this.reconnectAttempt = 0;
     this.emit({ status: "connecting", error: null });
     this.openSocket();
+  }
+
+  clearError() {
+    if (this.snapshot.error !== null) {
+      this.emit({ error: null });
+    }
+  }
+
+  rename(name: string) {
+    const clean = name.trim().slice(0, 64);
+    if (!clean) return;
+    this.displayName = clean;
+    this.sendControl({ type: "rename", name: clean });
+    if (this.snapshot.self) {
+      this.emit({ self: { ...this.snapshot.self, name: clean } });
+    }
+  }
+
+  setVisualConsumersActive(active: boolean) {
+    this.visualConsumersActive = active;
+    if (!active) {
+      for (const slot of this.decodeSlots.values()) {
+        slot.clear();
+      }
+      this.decodeSlots.clear();
+      for (const queue of this.visualQueues.values()) {
+        queue.clear();
+      }
+      this.visualQueues.clear();
+    }
+  }
+
+  /** Immediately decode and paint the retained latest frame for a stream when a canvas mounts. */
+  replayVisual(kind: typeof MEDIA_KIND_VIDEO | typeof MEDIA_KIND_SCREEN, senderSlot: number) {
+    if (this.closed || !this.visualConsumersActive) return;
+    const key = `${kind}:${senderSlot}`;
+    const cached = this.lastRawVisual.get(key);
+    if (!cached) return;
+    const copy = new Uint8Array(new ArrayBuffer(cached.payload.byteLength));
+    copy.set(cached.payload);
+    this.submitRawVisual(key, kind, senderSlot, { flags: cached.flags, payload: copy }, 0);
   }
 
   private openSocket() {
@@ -294,7 +428,18 @@ export class CallClient {
       }
     }
 
-    const url = callWsUrl(this.roomKey, this.displayName);
+    let url: string;
+    try {
+      url = callWsUrl(this.roomKey, this.displayName, this.source);
+    } catch (err) {
+      this.emit({
+        status: "error",
+        participants: [],
+        error: err instanceof Error ? err.message : "Invalid call target.",
+      });
+      return;
+    }
+
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
@@ -302,8 +447,10 @@ export class CallClient {
     ws.addEventListener("open", () => {
       if (this.closed || this.ws !== ws) return;
       this.reconnectAttempt = 0;
+      const now = performance.now();
+      this.lastServerActivityAt = now;
+      this.lastPingSentAt = now;
       this.pushState();
-      this.flushOutboundAudioQueue();
       if (this.snapshot.screen) {
         this.screenDetector.forceRefresh();
       }
@@ -315,6 +462,7 @@ export class CallClient {
 
     ws.addEventListener("message", (event) => {
       if (this.closed || this.ws !== ws) return;
+      this.lastServerActivityAt = performance.now();
       if (typeof event.data === "string") {
         this.handleControlMessage(event.data);
       } else if (event.data instanceof ArrayBuffer) {
@@ -324,15 +472,42 @@ export class CallClient {
 
     ws.addEventListener("error", () => {
       if (this.closed || this.ws !== ws) return;
-      // Let `close` handle reconnect scheduling; avoid flipping straight to fatal error.
+      // Let `close` inspect the close code and decide between fail-fast and reconnect.
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (event) => {
       if (this.closed || this.ws !== ws) return;
       this.ws = null;
+      this.outboundAudioQueue = [];
+      this.pcmPending = [];
       this.cleanupAllRemotePeers();
-      this.scheduleReconnect();
+      this.handleSocketClose(event);
     });
+  }
+
+  private handleSocketClose(event: CloseEvent) {
+    if (this.closed) return;
+
+    // Fatal application/protocol close codes (4000-4999 except our own 4008 heartbeat timeout,
+    // plus 1003/1008) fail fast instead of burning 68s in a reconnect loop.
+    const isFatalCode =
+      event.code === 1003 ||
+      event.code === 1008 ||
+      (event.code >= 4000 && event.code <= 4999 && event.code !== HEARTBEAT_TIMEOUT_CLOSE_CODE);
+
+    if (isFatalCode) {
+      const stats = this.computeBufferStats();
+      this.emit({
+        status: "error",
+        participants: [],
+        error: event.reason || "Call closed by server.",
+        bufferStats: stats,
+      });
+      this.onBufferStats?.(stats);
+      return;
+    }
+
+    this.scheduleReconnect();
   }
 
   private scheduleReconnect() {
@@ -341,13 +516,26 @@ export class CallClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+
+    const maxAttempts = this.hasConnectedOnce
+      ? MAX_RECONNECT_ATTEMPTS
+      : MAX_INITIAL_RECONNECT_ATTEMPTS;
+
+    if (this.reconnectAttempt >= maxAttempts) {
+      const stats = this.computeBufferStats();
+      const errorMsg =
+        !this.hasConnectedOnce && this.source
+          ? `Could not connect to call on ${this.source} — ensure the node is reachable and supports relayed calls.`
+          : !this.hasConnectedOnce
+            ? "Could not connect to call server — click Reconnect to try again."
+            : "Call disconnected — click Reconnect to rejoin.";
       this.emit({
         status: "error",
         participants: [],
-        error: "Call disconnected — click Reconnect to rejoin.",
-        bufferStats: this.computeBufferStats(),
+        error: errorMsg,
+        bufferStats: stats,
       });
+      this.onBufferStats?.(stats);
       return;
     }
 
@@ -356,12 +544,14 @@ export class CallClient {
     const jitter = Math.round(Math.random() * 400);
     const delayMs = baseDelay + jitter;
 
+    const stats = this.computeBufferStats();
     this.emit({
       status: "reconnecting",
       participants: [],
       error: null,
-      bufferStats: this.computeBufferStats(),
+      bufferStats: stats,
     });
+    this.onBufferStats?.(stats);
 
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
@@ -388,7 +578,10 @@ export class CallClient {
         if (document.visibilityState === "visible") {
           void this.acquireWakeLock();
           if (this.audioCtx?.state === "suspended") {
-            void this.audioCtx.resume().catch(() => {});
+            void this.audioCtx
+              .resume()
+              .catch(() => {})
+              .finally(() => this.syncAudioLocked());
           }
           if (this.audioOutputEl?.paused && this.audioOutputEl.srcObject) {
             void this.audioOutputEl.play().catch(() => {});
@@ -402,7 +595,10 @@ export class CallClient {
       this.onDeviceChangeBound = () => {
         if (this.closed || this.micRecovering) return;
         const activeMicTrack = this.micStream?.getAudioTracks()[0];
-        if (activeMicTrack && activeMicTrack.readyState === "ended") {
+        if (
+          (activeMicTrack && activeMicTrack.readyState === "ended") ||
+          (!this.micStream && !this.snapshot.muted)
+        ) {
           void this.recoverMicrophone();
         }
       };
@@ -445,6 +641,29 @@ export class CallClient {
     }
   }
 
+  private syncAudioLocked() {
+    if (this.closed) return;
+    const locked = Boolean(this.audioCtx && this.audioCtx.state === "suspended");
+    if (locked !== this.snapshot.audioLocked) {
+      this.emit({ audioLocked: locked });
+    }
+  }
+
+  /** Resume a suspended AudioContext/output element from a user tap (Safari/mobile). */
+  async unlockAudio() {
+    if (this.closed) return;
+    if (!this.audioCtx) {
+      await this.ensureAudioContext();
+    }
+    if (this.audioCtx?.state === "suspended") {
+      await this.audioCtx.resume().catch(() => {});
+    }
+    if (this.audioOutputEl?.paused && this.audioOutputEl.srcObject) {
+      await this.audioOutputEl.play().catch(() => {});
+    }
+    this.syncAudioLocked();
+  }
+
   private async ensureAudioContext() {
     if (!this.audioCtx) {
       const AudioCtx =
@@ -473,9 +692,12 @@ export class CallClient {
       // Route playback through a MediaStreamDestination -> <audio> element so Chromium/Safari
       // feed remote voices into the hardware Acoustic Echo Canceller (AEC) reference path.
       await this.attachEchoSafeOutput(ctx, gain);
+      if (this.closed) return;
 
       ctx.onstatechange = () => {
-        if (!this.closed && ctx.state === "suspended") {
+        if (this.closed) return;
+        this.syncAudioLocked();
+        if (ctx.state === "suspended") {
           void ctx.resume().catch(() => {});
         }
       };
@@ -484,37 +706,63 @@ export class CallClient {
     if (this.audioCtx.state === "suspended") {
       await this.audioCtx.resume().catch(() => {});
     }
+    this.syncAudioLocked();
   }
 
   private async attachEchoSafeOutput(ctx: AudioContext, gain: GainNode) {
     if (typeof ctx.createMediaStreamDestination === "function" && typeof Audio !== "undefined") {
+      let dest: MediaStreamAudioDestinationNode | null = null;
+      let audioEl: SinkAwareAudioElement | null = null;
       try {
-        const dest = ctx.createMediaStreamDestination();
+        dest = ctx.createMediaStreamDestination();
         gain.connect(dest);
-        const audioEl = new Audio();
+        audioEl = new Audio() as SinkAwareAudioElement;
         audioEl.autoplay = true;
         audioEl.setAttribute("playsinline", "");
         audioEl.srcObject = dest.stream;
+        if (this.snapshot.audioOutputDeviceId && typeof audioEl.setSinkId === "function") {
+          await audioEl.setSinkId(this.snapshot.audioOutputDeviceId).catch(() => {});
+        }
         await audioEl.play();
+        if (this.closed || this.audioCtx !== ctx) {
+          audioEl.pause();
+          audioEl.srcObject = null;
+          try {
+            gain.disconnect(dest);
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
         this.audioOutputDest = dest;
         this.audioOutputEl = audioEl;
         return;
       } catch {
-        // Autoplay or MediaStreamDestination failed — fall back to direct AudioContext destination.
+        // Autoplay or MediaStreamDestination failed — clean up element and fall back to ctx.destination.
+        if (audioEl) {
+          audioEl.pause();
+          audioEl.srcObject = null;
+        }
         try {
-          gain.disconnect();
+          if (dest) gain.disconnect(dest);
+          else gain.disconnect();
         } catch {
           /* ignore */
         }
       }
     }
+    if (this.closed || this.audioCtx !== ctx) return;
     gain.connect(ctx.destination);
+    const sinkCtx = ctx as SinkAwareAudioContext;
+    if (this.snapshot.audioOutputDeviceId && typeof sinkCtx.setSinkId === "function") {
+      await sinkCtx.setSinkId(this.snapshot.audioOutputDeviceId).catch(() => {});
+    }
   }
 
   private async ensureCaptureGraph(): Promise<GainNode | null> {
     await this.ensureAudioContext();
     const ctx = this.audioCtx;
-    if (!ctx) return null;
+    if (!ctx || this.closed) return null;
     if (this.captureBus) return this.captureBus;
 
     const bus = ctx.createGain();
@@ -569,23 +817,25 @@ export class CallClient {
     return bus;
   }
 
-  private async startMicrophone() {
+  private async startMicrophone(deviceId?: string) {
     if (!navigator.mediaDevices?.getUserMedia) {
       this.emit({
         muted: true,
         micNotice: "Microphone unavailable in this browser — joined in listen-only mode.",
       });
+      this.pushState();
       return;
     }
+    const targetDeviceId = deviceId ?? this.snapshot.audioInputDeviceId;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-      });
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+        ...(targetDeviceId ? { deviceId: { exact: targetDeviceId } } : {}),
+      };
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       if (this.closed) {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -593,6 +843,7 @@ export class CallClient {
       this.detachMicrophone();
       this.micStream = stream;
       const track = stream.getAudioTracks()[0];
+      const activeDeviceId = track?.getSettings?.().deviceId ?? targetDeviceId ?? "";
       if (track) {
         track.enabled = !this.snapshot.muted;
         track.addEventListener("ended", () => {
@@ -614,12 +865,16 @@ export class CallClient {
 
       this.micSource = source;
       this.micGain = gain;
-      this.emit({ micNotice: null });
+      this.emit({
+        micNotice: null,
+        audioInputDeviceId: activeDeviceId,
+      });
     } catch {
       this.emit({
         muted: true,
         micNotice: "Microphone access denied — joined muted (you can still listen & share screen).",
       });
+      this.pushState();
     }
   }
 
@@ -645,9 +900,48 @@ export class CallClient {
     this.micRecovering = true;
     try {
       this.emit({ micNotice: "Audio device changed — reconnecting microphone…" });
-      await this.startMicrophone();
+      // Fall back to default device if a previously pinned device was unplugged.
+      await this.startMicrophone("");
     } finally {
       this.micRecovering = false;
+    }
+  }
+
+  async setAudioInputDevice(deviceId: string) {
+    if (this.closed) return;
+    this.emit({ audioInputDeviceId: deviceId });
+    if (this.micStream || !this.snapshot.muted) {
+      await this.startMicrophone(deviceId);
+    }
+  }
+
+  async setVideoInputDevice(deviceId: string) {
+    if (this.closed) return;
+    this.emit({ videoInputDeviceId: deviceId });
+    if (this.snapshot.video) {
+      await this.setVideo(true);
+    }
+  }
+
+  async setAudioOutputDevice(deviceId: string) {
+    if (this.closed) return;
+    this.emit({ audioOutputDeviceId: deviceId });
+    const audioEl = this.audioOutputEl as SinkAwareAudioElement | null;
+    if (audioEl && typeof audioEl.setSinkId === "function") {
+      try {
+        await audioEl.setSinkId(deviceId);
+      } catch {
+        this.emit({ error: "Could not switch speaker output device." });
+      }
+      return;
+    }
+    const sinkCtx = this.audioCtx as SinkAwareAudioContext | null;
+    if (sinkCtx && typeof sinkCtx.setSinkId === "function") {
+      try {
+        await sinkCtx.setSinkId(deviceId);
+      } catch {
+        this.emit({ error: "Could not switch speaker output device." });
+      }
     }
   }
 
@@ -687,6 +981,20 @@ export class CallClient {
     this.screenAudioGain = null;
   }
 
+  private sendOrQueueAudioChunk(chunk: Int16Array) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const payload = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    const frame = packOutboundMediaFrame(MEDIA_KIND_AUDIO, AUDIO_RATE_16K_FLAG, payload);
+    if (this.outboundAudioQueue.length === 0 && this.ws.bufferedAmount < AUDIO_MAX_BUFFERED) {
+      this.ws.send(frame);
+    } else {
+      if (this.outboundAudioQueue.length >= AUDIO_OUTBOUND_QUEUE_MAX) {
+        this.outboundAudioQueue.shift();
+      }
+      this.outboundAudioQueue.push(frame);
+    }
+  }
+
   private handleCaptureSamples(samples: Float32Array, sampleRate: number) {
     const hasScreenAudio = this.screenAudioSource !== null;
     if (this.closed || (this.snapshot.muted && !hasScreenAudio)) {
@@ -714,11 +1022,9 @@ export class CallClient {
       return;
     }
 
-    if (
-      !this.ws ||
-      this.ws.readyState === WebSocket.CLOSING ||
-      this.ws.readyState === WebSocket.CLOSED
-    ) {
+    // Never queue outbound audio while socket is still CONNECTING or closed.
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.pcmPending = [];
       return;
     }
 
@@ -726,30 +1032,26 @@ export class CallClient {
       this.pcmPending.push(pcm[i]);
     }
 
-    while (this.pcmPending.length >= PCM_CHUNK_SAMPLES) {
-      const chunk = new Int16Array(this.pcmPending.splice(0, PCM_CHUNK_SAMPLES));
-      if (decision.fadeOut) {
-        applyInt16FadeOut(chunk);
+    if (decision.fadeOut) {
+      while (this.pcmPending.length > PCM_CHUNK_SAMPLES) {
+        const chunk = new Int16Array(this.pcmPending.splice(0, PCM_CHUNK_SAMPLES));
+        this.sendOrQueueAudioChunk(chunk);
       }
-      const payload = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      const frame = packOutboundMediaFrame(MEDIA_KIND_AUDIO, AUDIO_RATE_16K_FLAG, payload);
-      if (
-        this.ws.readyState === WebSocket.OPEN &&
-        this.outboundAudioQueue.length === 0 &&
-        this.ws.bufferedAmount < AUDIO_MAX_BUFFERED
-      ) {
-        this.ws.send(frame);
-      } else {
-        if (this.outboundAudioQueue.length >= AUDIO_OUTBOUND_QUEUE_MAX) {
-          this.outboundAudioQueue.shift();
-        }
-        this.outboundAudioQueue.push(frame);
+      // Fade the remaining samples smoothly to zero and zero-pad to a full PCM frame so the
+      // DTX fade-out packet is always transmitted instead of being silently discarded.
+      const tail = new Int16Array(this.pcmPending.splice(0));
+      applyInt16FadeOut(tail);
+      const padded = new Int16Array(PCM_CHUNK_SAMPLES);
+      padded.set(tail.subarray(0, PCM_CHUNK_SAMPLES), 0);
+      this.sendOrQueueAudioChunk(padded);
+      this.pcmPending = [];
+    } else {
+      while (this.pcmPending.length >= PCM_CHUNK_SAMPLES) {
+        const chunk = new Int16Array(this.pcmPending.splice(0, PCM_CHUNK_SAMPLES));
+        this.sendOrQueueAudioChunk(chunk);
       }
     }
 
-    if (decision.fadeOut) {
-      this.pcmPending = [];
-    }
     this.flushOutboundAudioQueue();
   }
 
@@ -770,8 +1072,32 @@ export class CallClient {
     } catch {
       return;
     }
+    if (typeof msg.error === "string" && (!msg.type || msg.type === "error")) {
+      // Server returned a fatal JSON error (e.g. room full / invalid room / unauthorized).
+      const errorText = msg.error;
+      const ws = this.ws;
+      this.ws = null;
+      if (ws) {
+        try {
+          ws.close(1000, "fatal error");
+        } catch {
+          /* ignore */
+        }
+      }
+      this.cleanupAllRemotePeers();
+      this.emit({
+        status: "error",
+        participants: [],
+        error: errorText,
+      });
+      return;
+    }
+
     switch (msg.type) {
+      case "pong":
+        break;
       case "welcome": {
+        this.hasConnectedOnce = true;
         const self = (msg.self as CallPeerInfo | undefined) ?? null;
         const participants = Array.isArray(msg.participants)
           ? (msg.participants as CallPeerInfo[])
@@ -797,14 +1123,22 @@ export class CallClient {
       case "peer_left": {
         const slot = typeof msg.slot === "number" ? msg.slot : -1;
         this.cleanupPeerMedia(slot);
+        const stats = this.computeBufferStats();
         this.emit({
           participants: this.snapshot.participants.filter((p) => p.slot !== slot),
-          bufferStats: this.computeBufferStats(),
+          bufferStats: stats,
         });
+        this.onBufferStats?.(stats);
         break;
       }
       case "peer_state": {
         const slot = typeof msg.slot === "number" ? msg.slot : -1;
+        if (msg.video === false) {
+          this.clearPeerVisual(MEDIA_KIND_VIDEO, slot);
+        }
+        if (msg.screen === false) {
+          this.clearPeerVisual(MEDIA_KIND_SCREEN, slot);
+        }
         this.emit({
           participants: this.snapshot.participants.map((p) =>
             p.slot === slot
@@ -829,7 +1163,7 @@ export class CallClient {
     if (!frame) return;
 
     if (frame.kind === MEDIA_KIND_AUDIO) {
-      this.playRemoteAudio(frame.senderSlot, frame.payload);
+      this.playRemoteAudio(frame.senderSlot, frame.flags, frame.payload);
       return;
     }
 
@@ -862,10 +1196,29 @@ export class CallClient {
   private runPlayoutTick() {
     if (this.closed) return;
 
+    const nowMs = performance.now();
+
+    // App-level heartbeat & dead-socket detection when the WS is open.
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (
+        this.lastServerActivityAt > 0 &&
+        nowMs - this.lastServerActivityAt >= CLIENT_DEAD_SOCKET_TIMEOUT_MS
+      ) {
+        try {
+          this.ws.close(HEARTBEAT_TIMEOUT_CLOSE_CODE, "heartbeat timeout");
+        } catch {
+          /* ignore */
+        }
+      } else if (nowMs - this.lastPingSentAt >= CLIENT_HEARTBEAT_INTERVAL_MS) {
+        this.lastPingSentAt = nowMs;
+        this.sendControl({ type: "ping" });
+      }
+    }
+
     this.flushOutboundAudioQueue();
 
     const ctx = this.audioCtx;
-    if (ctx && !this.snapshot.deafened) {
+    if (ctx && ctx.state === "running" && !this.snapshot.deafened) {
       const nowSec = ctx.currentTime;
       for (const peer of this.peerPlayback.values()) {
         const actions = peer.buffer.tick(nowSec);
@@ -875,11 +1228,12 @@ export class CallClient {
       }
     }
 
-    const nowMs = performance.now();
-    for (const queue of this.visualQueues.values()) {
-      const ready = queue.popReady(nowMs);
-      if (ready) {
-        this.onVisualFrame(ready);
+    if (this.visualConsumersActive) {
+      for (const queue of this.visualQueues.values()) {
+        const ready = queue.popReady(nowMs);
+        if (ready) {
+          this.onVisualFrame(ready);
+        }
       }
     }
 
@@ -896,7 +1250,7 @@ export class CallClient {
         prev.underruns !== nextStats.underruns ||
         prev.bufferingPeers !== nextStats.bufferingPeers
       ) {
-        this.emit({ bufferStats: nextStats });
+        this.emitBufferStats(nextStats);
       }
     }
   }
@@ -938,6 +1292,18 @@ export class CallClient {
     peer.activeSources.clear();
   }
 
+  private clearPeerVisual(
+    kind: typeof MEDIA_KIND_VIDEO | typeof MEDIA_KIND_SCREEN,
+    senderSlot: number,
+  ) {
+    const key = `${kind}:${senderSlot}`;
+    this.decodeSlots.get(key)?.clear();
+    this.decodeSlots.delete(key);
+    this.visualQueues.get(key)?.clear();
+    this.visualQueues.delete(key);
+    this.lastRawVisual.delete(key);
+  }
+
   private cleanupPeerMedia(senderSlot: number) {
     const peer = this.peerPlayback.get(senderSlot);
     if (peer) {
@@ -945,16 +1311,12 @@ export class CallClient {
       peer.buffer.reset();
       this.peerPlayback.delete(senderSlot);
     }
-    for (const kind of [MEDIA_KIND_VIDEO, MEDIA_KIND_SCREEN] as const) {
-      const key = `${kind}:${senderSlot}`;
-      this.decodeSlots.get(key)?.clear();
-      this.decodeSlots.delete(key);
-      this.visualQueues.get(key)?.clear();
-      this.visualQueues.delete(key);
-    }
+    this.clearPeerVisual(MEDIA_KIND_VIDEO, senderSlot);
+    this.clearPeerVisual(MEDIA_KIND_SCREEN, senderSlot);
   }
 
   private cleanupAllRemotePeers() {
+    this.visualGen += 1;
     for (const peer of this.peerPlayback.values()) {
       this.stopPeerAudioSources(peer);
       peer.buffer.reset();
@@ -968,6 +1330,7 @@ export class CallClient {
       queue.clear();
     }
     this.visualQueues.clear();
+    this.lastRawVisual.clear();
   }
 
   private applyAudioActions(peer: PeerPlaybackState, actions: AudioPlayoutAction[]) {
@@ -1001,24 +1364,30 @@ export class CallClient {
     }
   }
 
-  private playRemoteAudio(senderSlot: number, payload: Uint8Array) {
+  private playRemoteAudio(senderSlot: number, flags: number, payload: Uint8Array) {
     if (this.snapshot.deafened || !this.audioCtx || !this.masterGain) return;
     if (this.audioCtx.state === "suspended") {
-      void this.audioCtx.resume().catch(() => {});
+      // Do not push frames into the jitter buffer while AudioContext is suspended (currentTime is
+      // frozen); surface `audioLocked` so the UI offers a tap-to-enable button.
+      this.syncAudioLocked();
+      return;
     }
+    const sampleRate = audioSampleRateFromFlag(flags);
+    if (sampleRate === null) return;
+
     const floats = int16BytesToFloat32(payload);
     if (floats.length === 0) return;
 
     const peer = this.getOrCreatePeerPlayback(senderSlot);
     const prevState = peer.buffer.telemetry(this.audioCtx.currentTime).state;
-    const actions = peer.buffer.push(floats, AUDIO_SAMPLE_RATE, this.audioCtx.currentTime);
+    const actions = peer.buffer.push(floats, sampleRate, this.audioCtx.currentTime);
     if (actions.length > 0) {
       this.applyAudioActions(peer, actions);
     }
     const nextState = peer.buffer.telemetry(this.audioCtx.currentTime).state;
     if (nextState !== prevState) {
       this.lastStatsEmitAt = performance.now();
-      this.emit({ bufferStats: this.computeBufferStats() });
+      this.emitBufferStats(this.computeBufferStats());
     }
   }
 
@@ -1028,17 +1397,48 @@ export class CallClient {
     senderSlot: number,
     payload: Uint8Array,
   ) {
+    if (!this.snapshot.participants.some((p) => p.slot === senderSlot)) {
+      return;
+    }
     const decodeKey = `${kind}:${senderSlot}`;
+    const copy = new Uint8Array(new ArrayBuffer(payload.byteLength));
+    copy.set(payload);
+    const raw: RawVisualFrame = { flags, payload: copy };
+    // Always retain the latest compressed frame so remounting/uncollapsing CallStage repaints
+    // immediately without waiting up to 4s for the next static-screen keepalive.
+    this.lastRawVisual.set(decodeKey, raw);
+
+    // Skip ImageBitmap decoding completely when no canvas consumer is mounted.
+    if (!this.visualConsumersActive) {
+      return;
+    }
+
+    this.submitRawVisual(decodeKey, kind, senderSlot, raw);
+  }
+
+  private submitRawVisual(
+    decodeKey: string,
+    kind: typeof MEDIA_KIND_VIDEO | typeof MEDIA_KIND_SCREEN,
+    senderSlot: number,
+    raw: RawVisualFrame,
+    delayOverrideMs?: number,
+  ) {
     let slot = this.decodeSlots.get(decodeKey);
     if (!slot) {
       slot = new PendingDecodeSlot<RawVisualFrame>();
       this.decodeSlots.set(decodeKey, slot);
     }
-    const copy = new Uint8Array(new ArrayBuffer(payload.byteLength));
-    copy.set(payload);
-    const immediate = slot.submit({ flags, payload: copy });
+    const immediate = slot.submit(raw);
     if (immediate) {
-      this.decodeNextVisual(decodeKey, kind, senderSlot, immediate);
+      this.decodeNextVisual(
+        decodeKey,
+        kind,
+        senderSlot,
+        immediate,
+        slot,
+        this.visualGen,
+        delayOverrideMs,
+      );
     }
   }
 
@@ -1047,11 +1447,22 @@ export class CallClient {
     kind: typeof MEDIA_KIND_VIDEO | typeof MEDIA_KIND_SCREEN,
     senderSlot: number,
     raw: RawVisualFrame,
+    slotRef: PendingDecodeSlot<RawVisualFrame>,
+    gen: number,
+    delayOverrideMs?: number,
   ) {
     const blob = new Blob([raw.payload], { type: imageMimeFromFlag(raw.flags) });
     void createImageBitmap(blob)
       .then((bitmap) => {
-        if (this.closed) {
+        // Verify the peer is still present, generation matches, slot wasn't cleared, and a
+        // consumer is still mounted; otherwise release the GPU bitmap immediately.
+        if (
+          this.closed ||
+          this.visualGen !== gen ||
+          !this.visualConsumersActive ||
+          this.decodeSlots.get(decodeKey) !== slotRef ||
+          !this.snapshot.participants.some((p) => p.slot === senderSlot)
+        ) {
           bitmap.close();
           return;
         }
@@ -1069,18 +1480,26 @@ export class CallClient {
           this.peerPlayback.get(senderSlot)?.buffer.getTargetMs() ??
           CALL_BUFFER_PRESETS[this.bufferMode].initialTargetMs;
         const visualDelayMs =
-          kind === MEDIA_KIND_SCREEN
-            ? Math.min(peerAudioTarget * 0.45, 90)
-            : Math.min(Math.max(peerAudioTarget * 0.8, 40), 260);
+          delayOverrideMs !== undefined
+            ? delayOverrideMs
+            : kind === MEDIA_KIND_SCREEN
+              ? Math.min(peerAudioTarget * 0.45, 90)
+              : Math.min(Math.max(peerAudioTarget * 0.8, 40), 260);
         queue.enqueue({ kind, senderSlot, bitmap }, performance.now(), visualDelayMs);
       })
       .catch(() => {})
       .finally(() => {
-        const slot = this.decodeSlots.get(decodeKey);
-        if (!slot || this.closed) return;
-        const pending = slot.finish();
+        if (
+          this.closed ||
+          this.visualGen !== gen ||
+          !this.visualConsumersActive ||
+          this.decodeSlots.get(decodeKey) !== slotRef
+        ) {
+          return;
+        }
+        const pending = slotRef.finish();
         if (pending) {
-          this.decodeNextVisual(decodeKey, kind, senderSlot, pending);
+          this.decodeNextVisual(decodeKey, kind, senderSlot, pending, slotRef, gen);
         }
       });
   }
@@ -1090,10 +1509,12 @@ export class CallClient {
     for (const peer of this.peerPlayback.values()) {
       peer.buffer.setMode(mode);
     }
+    const stats = this.computeBufferStats();
     this.emit({
       bufferMode: mode,
-      bufferStats: this.computeBufferStats(),
+      bufferStats: stats,
     });
+    this.onBufferStats?.(stats);
   }
 
   setMuted(muted: boolean) {
@@ -1105,6 +1526,14 @@ export class CallClient {
     }
     this.emit({ muted, speaking: muted ? false : this.snapshot.speaking });
     this.pushState();
+
+    // If initial mic acquisition failed (micStream === null), retry when the user unmutes.
+    if (!muted && !this.micStream && !this.micRecovering) {
+      void this.startMicrophone();
+    }
+    if (!muted && this.audioCtx?.state === "suspended") {
+      void this.unlockAudio();
+    }
   }
 
   setDeafened(deafened: boolean) {
@@ -1116,11 +1545,16 @@ export class CallClient {
         this.stopPeerAudioSources(peer);
         peer.buffer.reset();
       }
+    } else if (this.audioCtx?.state === "suspended") {
+      void this.unlockAudio();
     }
-    this.emit({ deafened, bufferStats: this.computeBufferStats() });
+    const stats = this.computeBufferStats();
+    this.emit({ deafened, bufferStats: stats });
+    this.onBufferStats?.(stats);
   }
 
   async setVideo(enabled: boolean) {
+    const gen = ++this.videoToggleGen;
     if (!enabled) {
       this.stopVideo();
       this.emit({ video: false, localVideoStream: null });
@@ -1132,14 +1566,16 @@ export class CallClient {
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 640 },
-          height: { ideal: 360 },
-          frameRate: { ideal: 15 },
-        },
-      });
-      if (this.closed) {
+      const videoConstraints: MediaTrackConstraints = {
+        width: { ideal: 640 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 15 },
+        ...(this.snapshot.videoInputDeviceId
+          ? { deviceId: { exact: this.snapshot.videoInputDeviceId } }
+          : {}),
+      };
+      const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints });
+      if (this.closed || this.videoToggleGen !== gen) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -1147,6 +1583,7 @@ export class CallClient {
       this.videoStream = stream;
       this.videoController.reset();
       const track = stream.getVideoTracks()[0];
+      const activeDeviceId = track?.getSettings?.().deviceId ?? this.snapshot.videoInputDeviceId;
       if (track) {
         if ("contentHint" in track) {
           track.contentHint = "motion";
@@ -1163,17 +1600,31 @@ export class CallClient {
       video.playsInline = true;
       video.srcObject = stream;
       await video.play().catch(() => {});
+      if (this.closed || this.videoToggleGen !== gen) {
+        video.srcObject = null;
+        stream.getTracks().forEach((t) => t.stop());
+        if (this.videoStream === stream) {
+          this.videoStream = null;
+        }
+        return;
+      }
       this.videoEl = video;
       this.videoCanvas = document.createElement("canvas");
 
-      this.emit({ video: true, localVideoStream: stream, error: null });
+      this.emit({
+        video: true,
+        localVideoStream: stream,
+        videoInputDeviceId: activeDeviceId,
+        error: null,
+      });
       this.pushState();
 
       this.videoTimerId = this.ensureTicker().start(VIDEO_TICK_MS, () => {
         void this.captureAndSendVisual("video");
       });
-    } catch {
-      this.emit({ error: "Could not access camera." });
+    } catch (err) {
+      if (this.closed || this.videoToggleGen !== gen) return;
+      this.emit({ error: describeCameraError(err) });
     }
   }
 
@@ -1194,6 +1645,7 @@ export class CallClient {
   }
 
   async setScreen(enabled: boolean) {
+    const gen = ++this.screenToggleGen;
     if (!enabled) {
       this.stopScreen();
       this.emit({ screen: false, localScreenStream: null });
@@ -1221,19 +1673,23 @@ export class CallClient {
         };
         stream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
       } catch (err) {
-        // User cancellation should stay silent; only fall back without audio on constraint/type errors.
+        // Do not retry without audio on permission/abort errors; let the outer catch report
+        // OS permission issues (e.g. macOS Screen Recording) while staying silent on cancel.
         if (
           err instanceof DOMException &&
-          (err.name === "NotAllowedError" || err.name === "AbortError")
+          (err.name === "NotAllowedError" ||
+            err.name === "AbortError" ||
+            err.name === "NotReadableError" ||
+            err.name === "SecurityError")
         ) {
-          return;
+          throw err;
         }
         stream = await navigator.mediaDevices.getDisplayMedia({
           video: baseVideo,
           audio: false,
         });
       }
-      if (this.closed) {
+      if (this.closed || this.screenToggleGen !== gen) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -1254,6 +1710,10 @@ export class CallClient {
 
       if (stream.getAudioTracks().length > 0) {
         await this.attachScreenAudio(stream);
+        if (this.closed || this.screenToggleGen !== gen) {
+          this.stopScreen();
+          return;
+        }
       }
 
       const video = document.createElement("video");
@@ -1261,6 +1721,11 @@ export class CallClient {
       video.playsInline = true;
       video.srcObject = stream;
       await video.play().catch(() => {});
+      if (this.closed || this.screenToggleGen !== gen) {
+        video.srcObject = null;
+        this.stopScreen();
+        return;
+      }
       this.screenEl = video;
       this.screenCanvas = document.createElement("canvas");
       this.screenDiffCanvas = document.createElement("canvas");
@@ -1274,8 +1739,12 @@ export class CallClient {
       this.screenTimerId = this.ensureTicker().start(Math.round(1000 / SCREEN_FPS), () => {
         void this.captureAndSendVisual("screen");
       });
-    } catch {
-      // User cancelled picker or browser refused — leave screen off silently.
+    } catch (err) {
+      if (this.closed || this.screenToggleGen !== gen) return;
+      const message = describeScreenError(err);
+      if (message) {
+        this.emit({ error: message });
+      }
     }
   }
 
@@ -1363,6 +1832,7 @@ export class CallClient {
       );
       if (!blob || this.closed || this.ws?.readyState !== WebSocket.OPEN) return;
       const payload = new Uint8Array(await blob.arrayBuffer());
+      if (payload.byteLength === 0) return;
       const frame = packOutboundMediaFrame(
         isScreen ? MEDIA_KIND_SCREEN : MEDIA_KIND_VIDEO,
         useWebp ? IMAGE_FORMAT_WEBP : IMAGE_FORMAT_JPEG,
@@ -1377,6 +1847,8 @@ export class CallClient {
 
   disconnect() {
     this.closed = true;
+    this.videoToggleGen += 1;
+    this.screenToggleGen += 1;
     this.removeLifecycleListeners();
     this.releaseWakeLock();
 

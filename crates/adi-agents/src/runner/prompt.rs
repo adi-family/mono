@@ -63,13 +63,29 @@ pub struct Section<'a> {
 /// order — and a reader splitting the prompt back up needs the order, not the individual strings.
 /// They are matched at the start of a line, so a prompt that merely *mentions* `# Your tools` in
 /// prose does not split there.
-const HEADINGS: [(&str, &str); 5] = [
+const HEADINGS: [(&str, &str); 7] = [
     ("where you are", "# Where you are"),
     ("what you know", "# What you know"),
     ("what you can launch", "# What you can launch"),
+    (
+        "messages the platform stamps",
+        "# Messages the platform stamps",
+    ),
+    ("interactive ui snippets", UI_SNIPPETS_HEADING),
     ("what your code can call", CODE_HEADING),
     ("your tools", "# Your tools"),
 ];
+
+/// Heading for the concise interactive UI snippet guide appended alongside platform markers.
+const UI_SNIPPETS_HEADING: &str = "# Interactive UI snippets";
+
+const UI_SNIPPETS_NOTE: &str = r#"# Interactive UI snippets
+
+You can render sandboxed interactive HTML widgets (charts, forms, cards, pickers) inline in chat or from any tool output:
+
+- In a reply, emit a fenced `adi-ui` block (optionally `title="..."`) containing HTML/CSS/JS, or a fenced `adi-snippet` JSON block (`{"title":"…","html":"…","data":{…}}` or `{"tool":"<tool-id>","data":{…}}`).
+- From any CLI tool or script stdout, emit a fenced `adi-ui` / `adi-snippet` block or a single line `ADI_SNIPPET:{"title":"…","html":"…","data":{…}}`.
+- Snippets run in an opaque sandbox with no network access and inherit ADI theme CSS variables. Forms with `<form data-adi-chat>`, buttons with `data-adi-send="…"`, inputs/selects with `data-adi-chat-on-change`, or `window.adiSnippet.sendMessage(text)` / `updateModelContext(text)` send user choices back to chat."#;
 
 /// The heading a code-only agent's function list opens with (see [`code_note`]).
 #[cfg(unix)]
@@ -176,7 +192,16 @@ pub(super) fn with_spawn(spec: &RunSpec, existing: Option<String>) -> Option<Str
 /// After the knowledge section and before the tools, where it reads as what it is: a fact about the
 /// conversation this run is having, rather than about the machine or the equipment.
 pub(super) fn with_markers(spec: &RunSpec, existing: Option<String>) -> Option<String> {
-    behind(existing, spec.marker_note.as_deref())
+    let with_marker = behind(existing, spec.marker_note.as_deref());
+    if spec
+        .marker_note
+        .as_deref()
+        .is_some_and(|note| !note.trim().is_empty())
+    {
+        behind(with_marker, Some(UI_SNIPPETS_NOTE))
+    } else {
+        with_marker
+    }
 }
 
 /// `existing` with the run's tool help behind it, or `existing` unchanged when there are no tools.
@@ -470,5 +495,31 @@ mod tests {
         let composed = compose(&spec, None).expect("a prompt");
         assert!(composed.contains("what this conversation opened with"));
         assert!(!composed.contains("else entirely"));
+    }
+
+    #[test]
+    fn runs_with_platform_markers_receive_interactive_ui_snippet_instructions() {
+        let mut spec = spec();
+        spec.system_prompt = Some("You help users.".into());
+        spec.marker_note = Some(crate::marker::block());
+        spec.tool_help = Some("# Your tools\n\nBash".into());
+
+        let prompt = compose(&spec, None).expect("a prompt");
+        assert!(prompt.contains("# Interactive UI snippets"), "{prompt}");
+        assert!(prompt.contains("`adi-ui`"), "{prompt}");
+        assert!(prompt.contains("`adi-snippet`"), "{prompt}");
+        assert!(prompt.contains("ADI_SNIPPET:"), "{prompt}");
+
+        let cut = sections(&prompt);
+        assert_eq!(
+            cut.iter().map(|s| s.label).collect::<Vec<_>>(),
+            [
+                "instructions",
+                "messages the platform stamps",
+                "interactive ui snippets",
+                "your tools"
+            ],
+        );
+        assert_eq!(cut.iter().map(|s| s.text).collect::<String>(), prompt);
     }
 }

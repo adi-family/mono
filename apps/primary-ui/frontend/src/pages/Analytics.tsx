@@ -195,6 +195,7 @@ export function Analytics() {
 
       {activeTab === "timeline" ? (
         <WeekTimelineView
+          key={source ?? "local"}
           source={source}
           machine={machine}
           agentsState={agentsQuery.data}
@@ -202,6 +203,7 @@ export function Analytics() {
           projects={projectsQuery.data}
           runsLoading={runsQuery.isPending}
           runsError={runsQuery.error}
+          agentsError={agentsQuery.error}
           nowMs={nowMs}
           onRetryRuns={() => {
             void agentsQuery.refetch();
@@ -255,6 +257,7 @@ export function Analytics() {
             buckets={summary.activityBuckets}
             periodLabel={periodLabel}
             division={activityDivision}
+            truncated={summary.activityBucketsTruncated}
             onDivisionChange={setActivityDivision}
           />
 

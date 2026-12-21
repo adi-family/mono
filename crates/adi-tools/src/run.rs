@@ -121,6 +121,7 @@ mod tests {
                 runtime: runtime.to_string(),
                 ..Manifest::default()
             },
+            has_ui: false,
         }
     }
 

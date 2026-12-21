@@ -354,16 +354,25 @@ export function formatFileSize(bytes: number): string {
 export function filesHref(
   path?: string | null,
   line?: number | null,
-  options?: { mode?: FileViewMode | null; compare?: string | null; ref?: string | null },
+  options?: {
+    mode?: FileViewMode | null;
+    compare?: string | null;
+    ref?: string | null;
+    source?: string | null;
+  },
 ): string {
   const clean = path ? normalizeFilePath(path) : "";
-  if (!clean) return "/files";
+  const cleanSource = options?.source?.trim() || "";
+  if (!clean) {
+    return cleanSource ? `/files?node=${encodeURIComponent(cleanSource)}` : "/files";
+  }
   const params = new URLSearchParams({ path: clean });
   const cleanCompare = options?.compare ? normalizeFilePath(options.compare) : "";
   if (cleanCompare) params.set("compare", cleanCompare);
   const cleanRef = options?.ref?.trim();
   if (cleanRef) params.set("ref", cleanRef);
   if (options?.mode) params.set("mode", options.mode);
+  if (cleanSource) params.set("node", cleanSource);
   const hash = line && Number.isInteger(line) && line > 0 ? `#L${line}` : "";
   return `/files?${params}${hash}`;
 }
@@ -500,9 +509,14 @@ function parseFileViewMode(raw: string | null): FileViewMode | undefined {
     : undefined;
 }
 
-function extractFilesRoutePath(
-  url: URL,
-): { path: string; line?: number; mode?: FileViewMode; compare?: string; ref?: string } | null {
+function extractFilesRoutePath(url: URL): {
+  path: string;
+  source?: string;
+  line?: number;
+  mode?: FileViewMode;
+  compare?: string;
+  ref?: string;
+} | null {
   const pathname = url.pathname.replace(/\/+$/, "");
   const hashLine = parseLineHash(url.hash) ?? undefined;
   const mode = parseFileViewMode(url.searchParams.get("mode"));
@@ -510,7 +524,10 @@ function extractFilesRoutePath(
   const compare = rawCompare ? (normalizeFilePath(rawCompare) ?? undefined) : undefined;
   const rawRef = url.searchParams.get("ref")?.trim();
   const ref = rawRef || undefined;
+  const rawNode = url.searchParams.get("node")?.trim();
+  const source = rawNode || undefined;
   const extras = {
+    ...(source ? { source } : {}),
     ...(mode ? { mode } : {}),
     ...(compare ? { compare } : {}),
     ...(ref ? { ref } : {}),
@@ -565,7 +582,7 @@ export function parseStoreFileHref(href: string): ParsedStoreFileLink | null {
       const remoteMatch = host.match(REMOTE_APP_HOST);
       if (remoteMatch) {
         const extracted = extractFilesRoutePath(url);
-        return extracted ? { ...extracted, source: remoteMatch[1] } : null;
+        return extracted ? { ...extracted, source: extracted.source ?? remoteMatch[1] } : null;
       }
       return null;
     }

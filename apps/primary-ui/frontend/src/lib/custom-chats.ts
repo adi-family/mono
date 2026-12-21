@@ -1,9 +1,10 @@
 import { findAdiRefMatches } from "./adi-refs";
-import { readSaved, writeSaved, type Saved } from "./saved-results";
+import { browserStorage, readSaved, writeSaved, type Saved } from "./saved-results";
 import { sourceKey } from "./app-chat-sources";
 import {
   array,
   fromSaved,
+  isObject,
   number,
   object,
   request,
@@ -36,11 +37,27 @@ export interface CustomChatMessage {
   run_id?: string;
 }
 
+export interface CustomChatAgentLink {
+  agent: string;
+  source?: string;
+  run_id: string;
+  synced_turn_seq: number;
+  last_prompted_msg_idx: number;
+}
+
+export interface CustomChatPendingQuestion {
+  agent: string;
+  source?: string;
+  run_id: string;
+  headline: string;
+}
+
 export interface CustomChatRoom {
   id: string;
   title: string;
   participants: CustomChatParticipant[];
   messages: CustomChatMessage[];
+  agent_links?: CustomChatAgentLink[];
   hidden?: boolean;
   created_at: number;
   updated_at: number;
@@ -61,6 +78,10 @@ export interface CustomChatSummary {
 export interface CustomChatRoomView {
   room: CustomChatRoom;
   running_agents: string[];
+  dispatch_errors?: string[];
+  sync_errors?: string[];
+  pending_questions?: CustomChatPendingQuestion[];
+  viewer_id?: string;
 }
 
 function savedListKey(source?: string): string {
@@ -102,38 +123,69 @@ export function agentRunningKey(id: string, source?: string): string {
 }
 
 /**
- * Preferred `@mention` handle for a participant in a room. Uses `<source>:<id>` when a remote
- * agent's id collides with another agent in the same room (e.g. local `adi-agent` +
- * `hetzner-nosh:adi-agent`); otherwise keeps the short `<id>`.
+ * Preferred `@mention` handle for a participant in a room. Uses `<source>:<id>` for remote agents
+ * and `local:<id>` for local agents when an agent's id collides with another agent in the same
+ * room (e.g. local `adi-agent` + `hetzner-nosh:adi-agent`); otherwise keeps the short `<id>`.
  */
 export function participantMentionHandle(
   participant: CustomChatParticipant,
   participants: readonly CustomChatParticipant[],
 ): string {
-  if (participant.kind === "agent" && participant.source) {
+  if (participant.kind === "agent") {
     const idLower = participant.id.toLowerCase();
     const sameIdCount = participants.filter(
       (p) => p.kind === "agent" && p.id.toLowerCase() === idLower,
     ).length;
-    if (sameIdCount > 1) return `${participant.source}:${participant.id}`;
+    if (sameIdCount > 1) {
+      return participant.source
+        ? `${participant.source}:${participant.id}`
+        : `local:${participant.id}`;
+    }
   }
   return participant.id;
 }
 
-/** Detect a trailing `@...` mention in a custom chat composer (supports `@node:agent`, ignores `[[adi:...]]`). */
+/**
+ * Determine whether a custom chat message was authored by the current viewer (supports both local
+ * hub viewers and remote paired peers viewing a hub).
+ */
+export function isOwnCustomChatMessage(
+  msg: Pick<CustomChatMessage, "sender_kind" | "sender_id">,
+  context: {
+    viewerId?: string | null;
+    source?: string;
+    askingUser?: string | null;
+  },
+): boolean {
+  if (msg.sender_kind !== "user") return false;
+  const senderId = msg.sender_id.trim().toLowerCase();
+  if (!senderId) return false;
+  const viewerId = context.viewerId?.trim().toLowerCase();
+  if (viewerId) return senderId === viewerId;
+  if (!context.source && !context.askingUser) return senderId === "local";
+  return false;
+}
+
+/**
+ * Detect an active `@...` mention at `caretOffset` (default end of text) in a custom chat
+ * composer (supports `@local:agent` and `@node:agent`, ignores `[[adi:...]]`).
+ */
 export function detectCustomChatAtMention(
   text: string,
+  caretOffset = text.length,
 ): { start: number; end: number; query: string } | null {
   if (!text) return null;
-  const refs = findAdiRefMatches(text);
+  const limit = Math.max(0, Math.min(caretOffset, text.length));
+  const beforeCaret = text.slice(0, limit);
+  const refs = findAdiRefMatches(beforeCaret);
   const lastRefEnd = refs.length > 0 ? refs[refs.length - 1].end : 0;
-  const tail = text.slice(lastRefEnd);
+  const tail = beforeCaret.slice(lastRefEnd);
   const match = tail.match(/(?:^|\s)@([a-zA-Z0-9._:-]*)$/);
   if (!match || match.index === undefined) return null;
   const atOffset = match[0].startsWith("@") ? 0 : 1;
   return {
     start: lastRefEnd + match.index + atOffset,
-    end: text.length,
+    end: limit,
     query: match[1] ?? "",
   };
 }
@@ -206,13 +258,46 @@ function summaryOf(value: unknown): CustomChatSummary {
   };
 }
 
+function agentLinkOf(value: unknown): CustomChatAgentLink | null {
+  if (!isObject(value)) return null;
+  const agent = optionalText(value.agent);
+  const runId = optionalText(value.run_id);
+  if (!agent || !runId) return null;
+  const source = optionalText(value.source);
+  return {
+    agent,
+    ...(source ? { source } : {}),
+    run_id: runId,
+    synced_turn_seq: number(value.synced_turn_seq),
+    last_prompted_msg_idx: number(value.last_prompted_msg_idx),
+  };
+}
+
+function pendingQuestionOf(value: unknown): CustomChatPendingQuestion | null {
+  if (!isObject(value)) return null;
+  const agent = optionalText(value.agent);
+  const runId = optionalText(value.run_id);
+  if (!agent || !runId) return null;
+  const source = optionalText(value.source);
+  return {
+    agent,
+    ...(source ? { source } : {}),
+    run_id: runId,
+    headline: text(value.headline),
+  };
+}
+
 function roomOf(value: unknown): CustomChatRoom {
   const item = object(value);
+  const links = Array.isArray(item.agent_links)
+    ? item.agent_links.map(agentLinkOf).filter((link): link is CustomChatAgentLink => link !== null)
+    : undefined;
   return {
     id: requiredText(item.id),
     title: optionalText(item.title) ?? "Custom chat",
     participants: array(item.participants).map(participantOf),
     messages: array(item.messages).map(messageOf),
+    ...(links && links.length > 0 ? { agent_links: links } : {}),
     ...(item.hidden === true ? { hidden: true } : {}),
     created_at: number(item.created_at),
     updated_at: number(item.updated_at),
@@ -224,9 +309,23 @@ function listFromWire(data: JsonObject): CustomChatSummary[] {
 }
 
 function roomViewFromWire(data: JsonObject): CustomChatRoomView {
+  const dispatchErrors = Array.isArray(data.dispatch_errors)
+    ? stringListOf(data.dispatch_errors)
+    : [];
+  const syncErrors = Array.isArray(data.sync_errors) ? stringListOf(data.sync_errors) : [];
+  const pendingQuestions = Array.isArray(data.pending_questions)
+    ? data.pending_questions
+        .map(pendingQuestionOf)
+        .filter((q): q is CustomChatPendingQuestion => q !== null)
+    : [];
+  const viewerId = optionalText(data.viewer_id);
   return {
     room: roomOf(data.room),
     running_agents: stringListOf(data.running_agents),
+    ...(dispatchErrors.length > 0 ? { dispatch_errors: dispatchErrors } : {}),
+    ...(syncErrors.length > 0 ? { sync_errors: syncErrors } : {}),
+    ...(pendingQuestions.length > 0 ? { pending_questions: pendingQuestions } : {}),
+    ...(viewerId ? { viewer_id: viewerId } : {}),
   };
 }
 
@@ -269,6 +368,18 @@ export function savedCustomChat(
   storage?: Storage,
 ): Saved<CustomChatRoomView> | undefined {
   return readSaved(savedRoomKey(id, source), fromSaved(roomViewFromWire), storage);
+}
+
+export function removeSavedCustomChat(
+  id: string,
+  source?: string,
+  storage = browserStorage(),
+): void {
+  try {
+    storage?.removeItem(savedRoomKey(id, source));
+  } catch {
+    /* Ignore storage errors in private mode. */
+  }
 }
 
 export async function createCustomChat(
@@ -316,4 +427,5 @@ export async function updateCustomChat(
 
 export async function deleteCustomChat(id: string, source?: string): Promise<void> {
   await request("/custom-chats/delete", undefined, { id }, source);
+  removeSavedCustomChat(id, source);
 }

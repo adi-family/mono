@@ -6,7 +6,9 @@ export const MEDIA_KIND_VIDEO = 2;
 export const MEDIA_KIND_SCREEN = 3;
 
 export const AUDIO_RATE_16K_FLAG = 1;
+export const AUDIO_RATE_24K_FLAG = 2;
 export const AUDIO_SAMPLE_RATE = 16_000;
+export const AUDIO_SAMPLE_RATE_24K = 24_000;
 
 export const IMAGE_FORMAT_WEBP = 1;
 export const IMAGE_FORMAT_JPEG = 2;
@@ -34,13 +36,44 @@ export interface InboundMediaFrame {
   payload: Uint8Array;
 }
 
+export function normalizeCallSource(source?: string | null): string | undefined {
+  const trimmed = source?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 export function callRoomKeyForCustomChat(roomId: string): string {
   return `custom:${roomId.trim()}`;
 }
 
+/**
+ * Normalize a single-agent conversation room key to `chat:<agent>:<run>` so the host machine
+ * and any remote mesh viewer join the exact same room on the hosting node.
+ */
 export function callRoomKeyForConversation(ref: ConversationRef): string {
-  const src = ref.source?.trim() || "local";
-  return `chat:${src}:${ref.agent.trim()}:${ref.runId.trim()}`;
+  return `chat:${ref.agent.trim()}:${ref.runId.trim()}`;
+}
+
+/** Combine `(source, roomKey)` into a unique local UI lookup key across machines. */
+export function callTargetKey(roomKey: string, source?: string | null): string {
+  const normalized = normalizeCallSource(source);
+  return `${normalized ?? "local"}::${roomKey}`;
+}
+
+/** Extract `?node=<source>` from a conversation route href when `source` isn't passed separately. */
+export function callSourceFromHref(href: string): string | undefined {
+  const qIndex = href.indexOf("?");
+  if (qIndex === -1) return undefined;
+  const hashIndex = href.indexOf("#", qIndex);
+  const query = hashIndex === -1 ? href.slice(qIndex + 1) : href.slice(qIndex + 1, hashIndex);
+  const params = new URLSearchParams(query);
+  return normalizeCallSource(params.get("node"));
+}
+
+/** Resolve audio sample rate from wire protocol flags (`1 = 16kHz`, `2 = 24kHz`). */
+export function audioSampleRateFromFlag(flag: number): number | null {
+  if (flag === AUDIO_RATE_16K_FLAG) return AUDIO_SAMPLE_RATE;
+  if (flag === AUDIO_RATE_24K_FLAG) return AUDIO_SAMPLE_RATE_24K;
+  return null;
 }
 
 /** Build a binary Client -> Server media frame: `[kind, flags, ...payload]`. */
@@ -59,7 +92,7 @@ export function packOutboundMediaFrame(
 /** Decode a binary Server -> Client media frame: `[kind, flags, slotHi, slotLo, ...payload]`. */
 export function unpackInboundMediaFrame(data: ArrayBuffer | Uint8Array): InboundMediaFrame | null {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-  if (bytes.byteLength < 4) return null;
+  if (bytes.byteLength <= 4) return null;
   const kind = bytes[0];
   if (kind !== MEDIA_KIND_AUDIO && kind !== MEDIA_KIND_VIDEO && kind !== MEDIA_KIND_SCREEN) {
     return null;
@@ -68,46 +101,6 @@ export function unpackInboundMediaFrame(data: ArrayBuffer | Uint8Array): Inbound
   const senderSlot = (bytes[2] << 8) | bytes[3];
   const payload = bytes.subarray(4);
   return { kind, flags, senderSlot, payload };
-}
-
-/** Linear-interpolation resample from Float32 `inputRate` to Int16LE PCM at `targetRate` + RMS level. */
-export function float32ToInt16Pcm(
-  input: Float32Array,
-  inputRate: number,
-  targetRate: number = AUDIO_SAMPLE_RATE,
-): { pcm: Int16Array; rms: number } {
-  if (input.length === 0) return { pcm: new Int16Array(0), rms: 0 };
-
-  let sumSq = 0;
-  for (let i = 0; i < input.length; i += 1) {
-    const s = input[i];
-    sumSq += s * s;
-  }
-  const rms = Math.sqrt(sumSq / input.length);
-
-  if (inputRate <= 0 || targetRate <= 0 || inputRate === targetRate) {
-    const pcm = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i += 1) {
-      const clamped = Math.max(-1, Math.min(1, input[i]));
-      pcm[i] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
-    }
-    return { pcm, rms };
-  }
-
-  const ratio = inputRate / targetRate;
-  const outLen = Math.max(1, Math.floor(input.length / ratio));
-  const pcm = new Int16Array(outLen);
-  for (let i = 0; i < outLen; i += 1) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = input[idx] ?? 0;
-    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
-    const sample = s0 + (s1 - s0) * frac;
-    const clamped = Math.max(-1, Math.min(1, sample));
-    pcm[i] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
-  }
-  return { pcm, rms };
 }
 
 /** Convert Int16LE bytes back to Float32 [-1, 1] for Web Audio playback. */
@@ -126,29 +119,37 @@ export function imageMimeFromFlag(flag: number): string {
   return flag === IMAGE_FORMAT_WEBP ? "image/webp" : "image/jpeg";
 }
 
-export function callWsUrl(roomKey: string, displayName?: string): string {
+export function callWsUrl(roomKey: string, displayName?: string, source?: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const base = appApiBase();
+  const base = appApiBase(normalizeCallSource(source));
   const params = new URLSearchParams({ room: roomKey });
   if (displayName?.trim()) params.set("name", displayName.trim());
   const normalizedBase = base.startsWith("/") ? base : `/${base}`;
   return `${proto}//${window.location.host}${normalizedBase}/calls/ws?${params.toString()}`;
 }
 
-export async function listActiveCalls(signal?: AbortSignal): Promise<ActiveCallRoom[]> {
-  const response = await fetch(`${appApiBase()}/calls`, {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    signal,
-  });
-  if (!response.ok) return [];
-  const data = (await response.json()) as { rooms?: unknown };
-  if (!Array.isArray(data.rooms)) return [];
-  return data.rooms.filter(
+export function parseActiveCallsResponse(data: unknown): ActiveCallRoom[] {
+  if (!data || typeof data !== "object") return [];
+  const rooms = (data as { rooms?: unknown }).rooms;
+  if (!Array.isArray(rooms)) return [];
+  return rooms.filter(
     (item): item is ActiveCallRoom =>
       Boolean(item) &&
       typeof item === "object" &&
       typeof (item as ActiveCallRoom).room === "string" &&
       Array.isArray((item as ActiveCallRoom).participants),
   );
+}
+
+export async function listActiveCalls(
+  signal?: AbortSignal,
+  source?: string,
+): Promise<ActiveCallRoom[]> {
+  const response = await fetch(`${appApiBase(normalizeCallSource(source))}/calls`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (!response.ok) return [];
+  return parseActiveCallsResponse(await response.json());
 }

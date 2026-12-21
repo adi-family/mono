@@ -1,4 +1,10 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from "react";
 
 import { agentFeatureId } from "../../lib/app-chat";
 import { reorderAgentKeys } from "../../lib/app-chat-sidebar";
@@ -14,6 +20,50 @@ interface UseAgentDragOptions {
   onDragStart: () => void;
 }
 
+/**
+ * Reorder only the keys in `reorderedSubset` in-place within `fullOrder` so dragging custom
+ * chats in `project`/`machine`/`flat` mode never destroys `"agent"`-mode interleaving.
+ */
+export function mergeReorderedSubset(
+  fullOrder: readonly string[],
+  reorderedSubset: readonly string[],
+): string[] {
+  if (reorderedSubset.length === 0) return [...fullOrder];
+  const subsetSet = new Set(reorderedSubset);
+  const fullSet = new Set(fullOrder);
+  const slotIndices: number[] = [];
+  fullOrder.forEach((key, index) => {
+    if (subsetSet.has(key)) slotIndices.push(index);
+  });
+
+  if (slotIndices.length === 0) {
+    return [...reorderedSubset, ...fullOrder];
+  }
+
+  // Distribute `reorderedSubset` across the existing slots (one bucket per existing slot),
+  // grouping any brand-new keys alongside their adjacent known key in `reorderedSubset`.
+  const buckets: string[][] = slotIndices.map(() => []);
+  let slot = 0;
+  for (const key of reorderedSubset) {
+    buckets[slot].push(key);
+    if (fullSet.has(key) && slot + 1 < buckets.length) {
+      slot += 1;
+    }
+  }
+
+  const next: string[] = [];
+  let bucketIdx = 0;
+  for (let i = 0; i < fullOrder.length; i += 1) {
+    if (subsetSet.has(fullOrder[i])) {
+      next.push(...buckets[bucketIdx]);
+      bucketIdx += 1;
+    } else {
+      next.push(fullOrder[i]);
+    }
+  }
+  return next;
+}
+
 export function useAgentDrag({
   orderedKeysRef,
   query,
@@ -26,6 +76,15 @@ export function useAgentDrag({
   const [agentDrag, setAgentDrag] = useState<AgentDragState | null>(null);
   const sectionRefs = useRef(new Map<string, HTMLElement>());
   const suppressClickKeyRef = useRef<string | null>(null);
+  const activeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(
+    () => () => {
+      activeCleanupRef.current?.();
+      activeCleanupRef.current = null;
+    },
+    [],
+  );
 
   function beginAgentDrag(
     event: ReactPointerEvent<HTMLElement>,
@@ -34,6 +93,8 @@ export function useAgentDrag({
   ) {
     const keys = orderedKeysRef.current;
     if (event.button !== 0 || query.trim() || keys.length <= 1) return;
+    activeCleanupRef.current?.();
+    activeCleanupRef.current = null;
     onDragStart();
     const bounds = event.currentTarget.getBoundingClientRect();
     const startClientX = event.clientX;
@@ -85,10 +146,15 @@ export function useAgentDrag({
       });
     };
 
-    const finish = (commit: boolean) => {
+    const detachListeners = () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
       window.removeEventListener("pointercancel", handleCancel);
+      activeCleanupRef.current = null;
+    };
+
+    const finish = (commit: boolean) => {
+      detachListeners();
       setAgentDrag(null);
       if (moved) {
         suppressClickKeyRef.current = sectionKey;
@@ -96,8 +162,7 @@ export function useAgentDrag({
           if (suppressClickKeyRef.current === sectionKey) suppressClickKeyRef.current = null;
         }, 0);
         if (commit) {
-          const hiddenOrder = effectiveAgentOrder.filter((key) => !currentOrder.includes(key));
-          const nextOrder = [...currentOrder, ...hiddenOrder];
+          const nextOrder = mergeReorderedSubset(effectiveAgentOrder, currentOrder);
           setAgentOrder(nextOrder);
           const featuredSet = new Set(featuredAgents);
           const orderedFeaturedIds = nextOrder
@@ -124,6 +189,7 @@ export function useAgentDrag({
     const handleUp = () => finish(true);
     const handleCancel = () => finish(false);
 
+    activeCleanupRef.current = detachListeners;
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleUp);
     window.addEventListener("pointercancel", handleCancel);

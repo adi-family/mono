@@ -8,25 +8,158 @@
 //!
 //! When an agent reply explicitly `@mentions` another participating agent (or `@all`), that target
 //! agent is automatically dispatched into the room (excluding the author itself and bounded by
-//! [`handlers::MAX_AGENT_RELAY_HOPS`] consecutive agent messages since the last human message).
+//! [`handlers::MAX_AGENT_RELAY_HOPS`] relay rounds since the last human message).
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use adi_agents::Marker;
-use adi_webapp_api::handlers::{self, FleetSender, Response, error, ok_json};
+use adi_webapp_api::handlers::{
+    self, CUSTOM_CHAT_SYSTEM_SENDER_ID, CustomChatPendingQuestion, CustomChatRoomViewEnvelope,
+    FleetSender, Response, error, ok_json,
+};
 use adi_webapp_api::types::{
     AgentPeek, CustomChatAgentLink, CustomChatParticipant, CustomChatParticipantKind,
-    CustomChatRoom, CustomChatRoomView, CustomChatsState, SendCustomChatMessage,
+    CustomChatRoom, CustomChatRoomView, CustomChatsState, SendCustomChatMessage, UpdateCustomChat,
 };
 use tokio::task::JoinSet;
+use tracing::warn;
 
 use crate::{App, viewer};
+
+const REMOTE_PEEK_TIMEOUT: Duration = Duration::from_secs(4);
+const REMOTE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+const REMOTE_PEEK_TURN_LIMIT: usize = 24;
+const RECENT_REMOTE_ACTIVITY_MS: u64 = 2 * 60 * 1000;
+const WATCHER_MAX_DURATION: Duration = Duration::from_secs(15 * 60);
 
 #[derive(serde::Deserialize)]
 struct RemoteRunId {
     #[serde(default)]
     run_id: String,
+}
+
+#[derive(Debug, Default, Clone)]
+struct RelayState {
+    last_human_msg_id: Option<String>,
+    relay_rounds: usize,
+}
+
+#[derive(Debug, Default)]
+struct SyncRoomResult {
+    mutated: bool,
+    running_agents: Vec<String>,
+    pending_questions: Vec<CustomChatPendingQuestion>,
+    sync_errors: Vec<String>,
+}
+
+fn room_async_lock(room_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(room_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn remove_room_runtime_state(room_id: &str) {
+    if let Some(map) = active_remote_rooms().lock().ok() {
+        let mut map = map;
+        map.remove(room_id);
+    }
+    if let Some(mut map) = relay_states().lock().ok() {
+        map.remove(room_id);
+    }
+}
+
+fn active_remote_rooms() -> &'static std::sync::Mutex<HashMap<String, Vec<String>>> {
+    static ACTIVE: OnceLock<std::sync::Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn watching_rooms() -> &'static std::sync::Mutex<HashSet<String>> {
+    static WATCHING: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    WATCHING.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn relay_states() -> &'static std::sync::Mutex<HashMap<String, RelayState>> {
+    static RELAYS: OnceLock<std::sync::Mutex<HashMap<String, RelayState>>> = OnceLock::new();
+    RELAYS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn set_active_remote_agents(room_id: &str, remote_running: Vec<String>) {
+    let mut guard = active_remote_rooms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if remote_running.is_empty() {
+        guard.remove(room_id);
+    } else {
+        guard.insert(room_id.to_string(), remote_running);
+    }
+}
+
+fn cached_active_remote_agents(room_id: &str) -> Option<Vec<String>> {
+    let guard = active_remote_rooms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(room_id).cloned()
+}
+
+fn last_human_msg_id(room: &CustomChatRoom) -> Option<String> {
+    room.messages
+        .iter()
+        .rev()
+        .find(|m| m.sender_kind == CustomChatParticipantKind::User)
+        .map(|m| m.id.clone())
+}
+
+fn reset_relay_state(room: &CustomChatRoom) {
+    let mut guard = relay_states().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        room.id.clone(),
+        RelayState {
+            last_human_msg_id: last_human_msg_id(room),
+            relay_rounds: 0,
+        },
+    );
+}
+
+fn current_relay_rounds(room: &CustomChatRoom) -> usize {
+    let current_human = last_human_msg_id(room);
+    let guard = relay_states().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.get(&room.id)
+        && state.last_human_msg_id == current_human
+    {
+        return state.relay_rounds;
+    }
+    drop(guard);
+    handlers::relay_rounds_since_last_human(room)
+}
+
+fn record_relay_round(room: &CustomChatRoom, next_rounds: usize) {
+    let mut guard = relay_states().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        room.id.clone(),
+        RelayState {
+            last_human_msg_id: last_human_msg_id(room),
+            relay_rounds: next_rounds,
+        },
+    );
+}
+
+fn response_error_detail(resp: &Response) -> String {
+    serde_json::from_str::<serde_json::Value>(&resp.body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| format!("HTTP {}", resp.status))
 }
 
 async fn dispatch_remote_agent(
@@ -44,18 +177,33 @@ async fn dispatch_remote_agent(
             "message": prompt,
         }))
         .map_err(|e| format!("could not encode reply for @{node}:{agent_name}: {e}"))?;
-        let resp = viewer::proxy(
-            &app.secrets,
-            "POST",
-            node,
-            "/api/agents/run/reply",
-            Some("application/json"),
-            None,
-            &body,
+        let resp = tokio::time::timeout(
+            REMOTE_DISPATCH_TIMEOUT,
+            viewer::proxy(
+                &app.secrets,
+                "POST",
+                node,
+                "/api/agents/run/reply",
+                Some("application/json"),
+                None,
+                &body,
+            ),
         )
-        .await;
+        .await
+        .map_err(|_| {
+            format!(
+                "timed out replying to @{node}:{agent_name} after {}s",
+                REMOTE_DISPATCH_TIMEOUT.as_secs()
+            )
+        })?;
         if resp.status == 200 {
             return Ok((run_id, true));
+        }
+        // Only fall back to launching a fresh run when the prior run no longer exists (404).
+        // Never duplicate runs on timeouts, locked nodes (401/403), rate limits (429), or 5xx.
+        if resp.status != 404 {
+            let detail = response_error_detail(&resp);
+            return Err(format!("could not reply to @{node}:{agent_name}: {detail}"));
         }
     }
 
@@ -64,40 +212,51 @@ async fn dispatch_remote_agent(
         "message": fresh_prompt,
     }))
     .map_err(|e| format!("could not encode launch for @{node}:{agent_name}: {e}"))?;
-    let resp = viewer::proxy(
-        &app.secrets,
-        "POST",
-        node,
-        "/api/agents/run",
-        Some("application/json"),
-        None,
-        &body,
+    let resp = tokio::time::timeout(
+        REMOTE_DISPATCH_TIMEOUT,
+        viewer::proxy(
+            &app.secrets,
+            "POST",
+            node,
+            "/api/agents/run",
+            Some("application/json"),
+            None,
+            &body,
+        ),
     )
-    .await;
+    .await
+    .map_err(|_| {
+        format!(
+            "timed out launching @{node}:{agent_name} after {}s",
+            REMOTE_DISPATCH_TIMEOUT.as_secs()
+        )
+    })?;
     if resp.status != 200 {
-        let detail = serde_json::from_str::<serde_json::Value>(&resp.body)
-            .ok()
-            .and_then(|v| {
-                v.get("error")
-                    .and_then(|e| e.as_str())
-                    .map(ToString::to_string)
-            })
-            .unwrap_or_else(|| format!("HTTP {}", resp.status));
+        let detail = response_error_detail(&resp);
         return Err(format!("could not launch @{node}:{agent_name}: {detail}"));
     }
     let parsed: RemoteRunId = serde_json::from_str(&resp.body)
         .map_err(|e| format!("unexpected response from @{node}:{agent_name}: {e}"))?;
+    if parsed.run_id.trim().is_empty() {
+        return Err(format!(
+            "@{node}:{agent_name} started an interactive PTY session without a run id and cannot participate in custom chat transcripts"
+        ));
+    }
     Ok((parsed.run_id, false))
 }
 
 /// Dispatch one or more participating agents (local and/or remote) concurrently against `room`.
+/// Returns `(dispatched_count, dispatch_errors)`.
 async fn dispatch_participants(
     app: &Arc<App>,
     room: &mut CustomChatRoom,
     participants: Vec<CustomChatParticipant>,
     markers: &[Marker],
+    sender: Option<FleetSender<'_>>,
+    user_scope: Option<&str>,
     running_agents: &mut Vec<String>,
-) -> Vec<String> {
+) -> (usize, Vec<String>) {
+    let mut dispatched_count = 0usize;
     let mut dispatch_errors = Vec::new();
     let mut remote_jobs: Vec<(
         CustomChatParticipant,
@@ -110,13 +269,16 @@ async fn dispatch_participants(
     for participant in participants {
         match participant.source.as_deref() {
             None => {
-                match handlers::dispatch_local_custom_chat_agent(
+                match handlers::dispatch_local_custom_chat_agent_scoped(
                     &app.agents,
                     room,
                     &participant.id,
                     markers,
+                    sender,
+                    user_scope,
                 ) {
                     Ok(()) => {
+                        dispatched_count += 1;
                         let key = handlers::custom_chat_agent_key(&participant.id, None);
                         if !running_agents.contains(&key) {
                             running_agents.push(key);
@@ -184,28 +346,27 @@ async fn dispatch_participants(
             let node = participant.source.clone();
             match res {
                 Ok((run_id, reused)) => {
-                    if !run_id.is_empty() {
-                        if let Some(idx) = existing_idx {
-                            if reused {
-                                room.agent_links[idx].last_prompted_msg_idx = msg_count;
-                            } else {
-                                room.agent_links[idx] = CustomChatAgentLink {
-                                    agent: participant.id.clone(),
-                                    source: node.clone(),
-                                    run_id,
-                                    synced_turn_seq: 0,
-                                    last_prompted_msg_idx: msg_count,
-                                };
-                            }
+                    dispatched_count += 1;
+                    if let Some(idx) = existing_idx {
+                        if reused {
+                            room.agent_links[idx].last_prompted_msg_idx = msg_count;
                         } else {
-                            room.agent_links.push(CustomChatAgentLink {
+                            room.agent_links[idx] = CustomChatAgentLink {
                                 agent: participant.id.clone(),
                                 source: node.clone(),
                                 run_id,
                                 synced_turn_seq: 0,
                                 last_prompted_msg_idx: msg_count,
-                            });
+                            };
                         }
+                    } else {
+                        room.agent_links.push(CustomChatAgentLink {
+                            agent: participant.id.clone(),
+                            source: node.clone(),
+                            run_id,
+                            synced_turn_seq: 0,
+                            last_prompted_msg_idx: msg_count,
+                        });
                     }
                     let key = handlers::custom_chat_agent_key(&participant.id, node.as_deref());
                     if !running_agents.contains(&key) {
@@ -217,15 +378,27 @@ async fn dispatch_participants(
         }
     }
 
-    dispatch_errors
+    // Keep cached remote running status fresh for non-blocking `list()` polls.
+    let remote_running: Vec<String> = running_agents
+        .iter()
+        .filter(|k| k.contains(':'))
+        .cloned()
+        .collect();
+    if !remote_running.is_empty() {
+        set_active_remote_agents(&room.id, remote_running);
+    }
+
+    (dispatched_count, dispatch_errors)
 }
 
-async fn sync_room(app: &Arc<App>, room: &mut CustomChatRoom) -> (bool, Vec<String>) {
+async fn sync_room(app: &Arc<App>, room: &mut CustomChatRoom) -> SyncRoomResult {
     let prev_msg_count = room.messages.len();
-    let (mut mutated, mut running_agents) =
-        handlers::sync_local_room_agent_turns(&app.agents, room);
+    let (mut mutated, mut running_agents, mut pending_questions) =
+        handlers::sync_local_room_agent_turns_detailed(&app.agents, room);
+    let mut sync_errors = Vec::new();
+    let mut remote_running_keys = Vec::new();
 
-    // Collect remote links to peek concurrently.
+    // Collect remote links to peek concurrently (folded + bounded tail + short timeout).
     let remote_targets: Vec<(usize, String, String, String)> = room
         .agent_links
         .iter()
@@ -252,57 +425,111 @@ async fn sync_room(app: &Arc<App>, room: &mut CustomChatRoom) -> (bool, Vec<Stri
                 let payload = serde_json::json!({
                     "name": agent,
                     "run_id": run_id,
+                    "fold": true,
+                    "limit": REMOTE_PEEK_TURN_LIMIT,
                 });
                 let body = serde_json::to_vec(&payload).unwrap_or_default();
-                let resp = viewer::proxy(
-                    &app.secrets,
-                    "POST",
-                    &node,
-                    "/api/agents/run/peek",
-                    Some("application/json"),
-                    None,
-                    &body,
+                let resp = match tokio::time::timeout(
+                    REMOTE_PEEK_TIMEOUT,
+                    viewer::proxy(
+                        &app.secrets,
+                        "POST",
+                        &node,
+                        "/api/agents/run/peek",
+                        Some("application/json"),
+                        None,
+                        &body,
+                    ),
                 )
-                .await;
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(_) => {
+                        return (
+                            idx,
+                            node.clone(),
+                            agent.clone(),
+                            run_id,
+                            Err(format!(
+                                "@{node}:{agent}: timed out after {}s",
+                                REMOTE_PEEK_TIMEOUT.as_secs()
+                            )),
+                        );
+                    }
+                };
                 if resp.status != 200 {
-                    return None;
+                    let detail = response_error_detail(&resp);
+                    return (
+                        idx,
+                        node.clone(),
+                        agent.clone(),
+                        run_id,
+                        Err(format!("@{node}:{agent}: {detail}")),
+                    );
                 }
-                let peek: AgentPeek = serde_json::from_str(&resp.body).ok()?;
-                Some((idx, node, agent, peek))
+                match serde_json::from_str::<AgentPeek>(&resp.body) {
+                    Ok(peek) => (idx, node, agent, run_id, Ok(peek)),
+                    Err(err) => (
+                        idx,
+                        node.clone(),
+                        agent.clone(),
+                        run_id,
+                        Err(format!("@{node}:{agent}: invalid peek response ({err})")),
+                    ),
+                }
             });
         }
 
         let mut results = Vec::new();
         while let Some(joined) = set.join_next().await {
-            if let Ok(Some(item)) = joined {
+            if let Ok(item) = joined {
                 results.push(item);
             }
         }
         // Apply in deterministic link order so message timestamps/ordering stay stable.
-        results.sort_by_key(|(idx, _, _, _)| *idx);
+        results.sort_by_key(|(idx, _, _, _, _)| *idx);
 
-        for (idx, node, agent, peek) in results {
-            if peek.running {
-                let key = handlers::custom_chat_agent_key(&agent, Some(&node));
-                if !running_agents.contains(&key) {
-                    running_agents.push(key);
+        for (idx, node, agent, run_id, outcome) in results {
+            match outcome {
+                Ok(peek) => {
+                    let key = handlers::custom_chat_agent_key(&agent, Some(&node));
+                    if peek.running {
+                        if !running_agents.contains(&key) {
+                            running_agents.push(key.clone());
+                        }
+                        if !remote_running_keys.contains(&key) {
+                            remote_running_keys.push(key);
+                        }
+                    }
+                    if let Some(ask) = peek.pending_question {
+                        pending_questions.push(CustomChatPendingQuestion {
+                            agent: agent.clone(),
+                            source: Some(node.clone()),
+                            run_id,
+                            headline: ask.headline,
+                        });
+                    }
+                    if handlers::apply_custom_chat_remote_turns(room, idx, &peek.turns) {
+                        mutated = true;
+                    }
                 }
-            }
-            if handlers::apply_custom_chat_remote_turns(room, idx, &peek.turns) {
-                mutated = true;
+                Err(err) => {
+                    warn!(room_id = %room.id, error = %err, "custom chat remote peek failed");
+                    sync_errors.push(err);
+                }
             }
         }
     }
 
     // Agent-to-agent @mention relay: if any newly ingested agent message explicitly tagged
-    // another participating agent (or @all), dispatch those targets (bounded to avoid loops).
-    if room.messages.len() > prev_msg_count
-        && handlers::consecutive_agent_messages(room) <= handlers::MAX_AGENT_RELAY_HOPS
-    {
+    // another participating agent (or @all), dispatch those targets (bounded by relay rounds).
+    if room.messages.len() > prev_msg_count {
         let mut relay_targets = Vec::new();
         let mut seen_keys = HashSet::new();
         for msg in &room.messages[prev_msg_count..] {
-            if msg.sender_kind != CustomChatParticipantKind::Agent {
+            if msg.sender_kind != CustomChatParticipantKind::Agent
+                || msg.sender_id == CUSTOM_CHAT_SYSTEM_SENDER_ID
+            {
                 continue;
             }
             let targets = handlers::select_explicitly_mentioned_agents(
@@ -320,38 +547,195 @@ async fn sync_room(app: &Arc<App>, room: &mut CustomChatRoom) -> (bool, Vec<Stri
         }
 
         if !relay_targets.is_empty() {
-            let _ = dispatch_participants(app, room, relay_targets, &[], &mut running_agents).await;
-            mutated = true;
+            let rounds = current_relay_rounds(room);
+            if rounds < handlers::MAX_AGENT_RELAY_HOPS {
+                record_relay_round(room, rounds + 1);
+                let (dispatched, relay_errors) = dispatch_participants(
+                    app,
+                    room,
+                    relay_targets,
+                    &[],
+                    None,
+                    None,
+                    &mut running_agents,
+                )
+                .await;
+                if dispatched > 0 {
+                    mutated = true;
+                    for key in &running_agents {
+                        if key.contains(':') && !remote_running_keys.contains(key) {
+                            remote_running_keys.push(key.clone());
+                        }
+                    }
+                }
+                for err in relay_errors {
+                    warn!(room_id = %room.id, error = %err, "custom chat agent relay dispatch failed");
+                    sync_errors.push(format!("relay: {err}"));
+                }
+            } else {
+                warn!(
+                    room_id = %room.id,
+                    rounds,
+                    cap = handlers::MAX_AGENT_RELAY_HOPS,
+                    "custom chat agent relay cap reached"
+                );
+                let notice = format!(
+                    "Stopped automatic agent relay after {} rounds. Send a message to continue.",
+                    handlers::MAX_AGENT_RELAY_HOPS
+                );
+                if handlers::append_custom_chat_system_notice(room, &notice) {
+                    mutated = true;
+                }
+            }
         }
     }
 
-    (mutated, running_agents)
+    set_active_remote_agents(&room.id, remote_running_keys);
+
+    SyncRoomResult {
+        mutated,
+        running_agents,
+        pending_questions,
+        sync_errors,
+    }
 }
 
-/// `GET /api/custom-chats` — list all rooms, syncing both local and remote agent runs.
-pub(crate) async fn list(app: &Arc<App>) -> Response {
+/// Spawn a coalesced background watcher for `room_id` so replies are ingested and agent-to-agent
+/// relays still fire even after the browser tab closes.
+fn ensure_background_room_watcher(app: Arc<App>, room_id: String) {
+    {
+        let mut guard = watching_rooms().lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(room_id.clone()) {
+            return;
+        }
+    }
+
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let mut ticks = 0u32;
+        loop {
+            let delay = if ticks < 15 {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(4)
+            };
+            tokio::time::sleep(delay).await;
+            ticks = ticks.saturating_add(1);
+
+            if started.elapsed() >= WATCHER_MAX_DURATION {
+                break;
+            }
+
+            let lock = room_async_lock(&room_id);
+            let _guard = lock.lock().await;
+            let Ok(Some(mut room)) = handlers::load_custom_chat_room(app.agents.config(), &room_id)
+            else {
+                remove_room_runtime_state(&room_id);
+                break;
+            };
+            let base = room.clone();
+            let sync = sync_room(&app, &mut room).await;
+            if sync.mutated {
+                let _ =
+                    handlers::merge_and_save_custom_chat_room(app.agents.config(), &base, &room);
+            }
+            if sync.running_agents.is_empty() {
+                break;
+            }
+        }
+
+        let mut guard = watching_rooms().lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&room_id);
+    });
+}
+
+fn has_remote_links(room: &CustomChatRoom) -> bool {
+    room.agent_links
+        .iter()
+        .any(|link| link.source.as_deref().is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn has_local_links(room: &CustomChatRoom) -> bool {
+    room.agent_links.iter().any(|link| link.source.is_none())
+}
+
+/// `GET /api/custom-chats` scoped to `sender` without stalling on offline remote nodes.
+pub(crate) async fn list_for(app: &Arc<App>, sender: Option<FleetSender<'_>>) -> Response {
     let rooms = match handlers::list_custom_chat_rooms(app.agents.config()) {
         Ok(rooms) => rooms,
         Err(e) => return error(500, &e),
     };
 
-    let mut set = JoinSet::new();
-    for mut room in rooms {
-        let app = Arc::clone(app);
-        set.spawn(async move {
-            let (mutated, running_agents) = sync_room(&app, &mut room).await;
-            if mutated {
-                let _ = handlers::save_custom_chat_room(app.agents.config(), &room);
-            }
-            handlers::custom_chat_summary_of(&room, running_agents)
-        });
-    }
+    let now_ms = handlers::custom_chat_now_ms();
+    let mut summaries = Vec::with_capacity(rooms.len());
 
-    let mut summaries = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok(summary) = joined {
-            summaries.push(summary);
+    for room in rooms {
+        if !handlers::custom_chat_sender_allowed(app.agents.config(), &room, sender) {
+            continue;
         }
+
+        let mut current = room;
+        let mut running_agents = Vec::new();
+
+        // Sync local links quickly without touching the network (skip idle hidden rooms).
+        if !current.hidden && has_local_links(&current) {
+            let lock = room_async_lock(&current.id);
+            let _guard = lock.lock().await;
+            if let Ok(Some(mut fresh)) =
+                handlers::load_custom_chat_room(app.agents.config(), &current.id)
+            {
+                let base = fresh.clone();
+                let prev_len = fresh.messages.len();
+                let (mutated, local_running, _) =
+                    handlers::sync_local_room_agent_turns_detailed(&app.agents, &mut fresh);
+                if mutated {
+                    let _ = handlers::merge_and_save_custom_chat_room(
+                        app.agents.config(),
+                        &base,
+                        &fresh,
+                    );
+                }
+                // If a new local message mentions another agent, wake the background watcher so
+                // relays fire promptly without blocking list().
+                let newly_mentioned = fresh.messages.len() > prev_len
+                    && fresh.messages[prev_len..].iter().any(|msg| {
+                        msg.sender_kind == CustomChatParticipantKind::Agent
+                            && msg.sender_id != CUSTOM_CHAT_SYSTEM_SENDER_ID
+                            && !handlers::select_explicitly_mentioned_agents(
+                                &fresh.participants,
+                                &msg.text,
+                                Some((&msg.sender_id, msg.sender_source.as_deref())),
+                            )
+                            .is_empty()
+                    });
+                if newly_mentioned || !local_running.is_empty() {
+                    ensure_background_room_watcher(Arc::clone(app), fresh.id.clone());
+                }
+                running_agents.extend(local_running);
+                current = fresh;
+            }
+        }
+
+        // Never stall `list()` waiting on remote peeks for historical/hidden/idle rooms.
+        // Return cached remote running status immediately and kick off bounded background sync
+        // only for active or recently updated visible rooms with remote links.
+        if let Some(remote_running) = cached_active_remote_agents(&current.id) {
+            for key in remote_running {
+                if !running_agents.contains(&key) {
+                    running_agents.push(key);
+                }
+            }
+            if !current.hidden {
+                ensure_background_room_watcher(Arc::clone(app), current.id.clone());
+            }
+        } else if !current.hidden
+            && has_remote_links(&current)
+            && now_ms.saturating_sub(current.updated_at) <= RECENT_REMOTE_ACTIVITY_MS
+        {
+            ensure_background_room_watcher(Arc::clone(app), current.id.clone());
+        }
+
+        summaries.push(handlers::custom_chat_summary_of(&current, running_agents));
     }
 
     summaries.sort_by(|a, b| {
@@ -363,24 +747,42 @@ pub(crate) async fn list(app: &Arc<App>) -> Response {
     ok_json(&CustomChatsState { rooms: summaries })
 }
 
-/// `GET /api/custom-chats/get?id=<room_id>` — fetch one room and sync local + remote replies.
-pub(crate) async fn get(app: &Arc<App>, id: &str) -> Response {
+/// `GET /api/custom-chats/get?id=<room_id>` — fetch one room scoped to `sender` and sync local + remote replies.
+pub(crate) async fn get_for(app: &Arc<App>, id: &str, sender: Option<FleetSender<'_>>) -> Response {
     let id = id.trim();
     if !handlers::valid_custom_chat_id(id) {
         return error(400, "invalid custom chat id");
     }
+
+    let lock = room_async_lock(id);
+    let _guard = lock.lock().await;
+
     let mut room = match handlers::load_custom_chat_room(app.agents.config(), id) {
         Ok(Some(room)) => room,
         Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
         Err(e) => return error(500, &e),
     };
-    let (mutated, running_agents) = sync_room(app, &mut room).await;
-    if mutated {
-        let _ = handlers::save_custom_chat_room(app.agents.config(), &room);
+    if !handlers::custom_chat_sender_allowed(app.agents.config(), &room, sender) {
+        return error(403, "you are not a participant in this custom chat");
     }
-    ok_json(&CustomChatRoomView {
-        room,
-        running_agents,
+
+    let base = room.clone();
+    let sync = sync_room(app, &mut room).await;
+    if sync.mutated {
+        let _ = handlers::merge_and_save_custom_chat_room(app.agents.config(), &base, &room);
+    }
+    if !sync.running_agents.is_empty() {
+        ensure_background_room_watcher(Arc::clone(app), room.id.clone());
+    }
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents: sync.running_agents,
+        },
+        dispatch_errors: Vec::new(),
+        sync_errors: sync.sync_errors,
+        pending_questions: sync.pending_questions,
+        viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
     })
 }
 
@@ -404,35 +806,334 @@ pub(crate) async fn message(
         return error(400, "message text is required");
     }
 
+    let lock = room_async_lock(id);
+    let _guard = lock.lock().await;
+
     let mut room = match handlers::load_custom_chat_room(app.agents.config(), id) {
         Ok(Some(room)) => room,
         Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
         Err(e) => return error(500, &e),
     };
+    if !handlers::custom_chat_sender_allowed(app.agents.config(), &room, sender) {
+        return error(403, "you are not a participant in this custom chat");
+    }
 
-    let (_, mut running_agents) = sync_room(app, &mut room).await;
+    let base_before_sync = room.clone();
+    let mut sync = sync_room(app, &mut room).await;
+    let pre_human_snapshot = room.clone();
+
     handlers::append_custom_chat_human_message(
         &mut room,
         sender,
         req.sender_label.as_deref(),
         text,
     );
+    reset_relay_state(&room);
 
     let triggered = handlers::select_triggered_agents(&room.participants, text);
+    let triggered_count = triggered.len();
     let markers = handlers::custom_chat_sender_markers(sender);
-    let dispatch_errors =
-        dispatch_participants(app, &mut room, triggered, &markers, &mut running_agents).await;
+    let user_scope = handlers::custom_chat_user_scope(app.agents.config(), sender);
+    let (dispatched_count, dispatch_errors) = dispatch_participants(
+        app,
+        &mut room,
+        triggered,
+        &markers,
+        sender,
+        user_scope.as_deref(),
+        &mut sync.running_agents,
+    )
+    .await;
 
-    if let Err(e) = handlers::save_custom_chat_room(app.agents.config(), &room) {
-        return error(500, &e);
-    }
-
-    if !dispatch_errors.is_empty() && running_agents.is_empty() {
+    // On total dispatch failure, do not persist the human message so retrying never creates
+    // duplicate user messages; still save any pre-existing synced turns.
+    if triggered_count > 0 && dispatched_count == 0 && !dispatch_errors.is_empty() {
+        if sync.mutated {
+            let _ = handlers::merge_and_save_custom_chat_room(
+                app.agents.config(),
+                &base_before_sync,
+                &pre_human_snapshot,
+            );
+        }
         return error(502, &dispatch_errors.join("; "));
     }
 
-    ok_json(&CustomChatRoomView {
-        room,
-        running_agents,
+    if let Err(e) =
+        handlers::merge_and_save_custom_chat_room(app.agents.config(), &base_before_sync, &room)
+    {
+        return error(500, &e);
+    }
+
+    if dispatched_count > 0 || !sync.running_agents.is_empty() {
+        ensure_background_room_watcher(Arc::clone(app), room.id.clone());
+    }
+
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents: sync.running_agents,
+        },
+        dispatch_errors,
+        sync_errors: sync.sync_errors,
+        pending_questions: sync.pending_questions,
+        viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
     })
+}
+
+/// `POST /api/custom-chats/update` — async room update that prunes removed `agent_links` and
+/// syncs both local and remote agent runs.
+pub(crate) async fn update(
+    app: &Arc<App>,
+    body: &[u8],
+    sender: Option<FleetSender<'_>>,
+) -> Response {
+    let req: UpdateCustomChat = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(_) => return error(400, "expected { id, title?, participants?, hidden? }"),
+    };
+    let id = req.id.trim().to_string();
+    if !handlers::valid_custom_chat_id(&id) {
+        return error(400, "invalid custom chat id");
+    }
+
+    let lock = room_async_lock(&id);
+    let _guard = lock.lock().await;
+
+    let mut room = match handlers::load_custom_chat_room(app.agents.config(), &id) {
+        Ok(Some(room)) => room,
+        Ok(None) => return error(404, &format!("custom chat “{id}” not found")),
+        Err(e) => return error(500, &e),
+    };
+    if !handlers::custom_chat_sender_allowed(app.agents.config(), &room, sender) {
+        return error(403, "you are not a participant in this custom chat");
+    }
+
+    let base = room.clone();
+    if let Err(msg) = handlers::apply_custom_chat_update(&mut room, req) {
+        return error(400, &msg);
+    }
+
+    let sync = sync_room(app, &mut room).await;
+    if let Err(e) = handlers::merge_and_save_custom_chat_room(app.agents.config(), &base, &room) {
+        return error(500, &e);
+    }
+    if !sync.running_agents.is_empty() {
+        ensure_background_room_watcher(Arc::clone(app), room.id.clone());
+    }
+
+    ok_json(&CustomChatRoomViewEnvelope {
+        view: CustomChatRoomView {
+            room,
+            running_agents: sync.running_agents,
+        },
+        dispatch_errors: Vec::new(),
+        sync_errors: sync.sync_errors,
+        pending_questions: sync.pending_questions,
+        viewer_id: Some(handlers::custom_chat_viewer_id(sender)),
+    })
+}
+
+/// `POST /api/custom-chats/delete` — async delete synchronized with the per-room mutex.
+pub(crate) async fn delete(
+    app: &Arc<App>,
+    body: &[u8],
+    sender: Option<FleetSender<'_>>,
+) -> Response {
+    let req: adi_webapp_api::types::CustomChatRef = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(_) => return error(400, "expected { id }"),
+    };
+    let id = req.id.trim().to_string();
+    if !handlers::valid_custom_chat_id(&id) {
+        return error(400, "invalid custom chat id");
+    }
+
+    let lock = room_async_lock(&id);
+    let _guard = lock.lock().await;
+
+    if let Ok(Some(room)) = handlers::load_custom_chat_room(app.agents.config(), &id)
+        && !handlers::custom_chat_sender_allowed(app.agents.config(), &room, sender)
+    {
+        return error(403, "you are not a participant in this custom chat");
+    }
+
+    let resp = handlers::custom_chat_delete(&app.agents, body);
+    if resp.status == 200 {
+        remove_room_runtime_state(&id);
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adi_webapp_api::types::CustomChatMessage;
+
+    fn sample_room(id: &str, human_id: &str) -> CustomChatRoom {
+        CustomChatRoom {
+            id: id.to_string(),
+            title: "Test".to_string(),
+            participants: vec![
+                CustomChatParticipant {
+                    kind: CustomChatParticipantKind::Agent,
+                    id: "alpha".to_string(),
+                    label: "Alpha".to_string(),
+                    source: None,
+                },
+                CustomChatParticipant {
+                    kind: CustomChatParticipantKind::Agent,
+                    id: "beta".to_string(),
+                    label: "Beta".to_string(),
+                    source: Some("studio".to_string()),
+                },
+            ],
+            messages: vec![CustomChatMessage {
+                id: human_id.to_string(),
+                sender_kind: CustomChatParticipantKind::User,
+                sender_id: "local".to_string(),
+                sender_label: "You".to_string(),
+                sender_source: None,
+                text: "@all hello".to_string(),
+                at: 1,
+                run_id: None,
+            }],
+            agent_links: Vec::new(),
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn relay_state_tracks_rounds_and_resets_on_new_human_message() {
+        let mut room = sample_room("cc-relay-state-test", "h-1");
+        reset_relay_state(&room);
+        assert_eq!(current_relay_rounds(&room), 0);
+
+        record_relay_round(&room, 1);
+        assert_eq!(current_relay_rounds(&room), 1);
+
+        record_relay_round(&room, 2);
+        assert_eq!(current_relay_rounds(&room), 2);
+
+        // New human message invalidates the old round count automatically.
+        room.messages.push(CustomChatMessage {
+            id: "h-2".to_string(),
+            sender_kind: CustomChatParticipantKind::User,
+            sender_id: "local".to_string(),
+            sender_label: "You".to_string(),
+            sender_source: None,
+            text: "next question".to_string(),
+            at: 2,
+            run_id: None,
+        });
+        assert_eq!(current_relay_rounds(&room), 0);
+        remove_room_runtime_state(&room.id);
+    }
+
+    #[tokio::test]
+    async fn room_async_lock_serializes_same_room_and_allows_distinct_rooms() {
+        let lock_a1 = room_async_lock("cc-lock-a");
+        let lock_a2 = room_async_lock("cc-lock-a");
+        let lock_b = room_async_lock("cc-lock-b");
+
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+
+        let guard_a = lock_a1.lock().await;
+        assert!(lock_a2.try_lock().is_err());
+        assert!(lock_b.try_lock().is_ok());
+        drop(guard_a);
+        assert!(lock_a2.try_lock().is_ok());
+    }
+
+    #[test]
+    fn handlers_mention_scoping_pruning_and_merge_contracts() {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-app-custom-chats-contract-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = adi_agents::Agents::with_config(adi_config::Config::with_root(dir));
+
+        let multi = vec![
+            CustomChatParticipant {
+                kind: CustomChatParticipantKind::Agent,
+                id: "adi-agent".to_string(),
+                label: "ADI Local".to_string(),
+                source: None,
+            },
+            CustomChatParticipant {
+                kind: CustomChatParticipantKind::Agent,
+                id: "adi-agent".to_string(),
+                label: "ADI Remote".to_string(),
+                source: Some("hetzner-nosh".to_string()),
+            },
+        ];
+
+        // Code blocks, inline code, and npm scopes are ignored; @local:adi-agent targets local only.
+        let text = "Check `@all` and @tanstack/react-query\n```\n@hetzner-nosh:adi-agent\n```\nPing @local:adi-agent";
+        let triggered = handlers::select_triggered_agents(&multi, text);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered[0].id, "adi-agent");
+        assert_eq!(triggered[0].source, None);
+
+        // Bare @adi-agent prefers local-only instead of broadcasting to remote copies.
+        let bare = handlers::select_triggered_agents(&multi, "@adi-agent status");
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].source, None);
+
+        // Fleet sender label cannot be spoofed by request body, and sender_source is set.
+        let sender = FleetSender {
+            petname: "alice-laptop",
+            nickname: "Alice",
+            user: "alice",
+        };
+        let (sid, slabel) = handlers::custom_chat_sender_info(Some(sender), Some("Spoofed"));
+        assert_eq!(sid, "alice-laptop");
+        assert_eq!(slabel, "Alice");
+
+        // Create room with missing agent -> total dispatch failure must NOT persist human message.
+        let created = handlers::custom_chat_create(
+            &store,
+            br#"{"title":"Ghost","participants":[{"kind":"agent","id":"no-such-agent","label":"Ghost"}]}"#,
+        );
+        assert_eq!(created.status, 200);
+        let view: CustomChatRoomView = serde_json::from_str(&created.body).expect("view");
+        let posted = handlers::custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: view.room.id.clone(),
+                text: "hello".to_string(),
+                sender_label: None,
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(posted.status, 502);
+        let reloaded = handlers::load_custom_chat_room(store.config(), &view.room.id)
+            .expect("load")
+            .expect("room");
+        assert!(reloaded.messages.is_empty());
+
+        // Merge does not resurrect a deleted room.
+        let del = handlers::custom_chat_delete(
+            &store,
+            serde_json::to_vec(&adi_webapp_api::types::CustomChatRef {
+                id: view.room.id.clone(),
+            })
+            .expect("json")
+            .as_slice(),
+        );
+        assert_eq!(del.status, 200);
+        let saved = handlers::merge_and_save_custom_chat_room(store.config(), &reloaded, &reloaded)
+            .expect("merge");
+        assert!(!saved);
+        assert!(
+            handlers::load_custom_chat_room(store.config(), &view.room.id)
+                .expect("load")
+                .is_none()
+        );
+    }
 }

@@ -1,4 +1,14 @@
-import { useCallback, useLayoutEffect, useRef } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
 
 import { cn } from "@design-system/ui";
 
@@ -8,13 +18,32 @@ import {
   describeAdiRef,
   extractPastedAdiText,
   findAdiRefMatches,
+  formatAdiRef,
   parseAdiRefToken,
   type AdiRef,
   type AdiRefKind,
 } from "../lib/adi-refs";
+import {
+  getAgents,
+  getConversationIndex,
+  savedAgents,
+  savedConversationIndex,
+} from "../lib/app-chat";
+import { chatQueryKeys } from "../lib/app-chat-queries";
+import {
+  getFleetMachines,
+  getLocalApps,
+  savedFleetMachines,
+  savedLocalApps,
+} from "../lib/home-apps";
+import { knowledgeKey, loadKnowledge } from "../lib/knowledge";
+import { loadTasksWorkspace, tasksWorkspaceKey } from "../lib/tasks";
+import { ResourceIcon, type ResourceKind } from "./ResourceLabel";
 
 const ICON_SVG_BY_KIND: Record<AdiRefKind, string> = {
   chat: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="size-2.75" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+  "custom-chat":
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="size-2.75" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
   task: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="size-2.75" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>',
   knowledge:
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" class="size-2.75" aria-hidden="true"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg>',
@@ -27,14 +56,19 @@ const ICON_SVG_BY_KIND: Record<AdiRefKind, string> = {
 const REMOVE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" class="size-2.5" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 
+function toVisualKind(kind: AdiRefKind): ResourceKind {
+  return kind === "custom-chat" ? "chat" : kind;
+}
+
 function createChipElement(doc: Document, ref: AdiRef, rawToken: string): HTMLSpanElement {
   const display = describeAdiRef(ref);
+  const visualKind = toVisualKind(display.kind);
   const chip = doc.createElement("span");
   chip.contentEditable = "false";
   chip.dataset.adiChip = "true";
   chip.dataset.adiToken = rawToken;
-  chip.dataset.resourceKind = display.kind;
-  chip.className = `resource-label resource-label--${display.kind} composer-chip`;
+  chip.dataset.resourceKind = visualKind;
+  chip.className = `resource-label resource-label--${visualKind} composer-chip`;
   chip.title = `${display.title}\n${rawToken}`;
 
   const icon = doc.createElement("span");
@@ -174,6 +208,23 @@ export function serializeRichComposer(root: Node): string {
   return out;
 }
 
+function getSerializedCaretOffset(root: HTMLElement): number {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return serializeRichComposer(root).length;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.startContainer)) return serializeRichComposer(root).length;
+  try {
+    const prefix = root.ownerDocument.createRange();
+    prefix.selectNodeContents(root);
+    prefix.setEnd(range.startContainer, range.startOffset);
+    const temp = root.ownerDocument.createElement("div");
+    temp.appendChild(prefix.cloneContents());
+    return serializeRichComposer(temp).length;
+  } catch {
+    return serializeRichComposer(root).length;
+  }
+}
+
 function isChipNode(node: Node | null): node is HTMLSpanElement {
   return Boolean(node && node.nodeType === 1 && (node as HTMLElement).dataset.adiChip === "true");
 }
@@ -295,6 +346,305 @@ function upgradeCompletedTokenBeforeCaret(root: HTMLElement): boolean {
   return true;
 }
 
+interface ActiveRefTrigger {
+  node: Text;
+  startOffset: number;
+  endOffset: number;
+  embed: boolean;
+  query: string;
+  rect: { left: number; top: number; bottom: number };
+}
+
+function detectActiveRefTrigger(root: HTMLElement): ActiveRefTrigger | null {
+  const selection = window.getSelection();
+  if (!selection || !selection.isCollapsed || selection.rangeCount === 0) return null;
+  const range = selection.getRangeAt(0);
+  const { startContainer, startOffset } = range;
+  if (startContainer.nodeType !== 3 || !root.contains(startContainer)) return null;
+
+  const text = startContainer.nodeValue ?? "";
+  const before = text.slice(0, startOffset);
+  const match = before.match(/(!?)\[\[([^\[\]\r\n]*)$/);
+  if (!match || match.index === undefined) return null;
+
+  const caretRect = range.getBoundingClientRect();
+  const fallbackRect = root.getBoundingClientRect();
+  const rect =
+    caretRect.width > 0 || caretRect.height > 0
+      ? { left: caretRect.left, top: caretRect.top, bottom: caretRect.bottom }
+      : { left: fallbackRect.left, top: fallbackRect.top, bottom: fallbackRect.bottom };
+
+  return {
+    node: startContainer as Text,
+    startOffset: match.index,
+    endOffset: startOffset,
+    embed: match[1] === "!",
+    query: match[2] ?? "",
+    rect,
+  };
+}
+
+interface RefPickerCandidate {
+  key: string;
+  ref: AdiRef;
+  kindLabel: string;
+  title: string;
+  subtitle: string;
+  searchText: string;
+}
+
+function RefAutocompletePopover({
+  trigger,
+  source,
+  activeIndex,
+  onActiveIndexChange,
+  onCandidatesChange,
+  onPick,
+}: {
+  trigger: ActiveRefTrigger;
+  source?: string;
+  activeIndex: number;
+  onActiveIndexChange: (index: number) => void;
+  onCandidatesChange: (candidates: RefPickerCandidate[]) => void;
+  onPick: (ref: AdiRef) => void;
+}) {
+  const tasksQuery = useQuery({
+    queryKey: tasksWorkspaceKey(source),
+    queryFn: loadTasksWorkspace(source),
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const agentsQuery = useQuery({
+    queryKey: chatQueryKeys.agents(source),
+    queryFn: ({ signal }) => getAgents(signal, source),
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedAgents(source)?.data,
+    initialDataUpdatedAt: () => savedAgents(source)?.savedAt,
+  });
+
+  const localAppsQuery = useQuery({
+    queryKey: ["home-apps", "local"],
+    queryFn: ({ signal }) => getLocalApps(signal),
+    enabled: !source,
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedLocalApps()?.data,
+    initialDataUpdatedAt: () => savedLocalApps()?.savedAt,
+  });
+
+  const fleetAppsQuery = useQuery({
+    queryKey: ["home-apps", "fleet"],
+    queryFn: ({ signal }) => getFleetMachines(signal),
+    enabled: Boolean(source),
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedFleetMachines()?.data,
+    initialDataUpdatedAt: () => savedFleetMachines()?.savedAt,
+  });
+
+  const knowledgeQuery = useQuery({
+    queryKey: knowledgeKey(source),
+    queryFn: loadKnowledge(source),
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const chatsQuery = useQuery({
+    queryKey: ["resource-block-conversations", source ?? ""],
+    queryFn: ({ signal }) => getConversationIndex(signal, source, { limit: 60 }),
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedConversationIndex(source, {})?.data,
+    initialDataUpdatedAt: () => savedConversationIndex(source, {})?.savedAt,
+  });
+
+  const allCandidates = useMemo<RefPickerCandidate[]>(() => {
+    const out: RefPickerCandidate[] = [];
+    const nodeProp = source ? { source } : {};
+
+    for (const task of tasksQuery.data?.tasks ?? []) {
+      const ref: AdiRef = { kind: "task", id: task.id, label: task.title, ...nodeProp };
+      out.push({
+        key: `task:${task.id}`,
+        ref,
+        kindLabel: "Task",
+        title: task.title,
+        subtitle: task.id,
+        searchText: `task ${task.id} ${task.title} ${task.project ?? ""}`.toLowerCase(),
+      });
+    }
+
+    const appsList = source
+      ? (fleetAppsQuery.data?.find((m) => m.id === source)?.apps ?? [])
+      : (localAppsQuery.data ?? []);
+    for (const app of appsList) {
+      const ref: AdiRef = { kind: "app", id: app.id, label: app.name, ...nodeProp };
+      out.push({
+        key: `app:${app.id}`,
+        ref,
+        kindLabel: "App",
+        title: app.name,
+        subtitle: app.host || app.id,
+        searchText: `app dashboard ${app.id} ${app.name} ${app.host ?? ""}`.toLowerCase(),
+      });
+    }
+
+    for (const agent of agentsQuery.data ?? []) {
+      const ref: AdiRef = {
+        kind: "agent",
+        name: agent.name,
+        ...(agent.displayName ? { label: agent.displayName } : {}),
+        ...nodeProp,
+      };
+      out.push({
+        key: `agent:${agent.name}`,
+        ref,
+        kindLabel: "Agent",
+        title: agent.displayName || agent.name,
+        subtitle: `@${agent.name}`,
+        searchText: `agent ${agent.name} ${agent.displayName ?? ""}`.toLowerCase(),
+      });
+    }
+
+    for (const base of knowledgeQuery.data?.bases ?? []) {
+      const ref: AdiRef = { kind: "knowledge", base: base.id, label: base.name, ...nodeProp };
+      out.push({
+        key: `kb:${base.id}`,
+        ref,
+        kindLabel: "Knowledge",
+        title: base.name,
+        subtitle: base.id,
+        searchText: `knowledge kb note ${base.id} ${base.name}`.toLowerCase(),
+      });
+    }
+
+    for (const conv of (chatsQuery.data?.conversations ?? []).slice(0, 30)) {
+      const ref: AdiRef = {
+        kind: "chat",
+        agent: conv.agent,
+        runId: conv.runId,
+        label: conv.title,
+        ...nodeProp,
+      };
+      out.push({
+        key: `chat:${conv.runId}`,
+        ref,
+        kindLabel: "Chat",
+        title: conv.title || conv.runId,
+        subtitle: `${conv.agent} · ${conv.runId}`,
+        searchText: `chat conversation ${conv.agent} ${conv.runId} ${conv.title}`.toLowerCase(),
+      });
+    }
+
+    return out;
+  }, [
+    source,
+    tasksQuery.data,
+    agentsQuery.data,
+    localAppsQuery.data,
+    fleetAppsQuery.data,
+    knowledgeQuery.data,
+    chatsQuery.data,
+  ]);
+
+  const filtered = useMemo(() => {
+    let raw = trigger.query.trim().toLowerCase();
+    if (raw.startsWith("adi:")) raw = raw.slice(4);
+    let kindFilter: AdiRefKind | null = null;
+    const colon = raw.indexOf(":");
+    if (colon > 0) {
+      const prefix = raw.slice(0, colon);
+      if (prefix === "task") kindFilter = "task";
+      else if (prefix === "app" || prefix === "dashboard") kindFilter = "app";
+      else if (prefix === "agent") kindFilter = "agent";
+      else if (prefix === "knowledge" || prefix === "kb" || prefix === "note")
+        kindFilter = "knowledge";
+      else if (prefix === "chat" || prefix === "conversation") kindFilter = "chat";
+      if (kindFilter) raw = raw.slice(colon + 1);
+    }
+
+    const matches = allCandidates.filter((item) => {
+      if (kindFilter && item.ref.kind !== kindFilter) return false;
+      if (!raw) return true;
+      return item.searchText.includes(raw);
+    });
+    return matches.slice(0, 12);
+  }, [allCandidates, trigger.query]);
+
+  useEffect(() => {
+    onCandidatesChange(filtered);
+  }, [filtered, onCandidatesChange]);
+
+  const clamped = filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0;
+
+  if (filtered.length === 0) return null;
+
+  const menuWidth = 300;
+  const maxMenuHeight = 250;
+  const left =
+    typeof window !== "undefined"
+      ? Math.max(8, Math.min(trigger.rect.left, window.innerWidth - menuWidth - 8))
+      : trigger.rect.left;
+  const openAbove =
+    typeof window !== "undefined" &&
+    trigger.rect.bottom + maxMenuHeight + 12 > window.innerHeight &&
+    trigger.rect.top > maxMenuHeight;
+  const top = openAbove
+    ? Math.max(8, trigger.rect.top - maxMenuHeight - 6)
+    : trigger.rect.bottom + 6;
+
+  return createPortal(
+    <div
+      role="listbox"
+      aria-label="Insert ADI reference"
+      data-slot="adi-ref-autocomplete"
+      className="bg-popover text-popover-foreground border-border fixed z-50 max-h-60 w-[300px] overflow-y-auto rounded-lg border p-1 shadow-lg"
+      style={{ left, top }}
+    >
+      <div className="text-muted-foreground flex items-center justify-between px-2 py-1 text-[10px] font-medium">
+        <span>{trigger.embed ? "Embed ADI block" : "Link ADI resource"}</span>
+        <span className="font-mono opacity-75">Enter / Tab</span>
+      </div>
+      {filtered.map((item, index) => {
+        const active = index === clamped;
+        return (
+          <button
+            key={item.key}
+            type="button"
+            role="option"
+            aria-selected={active}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              onPick(item.ref);
+            }}
+            onMouseEnter={() => onActiveIndexChange(index)}
+            className={cn(
+              "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+              active ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
+            )}
+          >
+            <span className="text-muted-foreground shrink-0">
+              <ResourceIcon kind={toVisualKind(item.ref.kind)} className="size-3.5" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate font-medium">{item.title}</span>
+              <span className="text-muted-foreground block truncate font-mono text-[10px]">
+                {item.subtitle}
+              </span>
+            </span>
+            <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-[10px]">
+              {item.kindLabel}
+            </span>
+          </button>
+        );
+      })}
+    </div>,
+    document.body,
+  );
+}
+
 export interface RichComposerInputProps {
   value: string;
   onChange: (value: string) => void;
@@ -305,14 +655,18 @@ export interface RichComposerInputProps {
   className: string;
   sendOnEnter: boolean;
   onSubmitShortcut: () => void;
+  /** Optional paired node petname used when suggesting `[[` references. */
+  source?: string;
+  /** Notifies callers whenever the serialized caret offset moves (for mid-text `@mention` menus). */
+  onCaretChange?: (caretOffset: number) => void;
   /** Return `true` to handle a key event before RichComposerInput's own shortcuts (e.g. @mention menu). */
   onKeyDownIntercept?: (event: React.KeyboardEvent<HTMLDivElement>) => boolean;
 }
 
 /**
  * Controlled inline-chip rich text input backed by canonical `[[kind:target|Label]]` strings.
- * Pasting ADI references (or typing a complete `[[...]]` token) renders live highlighted pills
- * inline while keeping the underlying draft and sent message plain canonical text.
+ * Pasting ADI references (or typing a complete `[[...]]` token or choosing from the `[[` picker)
+ * renders live highlighted pills inline while keeping the underlying draft and sent message plain canonical text.
  */
 export function RichComposerInput({
   value,
@@ -324,11 +678,21 @@ export function RichComposerInput({
   className,
   sendOnEnter,
   onSubmitShortcut,
+  source,
+  onCaretChange,
   onKeyDownIntercept,
 }: RichComposerInputProps) {
+  const queryClient = useContext(QueryClientContext);
   const editorRef = useRef<HTMLDivElement>(null);
   const composingRef = useRef(false);
   const lastSerializedRef = useRef<string | null>(null);
+  const [refTrigger, setRefTrigger] = useState<ActiveRefTrigger | null>(null);
+  const [refIndex, setRefIndex] = useState(0);
+  const refCandidatesRef = useRef<RefPickerCandidate[]>([]);
+
+  const handleCandidatesChange = useCallback((candidates: RefPickerCandidate[]) => {
+    refCandidatesRef.current = candidates;
+  }, []);
 
   const syncDomFromValue = useCallback((el: HTMLDivElement, nextValue: string) => {
     const current = serializeRichComposer(el);
@@ -351,14 +715,76 @@ export function RichComposerInput({
     syncDomFromValue(el, value);
   }, [value, syncDomFromValue]);
 
+  const refreshTriggers = useCallback(
+    (el: HTMLDivElement) => {
+      if (onCaretChange) {
+        onCaretChange(getSerializedCaretOffset(el));
+      }
+      if (!queryClient) {
+        setRefTrigger(null);
+        return;
+      }
+      const next = detectActiveRefTrigger(el);
+      setRefTrigger(next);
+      setRefIndex(0);
+    },
+    [onCaretChange, queryClient],
+  );
+
   const emitChange = useCallback(
     (el: HTMLDivElement) => {
       const serialized = serializeRichComposer(el);
       lastSerializedRef.current = serialized;
       el.dataset.empty = serialized.length === 0 ? "true" : "false";
       onChange(serialized);
+      refreshTriggers(el);
     },
-    [onChange],
+    [onChange, refreshTriggers],
+  );
+
+  const applyRefCandidate = useCallback(
+    (ref: AdiRef) => {
+      const el = editorRef.current;
+      const trigger = refTrigger;
+      if (!el || !trigger || !el.contains(trigger.node)) {
+        setRefTrigger(null);
+        return;
+      }
+      const fullRef: AdiRef = trigger.embed ? { ...ref, embed: true } : ref;
+      const rawToken = formatAdiRef(fullRef, { embed: trigger.embed });
+      const text = trigger.node.nodeValue ?? "";
+      const prefixText = text.slice(0, trigger.startOffset);
+      const suffixText = text.slice(trigger.endOffset);
+      const parent = trigger.node.parentNode;
+      if (!parent) return;
+
+      const chip = createChipElement(el.ownerDocument, fullRef, rawToken);
+      const needsTrailingSpace = !suffixText || !/^\s/.test(suffixText);
+      const afterNode = el.ownerDocument.createTextNode(
+        needsTrailingSpace ? ` ${suffixText}` : suffixText,
+      );
+
+      if (prefixText) {
+        parent.insertBefore(el.ownerDocument.createTextNode(prefixText), trigger.node);
+      }
+      parent.insertBefore(chip, trigger.node);
+      parent.insertBefore(afterNode, trigger.node);
+      parent.removeChild(trigger.node);
+
+      const selection = window.getSelection();
+      const nextRange = el.ownerDocument.createRange();
+      nextRange.setStart(afterNode, needsTrailingSpace ? 1 : 0);
+      nextRange.collapse(true);
+      selection?.removeAllRanges();
+      selection?.addRange(nextRange);
+
+      setRefTrigger(null);
+      setRefIndex(0);
+      refCandidatesRef.current = [];
+      el.focus({ preventScroll: true });
+      emitChange(el);
+    },
+    [emitChange, refTrigger],
   );
 
   const insertPlainOrRichText = useCallback(
@@ -402,171 +828,235 @@ export function RichComposerInput({
   );
 
   return (
-    <div
-      ref={editorRef}
-      data-slot="chat-composer-input"
-      data-rich-composer="true"
-      data-empty={value.length === 0 ? "true" : "false"}
-      data-placeholder={placeholder}
-      role="textbox"
-      aria-multiline="true"
-      aria-label={inputLabel}
-      aria-describedby={ariaDescribedBy || undefined}
-      aria-disabled={disabled || undefined}
-      contentEditable={!disabled}
-      suppressContentEditableWarning
-      tabIndex={disabled ? -1 : 0}
-      className={cn(
-        "composer-rich-input overflow-y-auto",
-        className,
-        disabled && "pointer-events-none cursor-not-allowed opacity-50",
-      )}
-      onCompositionStart={() => {
-        composingRef.current = true;
-      }}
-      onCompositionEnd={(event) => {
-        composingRef.current = false;
-        const el = event.currentTarget;
-        upgradeCompletedTokenBeforeCaret(el);
-        emitChange(el);
-      }}
-      onInput={(event) => {
-        const el = event.currentTarget;
-        if (!composingRef.current) {
-          upgradeCompletedTokenBeforeCaret(el);
-        }
-        emitChange(el);
-      }}
-      onClick={(event) => {
-        if (disabled) return;
-        const target = event.target as HTMLElement | null;
-        const removeBtn = target?.closest<HTMLElement>("[data-adi-remove='true']");
-        if (!removeBtn) return;
-        const chip = removeBtn.closest<HTMLSpanElement>("[data-adi-chip='true']");
-        if (!chip || !event.currentTarget.contains(chip)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const el = event.currentTarget;
-        const nextSibling = chip.nextSibling;
-        const prevSibling = chip.previousSibling;
-        chip.remove();
-        el.focus({ preventScroll: true });
-        if (nextSibling && nextSibling.nodeType === 3) {
-          const range = el.ownerDocument.createRange();
-          range.setStart(nextSibling, 0);
-          range.collapse(true);
-          const sel = window.getSelection();
-          sel?.removeAllRanges();
-          sel?.addRange(range);
-        } else if (prevSibling) {
-          placeCaretAfter(prevSibling);
-        }
-        emitChange(el);
-      }}
-      onPaste={(event) => {
-        if (disabled) return;
-        // Let ChatComposer's form-level handler attach pasted image/file binaries.
-        if (event.clipboardData.files.length > 0) return;
-
-        const extracted = extractPastedAdiText(event.clipboardData);
-        if (!extracted) return;
-        event.preventDefault();
-        insertPlainOrRichText(event.currentTarget, extracted.text, extracted.hasSingleRef);
-      }}
-      onCopy={(event) => {
-        const selection = window.getSelection();
-        if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
-        const range = selection.getRangeAt(0);
-        if (!event.currentTarget.contains(range.commonAncestorContainer)) return;
-
-        const temp = event.currentTarget.ownerDocument.createElement("div");
-        temp.appendChild(range.cloneContents());
-        const serialized = serializeRichComposer(temp);
-        if (!serialized) return;
-
-        event.preventDefault();
-        event.clipboardData.setData("text/plain", serialized);
-        const singleRef = parseAdiRefToken(serialized);
-        if (singleRef) {
-          event.clipboardData.setData("text/html", buildAdiRefClipboardHtml(singleRef, serialized));
-          try {
-            event.clipboardData.setData(ADI_REF_MIME, JSON.stringify(singleRef));
-          } catch {
-            /* Ignore custom MIME restrictions. */
-          }
-        }
-      }}
-      onCut={(event) => {
-        if (disabled) return;
-        const selection = window.getSelection();
-        if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
-        const range = selection.getRangeAt(0);
-        if (!event.currentTarget.contains(range.commonAncestorContainer)) return;
-
-        const temp = event.currentTarget.ownerDocument.createElement("div");
-        temp.appendChild(range.cloneContents());
-        const serialized = serializeRichComposer(temp);
-        if (!serialized) return;
-
-        event.preventDefault();
-        event.clipboardData.setData("text/plain", serialized);
-        const singleRef = parseAdiRefToken(serialized);
-        if (singleRef) {
-          event.clipboardData.setData("text/html", buildAdiRefClipboardHtml(singleRef, serialized));
-          try {
-            event.clipboardData.setData(ADI_REF_MIME, JSON.stringify(singleRef));
-          } catch {
-            /* Ignore custom MIME restrictions. */
-          }
-        }
-        range.deleteContents();
-        emitChange(event.currentTarget);
-      }}
-      onKeyDown={(event) => {
-        if (disabled) return;
-        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-        if (onKeyDownIntercept?.(event)) return;
-
-        if (event.key === "Backspace" || event.key === "Delete") {
-          const chip = findAdjacentChip(
-            event.currentTarget,
-            event.key === "Backspace" ? "backward" : "forward",
-          );
-          if (chip) {
-            event.preventDefault();
-            chip.remove();
-            emitChange(event.currentTarget);
-            return;
-          }
-        }
-
-        if (event.key === "Enter") {
-          const isPlainEnter = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
-          if (sendOnEnter && isPlainEnter) {
-            event.preventDefault();
-            onSubmitShortcut();
-            return;
-          }
-          event.preventDefault();
+    <>
+      <div
+        ref={editorRef}
+        data-slot="chat-composer-input"
+        data-rich-composer="true"
+        data-empty={value.length === 0 ? "true" : "false"}
+        data-placeholder={placeholder}
+        role="textbox"
+        aria-multiline="true"
+        aria-label={inputLabel}
+        aria-describedby={ariaDescribedBy || undefined}
+        aria-disabled={disabled || undefined}
+        contentEditable={!disabled}
+        suppressContentEditableWarning
+        tabIndex={disabled ? -1 : 0}
+        className={cn(
+          "composer-rich-input overflow-y-auto",
+          className,
+          disabled && "pointer-events-none cursor-not-allowed opacity-50",
+        )}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(event) => {
+          composingRef.current = false;
           const el = event.currentTarget;
-          const selection = window.getSelection();
-          if (selection && selection.rangeCount > 0 && el.contains(selection.anchorNode)) {
-            const range = selection.getRangeAt(0);
-            range.deleteContents();
-            const br = el.ownerDocument.createElement("br");
-            range.insertNode(br);
-            // If inserting a trailing break at the end of the editor, ensure a sentinel <br>
-            // exists so the caret visibly advances onto the new empty line.
-            if (!br.nextSibling) {
-              const sentinel = el.ownerDocument.createElement("br");
-              sentinel.dataset.adiSentinel = "true";
-              br.after(sentinel);
-            }
-            placeCaretAfter(br);
-            emitChange(el);
+          upgradeCompletedTokenBeforeCaret(el);
+          emitChange(el);
+        }}
+        onInput={(event) => {
+          const el = event.currentTarget;
+          if (!composingRef.current) {
+            upgradeCompletedTokenBeforeCaret(el);
           }
-        }
-      }}
-    />
+          emitChange(el);
+        }}
+        onKeyUp={(event) => {
+          if (
+            event.key === "ArrowLeft" ||
+            event.key === "ArrowRight" ||
+            event.key === "Home" ||
+            event.key === "End"
+          ) {
+            refreshTriggers(event.currentTarget);
+          }
+        }}
+        onBlur={() => {
+          setRefTrigger(null);
+        }}
+        onClick={(event) => {
+          if (disabled) return;
+          const target = event.target as HTMLElement | null;
+          const removeBtn = target?.closest<HTMLElement>("[data-adi-remove='true']");
+          if (!removeBtn) {
+            refreshTriggers(event.currentTarget);
+            return;
+          }
+          const chip = removeBtn.closest<HTMLSpanElement>("[data-adi-chip='true']");
+          if (!chip || !event.currentTarget.contains(chip)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const el = event.currentTarget;
+          const nextSibling = chip.nextSibling;
+          const prevSibling = chip.previousSibling;
+          chip.remove();
+          el.focus({ preventScroll: true });
+          if (nextSibling && nextSibling.nodeType === 3) {
+            const range = el.ownerDocument.createRange();
+            range.setStart(nextSibling, 0);
+            range.collapse(true);
+            const sel = window.getSelection();
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+          } else if (prevSibling) {
+            placeCaretAfter(prevSibling);
+          }
+          emitChange(el);
+        }}
+        onPaste={(event) => {
+          if (disabled) return;
+          // Let ChatComposer's form-level handler attach pasted image/file binaries.
+          if (event.clipboardData.files.length > 0) return;
+
+          const extracted = extractPastedAdiText(event.clipboardData);
+          if (!extracted) return;
+          event.preventDefault();
+          insertPlainOrRichText(event.currentTarget, extracted.text, extracted.hasSingleRef);
+        }}
+        onCopy={(event) => {
+          const selection = window.getSelection();
+          if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
+          const range = selection.getRangeAt(0);
+          if (!event.currentTarget.contains(range.commonAncestorContainer)) return;
+
+          const temp = event.currentTarget.ownerDocument.createElement("div");
+          temp.appendChild(range.cloneContents());
+          const serialized = serializeRichComposer(temp);
+          if (!serialized) return;
+
+          event.preventDefault();
+          event.clipboardData.setData("text/plain", serialized);
+          const singleRef = parseAdiRefToken(serialized);
+          if (singleRef) {
+            event.clipboardData.setData(
+              "text/html",
+              buildAdiRefClipboardHtml(singleRef, serialized),
+            );
+            try {
+              event.clipboardData.setData(ADI_REF_MIME, JSON.stringify(singleRef));
+            } catch {
+              /* Ignore custom MIME restrictions. */
+            }
+          }
+        }}
+        onCut={(event) => {
+          if (disabled) return;
+          const selection = window.getSelection();
+          if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
+          const range = selection.getRangeAt(0);
+          if (!event.currentTarget.contains(range.commonAncestorContainer)) return;
+
+          const temp = event.currentTarget.ownerDocument.createElement("div");
+          temp.appendChild(range.cloneContents());
+          const serialized = serializeRichComposer(temp);
+          if (!serialized) return;
+
+          event.preventDefault();
+          event.clipboardData.setData("text/plain", serialized);
+          const singleRef = parseAdiRefToken(serialized);
+          if (singleRef) {
+            event.clipboardData.setData(
+              "text/html",
+              buildAdiRefClipboardHtml(singleRef, serialized),
+            );
+            try {
+              event.clipboardData.setData(ADI_REF_MIME, JSON.stringify(singleRef));
+            } catch {
+              /* Ignore custom MIME restrictions. */
+            }
+          }
+          range.deleteContents();
+          emitChange(event.currentTarget);
+        }}
+        onKeyDown={(event) => {
+          if (disabled) return;
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+
+          if (refTrigger && refCandidatesRef.current.length > 0) {
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setRefIndex((idx) => (idx + 1) % refCandidatesRef.current.length);
+              return;
+            }
+            if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setRefIndex(
+                (idx) =>
+                  (idx - 1 + refCandidatesRef.current.length) % refCandidatesRef.current.length,
+              );
+              return;
+            }
+            if (event.key === "Enter" || event.key === "Tab") {
+              event.preventDefault();
+              const chosen =
+                refCandidatesRef.current[Math.min(refIndex, refCandidatesRef.current.length - 1)];
+              if (chosen) applyRefCandidate(chosen.ref);
+              return;
+            }
+            if (event.key === "Escape") {
+              event.preventDefault();
+              setRefTrigger(null);
+              return;
+            }
+          }
+
+          if (onKeyDownIntercept?.(event)) return;
+
+          if (event.key === "Backspace" || event.key === "Delete") {
+            const chip = findAdjacentChip(
+              event.currentTarget,
+              event.key === "Backspace" ? "backward" : "forward",
+            );
+            if (chip) {
+              event.preventDefault();
+              chip.remove();
+              emitChange(event.currentTarget);
+              return;
+            }
+          }
+
+          if (event.key === "Enter") {
+            const isPlainEnter =
+              !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
+            if (sendOnEnter && isPlainEnter) {
+              event.preventDefault();
+              onSubmitShortcut();
+              return;
+            }
+            event.preventDefault();
+            const el = event.currentTarget;
+            const selection = window.getSelection();
+            if (selection && selection.rangeCount > 0 && el.contains(selection.anchorNode)) {
+              const range = selection.getRangeAt(0);
+              range.deleteContents();
+              const br = el.ownerDocument.createElement("br");
+              range.insertNode(br);
+              // If inserting a trailing break at the end of the editor, ensure a sentinel <br>
+              // exists so the caret visibly advances onto the new empty line.
+              if (!br.nextSibling) {
+                const sentinel = el.ownerDocument.createElement("br");
+                sentinel.dataset.adiSentinel = "true";
+                br.after(sentinel);
+              }
+              placeCaretAfter(br);
+              emitChange(el);
+            }
+          }
+        }}
+      />
+      {refTrigger && queryClient ? (
+        <RefAutocompletePopover
+          trigger={refTrigger}
+          source={source}
+          activeIndex={refIndex}
+          onActiveIndexChange={setRefIndex}
+          onCandidatesChange={handleCandidatesChange}
+          onPick={applyRefCandidate}
+        />
+      ) : null}
+    </>
   );
 }

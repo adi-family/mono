@@ -80,6 +80,19 @@ pub(crate) enum ToolsCommand {
     Cat { id: String },
     /// Print the resolved path of a tool's script (its owned file, or the linked target).
     Path { id: String },
+    /// Read, set, or clear a tool's optional `ui.html` interactive snippet template.
+    Ui {
+        id: String,
+        /// Write `ui.html` from this file path (use `-` to read from stdin).
+        #[arg(long)]
+        set: Option<String>,
+        /// Remove the tool's `ui.html` template.
+        #[arg(long)]
+        clear: bool,
+        /// Print the resolved `ui.html` path instead of its contents.
+        #[arg(long)]
+        path: bool,
+    },
     /// Run a tool, forwarding every following argument to it. Inherits this terminal's stdio and
     /// exits with the tool's exit code — this is what the `.bin/<name>` shims exec.
     Run {
@@ -212,6 +225,39 @@ pub(crate) fn run_tools(adi: Adi, command: ToolsCommand) -> Result<(), String> {
             let path = store.script_path(&id).map_err(|e| e.to_string())?;
             println!("{}", path.display());
         }
+        ToolsCommand::Ui {
+            id,
+            set,
+            clear,
+            path,
+        } => {
+            if path {
+                let ui_path = store.ui_path(&id).map_err(|e| e.to_string())?;
+                println!("{}", ui_path.display());
+            } else if clear {
+                store.write_ui(&id, "").map_err(|e| e.to_string())?;
+                println!("Cleared UI snippet for {id}.");
+            } else if let Some(src) = set {
+                let html = if src == "-" {
+                    use std::io::Read as _;
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("failed to read stdin: {e}"))?;
+                    buf
+                } else {
+                    std::fs::read_to_string(&src)
+                        .map_err(|e| format!("failed to read {src}: {e}"))?
+                };
+                store.write_ui(&id, &html).map_err(|e| e.to_string())?;
+                let ui_path = store.ui_path(&id).map_err(|e| e.to_string())?;
+                println!("Saved UI snippet to {}.", ui_path.display());
+            } else if let Some(html) = store.read_ui(&id).map_err(|e| e.to_string())? {
+                print!("{html}");
+            } else {
+                return Err(format!("tool `{id}` has no ui.html snippet"));
+            }
+        }
         ToolsCommand::Run { id, args } => {
             // Resolve the working dir: a project-scoped tool runs in its project directory, a
             // global tool in the store root (the store's default).
@@ -296,8 +342,9 @@ fn print_tool(tool: &Tool) {
     } else {
         "owned"
     };
+    let ui_tag = if tool.has_ui { " · ui" } else { "" };
     println!(
-        "{} — {} [{state}] {} · {source} · .bin/{}",
+        "{} — {} [{state}] {} · {source} · .bin/{}{ui_tag}",
         tool.id,
         tool.display_name(),
         tool.runtime(),

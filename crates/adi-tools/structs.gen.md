@@ -149,6 +149,7 @@ A registered tool: its id (the directory name under `tools/`) plus its loaded `M
 pub struct Tool {
     pub id: String,
     pub manifest: Manifest,
+    pub has_ui: bool,
 }
 ```
 

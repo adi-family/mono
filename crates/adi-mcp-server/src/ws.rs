@@ -228,6 +228,10 @@ pub(crate) async fn write_text<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> 
     write_frame(w, OP_TEXT, text.as_bytes()).await
 }
 
+pub(crate) async fn write_ping<W: AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) -> Result<()> {
+    write_frame(w, OP_PING, payload).await
+}
+
 pub(crate) async fn write_pong<W: AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) -> Result<()> {
     write_frame(w, OP_PONG, payload).await
 }

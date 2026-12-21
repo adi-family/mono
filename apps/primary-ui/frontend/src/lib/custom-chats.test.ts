@@ -12,12 +12,15 @@ import {
   customChatHref,
   detectCustomChatAtMention,
   findDirectUserRoom,
+  isOwnCustomChatMessage,
   participantKey,
   participantMentionHandle,
+  removeSavedCustomChat,
   roomReplyRuleHint,
   type CustomChatParticipant,
   type CustomChatSummary,
 } from "./custom-chats";
+import { mergeReorderedSubset } from "../components/chat-sidebar/useAgentDrag";
 
 describe("custom chat routes", () => {
   it("keeps custom chat URLs on the chat route without colliding with runId", () => {
@@ -89,7 +92,7 @@ describe("custom chat helpers", () => {
     );
   });
 
-  it("disambiguates cross-machine agent handles and detects @node:agent mentions", () => {
+  it("disambiguates cross-machine agent handles (including @local:<name>) and detects caret-aware mentions", () => {
     const localAdi: CustomChatParticipant = { kind: "agent", id: "adi-agent", label: "ADI Local" };
     const remoteAdi: CustomChatParticipant = {
       kind: "agent",
@@ -104,9 +107,10 @@ describe("custom chat helpers", () => {
       source: "hetzner-nosh",
     };
     const room = [localAdi, remoteAdi, uniqueRemote];
-    assert.equal(participantMentionHandle(localAdi, room), "adi-agent");
+    assert.equal(participantMentionHandle(localAdi, room), "local:adi-agent");
     assert.equal(participantMentionHandle(remoteAdi, room), "hetzner-nosh:adi-agent");
     assert.equal(participantMentionHandle(uniqueRemote, room), "ihor-base");
+    assert.equal(participantMentionHandle(localAdi, [localAdi, uniqueRemote]), "adi-agent");
     assert.equal(agentRunningKey("adi-agent", "hetzner-nosh"), "hetzner-nosh:adi-agent");
     assert.equal(agentRunningKey("adi-agent"), "adi-agent");
 
@@ -115,6 +119,87 @@ describe("custom chat helpers", () => {
       end: 21,
       query: "hetzner-nosh:adi",
     });
+    assert.deepEqual(detectCustomChatAtMention("hey @local:ad please review", 13), {
+      start: 4,
+      end: 13,
+      query: "local:ad",
+    });
     assert.equal(detectCustomChatAtMention("see [[adi:task:T-1@hetzner-nosh|Task]]"), null);
+  });
+
+  it("identifies own messages for local and remote hub viewers", () => {
+    assert.equal(
+      isOwnCustomChatMessage(
+        { sender_kind: "user", sender_id: "local" },
+        { viewerId: "local", source: undefined, askingUser: null },
+      ),
+      true,
+    );
+    assert.equal(
+      isOwnCustomChatMessage(
+        { sender_kind: "user", sender_id: "alice-laptop" },
+        { viewerId: "alice-laptop", source: "studio", askingUser: "alice" },
+      ),
+      true,
+    );
+    assert.equal(
+      isOwnCustomChatMessage(
+        { sender_kind: "user", sender_id: "local" },
+        { viewerId: "alice-laptop", source: "studio", askingUser: "alice" },
+      ),
+      false,
+    );
+    assert.equal(
+      isOwnCustomChatMessage(
+        { sender_kind: "agent", sender_id: "local" },
+        { viewerId: "local", source: undefined, askingUser: null },
+      ),
+      false,
+    );
+  });
+
+  it("preserves agent-mode interleaving when reordering a custom-chat subset", () => {
+    const full = ['["","a"]', "custom:1", '["","b"]', "custom:2", '["","c"]'];
+    assert.deepEqual(mergeReorderedSubset(full, ["custom:2", "custom:1"]), [
+      '["","a"]',
+      "custom:2",
+      '["","b"]',
+      "custom:1",
+      '["","c"]',
+    ]);
+    // Brand-new custom chat dragged into first position stays grouped without flattening agents.
+    assert.deepEqual(mergeReorderedSubset(full, ["custom:3", "custom:2", "custom:1"]), [
+      '["","a"]',
+      "custom:3",
+      "custom:2",
+      '["","b"]',
+      "custom:1",
+      '["","c"]',
+    ]);
+  });
+
+  it("removes deleted room entries from saved storage", () => {
+    const backing = new Map<string, string>();
+    const storage = {
+      get length() {
+        return backing.size;
+      },
+      clear: () => backing.clear(),
+      getItem: (k: string) => backing.get(k) ?? null,
+      key: (i: number) => Array.from(backing.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+    } satisfies Storage;
+    storage.setItem("adi.custom-chats.room.v1::cc-gone", '{"savedAt":1,"payload":{}}');
+    storage.setItem("adi.custom-chats.room.v1:studio:cc-gone", '{"savedAt":1,"payload":{}}');
+    removeSavedCustomChat("cc-gone", undefined, storage);
+    assert.equal(storage.getItem("adi.custom-chats.room.v1::cc-gone"), null);
+    assert.notEqual(storage.getItem("adi.custom-chats.room.v1:studio:cc-gone"), null);
+    removeSavedCustomChat("cc-gone", "studio", storage);
+    assert.equal(storage.getItem("adi.custom-chats.room.v1:studio:cc-gone"), null);
   });
 });

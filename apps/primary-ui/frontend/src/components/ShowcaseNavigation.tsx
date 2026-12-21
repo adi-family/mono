@@ -3,6 +3,7 @@ import {
   BarChart3,
   BookOpen,
   FolderOpen,
+  LayoutGrid,
   ListTree,
   MessageSquare,
   Plug,
@@ -19,6 +20,7 @@ import { EventLogButton } from "./EventLog";
 
 const pages: ReadonlyArray<{ to: string; label: string; icon: LucideIcon; end?: boolean }> = [
   { to: "/chats", label: "Chats", icon: MessageSquare },
+  { to: "/apps", label: "Apps", icon: LayoutGrid },
   { to: "/tasks", label: "Tasks", icon: ListTree },
   { to: "/knowledge", label: "Knowledge", icon: BookOpen },
   { to: "/files", label: "Files", icon: FolderOpen },

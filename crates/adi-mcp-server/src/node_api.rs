@@ -191,6 +191,22 @@ impl NodeApi {
         Ok(serde_json::from_value(raw)?)
     }
 
+    /// Detach a single ADI node from `grant_id` (`POST /api/mcp-bridge/nodes/detach`).
+    ///
+    /// # Errors
+    /// Returns [`Error::Upstream`] if `adi-mcpd` or `mcp-router` fails.
+    pub fn detach_grant_node(&self, grant_id: &str, node_id: &str) -> Result<bool> {
+        let val = self.request(
+            reqwest::Method::POST,
+            "/api/mcp-bridge/nodes/detach",
+            Some(&json!({ "grant_id": grant_id, "node_id": node_id })),
+        )?;
+        Ok(val
+            .get("detached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
     /// Create or update a grant locally (`POST /api/mcp-bridge/grants/save`).
     ///
     /// # Errors
