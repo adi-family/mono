@@ -21,6 +21,7 @@ import {
   renameConversation,
   savedConversationIndex,
   starConversation,
+  type AgentConversationsPage,
   type Conversation,
   type ConversationIndex,
   type ConversationIndexOptions,
@@ -426,6 +427,16 @@ function useListState() {
         { queryKey: chatQueryKeys.allIndexes },
         (index) => index && patchIndex(index, key, overlay),
       );
+      client.setQueriesData<AgentConversationsPage>(
+        { queryKey: chatQueryKeys.allAgentThreads },
+        (page) =>
+          page && {
+            ...page,
+            conversations: page.conversations
+              .map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
+              .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
+          },
+      );
       activeThreadsStore.patchAllViews(key, (row) => {
         const next = { ...row, ...overlay };
         return includeHidden || !next.hidden || next.pendingQuestion ? next : null;
@@ -436,7 +447,9 @@ function useListState() {
           .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
       );
       const refPosition = sourceList.indexOf(ref.source);
-      const invalidations: Promise<void>[] = [];
+      const invalidations: Promise<void>[] = [
+        client.invalidateQueries({ queryKey: chatQueryKeys.allAgentThreads }),
+      ];
       if (refPosition === -1 || !liveIndexes[refPosition]) {
         invalidations.push(client.invalidateQueries({ queryKey: chatQueryKeys.allIndexes }));
       }

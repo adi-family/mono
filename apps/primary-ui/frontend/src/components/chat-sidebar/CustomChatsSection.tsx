@@ -10,6 +10,7 @@ import { callRoomKeyForCustomChat } from "../../lib/call-protocol";
 import { agentRunningKey, type CustomChatSummary } from "../../lib/custom-chats";
 import type { FleetNode } from "../../lib/users";
 import { AgentAvatar } from "../AgentAvatar";
+import { SidebarDragLines } from "./SidebarDragLines";
 import { isContextMenuKey, type AgentDragState } from "./sidebar-utils";
 
 export interface ContextMenuTriggerEvent {
@@ -154,8 +155,8 @@ export function CustomChatSidebarRow({
         <div
           data-slot="app-custom-chat-card"
           className={cn(
-            "group hover:bg-foreground/5 flex w-full min-w-0 items-center gap-1 rounded-lg py-1.5 pr-1 pl-2 transition-colors",
-            canDrag && "cursor-grab select-none active:cursor-grabbing",
+            "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1 pl-1.5 transition-colors",
+            canDrag && "select-none",
             isActive && "bg-foreground/6",
             room.hidden && "opacity-60",
           )}
@@ -171,14 +172,12 @@ export function CustomChatSidebarRow({
             });
           }}
         >
+          {canDrag && <SidebarDragLines />}
           <button
             type="button"
             draggable={false}
             aria-current={isActive ? "page" : undefined}
-            className={cn(
-              "focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2",
-              canDrag && "cursor-grab active:cursor-grabbing",
-            )}
+            className="focus-visible:ring-ring flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2"
             onClick={() => {
               if (suppressClickKeyRef.current === itemKey) return;
               onOpenRoom(room.id);
@@ -229,7 +228,7 @@ export function CustomChatSidebarRow({
             draggable={false}
             aria-label={`Actions for ${room.title}`}
             title="Chat actions"
-            className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-md opacity-0 outline-none transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 pointer-coarse:opacity-100"
+            className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md opacity-0 outline-none transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 pointer-coarse:opacity-100"
             onPointerDown={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.stopPropagation();
@@ -269,19 +268,22 @@ export function CustomChatDragPreview({
         width: drag.rect.width,
         transform: `translate3d(${drag.rect.left + drag.dx}px, ${drag.rect.top + drag.dy}px, 0) scale(1.02)`,
       }}
-      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-grabbing items-center gap-2 rounded-lg border px-2 py-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
+      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-2 pl-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
     >
-      <RoomIcon room={room} agentsByKey={agentsByKey} />
-      <span className="min-w-0 flex-1">
-        <span className="text-foreground block truncate text-[13px] leading-5 font-medium">
-          {room.title}
-        </span>
-        {subtitle && (
-          <span className="text-muted-foreground mt-0.5 block truncate text-[11px] leading-4">
-            {subtitle}
+      <SidebarDragLines active />
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <RoomIcon room={room} agentsByKey={agentsByKey} />
+        <span className="min-w-0 flex-1">
+          <span className="text-foreground block truncate text-[13px] leading-5 font-medium">
+            {room.title}
           </span>
-        )}
-      </span>
+          {subtitle && (
+            <span className="text-muted-foreground mt-0.5 block truncate text-[11px] leading-4">
+              {subtitle}
+            </span>
+          )}
+        </span>
+      </div>
     </div>,
     document.body,
   );

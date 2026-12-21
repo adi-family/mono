@@ -151,13 +151,13 @@ export function ChatBody({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 overflow-y-auto px-6 py-8 text-center">
+    <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 py-8 text-center">
       {loading ? (
-        <p role="status" className="text-muted-foreground text-sm">
+        <p role="status" className="text-muted-foreground my-auto text-sm">
           {active ? "Loading conversation…" : "Loading agents…"}
         </p>
       ) : active ? (
-        <>
+        <div className="my-auto flex flex-col items-center gap-2">
           {/* With no transcript to show, the failure is the content. */}
           <p className="text-muted-foreground text-sm">This conversation could not be loaded.</p>
           {conversationError && (
@@ -168,7 +168,7 @@ export function ChatBody({
           <Button type="button" size="sm" variant="ghost" onClick={onRetry}>
             Retry
           </Button>
-        </>
+        </div>
       ) : (
         <NewChatSetup />
       )}

@@ -1,14 +1,14 @@
 import { memo, useState, type RefObject } from "react";
-import { ChevronDown, Plus } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
-import { agentLoadMoreSize, agentPageSize } from "../../lib/app-chat-queries";
 import type { ConversationGroup, ConversationSection } from "../../lib/app-chat-sidebar";
 import { sourceName } from "../../lib/app-chat-sources";
 import { conversationHref } from "../../lib/app-chat-transcript";
 import { AgentCardContent } from "./AgentCardContent";
 import { ConversationRow } from "./ConversationRow";
+import { SidebarDragLines } from "./SidebarDragLines";
 import { isContextMenuKey, type SidebarSectionActions } from "./sidebar-utils";
 
 export const ConversationSectionItem = memo(function ConversationSectionItem({
@@ -17,7 +17,6 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
   group,
   hasQuery,
   isSelectedAgent,
-  isComposingForAgent,
   activeHref,
   isDragging,
   dragHeight,
@@ -31,7 +30,7 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
   group: ConversationGroup;
   hasQuery: boolean;
   isSelectedAgent: boolean;
-  isComposingForAgent: boolean;
+  isComposingForAgent?: boolean;
   activeHref: string | null;
   isDragging: boolean;
   dragHeight: number | undefined;
@@ -44,34 +43,13 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
   const [visibleCountMap, setVisibleCountMap] = useState<Record<string, number>>({});
 
   const agentMeta = section.agent;
-  const defaultCollapsed = agentMeta !== undefined;
-  const isCollapsed = !hasQuery && (collapsedMap[sectionKey] ?? defaultCollapsed);
-  const isNativeAgentPaged = agentMeta !== undefined && section.pages.length > 0;
-  const localLimit =
-    group === "machine"
-      ? (visibleCountMap[sectionKey] ?? 5)
-      : group === "agent" && !isNativeAgentPaged
-        ? (visibleCountMap[sectionKey] ?? agentPageSize)
-        : undefined;
+  const isCollapsed = !hasQuery && (collapsedMap[sectionKey] ?? false);
+  const localLimit = group === "machine" ? (visibleCountMap[sectionKey] ?? 5) : undefined;
 
-  const visibleConversations = (() => {
-    if (hasQuery || localLimit === undefined) return section.conversations;
-    if (group === "machine") return section.conversations.slice(0, localLimit);
-    let regularShown = 0;
-    return section.conversations.filter((conversation) => {
-      const held =
-        conversation.pendingQuestion ||
-        conversation.running ||
-        conversation.awaiting ||
-        conversation.starred;
-      if (held) return true;
-      if (regularShown < localLimit) {
-        regularShown += 1;
-        return true;
-      }
-      return activeHref !== null && conversationHref(conversation) === activeHref;
-    });
-  })();
+  const visibleConversations =
+    agentMeta || hasQuery || localLimit === undefined
+      ? section.conversations
+      : section.conversations.slice(0, localLimit);
 
   const hiddenCount = Math.max(0, section.conversations.length - visibleConversations.length);
   const remaining =
@@ -109,8 +87,8 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
             <div
               data-slot="app-agent-card"
               className={cn(
-                "hover:bg-foreground/5 flex w-full min-w-0 items-center gap-1 rounded-lg py-1.5 pr-1 pl-2 transition-colors",
-                canDragAgent && "cursor-grab select-none active:cursor-grabbing",
+                "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-2 pl-1.5 transition-colors",
+                canDragAgent && "select-none",
                 isSelectedAgent && "bg-foreground/6",
               )}
               onMouseEnter={(event) => {
@@ -127,8 +105,7 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
                 actionsRef.current.hoverPopoverRef.current?.hide(section.key);
               }}
               onPointerDown={(event) => {
-                if (canDragAgent)
-                  actionsRef.current.beginAgentDrag(event, section.key, isCollapsed);
+                if (canDragAgent) actionsRef.current.beginAgentDrag(event, section.key, true);
               }}
               onContextMenu={(event) => {
                 if (!agentMeta.record) return;
@@ -143,19 +120,17 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
                 });
               }}
             >
+              {canDragAgent && <SidebarDragLines />}
               <button
                 type="button"
                 draggable={false}
                 data-slot="app-agent-open"
-                className={cn(
-                  "focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2",
-                  canDragAgent && "cursor-grab active:cursor-grabbing",
-                  !agentMeta.launchable && "cursor-default",
-                )}
+                className="focus-visible:ring-ring flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2"
                 onClick={() => {
                   if (actionsRef.current.suppressClickKeyRef.current === section.key) return;
                   if (agentMeta.launchable)
                     actionsRef.current.newConversationOn(agentMeta.source, agentMeta.name);
+                  else actionsRef.current.openAgent(agentMeta.source, agentMeta.name);
                 }}
                 onKeyDown={(event) => {
                   if (agentMeta.record && isContextMenuKey(event)) {
@@ -173,28 +148,6 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
                 }}
               >
                 <AgentCardContent agent={agentMeta} />
-              </button>
-              <button
-                type="button"
-                draggable={false}
-                data-slot="app-conversation-group-toggle"
-                aria-expanded={!isCollapsed}
-                aria-label={
-                  isCollapsed
-                    ? `Expand ${agentMeta.displayName}`
-                    : `Collapse ${agentMeta.displayName}`
-                }
-                className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2"
-                onPointerDown={(event) => event.stopPropagation()}
-                onClick={toggleCollapsed}
-              >
-                <ChevronDown
-                  aria-hidden="true"
-                  className={cn(
-                    "size-3.5 shrink-0 transition-transform",
-                    isCollapsed && "-rotate-90",
-                  )}
-                />
               </button>
             </div>
           )}
@@ -220,72 +173,51 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
           </h3>
         )
       )}
-      <div
-        hidden={isCollapsed || isDragging}
-        className={cn(
-          agentMeta
-            ? "border-border/60 ml-3.5 border-l pl-2.5"
-            : section.label && "border-border/60 ml-2 border-l pl-2",
-        )}
-      >
-        <ul className="space-y-0.5">
-          {visibleConversations.map((conversation) => {
-            const href = conversationHref(conversation);
-            return (
-              <ConversationRow
-                key={href}
-                conversation={conversation}
-                compact={Boolean(agentMeta)}
-                group={group}
-                isActive={activeHref !== null && href === activeHref}
-                sourceCount={sourceCount}
-                now={now}
-                actionsRef={actionsRef}
-              />
-            );
-          })}
-        </ul>
-        {remaining > 0 && !hasQuery && (
-          <button
-            type="button"
-            className="text-muted-foreground focus-visible:ring-ring hover:text-foreground mt-1 rounded px-2 py-1.5 text-left text-[11px] outline-none focus-visible:ring-2"
-            data-slot="app-conversation-group-more"
-            onClick={() => {
-              if (localLimit !== undefined && hiddenCount > 0)
-                setVisibleCountMap((current) => ({
-                  ...current,
-                  [sectionKey]: localLimit + (group === "agent" ? agentLoadMoreSize : 5),
-                }));
-              if (hiddenCount === 0)
-                section.pages.forEach((page) => {
-                  if (page.total > page.loaded)
-                    actionsRef.current.loadMore(page.source, page.agent ?? page.project);
-                });
-            }}
-          >
-            Load more · {remaining} older
-          </button>
-        )}
-        {agentMeta?.launchable && (
-          <button
-            type="button"
-            data-slot="app-agent-new-chat"
-            data-agent={agentMeta.name}
-            data-source={agentMeta.source ?? ""}
-            aria-current={isComposingForAgent ? "page" : undefined}
-            className={cn(
-              "focus-visible:ring-ring mt-0.5 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset",
-              isComposingForAgent
-                ? "bg-foreground/8 text-foreground"
-                : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
-            )}
-            onClick={() => actionsRef.current.newConversationOn(agentMeta.source, agentMeta.name)}
-          >
-            <Plus aria-hidden="true" className="size-3.5 shrink-0" />
-            <span>New Chat</span>
-          </button>
-        )}
-      </div>
+      {!agentMeta && (
+        <div
+          hidden={isCollapsed || isDragging}
+          className={cn(section.label && "border-border/60 ml-2 border-l pl-2")}
+        >
+          <ul className="space-y-0.5">
+            {visibleConversations.map((conversation) => {
+              const href = conversationHref(conversation);
+              return (
+                <ConversationRow
+                  key={href}
+                  conversation={conversation}
+                  compact={false}
+                  group={group}
+                  isActive={activeHref !== null && href === activeHref}
+                  sourceCount={sourceCount}
+                  now={now}
+                  actionsRef={actionsRef}
+                />
+              );
+            })}
+          </ul>
+          {remaining > 0 && !hasQuery && (
+            <button
+              type="button"
+              className="text-muted-foreground focus-visible:ring-ring hover:text-foreground mt-1 rounded px-2 py-1.5 text-left text-[11px] outline-none focus-visible:ring-2"
+              data-slot="app-conversation-group-more"
+              onClick={() => {
+                if (localLimit !== undefined && hiddenCount > 0)
+                  setVisibleCountMap((current) => ({
+                    ...current,
+                    [sectionKey]: localLimit + 5,
+                  }));
+                if (hiddenCount === 0)
+                  section.pages.forEach((page) => {
+                    if (page.total > page.loaded)
+                      actionsRef.current.loadMore(page.source, page.agent ?? page.project);
+                  });
+              }}
+            >
+              Load more · {remaining} older
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 });

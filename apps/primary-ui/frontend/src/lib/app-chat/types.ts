@@ -72,6 +72,23 @@ export interface ConversationIndexOptions {
   groupMore?: Record<string, number>;
 }
 
+export interface AgentConversationsPageOptions {
+  /** `true` asks for hidden conversations alone; `"include"` includes hidden alongside listed ones. */
+  hidden?: boolean | "include";
+  filter?: "all" | "starred" | "mine" | "me";
+  limit: number;
+  offset: number;
+}
+
+export interface AgentConversationsPage {
+  conversations: Conversation[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasNext: boolean;
+  hasPrev: boolean;
+}
+
 export interface ConversationGroup {
   project?: string;
   agent?: string;

@@ -9,6 +9,7 @@ import {
   conversationSections,
   matchesConversationFilter,
   orderUnifiedSidebarItems,
+  paginationTokens,
   pinnedChatItemKey,
   pinnedConversations,
   reorderAgentKeys,
@@ -500,4 +501,15 @@ test("orderUnifiedSidebarItems interleaves pinned chats, custom chats, and agent
     orderUnifiedSidebarItems(items, persistedOrder, "project").map((item) => item.key),
     [pinnedNew, pinned1, room1, agentA, agentB],
   );
+});
+
+test("paginationTokens produces compact page lists with ellipses for long histories", () => {
+  assert.deepEqual(paginationTokens(1, 0), []);
+  assert.deepEqual(paginationTokens(1, 1), [1]);
+  assert.deepEqual(paginationTokens(3, 5), [1, 2, 3, 4, 5]);
+  assert.deepEqual(paginationTokens(1, 10), [1, 2, 3, 4, "ellipsis-right", 10]);
+  assert.deepEqual(paginationTokens(3, 10), [1, 2, 3, 4, "ellipsis-right", 10]);
+  assert.deepEqual(paginationTokens(5, 10), [1, "ellipsis-left", 4, 5, 6, "ellipsis-right", 10]);
+  assert.deepEqual(paginationTokens(8, 10), [1, "ellipsis-left", 7, 8, 9, 10]);
+  assert.deepEqual(paginationTokens(10, 10), [1, "ellipsis-left", 7, 8, 9, 10]);
 });

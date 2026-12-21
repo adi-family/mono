@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   AppChatError,
   answerQuestion,
+  getAgentConversationsPage,
   getAgents,
   getConversation,
   getConversationIndex,
@@ -1274,4 +1275,62 @@ test("a stored value in an unknown shape is dropped instead of reaching the page
   assert.equal(savedConversationIndex(undefined, { filter: "me" }, storage), undefined);
   assert.equal(savedConversation(ref, {}, storage), undefined);
   assert.equal(savedVoice(storage), undefined);
+});
+
+test("getAgentConversationsPage paginates and filters a single agent's runs via REST fallback", async () => {
+  mockResponse({
+    name: "designer",
+    answerable: true,
+    interactive: false,
+    runs: [
+      { run_id: "r1", title: "First", last_activity: 100, launched_by: "human" },
+      { run_id: "r2", title: "Second", last_activity: 200, launched_by: "human" },
+      { run_id: "r3", title: "Hidden", last_activity: 300, hidden: true, launched_by: "human" },
+      { run_id: "r4", title: "Third", last_activity: 400, launched_by: "human" },
+      { run_id: "r5", title: "Cron", last_activity: 500, launched_by: "trigger" },
+    ],
+  });
+
+  const page1 = await getAgentConversationsPage("designer", "laptop-b", {
+    limit: 2,
+    offset: 0,
+    hidden: false,
+  });
+  assert.equal(calls[0].url, "/api/app/node/laptop-b/api/agents/runs");
+  assert.deepEqual(body(0), { name: "designer" });
+  assert.equal(page1.total, 4);
+  assert.equal(page1.hasPrev, false);
+  assert.equal(page1.hasNext, true);
+  assert.deepEqual(
+    page1.conversations.map((c) => [c.runId, c.source]),
+    [
+      ["r5", "laptop-b"],
+      ["r4", "laptop-b"],
+    ],
+  );
+
+  const page2 = await getAgentConversationsPage("designer", undefined, {
+    limit: 2,
+    offset: 2,
+    hidden: false,
+  });
+  assert.equal(page2.total, 4);
+  assert.equal(page2.hasPrev, true);
+  assert.equal(page2.hasNext, false);
+  assert.deepEqual(
+    page2.conversations.map((c) => c.runId),
+    ["r2", "r1"],
+  );
+
+  const mineOnly = await getAgentConversationsPage("designer", undefined, {
+    limit: 10,
+    offset: 0,
+    hidden: "include",
+    filter: "mine",
+  });
+  assert.equal(mineOnly.total, 4);
+  assert.deepEqual(
+    mineOnly.conversations.map((c) => c.runId),
+    ["r4", "r3", "r2", "r1"],
+  );
 });

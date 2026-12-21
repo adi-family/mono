@@ -9,6 +9,7 @@ import {
   conversationsIndexToWire,
   conversationToWire,
   graphqlActiveThreads,
+  graphqlAgentConversationsPage,
   graphqlAnswerQuestionWire,
   graphqlCancelQueuedMessageWire,
   graphqlConversationsWire,
@@ -31,6 +32,8 @@ import type {
   Agent,
   AgentAttachment,
   AgentAwait,
+  AgentConversationsPage,
+  AgentConversationsPageOptions,
   AgentPeek,
   AgentStep,
   AgentTurn,
@@ -306,6 +309,83 @@ export async function getConversations(
   options?: ConversationIndexOptions,
 ): Promise<Conversation[]> {
   return (await getConversationIndex(signal, source, options)).conversations;
+}
+
+function matchesAgentPageFilter(
+  conversation: Conversation,
+  options: AgentConversationsPageOptions,
+): boolean {
+  if (options.hidden === true) {
+    if (!conversation.hidden || conversation.pendingQuestion) return false;
+  } else if (options.hidden !== "include") {
+    if (conversation.hidden && !conversation.pendingQuestion) return false;
+  }
+  if (options.filter === "mine" || options.filter === "me") {
+    const launcher = conversation.launchedBy ?? "";
+    const human = launcher === "human" || launcher.startsWith("human:");
+    if (!human) return false;
+    if (options.filter === "me") {
+      const user = launcher === "human" ? null : launcher.slice("human:".length) || null;
+      if (user !== (conversation.askingUser ?? null)) return false;
+    }
+  }
+  return true;
+}
+
+export async function getAgentConversationsPage(
+  agentName: string,
+  source: string | undefined,
+  options: AgentConversationsPageOptions,
+  signal?: AbortSignal,
+): Promise<AgentConversationsPage> {
+  const limit = Math.max(1, Math.floor(options.limit));
+  const offset = Math.max(0, Math.floor(options.offset));
+  const serverFilter =
+    options.filter && options.filter !== "all" && options.filter !== "starred"
+      ? options.filter
+      : undefined;
+
+  if (IS_PRIMARY_APP) {
+    try {
+      const gql = await graphqlAgentConversationsPage(
+        source,
+        {
+          agent: agentName,
+          ...(options.hidden === "include" ? {} : { hidden: options.hidden === true }),
+          ...(serverFilter ? { filter: serverFilter } : {}),
+          limit,
+          offset,
+        },
+        signal,
+      );
+      const parsed = conversationIndexOf(gql.wire, source);
+      return {
+        conversations: parsed.conversations,
+        total: gql.total,
+        limit: gql.limit,
+        offset: gql.offset,
+        hasNext: gql.hasNext,
+        hasPrev: gql.hasPrev,
+      };
+    } catch (cause) {
+      if (!isRemoteGraphqlUnavailable(source, cause)) throw cause;
+    }
+  }
+
+  const raw = await request("/agents/runs", signal, { name: agentName }, source);
+  const all = conversationIndexOf({ agents: [raw] }, source).conversations.filter((conv) =>
+    matchesAgentPageFilter(conv, options),
+  );
+  const items = all.slice(offset, offset + limit);
+  const total = all.length;
+  return {
+    conversations: items,
+    total,
+    limit,
+    offset,
+    hasNext: offset + items.length < total,
+    hasPrev: offset > 0,
+  };
 }
 
 /** Turns in the first transcript page. A reply's response always carries exactly this page. */

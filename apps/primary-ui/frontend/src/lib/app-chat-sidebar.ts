@@ -86,6 +86,35 @@ export interface ConversationSectionsOptions {
   agentOrder?: string[];
 }
 
+export type PageToken = number | "ellipsis-left" | "ellipsis-right";
+
+/** Builds a compact, stable list of page buttons with ellipses for paginated thread lists. */
+export function paginationTokens(currentPage: number, totalPages: number): PageToken[] {
+  if (totalPages <= 0) return [];
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, index) => index + 1);
+  }
+  const page = Math.min(Math.max(1, Math.floor(currentPage)), totalPages);
+  const tokens: PageToken[] = [1];
+  let start: number;
+  let end: number;
+  if (page <= 3) {
+    start = 2;
+    end = 4;
+  } else if (page >= totalPages - 2) {
+    start = totalPages - 3;
+    end = totalPages - 1;
+  } else {
+    start = page - 1;
+    end = page + 1;
+  }
+  if (start > 2) tokens.push("ellipsis-left");
+  for (let p = start; p <= end; p += 1) tokens.push(p);
+  if (end < totalPages - 1) tokens.push("ellipsis-right");
+  tokens.push(totalPages);
+  return tokens;
+}
+
 export function reorderAgentKeys(
   currentKeys: readonly string[],
   draggedKey: string,

@@ -40,6 +40,7 @@ export interface SidebarSectionActions {
   setContextTarget: (target: ChatContextTarget | null) => void;
   setAgentContextTarget: (target: AgentContextTarget | null) => void;
   openConversation: (conversation: Conversation) => void;
+  openAgent: (source: string | undefined, agent: string) => void;
   newConversationOn: (source: string | undefined, agent: string) => void;
   hideChat: (conversation: Conversation, hidden?: boolean) => Promise<void>;
   loadMore: (source?: string, groupKey?: string) => void;

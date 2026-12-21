@@ -82,6 +82,7 @@ export function AppChatSidebar() {
     includeHidden,
     group,
     openConversation,
+    openAgent,
     newConversation,
     newConversationOn,
   } = useChatSelection();
@@ -501,6 +502,7 @@ export function AppChatSidebar() {
     setContextTarget: openChatContextTarget,
     setAgentContextTarget: openAgentContextTarget,
     openConversation,
+    openAgent,
     newConversationOn,
     hideChat,
     loadMore,
@@ -515,6 +517,7 @@ export function AppChatSidebar() {
     setContextTarget: openChatContextTarget,
     setAgentContextTarget: openAgentContextTarget,
     openConversation,
+    openAgent,
     newConversationOn,
     hideChat,
     loadMore,

@@ -10,6 +10,7 @@ import { useCall } from "../../lib/call-context";
 import { callRoomKeyForConversation } from "../../lib/call-protocol";
 import { agentRunningKey } from "../../lib/custom-chats";
 import { AgentAvatar } from "../AgentAvatar";
+import { SidebarDragLines } from "./SidebarDragLines";
 import {
   conversationStatusDotClass,
   isContextMenuKey,
@@ -97,8 +98,8 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
         <div
           data-slot="app-pinned-chat-card"
           className={cn(
-            "group hover:bg-foreground/5 flex w-full min-w-0 items-center gap-1 rounded-lg py-1.5 pr-1 pl-2 transition-colors",
-            canDrag && "cursor-grab select-none active:cursor-grabbing",
+            "group hover:bg-foreground/5 flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg py-1.5 pr-1 pl-1.5 transition-colors",
+            canDrag && "select-none",
             isActive && "bg-foreground/8",
             conversation.hidden && !isActive && "opacity-60",
           )}
@@ -114,6 +115,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
             });
           }}
         >
+          {canDrag && <SidebarDragLines />}
           <a
             href={href}
             draggable={false}
@@ -123,10 +125,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
             data-run={conversation.runId}
             aria-current={isActive ? "page" : undefined}
             title={conversation.title}
-            className={cn(
-              "focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2",
-              canDrag && "cursor-grab active:cursor-grabbing",
-            )}
+            className="focus-visible:ring-ring flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2"
             onDragStart={(event) => event.preventDefault()}
             onClick={(event) => {
               if (suppressClickKeyRef.current === itemKey) {
@@ -205,7 +204,7 @@ export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
             data-slot="app-pinned-chat-unstar"
             aria-label={`Unstar ${conversation.title}`}
             title="Unstar chat"
-            className="text-amber-500/80 hover:bg-foreground/10 hover:text-amber-500 focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2"
+            className="text-amber-500/80 hover:bg-foreground/10 hover:text-amber-500 focus-visible:ring-ring flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2"
             onPointerDown={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.preventDefault();
@@ -247,25 +246,33 @@ export function PinnedChatDragPreview({
         width: drag.rect.width,
         transform: `translate3d(${drag.rect.left + drag.dx}px, ${drag.rect.top + drag.dy}px, 0) scale(1.02)`,
       }}
-      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-grabbing items-center gap-2 rounded-lg border px-2 py-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
+      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-1 pl-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
     >
-      <AgentAvatar avatar={matchedAgent?.avatar} source={conversation.source} size="xs" />
-      <span className="min-w-0 flex-1">
-        <span className="text-foreground block truncate text-[13px] leading-5 font-medium">
-          {conversation.title}
-        </span>
-        <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
-          <span
-            className={cn("size-2 shrink-0 rounded-full", conversationStatusDotClass(conversation))}
-          />
-          <span className="min-w-0 flex-1 truncate">
-            {agentLabel}
-            {machineLabel && <> · {machineLabel}</>}
-            {statusLabel && <> · {statusLabel}</>}
+      <SidebarDragLines active />
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <AgentAvatar avatar={matchedAgent?.avatar} source={conversation.source} size="xs" />
+        <span className="min-w-0 flex-1">
+          <span className="text-foreground block truncate text-[13px] leading-5 font-medium">
+            {conversation.title}
+          </span>
+          <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
+            <span
+              className={cn(
+                "size-2 shrink-0 rounded-full",
+                conversationStatusDotClass(conversation),
+              )}
+            />
+            <span className="min-w-0 flex-1 truncate">
+              {agentLabel}
+              {machineLabel && <> · {machineLabel}</>}
+              {statusLabel && <> · {statusLabel}</>}
+            </span>
           </span>
         </span>
+      </div>
+      <span className="flex size-6 shrink-0 items-center justify-center">
+        <Star className="size-3.5 shrink-0 fill-current text-amber-500/80" />
       </span>
-      <Star className="size-3.5 shrink-0 fill-current text-amber-500/80" />
     </div>,
     document.body,
   );

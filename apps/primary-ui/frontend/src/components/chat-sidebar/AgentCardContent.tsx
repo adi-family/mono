@@ -1,10 +1,10 @@
 import { createPortal } from "react-dom";
-import { ChevronDown } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
 import type { ConversationSection } from "../../lib/app-chat-sidebar";
 import { AgentAvatar } from "../AgentAvatar";
+import { SidebarDragLines } from "./SidebarDragLines";
 import { agentStatusDotClass, type AgentDragState } from "./sidebar-utils";
 
 type AgentSectionMeta = NonNullable<ConversationSection["agent"]>;
@@ -92,12 +92,12 @@ export function AgentDragPreview({
         width: drag.rect.width,
         transform: `translate3d(${drag.rect.left + drag.dx}px, ${drag.rect.top + drag.dy}px, 0) scale(1.02)`,
       }}
-      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-grabbing items-center gap-2 rounded-lg border px-2 py-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
+      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-pointer items-center gap-1.5 rounded-lg border py-1.5 pr-2 pl-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
     >
-      <AgentCardContent agent={agent} interactive={false} />
-      <ChevronDown
-        className={cn("text-muted-foreground size-3.5 shrink-0", drag.collapsed && "-rotate-90")}
-      />
+      <SidebarDragLines active />
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <AgentCardContent agent={agent} interactive={false} />
+      </div>
     </div>,
     document.body,
   );

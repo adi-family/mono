@@ -186,6 +186,60 @@ export async function graphqlConversationsWire(
   };
 }
 
+export async function graphqlAgentConversationsPage(
+  source: string | undefined,
+  vars: {
+    agent: string;
+    hidden?: boolean;
+    filter?: string;
+    limit: number;
+    offset: number;
+  },
+  signal?: AbortSignal,
+): Promise<{
+  wire: JsonObject;
+  total: number;
+  limit: number;
+  offset: number;
+  hasNext: boolean;
+  hasPrev: boolean;
+  found: boolean;
+}> {
+  const { agents } = await graphqlRequest(
+    source,
+    ConversationsDocument,
+    {
+      agents: [vars.agent],
+      ...(vars.hidden === undefined ? {} : { hidden: vars.hidden }),
+      ...(vars.filter ? { filter: vars.filter } : {}),
+      chatLimit: vars.limit,
+      chatOffset: vars.offset,
+    },
+    signal,
+  );
+  const entry = agents.find((a) => a.name === vars.agent) ?? agents[0];
+  if (!entry) {
+    return {
+      wire: { total: 0, asking_user: null, groups: [], agents: [] },
+      total: 0,
+      limit: vars.limit,
+      offset: vars.offset,
+      hasNext: false,
+      hasPrev: vars.offset > 0,
+      found: false,
+    };
+  }
+  return {
+    wire: conversationsIndexToWire([entry], "agent"),
+    total: entry.conversations.total,
+    limit: entry.conversations.limit,
+    offset: entry.conversations.offset,
+    hasNext: entry.conversations.hasNext,
+    hasPrev: entry.conversations.hasPrev,
+    found: true,
+  };
+}
+
 export async function graphqlActiveThreads(
   source: string | undefined,
   vars: {

@@ -310,6 +310,12 @@ function useSelectionState() {
     navigate(href);
   }
 
+  function openAgent(source: string | undefined, name: string) {
+    const href = newChatHref(name, source);
+    if (`${pathname}${search}` === href) return;
+    navigate(href);
+  }
+
   /** Starts a new chat, inferring the machine from the agent choice and the last launch. */
   function newConversation(name?: string) {
     const saved = savedLaunch();
@@ -425,6 +431,7 @@ function useSelectionState() {
     isCurrentSelection: (key: string) =>
       latestSelection.current.key === key && isChatRoute(latestSelection.current.pathname),
     openConversation,
+    openAgent,
     rememberRunAgent,
     newConversation,
     newConversationOn,
