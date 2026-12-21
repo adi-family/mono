@@ -13,6 +13,7 @@ import { formatAwait } from "../../lib/app-chat-awaits";
 import type { DraftImage } from "../../lib/app-chat-composer";
 import { AppChatAttachments } from "../AppChatTranscript";
 import { ChatMicrophone } from "../ChatMicrophone";
+import { renderTurnsContext } from "../../lib/voice-realtime";
 import { RichComposerInput } from "../RichComposerInput";
 import { PendingMcpAuth } from "./PendingMcpAuth";
 
@@ -171,6 +172,13 @@ export function ChatComposerDock({
         <ChatMicrophone
           key={selectionKey}
           onText={onAppendDraft}
+          chat={{
+            agent: active?.agent ?? selected?.displayName ?? selected?.name,
+            context: () => renderTurnsContext(snapshot?.turns),
+            onCommit: (text) => {
+              void onSend(text, "regular");
+            },
+          }}
           disabledReason={disabledReason}
           onBusyChange={setVoiceBusy}
         />

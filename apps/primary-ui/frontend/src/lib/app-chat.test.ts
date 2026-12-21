@@ -18,6 +18,7 @@ import {
   renameConversation,
   starConversation,
   hideConversation,
+  createRealtimeSession,
   getVoice,
   transcribeAudio,
   cancelAwait,
@@ -664,11 +665,56 @@ test("dictation reuses local engines and sends raw audio rather than a chat repl
   });
   assert.equal((await getVoice()).default_engine, "openai");
   assert.equal(calls[0].url, "/api/app/voice");
+  mockResponse({
+    engines: [
+      { id: "browser", label: "Browser", ready: true, in_browser: true, detail: "Built in" },
+    ],
+    default_engine: "browser",
+    agents: [
+      {
+        id: "openai",
+        label: "OpenAI Live",
+        ready: false,
+        model: "gpt-realtime",
+        detail: "set VOICE_AGENT_OPENAI_API_KEY to talk with OpenAI Live",
+      },
+      {
+        id: "gemini",
+        label: "Gemini Live",
+        ready: true,
+        model: "gemini-live-1",
+        detail: "gemini-live-1 — talks with you, then sends",
+      },
+    ],
+    default_agent: "gemini",
+  });
+  const liveVoice = await getVoice();
+  assert.equal(liveVoice.default_agent, "gemini");
+  assert.deepEqual(
+    liveVoice.agents.map((item) => item.id),
+    ["openai", "gemini"],
+  );
+  mockResponse({
+    provider: "gemini",
+    client_secret: "auth_tokens/test-token",
+    model: "gemini-live-1",
+    webrtc_url: "https://generativelanguage.googleapis.com/v1beta/interactions/int-1:webrtc",
+    expires_at: 1_797_829_200,
+  });
+  const liveSession = await createRealtimeSession({
+    provider: "gemini",
+    agent: "designer",
+    context: "User: hello",
+  });
+  assert.equal(liveSession.provider, "gemini");
+  assert.equal(liveSession.client_secret, "auth_tokens/test-token");
+  assert.equal(calls[2].url, "/api/app/voice/realtime/session");
+  assert.deepEqual(body(2), { provider: "gemini", agent: "designer", context: "User: hello" });
   mockResponse({ text: "Recognized words" });
   const clip = new Blob(["fixture-audio"], { type: "audio/webm;codecs=opus" });
   assert.equal(await transcribeAudio(clip, "openai"), "Recognized words");
-  assert.equal(calls[1].url, "/api/app/voice/transcribe?engine=openai");
-  assert.equal(calls[1].init?.body, clip);
+  assert.equal(calls[3].url, "/api/app/voice/transcribe?engine=openai");
+  assert.equal(calls[3].init?.body, clip);
   mockResponse({ error: "Missing transcription key" }, 400);
   await assert.rejects(transcribeAudio(clip, "openai"), /Missing transcription key/);
 });

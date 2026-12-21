@@ -1777,13 +1777,18 @@ pub async fn transcribe(engine: &str, mime: &str, audio: &[u8]) -> Result<Transc
 
 /// Mint a short-lived key and the address to use it at, for one voice-agent call.
 ///
-/// JSON, not raw bytes like [`transcribe`]: the body is a little context, not a clip. The reply
-/// carries the *ephemeral* key — the account key never leaves the server (`handlers::voice`).
+/// JSON, not raw bytes like [`transcribe`]: the body is a little context plus the live provider
+/// (`"openai"` or `"gemini"`), not a clip. The reply carries the *ephemeral* credential — the
+/// account key never leaves the server (`handlers::voice`).
 pub async fn realtime_session(
+    provider: Option<&str>,
     agent: Option<&str>,
     context: &str,
 ) -> Result<RealtimeSessionDto, String> {
     let body = RealtimeSessionRequest {
+        provider: provider
+            .map(str::to_string)
+            .filter(|p| !p.trim().is_empty()),
         agent: agent.map(str::to_string).filter(|a| !a.trim().is_empty()),
         context: (!context.trim().is_empty()).then(|| context.to_string()),
     };

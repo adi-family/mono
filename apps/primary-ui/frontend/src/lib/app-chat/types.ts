@@ -241,3 +241,38 @@ export interface VoiceEngine {
   in_browser: boolean;
   detail: string;
 }
+
+export interface VoiceAgent {
+  id: string;
+  label: string;
+  ready: boolean;
+  model: string;
+  detail: string;
+}
+
+export interface VoiceState {
+  engines: VoiceEngine[];
+  default_engine: string;
+  agents: VoiceAgent[];
+  default_agent: string;
+}
+
+export interface RealtimeSessionRequest {
+  provider?: string;
+  agent?: string;
+  context?: string;
+}
+
+export interface RealtimeSession {
+  provider: string;
+  transport: "webrtc" | "websocket";
+  client_secret: string;
+  model: string;
+  webrtc_url: string;
+  ws_url: string;
+  ws_protocols: string[];
+  initial_events: Record<string, unknown>[];
+  input_sample_rate?: number;
+  output_sample_rate?: number;
+  expires_at?: number;
+}

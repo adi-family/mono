@@ -4,7 +4,7 @@
 
 > The adi control-panel UI: a Leptos (Rust→wasm) single-page app, built by Trunk and embedded into adi-app.
 
-112 structs · 35 enums · 5 type aliases across 44 files.
+111 structs · 37 enums · 5 type aliases across 44 files.
 
 ## Index
 
@@ -51,7 +51,7 @@
 - [`src/state.rs`](#srcstaters) — `RailGrouping`, `State`, `Tables`, `SessionFilter`, `SessionGroup`, `ChatDrawer`, `StoreBrowser`, `RowMenu`, `SessionMenu`, `StoreMenu`, `StoreDraft`, `FilesState`, `ProjectsForm`, `TasksForm`, `DashboardsForm`, `MarketplaceForm`, `Destination`, `ToolsForm`, `SecretsForm`, `KnowledgeConsole`, `DbConsole`, `ToolEditor`, `ToolRunView`, `AgentsForm`, `MetaForm`, `TriggersForm`, `TriggersLogView`, `HookLogView`, `TermWatch`, `HookEditor`, `AgentsWatch`, `Form`, `MeshForm`, `FleetForm`, `LlmBackendsForm`, `WorkflowsConsole`, `EmbeddingsConsole`, `ChannelsConsole`, `FleetUnlock`, `Status`, `Simulate`, `Flash`, `LastAgent`, `SessionSources`
 - [`src/ui.rs`](#srcuirs) — `LogPhase`
 - [`src/update.rs`](#srcupdaters) — `UpdateWatch`
-- [`src/voice.rs`](#srcvoicers) — `AgentChat`, `PickerArgs`, `Session`, `RealtimeLive`
+- [`src/voice.rs`](#srcvoicers) — `AgentChat`, `PickerArgs`, `Session`, `RealtimeLive`, `LiveEvent`
 
 ---
 
@@ -2701,14 +2701,13 @@ The engine chooser: a caret under the microphone, and the list it opens.
 ```rust
 struct PickerArgs {
     engines: RwSignal<Vec<VoiceEngineDto>>,
+    agents: RwSignal<Vec<VoiceAgentDto>>,
     engine: RwSignal<String>,
     picking: RwSignal<bool>,
     state: RwSignal<MicState>,
     anchor: NodeRef<html::Div>,
     menu_style: RwSignal<String>,
     chat_present: bool,
-    agent_ready: RwSignal<bool>,
-    agent_detail: RwSignal<String>,
 }
 ```
 
@@ -2729,15 +2728,50 @@ enum Session {
 }
 ```
 
-### struct `RealtimeLive`
+### enum `RealtimeLive`
 
-A live voice-agent call's handles, held so a press — or the agent finishing — can end it cleanly: stop the microphone (or the browser keeps its recording dot lit), close the peer connection, and take the playback element back out of the page.
+A live voice-agent call's handles, held so a press — or the agent finishing — can end it cleanly: stop the microphone (or the browser keeps its recording dot lit), close the transport, and release audio playback resources.
 
 ```rust
-struct RealtimeLive {
-    pc: RtcPeerConnection,
-    audio: HtmlMediaElement,
-    mic: MediaStream,
+enum RealtimeLive {
+    WebRtc {
+        pc: RtcPeerConnection,
+        channel: Rc<RefCell<Option<RtcDataChannel>>>,
+        is_gemini: bool,
+        audio: HtmlMediaElement,
+        mic: MediaStream,
+    },
+    WebSocket {
+        ws: WebSocket,
+        audio_ctx: AudioContext,
+        processor: ScriptProcessorNode,
+        active_sources: Rc<RefCell<Vec<AudioBufferSourceNode>>>,
+        mic: MediaStream,
+    },
+}
+```
+
+### enum `LiveEvent`
+
+Parsed inbound event from any supported live voice provider.
+
+```rust
+enum LiveEvent {
+    Ignore,
+    GeminiConnected,
+    SessionUpdated,
+    ElevenLabsMetadata {
+        output_sample_rate: Option<u32>,
+    },
+    AudioBase64(String),
+    InterruptAudio,
+    Ping(i64),
+    Commit {
+        text: String,
+        call_id: Option<String>,
+    },
+    Error(String),
+    Ended,
 }
 ```
 

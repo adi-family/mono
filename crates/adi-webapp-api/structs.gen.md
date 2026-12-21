@@ -4,7 +4,7 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-492 structs · 27 enums · 2 type aliases across 19 files.
+493 structs · 27 enums · 2 type aliases across 19 files.
 
 ## Index
 
@@ -23,7 +23,7 @@
 - [`src/handlers/shared_assets.rs`](#srchandlersshared_assetsrs) — `Settings`
 - [`src/handlers/update.rs`](#srchandlersupdaters) — `Installing`
 - [`src/handlers/usage_events.rs`](#srchandlersusage_eventsrs) — `DashboardCreated`, `MarketplaceInstalled`, `FleetInviteCreated`
-- [`src/handlers/voice.rs`](#srchandlersvoicers) — `Wire`, `Engine`
+- [`src/handlers/voice.rs`](#srchandlersvoicers) — `Wire`, `Engine`, `AgentProvider`
 - [`src/http.rs`](#srchttprs) — `Request`
 - [`src/origin.rs`](#srcoriginrs) — `Refusal`
 - [`src/types.rs`](#srctypesrs) — `Health`, `UpdateState`, `ChangelogEntry`, `ChangelogPage`, `SystemStatus`, `SystemService`, `SystemAction`, `SystemSetup`, `RunSystemAction`, `SetSystemPower`, `Accepted`, `DiagnosticReport`, `SharedAssetsMode`, `SharedAssetsState`, `SetSharedAssets`, `UsageEventsState`, `SetUsageEvents`, `Range`, `Lease`, `PortsState`, `ProcessUsage`, `UsedPort`, `UsedPorts`, `LeaseRef`, `ReserveResponse`, `ReleaseResponse`, `MeshState`, `MeshForward`, `MeshPortRef`, `MeshPeerRef`, `MeshForwardRef`, `MeshListenRef`, `FleetState`, `FleetNode`, `FleetRef`, `FleetRename`, `FleetGrantRef`, `FleetInstructions`, `FleetInvite`, `FleetJoinRef`, `FleetInviteRequest`, `FleetInvites`, `FleetPendingInvite`, `FleetInviteCancel`, `FleetJoined`, `Project`, `ProjectsState`, `NewProject`, `ProjectRef`, `RenameProject`, `ProjectRenamed`, `StartService`, `StartResult`, `StopResult`, `NewService`, `NewServiceDocker`, `ServiceState`, `ServicePort`, `ProjectService`, `ProjectDetail`, `TaskRow`, `TasksState`, `NewTask`, `UpdateTask`, `TaskConversationsState`, `TaskConversationDto`, `TaskActivityDto`, `TaskDetailState`, `TaskRef`, `CompleteTask`, `GiveUpTask`, `ToolDto`, `ToolsState`, `NewTool`, `LinkTool`, `ToolRef`, `ToolScript`, `WriteToolScript`, `ToolUi`, `WriteToolUi`, `RunTool`, `ToolRunResult`, `McpValueDto`, `McpTransportDto`, `McpOAuthStatusDto`, `McpOAuthStarted`, `McpServerDto`, `McpServersState`, `SaveMcpServer`, `McpServerRef`, `McpOAuthRef`, `McpAppToolsReq`, `McpAppToolDto`, `McpAppToolsResp`, `McpAppAgentCatalogReq`, `McpAppServerCatalogDto`, `McpAppAgentCatalogResp`, `McpAppResourceReq`, `McpAppCspDto`, `McpAppResourceResp`, `McpAppCallReq`, `McpAppRpcResp`, `AgentFormSpec`, `AgentSetupPreset`, `AgentSetupSecret`, `AgentBackendOption`, `AgentFormField`, `AgentFieldOwner`, `AgentFormOption`, `AgentFormFieldKind`, `AgentBackendRowDto`, `AgentDto`, `AgentsState`, `CanSpawnRuleDto`, `SpawnedByDto`, `SpawnRefusalDto`, `ProjectRunLimit`, `SetRunLimit`, `SetSpawnPolicy`, `SpawnRuleEdit`, `SetAutoTitle`, `SaveAgent`, `AgentRef`, `SetAgentAvatar`, `RunAgent`, `AgentRunOverrides`, `TranscriptView`, `RunRef`, `RunSteps`, `AgentSteps`, `HideRun`, `StarRun`, `RenameRun`, `ReplyToRun`, `QueueMode`, `AgentAttachment`, `AnswerRun`, `AgentQuestion`, `AgentChoice`, `AgentAsk`, `PendingAsk`, `PendingAsks`, `AgentGoal`, `PromptsOf`, `AgentPrompt`, `AgentPrompts`, `GoalsOf`, `SetGoal`, `CloseGoal`, `AgentGoals`, `AgentAwaitMcpAuth`, `AgentAwait`, `IgnoreAwait`, `AgentAwaits`, `UnqueueFromRun`, `RewindConversation`, `AgentTurn`, `TurnMarker`, `AgentToolStatus`, `AgentStep`, `EventVisibility`, `AgentTurnMetrics`, `AgentCapabilities`, `RunState`, `AgentRunInfo`, `AgentRunOutcome`, `AgentRuns`, `AllAgentRuns`, `UserConfig`, `CustomChatParticipantKind`, `CustomChatParticipant`, `CustomChatAgentLink`, `CustomChatMessage`, `CustomChatRoom`, `CustomChatSummary`, `CustomChatsState`, `CustomChatRoomView`, `CreateCustomChat`, `SendCustomChatMessage`, `UpdateCustomChat`, `CustomChatRef`, `RunGroup`, `AgentRunResult`, `ReviewRun`, `AgentReviewStarted`, `AgentKeys`, `AgentPeek`, `AgentStepRef`, `AgentToolUse`, `AgentChatStats`, `AgentTokenSource`, `AgentRepeatShape`, `AgentTokenSite`, `AgentTokenSplit`, `AgentRepeat`, `AgentNearDup`, `AgentTokens`, `SimulateAgent`, `AgentToken`, `AgentSimSection`, `AgentSimField`, `AgentSimFieldKind`, `AgentSimTool`, `AgentSimState`, `AgentSimBlock`, `SimulateTurn`, `AgentSimResult`, `AgentSimTurn`, `MetaState`, `TriggerKindOption`, `TriggerRuntimeOption`, `TriggerPresetField`, `TriggerPreset`, `HookSecretStatus`, `TriggerDto`, `TriggersState`, `EventTypeDto`, `SaveTrigger`, `EmitEvent`, `EmitAck`, `TriggerRef`, `TriggerFireResult`, `TriggerLog`, `RelayKey`, `HookAck`, `WorkflowsState`, `WorkflowDto`, `WorkflowRef`, `RunWorkflow`, `WorkflowStarted`, `RunsQuery`, `RunsState`, `RunDto`, `WorkflowRunRef`, `RunDetailDto`, `StepDto`, `RewindRun`, `FileEntry`, `FilesRef`, `DirListing`, `FileContent`, `WriteFile`, `FsRef`, `FsListing`, `FsContent`, `FsGitBaseRef`, `FsGitBaseContent`, `FsGitLogRef`, `FsGitCommit`, `FsGitLog`, `FsWrite`, `FsCreate`, `FsBinaryContent`, `FsWriteBinary`, `FsSqliteRef`, `FsSqliteTables`, `FsSqliteSchema`, `FsSqliteQuery`, `ProjectHookDto`, `WorkspaceDto`, `WorkspacesState`, `WorkspacesRef`, `NewWorkspace`, `WorkspaceRef`, `ProjectHookRef`, `NewProjectHook`, `WorkspaceCreateResult`, `ProjectHookRunResult`, `WorkspaceTermRef`, `WorkspaceTermKeys`, `WorkspaceTerm`, `ProjectHookLog`, `HiveService`, `HiveState`, `FrontDoorStatus`, `Dashboard`, `NewDashboard`, `DashboardsState`, `DashboardCreated`, `DashboardTemplate`, `DashboardTemplatesState`, `DashboardRef`, `SetDashboardProject`, `TransferMode`, `TransferDashboard`, `DashboardTransferred`, `MarketplaceState`, `MarketplaceSource`, `MarketplaceApp`, `MarketplaceQuestion`, `MarketplaceRelease`, `MarketplacePublisher`, `MarketplaceElementPreview`, `MarketplaceBundleStatus`, `MarketplaceBundleInstall`, `MarketplaceBundleElement`, `MarketplaceMedia`, `MarketplaceMediaKind`, `MarketplaceInstall`, `InstallMarketplaceApp`, `UninstallMarketplaceElement`, `StartMarketplaceApp`, `StartMarketplaceService`, `UpdateMarketplaceApp`, `UpdateMarketplaceBundle`, `AddMarketplaceSource`, `MarketplaceDone`, `FleetDashboards`, `NodeDashboards`, `NodeDashboard`, `UnlockNode`, `FleetNodes`, `FleetNodeAccess`, `FleetReach`, `NodeReach`, `Reach`, `NodeServiceRef`, `SecretDto`, `OAuthInfoDto`, `SetOAuthSecret`, `SecretsState`, `SetSecret`, `SecretRef`, `RevealedSecret`, `MySecretDto`, `MySecretsState`, `SetMySecret`, `WrapDto`, `RemoveMySecret`, `SetMySettings`, `SetSecretsPolicy`, `SecretsPolicyState`, `DbInfoDto`, `DbState`, `DbScope`, `DbColumnDto`, `DbTableDto`, `DbTablesState`, `DbSchema`, `DbQuery`, `DbQueryResult`, `DbExecResult`, `LimitRuleDto`, `ProbeDto`, `LlmBackendDto`, `HoldDto`, `LlmBackendsDto`, `ContextWarningDto`, `DanglingRowDto`, `LlmSettingsDto`, `SaveLlmBackend`, `LlmBackendRef`, `SaveLlmSettings`, `TestLlmBackend`, `TestResultDto`, `ListBackendModelsRequest`, `BackendModelOptionDto`, `BackendModelsDto`, `EmbeddingBackendDto`, `EmbeddingBackendsDto`, `ConsumerIndexStatusDto`, `ConsumerAssignmentDto`, `SaveEmbeddingBackend`, `EmbeddingBackendRef`, `SaveEmbeddingSettings`, `TestEmbeddingBackend`, `ReembedConsumerRequest`, `ReembedConsumerDto`, `LlmQuery`, `LlmCallRef`, `LlmTokens`, `LlmCallDto`, `LlmGroupDto`, `LlmSummary`, `LlmBucketDto`, `LlmCalls`, `LlmHeaderDto`, `LlmBlockDto`, `LlmCallDetail`, `LlmEventCountDto`, `ApiError`, `KnowledgeBaseDto`, `KnowledgeProviderDto`, `KnowledgeState`, `KnowledgeNoteDto`, `KnowledgeNotes`, `KnowledgeHitDto`, `KnowledgeResults`, `KnowledgeSearch`, `KnowledgeBaseRef`, `NewKnowledgeBase`, `NewKnowledgeNote`, `KnowledgeNoteRef`, `KnowledgeSaved`, `KnowledgeReembed`, `KnowledgeSimilarRequest`, `KnowledgeSimilarResponse`, `KnowledgeSimilarPairsRequest`, `KnowledgeSimilarPairDto`, `KnowledgeSimilarPairsResponse`, `KnowledgeSimilarityMapRequest`, `KnowledgeSimilarityPointDto`, `KnowledgeSimilarityEdgeDto`, `KnowledgeSimilarityMapResponse`, `VoiceEngineDto`, `VoiceState`, `VoiceAgentDto`, `Transcript`, `RealtimeSessionRequest`, `RealtimeSessionDto`, `ChannelTargetDto`, `ChannelAllowlistDto`, `ChannelConnectionDto`, `ChannelsState`, `ConnectChannel`, `ChannelConnected`, `ChannelRef`, `RouteChannel`, `PauseChannel`, `AllowChannel`, `ChannelReplyRequest`, `ChannelProviderStatus`, `SoftwareCategoryDto`, `SoftwareInstallDto`, `SoftwareStateDto`, `SaveSoftwareRequest`, `SoftwareRef`, `SetSoftwareDefaultRequest`, `ProbeSoftwareRequest`, `SoftwareProbeDto`
@@ -1390,6 +1390,19 @@ struct Engine {
     wire: Wire,
     auth: fn(&str) -> (String, String),
     text_paths: &'static [&'static [&'static str]],
+}
+```
+
+### struct `AgentProvider`
+
+One real-time voice agent provider.
+
+```rust
+struct AgentProvider {
+    id: &'static str,
+    label: &'static str,
+    key_names: &'static [&'static str],
+    model: &'static str,
 }
 ```
 
@@ -8120,7 +8133,7 @@ pub struct VoiceEngineDto {
 
 ### struct `VoiceState`
 
-`GET /api/voice` — what the panel can dictate through.
+`GET /api/voice` — what the panel can dictate and talk live through.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -8129,16 +8142,24 @@ pub struct VoiceState {
     pub default_engine: String,
     #[serde(default)]
     pub agent: VoiceAgentDto,
+    #[serde(default)]
+    pub agents: Vec<VoiceAgentDto>,
+    #[serde(default)]
+    pub default_agent: String,
 }
 ```
 
 ### struct `VoiceAgentDto`
 
-The real-time voice agent, in `VoiceState`.
+One real-time voice agent provider, in `VoiceState`.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct VoiceAgentDto {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
     pub ready: bool,
     pub model: String,
     pub detail: String,
@@ -8165,6 +8186,8 @@ pub struct Transcript {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RealtimeSessionRequest {
     #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
@@ -8173,14 +8196,28 @@ pub struct RealtimeSessionRequest {
 
 ### struct `RealtimeSessionDto`
 
-`POST /api/voice/realtime/session` — everything the browser needs to open the WebRTC call, and nothing it must never hold: the key here is the *ephemeral* one, minted for this one call and dead within the minute, never the account key.
+`POST /api/voice/realtime/session` — everything the browser needs to open the live call, and nothing it must never hold: the credential here is always short-lived / session-scoped, never the account key.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RealtimeSessionDto {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub transport: String,
     pub client_secret: String,
     pub model: String,
     pub webrtc_url: String,
+    #[serde(default)]
+    pub ws_url: String,
+    #[serde(default)]
+    pub ws_protocols: Vec<String>,
+    #[serde(default)]
+    pub initial_events: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub input_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub output_sample_rate: Option<u32>,
     #[serde(default)]
     pub expires_at: Option<i64>,
 }

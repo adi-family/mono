@@ -7636,32 +7636,46 @@ pub struct VoiceEngineDto {
     pub detail: String,
 }
 
-/// `GET /api/voice` — what the panel can dictate through.
+/// `GET /api/voice` — what the panel can dictate and talk live through.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct VoiceState {
     pub engines: Vec<VoiceEngineDto>,
     /// Which engine to start on when the user has expressed no preference: the first configured
     /// remote one, else the browser. Only a default — the panel remembers its own choice.
     pub default_engine: String,
-    /// The real-time **voice agent** — a different thing from the transcription engines above,
-    /// reported in the same call because it is reached through the same button.
+    /// Legacy singular voice-agent slot kept for older clients: mirrors the preferred ready agent
+    /// in [`Self::agents`] (or the first entry when none is configured).
     #[serde(default)]
     pub agent: VoiceAgentDto,
+    /// Real-time **voice agents** (OpenAI Live, Gemini Live, …) — each holds a spoken conversation
+    /// and calls `commit_reply` to send a message when asked.
+    #[serde(default)]
+    pub agents: Vec<VoiceAgentDto>,
+    /// Which voice agent to default to when the user picks live voice without a saved provider:
+    /// the id of the first ready entry in [`Self::agents`], or empty when none is configured.
+    #[serde(default)]
+    pub default_agent: String,
 }
 
-/// The real-time voice agent, in [`VoiceState`].
+/// One real-time voice agent provider, in [`VoiceState`].
 ///
-/// Dictation turns speech into text you then edit and send; the voice agent *holds a conversation*
+/// Dictation turns speech into text you then edit and send; a voice agent *holds a conversation*
 /// — it talks back, asks what it needs, and once the two of you have settled the message it sends
-/// it to the chat itself. One capability, not a list, because there is one of it: OpenAI's Realtime
-/// API, reached over WebRTC with a short-lived key this server mints (see
+/// it to the chat itself. Reached over WebRTC with a short-lived key/token this server mints (see
 /// `POST /api/voice/realtime/session`). The account key never leaves the machine.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct VoiceAgentDto {
+    /// Stable provider identifier (`"openai"`, `"gemini"`), sent as `provider` on
+    /// `POST /api/voice/realtime/session`.
+    #[serde(default)]
+    pub id: String,
+    /// What the picker shows (e.g. `"OpenAI Live"`, `"Gemini Live"`).
+    #[serde(default)]
+    pub label: String,
     /// Whether a key was found — the agent cannot run without one, and the picker shows it out
     /// with the reason when it is missing, exactly as an unconfigured engine is.
     pub ready: bool,
-    /// The Realtime model it talks through, shown under the label when it is ready.
+    /// The Realtime/Live model it talks through, shown under the label when it is ready.
     pub model: String,
     /// Said in the picker under the label: the model when ready, or which secret to set.
     pub detail: String,
@@ -7679,10 +7693,14 @@ pub struct Transcript {
 /// `POST /api/voice/realtime/session` — ask for a short-lived key to open a voice-agent call.
 ///
 /// The body carries the *context* the agent should have before it speaks: which agent the chat is
-/// with, and a plain-text rendering of the last few turns. Both optional — a fresh box has
-/// neither, and the agent simply asks what the operator wants.
+/// with, and a plain-text rendering of the last few turns, plus which live provider (`"openai"` or
+/// `"gemini"`) to mint a session for. All fields are optional — an omitted provider selects the
+/// first configured one (preferring OpenAI for backwards compatibility).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RealtimeSessionRequest {
+    /// Which live voice provider to use (`"openai"` or `"gemini"`). Omitted selects the default.
+    #[serde(default)]
+    pub provider: Option<String>,
     /// The agent this conversation is with, named to the voice agent so it talks about the right
     /// thing.
     #[serde(default)]
@@ -7693,19 +7711,43 @@ pub struct RealtimeSessionRequest {
     pub context: Option<String>,
 }
 
-/// `POST /api/voice/realtime/session` — everything the browser needs to open the WebRTC call,
-/// and nothing it must never hold: the key here is the *ephemeral* one, minted for this one call
-/// and dead within the minute, never the account key.
+/// `POST /api/voice/realtime/session` — everything the browser needs to open the live call,
+/// and nothing it must never hold: the credential here is always short-lived / session-scoped,
+/// never the account key.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RealtimeSessionDto {
-    /// The short-lived client secret the browser sends to OpenAI as its bearer token.
+    /// Which live voice provider this session belongs to (`"openai"`, `"gemini"`,
+    /// `"gemini-duplex"`, `"elevenlabs"`, `"xai"`, `"deepgram"`, `"ultravox"`).
+    #[serde(default)]
+    pub provider: String,
+    /// Transport protocol for the browser: `"webrtc"` (default when omitted) or `"websocket"`.
+    #[serde(default)]
+    pub transport: String,
+    /// The short-lived credential the browser presents during WebRTC signaling or WebSocket auth
+    /// (empty when already signed into [`Self::ws_url`], e.g. ElevenLabs / Ultravox).
     pub client_secret: String,
-    /// The Realtime model the call runs on — echoed so the browser names it in the SDP exchange
-    /// and never hard-codes a model the server chose.
+    /// The Realtime/Live model the call runs on — echoed so the browser never hard-codes a model
+    /// the server chose.
     pub model: String,
-    /// Where the browser POSTs its SDP offer. Supplied by the server so the one place that knows
-    /// OpenAI's URL is the one that holds the key.
+    /// Where the browser POSTs its SDP offer (when `transport == "webrtc"`).
     pub webrtc_url: String,
+    /// Where the browser opens its WebSocket (when `transport == "websocket"`).
+    #[serde(default)]
+    pub ws_url: String,
+    /// Optional WebSocket subprotocol entries (`new WebSocket(ws_url, ws_protocols)`), used by
+    /// providers that authenticate browser sockets via `Sec-WebSocket-Protocol` (xAI, Deepgram).
+    #[serde(default)]
+    pub ws_protocols: Vec<String>,
+    /// Initial JSON frames the browser should send right after opening the WebSocket (e.g.
+    /// Deepgram `Settings`, xAI `session.update`, ElevenLabs `conversation_initiation_client_data`).
+    #[serde(default)]
+    pub initial_events: Vec<serde_json::Value>,
+    /// Input PCM16 sample rate in Hz for WebSocket providers (typically 16000 or 24000).
+    #[serde(default)]
+    pub input_sample_rate: Option<u32>,
+    /// Output PCM16 sample rate in Hz for WebSocket providers (typically 16000 or 24000).
+    #[serde(default)]
+    pub output_sample_rate: Option<u32>,
     /// Unix seconds the ephemeral key dies at, when the provider says so — the panel can refuse a
     /// call that would outlive its key.
     #[serde(default)]

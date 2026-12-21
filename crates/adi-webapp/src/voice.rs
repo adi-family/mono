@@ -32,7 +32,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use adi_webapp_api::types::VoiceEngineDto;
+use adi_webapp_api::types::{RealtimeSessionDto, VoiceAgentDto, VoiceEngineDto};
 use gloo_net::http::Request;
 use leptos::html;
 use leptos::prelude::LocalStorage;
@@ -41,9 +41,12 @@ use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Blob, BlobEvent, BlobPropertyBag, HtmlMediaElement, MediaRecorder, MediaRecorderOptions,
-    MediaStream, MediaStreamConstraints, MediaStreamTrack, MessageEvent, RtcPeerConnection,
-    RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
+    AudioBufferSourceNode, AudioContext, AudioProcessingEvent, BinaryType, Blob, BlobEvent,
+    BlobPropertyBag, CloseEvent, HtmlMediaElement, MediaRecorder, MediaRecorderOptions,
+    MediaStream, MediaStreamConstraints, MediaStreamTrack, MessageEvent, RtcDataChannel,
+    RtcDataChannelEvent, RtcDataChannelState, RtcPeerConnection, RtcRtpTransceiverDirection,
+    RtcRtpTransceiverInit, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
+    ScriptProcessorNode, WebSocket,
 };
 
 use adi_ui::MicState;
@@ -57,14 +60,34 @@ const ENGINE_KEY: &str = "adi.voice.engine.v1";
 /// The engine id the server uses for "the browser recognises it itself".
 const BROWSER: &str = "browser";
 
-/// The engine id that means **the real-time voice agent**, not a transcription engine. Kept out of
-/// the server's engine list on purpose: the agent is a different capability (`VoiceState::agent`),
-/// reported alongside the engines rather than as one of them.
-const AGENT: &str = "agent";
+/// Prefix for real-time voice agent ids stored in `localStorage` (`agent:openai`, `agent:gemini`).
+const AGENT_PREFIX: &str = "agent:";
 
-/// Sent down the data channel the instant it opens, so the agent speaks first rather than waiting
-/// for the operator to. Its instructions — set when the key was minted — already say what it is for.
-const RESPONSE_CREATE: &str = r#"{"type":"response.create"}"#;
+/// Legacy single-provider storage id, mapped to the server's default configured live agent.
+const LEGACY_AGENT: &str = "agent";
+
+/// Sent down OpenAI's data channel the instant it opens, so the agent speaks first rather than
+/// waiting for the operator to.
+const OPENAI_RESPONSE_CREATE: &str = r#"{"type":"response.create"}"#;
+
+/// Sent down Gemini's `"events"` data channel once `interaction.connected` arrives, so Gemini
+/// greets first just like OpenAI.
+const GEMINI_GREETING_EVENT: &str = r#"{"event_type":"input","content":[{"type":"text","text":"Greet the operator briefly and ask how you can help with this chat."}]}"#;
+
+/// Sent down Gemini's `"events"` data channel on teardown so the server closes the interaction.
+const GEMINI_COMPLETE_EVENT: &str = r#"{"event_type":"interaction.complete"}"#;
+
+fn agent_storage_id(provider: &str) -> String {
+    format!("{AGENT_PREFIX}{provider}")
+}
+
+fn agent_provider_from_id(id: &str) -> Option<&str> {
+    if id == LEGACY_AGENT {
+        Some("")
+    } else {
+        id.strip_prefix(AGENT_PREFIX)
+    }
+}
 
 /// What the voice agent needs from the chat it is helping answer.
 ///
@@ -100,17 +123,16 @@ const CONTAINERS: &[&str] = &[
 pub fn mic(value: RwSignal<String>, chat: Option<AgentChat>) -> impl IntoView {
     let state = RwSignal::new(MicState::Idle);
     let engines = RwSignal::new(Vec::<VoiceEngineDto>::new());
-    // In a chat the button is the voice agent by default (confirmed once the capability lands
-    // below); everywhere else it dictates, as it always has. A remembered choice still wins.
+    let agents = RwSignal::new(Vec::<VoiceAgentDto>::new());
+    // In a chat the button defaults to the first configured live voice agent (resolved once the
+    // capability list lands below); everywhere else it dictates. A remembered choice still wins.
     let engine = RwSignal::new(stored_engine().unwrap_or_else(|| {
         if chat.is_some() {
-            AGENT.to_string()
+            LEGACY_AGENT.to_string()
         } else {
             BROWSER.to_string()
         }
     }));
-    let agent_ready = RwSignal::new(false);
-    let agent_detail = RwSignal::new(String::new());
     let picking = RwSignal::new(false);
     // The live session, so a second press can stop what the first started. Stored *locally*: a
     // recogniser and its closures are JS handles, which are neither `Send` nor `Sync`, and the
@@ -127,15 +149,45 @@ pub fn mic(value: RwSignal<String>, chat: Option<AgentChat>) -> impl IntoView {
     // so a failed fetch leaves the button alone rather than blocking it.
     spawn_local(async move {
         if let Ok(voice) = fetch::voice().await {
-            agent_ready.set(voice.agent.ready);
-            agent_detail.set(voice.agent.detail.clone());
+            let mut voice_agents = voice.agents;
+            if voice_agents.is_empty()
+                && (!voice.agent.model.is_empty() || !voice.agent.detail.is_empty())
+            {
+                let mut fallback = voice.agent;
+                if fallback.id.is_empty() {
+                    fallback.id = "openai".to_string();
+                }
+                if fallback.label.is_empty() {
+                    fallback.label = "OpenAI Live".to_string();
+                }
+                voice_agents.push(fallback);
+            }
+            let default_ready_agent = (!voice.default_agent.is_empty())
+                .then_some(voice.default_agent.as_str())
+                .and_then(|id| voice_agents.iter().find(|a| a.id == id && a.ready))
+                .or_else(|| voice_agents.iter().find(|a| a.ready));
+
             let chosen = engine.get_untracked();
             // A remembered choice whose backing has since gone would fail on every press. Falling
             // back to the server's default keeps the button working; the picker still shows what
             // became of the old one.
-            if chosen == AGENT {
-                // The agent is a valid choice only in a chat whose key is set.
-                if chat.is_none() || !voice.agent.ready {
+            if let Some(requested_provider) = agent_provider_from_id(&chosen) {
+                let matched = if chat.is_none() {
+                    None
+                } else if requested_provider.is_empty() {
+                    default_ready_agent
+                } else {
+                    voice_agents
+                        .iter()
+                        .find(|a| a.id == requested_provider && a.ready)
+                };
+                if let Some(agent) = matched {
+                    let normalized = agent_storage_id(&agent.id);
+                    if chosen != normalized {
+                        engine.set(normalized.clone());
+                        remember_engine(&normalized);
+                    }
+                } else {
                     engine.set(voice.default_engine.clone());
                     remember_engine(&voice.default_engine);
                 }
@@ -143,6 +195,7 @@ pub fn mic(value: RwSignal<String>, chat: Option<AgentChat>) -> impl IntoView {
                 engine.set(voice.default_engine.clone());
                 remember_engine(&voice.default_engine);
             }
+            agents.set(voice_agents);
             engines.set(voice.engines);
         }
     });
@@ -162,19 +215,20 @@ pub fn mic(value: RwSignal<String>, chat: Option<AgentChat>) -> impl IntoView {
             return;
         }
         let engine_id = engine.get_untracked();
-        // The voice agent is a conversation, not a dictation: it drives its own state from here
+        // A voice agent is a conversation, not a dictation: it drives its own state from here
         // (see `start_agent`) and never writes into the box. Only in a chat — there is nothing to
         // answer otherwise, which is why a chat-less button never offers it.
-        if engine_id == AGENT {
+        if let Some(provider) = agent_provider_from_id(&engine_id) {
             if let Some(chat) = chat {
+                let provider = (!provider.is_empty()).then(|| provider.to_string());
                 state.set(MicState::Listening);
-                session.set_value(Some(start_agent(state, chat)));
+                session.set_value(Some(start_agent(state, chat, provider)));
                 return;
             }
         }
-        // AGENT with no chat should be unreachable (the picker hides it and the fetch above resets
-        // it), but if it is ever reached, dictate rather than send "agent" to the transcriber.
-        let engine_id = if engine_id == AGENT {
+        // An agent id with no chat should be unreachable (the picker hides it and the fetch above
+        // resets it), but if it is ever reached, dictate rather than send it to the transcriber.
+        let engine_id = if agent_provider_from_id(&engine_id).is_some() {
             BROWSER.to_string()
         } else {
             engine_id
@@ -195,13 +249,17 @@ pub fn mic(value: RwSignal<String>, chat: Option<AgentChat>) -> impl IntoView {
 
     let hint = Signal::derive(move || {
         let id = engine.get();
-        if id == AGENT {
-            let detail = agent_detail.get();
-            return if detail.is_empty() {
-                "voice agent".to_string()
+        if let Some(provider) = agent_provider_from_id(&id) {
+            let list = agents.get();
+            let found = if provider.is_empty() {
+                list.iter().find(|a| a.ready).or_else(|| list.first())
             } else {
-                detail
+                list.iter().find(|a| a.id == provider)
             };
+            return found.map_or_else(
+                || "voice agent".to_string(),
+                |a| format!("{} · {}", a.label, a.detail),
+            );
         }
         engines
             .get()
@@ -218,17 +276,16 @@ pub fn mic(value: RwSignal<String>, chat: Option<AgentChat>) -> impl IntoView {
     view! {
         <div class="relative flex items-end" node_ref=anchor>
             <adi_ui::MicButton state=state on_press=press hint=hint/>
-            {move || (!engines.get().is_empty()).then(|| {
+            {move || (!engines.get().is_empty() || (chat.is_some() && !agents.get().is_empty())).then(|| {
                 picker(PickerArgs {
                     engines,
+                    agents,
                     engine,
                     picking,
                     state,
                     anchor,
                     menu_style,
                     chat_present: chat.is_some(),
-                    agent_ready,
-                    agent_detail,
                 })
             })}
         </div>
@@ -248,31 +305,29 @@ pub fn mic(value: RwSignal<String>, chat: Option<AgentChat>) -> impl IntoView {
 /// but it also cannot be placed by CSS relative to that ancestor, so the button's rectangle is
 /// read when the menu opens and the menu is pinned to the viewport instead.
 /// Everything [`picker`] needs, as one value — the list had grown past what reads well (and past
-/// the arg-count lint) once the voice agent joined the engines.
+/// the arg-count lint) once the voice agents joined the engines.
 struct PickerArgs {
     engines: RwSignal<Vec<VoiceEngineDto>>,
+    agents: RwSignal<Vec<VoiceAgentDto>>,
     engine: RwSignal<String>,
     picking: RwSignal<bool>,
     state: RwSignal<MicState>,
     anchor: NodeRef<html::Div>,
     menu_style: RwSignal<String>,
-    /// Whether this composer answers a chat — only then is the voice-agent row offered.
+    /// Whether this composer answers a chat — only then are the live voice-agent rows offered.
     chat_present: bool,
-    agent_ready: RwSignal<bool>,
-    agent_detail: RwSignal<String>,
 }
 
 fn picker(args: PickerArgs) -> impl IntoView {
     let PickerArgs {
         engines,
+        agents,
         engine,
         picking,
         state,
         anchor,
         menu_style,
         chat_present,
-        agent_ready,
-        agent_detail,
     } = args;
     view! {
         <button
@@ -300,44 +355,61 @@ fn picker(args: PickerArgs) -> impl IntoView {
             // opened it. It also swallows the wheel, which keeps a viewport-pinned menu from
             // drifting away from the button it was measured against.
             <div class="fixed inset-0 z-40" on:click=move |_| picking.set(false)></div>
-            <div class="fixed z-50 w-60 rounded-lg border border-line-strong bg-raise p-1"
+            <div class="fixed z-50 max-h-80 w-60 overflow-y-auto rounded-lg border border-line-strong bg-raise p-1"
                  style=move || menu_style.get()>
-                // The voice agent sits at the top — it is the one that talks back and sends, and in
-                // a chat it is the button's default. Shown only where there is a chat to answer, and
-                // shown-but-out when its key is missing, the same as an unconfigured engine.
-                {chat_present.then(|| {
-                    let chosen = Signal::derive(move || engine.get() == AGENT);
-                    view! {
-                        <button
-                            class="flex w-full flex-col items-start gap-0.5 rounded-md px-2 py-1.5 text-left hover:bg-hover disabled:opacity-40 disabled:hover:bg-transparent"
-                            type="button"
-                            disabled=move || !agent_ready.get()
-                            on:click=move |_| {
-                                engine.set(AGENT.to_string());
-                                remember_engine(AGENT);
-                                picking.set(false);
-                                if matches!(state.get_untracked(), MicState::Blocked(_))
-                                    && unsupported().is_none()
-                                {
-                                    state.set(MicState::Idle);
-                                }
+                // The live voice agents sit at the top — OpenAI Live and Gemini Live talk back and
+                // send when asked. Shown only where there is a chat to answer, and shown-but-out
+                // when their key is missing, the same as an unconfigured dictation engine.
+                {chat_present.then(|| view! {
+                    <For
+                        each=move || agents.get()
+                        key=|a| a.id.clone()
+                        let:option
+                    >
+                        {
+                            let storage_id = agent_storage_id(&option.id);
+                            let chosen = Signal::derive({
+                                let storage_id = storage_id.clone();
+                                move || engine.get() == storage_id
+                            });
+                            view! {
+                                <button
+                                    class="flex w-full flex-col items-start gap-0.5 rounded-md px-2 \
+                                           py-1.5 text-left hover:bg-hover disabled:opacity-40 \
+                                           disabled:hover:bg-transparent"
+                                    type="button"
+                                    disabled=!option.ready
+                                    on:click={
+                                        let storage_id = storage_id.clone();
+                                        move |_| {
+                                            engine.set(storage_id.clone());
+                                            remember_engine(&storage_id);
+                                            picking.set(false);
+                                            if matches!(state.get_untracked(), MicState::Blocked(_))
+                                                && unsupported().is_none()
+                                            {
+                                                state.set(MicState::Idle);
+                                            }
+                                        }
+                                    }
+                                >
+                                    <span class="flex items-center gap-1.5 text-row text-ink">
+                                        <span class=move || if chosen.get() { "font-medium" } else { "" }>
+                                            {option.label.clone()}
+                                        </span>
+                                        {move || chosen.get().then(|| view! {
+                                            <adi_ui::Icon
+                                                icon=adi_ui::Lucide::Check
+                                                size=adi_ui::IconSize::Sm
+                                                class="text-ink-2"
+                                            />
+                                        })}
+                                    </span>
+                                    <span class="text-mini text-ink-3">{option.detail.clone()}</span>
+                                </button>
                             }
-                        >
-                            <span class="flex items-center gap-1.5 text-row text-ink">
-                                <span class=move || if chosen.get() { "font-medium" } else { "" }>
-                                    "Voice agent"
-                                </span>
-                                {move || chosen.get().then(|| view! {
-                                    <adi_ui::Icon
-                                        icon=adi_ui::Lucide::Check
-                                        size=adi_ui::IconSize::Sm
-                                        class="text-ink-2"
-                                    />
-                                })}
-                            </span>
-                            <span class="text-mini text-ink-3">{move || agent_detail.get()}</span>
-                        </button>
-                    }
+                        }
+                    </For>
                 })}
                 <For
                     each=move || engines.get()
@@ -862,20 +934,67 @@ fn window() -> web_sys::Window {
 }
 
 /// A live voice-agent call's handles, held so a press — or the agent finishing — can end it
-/// cleanly: stop the microphone (or the browser keeps its recording dot lit), close the peer
-/// connection, and take the playback element back out of the page.
-struct RealtimeLive {
-    pc: RtcPeerConnection,
-    audio: HtmlMediaElement,
-    mic: MediaStream,
+/// cleanly: stop the microphone (or the browser keeps its recording dot lit), close the transport,
+/// and release audio playback resources.
+enum RealtimeLive {
+    WebRtc {
+        pc: RtcPeerConnection,
+        channel: Rc<RefCell<Option<RtcDataChannel>>>,
+        is_gemini: bool,
+        audio: HtmlMediaElement,
+        mic: MediaStream,
+    },
+    WebSocket {
+        ws: WebSocket,
+        audio_ctx: AudioContext,
+        processor: ScriptProcessorNode,
+        active_sources: Rc<RefCell<Vec<AudioBufferSourceNode>>>,
+        mic: MediaStream,
+    },
 }
 
 impl RealtimeLive {
     fn teardown(self) {
-        stop_tracks(&self.mic);
-        self.pc.close();
-        self.audio.set_src_object(None);
-        self.audio.remove();
+        match self {
+            Self::WebRtc {
+                pc,
+                channel,
+                is_gemini,
+                audio,
+                mic,
+            } => {
+                if is_gemini
+                    && let Some(ch) = channel.borrow().as_ref()
+                    && ch.ready_state() == RtcDataChannelState::Open
+                {
+                    let _ = ch.send_with_str(GEMINI_COMPLETE_EVENT);
+                }
+                stop_tracks(&mic);
+                pc.close();
+                audio.set_src_object(None);
+                audio.remove();
+            }
+            Self::WebSocket {
+                ws,
+                audio_ctx,
+                processor,
+                active_sources,
+                mic,
+            } => {
+                processor.set_onaudioprocess(None);
+                let _ = processor.disconnect();
+                clear_scheduled_sources(&active_sources);
+                let _ = ws.close_with_code_and_reason(1000, "ended");
+                stop_tracks(&mic);
+                let _ = audio_ctx.close();
+            }
+        }
+    }
+}
+
+fn clear_scheduled_sources(active_sources: &Rc<RefCell<Vec<AudioBufferSourceNode>>>) {
+    for src in active_sources.borrow_mut().drain(..) {
+        let _ = src.stop();
     }
 }
 
@@ -888,13 +1007,9 @@ fn stop_tracks(stream: &MediaStream) {
     }
 }
 
-/// Open a real-time voice conversation with OpenAI and, when it settles on a message, send it.
-///
-/// Unlike dictation this writes nothing into the composer: the agent *talks*, and its finished
-/// message rides home over the data channel in a `commit_reply`, which `chat.commit` sends straight
-/// to the conversation. The handle starts empty and is filled once the call is up; `done` lets a
-/// stop in the meantime cancel it (see [`Session::Realtime`]).
-fn start_agent(state: RwSignal<MicState>, chat: AgentChat) -> Session {
+/// Open a real-time voice conversation with the chosen provider and, when it settles on a message,
+/// send it.
+fn start_agent(state: RwSignal<MicState>, chat: AgentChat, provider: Option<String>) -> Session {
     // The context is read now, at press time, so it is the freshest transcript.
     let agent = chat.agent.get_untracked();
     let context = chat.context.get_untracked();
@@ -906,8 +1021,16 @@ fn start_agent(state: RwSignal<MicState>, chat: AgentChat) -> Session {
     let done_task = Rc::clone(&done);
 
     spawn_local(async move {
-        if let Err(why) =
-            open_agent_call(state, &agent, &context, commit, &live_task, &done_task).await
+        if let Err(why) = open_agent_call(
+            state,
+            provider.as_deref(),
+            &agent,
+            &context,
+            commit,
+            &live_task,
+            &done_task,
+        )
+        .await
         {
             // Only latch the failure if a stop has not already ended the call and moved the button.
             if !done_task.get() {
@@ -919,20 +1042,88 @@ fn start_agent(state: RwSignal<MicState>, chat: AgentChat) -> Session {
     Session::Realtime { live, done }
 }
 
-/// The body of a voice-agent call, from key to connected, with `?` carrying the first failure out.
-///
-/// It checks `done` after each await: a stop between any two steps means the rest is wasted, and
-/// whatever was built by then is torn down rather than left running with nothing holding it.
+/// Parsed inbound event from any supported live voice provider.
+enum LiveEvent {
+    Ignore,
+    GeminiConnected,
+    SessionUpdated,
+    ElevenLabsMetadata {
+        output_sample_rate: Option<u32>,
+    },
+    AudioBase64(String),
+    InterruptAudio,
+    Ping(i64),
+    Commit {
+        text: String,
+        call_id: Option<String>,
+    },
+    Error(String),
+    Ended,
+}
+
+fn is_gemini_provider(provider: &str) -> bool {
+    provider == "gemini" || provider == "gemini-duplex"
+}
+
+fn build_commit_tool_ack(provider: &str, call_id: &str) -> Option<String> {
+    if call_id.is_empty() {
+        return None;
+    }
+    if is_gemini_provider(provider) {
+        return Some(
+            serde_json::json!({
+                "event_type": "function_result",
+                "call_id": call_id,
+                "name": "commit_reply",
+                "is_error": false,
+                "result": { "sent": true }
+            })
+            .to_string(),
+        );
+    }
+    match provider {
+        "elevenlabs" => Some(
+            serde_json::json!({
+                "type": "client_tool_result",
+                "tool_call_id": call_id,
+                "result": "Message sent to the chat.",
+                "is_error": false
+            })
+            .to_string(),
+        ),
+        "deepgram" => Some(
+            serde_json::json!({
+                "type": "FunctionCallResponse",
+                "id": call_id,
+                "name": "commit_reply",
+                "content": r#"{"sent":true}"#
+            })
+            .to_string(),
+        ),
+        "ultravox" => Some(
+            serde_json::json!({
+                "type": "client_tool_result",
+                "invocationId": call_id,
+                "result": "Message sent to the chat."
+            })
+            .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+/// The body of a voice-agent call, from credential minting to live transport.
 async fn open_agent_call(
     state: RwSignal<MicState>,
+    provider: Option<&str>,
     agent: &Option<String>,
     context: &str,
     commit: Callback<String>,
     live: &Rc<RefCell<Option<RealtimeLive>>>,
     done: &Rc<Cell<bool>>,
 ) -> Result<(), String> {
-    // 1. A short-lived key for this one call, and where to use it.
-    let session = fetch::realtime_session(agent.as_deref(), context).await?;
+    // 1. A short-lived credential for this one call, and where to use it.
+    let session = fetch::realtime_session(provider, agent.as_deref(), context).await?;
     if done.get() {
         return Ok(());
     }
@@ -959,13 +1150,38 @@ async fn open_agent_call(
         return Ok(());
     }
 
-    // 3. The peer connection: the mic going up it, OpenAI's voice coming back on an `ontrack`.
+    if session.transport == "websocket"
+        || (!session.ws_url.is_empty() && session.webrtc_url.is_empty())
+    {
+        open_websocket_call(session, mic, state, commit, live, done).await
+    } else {
+        open_webrtc_call(session, mic, state, commit, live, done).await
+    }
+}
+
+async fn open_webrtc_call(
+    session: RealtimeSessionDto,
+    mic: MediaStream,
+    state: RwSignal<MicState>,
+    commit: Callback<String>,
+    live: &Rc<RefCell<Option<RealtimeLive>>>,
+    done: &Rc<Cell<bool>>,
+) -> Result<(), String> {
+    let provider_id = session.provider.clone();
+    let is_gemini = is_gemini_provider(&provider_id);
+    let is_duplex = provider_id == "gemini-duplex";
+
     let pc =
         RtcPeerConnection::new().map_err(|_| "a WebRTC connection would not open".to_string())?;
     for track in mic.get_tracks().iter() {
         if let Ok(track) = track.dyn_into::<MediaStreamTrack>() {
             pc.add_track_0(&track, &mic);
         }
+    }
+    if is_gemini {
+        let init = RtcRtpTransceiverInit::new();
+        init.set_direction(RtcRtpTransceiverDirection::Recvonly);
+        let _ = pc.add_transceiver_with_str_and_init("video", &init);
     }
 
     let audio = playback_element()?;
@@ -976,50 +1192,114 @@ async fn open_agent_call(
             if let Ok(stream) = ev.streams().get(0).dyn_into::<MediaStream>() {
                 audio.set_src_object(Some(&stream));
                 let _ = audio.play();
+            } else if let Ok(stream) =
+                MediaStream::new_with_tracks(&js_sys::Array::of1(&ev.track()))
+            {
+                audio.set_src_object(Some(&stream));
+                let _ = audio.play();
             }
         });
         pc.set_ontrack(Some(ontrack.as_ref().unchecked_ref()));
-        // Leaked on purpose, like dictation's handlers: the track arrives long after this frame.
         ontrack.forget();
     }
 
-    // 4. The event channel: it greets on open, and listens for the finished message.
-    let channel = pc.create_data_channel("oai-events");
-    {
-        let greeter = channel.clone();
-        let on_open = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
-            let _ = greeter.send_with_str(RESPONSE_CREATE);
-        });
-        channel.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-        on_open.forget();
-    }
-    {
+    let active_channel: Rc<RefCell<Option<RtcDataChannel>>> = Rc::new(RefCell::new(None));
+    let greeted = Rc::new(Cell::new(false));
+    let bind_channel = {
+        let active_channel = Rc::clone(&active_channel);
+        let greeted = Rc::clone(&greeted);
         let live = Rc::clone(live);
         let done = Rc::clone(done);
-        let on_message = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
-            if done.get() {
+        let provider_id = provider_id.clone();
+        Rc::new(move |channel: RtcDataChannel| {
+            *active_channel.borrow_mut() = Some(channel.clone());
+            if !is_gemini {
+                let greeter = channel.clone();
+                let greeted_open = Rc::clone(&greeted);
+                let on_open = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+                    if !greeted_open.replace(true) {
+                        let _ = greeter.send_with_str(OPENAI_RESPONSE_CREATE);
+                    }
+                });
+                channel.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+                on_open.forget();
+            }
+            let live = Rc::clone(&live);
+            let done = Rc::clone(&done);
+            let greeted_msg = Rc::clone(&greeted);
+            let msg_channel = channel.clone();
+            let provider_msg = provider_id.clone();
+            let on_message = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+                if done.get() {
+                    return;
+                }
+                let ev: MessageEvent = ev.unchecked_into();
+                let Some(raw) = ev.data().as_string() else {
+                    return;
+                };
+                match parse_live_event(&provider_msg, &raw) {
+                    LiveEvent::GeminiConnected => {
+                        if !is_duplex && !greeted_msg.replace(true) {
+                            let _ = msg_channel.send_with_str(GEMINI_GREETING_EVENT);
+                        }
+                    }
+                    LiveEvent::Commit { text, call_id } => {
+                        if let Some(call_id) = call_id
+                            && let Some(ack) = build_commit_tool_ack(&provider_msg, &call_id)
+                            && msg_channel.ready_state() == RtcDataChannelState::Open
+                        {
+                            let _ = msg_channel.send_with_str(&ack);
+                        }
+                        done.set(true);
+                        commit.run(text);
+                        if let Some(call) = live.borrow_mut().take() {
+                            call.teardown();
+                        }
+                        state.set(MicState::Idle);
+                    }
+                    LiveEvent::Error(why) => {
+                        done.set(true);
+                        if let Some(call) = live.borrow_mut().take() {
+                            call.teardown();
+                        }
+                        state.set(MicState::Blocked(why));
+                    }
+                    LiveEvent::Ended => {
+                        done.set(true);
+                        if let Some(call) = live.borrow_mut().take() {
+                            call.teardown();
+                        }
+                        state.set(MicState::Idle);
+                    }
+                    _ => {}
+                }
+            });
+            channel.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+            on_message.forget();
+        })
+    };
+
+    let channel_label = if is_gemini { "events" } else { "oai-events" };
+    let channel = pc.create_data_channel(channel_label);
+    bind_channel(channel);
+    if is_gemini {
+        let bind_incoming = Rc::clone(&bind_channel);
+        let done_dc = Rc::clone(done);
+        let on_dc = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+            if done_dc.get() {
                 return;
             }
-            let ev: MessageEvent = ev.unchecked_into();
-            let Some(raw) = ev.data().as_string() else {
-                return;
-            };
-            if let Some(reply) = commit_reply_from_event(&raw) {
-                // The agent settled the message: send it, and end the call. `done` first, so the
-                // sibling event (args-done and response-done both carry the call) does not re-send.
-                done.set(true);
-                commit.run(reply);
-                if let Some(call) = live.borrow_mut().take() {
-                    call.teardown();
-                }
-                state.set(MicState::Idle);
+            let ev: RtcDataChannelEvent = ev.unchecked_into();
+            let incoming = ev.channel();
+            let label = incoming.label();
+            if label.is_empty() || label == "events" {
+                bind_incoming(incoming);
             }
         });
-        channel.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-        on_message.forget();
+        pc.set_ondatachannel(Some(on_dc.as_ref().unchecked_ref()));
+        on_dc.forget();
     }
 
-    // 5. Offer → OpenAI → answer.
     let offer = JsFuture::from(pc.create_offer())
         .await
         .map_err(|_| "the call could not be set up".to_string())?
@@ -1031,9 +1311,16 @@ async fn open_agent_call(
         .await
         .map_err(|_| "the call could not be set up".to_string())?;
 
-    let answer_sdp = open_call(&session.webrtc_url, &session.client_secret, offer_sdp).await?;
+    let answer_sdp = open_call(&session, offer_sdp).await?;
     if done.get() {
-        RealtimeLive { pc, audio, mic }.teardown();
+        RealtimeLive::WebRtc {
+            pc,
+            channel: active_channel,
+            is_gemini,
+            audio,
+            mic,
+        }
+        .teardown();
         return Ok(());
     }
 
@@ -1041,69 +1328,468 @@ async fn open_agent_call(
     answer.set_sdp(&answer_sdp);
     JsFuture::from(pc.set_remote_description(&answer))
         .await
-        .map_err(|_| "OpenAI's answer was not usable".to_string())?;
+        .map_err(|_| {
+            format!(
+                "{}'s answer was not usable",
+                if is_gemini { "Gemini" } else { "OpenAI" }
+            )
+        })?;
 
-    // 6. Live. Hold the handles so a stop — or the agent's own `commit_reply` — can end it. If a
-    //    stop slipped in during the last await, honour it now rather than go live unheld.
     if done.get() {
-        RealtimeLive { pc, audio, mic }.teardown();
+        RealtimeLive::WebRtc {
+            pc,
+            channel: active_channel,
+            is_gemini,
+            audio,
+            mic,
+        }
+        .teardown();
         return Ok(());
     }
-    *live.borrow_mut() = Some(RealtimeLive { pc, audio, mic });
+    *live.borrow_mut() = Some(RealtimeLive::WebRtc {
+        pc,
+        channel: active_channel,
+        is_gemini,
+        audio,
+        mic,
+    });
     Ok(())
 }
 
-/// POST the SDP offer to OpenAI with the ephemeral key, and return the answer SDP.
-///
-/// `application/sdp` in and out — not JSON: this is the WebRTC handshake, and the bytes are the
-/// session description verbatim. The ephemeral key is the bearer here, never the account key.
-async fn open_call(url: &str, client_secret: &str, offer_sdp: String) -> Result<String, String> {
-    // Realtime rate limits are low and brief; one short backoff clears the common transient 429 (a
-    // burst, or a previous call's session not yet released) without turning a hard limit into a
-    // long wait. Beyond that, a 429 is reported as what it is — a limit, not a broken call.
+/// Linearly resample mono Float32 samples into little-endian Int16 PCM bytes at `target_rate`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "audio sample conversion and bounded index interpolation"
+)]
+fn resample_to_pcm16_bytes(input: &[f32], input_rate: f32, target_rate: u32) -> Vec<u8> {
+    if input.is_empty() || input_rate <= 0.0 || target_rate == 0 {
+        return Vec::new();
+    }
+    let ratio = f64::from(input_rate) / f64::from(target_rate);
+    let out_len = ((input.len() as f64) / ratio).floor() as usize;
+    let mut bytes = Vec::with_capacity(out_len * 2);
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let idx = (pos.floor() as usize).min(input.len() - 1);
+        let next = (idx + 1).min(input.len() - 1);
+        let frac = (pos - (idx as f64)) as f32;
+        let sample = (input[idx] + (input[next] - input[idx]) * frac).clamp(-1.0, 1.0);
+        let pcm = if sample < 0.0 {
+            (sample * 32768.0).round() as i16
+        } else {
+            (sample * 32767.0).round() as i16
+        };
+        bytes.extend_from_slice(&pcm.to_le_bytes());
+    }
+    bytes
+}
+
+fn bytes_to_base64(bytes: &[u8]) -> Option<String> {
+    let mut binary = String::with_capacity(bytes.len());
+    for &b in bytes {
+        binary.push(char::from(b));
+    }
+    window().btoa(&binary).ok()
+}
+
+fn base64_to_bytes(b64: &str) -> Option<Vec<u8>> {
+    let binary = window().atob(b64).ok()?;
+    Some(binary.chars().map(|c| c as u8).collect())
+}
+
+fn schedule_pcm16_playback(
+    audio_ctx: &AudioContext,
+    active_sources: &Rc<RefCell<Vec<AudioBufferSourceNode>>>,
+    next_play_at: &Rc<Cell<f64>>,
+    bytes: &[u8],
+    sample_rate: u32,
+) {
+    let sample_count = bytes.len() / 2;
+    if sample_count == 0 || sample_rate == 0 {
+        return;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "audio chunk lengths fit in u32"
+    )]
+    let Ok(buffer) = audio_ctx.create_buffer(1, sample_count as u32, sample_rate as f32) else {
+        return;
+    };
+    let mut floats = Vec::with_capacity(sample_count);
+    for chunk in bytes.chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        floats.push(f32::from(sample) / 32768.0);
+    }
+    if buffer.copy_to_channel(&floats, 0).is_err() {
+        return;
+    }
+    let Ok(source) = audio_ctx.create_buffer_source() else {
+        return;
+    };
+    source.set_buffer(Some(&buffer));
+    if source
+        .connect_with_audio_node(&audio_ctx.destination())
+        .is_err()
+    {
+        return;
+    }
+    let now = audio_ctx.current_time();
+    let start_at = (now + 0.02).max(next_play_at.get());
+    next_play_at.set(start_at + buffer.duration());
+    let _ = source.start_with_when(start_at);
+    let mut list = active_sources.borrow_mut();
+    if list.len() > 64 {
+        list.drain(0..32);
+    }
+    list.push(source);
+}
+
+async fn open_websocket_call(
+    session: RealtimeSessionDto,
+    mic: MediaStream,
+    state: RwSignal<MicState>,
+    commit: Callback<String>,
+    live: &Rc<RefCell<Option<RealtimeLive>>>,
+    done: &Rc<Cell<bool>>,
+) -> Result<(), String> {
+    let provider_id = session.provider.clone();
+    let input_rate = session.input_sample_rate.unwrap_or(16_000);
+    let output_rate = Rc::new(Cell::new(session.output_sample_rate.unwrap_or(24_000)));
+
+    let audio_ctx =
+        AudioContext::new().map_err(|_| "this browser could not open Web Audio".to_string())?;
+    if let Ok(resume) = audio_ctx.resume() {
+        let _ = JsFuture::from(resume).await;
+    }
+    if done.get() {
+        stop_tracks(&mic);
+        let _ = audio_ctx.close();
+        return Ok(());
+    }
+
+    let ws = if session.ws_protocols.is_empty() {
+        WebSocket::new(&session.ws_url)
+    } else {
+        let protos = js_sys::Array::new();
+        for p in &session.ws_protocols {
+            protos.push(&JsValue::from_str(p));
+        }
+        WebSocket::new_with_str_sequence(&session.ws_url, &protos)
+    }
+    .map_err(|_| format!("could not open {} live socket", provider_id))?;
+    ws.set_binary_type(BinaryType::Arraybuffer);
+
+    let active_sources: Rc<RefCell<Vec<AudioBufferSourceNode>>> = Rc::new(RefCell::new(Vec::new()));
+    let next_play_at = Rc::new(Cell::new(0.0_f64));
+    let opened = Rc::new(Cell::new(false));
+    let deferred_events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    // Wire outbound mic PCM16 capture.
+    let mic_source = audio_ctx
+        .create_media_stream_source(&mic)
+        .map_err(|_| "could not attach microphone to Web Audio".to_string())?;
+    let processor = audio_ctx
+        .create_script_processor_with_buffer_size_and_number_of_input_channels_and_number_of_output_channels(
+            2048, 1, 1,
+        )
+        .map_err(|_| "could not create audio capture processor".to_string())?;
+    let silent = audio_ctx
+        .create_gain()
+        .map_err(|_| "could not create audio gain node".to_string())?;
+    silent.gain().set_value(0.0);
+    let _ = mic_source.connect_with_audio_node(&processor);
+    let _ = processor.connect_with_audio_node(&silent);
+    let _ = silent.connect_with_audio_node(&audio_ctx.destination());
+
+    {
+        let ws_send = ws.clone();
+        let done_cap = Rc::clone(done);
+        let provider_cap = provider_id.clone();
+        let ctx_rate = audio_ctx.sample_rate();
+        let on_audio = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+            if done_cap.get() || ws_send.ready_state() != WebSocket::OPEN {
+                return;
+            }
+            let ev: AudioProcessingEvent = ev.unchecked_into();
+            let Ok(input_buf) = ev.input_buffer() else {
+                return;
+            };
+            let Ok(channel) = input_buf.get_channel_data(0) else {
+                return;
+            };
+            let pcm_bytes = resample_to_pcm16_bytes(&channel, ctx_rate, input_rate);
+            if pcm_bytes.is_empty() {
+                return;
+            }
+            if provider_cap == "xai" {
+                if let Some(b64) = bytes_to_base64(&pcm_bytes) {
+                    let msg = serde_json::json!({
+                        "type": "input_audio_buffer.append",
+                        "audio": b64
+                    })
+                    .to_string();
+                    let _ = ws_send.send_with_str(&msg);
+                }
+            } else if provider_cap == "elevenlabs" {
+                if let Some(b64) = bytes_to_base64(&pcm_bytes) {
+                    let msg = serde_json::json!({ "user_audio_chunk": b64 }).to_string();
+                    let _ = ws_send.send_with_str(&msg);
+                }
+            } else {
+                let _ = ws_send.send_with_u8_array(&pcm_bytes);
+            }
+        });
+        processor.set_onaudioprocess(Some(on_audio.as_ref().unchecked_ref()));
+        on_audio.forget();
+    }
+
+    // On open: send initial setup events.
+    {
+        let ws_open = ws.clone();
+        let done_open = Rc::clone(done);
+        let opened_flag = Rc::clone(&opened);
+        let deferred = Rc::clone(&deferred_events);
+        let init_events: Vec<String> = session
+            .initial_events
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect();
+        let is_xai = provider_id == "xai";
+        let on_open = Closure::<dyn FnMut(JsValue)>::new(move |_: JsValue| {
+            if done_open.get() {
+                return;
+            }
+            opened_flag.set(true);
+            if is_xai && init_events.len() > 1 {
+                let _ = ws_open.send_with_str(&init_events[0]);
+                *deferred.borrow_mut() = init_events[1..].to_vec();
+            } else {
+                for ev in &init_events {
+                    let _ = ws_open.send_with_str(ev);
+                }
+            }
+        });
+        ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+        on_open.forget();
+    }
+
+    // On message: play binary/base64 audio, handle interrupts/pings/tool calls/errors.
+    {
+        let ws_msg = ws.clone();
+        let audio_ctx_msg = audio_ctx.clone();
+        let active_sources_msg = Rc::clone(&active_sources);
+        let next_play_msg = Rc::clone(&next_play_at);
+        let output_rate_msg = Rc::clone(&output_rate);
+        let deferred_msg = Rc::clone(&deferred_events);
+        let live_msg = Rc::clone(live);
+        let done_msg = Rc::clone(done);
+        let provider_msg = provider_id.clone();
+        let on_message = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+            if done_msg.get() {
+                return;
+            }
+            let ev: MessageEvent = ev.unchecked_into();
+            let data = ev.data();
+            if let Ok(buf) = data.clone().dyn_into::<js_sys::ArrayBuffer>() {
+                let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                schedule_pcm16_playback(
+                    &audio_ctx_msg,
+                    &active_sources_msg,
+                    &next_play_msg,
+                    &bytes,
+                    output_rate_msg.get(),
+                );
+                return;
+            }
+            let Some(raw) = data.as_string() else {
+                return;
+            };
+            match parse_live_event(&provider_msg, &raw) {
+                LiveEvent::ElevenLabsMetadata {
+                    output_sample_rate: Some(rate),
+                } => {
+                    output_rate_msg.set(rate);
+                }
+                LiveEvent::SessionUpdated => {
+                    for ev in deferred_msg.borrow_mut().drain(..) {
+                        let _ = ws_msg.send_with_str(&ev);
+                    }
+                }
+                LiveEvent::Ping(event_id) => {
+                    let pong =
+                        serde_json::json!({ "type": "pong", "event_id": event_id }).to_string();
+                    let _ = ws_msg.send_with_str(&pong);
+                }
+                LiveEvent::InterruptAudio => {
+                    clear_scheduled_sources(&active_sources_msg);
+                    next_play_msg.set(0.0);
+                }
+                LiveEvent::AudioBase64(b64) => {
+                    if let Some(bytes) = base64_to_bytes(&b64) {
+                        schedule_pcm16_playback(
+                            &audio_ctx_msg,
+                            &active_sources_msg,
+                            &next_play_msg,
+                            &bytes,
+                            output_rate_msg.get(),
+                        );
+                    }
+                }
+                LiveEvent::Commit { text, call_id } => {
+                    if let Some(call_id) = call_id
+                        && let Some(ack) = build_commit_tool_ack(&provider_msg, &call_id)
+                        && ws_msg.ready_state() == WebSocket::OPEN
+                    {
+                        let _ = ws_msg.send_with_str(&ack);
+                    }
+                    done_msg.set(true);
+                    commit.run(text);
+                    if let Some(call) = live_msg.borrow_mut().take() {
+                        call.teardown();
+                    }
+                    state.set(MicState::Idle);
+                }
+                LiveEvent::Error(why) => {
+                    done_msg.set(true);
+                    if let Some(call) = live_msg.borrow_mut().take() {
+                        call.teardown();
+                    }
+                    state.set(MicState::Blocked(why));
+                }
+                LiveEvent::Ended => {
+                    done_msg.set(true);
+                    if let Some(call) = live_msg.borrow_mut().take() {
+                        call.teardown();
+                    }
+                    state.set(MicState::Idle);
+                }
+                _ => {}
+            }
+        });
+        ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        on_message.forget();
+    }
+
+    // On close / error: clean up and report failure if closed abnormally before opening.
+    {
+        let live_close = Rc::clone(live);
+        let done_close = Rc::clone(done);
+        let opened_close = Rc::clone(&opened);
+        let on_close = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+            if done_close.get() {
+                return;
+            }
+            done_close.set(true);
+            if let Some(call) = live_close.borrow_mut().take() {
+                call.teardown();
+            }
+            let ev: CloseEvent = ev.unchecked_into();
+            let reason = ev.reason();
+            if !opened_close.get() {
+                let msg = if reason.is_empty() {
+                    format!("Live voice socket closed ({})", ev.code())
+                } else {
+                    reason
+                };
+                state.set(MicState::Blocked(msg));
+            } else if ev.code() != 1000 && !reason.is_empty() {
+                state.set(MicState::Blocked(reason));
+            } else {
+                state.set(MicState::Idle);
+            }
+        });
+        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        on_close.forget();
+    }
+
+    if done.get() {
+        RealtimeLive::WebSocket {
+            ws,
+            audio_ctx,
+            processor,
+            active_sources,
+            mic,
+        }
+        .teardown();
+        return Ok(());
+    }
+    *live.borrow_mut() = Some(RealtimeLive::WebSocket {
+        ws,
+        audio_ctx,
+        processor,
+        active_sources,
+        mic,
+    });
+    Ok(())
+}
+
+/// POST the SDP offer to the live provider with the ephemeral credential, and return the answer SDP.
+async fn open_call(session: &RealtimeSessionDto, offer_sdp: String) -> Result<String, String> {
+    let is_gemini = is_gemini_provider(&session.provider);
+    let label = if is_gemini { "Gemini" } else { "OpenAI" };
     let mut backed_off = false;
     loop {
-        let resp = Request::post(url)
-            .header("authorization", &format!("Bearer {client_secret}"))
-            .header("content-type", "application/sdp")
-            .body(offer_sdp.clone())
+        let req = if is_gemini {
+            let payload = serde_json::json!({ "offer_sdp": &offer_sdp }).to_string();
+            Request::post(&session.webrtc_url)
+                .header("x-goog-api-key", &session.client_secret)
+                .header("content-type", "application/json")
+                .body(payload)
+        } else {
+            Request::post(&session.webrtc_url)
+                .header(
+                    "authorization",
+                    &format!("Bearer {}", session.client_secret),
+                )
+                .header("content-type", "application/sdp")
+                .body(offer_sdp.clone())
+        };
+        let resp = req
             .map_err(|e| format!("the SDP request would not build: {e}"))?
             .send()
             .await
-            .map_err(|e| format!("OpenAI could not be reached: {e}"))?;
+            .map_err(|e| format!("{label} could not be reached: {e}"))?;
         let ok = resp.ok();
         let status = resp.status();
         let body = resp
             .text()
             .await
-            .map_err(|e| format!("reading OpenAI's answer failed: {e}"))?;
+            .map_err(|e| format!("reading {label}'s answer failed: {e}"))?;
         if ok {
-            return Ok(body);
+            if !is_gemini {
+                return Ok(body);
+            }
+            let json: serde_json::Value = serde_json::from_str(&body)
+                .map_err(|e| format!("Gemini's WebRTC answer was not JSON: {e}"))?;
+            return json
+                .get("answer_sdp")
+                .and_then(serde_json::Value::as_str)
+                .filter(|sdp| !sdp.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| "Gemini's WebRTC answer was missing answer_sdp".to_string());
         }
         let (code, message) = provider_error(&body);
-        // No credits is final — retrying only delays the same answer. A plain rate limit is brief,
-        // so one short backoff clears the common transient case before the message is shown.
         let out_of_credits = matches!(
             code.as_deref(),
-            Some("insufficient_quota" | "credit_balance_exhausted")
+            Some("insufficient_quota" | "credit_balance_exhausted" | "RESOURCE_EXHAUSTED")
         );
         if status == 429 && !out_of_credits && !backed_off {
             backed_off = true;
             gloo_timers::future::TimeoutFuture::new(1500).await;
             continue;
         }
-        // Reported in OpenAI's own words — "no credits remaining", a rate limit that outlasted the
-        // retry, a rejected model — which is what the operator can actually act on.
-        return Err(format!("OpenAI ({status}): {message}"));
+        return Err(format!("{label} ({status}): {message}"));
     }
 }
 
-/// The provider's own error message (and `code`, when it names one) dug out of an error body.
+/// The provider's own error message (and `code`/`status`, when it names one) dug out of an error body.
 fn provider_error(body: &str) -> (Option<String>, String) {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
         let error = value.get("error");
         let code = error
-            .and_then(|e| e.get("code"))
+            .and_then(|e| e.get("code").or_else(|| e.get("status")))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         if let Some(message) = error
@@ -1116,45 +1802,241 @@ fn provider_error(body: &str) -> (Option<String>, String) {
     (None, body.chars().take(200).collect())
 }
 
-/// Pull the finished message out of a data-channel event, if this event is the agent calling
-/// `commit_reply`. Both `response.function_call_arguments.done` and the `response.done` that
-/// follows carry it; either is read, and `start_agent`'s `done` flag keeps the message from being
-/// sent twice when both arrive.
-fn commit_reply_from_event(raw: &str) -> Option<String> {
-    let event: serde_json::Value = serde_json::from_str(raw).ok()?;
-    match event.get("type").and_then(serde_json::Value::as_str)? {
+fn elevenlabs_pcm_rate(format: &str) -> Option<u32> {
+    format
+        .trim()
+        .strip_prefix("pcm_")
+        .and_then(|rate| rate.parse::<u32>().ok())
+        .filter(|&rate| rate > 0)
+}
+
+/// Parse one inbound JSON control/event message across all supported live voice providers.
+fn parse_live_event(provider: &str, raw: &str) -> LiveEvent {
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return LiveEvent::Ignore;
+    };
+
+    if is_gemini_provider(provider) {
+        let Some(kind) = event.get("event_type").and_then(serde_json::Value::as_str) else {
+            return LiveEvent::Ignore;
+        };
+        return match kind {
+            "interaction.connected" => LiveEvent::GeminiConnected,
+            "interaction.completed" | "interaction.cancelled" => LiveEvent::Ended,
+            "error" => {
+                let message = event
+                    .pointer("/error/message")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| event.get("message").and_then(serde_json::Value::as_str))
+                    .unwrap_or("Gemini Live reported an error");
+                LiveEvent::Error(message.to_string())
+            }
+            "function_call"
+                if event.get("name").and_then(serde_json::Value::as_str)
+                    == Some("commit_reply") =>
+            {
+                let call_id = event
+                    .get("call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                if let Some(text) = event.get("arguments").and_then(text_from_value) {
+                    LiveEvent::Commit { text, call_id }
+                } else {
+                    LiveEvent::Ignore
+                }
+            }
+            _ => LiveEvent::Ignore,
+        };
+    }
+
+    let kind = event
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    if provider == "elevenlabs" {
+        return match kind {
+            "conversation_initiation_metadata" => {
+                let rate = event
+                    .pointer("/conversation_initiation_metadata_event/agent_output_audio_format")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(elevenlabs_pcm_rate);
+                LiveEvent::ElevenLabsMetadata {
+                    output_sample_rate: rate,
+                }
+            }
+            "audio" | "audio_event" => event
+                .pointer("/audio_event/audio_base_64")
+                .and_then(serde_json::Value::as_str)
+                .map_or(LiveEvent::Ignore, |b64| {
+                    LiveEvent::AudioBase64(b64.to_string())
+                }),
+            "interruption" => LiveEvent::InterruptAudio,
+            "ping" => event
+                .pointer("/ping_event/event_id")
+                .and_then(serde_json::Value::as_i64)
+                .map_or(LiveEvent::Ignore, LiveEvent::Ping),
+            "client_tool_call" => {
+                let call = event.get("client_tool_call").unwrap_or(&event);
+                if call.get("tool_name").and_then(serde_json::Value::as_str) != Some("commit_reply")
+                {
+                    return LiveEvent::Ignore;
+                }
+                let call_id = call
+                    .get("tool_call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                call.get("parameters")
+                    .and_then(text_from_value)
+                    .map_or(LiveEvent::Ignore, |text| LiveEvent::Commit {
+                        text,
+                        call_id,
+                    })
+            }
+            "error" => {
+                let message = event
+                    .get("message")
+                    .or_else(|| event.get("error"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("ElevenLabs Live reported an error");
+                LiveEvent::Error(message.to_string())
+            }
+            _ => LiveEvent::Ignore,
+        };
+    }
+
+    if provider == "deepgram" {
+        return match kind {
+            "UserStartedSpeaking" => LiveEvent::InterruptAudio,
+            "FunctionCallRequest" => {
+                if let Some(list) = event.get("functions").and_then(serde_json::Value::as_array) {
+                    for item in list {
+                        if item.get("name").and_then(serde_json::Value::as_str)
+                            == Some("commit_reply")
+                            && let Some(text) = item.get("arguments").and_then(text_from_value)
+                        {
+                            let call_id = item
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string);
+                            return LiveEvent::Commit { text, call_id };
+                        }
+                    }
+                }
+                LiveEvent::Ignore
+            }
+            "Error" | "error" => {
+                let message = event
+                    .get("description")
+                    .or_else(|| event.get("message"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Deepgram Voice reported an error");
+                LiveEvent::Error(message.to_string())
+            }
+            _ => LiveEvent::Ignore,
+        };
+    }
+
+    if provider == "ultravox" {
+        return match kind {
+            "playback_clear_buffer" => LiveEvent::InterruptAudio,
+            "client_tool_invocation"
+                if event.get("toolName").and_then(serde_json::Value::as_str)
+                    == Some("commit_reply") =>
+            {
+                let call_id = event
+                    .get("invocationId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                event.get("parameters").and_then(text_from_value).map_or(
+                    LiveEvent::Ignore,
+                    |text| LiveEvent::Commit { text, call_id },
+                )
+            }
+            "error" => {
+                let message = event
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Ultravox Live reported an error");
+                LiveEvent::Error(message.to_string())
+            }
+            _ => LiveEvent::Ignore,
+        };
+    }
+
+    // OpenAI Realtime & xAI Grok Voice
+    match kind {
+        "session.updated" => LiveEvent::SessionUpdated,
+        "response.output_audio.delta" | "response.audio.delta" => event
+            .get("delta")
+            .and_then(serde_json::Value::as_str)
+            .map_or(LiveEvent::Ignore, |b64| {
+                LiveEvent::AudioBase64(b64.to_string())
+            }),
+        "input_audio_buffer.speech_started" => LiveEvent::InterruptAudio,
         "response.function_call_arguments.done" => {
             let named = event
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .is_none_or(|name| name == "commit_reply");
             if !named {
-                return None;
+                return LiveEvent::Ignore;
             }
-            let args = event.get("arguments").and_then(serde_json::Value::as_str)?;
-            text_argument(args)
+            event
+                .get("arguments")
+                .and_then(text_from_value)
+                .map_or(LiveEvent::Ignore, |text| LiveEvent::Commit {
+                    text,
+                    call_id: None,
+                })
         }
         "response.done" => {
-            let output = event.pointer("/response/output")?.as_array()?;
-            output.iter().find_map(|item| {
-                let is_commit = item.get("type").and_then(serde_json::Value::as_str)
-                    == Some("function_call")
-                    && item.get("name").and_then(serde_json::Value::as_str) == Some("commit_reply");
-                if !is_commit {
-                    return None;
-                }
-                item.get("arguments")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(text_argument)
-            })
+            let Some(output) = event
+                .pointer("/response/output")
+                .and_then(serde_json::Value::as_array)
+            else {
+                return LiveEvent::Ignore;
+            };
+            output
+                .iter()
+                .find_map(|item| {
+                    let is_commit = item.get("type").and_then(serde_json::Value::as_str)
+                        == Some("function_call")
+                        && item.get("name").and_then(serde_json::Value::as_str)
+                            == Some("commit_reply");
+                    if !is_commit {
+                        return None;
+                    }
+                    item.get("arguments").and_then(text_from_value)
+                })
+                .map_or(LiveEvent::Ignore, |text| LiveEvent::Commit {
+                    text,
+                    call_id: None,
+                })
         }
-        _ => None,
+        "error" => {
+            let message = event
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Live voice agent reported an error");
+            LiveEvent::Error(message.to_string())
+        }
+        _ => LiveEvent::Ignore,
     }
 }
 
-/// The non-empty `text` field out of a `commit_reply` arguments blob (itself a JSON string).
-fn text_argument(arguments: &str) -> Option<String> {
-    let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
+/// Extract the non-empty `text` field out of a `commit_reply` arguments value (either a JSON
+/// object or a JSON-encoded string).
+fn text_from_value(value: &serde_json::Value) -> Option<String> {
+    if let Some(obj) = value.as_object() {
+        return obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .filter(|text| !text.trim().is_empty());
+    }
+    let raw = value.as_str()?;
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
     parsed
         .get("text")
         .and_then(serde_json::Value::as_str)

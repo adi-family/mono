@@ -40,6 +40,7 @@ import { CallButton } from "../components/call/CallButton";
 import { CallStage } from "../components/call/CallStage";
 import { ChatMarkdown, type ChatMentionTarget } from "../components/ChatMarkdown";
 import { ChatMicrophone } from "../components/ChatMicrophone";
+import { renderRoomMessagesContext } from "../lib/voice-realtime";
 import { RichComposerInput, serializeRichComposer } from "../components/RichComposerInput";
 import { copyAdiRef } from "../lib/adi-refs";
 import { AppChatError, stopConversation } from "../lib/app-chat";
@@ -1546,6 +1547,13 @@ export function CustomChat() {
           <ChatMicrophone
             key={`${source ?? ""}:${room.id}`}
             onText={appendDraftText}
+            chat={{
+              agent: room.title,
+              context: () => renderRoomMessagesContext(room.messages),
+              onCommit: (text) => {
+                void handleSnippetSend(text);
+              },
+            }}
             disabledReason={sending ? "Sending message." : ""}
             onBusyChange={setVoiceBusy}
           />
