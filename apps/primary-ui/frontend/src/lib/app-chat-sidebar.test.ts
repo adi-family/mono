@@ -8,6 +8,9 @@ import {
   conversationAge,
   conversationSections,
   matchesConversationFilter,
+  orderUnifiedSidebarItems,
+  pinnedChatItemKey,
+  pinnedConversations,
   reorderAgentKeys,
   type SidebarSourceState,
 } from "./app-chat-sidebar";
@@ -383,13 +386,19 @@ test("agent groups respect persisted drag-and-drop order while keeping unordered
   );
 });
 
-test("activeThreadConversations returns running, waiting, starred, and recently finished (<=12h) chats ordered by urgency and search", () => {
+test("activeThreadConversations returns unstarred running, waiting, and recently finished (<=12h) chats ordered by urgency and search", () => {
   const now = Date.UTC(2026, 11, 13, 6, 45, 0);
   const rows = [
     conversation("old-finished", { lastActivity: now - 13 * 60 * 60_000 }),
     conversation("old-starred", {
       starred: true,
       lastActivity: now - 48 * 60 * 60_000,
+      agent: "support",
+    }),
+    conversation("running-starred", {
+      starred: true,
+      running: true,
+      lastActivity: now - 2 * 60_000,
       agent: "support",
     }),
     conversation("recent-finished", { lastActivity: now - 6 * 60 * 60_000, agent: "support" }),
@@ -409,10 +418,86 @@ test("activeThreadConversations returns running, waiting, starred, and recently 
 
   assert.deepEqual(
     activeThreadConversations(rows, "", now).map((item) => item.runId),
-    ["question", "running-new", "running-old", "awaiting", "old-starred", "recent-finished"],
+    ["question", "running-new", "running-old", "awaiting", "recent-finished"],
   );
   assert.deepEqual(
     activeThreadConversations(rows, "support", now).map((item) => item.runId),
-    ["question", "running-new", "old-starred", "recent-finished"],
+    ["question", "running-new", "recent-finished"],
+  );
+});
+
+test("pinnedConversations deduplicates starred chats across active threads and index rows, respecting search and urgency", () => {
+  const now = Date.UTC(2026, 11, 13, 6, 45, 0);
+  const activeThreads = [
+    conversation("old-starred", {
+      starred: true,
+      lastActivity: now - 48 * 60 * 60_000,
+      agent: "support",
+    }),
+    conversation("unstarred-now", {
+      starred: false,
+      running: true,
+      lastActivity: now - 60_000,
+      agent: "ops",
+    }),
+    conversation("running-starred", {
+      starred: true,
+      running: true,
+      lastActivity: now - 120_000,
+      agent: "ops",
+    }),
+  ];
+  const indexRows = [
+    // Stale copy of an unstarred chat should not resurrect it when activeThreads has starred: false.
+    conversation("unstarred-now", {
+      starred: true,
+      lastActivity: now - 60_000,
+      agent: "ops",
+    }),
+    // Freshly starred old chat not yet returned by activeThreads appears immediately.
+    conversation("newly-starred", {
+      starred: true,
+      lastActivity: now - 5 * 60_000,
+      agent: "support",
+    }),
+    conversation("regular", { starred: false, lastActivity: now - 30_000, agent: "support" }),
+  ];
+
+  assert.deepEqual(
+    pinnedConversations(activeThreads, indexRows, "").map((item) => item.runId),
+    ["running-starred", "newly-starred", "old-starred"],
+  );
+  assert.deepEqual(
+    pinnedConversations(activeThreads, indexRows, "support").map((item) => item.runId),
+    ["newly-starred", "old-starred"],
+  );
+});
+
+test("orderUnifiedSidebarItems interleaves pinned chats, custom chats, and agents in persisted order", () => {
+  const agentA = JSON.stringify(["", "alpha"]);
+  const agentB = JSON.stringify(["", "beta"]);
+  const room1 = "custom:r1";
+  const pinned1 = pinnedChatItemKey({ agent: "alpha", runId: "run-1" });
+  const pinnedNew = pinnedChatItemKey({ agent: "beta", runId: "run-2" });
+
+  const items = [
+    { kind: "room" as const, key: room1, updatedAt: 10 },
+    { kind: "pinned" as const, key: pinned1 },
+    { kind: "pinned" as const, key: pinnedNew },
+    { kind: "section" as const, key: agentA },
+    { kind: "section" as const, key: agentB },
+  ];
+
+  const persistedOrder = [agentA, pinned1, room1, agentB];
+  // Unordered pinnedNew surfaces at the top until dragged; persisted items follow their saved order.
+  assert.deepEqual(
+    orderUnifiedSidebarItems(items, persistedOrder, "agent").map((item) => item.key),
+    [pinnedNew, agentA, pinned1, room1, agentB],
+  );
+
+  // In non-agent grouping, draggable rooms and pinned chats stay above non-agent sections.
+  assert.deepEqual(
+    orderUnifiedSidebarItems(items, persistedOrder, "project").map((item) => item.key),
+    [pinnedNew, pinned1, room1, agentA, agentB],
   );
 });

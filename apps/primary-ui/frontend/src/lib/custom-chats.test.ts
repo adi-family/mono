@@ -158,24 +158,27 @@ describe("custom chat helpers", () => {
     );
   });
 
-  it("preserves agent-mode interleaving when reordering a custom-chat subset", () => {
-    const full = ['["","a"]', "custom:1", '["","b"]', "custom:2", '["","c"]'];
-    assert.deepEqual(mergeReorderedSubset(full, ["custom:2", "custom:1"]), [
+  it("preserves agent-mode interleaving when reordering custom and pinned chat subsets", () => {
+    const full = ['["","a"]', "custom:1", '["","b"]', 'pinned:["","a","r1"]', '["","c"]'];
+    assert.deepEqual(mergeReorderedSubset(full, ['pinned:["","a","r1"]', "custom:1"]), [
       '["","a"]',
-      "custom:2",
+      'pinned:["","a","r1"]',
       '["","b"]',
       "custom:1",
       '["","c"]',
     ]);
-    // Brand-new custom chat dragged into first position stays grouped without flattening agents.
-    assert.deepEqual(mergeReorderedSubset(full, ["custom:3", "custom:2", "custom:1"]), [
-      '["","a"]',
-      "custom:3",
-      "custom:2",
-      '["","b"]',
-      "custom:1",
-      '["","c"]',
-    ]);
+    // Brand-new pinned chat dragged into first position stays grouped without flattening agents.
+    assert.deepEqual(
+      mergeReorderedSubset(full, ['pinned:["","b","r2"]', 'pinned:["","a","r1"]', "custom:1"]),
+      [
+        '["","a"]',
+        'pinned:["","b","r2"]',
+        'pinned:["","a","r1"]',
+        '["","b"]',
+        "custom:1",
+        '["","c"]',
+      ],
+    );
   });
 
   it("removes deleted room entries from saved storage", () => {

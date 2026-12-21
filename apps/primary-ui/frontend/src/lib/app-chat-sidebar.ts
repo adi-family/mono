@@ -1,5 +1,5 @@
 import type { Agent, Conversation, ConversationRef } from "./app-chat";
-import { sameConversation, sourceKey } from "./app-chat-sources";
+import { conversationKey, sameConversation, sourceKey } from "./app-chat-sources";
 
 export const conversationFilters = [
   { value: "all", label: "All sessions" },
@@ -132,8 +132,50 @@ function sorted(conversations: Conversation[]): Conversation[] {
 }
 
 export const ACTIVE_THREAD_RECENT_MS = 12 * 60 * 60 * 1000;
+export const PINNED_CHAT_KEY_PREFIX = "pinned:";
 
-/** Running, waiting, starred, and recently finished (within 12h) chats matching the current search, ordered by urgency then recency. */
+export function pinnedChatItemKey(ref: ConversationRef): string {
+  return `${PINNED_CHAT_KEY_PREFIX}${conversationKey(ref)}`;
+}
+
+function matchesConversationSearch(conversation: Conversation, search: string): boolean {
+  if (!search) return true;
+  return [
+    conversation.title,
+    conversation.agent,
+    conversation.agentDisplayName ?? "",
+    conversation.source ?? "This machine",
+    conversation.projectName ?? conversation.project ?? "",
+  ]
+    .join(" ")
+    .toLocaleLowerCase()
+    .includes(search);
+}
+
+/** Starred (pinned) conversations matching the current search, deduplicated across active threads and loaded index rows. */
+export function pinnedConversations(
+  activeThreads: Conversation[],
+  conversations: Conversation[],
+  query: string,
+): Conversation[] {
+  const search = query.trim().toLocaleLowerCase();
+  const byKey = new Map<string, Conversation>();
+  for (const conversation of activeThreads) {
+    byKey.set(conversationKey(conversation), conversation);
+  }
+  for (const conversation of conversations) {
+    const key = conversationKey(conversation);
+    if (!byKey.has(key)) byKey.set(key, conversation);
+  }
+  return sorted(
+    [...byKey.values()].filter(
+      (conversation) =>
+        Boolean(conversation.starred) && matchesConversationSearch(conversation, search),
+    ),
+  );
+}
+
+/** Running, waiting, and recently finished (within 12h) unstarred chats matching the current search, ordered by urgency then recency. Starred chats are pinned in the top list instead. */
 export function activeThreadConversations(
   conversations: Conversation[],
   query: string,
@@ -143,26 +185,64 @@ export function activeThreadConversations(
   const cutoff = now - ACTIVE_THREAD_RECENT_MS;
   return sorted(
     conversations.filter((conversation) => {
+      if (conversation.starred) return false;
       const isActive =
         conversation.pendingQuestion ||
         conversation.running ||
         conversation.awaiting ||
-        conversation.starred ||
         (Number.isFinite(conversation.lastActivity) && conversation.lastActivity >= cutoff);
       if (!isActive) return false;
-      if (!search) return true;
-      return [
-        conversation.title,
-        conversation.agent,
-        conversation.agentDisplayName ?? "",
-        conversation.source ?? "This machine",
-        conversation.projectName ?? conversation.project ?? "",
-      ]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(search);
+      return matchesConversationSearch(conversation, search);
     }),
   );
+}
+
+export interface OrderableSidebarItem {
+  kind: "room" | "pinned" | "section";
+  key: string;
+  updatedAt?: number;
+}
+
+/**
+ * Orders top-list sidebar items (`room`, `pinned`, `section`) according to persisted `activeOrder`.
+ * In `"agent"` mode all three kinds interleave freely; in other group modes `room` and `pinned`
+ * stay draggable at the top while non-agent `section` groups follow below.
+ */
+export function orderUnifiedSidebarItems<T extends OrderableSidebarItem>(
+  items: readonly T[],
+  activeOrder: readonly string[],
+  group: ConversationGroup,
+): T[] {
+  const orderIndex = new Map(activeOrder.map((key, idx) => [key, idx]));
+
+  const rankOf = (item: T): number => {
+    if (orderIndex.has(item.key)) return 1;
+    // Brand-new unordered custom chats and pinned chats surface at the top until placed.
+    return item.kind === "section" ? 2 : 0;
+  };
+
+  const compareTop = (left: T, right: T): number => {
+    const leftRank = rankOf(left);
+    const rightRank = rankOf(right);
+    if (leftRank !== rightRank) return leftRank - rightRank;
+    if (leftRank === 1) {
+      return (orderIndex.get(left.key) ?? 0) - (orderIndex.get(right.key) ?? 0);
+    }
+    if (leftRank === 0) {
+      if (left.kind !== right.kind) return left.kind === "room" ? -1 : 1;
+      if (left.kind === "room" && right.kind === "room") {
+        return (right.updatedAt ?? 0) - (left.updatedAt ?? 0);
+      }
+    }
+    return 0;
+  };
+
+  if (group === "agent") {
+    return [...items].sort(compareTop);
+  }
+  const top = items.filter((item) => item.kind !== "section").sort(compareTop);
+  const rest = items.filter((item) => item.kind === "section");
+  return [...top, ...rest];
 }
 
 function agentIsLaunchable(agent: Agent | undefined): boolean {

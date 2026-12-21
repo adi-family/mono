@@ -6,6 +6,7 @@ import { Filter, MessageSquarePlus, Plus, Search, X } from "lucide-react";
 import { Button, cn, useLocalStorageState } from "@design-system/ui";
 
 import { errorText } from "../lib/app-chat-errors";
+import type { Conversation } from "../lib/app-chat";
 import { useChatList } from "../lib/app-chat-list";
 import { chatQueryKeys, customChatRouteId } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
@@ -26,6 +27,9 @@ import {
   activeThreadConversations,
   conversationFilters,
   conversationSections,
+  orderUnifiedSidebarItems,
+  pinnedChatItemKey,
+  pinnedConversations,
   type ConversationSection,
 } from "../lib/app-chat-sidebar";
 import {
@@ -52,6 +56,7 @@ import {
   customChatItemKey,
   type StarredUserItem,
 } from "./chat-sidebar/CustomChatsSection";
+import { PinnedChatDragPreview, PinnedChatSidebarRow } from "./chat-sidebar/PinnedChatRow";
 import { SidebarEmptyState } from "./chat-sidebar/SidebarEmptyState";
 import { SidebarFilterMenu } from "./chat-sidebar/SidebarFilterMenu";
 import {
@@ -88,6 +93,7 @@ export function AppChatSidebar() {
     sourceStates,
     loadMore,
     hideChat,
+    starChat,
   } = useChatList();
 
   const [contextTarget, setContextTarget] = useState<ChatContextTarget | null>(null);
@@ -274,62 +280,71 @@ export function AppChatSidebar() {
   ]);
   const activeOrder = dragPreviewOrder ?? effectiveAgentOrder;
 
+  const allPinnedChats = useMemo(
+    () => (noStarredAgents ? [] : pinnedConversations(loadedActiveThreads, conversations, "")),
+    [noStarredAgents, loadedActiveThreads, conversations],
+  );
+  const pinnedChats = useMemo(
+    () => (noStarredAgents ? [] : pinnedConversations(loadedActiveThreads, conversations, query)),
+    [noStarredAgents, loadedActiveThreads, conversations, query],
+  );
+
+  // Prune pinned:<key> entries from agentOrder when that conversation is seen unstarred.
+  useEffect(() => {
+    const pinnedKeys = new Set(allPinnedChats.map((conv) => pinnedChatItemKey(conv)));
+    const unstarredKeys = new Set<string>();
+    for (const conv of loadedActiveThreads) {
+      const key = pinnedChatItemKey(conv);
+      if (!conv.starred && !pinnedKeys.has(key)) unstarredKeys.add(key);
+    }
+    for (const conv of conversations) {
+      const key = pinnedChatItemKey(conv);
+      if (!conv.starred && !pinnedKeys.has(key)) unstarredKeys.add(key);
+    }
+    if (unstarredKeys.size === 0) return;
+    const pruned = agentOrder.filter((key) => !unstarredKeys.has(key));
+    if (pruned.length !== agentOrder.length) {
+      setAgentOrder(pruned);
+    }
+  }, [allPinnedChats, loadedActiveThreads, conversations, agentOrder, setAgentOrder]);
+
   type UnifiedSidebarItem =
     | { kind: "section"; key: string; section: ConversationSection }
-    | { kind: "room"; key: string; room: (typeof visibleCustomChats)[number] };
+    | {
+        kind: "room";
+        key: string;
+        room: (typeof visibleCustomChats)[number];
+        updatedAt: number;
+      }
+    | { kind: "pinned"; key: string; conversation: Conversation };
 
   const unifiedItems = useMemo<UnifiedSidebarItem[]>(() => {
-    const orderIndex = new Map(activeOrder.map((key, idx) => [key, idx]));
     const items: UnifiedSidebarItem[] = [];
-
-    if (group === "agent") {
-      // Interleave custom chats and agent sections in one unified draggable list.
-      for (const room of visibleCustomChats) {
-        items.push({ kind: "room", key: customChatItemKey(room.id), room });
-      }
-      for (const section of sections) {
-        items.push({ kind: "section", key: section.key, section });
-      }
-      items.sort((left, right) => {
-        const leftIdx = orderIndex.get(left.key);
-        const rightIdx = orderIndex.get(right.key);
-        if (leftIdx !== undefined && rightIdx !== undefined) return leftIdx - rightIdx;
-        if (leftIdx !== undefined) {
-          // Brand-new unordered custom chats surface at the top until placed.
-          return right.kind === "room" ? 1 : -1;
-        }
-        if (rightIdx !== undefined) {
-          return left.kind === "room" ? -1 : 1;
-        }
-        if (left.kind === "room" && right.kind === "room") {
-          return right.room.updated_at - left.room.updated_at;
-        }
-        if (left.kind !== right.kind) return left.kind === "room" ? -1 : 1;
-        return 0;
+    for (const room of visibleCustomChats) {
+      items.push({
+        kind: "room",
+        key: customChatItemKey(room.id),
+        room,
+        updatedAt: room.updated_at,
       });
-    } else {
-      for (const room of visibleCustomChats) {
-        items.push({ kind: "room", key: customChatItemKey(room.id), room });
-      }
-      items.sort((left, right) => {
-        const leftIdx = orderIndex.get(left.key);
-        const rightIdx = orderIndex.get(right.key);
-        if (leftIdx !== undefined && rightIdx !== undefined) return leftIdx - rightIdx;
-        if (leftIdx !== undefined) return 1;
-        if (rightIdx !== undefined) return -1;
-        return 0;
-      });
-      for (const section of sections) {
-        items.push({ kind: "section", key: section.key, section });
-      }
     }
-    return items;
-  }, [activeOrder, group, visibleCustomChats, sections]);
+    for (const conversation of pinnedChats) {
+      items.push({
+        kind: "pinned",
+        key: pinnedChatItemKey(conversation),
+        conversation,
+      });
+    }
+    for (const section of sections) {
+      items.push({ kind: "section", key: section.key, section });
+    }
+    return orderUnifiedSidebarItems(items, activeOrder, group);
+  }, [activeOrder, group, visibleCustomChats, pinnedChats, sections]);
 
   const draggableKeys = useMemo(
     () =>
       unifiedItems
-        .filter((item) => item.kind === "room" || item.section.agent !== undefined)
+        .filter((item) => item.kind !== "section" || item.section.agent !== undefined)
         .map((item) => item.key),
     [unifiedItems],
   );
@@ -349,9 +364,13 @@ export function AppChatSidebar() {
   const draggedRoom = agentDrag
     ? visibleCustomChats.find((room) => customChatItemKey(room.id) === agentDrag.key)
     : undefined;
+  const draggedPinned = agentDrag
+    ? pinnedChats.find((conversation) => pinnedChatItemKey(conversation) === agentDrag.key)
+    : undefined;
   const count = sections.reduce((total, section) => total + section.conversations.length, 0);
   const hasVisibleContent =
     visibleCustomChats.length > 0 ||
+    pinnedChats.length > 0 ||
     starredUsers.length > 0 ||
     (group === "agent" ? sections.length > 0 || activeThreads.length > 0 : count > 0);
   const sourceCount = Number(sources.local) + sources.nodes.length;
@@ -454,6 +473,15 @@ export function AppChatSidebar() {
     }
   }
 
+  function unstarPinnedChat(conversation: Conversation) {
+    dismissMenus();
+    const key = pinnedChatItemKey(conversation);
+    if (agentOrder.includes(key)) {
+      setAgentOrder(agentOrder.filter((entry) => entry !== key));
+    }
+    void starChat(conversation, false);
+  }
+
   const openChatContextTarget = (target: ChatContextTarget | null) => {
     if (target) setCustomContextTarget(null);
     setContextTarget(target);
@@ -494,6 +522,9 @@ export function AppChatSidebar() {
 
   const hasQuery = Boolean(query.trim());
   const activeConversationHref = active ? conversationHref(active) : null;
+  const activeIsPinned = Boolean(
+    !activeCustomChatId && active && pinnedChats.some((conv) => sameConversation(conv, active)),
+  );
   const activeThreadHref =
     active &&
     activeConversationHref &&
@@ -619,11 +650,47 @@ export function AppChatSidebar() {
               );
             }
 
+            if (item.kind === "pinned") {
+              const isDragging = agentDrag?.key === item.key;
+              const canDragPinned = !hasQuery && draggableKeys.length > 1;
+              const isPinnedActive = Boolean(
+                !activeCustomChatId && active && sameConversation(item.conversation, active),
+              );
+              return (
+                <PinnedChatSidebarRow
+                  key={item.key}
+                  conversation={item.conversation}
+                  agentsByKey={agentsByKey}
+                  itemKey={item.key}
+                  isActive={isPinnedActive}
+                  isDragging={isDragging}
+                  dragHeight={isDragging ? agentDrag.rect.height : undefined}
+                  canDrag={canDragPinned}
+                  sourceCount={sourceCount}
+                  sectionRefs={sectionRefs}
+                  suppressClickKeyRef={suppressClickKeyRef}
+                  onBeginDrag={beginAgentDrag}
+                  onOpen={openConversation}
+                  onUnstar={unstarPinnedChat}
+                  onContextMenu={(conversation, event) => {
+                    dismissMenus();
+                    openChatContextTarget({
+                      conversation,
+                      x: event.x,
+                      y: event.y,
+                      trigger: event.trigger,
+                    });
+                  }}
+                />
+              );
+            }
+
             const section = item.section;
             const sectionKey = `${group}:${filter}:${section.key}`;
             const agentMeta = section.agent;
             const isSelectedAgent =
               !activeCustomChatId &&
+              !activeIsPinned &&
               agentMeta !== undefined &&
               (active
                 ? active.agent === agentMeta.name && active.source === agentMeta.source
@@ -702,7 +769,10 @@ export function AppChatSidebar() {
             data-slot="app-find-agent"
             className={cn(
               "focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset",
-              noStarredAgents && starredUsers.length === 0 && visibleCustomChats.length === 0
+              noStarredAgents &&
+                starredUsers.length === 0 &&
+                visibleCustomChats.length === 0 &&
+                pinnedChats.length === 0
                 ? "bg-amber-500/12 text-foreground ring-2 ring-amber-500/60 hover:bg-amber-500/18"
                 : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
             )}
@@ -776,6 +846,14 @@ export function AppChatSidebar() {
       )}
       {agentDrag && draggedRoom && (
         <CustomChatDragPreview drag={agentDrag} room={draggedRoom} agentsByKey={agentsByKey} />
+      )}
+      {agentDrag && draggedPinned && (
+        <PinnedChatDragPreview
+          drag={agentDrag}
+          conversation={draggedPinned}
+          agentsByKey={agentsByKey}
+          sourceCount={sourceCount}
+        />
       )}
       <AgentMachinePopover handleRef={hoverPopoverRef} hidden={Boolean(agentDrag)} />
     </aside>

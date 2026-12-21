@@ -1,0 +1,272 @@
+import { memo, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { EyeOff, PhoneCall, Star } from "lucide-react";
+
+import { cn } from "@design-system/ui";
+
+import type { Agent, Conversation } from "../../lib/app-chat";
+import { conversationHref } from "../../lib/app-chat-transcript";
+import { useCall } from "../../lib/call-context";
+import { callRoomKeyForConversation } from "../../lib/call-protocol";
+import { agentRunningKey } from "../../lib/custom-chats";
+import { AgentAvatar } from "../AgentAvatar";
+import {
+  conversationStatusDotClass,
+  isContextMenuKey,
+  isPlainPrimaryClick,
+  type AgentDragState,
+} from "./sidebar-utils";
+
+export interface PinnedChatContextEvent {
+  x: number;
+  y: number;
+  trigger: HTMLElement;
+}
+
+function pinnedChatStatusLabel(conversation: Conversation): string | null {
+  if (conversation.pendingQuestion) return "Waiting for answer";
+  if (conversation.running) return "Running";
+  if (conversation.awaiting) return "Waiting";
+  return null;
+}
+
+export const PinnedChatSidebarRow = memo(function PinnedChatSidebarRow({
+  conversation,
+  agentsByKey,
+  itemKey,
+  isActive,
+  isDragging,
+  dragHeight,
+  canDrag,
+  sourceCount,
+  sectionRefs,
+  suppressClickKeyRef,
+  onBeginDrag,
+  onOpen,
+  onUnstar,
+  onContextMenu,
+}: {
+  conversation: Conversation;
+  agentsByKey: ReadonlyMap<string, Agent>;
+  itemKey: string;
+  isActive: boolean;
+  isDragging: boolean;
+  dragHeight: number | undefined;
+  canDrag: boolean;
+  sourceCount: number;
+  sectionRefs: RefObject<Map<string, HTMLElement>>;
+  suppressClickKeyRef: RefObject<string | null>;
+  onBeginDrag: (event: ReactPointerEvent<HTMLElement>, key: string, isCollapsed: boolean) => void;
+  onOpen: (conversation: Conversation) => void;
+  onUnstar: (conversation: Conversation) => void;
+  onContextMenu: (conversation: Conversation, event: PinnedChatContextEvent) => void;
+}) {
+  const { isCallActiveFor } = useCall();
+  const inActiveCall = isCallActiveFor(
+    callRoomKeyForConversation(conversation),
+    conversation.source,
+  );
+  const href = conversationHref(conversation);
+  const matchedAgent = agentsByKey.get(agentRunningKey(conversation.agent, conversation.source));
+  const agentLabel = conversation.agentDisplayName ?? conversation.agent;
+  const machineLabel = sourceCount > 1 ? (conversation.source ?? "This machine") : null;
+  const statusLabel = pinnedChatStatusLabel(conversation);
+  const emphasized = Boolean(conversation.pendingQuestion || conversation.running);
+
+  return (
+    <section
+      ref={(node) => {
+        if (node) sectionRefs.current.set(itemKey, node);
+        else sectionRefs.current.delete(itemKey);
+      }}
+      data-slot="sidebar-pinned-chat-item"
+      data-source={conversation.source ?? ""}
+      data-agent={conversation.agent}
+      data-run={conversation.runId}
+      className="relative mb-0 transition-transform duration-150 ease-out"
+      aria-label={conversation.title}
+    >
+      {isDragging ? (
+        <div
+          data-slot="app-agent-drop-slot"
+          aria-hidden="true"
+          style={{ height: dragHeight }}
+          className="border-ring/50 bg-muted/40 rounded-lg border-2 border-dashed transition-all duration-100"
+        />
+      ) : (
+        <div
+          data-slot="app-pinned-chat-card"
+          className={cn(
+            "group hover:bg-foreground/5 flex w-full min-w-0 items-center gap-1 rounded-lg py-1.5 pr-1 pl-2 transition-colors",
+            canDrag && "cursor-grab select-none active:cursor-grabbing",
+            isActive && "bg-foreground/8",
+            conversation.hidden && !isActive && "opacity-60",
+          )}
+          onPointerDown={(event) => {
+            if (canDrag) onBeginDrag(event, itemKey, true);
+          }}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            onContextMenu(conversation, {
+              x: event.clientX,
+              y: event.clientY,
+              trigger: event.currentTarget,
+            });
+          }}
+        >
+          <a
+            href={href}
+            draggable={false}
+            data-slot="app-pinned-chat-link"
+            data-source={conversation.source ?? ""}
+            data-agent={conversation.agent}
+            data-run={conversation.runId}
+            aria-current={isActive ? "page" : undefined}
+            title={conversation.title}
+            className={cn(
+              "focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2",
+              canDrag && "cursor-grab active:cursor-grabbing",
+            )}
+            onDragStart={(event) => event.preventDefault()}
+            onClick={(event) => {
+              if (suppressClickKeyRef.current === itemKey) {
+                event.preventDefault();
+                return;
+              }
+              if (!isPlainPrimaryClick(event)) return;
+              event.preventDefault();
+              onOpen(conversation);
+            }}
+            onKeyDown={(event) => {
+              if (isContextMenuKey(event)) {
+                event.preventDefault();
+                const bounds = event.currentTarget.getBoundingClientRect();
+                onContextMenu(conversation, {
+                  x: bounds.left,
+                  y: bounds.bottom,
+                  trigger: event.currentTarget,
+                });
+              }
+            }}
+          >
+            <AgentAvatar avatar={matchedAgent?.avatar} source={conversation.source} size="xs" />
+            <span className="min-w-0 flex-1">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span
+                  className={cn(
+                    "text-foreground min-w-0 flex-1 truncate text-[13px] leading-5",
+                    emphasized ? "font-semibold" : "font-normal",
+                  )}
+                >
+                  {conversation.title}
+                </span>
+                {inActiveCall && (
+                  <PhoneCall
+                    aria-label="Call active"
+                    className="size-3 shrink-0 animate-pulse text-emerald-500"
+                  />
+                )}
+                {conversation.hidden && (
+                  <EyeOff
+                    aria-label="Hidden chat"
+                    className="text-muted-foreground size-3 shrink-0"
+                  />
+                )}
+                {conversation.pendingQuestion && (
+                  <span
+                    aria-hidden="true"
+                    className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-orange-500 text-[10px] font-semibold text-white"
+                  >
+                    1
+                  </span>
+                )}
+              </span>
+              <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-2 shrink-0 rounded-full",
+                    conversationStatusDotClass(conversation),
+                  )}
+                />
+                <span className="min-w-0 flex-1 truncate">
+                  {agentLabel}
+                  {machineLabel && (
+                    <span data-slot="app-conversation-machine"> · {machineLabel}</span>
+                  )}
+                  {statusLabel && <> · {statusLabel}</>}
+                </span>
+              </span>
+            </span>
+          </a>
+          <button
+            type="button"
+            draggable={false}
+            data-slot="app-pinned-chat-unstar"
+            aria-label={`Unstar ${conversation.title}`}
+            title="Unstar chat"
+            className="text-amber-500/80 hover:bg-foreground/10 hover:text-amber-500 focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-md outline-none transition-colors focus-visible:ring-2"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onUnstar(conversation);
+            }}
+          >
+            <Star aria-hidden="true" className="size-3.5 fill-current" />
+          </button>
+        </div>
+      )}
+    </section>
+  );
+});
+
+export function PinnedChatDragPreview({
+  drag,
+  conversation,
+  agentsByKey,
+  sourceCount,
+}: {
+  drag: AgentDragState;
+  conversation: Conversation;
+  agentsByKey: ReadonlyMap<string, Agent>;
+  sourceCount: number;
+}) {
+  const matchedAgent = agentsByKey.get(agentRunningKey(conversation.agent, conversation.source));
+  const agentLabel = conversation.agentDisplayName ?? conversation.agent;
+  const machineLabel = sourceCount > 1 ? (conversation.source ?? "This machine") : null;
+  const statusLabel = pinnedChatStatusLabel(conversation);
+
+  return createPortal(
+    <div
+      aria-hidden="true"
+      data-slot="app-agent-drag-preview"
+      style={{
+        left: 0,
+        top: 0,
+        width: drag.rect.width,
+        transform: `translate3d(${drag.rect.left + drag.dx}px, ${drag.rect.top + drag.dy}px, 0) scale(1.02)`,
+      }}
+      className="bg-background/95 border-border/80 ring-ring/30 pointer-events-none fixed z-50 flex cursor-grabbing items-center gap-2 rounded-lg border px-2 py-1.5 shadow-xl ring-1 backdrop-blur-sm select-none"
+    >
+      <AgentAvatar avatar={matchedAgent?.avatar} source={conversation.source} size="xs" />
+      <span className="min-w-0 flex-1">
+        <span className="text-foreground block truncate text-[13px] leading-5 font-medium">
+          {conversation.title}
+        </span>
+        <span className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-4">
+          <span
+            className={cn("size-2 shrink-0 rounded-full", conversationStatusDotClass(conversation))}
+          />
+          <span className="min-w-0 flex-1 truncate">
+            {agentLabel}
+            {machineLabel && <> · {machineLabel}</>}
+            {statusLabel && <> · {statusLabel}</>}
+          </span>
+        </span>
+      </span>
+      <Star className="size-3.5 shrink-0 fill-current text-amber-500/80" />
+    </div>,
+    document.body,
+  );
+}
