@@ -245,7 +245,8 @@ try {
     assert.equal(await evaluate(`!!${q('[data-slot="home-floating-dock"]')}`), true);
     assert.equal(await evaluate(`${q('[data-slot="home-new-chat"]')}.textContent.trim()`), "New chat");
     assert.equal(await evaluate(`${q('[data-slot="home-list-chats"]')}.textContent.trim()`), "List chats");
-    assert.equal(await evaluate(`${q('[data-slot="home-create-app-chat"]')}.textContent.trim()`), "Create app");
+    assert.equal(await evaluate(`${q('[data-slot="home-apps-progress"]')}.textContent.trim()`), "App Center");
+    assert.equal(await evaluate(`!!${q('[data-slot="home-create-app-chat"]')}`), false);
   });
 
   await check("Freeform mode can create, rename, drag apps into, persist, and delete folders", async () => {

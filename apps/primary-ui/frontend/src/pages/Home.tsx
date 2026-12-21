@@ -16,7 +16,6 @@ import { HomeFreeformCanvas } from "../components/home/HomeFreeformCanvas";
 import { HomeStrictGrid } from "../components/home/HomeStrictGrid";
 import { useHomeGridDrag } from "../components/home/useHomeGridDrag";
 import { useHomeLayoutActions } from "../components/home/useHomeLayoutActions";
-import { useChatComposer } from "../lib/app-chat-composer";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { hasSource } from "../lib/app-chat-sources";
 import { reportEvent } from "../lib/event-log";
@@ -44,7 +43,6 @@ import {
 
 export function Home() {
   const { newConversation, sources } = useChatSelection();
-  const { setPendingDraft } = useChatComposer();
   const [mode] = useState<HomeMode>(() => readHomeMode());
   const layout = useHomeLayoutActions();
   const [contextMenu, setContextMenu] = useState<FreeformContextTarget | null>(null);
@@ -275,11 +273,6 @@ export function Home() {
     setContextMenu(buildFolderContextTarget(event, folder));
   }
 
-  function startCreateAppChat() {
-    setPendingDraft("Create a new app: ");
-    newConversation("adi-agent");
-  }
-
   const appsStatusMessage = (() => {
     if (loading) return "Loading apps…";
     if (search) {
@@ -402,7 +395,7 @@ export function Home() {
         />
       )}
 
-      <HomeFloatingDock onNewChat={() => newConversation()} onCreateAppChat={startCreateAppChat} />
+      <HomeFloatingDock onNewChat={() => newConversation()} />
     </main>
   );
 }

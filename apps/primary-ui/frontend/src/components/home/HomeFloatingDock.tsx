@@ -1,15 +1,9 @@
-import { LayoutGrid, MessageSquare, Plus, Sparkles } from "lucide-react";
+import { LayoutGrid, MessageSquare, Plus } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Button } from "@design-system/ui";
 
-export function HomeFloatingDock({
-  onNewChat,
-  onCreateAppChat,
-}: {
-  onNewChat: () => void;
-  onCreateAppChat: () => void;
-}) {
+export function HomeFloatingDock({ onNewChat }: { onNewChat: () => void }) {
   return (
     <div
       data-slot="home-floating-dock"
@@ -45,18 +39,6 @@ export function HomeFloatingDock({
           <LayoutGrid className="size-4" aria-hidden="true" />
           App Center
         </Link>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          data-slot="home-create-app-chat"
-          aria-label="Create app"
-          className="h-9 gap-1.5 rounded-full px-3.5"
-          onClick={onCreateAppChat}
-        >
-          <Sparkles className="size-4" aria-hidden="true" />
-          Create app
-        </Button>
       </div>
     </div>
   );
