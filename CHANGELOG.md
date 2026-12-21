@@ -20,6 +20,21 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.63.0 — 2026-12-21
+
+### Added
+
+- **MCP Apps (`io.modelcontextprotocol/ui`), tool `ui.html` templates & inline UI snippets**: render interactive sandboxed MCP App frames from attached MCP servers in chat, folded tool steps, embedded messenger, and Agent Editor; attach and edit per-tool `ui.html` views (`adi-mono tools ui` and Agent Editor); and render opt-in assistant `adi-ui` / `adi-snippet` HTML blocks with hardened CSP and user-interaction guards.
+- **Call media engine & cross-machine calls**: added adaptive jitter buffering, streaming audio resampling (16kHz/24kHz), DTX silence gating, adaptive visual capture, auto-reconnect, device selection, multi-screen switching, live `/api/ws` active-call push, and cross-machine WebSocket call proxying (`/api/node/<node>/api/calls/ws`).
+- **App Center lifecycle & live ADI reference blocks**: added start/stop/restart, project assignment, create/delete, and status/machine filters in App Center (with its own navigation section); live metadata resolution in `ResourceBlock` cards; `[[` reference autocomplete in the composer; `custom-chat` ADI refs; and `?node=` deep-linking across Tasks, Knowledge, and Files.
+- **Remote MCP multi-node detach & new tools**: added per-node detach, manual pairing code and per-grant scope editing in **Settings → MCP Access**, `adi_knowledge_list_notes`, `parent` filtering on `adi_tasks_list`, `status` updates on `adi_tasks_update`, optional `agent` on `adi_agent_runs`, and automatic `adi-mcpd` front-door provisioning.
+
+### Fixed
+
+- **Remote MCP router security & tunnel reliability**: authenticated node pairing, grant revocation, and node detach; fixed scope intersection so read-only approvals cannot widen to `adi:all`; added WebSocket heartbeats and reconnect-safe shard RPC tracking; negotiated `mcp-app` vs Skybridge MIME types per client; and fixed widget status/error handling.
+- **Multimachine custom chats & draggable sidebar**: eliminated concurrent poll lost-update races and 30s offline-node stalls; added background relay watchers, accurate relay-round counting, `@local:` mention disambiguation, Stop and `pending_question` UI, and non-destructive sidebar drag reordering.
+- **Embedding similarity & Week Timeline analytics**: added multi-base round-robin fairness, bounded top-K pair scanning, and vector corpus caching; fixed local-midnight bucketing, filtered day-header totals, DST boundaries, remote machine switching, and deep-link URL sync.
+
 ## 1.62.0 — 2026-12-20
 
 ### Added
