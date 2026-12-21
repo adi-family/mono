@@ -20,6 +20,15 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.64.0 — 2026-12-21
+
+### Added
+
+- **Full React control panel migration (retired Leptos `adi-webapp`)**: migrated all remaining control-panel views to the React `primary-ui` frontend — including the `⌘K` Command Palette, Conversation Tools Drawer (goals, review, tokens, prompt, terminal), Live Graph, Onboarding, Agent Simulator, PWA support, and Settings pages for Projects, Hive, Mesh, Ports, Database, Tools, Workflows, Usage Events, and Channels — and removed the legacy `adi-webapp` WASM crate.
+- **ADI design system refresh**: aligned the control panel with the ADI landing visual language using bundled **Geist** & **Geist Mono** (tabular figures and slashed zeros), a warm obsidian/paper surface ladder with dark and light parity, a disciplined `#E8532A` vermilion brand accent for primary CTAs and active indicators, colored 3-hex ADI mark, live status dot on the machine selector, subtle dot-grid Home canvas, and refreshed floating dock, Tasks, and Chat composer styling.
+- **Expanded live voice providers**: added **Gemini Live**, **ElevenLabs**, **xAI Grok**, **Deepgram**, and **Ultravox** realtime voice providers alongside existing live audio support.
+- **Draggable pinned chats**: moved pinned chats into a dedicated draggable top section of the chat sidebar and simplified the Home floating dock.
+
 ## 1.63.0 — 2026-12-21
 
 ### Added
