@@ -18,6 +18,11 @@ export const FRONT_DOOR_READ_ONLY_REASON =
 export const HIVE_PAGE_SUMMARY =
   "Every service declared across your projects, dashboards, and this machine's front door, with what is actually running.";
 
+export function hivePageSummary(machine?: string): string {
+  if (!machine) return HIVE_PAGE_SUMMARY;
+  return `Every service declared across projects, dashboards, and ${machine}'s front door, with what is actually running.`;
+}
+
 export type ServiceState = "running" | "starting" | "idle-stopped" | "stopped";
 
 export type ServicePort = {
@@ -141,41 +146,48 @@ export type FrontDoorBannerInfo = {
   detail: string;
 };
 
-export function frontDoorBanner(frontDoor: FrontDoorStatus): FrontDoorBannerInfo {
+export function frontDoorBanner(frontDoor: FrontDoorStatus, machine?: string): FrontDoorBannerInfo {
+  const subject = machine ? `${machine}'s` : "This machine's";
+  const where = machine ? `on ${machine}` : "here";
+
   if (frontDoor.routed && frontDoor.answering) {
     return {
       tone: "ok",
       title: "Front door active",
-      detail:
-        "This machine's front door is running and `.adi` is routed here — http://app.adi works.",
+      detail: machine
+        ? `${subject} front door is running and \`.adi\` is routed ${where} — http://app.adi works ${where}.`
+        : "This machine's front door is running and `.adi` is routed here — http://app.adi works.",
     };
   }
   if (frontDoor.routed && !frontDoor.answering) {
     return {
       tone: "warn",
       title: "Front door not answering",
-      detail:
-        "`.adi` is routed here, but nothing is answering behind it — `adi-mono dns grant-network` repairs it.",
+      detail: machine
+        ? `\`.adi\` is routed ${where}, but nothing is answering behind it — run \`adi-mono dns grant-network\` ${where} to repair it.`
+        : "`.adi` is routed here, but nothing is answering behind it — `adi-mono dns grant-network` repairs it.",
     };
   }
   if (!frontDoor.routed && frontDoor.answering) {
     return {
       tone: "warn",
       title: "`.adi` route not installed",
-      detail:
-        "This machine's front door is running, but `.adi` is not routed here yet — `adi-mono dns install-route` finishes it.",
+      detail: machine
+        ? `${subject} front door is running, but \`.adi\` is not routed ${where} yet — run \`adi-mono dns install-route\` ${where} to finish it.`
+        : "This machine's front door is running, but `.adi` is not routed here yet — `adi-mono dns install-route` finishes it.",
     };
   }
   return {
     tone: "muted",
     title: "Front door off",
-    detail:
-      "This machine's front door is off, which is the normal state until you ask for it: the panel already works over plain http; `.adi` needs `adi-mono dns install-route`.",
+    detail: machine
+      ? `${subject} front door is off, which is normal for a node reached over the mesh; local \`.adi\` ${where} needs \`adi-mono dns install-route\` there.`
+      : "This machine's front door is off, which is the normal state until you ask for it: the panel already works over plain http; `.adi` needs `adi-mono dns install-route`.",
   };
 }
 
-export function frontDoorHint(frontDoor: FrontDoorStatus): string {
-  return `${HIVE_PAGE_SUMMARY} ${frontDoorBanner(frontDoor).detail}`;
+export function frontDoorHint(frontDoor: FrontDoorStatus, machine?: string): string {
+  return `${hivePageSummary(machine)} ${frontDoorBanner(frontDoor, machine).detail}`;
 }
 
 export type HiveSourceKind = "front-door" | "dashboard" | "project";

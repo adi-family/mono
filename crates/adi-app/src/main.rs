@@ -550,6 +550,17 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
     }
 
     if req.method == "GET"
+        && let Some((node, rest)) = viewer::split_node_path(&req.path)
+        && let Some(name) = rest
+            .split('?')
+            .next()
+            .unwrap_or(rest)
+            .strip_prefix("/api/system/diagnose/download/")
+    {
+        return serve_remote_diagnose_download(&mut stream, &app.secrets, node, rest, name).await;
+    }
+
+    if req.method == "GET"
         && req.route_path() == "/api/graphql"
         && req.query_param("query").is_none()
         && graphiql_enabled()
@@ -1874,6 +1885,36 @@ async fn serve_diagnose_download(stream: &mut TcpStream, name: &str) -> anyhow::
     http::write_download(stream, "application/octet-stream", name, &bytes).await
 }
 
+/// Safe bare archive filename for `Content-Disposition` when streaming a paired node's report.
+fn is_safe_diagnose_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Stream a paired node's diagnostic archive through `/api/node/<node>/api/system/diagnose/download/<name>`.
+async fn serve_remote_diagnose_download(
+    stream: &mut TcpStream,
+    secrets: &adi_secrets::Secrets,
+    node: &str,
+    rest: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    if !is_safe_diagnose_name(name) {
+        return http::write_json(stream, 404, r#"{"ok":false,"error":"no such report"}"#).await;
+    }
+    match viewer::proxy_bytes(secrets, node, rest).await {
+        Ok((_content_type, bytes)) => {
+            http::write_download(stream, "application/octet-stream", name, &bytes).await
+        }
+        Err(response) => http::write_json(stream, response.status, &response.body).await,
+    }
+}
+
 /// Types safe to serve inline on the panel origin. Other types, including HTML and SVG,
 /// download as `application/octet-stream`; `nosniff` prevents content-type promotion.
 const RENDERABLE: [&str; 6] = [
@@ -2827,5 +2868,25 @@ mod tests {
         assert_eq!(leader.status, 500);
         assert_eq!(follower.status, 500);
         assert!(reads.inflight().is_empty(), "the slot is released");
+    }
+
+    #[test]
+    fn diagnose_download_name_validation_rejects_traversal_and_header_chars() {
+        assert!(is_safe_diagnose_name(
+            "adi-report-2026.47.0-20261221-154103.tar.gz"
+        ));
+        assert!(is_safe_diagnose_name("adi_report_1.zip"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.tar.gz",
+            "a/b.tar.gz",
+            "a\\b.tar.gz",
+            "a\"b.tar.gz",
+            "a\r\nb.tar.gz",
+        ] {
+            assert!(!is_safe_diagnose_name(bad), "{bad:?} must be rejected");
+        }
     }
 }

@@ -29,7 +29,6 @@ import {
 import { sourceName } from "../../lib/app-chat-sources";
 import {
   FRONT_DOOR_READ_ONLY_REASON,
-  HIVE_PAGE_SUMMARY,
   buildNewServiceBody,
   canControlService,
   createHiveService,
@@ -41,6 +40,7 @@ import {
   frontDoorBanner,
   hiveDashboardsKey,
   hiveKey,
+  hivePageSummary,
   hiveSummaryText,
   loadHive,
   loadHiveDashboards,
@@ -404,7 +404,8 @@ function CreateServiceCard({
 }
 
 function HiveSection({ source }: { source?: string }) {
-  const machine = source ? sourceName(source) : "this machine";
+  const remoteMachine = source ? sourceName(source) : undefined;
+  const machine = remoteMachine ?? "this machine";
   const cache = useQueryClient();
 
   const [search, setSearch] = useState("");
@@ -448,7 +449,9 @@ function HiveSection({ source }: { source?: string }) {
   }, [services, projects, dashboards, search, groupFilter, sort]);
 
   const usage = useMemo(() => totalHiveUsage(services), [services]);
-  const frontDoor = hiveQuery.data?.front_door ? frontDoorBanner(hiveQuery.data.front_door) : null;
+  const frontDoor = hiveQuery.data?.front_door
+    ? frontDoorBanner(hiveQuery.data.front_door, remoteMachine)
+    : null;
 
   function toggleSort(col: HiveSortColumn) {
     setSort((current) =>
@@ -499,7 +502,7 @@ function HiveSection({ source }: { source?: string }) {
     <SettingsSection
       data-slot="settings-hive"
       title="Hive"
-      description={HIVE_PAGE_SUMMARY}
+      description={hivePageSummary(remoteMachine)}
       actions={
         <>
           <Button
@@ -605,8 +608,9 @@ function HiveSection({ source }: { source?: string }) {
             <Server className="text-muted-foreground mx-auto mb-4 size-6" aria-hidden="true" />
             <h4 className="font-medium">No hive services declared on {machine} yet</h4>
             <p className="text-muted-foreground mx-auto mt-2 max-w-md text-sm leading-relaxed">
-              Services appear here once a project, a dashboard, or this machine&apos;s front door
-              declares one in <code className="font-mono">.adi/hive.yaml</code>.
+              Services appear here once a project, a dashboard, or{" "}
+              {remoteMachine ? `${remoteMachine}'s` : "this machine's"} front door declares one in{" "}
+              <code className="font-mono">.adi/hive.yaml</code>.
             </p>
             <Button type="button" className="mt-5" onClick={() => setShowCreate(true)}>
               <Plus className="size-4" aria-hidden="true" />

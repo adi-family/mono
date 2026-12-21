@@ -319,14 +319,31 @@ pub fn hive(store: &Projects, ports: &adi_ports_manager::Ports, live: &[UsedPort
     collect_dashboard_services(store.config(), ports, live, &demand, &mut services);
 
     let dns = adi_core::Dns::new();
-    let front_door = FrontDoorStatus {
-        routed: dns.dns_route_installed(),
-        answering: dns.front_door_answering(),
-    };
+    let front_door = front_door_status(
+        dns.dns_route_installed(),
+        dns.front_door_installed(),
+        || dns.front_door_answering(),
+    );
     ok_json(&HiveState {
         services,
         front_door,
     })
+}
+
+/// Build the front-door status line for `GET /api/hive`.
+///
+/// Gates the live probe on `installed`, matching `adi_core::commands::report`: on Linux a raw TCP
+/// connect to `127.0.0.53:80` succeeds whenever any unrelated service binds `0.0.0.0:80`, which
+/// would otherwise make a node with no ADI front door installed report `answering: true`.
+fn front_door_status(
+    routed: bool,
+    installed: bool,
+    answering: impl FnOnce() -> bool,
+) -> FrontDoorStatus {
+    FrontDoorStatus {
+        routed,
+        answering: installed && answering(),
+    }
 }
 
 /// Append every dashboard's services, tagged with its dashboard id.
@@ -1306,5 +1323,39 @@ mod tests {
         for bad in ["", "-x", ".x", "a b", "a;rm", "a$(x)", "a|b", "a`b`", "a/b"] {
             assert!(!valid_container_name(bad), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn front_door_status_requires_installed_before_probing() {
+        // An unrelated listener on 0.0.0.0:80 must not make an uninstalled front door look live,
+        // and we should not even spend a probe timeout when no front door is installed.
+        let mut probed = false;
+        let status = front_door_status(false, false, || {
+            probed = true;
+            true
+        });
+        assert!(!probed);
+        assert_eq!(
+            status,
+            FrontDoorStatus {
+                routed: false,
+                answering: false,
+            }
+        );
+
+        assert_eq!(
+            front_door_status(false, true, || true),
+            FrontDoorStatus {
+                routed: false,
+                answering: true,
+            }
+        );
+        assert_eq!(
+            front_door_status(true, true, || false),
+            FrontDoorStatus {
+                routed: true,
+                answering: false,
+            }
+        );
     }
 }

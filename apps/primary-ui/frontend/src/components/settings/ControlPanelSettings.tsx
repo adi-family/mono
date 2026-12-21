@@ -14,7 +14,7 @@ import {
 import { Button, SettingsSection, Switch } from "@design-system/ui";
 
 import { ChatMarkdown } from "../ChatMarkdown";
-import { appHref } from "../../lib/app-api";
+import { appApiBase, appHref } from "../../lib/app-api";
 import { sourceName } from "../../lib/app-chat-sources";
 import { usePwaInstall } from "../../lib/pwa";
 import { settingsRequest } from "../../lib/settings-api";
@@ -89,10 +89,18 @@ type ChangelogPage = {
   has_more: boolean;
 };
 
-const SYSTEM_QUERY_KEY = ["settings-control-panel", "system"] as const;
-const UPDATE_QUERY_KEY = ["settings-control-panel", "update"] as const;
-const CHANGELOG_QUERY_KEY = ["settings-control-panel", "changelog"] as const;
+const systemQueryKey = (source?: string) =>
+  ["settings-control-panel", "system", source ?? ""] as const;
+const updateQueryKey = (source?: string) =>
+  ["settings-control-panel", "update", source ?? ""] as const;
+const changelogQueryKey = (source?: string) =>
+  ["settings-control-panel", "changelog", source ?? ""] as const;
 const CHANGELOG_PAGE_SIZE = 10;
+
+function diagnoseDownloadHref(source: string | undefined, downloadUrl: string): string {
+  if (!source) return appHref(downloadUrl);
+  return `${appApiBase(source)}${downloadUrl.replace(/^\/api(?=\/|$)/, "")}`;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -100,10 +108,14 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function ControlPanelSettings() {
-  const [source] = useSettingsSource();
+function ControlPanelSection({ source }: { source?: string }) {
+  const machine = source ? sourceName(source) : "this machine";
   const pwa = usePwaInstall();
   const queryClient = useQueryClient();
+
+  const systemKey = systemQueryKey(source);
+  const updateKey = updateQueryKey(source);
+  const changelogKey = changelogQueryKey(source);
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [restarting, setRestarting] = useState(false);
@@ -114,23 +126,25 @@ export function ControlPanelSettings() {
   const [error, setError] = useState<string | null>(null);
 
   const systemQuery = useQuery({
-    queryKey: SYSTEM_QUERY_KEY,
-    queryFn: ({ signal }) => settingsRequest<SystemStatus>(undefined, "/system", undefined, signal),
-    refetchInterval: restarting ? false : 4_000,
+    queryKey: systemKey,
+    queryFn: ({ signal }) => settingsRequest<SystemStatus>(source, "/system", undefined, signal),
+    refetchInterval: restarting ? false : source ? 10_000 : 4_000,
+    retry: false,
   });
 
   const updateQuery = useQuery({
-    queryKey: UPDATE_QUERY_KEY,
-    queryFn: ({ signal }) => settingsRequest<UpdateState>(undefined, "/update", undefined, signal),
+    queryKey: updateKey,
+    queryFn: ({ signal }) => settingsRequest<UpdateState>(source, "/update", undefined, signal),
     refetchInterval: (query) => (query.state.data?.installing || installingUpdate ? 2_000 : 30_000),
+    retry: false,
   });
 
   const changelogQuery = useInfiniteQuery({
-    queryKey: CHANGELOG_QUERY_KEY,
+    queryKey: changelogKey,
     initialPageParam: 0,
     queryFn: ({ pageParam, signal }) =>
       settingsRequest<ChangelogPage>(
-        undefined,
+        source,
         `/update/changelog?offset=${pageParam}&limit=${CHANGELOG_PAGE_SIZE}`,
         undefined,
         signal,
@@ -144,19 +158,20 @@ export function ControlPanelSettings() {
     if (!restarting) return;
     let cancelled = false;
     const deadline = Date.now() + 90_000;
+    const healthUrl = source ? `${appApiBase(source)}/health` : appHref("/api/health");
 
     async function pollHealth() {
       // Wait briefly so the detached restart actually stops the old process first.
       await new Promise((r) => setTimeout(r, 1_500));
       while (!cancelled && Date.now() < deadline) {
         try {
-          const res = await fetch(appHref("/api/health"), { cache: "no-store" });
+          const res = await fetch(healthUrl, { cache: "no-store" });
           if (res.ok) {
             if (!cancelled) {
               setRestarting(false);
-              void queryClient.invalidateQueries({ queryKey: SYSTEM_QUERY_KEY });
-              void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
-              void queryClient.invalidateQueries({ queryKey: CHANGELOG_QUERY_KEY });
+              void queryClient.invalidateQueries({ queryKey: systemQueryKey(source) });
+              void queryClient.invalidateQueries({ queryKey: updateQueryKey(source) });
+              void queryClient.invalidateQueries({ queryKey: changelogQueryKey(source) });
             }
             return;
           }
@@ -168,7 +183,7 @@ export function ControlPanelSettings() {
       if (!cancelled) {
         setRestarting(false);
         setError(
-          "ADI did not come back within 90 seconds. Check the system logs or try reloading.",
+          `ADI on ${machine} did not come back within 90 seconds. Check the system logs or try reloading.`,
         );
       }
     }
@@ -177,7 +192,7 @@ export function ControlPanelSettings() {
     return () => {
       cancelled = true;
     };
-  }, [restarting, queryClient]);
+  }, [restarting, queryClient, source, machine]);
 
   const status = systemQuery.data;
   const update = updateQuery.data;
@@ -207,15 +222,15 @@ export function ControlPanelSettings() {
       const runs = status?.live_runs ?? 0;
       const runNote =
         runs > 0 ? ` ${runs} active agent run${runs === 1 ? "" : "s"} will stop.` : "";
-      if (!window.confirm(`Stop all ADI services on this machine?${runNote}`)) return;
+      if (!window.confirm(`Stop all ADI services on ${machine}?${runNote}`)) return;
     }
     setBusyAction("power");
     try {
-      await settingsRequest<{ ok: boolean }>(undefined, "/system/power", { on: nextOn });
+      await settingsRequest<{ ok: boolean }>(source, "/system/power", { on: nextOn });
       if (nextOn) {
         setRestarting(true);
       } else {
-        void queryClient.invalidateQueries({ queryKey: SYSTEM_QUERY_KEY });
+        void queryClient.invalidateQueries({ queryKey: systemKey });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not change ADI power state.");
@@ -228,10 +243,10 @@ export function ControlPanelSettings() {
     setError(null);
     const runs = status?.live_runs ?? 0;
     const runNote = runs > 0 ? ` ${runs} active agent run${runs === 1 ? "" : "s"} will stop.` : "";
-    if (!window.confirm(`Restart ADI services on this machine (except DNS)?${runNote}`)) return;
+    if (!window.confirm(`Restart ADI services on ${machine} (except DNS)?${runNote}`)) return;
     setBusyAction("restart");
     try {
-      await settingsRequest<{ ok: boolean }>(undefined, "/system/restart", {});
+      await settingsRequest<{ ok: boolean }>(source, "/system/restart", {});
       setRestarting(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not restart ADI services.");
@@ -245,10 +260,10 @@ export function ControlPanelSettings() {
     const key = `${serviceId}:${action.id}`;
     setBusyAction(key);
     try {
-      const fresh = await settingsRequest<SystemStatus>(undefined, "/system/action", {
+      const fresh = await settingsRequest<SystemStatus>(source, "/system/action", {
         args: action.args,
       });
-      queryClient.setQueryData(SYSTEM_QUERY_KEY, fresh);
+      queryClient.setQueryData(systemKey, fresh);
     } catch (err) {
       setError(err instanceof Error ? err.message : `Could not run ${action.title}.`);
     } finally {
@@ -260,9 +275,9 @@ export function ControlPanelSettings() {
     setError(null);
     setCheckingUpdate(true);
     try {
-      const fresh = await settingsRequest<UpdateState>(undefined, "/update/check", {});
-      queryClient.setQueryData(UPDATE_QUERY_KEY, fresh);
-      void queryClient.invalidateQueries({ queryKey: CHANGELOG_QUERY_KEY });
+      const fresh = await settingsRequest<UpdateState>(source, "/update/check", {});
+      queryClient.setQueryData(updateKey, fresh);
+      void queryClient.invalidateQueries({ queryKey: changelogKey });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not check for updates.");
     } finally {
@@ -272,10 +287,16 @@ export function ControlPanelSettings() {
 
   async function handleRunUpdate() {
     setError(null);
-    if (!window.confirm(`Install ADI ${update?.latest ?? "update"} and restart services?`)) return;
+    if (
+      !window.confirm(
+        `Install ADI ${update?.latest ?? "update"} on ${machine} and restart services?`,
+      )
+    ) {
+      return;
+    }
     setInstallingUpdate(true);
     try {
-      await settingsRequest<{ ok: boolean }>(undefined, "/update/run", {});
+      await settingsRequest<{ ok: boolean }>(source, "/update/run", {});
       setRestarting(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start the update.");
@@ -288,7 +309,7 @@ export function ControlPanelSettings() {
     setError(null);
     setCollectingReport(true);
     try {
-      const collected = await settingsRequest<DiagnosticReport>(undefined, "/system/diagnose", {});
+      const collected = await settingsRequest<DiagnosticReport>(source, "/system/diagnose", {});
       setReport(collected);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not collect diagnostic report.");
@@ -316,7 +337,7 @@ export function ControlPanelSettings() {
   return (
     <SettingsSection
       title="Control panel"
-      description="Manage local ADI services, restart the stack, install updates, and collect diagnostic reports on this machine."
+      description={`Manage ADI services, restart the stack, install updates, and collect diagnostic reports on ${machine}.`}
       actions={
         <Button
           type="button"
@@ -340,13 +361,6 @@ export function ControlPanelSettings() {
       }
     >
       <div className="space-y-6">
-        {source && (
-          <div className="bg-muted/40 text-muted-foreground rounded-xl border px-4 py-3 text-xs">
-            Control panel actions always apply to <strong>this machine</strong>, not{" "}
-            <span>{sourceName(source)}</span>.
-          </div>
-        )}
-
         {(error || systemQuery.error) && (
           <div
             role="alert"
@@ -357,7 +371,7 @@ export function ControlPanelSettings() {
               {error ??
                 (systemQuery.error instanceof Error
                   ? systemQuery.error.message
-                  : "Could not load system status.")}
+                  : `Could not load system status from ${machine}.`)}
             </span>
           </div>
         )}
@@ -606,7 +620,7 @@ export function ControlPanelSettings() {
           )}
         </div>
 
-        {pwa.canInstall && (
+        {!source && pwa.canInstall && (
           <div
             data-slot="control-panel-pwa"
             className="flex flex-wrap items-center justify-between gap-4 rounded-xl border px-4 py-3.5"
@@ -643,7 +657,10 @@ export function ControlPanelSettings() {
             <div className="flex items-center gap-2">
               {report && (
                 <Button asChild variant="outline" size="sm">
-                  <a href={appHref(report.download_url)} download={report.file_name}>
+                  <a
+                    href={diagnoseDownloadHref(source, report.download_url)}
+                    download={report.file_name}
+                  >
                     <ArrowDownToLine className="size-3.5" aria-hidden="true" />
                     Download ({formatBytes(report.bytes)})
                   </a>
@@ -691,4 +708,9 @@ export function ControlPanelSettings() {
       </div>
     </SettingsSection>
   );
+}
+
+export function ControlPanelSettings() {
+  const [source] = useSettingsSource();
+  return <ControlPanelSection key={source ?? ""} source={source} />;
 }

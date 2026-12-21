@@ -145,6 +145,15 @@ test("frontDoorBanner covers all four routed/answering combinations", () => {
   assert.equal(frontDoorBanner({ routed: true, answering: false }).tone, "warn");
   assert.equal(frontDoorBanner({ routed: false, answering: true }).tone, "warn");
   assert.equal(frontDoorBanner({ routed: false, answering: false }).tone, "muted");
+
+  const remoteWarn = frontDoorBanner({ routed: false, answering: true }, "hetzner-nosh");
+  assert.equal(remoteWarn.tone, "warn");
+  assert.match(remoteWarn.detail, /hetzner-nosh's front door/);
+  assert.doesNotMatch(remoteWarn.detail, /This machine/);
+
+  const remoteOff = frontDoorBanner({ routed: false, answering: false }, "hetzner-nosh");
+  assert.equal(remoteOff.tone, "muted");
+  assert.match(remoteOff.detail, /hetzner-nosh's front door is off/);
 });
 
 test("formatting and usage totals match expectations", () => {
