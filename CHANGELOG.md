@@ -20,6 +20,15 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.65.0 — 2026-12-21
+
+### Added
+
+- **Server-side user personalisation (**Settings → Profile**)**: upload a custom avatar stored on the server (`/api/user/avatar`), set a custom `@username` (validated and unique per server), and set a custom display name (`/api/user/profile`, `/api/user/profiles`) with a live chat preview and 1-click **Copy from This machine** sync for remote servers. Custom avatars, display names, and handles appear live across custom chats, reply quotes, DM headers, sidebar DMs, starred users, mention autocomplete, and calls.
+- **Remote custom chats in the Chats sidebar**: custom chats created on selected remote machines now load and appear in the unified draggable sidebar alongside local custom chats, pinned chats, and agents, with scoped open, rename, hide, delete, and copy-link actions and graceful handling of older remote nodes.
+- **Messenger UI redesign & reply quotes**: redesigned custom/people chats into a compact Telegram-style feed with a 36px avatar gutter, color-coded senders, 5-minute consecutive message grouping, calendar date dividers, floating hover actions, structured reply-to-message quote blocks (`reply_to` / `reply_to_id` with click-to-jump and double-click to reply), unified `@mention` styling, and warm highlight pings when you or `@all` are mentioned or replied to.
+- **Paginated agent subchats & sidebar drag handles**: moved per-agent subchat browsing onto a dedicated paginated agent view and added drag handles to reorderable sidebar rows.
+
 ## 1.64.0 — 2026-12-21
 
 ### Added
