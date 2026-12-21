@@ -124,4 +124,40 @@ describe("ChatMarkdown mention resolution", () => {
     assert.ok(html.includes("@all"));
     assert.ok(html.includes('data-mention-handle="alpha"'));
   });
+
+  it("highlights mentions affecting the viewer and @all while keeping other pings uniform", () => {
+    const mentions = [
+      { handle: "all", id: "all", label: "Everyone", kind: "all" as const, highlight: true },
+      { handle: "igor", id: "igor", label: "Igor", kind: "user" as const, highlight: true },
+      { handle: "teremec", id: "teremec", label: "teremec", kind: "user" as const },
+      { handle: "slava-base", id: "slava-base", label: "slava-base", kind: "agent" as const },
+    ];
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ChatMarkdown mentions={mentions}>
+          {"Hey @igor and @all, ask @teremec and @slava-base."}
+        </ChatMarkdown>
+      </MemoryRouter>,
+    );
+    assert.ok(
+      html.includes(
+        'data-mention-handle="igor" data-mention-kind="user" data-mention-highlight="true"',
+      ),
+    );
+    assert.ok(
+      html.includes(
+        'data-mention-handle="all" data-mention-kind="all" data-mention-highlight="true"',
+      ),
+    );
+    assert.ok(
+      !html.includes(
+        'data-mention-handle="teremec" data-mention-kind="user" data-mention-highlight="true"',
+      ),
+    );
+    assert.ok(
+      !html.includes(
+        'data-mention-handle="slava-base" data-mention-kind="agent" data-mention-highlight="true"',
+      ),
+    );
+  });
 });

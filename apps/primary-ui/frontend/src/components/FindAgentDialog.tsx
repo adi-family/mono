@@ -7,6 +7,7 @@ import { Bot, Check, MessageSquarePlus, Search, Star, User, Users, X } from "luc
 import { Button, cn } from "@design-system/ui";
 
 import { AgentAvatar } from "./AgentAvatar";
+import { UserAvatar } from "./UserAvatar";
 import { userFeatureId, type Agent } from "../lib/app-chat";
 import { errorText } from "../lib/app-chat-errors";
 import { isLaunchable } from "../lib/app-chat-model";
@@ -23,6 +24,12 @@ import {
   updateCustomChat,
   type CustomChatParticipant,
 } from "../lib/custom-chats";
+import {
+  indexUserProfiles,
+  listUserProfiles,
+  resolveUserDisplay,
+  savedUserProfiles,
+} from "../lib/user-profiles";
 import { loadUsers, normalizeRole, usersKey, type FleetNode } from "../lib/users";
 
 type FilterTab = "all" | "agents" | "users";
@@ -43,22 +50,14 @@ function userDisplayLabel(node: FleetNode): string {
   return nick || node.petname;
 }
 
-function userSubtitle(node: FleetNode): string {
+function userSubtitle(node: FleetNode, username?: string): string {
   const parts: string[] = [];
+  const handle = username || node.petname;
   const nick = node.nickname.trim();
-  if (nick && nick !== node.petname) parts.push(`@${node.petname}`);
+  if (username || (nick && nick !== node.petname)) parts.push(`@${handle}`);
   parts.push(normalizeRole(node.role) === "admin" ? "Admin" : "Member");
   if (node.active) parts.push("Online");
   return parts.join(" · ");
-}
-
-function userInitials(label: string): string {
-  const words = label
-    .trim()
-    .split(/[\s._-]+/)
-    .filter(Boolean);
-  if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase();
-  return label.trim().slice(0, 2).toUpperCase() || "U";
 }
 
 export function FindAgentDialog({
@@ -101,6 +100,18 @@ export function FindAgentDialog({
     retry: false,
     staleTime: 15_000,
   });
+  const userProfilesQuery = useQuery({
+    queryKey: chatQueryKeys.userProfiles(undefined),
+    queryFn: ({ signal }) => listUserProfiles(signal, undefined),
+    retry: false,
+    staleTime: 30_000,
+    initialData: () => savedUserProfiles(undefined)?.data,
+    initialDataUpdatedAt: () => savedUserProfiles(undefined)?.savedAt,
+  });
+  const profilesById = useMemo(
+    () => indexUserProfiles(userProfilesQuery.data),
+    [userProfilesQuery.data],
+  );
   const roomsQuery = useQuery({
     queryKey: chatQueryKeys.customChats(undefined),
     queryFn: ({ signal }) => listCustomChats(signal),
@@ -531,8 +542,14 @@ export function FindAgentDialog({
                   )}
                   <ul className="space-y-0.5">
                     {visibleUsers.map((node) => {
-                      const label = userDisplayLabel(node);
-                      const subtitle = userSubtitle(node);
+                      const profile = profilesById.get(node.petname.toLowerCase());
+                      const resolved = resolveUserDisplay(
+                        node.petname,
+                        userDisplayLabel(node),
+                        profile,
+                      );
+                      const label = resolved.displayName;
+                      const subtitle = userSubtitle(node, resolved.username);
                       const starred = featuredUserSet.has(userFeatureId(node.petname));
                       const participant: CustomChatParticipant = {
                         kind: "user",
@@ -572,15 +589,13 @@ export function FindAgentDialog({
                                 {isPicked && <Check className="size-3" />}
                               </span>
                             )}
-                            <span className="relative flex size-7 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                              {userInitials(label)}
-                              {node.active && (
-                                <span
-                                  aria-label="Online"
-                                  className="ring-popover absolute right-0 bottom-0 size-2 rounded-full bg-emerald-500 ring-2"
-                                />
-                              )}
-                            </span>
+                            <UserAvatar
+                              id={node.petname}
+                              label={label}
+                              avatar={resolved.avatar}
+                              size="xs"
+                              online={node.active}
+                            />
                             <span className="min-w-0 flex-1">
                               <span className="block truncate text-xs font-semibold leading-5">
                                 {label}

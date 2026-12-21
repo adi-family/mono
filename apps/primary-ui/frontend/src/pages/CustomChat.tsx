@@ -15,27 +15,23 @@ import {
   HelpCircle,
   Link2,
   Loader2,
+  MoreHorizontal,
   Pencil,
   RefreshCw,
+  Reply,
   Square,
   Trash2,
   User,
+  UserCircle,
   UserPlus,
   Users,
   X,
 } from "lucide-react";
 
-import {
-  Button,
-  ChatComposer,
-  ChatMessage,
-  ChatMessageContent,
-  ChatThread,
-  ChatTypingIndicator,
-  cn,
-} from "@design-system/ui";
+import { Button, ChatComposer, ChatThread, ChatTypingIndicator, cn } from "@design-system/ui";
 
 import { AgentAvatar } from "../components/AgentAvatar";
+import { UserAvatar } from "../components/UserAvatar";
 import { CallButton } from "../components/call/CallButton";
 import { CallStage } from "../components/call/CallStage";
 import { ChatMarkdown, type ChatMentionTarget } from "../components/ChatMarkdown";
@@ -67,10 +63,28 @@ import {
   savedCustomChat,
   sendCustomChatMessage,
   updateCustomChat,
+  type CustomChatMessage,
   type CustomChatParticipant,
 } from "../lib/custom-chats";
 import type { McpAppModelContext } from "../lib/mcp-apps";
-import { formatRelativeAge } from "../lib/tasks/format";
+import {
+  formatDayDivider,
+  formatFullTimestamp,
+  formatMessageClock,
+  messageMentionsAny,
+  replyPreviewText,
+  sameCalendarDay,
+  senderAccent,
+  senderAccentKey,
+  shouldGroupWithPrevious,
+} from "../lib/messenger-format";
+import { setSettingsSource } from "../lib/settings-source";
+import {
+  indexUserProfiles,
+  listUserProfiles,
+  resolveUserDisplay,
+  savedUserProfiles,
+} from "../lib/user-profiles";
 import { loadUsers, usersKey } from "../lib/users";
 
 interface MentionOption {
@@ -78,15 +92,8 @@ interface MentionOption {
   label: string;
   kind: "all" | "agent" | "user";
   subtitle?: string;
-}
-
-function initialsOf(label: string): string {
-  const words = label
-    .trim()
-    .split(/[\s._-]+/)
-    .filter(Boolean);
-  if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase();
-  return label.trim().slice(0, 2).toUpperCase() || "U";
+  userId?: string;
+  avatar?: string;
 }
 
 /**
@@ -135,12 +142,17 @@ export function CustomChat() {
   const [participantSearch, setParticipantSearch] = useState("");
   const [savingMeta, setSavingMeta] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [appContext, setAppContext] = useState<McpAppModelContext | null>(null);
   const [knownViewerId, setKnownViewerId] = useState<string | null>(null);
+  const [replyingTo, setReplyingTo] = useState<CustomChatMessage | null>(null);
+  const [flashedMessageId, setFlashedMessageId] = useState<string | null>(null);
 
   const composerRef = useRef<HTMLDivElement>(null);
+  const actionsMenuRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
   const highlightedMessageId = hash.startsWith("#") ? hash.slice(1) : "";
 
   const askingUser = useMemo(() => {
@@ -160,10 +172,35 @@ export function CustomChat() {
     setManagingParticipants(false);
     setParticipantSearch("");
     setConfirmDelete(false);
+    setActionsMenuOpen(false);
     setAppContext(null);
     setStopping(false);
     setKnownViewerId(null);
+    setReplyingTo(null);
+    setFlashedMessageId(null);
   }, [roomId, source]);
+
+  useEffect(() => {
+    if (!actionsMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !actionsMenuRef.current?.contains(event.target)) {
+        setActionsMenuOpen(false);
+        setConfirmDelete(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setActionsMenuOpen(false);
+        setConfirmDelete(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [actionsMenuOpen]);
 
   function flashCopied(key: string) {
     setCopiedKey(key);
@@ -174,9 +211,22 @@ export function CustomChat() {
     }, 1500);
   }
 
+  function scrollToMessage(id: string) {
+    const target = document.getElementById(id);
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    setFlashedMessageId(id);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      setFlashedMessageId((current) => (current === id ? null : current));
+      flashTimerRef.current = null;
+    }, 1800);
+  }
+
   useEffect(
     () => () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     },
     [],
   );
@@ -206,13 +256,32 @@ export function CustomChat() {
     removeSavedCustomChat(roomId, source);
   }, [isNotFound, roomId, source]);
 
+  const isSingleUserRoom =
+    roomQuery.data?.room.participants.length === 1 &&
+    roomQuery.data.room.participants[0]?.kind === "user";
+
   const fleetUsersQuery = useQuery({
     queryKey: usersKey(source),
     queryFn: loadUsers(source),
-    enabled: managingParticipants,
+    enabled: managingParticipants || isSingleUserRoom,
     staleTime: 15_000,
     retry: false,
   });
+
+  const userProfilesQuery = useQuery({
+    queryKey: chatQueryKeys.userProfiles(source),
+    queryFn: ({ signal }) => listUserProfiles(signal, source),
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    retry: false,
+    initialData: () => savedUserProfiles(source)?.data,
+    initialDataUpdatedAt: () => savedUserProfiles(source)?.savedAt,
+  });
+
+  const profilesById = useMemo(
+    () => indexUserProfiles(userProfilesQuery.data),
+    [userProfilesQuery.data],
+  );
 
   const view = roomQuery.data;
   const room = isNotFound ? undefined : view?.room;
@@ -272,33 +341,76 @@ export function CustomChat() {
       });
     }
     for (const p of room.participants) {
+      if (p.kind === "user") {
+        const profile = profilesById.get(p.id.toLowerCase());
+        const resolved = resolveUserDisplay(p.id, p.label, profile);
+        const handle = resolved.username || p.id;
+        options.push({
+          handle,
+          label: resolved.displayName,
+          kind: "user",
+          userId: p.id,
+          ...(resolved.avatar ? { avatar: resolved.avatar } : {}),
+          subtitle: `${resolved.displayName} · User`,
+        });
+        continue;
+      }
       const handle = participantMentionHandle(p, room.participants);
       options.push({
         handle,
         label: p.label || p.id,
         kind: p.kind,
-        subtitle:
-          p.kind === "agent"
-            ? `${p.label || p.id}${p.source ? ` · ${p.source}` : " · This machine"}`
-            : `${p.label || p.id} · User`,
+        subtitle: `${p.label || p.id}${p.source ? ` · ${p.source}` : source ? ` · ${source}` : " · This machine"}`,
       });
     }
     return options;
-  }, [room]);
+  }, [room, source, profilesById]);
 
   const markdownMentions = useMemo<ChatMentionTarget[]>(() => {
     if (!room) return [];
     const targets: ChatMentionTarget[] = [];
+    const seenIds = new Set<string>();
+    const viewerProfile = effectiveViewerId
+      ? profilesById.get(effectiveViewerId.trim().toLowerCase())
+      : undefined;
+    const selfKeys = new Set(
+      [effectiveViewerId, askingUser, viewerProfile?.username, viewerProfile?.display_name]
+        .map((v) => v?.trim().toLowerCase() ?? "")
+        .filter((v) => v && v !== "local"),
+    );
+
     const roomAgentsList = room.participants.filter((p) => p.kind === "agent");
-    if (roomAgentsList.length > 1) {
+    if (roomAgentsList.length > 1 || room.participants.length > 1) {
       targets.push({
         handle: "all",
         id: "all",
-        label: "All agents",
+        label: roomAgentsList.length > 1 ? "All agents" : "Everyone",
         kind: "all",
+        highlight: true,
       });
     }
     for (const p of room.participants) {
+      const idLower = p.id.toLowerCase();
+      if (p.kind === "user") {
+        const profile = profilesById.get(idLower);
+        const resolved = resolveUserDisplay(p.id, p.label, profile);
+        const preferredHandle = resolved.username || p.id;
+        const isSelf =
+          selfKeys.has(idLower) ||
+          (resolved.username ? selfKeys.has(resolved.username.toLowerCase()) : false) ||
+          selfKeys.has(resolved.displayName.toLowerCase());
+        seenIds.add(`user:${idLower}`);
+        if (resolved.username) seenIds.add(`user:${resolved.username.toLowerCase()}`);
+        targets.push({
+          handle: preferredHandle,
+          id: p.id,
+          label: resolved.displayName,
+          kind: "user",
+          ...(isSelf ? { highlight: true } : {}),
+        });
+        continue;
+      }
+      seenIds.add(`${p.kind}:${idLower}`);
       targets.push({
         handle: participantMentionHandle(p, room.participants),
         id: p.id,
@@ -307,8 +419,49 @@ export function CustomChat() {
         ...(p.source ? { source: p.source } : {}),
       });
     }
+    // Also recognize pings aimed at the current viewer (by custom username, petname, or askingUser)
+    // even when they are viewing as an admin outside the room's explicit participant list.
+    if (viewerProfile?.username) {
+      const lower = viewerProfile.username.toLowerCase();
+      if (!seenIds.has(`user:${lower}`)) {
+        seenIds.add(`user:${lower}`);
+        targets.push({
+          handle: viewerProfile.username,
+          id: viewerProfile.id,
+          label: viewerProfile.display_name || viewerProfile.username,
+          kind: "user",
+          highlight: true,
+        });
+      }
+    }
+    for (const selfRaw of [effectiveViewerId, askingUser]) {
+      const trimmed = selfRaw?.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (lower === "local" || seenIds.has(`user:${lower}`)) continue;
+      seenIds.add(`user:${lower}`);
+      targets.push({
+        handle: viewerProfile?.username || trimmed,
+        id: trimmed,
+        label: viewerProfile?.display_name || trimmed,
+        kind: "user",
+        highlight: true,
+      });
+    }
     return targets;
-  }, [room]);
+  }, [room, effectiveViewerId, askingUser, profilesById]);
+
+  const highlightedMentionHandles = useMemo(() => {
+    const handles: string[] = [];
+    for (const target of markdownMentions) {
+      if (!target.highlight) continue;
+      handles.push(target.handle, target.id);
+      if (target.label && target.label !== target.id && !target.label.includes(" ")) {
+        handles.push(target.label);
+      }
+    }
+    return handles;
+  }, [markdownMentions]);
 
   const rawActiveMention = useMemo(
     () => detectCustomChatAtMention(draft, caretOffset),
@@ -367,6 +520,11 @@ export function CustomChat() {
     focusComposer();
   }
 
+  function startReplyTo(msg: CustomChatMessage) {
+    setReplyingTo(msg);
+    focusComposer();
+  }
+
   function appendDraftText(text: string) {
     setDraft((current) => {
       const next = [current.trimEnd(), text.trim()].filter(Boolean).join(" ");
@@ -390,6 +548,7 @@ export function CustomChat() {
       }
 
       const previousContext = appContext;
+      const previousReply = fromComposer ? replyingTo : null;
       const textToSend =
         fromComposer && previousContext
           ? `[Context from MCP App ${previousContext.toolName} (${previousContext.serverId})]\n${previousContext.text}\n\n${trimmed}`
@@ -402,10 +561,18 @@ export function CustomChat() {
         setDraft("");
         setCaretOffset(0);
         setAppContext(null);
+        setReplyingTo(null);
       }
 
       try {
-        const updated = await sendCustomChatMessage({ id: room.id, text: textToSend }, source);
+        const updated = await sendCustomChatMessage(
+          {
+            id: room.id,
+            text: textToSend,
+            ...(previousReply ? { reply_to_id: previousReply.id } : {}),
+          },
+          source,
+        );
         if (updated.viewer_id) setKnownViewerId(updated.viewer_id);
         queryClient.setQueryData(chatQueryKeys.customChat(room.id, source), updated);
         void queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
@@ -419,6 +586,7 @@ export function CustomChat() {
           setDraft(previousDraft);
           setCaretOffset(previousDraft.length);
           setAppContext(previousContext);
+          if (previousReply) setReplyingTo(previousReply);
         }
         setSendError(errorText(error));
         throw error;
@@ -426,7 +594,7 @@ export function CustomChat() {
         setSending(false);
       }
     },
-    [room, sending, appContext, draft, source, queryClient],
+    [room, sending, appContext, replyingTo, draft, source, queryClient],
   );
 
   const handleComposerSend = useCallback(
@@ -556,12 +724,16 @@ export function CustomChat() {
     const liveAgentKeys = new Set<string>();
     for (const agent of newChatAgents) {
       if (!isLaunchable(agent)) continue;
+      // Remote room hubs store their own local agents with `source: undefined` and cannot
+      // directly address agents on our local machine by local name.
+      if (source && agent.source !== source) continue;
+      const participantSource = source ? undefined : agent.source;
       const label = agent.displayName ?? agent.name;
       const participant: CustomChatParticipant = {
         kind: "agent",
         id: agent.name,
         label,
-        ...(agent.source ? { source: agent.source } : {}),
+        ...(participantSource ? { source: participantSource } : {}),
       };
       const key = participantKey(participant);
       liveAgentKeys.add(key);
@@ -613,7 +785,7 @@ export function CustomChat() {
     }
 
     return list;
-  }, [newChatAgents, fleetUsersQuery.data, participantSearch, room?.participants]);
+  }, [newChatAgents, fleetUsersQuery.data, participantSearch, room?.participants, source]);
 
   if (!roomId) {
     return (
@@ -660,6 +832,17 @@ export function CustomChat() {
     pendingQuestions.map((pq) => [agentRunningKey(pq.agent, pq.source).toLowerCase(), pq]),
   );
   const roomAgents = room.participants.filter((p) => p.kind === "agent");
+  const isDirectUserChat = room.participants.length === 1 && room.participants[0]?.kind === "user";
+  const directUser = isDirectUserChat ? room.participants[0] : undefined;
+  const directUserProfile = directUser ? profilesById.get(directUser.id.toLowerCase()) : undefined;
+  const directUserDisplay = directUser
+    ? resolveUserDisplay(directUser.id, directUser.label, directUserProfile)
+    : undefined;
+  const directUserNode = directUser
+    ? (fleetUsersQuery.data?.nodes ?? []).find(
+        (node) => node.petname.toLowerCase() === directUser.id.toLowerCase(),
+      )
+    : undefined;
   const roomPath = customChatHref(room.id, source);
   const roomUrl = `${window.location.origin}${roomPath}`;
   const callRoomKey = callRoomKeyForCustomChat(room.id);
@@ -677,15 +860,37 @@ export function CustomChat() {
       ? "Sending message."
       : "";
 
+  const headerSubtitle = isDirectUserChat
+    ? [
+        directUserNode?.active
+          ? "Online"
+          : `@${directUserDisplay?.username || directUser?.id || ""}`,
+        source ? source : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : [
+        `${room.participants.length} ${room.participants.length === 1 ? "member" : "members"}`,
+        source ? source : null,
+        runningAgents.length > 0
+          ? `${runningAgents.map((a) => `@${a}`).join(", ")} thinking…`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+  const menuItemClass =
+    "hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-xs outline-none disabled:opacity-50";
+
   return (
     <main
       data-slot="custom-chat"
       aria-label={room.title}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
     >
-      {/* Header matching ChatHeader */}
-      <header className="border-b px-3 py-2 sm:px-4 shrink-0">
-        <div className="flex min-w-0 items-center gap-2.5">
+      {/* Clean Telegram-inspired header */}
+      <header className="border-border/70 shrink-0 border-b px-3 py-2.5 sm:px-4">
+        <div className="flex min-w-0 items-center gap-3">
           <Button asChild variant="ghost" size="icon" className="shrink-0 md:hidden">
             <Link to="/chats" aria-label="Back to chats">
               <ArrowLeft aria-hidden="true" className="size-5" />
@@ -694,24 +899,33 @@ export function CustomChat() {
 
           {room.participants.length === 1 &&
           room.participants[0]?.kind === "agent" &&
-          agentsByKey.get(agentRunningKey(room.participants[0].id, room.participants[0].source)) ? (
+          agentsByKey.get(
+            agentRunningKey(room.participants[0].id, room.participants[0].source ?? source),
+          ) ? (
             <AgentAvatar
               avatar={
                 agentsByKey.get(
-                  agentRunningKey(room.participants[0].id, room.participants[0].source),
+                  agentRunningKey(room.participants[0].id, room.participants[0].source ?? source),
                 )?.avatar
               }
-              source={room.participants[0].source}
+              source={room.participants[0].source ?? source}
+              size="sm"
+            />
+          ) : directUser && directUserDisplay ? (
+            <UserAvatar
+              id={directUser.id}
+              label={directUserDisplay.displayName}
+              avatar={directUserDisplay.avatar}
+              source={source}
               size="md"
+              online={Boolean(directUserNode?.active)}
             />
           ) : (
-            <span className="border-border/70 bg-foreground/8 flex size-10 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400">
-              {room.participants.length === 1 && room.participants[0]?.kind === "user" ? (
-                <User aria-hidden="true" className="size-5" />
-              ) : room.participants.length === 1 && room.participants[0]?.kind === "agent" ? (
-                <Bot aria-hidden="true" className="size-5" />
+            <span className="border-border/70 bg-foreground/8 flex size-9 shrink-0 items-center justify-center rounded-full border text-sky-500 dark:text-sky-400">
+              {room.participants.length === 1 && room.participants[0]?.kind === "agent" ? (
+                <Bot aria-hidden="true" className="size-4.5" />
               ) : (
-                <Users aria-hidden="true" className="size-5" />
+                <Users aria-hidden="true" className="size-4.5" />
               )}
             </span>
           )}
@@ -751,29 +965,17 @@ export function CustomChat() {
               </form>
             ) : (
               <div className="flex items-center gap-1.5">
-                <h1 className="truncate text-sm font-semibold">{room.title}</h1>
-                {source && (
-                  <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-[10px] font-medium">
-                    {source}
-                  </span>
-                )}
-                <button
-                  type="button"
-                  aria-label="Rename custom chat"
-                  className="text-muted-foreground hover:text-foreground rounded p-0.5 transition-colors"
-                  onClick={() => {
-                    setTitleDraft(room.title);
-                    setEditingTitle(true);
-                  }}
-                >
-                  <Pencil aria-hidden="true" className="size-3" />
-                </button>
+                <h1 className="truncate text-[14px] leading-5 font-semibold">{room.title}</h1>
               </div>
             )}
-            <p className="text-muted-foreground mt-0.5 truncate text-xs">
-              {room.participants.length} participant{room.participants.length === 1 ? "" : "s"}
-              {runningAgents.length > 0 &&
-                ` · ${runningAgents.map((a) => `@${a}`).join(", ")} thinking…`}
+            <p className="text-muted-foreground mt-0.5 flex items-center gap-1.5 truncate text-xs leading-4">
+              {directUserNode?.active && (
+                <span
+                  className="size-1.5 shrink-0 rounded-full bg-emerald-500"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="truncate">{headerSubtitle}</span>
             </p>
           </div>
 
@@ -793,43 +995,7 @@ export function CustomChat() {
               </Button>
             )}
 
-            <CallButton roomKey={callRoomKey} title={room.title} href={roomPath} />
-
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="text-muted-foreground hover:text-foreground size-8"
-              aria-label="Copy room link"
-              title="Copy room link"
-              onClick={() => {
-                void copyText(roomUrl);
-                flashCopied("room-link");
-              }}
-            >
-              {copiedKey === "room-link" ? (
-                <Check aria-hidden="true" className="size-3.5 text-emerald-500" />
-              ) : (
-                <Link2 aria-hidden="true" className="size-3.5" />
-              )}
-            </Button>
-
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="text-muted-foreground hover:text-foreground size-8"
-              aria-label="Refresh chat"
-              title="Refresh chat"
-              disabled={roomQuery.isFetching}
-              disabledReason="The chat is refreshing."
-              onClick={() => void roomQuery.refetch()}
-            >
-              <RefreshCw
-                aria-hidden="true"
-                className={cn("size-3.5", roomQuery.isFetching && "motion-safe:animate-spin")}
-              />
-            </Button>
+            <CallButton roomKey={callRoomKey} source={source} title={room.title} href={roomPath} />
 
             <Button
               type="button"
@@ -838,6 +1004,7 @@ export function CustomChat() {
               className="h-8 gap-1.5 px-2.5 text-xs"
               onClick={() => {
                 setManagingParticipants((v) => !v);
+                setActionsMenuOpen(false);
                 setConfirmDelete(false);
               }}
             >
@@ -845,118 +1012,215 @@ export function CustomChat() {
               <span className="hidden sm:inline">Members</span>
             </Button>
 
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="text-muted-foreground hover:text-foreground size-8 shrink-0"
-              aria-label={room.hidden ? "Unhide custom chat" : "Hide custom chat"}
-              title={room.hidden ? "Unhide chat" : "Hide chat"}
-              disabled={savingMeta}
-              disabledReason="Updating custom chat."
-              onClick={() => void handleToggleHidden()}
-            >
-              {room.hidden ? (
-                <Eye aria-hidden="true" className="size-3.5" />
-              ) : (
-                <EyeOff aria-hidden="true" className="size-3.5" />
-              )}
-            </Button>
-
-            {confirmDelete ? (
-              <div className="flex items-center gap-1">
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  className="h-7 px-2 text-xs"
-                  disabled={savingMeta}
-                  disabledReason="Deleting custom chat."
-                  onClick={() => void handleDeleteRoom()}
-                >
-                  Delete
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs"
-                  onClick={() => setConfirmDelete(false)}
-                >
-                  Cancel
-                </Button>
-              </div>
-            ) : (
+            <div ref={actionsMenuRef} className="relative">
               <Button
                 type="button"
-                variant="ghost"
+                variant={actionsMenuOpen ? "secondary" : "ghost"}
                 size="icon"
-                className="text-muted-foreground hover:text-destructive size-8 shrink-0"
-                aria-label="Delete custom chat"
-                title="Delete custom chat"
-                onClick={() => setConfirmDelete(true)}
+                className="text-muted-foreground hover:text-foreground size-8"
+                aria-label="Chat options"
+                title="Chat options"
+                aria-haspopup="menu"
+                aria-expanded={actionsMenuOpen}
+                onClick={() => {
+                  setActionsMenuOpen((open) => !open);
+                  setConfirmDelete(false);
+                }}
               >
-                <Trash2 aria-hidden="true" className="size-3.5" />
+                <MoreHorizontal aria-hidden="true" className="size-4" />
               </Button>
-            )}
+
+              {actionsMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Chat options"
+                  className="bg-popover text-popover-foreground border-border absolute top-full right-0 z-40 mt-1 w-48 rounded-lg border p-1 shadow-lg"
+                >
+                  {confirmDelete ? (
+                    <div className="space-y-2 p-2">
+                      <p className="text-xs font-medium">Delete this chat?</p>
+                      <p className="text-muted-foreground text-[11px]">
+                        Removes the room and its message history.
+                      </p>
+                      <div className="flex justify-end gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          onClick={() => setConfirmDelete(false)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="sm"
+                          className="h-7 px-2 text-xs"
+                          disabled={savingMeta}
+                          disabledReason="Deleting custom chat."
+                          onClick={() => void handleDeleteRoom()}
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={menuItemClass}
+                        onClick={() => {
+                          setActionsMenuOpen(false);
+                          setSettingsSource(source);
+                          navigate("/settings/profile");
+                        }}
+                      >
+                        <UserCircle aria-hidden="true" className="size-3.5" />
+                        Edit my profile
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={menuItemClass}
+                        onClick={() => {
+                          setTitleDraft(room.title);
+                          setEditingTitle(true);
+                          setActionsMenuOpen(false);
+                        }}
+                      >
+                        <Pencil aria-hidden="true" className="size-3.5" />
+                        Rename chat
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={menuItemClass}
+                        onClick={() => {
+                          void copyText(roomUrl);
+                          flashCopied("room-link");
+                          setActionsMenuOpen(false);
+                        }}
+                      >
+                        {copiedKey === "room-link" ? (
+                          <Check aria-hidden="true" className="size-3.5 text-emerald-500" />
+                        ) : (
+                          <Link2 aria-hidden="true" className="size-3.5" />
+                        )}
+                        Copy chat link
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={roomQuery.isFetching}
+                        className={menuItemClass}
+                        onClick={() => {
+                          void roomQuery.refetch();
+                          setActionsMenuOpen(false);
+                        }}
+                      >
+                        <RefreshCw
+                          aria-hidden="true"
+                          className={cn(
+                            "size-3.5",
+                            roomQuery.isFetching && "motion-safe:animate-spin",
+                          )}
+                        />
+                        Refresh messages
+                      </button>
+                      <div className="bg-border my-1 h-px" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={savingMeta}
+                        className={menuItemClass}
+                        onClick={() => {
+                          setActionsMenuOpen(false);
+                          void handleToggleHidden();
+                        }}
+                      >
+                        {room.hidden ? (
+                          <Eye aria-hidden="true" className="size-3.5" />
+                        ) : (
+                          <EyeOff aria-hidden="true" className="size-3.5" />
+                        )}
+                        {room.hidden ? "Unhide chat" : "Hide chat"}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={cn(
+                          menuItemClass,
+                          "text-destructive hover:text-destructive focus:text-destructive",
+                        )}
+                        onClick={() => setConfirmDelete(true)}
+                      >
+                        <Trash2 aria-hidden="true" className="size-3.5" />
+                        Delete chat
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Participant pills */}
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          {room.participants.map((p) => {
-            const isAgent = p.kind === "agent";
-            const runKey = agentRunningKey(p.id, p.source);
-            const handle = participantMentionHandle(p, room.participants);
-            const isRunning = isAgent && runningAgents.includes(runKey);
-            const pendingQ = isAgent
-              ? pendingQuestionByAgentKey.get(runKey.toLowerCase())
-              : undefined;
-            return (
+        {/* Participant pills (only shown for multi-participant rooms or rooms with agents) */}
+        {(room.participants.length > 1 || roomAgents.length > 0) && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {room.participants.map((p) => {
+              const isAgent = p.kind === "agent";
+              const runKey = agentRunningKey(p.id, p.source);
+              const handle = participantMentionHandle(p, room.participants);
+              const isRunning = isAgent && runningAgents.includes(runKey);
+              const pendingQ = isAgent
+                ? pendingQuestionByAgentKey.get(runKey.toLowerCase())
+                : undefined;
+              return (
+                <button
+                  key={participantKey(p)}
+                  type="button"
+                  title={`Click to mention @${handle}`}
+                  className="bg-foreground/[0.05] text-muted-foreground hover:bg-foreground/[0.09] hover:text-foreground inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors"
+                  onClick={() => insertMentionHandle(handle)}
+                >
+                  {isAgent ? (
+                    <Bot aria-hidden="true" className="size-3 shrink-0 opacity-80" />
+                  ) : (
+                    <User aria-hidden="true" className="size-3 shrink-0 opacity-80" />
+                  )}
+                  <span>{p.label || p.id}</span>
+                  {p.source && (
+                    <span className="text-muted-foreground text-[10px] font-normal">
+                      · {p.source}
+                    </span>
+                  )}
+                  {pendingQ ? (
+                    <span
+                      title={pendingQ.headline || "Waiting for your input"}
+                      className="size-1.5 rounded-full bg-orange-500"
+                    />
+                  ) : (
+                    isRunning && (
+                      <span className="size-1.5 animate-pulse rounded-full bg-amber-500" />
+                    )
+                  )}
+                </button>
+              );
+            })}
+            {roomAgents.length > 1 && (
               <button
-                key={participantKey(p)}
                 type="button"
-                title={`Click to mention @${handle}`}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
-                  isAgent
-                    ? "border-primary/25 bg-primary/8 text-foreground hover:bg-primary/15"
-                    : "border-emerald-500/25 bg-emerald-500/10 text-foreground hover:bg-emerald-500/18",
-                )}
-                onClick={() => insertMentionHandle(handle)}
+                className="bg-foreground/[0.04] text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors"
+                onClick={() => insertMentionHandle("all")}
               >
-                {isAgent ? (
-                  <Bot aria-hidden="true" className="size-3 shrink-0 opacity-80" />
-                ) : (
-                  <User aria-hidden="true" className="size-3 shrink-0 opacity-80" />
-                )}
-                <span>{p.label || p.id}</span>
-                {p.source && (
-                  <span className="text-muted-foreground text-[10px] font-normal">
-                    · {p.source}
-                  </span>
-                )}
-                {pendingQ ? (
-                  <span
-                    title={pendingQ.headline || "Waiting for your input"}
-                    className="size-1.5 rounded-full bg-orange-500"
-                  />
-                ) : (
-                  isRunning && <span className="size-1.5 animate-pulse rounded-full bg-amber-500" />
-                )}
+                @all
               </button>
-            );
-          })}
-          {roomAgents.length > 1 && (
-            <button
-              type="button"
-              className="border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors"
-              onClick={() => insertMentionHandle("all")}
-            >
-              @all
-            </button>
-          )}
-        </div>
+            )}
+          </div>
+        )}
 
         {/* Inline member editor drawer */}
         {managingParticipants && (
@@ -1120,24 +1384,26 @@ export function CustomChat() {
         </div>
       )}
 
-      <CallStage roomKey={callRoomKey} title={room.title} href={roomPath} />
+      <CallStage roomKey={callRoomKey} source={source} title={room.title} href={roomPath} />
 
-      {/* Transcript using the exact same ChatThread / ChatMessage / ChatMessageContent components */}
+      {/* Telegram-inspired messenger thread */}
       <ChatThread
         key={`${source ?? ""}:${room.id}`}
         label="Custom chat messages"
         aria-live="off"
-        contentClassName="mx-auto w-full max-w-4xl"
+        contentClassName="mx-auto w-full max-w-4xl gap-0 px-1 py-4 sm:px-3"
       >
         {room.messages.length === 0 ? (
-          <div className="border-border/70 bg-muted/20 my-8 rounded-xl border border-dashed p-6 text-center">
+          <div className="border-border/70 bg-muted/20 mx-3 my-8 rounded-xl border border-dashed p-6 text-center">
             <Users
               aria-hidden="true"
               className="text-muted-foreground mx-auto mb-2 size-6 opacity-70"
             />
             <p className="text-sm font-medium">{room.title}</p>
             <p className="text-muted-foreground mt-1 text-xs">
-              {roomReplyRuleHint(room.participants)}
+              {roomAgents.length > 0
+                ? roomReplyRuleHint(room.participants)
+                : "No messages yet. Say hello!"}
             </p>
             {roomAgents.length > 1 && (
               <div className="mt-3 flex flex-wrap justify-center gap-1.5">
@@ -1165,21 +1431,40 @@ export function CustomChat() {
             )}
           </div>
         ) : (
-          room.messages.map((msg) => {
+          room.messages.map((msg, index) => {
+            const prevMsg = index > 0 ? room.messages[index - 1] : undefined;
+            const showDayDivider =
+              msg.at > 0 && (!prevMsg || prevMsg.at <= 0 || !sameCalendarDay(prevMsg.at, msg.at));
+
+            const dayDivider = showDayDivider ? (
+              <div
+                key={`day-${msg.id}`}
+                role="separator"
+                className="my-3 flex items-center justify-center first:mt-0 select-none"
+              >
+                <span className="bg-muted/80 text-muted-foreground rounded-full px-3 py-0.5 text-[11px] font-medium">
+                  {formatDayDivider(msg.at)}
+                </span>
+              </div>
+            ) : null;
+
             if (msg.sender_id === "system") {
               return (
-                <div
-                  key={msg.id}
-                  id={msg.id}
-                  role="note"
-                  className="text-muted-foreground my-2 flex items-center justify-center gap-1.5 px-4 text-center text-xs"
-                >
-                  <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
-                  <span>{msg.text}</span>
+                <div key={msg.id}>
+                  {dayDivider}
+                  <div
+                    id={msg.id}
+                    role="note"
+                    className="text-muted-foreground my-2 flex items-center justify-center gap-1.5 px-4 text-center text-xs"
+                  >
+                    <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
+                    <span>{msg.text}</span>
+                  </div>
                 </div>
               );
             }
 
+            const grouped = !showDayDivider && shouldGroupWithPrevious(prevMsg, msg);
             const isAgent = msg.sender_kind === "agent";
             const isOwnUser = isOwnCustomChatMessage(msg, {
               viewerId: effectiveViewerId,
@@ -1197,9 +1482,22 @@ export function CustomChat() {
                 p.id.toLowerCase() === msg.sender_id.toLowerCase() &&
                 (p.source ?? "") === (msg.sender_source ?? ""),
             );
-            const replyHandle = participantMatch
-              ? participantMentionHandle(participantMatch, room.participants)
-              : msgHandle;
+            const senderProfile = !isAgent
+              ? profilesById.get(msg.sender_id.toLowerCase())
+              : undefined;
+            const resolvedSender = !isAgent
+              ? resolveUserDisplay(
+                  msg.sender_id,
+                  msg.sender_label || (isOwnUser ? "You" : msg.sender_id),
+                  senderProfile,
+                )
+              : undefined;
+            const replyHandle =
+              !isAgent && resolvedSender?.username
+                ? resolvedSender.username
+                : participantMatch
+                  ? participantMentionHandle(participantMatch, room.participants)
+                  : msgHandle;
             const traceHref =
               isAgent && msg.run_id
                 ? conversationHref({
@@ -1209,196 +1507,299 @@ export function CustomChat() {
                   })
                 : null;
             const msgLink = `${roomUrl}#${msg.id}`;
-            const isHighlighted = highlightedMessageId === msg.id;
-
-            const actionBar = (
-              <div
-                className={cn(
-                  "mt-1 flex items-center gap-0.5 text-[11px] opacity-0 transition-opacity group-focus-within/chat-message:opacity-100 group-hover/chat-message:opacity-100 pointer-coarse:opacity-100",
-                  isOwnUser ? "justify-end" : "justify-start",
-                )}
-              >
-                <button
-                  type="button"
-                  title="Copy message"
-                  aria-label="Copy message"
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
-                  onClick={() => {
-                    void copyText(msg.text);
-                    flashCopied(`copy:${msg.id}`);
-                  }}
-                >
-                  {copiedKey === `copy:${msg.id}` ? (
-                    <Check aria-hidden="true" className="size-3 text-emerald-500" />
-                  ) : (
-                    <Copy aria-hidden="true" className="size-3" />
-                  )}
-                  <span>Copy</span>
-                </button>
-                <button
-                  type="button"
-                  title="Copy link to message"
-                  aria-label="Copy link to message"
-                  className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
-                  onClick={() => {
-                    void copyText(msgLink);
-                    flashCopied(`link:${msg.id}`);
-                  }}
-                >
-                  {copiedKey === `link:${msg.id}` ? (
-                    <Check aria-hidden="true" className="size-3 text-emerald-500" />
-                  ) : (
-                    <Link2 aria-hidden="true" className="size-3" />
-                  )}
-                  <span>Link</span>
-                </button>
-                {!isOwnUser && (
-                  <button
-                    type="button"
-                    title={`Mention @${replyHandle}`}
-                    aria-label={`Mention @${replyHandle}`}
-                    className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
-                    onClick={() => insertMentionHandle(replyHandle)}
-                  >
-                    <AtSign aria-hidden="true" className="size-3" />
-                    <span>Tag</span>
-                  </button>
-                )}
-                {isAgent && msg.run_id && (
-                  <button
-                    type="button"
-                    title="Copy ADI chat reference"
-                    aria-label="Copy ADI chat reference"
-                    className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
-                    onClick={() => {
-                      void copyAdiRef({
-                        kind: "chat",
-                        agent: msg.sender_id,
-                        runId: msg.run_id!,
-                        ...(effectiveAgentSource ? { source: effectiveAgentSource } : {}),
-                        label: `${msg.sender_label} · ${room.title}`,
-                      });
-                      flashCopied(`ref:${msg.id}`);
-                    }}
-                  >
-                    {copiedKey === `ref:${msg.id}` ? (
-                      <Check aria-hidden="true" className="size-3 text-emerald-500" />
-                    ) : (
-                      <Copy aria-hidden="true" className="size-3 opacity-75" />
-                    )}
-                    <span>Ref</span>
-                  </button>
-                )}
-                {traceHref && (
-                  <Link
-                    to={traceHref}
-                    className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-0.5 rounded px-1.5 transition-colors"
-                  >
-                    <span>Trace</span>
-                    <ArrowUpRight aria-hidden="true" className="size-3" />
-                  </Link>
-                )}
-              </div>
+            const isHighlighted = highlightedMessageId === msg.id || flashedMessageId === msg.id;
+            const repliesToMe = Boolean(
+              msg.reply_to &&
+              isOwnCustomChatMessage(msg.reply_to, {
+                viewerId: effectiveViewerId,
+                source,
+                askingUser,
+              }),
             );
+            const affectsMe =
+              !isOwnUser &&
+              (repliesToMe || messageMentionsAny(msg.text, highlightedMentionHandles));
+            const accent = senderAccent(senderAccentKey(msg));
+            const replyAccent = msg.reply_to ? senderAccent(senderAccentKey(msg.reply_to)) : null;
+            const replySenderLabel = msg.reply_to
+              ? msg.reply_to.sender_kind === "user"
+                ? resolveUserDisplay(
+                    msg.reply_to.sender_id,
+                    msg.reply_to.sender_label,
+                    profilesById.get(msg.reply_to.sender_id.toLowerCase()),
+                  ).displayName
+                : msg.reply_to.sender_label
+              : "";
+            const displayLabel = resolvedSender
+              ? resolvedSender.displayName
+              : msg.sender_label || (isOwnUser ? "You" : msg.sender_id);
+            const clock = msg.at > 0 ? formatMessageClock(msg.at) : "";
+            const fullTime = msg.at > 0 ? formatFullTimestamp(msg.at) : "";
 
-            if (isOwnUser) {
-              return (
-                <ChatMessage
-                  key={msg.id}
+            return (
+              <div key={msg.id}>
+                {dayDivider}
+                <article
                   id={msg.id}
-                  from="user"
-                  className={cn(isHighlighted && "ring-primary/50 rounded-xl ring-2 ring-offset-2")}
+                  data-slot="messenger-message"
+                  data-grouped={grouped ? "true" : "false"}
+                  data-own={isOwnUser ? "true" : "false"}
+                  data-affects-me={affectsMe ? "true" : undefined}
+                  onDoubleClick={(event) => {
+                    if (window.getSelection()?.toString()) return;
+                    if (
+                      (event.target as HTMLElement | null)?.closest(
+                        "a, button, pre, code, input, textarea",
+                      )
+                    ) {
+                      return;
+                    }
+                    startReplyTo(msg);
+                  }}
+                  className={cn(
+                    "group/msg relative flex items-start gap-3 rounded-lg px-2.5 transition-colors sm:px-3.5",
+                    affectsMe
+                      ? "bg-amber-500/[0.07] hover:bg-amber-500/[0.11] shadow-[inset_3px_0_0_0_rgb(245_158_11/0.75)]"
+                      : "hover:bg-foreground/[0.035]",
+                    grouped ? "py-[3px]" : "mt-2.5 pt-1.5 pb-[3px] first:mt-0",
+                    isHighlighted && "bg-primary/10 ring-1 ring-primary/40",
+                  )}
                 >
-                  <div className="min-w-0">
-                    <ChatMessageContent className="whitespace-normal">
+                  {/* 36px left avatar / hover-timestamp gutter */}
+                  <div className="flex w-9 shrink-0 justify-center pt-0.5">
+                    {!grouped ? (
+                      isAgent ? (
+                        agentMeta ? (
+                          <AgentAvatar
+                            avatar={agentMeta.avatar}
+                            source={agentMeta.source}
+                            size="sm"
+                          />
+                        ) : (
+                          <span
+                            className={cn(
+                              "flex size-9 items-center justify-center rounded-full",
+                              accent.avatarBg,
+                              accent.text,
+                            )}
+                          >
+                            <Bot aria-hidden="true" className="size-4.5" />
+                          </span>
+                        )
+                      ) : (
+                        <UserAvatar
+                          id={msg.sender_id}
+                          label={displayLabel}
+                          avatar={resolvedSender?.avatar}
+                          source={source}
+                          senderSource={msg.sender_source}
+                          size="md"
+                        />
+                      )
+                    ) : (
+                      clock && (
+                        <time
+                          dateTime={new Date(msg.at).toISOString()}
+                          title={fullTime}
+                          className="text-muted-foreground/70 mt-0.5 font-mono text-[10px] leading-4 opacity-0 transition-opacity select-none group-hover/msg:opacity-100"
+                        >
+                          {clock}
+                        </time>
+                      )
+                    )}
+                  </div>
+
+                  {/* Message content column */}
+                  <div className="min-w-0 flex-1">
+                    {!grouped && (
+                      <div className="mb-0.5 flex items-baseline gap-2">
+                        {isOwnUser ? (
+                          <span className={cn("text-[13px] leading-5 font-semibold", accent.text)}>
+                            {displayLabel}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className={cn(
+                              "text-[13px] leading-5 font-semibold hover:underline",
+                              accent.text,
+                            )}
+                            title={`Click to tag @${replyHandle}`}
+                            onClick={() => insertMentionHandle(replyHandle)}
+                          >
+                            {displayLabel}
+                          </button>
+                        )}
+                        {isAgent && displayLabel.toLowerCase() !== msgHandle.toLowerCase() && (
+                          <span className="text-muted-foreground/70 font-mono text-[11px] leading-4">
+                            @{msgHandle}
+                          </span>
+                        )}
+                        {isOwnUser && displayLabel.toLowerCase() !== "you" && (
+                          <span className="text-muted-foreground/65 text-[10px] font-medium">
+                            you
+                          </span>
+                        )}
+                        {clock && (
+                          <time
+                            dateTime={new Date(msg.at).toISOString()}
+                            title={fullTime}
+                            className="text-muted-foreground/70 ml-auto shrink-0 font-mono text-[11px] leading-4 transition-opacity select-none group-focus-within/msg:opacity-0 group-hover/msg:opacity-0"
+                          >
+                            {clock}
+                          </time>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Telegram-style clickable reply quote block */}
+                    {msg.reply_to && replyAccent && (
+                      <button
+                        type="button"
+                        data-slot="messenger-reply-quote"
+                        onClick={() => scrollToMessage(msg.reply_to!.id)}
+                        className={cn(
+                          "mb-1.5 flex w-fit max-w-full flex-col rounded-md border-l-[3px] px-2.5 py-1 text-left transition-colors",
+                          replyAccent.quoteBg,
+                          replyAccent.border,
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "truncate text-[12px] leading-4 font-semibold",
+                            replyAccent.text,
+                          )}
+                        >
+                          {replySenderLabel}
+                        </span>
+                        <span className="text-muted-foreground line-clamp-2 text-[12px] leading-4">
+                          {replyPreviewText(msg.reply_to.text)}
+                        </span>
+                      </button>
+                    )}
+
+                    {/* Message body */}
+                    <div className="text-foreground text-[14px] leading-[1.45] [&_img]:max-h-96 [&_img]:rounded-xl [&_img]:border [&_img]:border-border/40">
                       <ChatMarkdown
-                        source={source}
+                        source={isOwnUser ? source : effectiveAgentSource}
+                        allowSnippets={isAgent}
                         mentions={markdownMentions}
                         onMentionClick={insertMentionHandle}
+                        onSendMessage={isAgent ? handleSnippetSend : undefined}
+                        onUpdateModelContext={isAgent ? setAppContext : undefined}
                       >
                         {msg.text}
                       </ChatMarkdown>
-                    </ChatMessageContent>
-                    {actionBar}
+                    </div>
                   </div>
-                </ChatMessage>
-              );
-            }
 
-            return (
-              <ChatMessage
-                key={msg.id}
-                id={msg.id}
-                from="assistant"
-                className={cn(
-                  "w-full",
-                  isHighlighted && "ring-primary/50 rounded-xl ring-2 ring-offset-2",
-                )}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="mb-1.5 flex items-center gap-2">
-                    {isAgent ? (
-                      agentMeta ? (
-                        <AgentAvatar
-                          avatar={agentMeta.avatar}
-                          source={agentMeta.source}
-                          size="sm"
-                        />
-                      ) : (
-                        <span className="bg-primary/15 text-primary flex size-6 shrink-0 items-center justify-center rounded-full">
-                          <Bot aria-hidden="true" className="size-3.5" />
-                        </span>
-                      )
-                    ) : (
-                      <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                        {initialsOf(msg.sender_label)}
-                      </span>
-                    )}
+                  {/* Floating hover action toolbar (zero layout height at rest) */}
+                  <div
+                    data-slot="messenger-message-actions"
+                    className="bg-popover/95 border-border/80 pointer-events-none absolute top-1 right-2.5 z-10 flex items-center gap-0.5 rounded-lg border px-1 py-0.5 text-[11px] opacity-0 shadow-sm backdrop-blur-sm transition-opacity group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100"
+                  >
                     <button
                       type="button"
-                      className="text-xs font-semibold hover:underline"
-                      title={`Click to tag @${replyHandle}`}
-                      onClick={() => insertMentionHandle(replyHandle)}
+                      title="Reply"
+                      aria-label="Reply to message"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
+                      onClick={() => startReplyTo(msg)}
                     >
-                      {msg.sender_label}
+                      <Reply aria-hidden="true" className="size-3" />
+                      <span className="hidden sm:inline">Reply</span>
                     </button>
-                    {isAgent && (
-                      <span className="text-muted-foreground rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                        @{msgHandle}
-                      </span>
+                    <button
+                      type="button"
+                      title="Copy message"
+                      aria-label="Copy message"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+                      onClick={() => {
+                        void copyText(msg.text);
+                        flashCopied(`copy:${msg.id}`);
+                      }}
+                    >
+                      {copiedKey === `copy:${msg.id}` ? (
+                        <Check aria-hidden="true" className="size-3 text-emerald-500" />
+                      ) : (
+                        <Copy aria-hidden="true" className="size-3" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      title="Copy link to message"
+                      aria-label="Copy link to message"
+                      className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+                      onClick={() => {
+                        void copyText(msgLink);
+                        flashCopied(`link:${msg.id}`);
+                      }}
+                    >
+                      {copiedKey === `link:${msg.id}` ? (
+                        <Check aria-hidden="true" className="size-3 text-emerald-500" />
+                      ) : (
+                        <Link2 aria-hidden="true" className="size-3" />
+                      )}
+                    </button>
+                    {!isOwnUser && (
+                      <button
+                        type="button"
+                        title={`Mention @${replyHandle}`}
+                        aria-label={`Mention @${replyHandle}`}
+                        className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-6 items-center justify-center rounded transition-colors"
+                        onClick={() => insertMentionHandle(replyHandle)}
+                      >
+                        <AtSign aria-hidden="true" className="size-3" />
+                      </button>
                     )}
-                    {msg.at > 0 && (
-                      <span className="text-muted-foreground text-[11px]">
-                        {formatRelativeAge(msg.at)}
-                      </span>
+                    {isAgent && msg.run_id && (
+                      <button
+                        type="button"
+                        title="Copy ADI chat reference"
+                        aria-label="Copy ADI chat reference"
+                        className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-1 rounded px-1.5 transition-colors"
+                        onClick={() => {
+                          void copyAdiRef({
+                            kind: "chat",
+                            agent: msg.sender_id,
+                            runId: msg.run_id!,
+                            ...(effectiveAgentSource ? { source: effectiveAgentSource } : {}),
+                            label: `${msg.sender_label} · ${room.title}`,
+                          });
+                          flashCopied(`ref:${msg.id}`);
+                        }}
+                      >
+                        {copiedKey === `ref:${msg.id}` ? (
+                          <Check aria-hidden="true" className="size-3 text-emerald-500" />
+                        ) : (
+                          <Copy aria-hidden="true" className="size-3 opacity-75" />
+                        )}
+                        <span>Ref</span>
+                      </button>
+                    )}
+                    {traceHref && (
+                      <Link
+                        to={traceHref}
+                        title="Open agent trace"
+                        className="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 items-center gap-0.5 rounded px-1.5 transition-colors"
+                      >
+                        <span>Trace</span>
+                        <ArrowUpRight aria-hidden="true" className="size-3" />
+                      </Link>
                     )}
                   </div>
-                  <ChatMessageContent className="whitespace-normal">
-                    <ChatMarkdown
-                      source={effectiveAgentSource}
-                      allowSnippets={isAgent}
-                      mentions={markdownMentions}
-                      onMentionClick={insertMentionHandle}
-                      onSendMessage={isAgent ? handleSnippetSend : undefined}
-                      onUpdateModelContext={isAgent ? setAppContext : undefined}
-                    >
-                      {msg.text}
-                    </ChatMarkdown>
-                  </ChatMessageContent>
-                  {actionBar}
-                </div>
-              </ChatMessage>
+                </article>
+              </div>
             );
           })
         )}
 
         {runningAgents.length > 0 && (
-          <ChatMessage
+          <div
             key="typing-indicator"
-            from="assistant"
-            className="w-full"
             data-pending="true"
+            className="mt-2 flex items-center gap-3 px-2.5 py-1 sm:px-3.5"
           >
+            <div className="w-9 shrink-0" aria-hidden="true" />
             <div className="flex items-center gap-2">
               <ChatTypingIndicator
                 label={`${runningAgents.map((a) => `@${a}`).join(", ")} ${
@@ -1420,7 +1821,7 @@ export function CustomChat() {
                 </Button>
               )}
             </div>
-          </ChatMessage>
+          </div>
         )}
       </ChatThread>
 
@@ -1473,6 +1874,15 @@ export function CustomChat() {
               >
                 {option.kind === "agent" ? (
                   <Bot aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
+                ) : option.kind === "user" && option.userId ? (
+                  <UserAvatar
+                    id={option.userId}
+                    label={option.label}
+                    avatar={option.avatar}
+                    source={source}
+                    size="2xs"
+                    className="size-4 text-[9px]"
+                  />
                 ) : option.kind === "user" ? (
                   <User aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
                 ) : (
@@ -1488,6 +1898,43 @@ export function CustomChat() {
             ))}
           </div>
         )}
+
+        {replyingTo &&
+          (() => {
+            const replyBarAccent = senderAccent(senderAccentKey(replyingTo));
+            return (
+              <div
+                data-slot="messenger-reply-bar"
+                className={cn(
+                  "mb-2 flex items-center gap-2 rounded-lg border border-l-[3px] px-2.5 py-1.5 text-xs",
+                  "border-border/70 bg-muted/40",
+                  replyBarAccent.border,
+                )}
+              >
+                <Reply
+                  aria-hidden="true"
+                  className={cn("size-3.5 shrink-0", replyBarAccent.text)}
+                />
+                <div className="min-w-0 flex-1">
+                  <p className={cn("truncate text-[11px] font-semibold", replyBarAccent.text)}>
+                    Replying to {replyingTo.sender_label}
+                  </p>
+                  <p className="text-muted-foreground truncate text-[11px]">
+                    {replyPreviewText(replyingTo.text, 120)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Cancel reply"
+                  title="Cancel reply"
+                  className="text-muted-foreground hover:text-foreground shrink-0 rounded p-0.5 transition-colors"
+                  onClick={() => setReplyingTo(null)}
+                >
+                  <X aria-hidden="true" className="size-3.5" />
+                </button>
+              </div>
+            );
+          })()}
 
         {sendError && (
           <p role="alert" className="text-destructive mb-2 text-xs">
@@ -1515,7 +1962,14 @@ export function CustomChat() {
             <RichComposerInput
               {...inputProps}
               onKeyDownIntercept={(event) => {
-                if (filteredMentions.length === 0) return false;
+                if (filteredMentions.length === 0) {
+                  if (event.key === "Escape" && replyingTo) {
+                    event.preventDefault();
+                    setReplyingTo(null);
+                    return true;
+                  }
+                  return false;
+                }
                 if (event.key === "ArrowDown") {
                   event.preventDefault();
                   setMentionIndex((i) => (i + 1) % filteredMentions.length);
@@ -1559,9 +2013,11 @@ export function CustomChat() {
           />
         </ChatComposer>
 
-        <p className="text-muted-foreground mt-1.5 px-1 text-[11px]">
-          {roomReplyRuleHint(room.participants)}
-        </p>
+        {roomAgents.length > 0 && (
+          <p className="text-muted-foreground mt-1.5 px-1 text-[11px]">
+            {roomReplyRuleHint(room.participants)}
+          </p>
+        )}
       </div>
     </main>
   );

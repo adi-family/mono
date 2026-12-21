@@ -8,8 +8,11 @@ import type { Agent } from "../../lib/app-chat";
 import { useCall } from "../../lib/call-context";
 import { callRoomKeyForCustomChat } from "../../lib/call-protocol";
 import { agentRunningKey, type CustomChatSummary } from "../../lib/custom-chats";
+import { formatSidebarTimestamp } from "../../lib/messenger-format";
+import { resolveUserDisplay, type UserProfile } from "../../lib/user-profiles";
 import type { FleetNode } from "../../lib/users";
 import { AgentAvatar } from "../AgentAvatar";
+import { UserAvatar } from "../UserAvatar";
 import { SidebarDragLines } from "./SidebarDragLines";
 import { isContextMenuKey, type AgentDragState } from "./sidebar-utils";
 
@@ -29,17 +32,17 @@ export interface StarredUserItem {
 
 export const CUSTOM_CHAT_KEY_PREFIX = "custom:";
 
-export function customChatItemKey(roomId: string): string {
-  return `${CUSTOM_CHAT_KEY_PREFIX}${roomId}`;
+export function customChatItemKey(roomId: string, source?: string): string {
+  return source
+    ? `${CUSTOM_CHAT_KEY_PREFIX}${source}:${roomId}`
+    : `${CUSTOM_CHAT_KEY_PREFIX}${roomId}`;
 }
 
-function initialsOf(label: string): string {
-  const words = label
-    .trim()
-    .split(/[\s._-]+/)
-    .filter(Boolean);
-  if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase();
-  return label.trim().slice(0, 2).toUpperCase() || "U";
+export function customChatKeySource(key: string): string | undefined {
+  if (!key.startsWith(CUSTOM_CHAT_KEY_PREFIX)) return undefined;
+  const rest = key.slice(CUSTOM_CHAT_KEY_PREFIX.length);
+  const sep = rest.indexOf(":");
+  return sep === -1 ? undefined : rest.slice(0, sep) || undefined;
 }
 
 function roomSubtitle(room: CustomChatSummary): string {
@@ -57,23 +60,42 @@ function roomSubtitle(room: CustomChatSummary): string {
 function RoomIcon({
   room,
   agentsByKey,
+  userProfiles,
 }: {
   room: CustomChatSummary;
   agentsByKey?: ReadonlyMap<string, Agent>;
+  userProfiles?: ReadonlyMap<string, UserProfile>;
 }) {
   const isRunning = room.running_agents.length > 0;
   const isSingleUser = room.participants.length === 1 && room.participants[0]?.kind === "user";
   const isSingleAgent = room.participants.length === 1 && room.participants[0]?.kind === "agent";
+  const singleUser = isSingleUser ? room.participants[0] : undefined;
+  const singleUserDisplay = singleUser
+    ? resolveUserDisplay(
+        singleUser.id,
+        singleUser.label,
+        userProfiles?.get(singleUser.id.toLowerCase()),
+      )
+    : undefined;
   const singleAgent = isSingleAgent ? room.participants[0] : undefined;
+  const singleAgentSource = singleAgent?.source ?? room.source;
   const matchedAgent =
     singleAgent && agentsByKey
-      ? agentsByKey.get(agentRunningKey(singleAgent.id, singleAgent.source))
+      ? agentsByKey.get(agentRunningKey(singleAgent.id, singleAgentSource))
       : undefined;
 
   return (
     <span className="relative flex size-8 shrink-0 items-center justify-center">
       {matchedAgent ? (
         <AgentAvatar avatar={matchedAgent.avatar} source={matchedAgent.source} size="xs" />
+      ) : singleUser && singleUserDisplay ? (
+        <UserAvatar
+          id={singleUser.id}
+          label={singleUserDisplay.displayName}
+          avatar={singleUserDisplay.avatar}
+          source={room.source}
+          size="sm"
+        />
       ) : (
         <span
           aria-hidden="true"
@@ -101,6 +123,7 @@ function RoomIcon({
 export function CustomChatSidebarRow({
   room,
   agentsByKey,
+  userProfiles,
   itemKey,
   isActive,
   isDragging,
@@ -114,6 +137,7 @@ export function CustomChatSidebarRow({
 }: {
   room: CustomChatSummary;
   agentsByKey?: ReadonlyMap<string, Agent>;
+  userProfiles?: ReadonlyMap<string, UserProfile>;
   itemKey: string;
   isActive: boolean;
   isDragging: boolean;
@@ -122,16 +146,17 @@ export function CustomChatSidebarRow({
   sectionRefs: RefObject<Map<string, HTMLElement>>;
   suppressClickKeyRef: RefObject<string | null>;
   onBeginDrag: (event: ReactPointerEvent<HTMLElement>, key: string, isCollapsed: boolean) => void;
-  onOpenRoom: (roomId: string) => void;
+  onOpenRoom: (roomId: string, source?: string) => void;
   onContextMenu: (room: CustomChatSummary, event: ContextMenuTriggerEvent) => void;
 }) {
-  const { activeCall, activeRoomsByKey } = useCall();
+  const { isCallActiveFor } = useCall();
   const callKey = callRoomKeyForCustomChat(room.id);
-  const inActiveCall =
-    activeCall?.roomKey === callKey ||
-    (activeRoomsByKey.get(callKey)?.participants.length ?? 0) > 0;
+  const inActiveCall = isCallActiveFor(callKey, room.source);
   const isRunning = room.running_agents.length > 0;
   const subtitle = roomSubtitle(room);
+  const machineLabel = room.source ?? null;
+  const lastAt = room.last_message?.at ?? room.updated_at;
+  const timestamp = lastAt > 0 ? formatSidebarTimestamp(lastAt) : "";
 
   return (
     <section
@@ -141,6 +166,7 @@ export function CustomChatSidebarRow({
       }}
       data-slot="sidebar-custom-chat-item"
       data-room-id={room.id}
+      data-source={room.source ?? ""}
       className="relative mb-0 transition-transform duration-150 ease-out"
       aria-label={room.title}
     >
@@ -180,7 +206,7 @@ export function CustomChatSidebarRow({
             className="focus-visible:ring-ring flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2"
             onClick={() => {
               if (suppressClickKeyRef.current === itemKey) return;
-              onOpenRoom(room.id);
+              onOpenRoom(room.id, room.source);
             }}
             onKeyDown={(event) => {
               if (isContextMenuKey(event)) {
@@ -194,7 +220,7 @@ export function CustomChatSidebarRow({
               }
             }}
           >
-            <RoomIcon room={room} agentsByKey={agentsByKey} />
+            <RoomIcon room={room} agentsByKey={agentsByKey} userProfiles={userProfiles} />
             <span className="min-w-0 flex-1">
               <span className="flex items-center gap-1">
                 <span
@@ -215,9 +241,20 @@ export function CustomChatSidebarRow({
                 {room.hidden && (
                   <EyeOff aria-label="Hidden" className="text-muted-foreground size-3 shrink-0" />
                 )}
+                {timestamp && (
+                  <span className="text-muted-foreground/75 shrink-0 font-mono text-[10px] leading-4 transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
+                    {timestamp}
+                  </span>
+                )}
               </span>
-              {subtitle && (
+              {(machineLabel || subtitle) && (
                 <span className="text-muted-foreground mt-0.5 block truncate text-[11px] leading-4">
+                  {machineLabel && (
+                    <span data-slot="app-custom-chat-machine">
+                      {machineLabel}
+                      {subtitle ? " · " : ""}
+                    </span>
+                  )}
                   {subtitle}
                 </span>
               )}
@@ -252,12 +289,15 @@ export function CustomChatDragPreview({
   drag,
   room,
   agentsByKey,
+  userProfiles,
 }: {
   drag: AgentDragState;
   room: CustomChatSummary;
   agentsByKey?: ReadonlyMap<string, Agent>;
+  userProfiles?: ReadonlyMap<string, UserProfile>;
 }) {
   const subtitle = roomSubtitle(room);
+  const machineLabel = room.source ?? null;
   return createPortal(
     <div
       aria-hidden="true"
@@ -272,13 +312,14 @@ export function CustomChatDragPreview({
     >
       <SidebarDragLines active />
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        <RoomIcon room={room} agentsByKey={agentsByKey} />
+        <RoomIcon room={room} agentsByKey={agentsByKey} userProfiles={userProfiles} />
         <span className="min-w-0 flex-1">
           <span className="text-foreground block truncate text-[13px] leading-5 font-medium">
             {room.title}
           </span>
-          {subtitle && (
+          {(machineLabel || subtitle) && (
             <span className="text-muted-foreground mt-0.5 block truncate text-[11px] leading-4">
+              {machineLabel ? `${machineLabel}${subtitle ? " · " : ""}` : ""}
               {subtitle}
             </span>
           )}
@@ -291,11 +332,13 @@ export function CustomChatDragPreview({
 
 export function StarredUsersSection({
   starredUsers,
+  userProfiles,
   onOpenUser,
   onUserContextMenu,
   onUnstarUser,
 }: {
   starredUsers: StarredUserItem[];
+  userProfiles?: ReadonlyMap<string, UserProfile>;
   onOpenUser: (user: StarredUserItem) => void;
   onUserContextMenu: (user: StarredUserItem, event: ContextMenuTriggerEvent) => void;
   onUnstarUser: (user: StarredUserItem) => void;
@@ -310,73 +353,81 @@ export function StarredUsersSection({
         </span>
       </div>
       <ul className="space-y-0.5">
-        {starredUsers.map((user) => (
-          <li key={`${user.source ?? ""}:${user.petname}`} className="group flex items-center">
-            <button
-              type="button"
-              data-slot="sidebar-starred-user-item"
-              data-user={user.petname}
-              className="focus-visible:ring-ring hover:bg-foreground/5 flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset"
-              onClick={() => onOpenUser(user)}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                onUserContextMenu(user, {
-                  x: event.clientX,
-                  y: event.clientY,
-                  trigger: event.currentTarget,
-                });
-              }}
-              onKeyDown={(event) => {
-                if (isContextMenuKey(event)) {
+        {starredUsers.map((user) => {
+          const resolved = resolveUserDisplay(
+            user.petname,
+            user.label,
+            userProfiles?.get(user.petname.toLowerCase()),
+          );
+          return (
+            <li key={`${user.source ?? ""}:${user.petname}`} className="group flex items-center">
+              <button
+                type="button"
+                data-slot="sidebar-starred-user-item"
+                data-user={user.petname}
+                className="focus-visible:ring-ring hover:bg-foreground/5 flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset"
+                onClick={() => onOpenUser(user)}
+                onContextMenu={(event) => {
                   event.preventDefault();
+                  onUserContextMenu(user, {
+                    x: event.clientX,
+                    y: event.clientY,
+                    trigger: event.currentTarget,
+                  });
+                }}
+                onKeyDown={(event) => {
+                  if (isContextMenuKey(event)) {
+                    event.preventDefault();
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    onUserContextMenu(user, {
+                      x: bounds.left,
+                      y: bounds.bottom,
+                      trigger: event.currentTarget,
+                    });
+                  }
+                }}
+              >
+                <UserAvatar
+                  id={user.petname}
+                  label={resolved.displayName}
+                  avatar={resolved.avatar}
+                  source={user.source}
+                  size="2xs"
+                  online={user.active}
+                />
+                <span className="min-w-0 flex-1 truncate text-xs font-medium">
+                  {resolved.displayName}
+                </span>
+              </button>
+              <button
+                type="button"
+                aria-label={`Actions for ${resolved.displayName}`}
+                title="User actions"
+                className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded opacity-0 outline-none transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 pointer-coarse:opacity-100"
+                onClick={(event) => {
+                  event.stopPropagation();
                   const bounds = event.currentTarget.getBoundingClientRect();
                   onUserContextMenu(user, {
                     x: bounds.left,
-                    y: bounds.bottom,
+                    y: bounds.bottom + 4,
                     trigger: event.currentTarget,
                   });
-                }
-              }}
-            >
-              <span className="relative flex size-6 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                {initialsOf(user.label)}
-                {user.active && (
-                  <span
-                    aria-label="Online"
-                    className="ring-background absolute right-0 bottom-0 size-1.5 rounded-full bg-emerald-500 ring-1"
-                  />
-                )}
-              </span>
-              <span className="min-w-0 flex-1 truncate text-xs font-medium">{user.label}</span>
-            </button>
-            <button
-              type="button"
-              aria-label={`Actions for ${user.label}`}
-              title="User actions"
-              className="text-muted-foreground hover:bg-foreground/10 hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded opacity-0 outline-none transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 pointer-coarse:opacity-100"
-              onClick={(event) => {
-                event.stopPropagation();
-                const bounds = event.currentTarget.getBoundingClientRect();
-                onUserContextMenu(user, {
-                  x: bounds.left,
-                  y: bounds.bottom + 4,
-                  trigger: event.currentTarget,
-                });
-              }}
-            >
-              <MoreHorizontal aria-hidden="true" className="size-3.5" />
-            </button>
-            <button
-              type="button"
-              aria-label={`Unstar ${user.label}`}
-              title="Remove from sidebar"
-              className="text-amber-500 opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-80 flex size-6 shrink-0 items-center justify-center rounded"
-              onClick={() => onUnstarUser(user)}
-            >
-              <Star aria-hidden="true" className="size-3 fill-current" />
-            </button>
-          </li>
-        ))}
+                }}
+              >
+                <MoreHorizontal aria-hidden="true" className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label={`Unstar ${resolved.displayName}`}
+                title="Remove from sidebar"
+                className="text-amber-500 opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-80 flex size-6 shrink-0 items-center justify-center rounded"
+                onClick={() => onUnstarUser(user)}
+              >
+                <Star aria-hidden="true" className="size-3 fill-current" />
+              </button>
+            </li>
+          );
+        })}
       </ul>
     </section>
   );

@@ -33,6 +33,7 @@ import {
   Sparkles,
   Store,
   Sun,
+  UserCircle,
   Users,
   Workflow,
   Wrench,
@@ -328,6 +329,15 @@ export function CommandPalette() {
         icon: Users,
         keywords: "fleet pair device",
         run: () => go("/settings/users"),
+      },
+      {
+        id: "settings:profile",
+        group: "Settings",
+        label: "Profile",
+        hint: "Custom avatar, display name, and @username on this server",
+        icon: UserCircle,
+        keywords: "avatar username display name personalisation profile me",
+        run: () => go("/settings/profile"),
       },
       {
         id: "settings:software",

@@ -20,8 +20,9 @@ use super::agents::FleetSender;
 use super::response::{FromBody, Response, error, ok_json};
 use crate::types::{
     AgentTurn, CreateCustomChat, CustomChatAgentLink, CustomChatMessage, CustomChatParticipant,
-    CustomChatParticipantKind, CustomChatRef, CustomChatRoom, CustomChatRoomView,
-    CustomChatSummary, CustomChatsState, SendCustomChatMessage, UpdateCustomChat,
+    CustomChatParticipantKind, CustomChatRef, CustomChatReplyRef, CustomChatRoom,
+    CustomChatRoomView, CustomChatSummary, CustomChatsState, SendCustomChatMessage,
+    UpdateCustomChat,
 };
 
 const MODULE_NAME: &str = "custom-chats";
@@ -606,6 +607,7 @@ pub fn append_custom_chat_system_notice(room: &mut CustomChatRoom, text: &str) -
         text: trimmed.to_string(),
         at,
         run_id: None,
+        reply_to: None,
     });
     if at > room.updated_at {
         room.updated_at = at;
@@ -831,6 +833,37 @@ pub fn custom_chat_sender_markers(sender: Option<FleetSender<'_>>) -> Vec<Marker
     }
 }
 
+fn build_reply_ref(room: &CustomChatRoom, reply_to_id: Option<&str>) -> Option<CustomChatReplyRef> {
+    let target_id = reply_to_id?.trim();
+    if target_id.is_empty() {
+        return None;
+    }
+    let parent = room.messages.iter().find(|m| m.id == target_id)?;
+    let collapsed = parent.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview: String = collapsed.chars().take(240).collect();
+    Some(CustomChatReplyRef {
+        id: parent.id.clone(),
+        sender_kind: parent.sender_kind,
+        sender_id: parent.sender_id.clone(),
+        sender_label: parent.sender_label.clone(),
+        sender_source: parent.sender_source.clone(),
+        text: preview,
+    })
+}
+
+/// Resolve `(sender_id, sender_label)` applying the caller's server `UserProfile` when available.
+#[must_use]
+pub fn custom_chat_sender_info_for_config(
+    config: &Config,
+    sender: Option<FleetSender<'_>>,
+    override_label: Option<&str>,
+) -> (String, String) {
+    let (id, fallback_label) = custom_chat_sender_info(sender, override_label);
+    let label = super::user_profiles::user_profile_preferred_label(config, sender)
+        .unwrap_or(fallback_label);
+    (id, label)
+}
+
 /// Append a human message to `room` and advance `room.updated_at`.
 pub fn append_custom_chat_human_message(
     room: &mut CustomChatRoom,
@@ -838,11 +871,62 @@ pub fn append_custom_chat_human_message(
     override_label: Option<&str>,
     text: &str,
 ) {
+    append_custom_chat_human_message_with_reply(room, sender, override_label, text, None);
+}
+
+/// Append a human message (optionally replying to an earlier message in `room`).
+pub fn append_custom_chat_human_message_with_reply(
+    room: &mut CustomChatRoom,
+    sender: Option<FleetSender<'_>>,
+    override_label: Option<&str>,
+    text: &str,
+    reply_to_id: Option<&str>,
+) {
     let (sender_id, sender_label) = custom_chat_sender_info(sender, override_label);
+    append_custom_chat_human_message_resolved(
+        room,
+        sender,
+        sender_id,
+        sender_label,
+        text,
+        reply_to_id,
+    );
+}
+
+/// Append a human message using the caller's server `UserProfile` display name / username when set.
+pub fn append_custom_chat_human_message_for_config(
+    config: &Config,
+    room: &mut CustomChatRoom,
+    sender: Option<FleetSender<'_>>,
+    override_label: Option<&str>,
+    text: &str,
+    reply_to_id: Option<&str>,
+) {
+    let (sender_id, sender_label) =
+        custom_chat_sender_info_for_config(config, sender, override_label);
+    append_custom_chat_human_message_resolved(
+        room,
+        sender,
+        sender_id,
+        sender_label,
+        text,
+        reply_to_id,
+    );
+}
+
+fn append_custom_chat_human_message_resolved(
+    room: &mut CustomChatRoom,
+    sender: Option<FleetSender<'_>>,
+    sender_id: String,
+    sender_label: String,
+    text: &str,
+    reply_to_id: Option<&str>,
+) {
     let sender_source = sender
         .map(|s| s.petname.trim())
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let reply_to = build_reply_ref(room, reply_to_id);
     let at = custom_chat_now_ms();
     room.messages.push(CustomChatMessage {
         id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
@@ -853,6 +937,7 @@ pub fn append_custom_chat_human_message(
         text: text.to_string(),
         at,
         run_id: None,
+        reply_to,
     });
     room.updated_at = at;
 }
@@ -917,6 +1002,7 @@ pub fn apply_custom_chat_remote_turns(
                     text: body.to_string(),
                     at,
                     run_id: Some(run_id.clone()),
+                    reply_to: None,
                 });
                 if at > room.updated_at {
                     room.updated_at = at;
@@ -998,6 +1084,7 @@ pub fn sync_local_room_agent_turns_detailed(
                         text: body.to_string(),
                         at,
                         run_id: Some(run_id.clone()),
+                        reply_to: None,
                     });
                     if at > room.updated_at {
                         room.updated_at = at;
@@ -1086,7 +1173,15 @@ pub fn build_custom_chat_prompt(
             }
             CustomChatParticipantKind::User => msg.sender_label.clone(),
         };
-        lines.push(format!("{prefix}: {}", msg.text));
+        if let Some(reply) = &msg.reply_to {
+            let quoted: String = reply.text.chars().take(120).collect();
+            lines.push(format!(
+                "{prefix} (replying to {}: \"{quoted}\"): {}",
+                reply.sender_label, msg.text
+            ));
+        } else {
+            lines.push(format!("{prefix}: {}", msg.text));
+        }
     }
 
     lines.join("\n")
@@ -1329,7 +1424,14 @@ pub fn custom_chat_message(
     let (synced_mutated, mut running_agents, pending_questions) =
         sync_local_room_agent_turns_detailed(store, &mut room);
     let pre_human_snapshot = room.clone();
-    append_custom_chat_human_message(&mut room, sender, req.sender_label.as_deref(), text);
+    append_custom_chat_human_message_for_config(
+        store.config(),
+        &mut room,
+        sender,
+        req.sender_label.as_deref(),
+        text,
+        req.reply_to_id.as_deref(),
+    );
 
     let triggered = select_triggered_agents(&room.participants, text);
     let triggered_count = triggered.len();
@@ -1597,6 +1699,7 @@ mod tests {
                 id: room_id.clone(),
                 text: "Hello Alice!".to_string(),
                 sender_label: None,
+                reply_to_id: None,
             })
             .expect("json")
             .as_slice(),
@@ -1607,6 +1710,30 @@ mod tests {
         assert_eq!(after_msg.room.messages.len(), 1);
         assert_eq!(after_msg.room.messages[0].text, "Hello Alice!");
         assert_eq!(after_msg.room.messages[0].sender_label, "You");
+        let first_id = after_msg.room.messages[0].id.clone();
+
+        let replied = custom_chat_message(
+            &store,
+            serde_json::to_vec(&SendCustomChatMessage {
+                id: room_id.clone(),
+                text: "Checking in!".to_string(),
+                sender_label: None,
+                reply_to_id: Some(first_id.clone()),
+            })
+            .expect("json")
+            .as_slice(),
+            None,
+        );
+        assert_eq!(replied.status, 200, "{}", replied.body);
+        let after_reply: CustomChatRoomView = serde_json::from_str(&replied.body).expect("view");
+        assert_eq!(after_reply.room.messages.len(), 2);
+        let reply_ref = after_reply.room.messages[1]
+            .reply_to
+            .as_ref()
+            .expect("reply_to");
+        assert_eq!(reply_ref.id, first_id);
+        assert_eq!(reply_ref.sender_label, "You");
+        assert_eq!(reply_ref.text, "Hello Alice!");
 
         let updated = custom_chat_update(
             &store,
@@ -1628,7 +1755,14 @@ mod tests {
         let fetched = custom_chat_get(&store, &room_id);
         assert_eq!(fetched.status, 200);
         let fetched_view: CustomChatRoomView = serde_json::from_str(&fetched.body).expect("view");
-        assert_eq!(fetched_view.room.messages.len(), 1);
+        assert_eq!(fetched_view.room.messages.len(), 2);
+        assert_eq!(
+            fetched_view.room.messages[1]
+                .reply_to
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some(first_id.as_str())
+        );
         assert_eq!(fetched_view.room.title, "Renamed Sync");
 
         let deleted = custom_chat_delete(
@@ -1809,6 +1943,7 @@ mod tests {
             text: "@all status please".to_string(),
             at: now,
             run_id: None,
+            reply_to: None,
         }];
         for i in 1..=8 {
             messages.push(CustomChatMessage {
@@ -1820,6 +1955,7 @@ mod tests {
                 text: format!("Agent {i} is healthy."),
                 at: now + i as u64,
                 run_id: Some(format!("run-{i}")),
+                reply_to: None,
             });
         }
         let mut room = CustomChatRoom {
@@ -1845,6 +1981,7 @@ mod tests {
             text: "@agent-2 can you double check?".to_string(),
             at: now + 9,
             run_id: Some("run-1".to_string()),
+            reply_to: None,
         });
         assert_eq!(relay_rounds_since_last_human(&room), 1);
     }
@@ -1866,6 +2003,7 @@ mod tests {
                 id: room_id.clone(),
                 text: "hello ghost".to_string(),
                 sender_label: None,
+                reply_to_id: None,
             })
             .expect("json")
             .as_slice(),

@@ -3684,6 +3684,47 @@ pub struct UserConfig {
     pub featured_users: Vec<String>,
 }
 
+/// Server-side user personalisation profile (`<config>/user-profiles/<id>.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    /// Stable profile owner id on this server (`"local"` for the machine owner, or fleet `petname`).
+    #[serde(default)]
+    pub id: String,
+    /// Custom `@username` handle on this server (lowercase `[a-z0-9._-]`, max 32 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Custom human-readable display name shown in chats, calls, and member lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Stored avatar value (`upload:<hash>.<ext>` or `preset:<id>`), if customized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    /// Resolved API URL for an uploaded avatar (`/api/user/avatar/<hash>.<ext>`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    /// Unix milliseconds when this profile was last updated.
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// `GET /api/user/profiles` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfilesState {
+    #[serde(default)]
+    pub profiles: Vec<UserProfile>,
+}
+
+/// `POST|PUT /api/user/profile` partial update request. Empty strings clear fields back to default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateUserProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
 /// Whether a participant or message sender in a custom chat room is an agent or a human user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -3722,6 +3763,18 @@ pub struct CustomChatAgentLink {
     pub last_prompted_msg_idx: usize,
 }
 
+/// Quoted parent message snapshot attached to a custom chat reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomChatReplyRef {
+    pub id: String,
+    pub sender_kind: CustomChatParticipantKind,
+    pub sender_id: String,
+    pub sender_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_source: Option<String>,
+    pub text: String,
+}
+
 /// One persisted message inside a custom chat room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomChatMessage {
@@ -3738,6 +3791,9 @@ pub struct CustomChatMessage {
     /// For agent messages, the underlying agent run id so the UI can link to the full trace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Optional quoted parent message when this message is a direct reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<CustomChatReplyRef>,
 }
 
 /// Full persisted state of a custom chat room (`custom-chats/<id>.json`).
@@ -3807,6 +3863,9 @@ pub struct SendCustomChatMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_label: Option<String>,
+    /// Optional message id within the room that this message replies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
 }
 
 /// `POST /api/custom-chats/update` request.

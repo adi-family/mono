@@ -1,4 +1,5 @@
 import { findAdiRefMatches } from "./adi-refs";
+import { AppChatError } from "./app-chat/types";
 import { browserStorage, readSaved, writeSaved, type Saved } from "./saved-results";
 import { sourceKey } from "./app-chat-sources";
 import {
@@ -26,6 +27,15 @@ export interface CustomChatParticipant {
   source?: string;
 }
 
+export interface CustomChatReplyRef {
+  id: string;
+  sender_kind: CustomChatParticipantKind;
+  sender_id: string;
+  sender_label: string;
+  sender_source?: string;
+  text: string;
+}
+
 export interface CustomChatMessage {
   id: string;
   sender_kind: CustomChatParticipantKind;
@@ -35,6 +45,7 @@ export interface CustomChatMessage {
   text: string;
   at: number;
   run_id?: string;
+  reply_to?: CustomChatReplyRef;
 }
 
 export interface CustomChatAgentLink {
@@ -73,6 +84,8 @@ export interface CustomChatSummary {
   hidden?: boolean;
   created_at: number;
   updated_at: number;
+  /** Paired remote machine hosting this custom chat; `undefined` means this machine. */
+  source?: string;
 }
 
 export interface CustomChatRoomView {
@@ -219,10 +232,26 @@ function participantOf(value: unknown): CustomChatParticipant {
   };
 }
 
+function replyRefOf(value: unknown): CustomChatReplyRef | null {
+  if (!isObject(value)) return null;
+  const id = optionalText(value.id);
+  if (!id) return null;
+  const senderSource = optionalText(value.sender_source);
+  return {
+    id,
+    sender_kind: participantKindOf(value.sender_kind),
+    sender_id: text(value.sender_id),
+    sender_label: optionalText(value.sender_label) ?? text(value.sender_id) ?? "Unknown",
+    ...(senderSource ? { sender_source: senderSource } : {}),
+    text: text(value.text),
+  };
+}
+
 function messageOf(value: unknown): CustomChatMessage {
   const item = object(value);
   const runId = optionalText(item.run_id);
   const senderSource = optionalText(item.sender_source);
+  const replyTo = replyRefOf(item.reply_to);
   return {
     id: requiredText(item.id),
     sender_kind: participantKindOf(item.sender_kind),
@@ -232,6 +261,7 @@ function messageOf(value: unknown): CustomChatMessage {
     text: text(item.text),
     at: number(item.at),
     ...(runId ? { run_id: runId } : {}),
+    ...(replyTo ? { reply_to: replyTo } : {}),
   };
 }
 
@@ -304,8 +334,20 @@ function roomOf(value: unknown): CustomChatRoom {
   };
 }
 
-function listFromWire(data: JsonObject): CustomChatSummary[] {
-  return array(data.rooms).map(summaryOf);
+function listFromWire(data: JsonObject, source?: string): CustomChatSummary[] {
+  return array(data.rooms).map((entry) => {
+    const summary = summaryOf(entry);
+    return source ? { ...summary, source } : summary;
+  });
+}
+
+export function isUnsupportedCustomChatsError(error: unknown): boolean {
+  if (!(error instanceof AppChatError)) return false;
+  return (
+    error.status === 404 ||
+    error.status === 501 ||
+    /has no \/api\/custom-chats endpoint/i.test(error.message)
+  );
 }
 
 function roomViewFromWire(data: JsonObject): CustomChatRoomView {
@@ -333,17 +375,28 @@ export async function listCustomChats(
   signal?: AbortSignal,
   source?: string,
 ): Promise<CustomChatSummary[]> {
-  const raw = await request("/custom-chats", signal, undefined, source);
-  const rooms = listFromWire(raw);
-  writeSaved(savedListKey(source), { rooms });
-  return rooms;
+  try {
+    const raw = await request("/custom-chats", signal, undefined, source);
+    const rooms = listFromWire(raw, source);
+    writeSaved(savedListKey(source), { rooms });
+    return rooms;
+  } catch (error) {
+    if (source && isUnsupportedCustomChatsError(error)) {
+      return [];
+    }
+    throw error;
+  }
 }
 
 export function savedCustomChats(
   source?: string,
   storage?: Storage,
 ): Saved<CustomChatSummary[]> | undefined {
-  return readSaved(savedListKey(source), fromSaved(listFromWire), storage);
+  return readSaved(
+    savedListKey(source),
+    fromSaved((data) => listFromWire(data, source)),
+    storage,
+  );
 }
 
 export async function getCustomChat(
@@ -401,7 +454,7 @@ export async function createCustomChat(
 }
 
 export async function sendCustomChatMessage(
-  payload: { id: string; text: string; sender_label?: string },
+  payload: { id: string; text: string; sender_label?: string; reply_to_id?: string },
   source?: string,
 ): Promise<CustomChatRoomView> {
   const raw = await request("/custom-chats/message", undefined, payload, source);

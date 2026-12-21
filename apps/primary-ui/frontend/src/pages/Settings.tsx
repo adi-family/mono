@@ -16,6 +16,7 @@ import {
   Server,
   SlidersHorizontal,
   Sparkles,
+  UserCircle,
   Users,
   Workflow,
   Wrench,
@@ -37,6 +38,7 @@ import { McpAccessSettings } from "../components/settings/McpAccessSettings";
 import { MeshSettings } from "../components/settings/MeshSettings";
 import { PortsSettings } from "../components/settings/PortsSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
+import { ProfileSettings } from "../components/settings/ProfileSettings";
 import { ProjectsSettings } from "../components/settings/ProjectsSettings";
 import { SecretsSettings } from "../components/settings/SecretsSettings";
 import { SoftwareSettings } from "../components/settings/SoftwareSettings";
@@ -74,6 +76,7 @@ const sections: Section[] = [
   { id: "ports", label: "Ports manager", icon: GitBranch, element: <PortsSettings /> },
   { id: "mesh", label: "Mesh", icon: Network, element: <MeshSettings /> },
   { id: "users", label: "Users & Fleet", icon: Users, element: <UsersSettings /> },
+  { id: "profile", label: "Profile", icon: UserCircle, element: <ProfileSettings /> },
   {
     id: "software",
     label: "Installed software",

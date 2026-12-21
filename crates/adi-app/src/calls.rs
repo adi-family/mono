@@ -528,18 +528,26 @@ pub async fn serve(
     };
 
     let requested_name = req.query_param("name").unwrap_or_default();
+    let profile_label =
+        adi_webapp_api::handlers::user_profile_preferred_label(app.agents.config(), sender);
     let (peer_id, peer_name) = match sender {
         Some(s) => {
             let id = s.petname.trim().to_string();
-            let default_name = if !s.nickname.trim().is_empty() {
-                s.nickname.trim()
-            } else {
-                &id
-            };
+            let default_name = profile_label
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    let nick = s.nickname.trim();
+                    (!nick.is_empty()).then_some(nick)
+                })
+                .unwrap_or(&id);
             let name = sanitize_name(&requested_name, default_name);
             (id, name)
         }
-        None => ("local".to_string(), sanitize_name(&requested_name, "You")),
+        None => (
+            "local".to_string(),
+            sanitize_name(&requested_name, profile_label.as_deref().unwrap_or("You")),
+        ),
     };
 
     let Some((self_info, existing_peers, mut control_rx, media_queue)) =

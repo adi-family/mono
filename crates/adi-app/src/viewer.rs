@@ -399,7 +399,11 @@ pub(crate) async fn proxy(
     };
     let answered = match method {
         "GET" => node::get(node, path, &auth, LIST_TIMEOUT).await,
-        "POST" if route == "/api/agents/attachment" || route == "/api/agents/avatar" => {
+        "POST"
+            if route == "/api/agents/attachment"
+                || route == "/api/agents/avatar"
+                || route == "/api/user/avatar" =>
+        {
             node::post_bytes(
                 node,
                 path,

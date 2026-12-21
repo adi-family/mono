@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { Filter, MessageSquarePlus, Plus, Search, X } from "lucide-react";
 
@@ -21,7 +21,15 @@ import {
   savedCustomChats,
   updateCustomChat,
   type CustomChatParticipant,
+  type CustomChatSummary,
 } from "../lib/custom-chats";
+import { useStableList } from "../lib/local-model-store";
+import {
+  indexUserProfiles,
+  listUserProfiles,
+  savedUserProfiles,
+  type UserProfile,
+} from "../lib/user-profiles";
 import { loadUsers, usersKey } from "../lib/users";
 import {
   activeThreadConversations,
@@ -35,7 +43,9 @@ import {
 import {
   agentOrderPreferenceKey,
   agentOrderStorageCodec,
+  routeNode,
   sameConversation,
+  sourceKey,
 } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 
@@ -54,6 +64,7 @@ import {
   CustomChatSidebarRow,
   StarredUsersSection,
   customChatItemKey,
+  customChatKeySource,
   type StarredUserItem,
 } from "./chat-sidebar/CustomChatsSection";
 import { PinnedChatDragPreview, PinnedChatSidebarRow } from "./chat-sidebar/PinnedChatRow";
@@ -72,6 +83,7 @@ export function AppChatSidebar() {
     agent: selectedAgent,
     activeSource,
     sources,
+    fleetNodes,
     newChatAgents,
     agentsLoading,
     featuredAgents,
@@ -115,27 +127,101 @@ export function AppChatSidebar() {
   const [customActionError, setCustomActionError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now);
   const openingDirectUserRef = useRef(new Set<string>());
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const activeCustomChatId = customChatRouteId(pathname);
+  const activeCustomChatSource = useMemo(
+    () => (activeCustomChatId ? routeNode(new URLSearchParams(search).get("node")) : undefined),
+    [activeCustomChatId, search],
+  );
 
-  // Custom chats and paired fleet users always live on this machine so they stay visible across
-  // all selected machine views and can combine agents from multiple machines.
-  const customChatsQuery = useQuery({
-    queryKey: chatQueryKeys.customChats(undefined),
-    queryFn: ({ signal }) => listCustomChats(signal),
-    refetchInterval: 5_000,
-    retry: false,
-    initialData: () => savedCustomChats()?.data,
-    initialDataUpdatedAt: () => savedCustomChats()?.savedAt,
+  // Include this machine's custom chats (the local multimachine hub) plus custom chats created on
+  // any selected unlocked remote machine.
+  const customChatSources = useMemo<Array<string | undefined>>(() => {
+    const lockedNodes = new Set(fleetNodes.filter((n) => n.locked).map((n) => n.node));
+    const list: Array<string | undefined> = [undefined];
+    const seen = new Set<string>();
+    for (const node of sources.nodes) {
+      if (node && !lockedNodes.has(node) && !seen.has(node)) {
+        seen.add(node);
+        list.push(node);
+      }
+    }
+    if (
+      activeCustomChatSource &&
+      !lockedNodes.has(activeCustomChatSource) &&
+      !seen.has(activeCustomChatSource)
+    ) {
+      list.push(activeCustomChatSource);
+    }
+    return list;
+  }, [fleetNodes, sources.nodes, activeCustomChatSource]);
+
+  const customChatsResults = useQueries({
+    queries: customChatSources.map((source) => ({
+      queryKey: chatQueryKeys.customChats(source),
+      queryFn: ({ signal }: { signal: AbortSignal }) => listCustomChats(signal, source),
+      refetchInterval: 5_000,
+      retry: false,
+      initialData: () => savedCustomChats(source)?.data,
+      initialDataUpdatedAt: () => savedCustomChats(source)?.savedAt,
+    })),
+    combine: (results) =>
+      results.map(({ data, error, isError, isSuccess, isFetchedAfterMount }) => ({
+        data,
+        error,
+        isError,
+        isSuccess,
+        isFetchedAfterMount,
+      })),
   });
+  const localCustomChatsResult = customChatsResults[0];
+  const rawCustomChats = useMemo(
+    () =>
+      customChatsResults
+        .flatMap((result) => result.data ?? [])
+        .sort(
+          (a, b) =>
+            b.updated_at - a.updated_at ||
+            b.created_at - a.created_at ||
+            a.id.localeCompare(b.id) ||
+            sourceKey(a.source).localeCompare(sourceKey(b.source)),
+        ),
+    [customChatsResults],
+  );
+  const allCustomChats = useStableList(rawCustomChats, (room) =>
+    customChatItemKey(room.id, room.source),
+  );
   const fleetUsersQuery = useQuery({
     queryKey: usersKey(undefined),
     queryFn: loadUsers(undefined),
     staleTime: 30_000,
     retry: false,
   });
+
+  const userProfilesResults = useQueries({
+    queries: customChatSources.map((source) => ({
+      queryKey: chatQueryKeys.userProfiles(source),
+      queryFn: ({ signal }: { signal: AbortSignal }) => listUserProfiles(signal, source),
+      staleTime: 30_000,
+      refetchInterval: 30_000,
+      retry: false,
+      initialData: () => savedUserProfiles(source)?.data,
+      initialDataUpdatedAt: () => savedUserProfiles(source)?.savedAt,
+    })),
+    combine: (results) => results.map(({ data }) => data),
+  });
+  const userProfilesBySource = useMemo(() => {
+    const map = new Map<string, ReadonlyMap<string, UserProfile>>();
+    customChatSources.forEach((source, index) => {
+      const profiles = userProfilesResults[index];
+      if (profiles && profiles.length > 0) {
+        map.set(sourceKey(source), indexUserProfiles(profiles));
+      }
+    });
+    return map;
+  }, [customChatSources, userProfilesResults]);
 
   const agentsByKey = useMemo(
     () => new Map(newChatAgents.map((a) => [agentRunningKey(a.name, a.source), a])),
@@ -144,13 +230,15 @@ export function AppChatSidebar() {
 
   const searchText = query.trim().toLocaleLowerCase();
   const visibleCustomChats = useMemo(() => {
-    const rooms = (customChatsQuery.data ?? []).filter(
-      (room) => includeHidden || !room.hidden || room.id === activeCustomChatId,
-    );
+    const rooms = allCustomChats.filter((room) => {
+      const isOpen = activeCustomChatId === room.id && activeCustomChatSource === room.source;
+      return includeHidden || !room.hidden || isOpen;
+    });
     if (!searchText) return rooms;
     return rooms.filter((room) =>
       [
         room.title,
+        room.source ?? "This machine",
         ...room.participants.map((p) => `${p.label} ${p.id}`),
         room.last_message?.text ?? "",
       ]
@@ -158,7 +246,7 @@ export function AppChatSidebar() {
         .toLocaleLowerCase()
         .includes(searchText),
     );
-  }, [customChatsQuery.data, includeHidden, activeCustomChatId, searchText]);
+  }, [allCustomChats, includeHidden, activeCustomChatId, activeCustomChatSource, searchText]);
 
   const starredUsers = useMemo<StarredUserItem[]>(() => {
     const nodesByPetname = new Map(
@@ -189,23 +277,30 @@ export function AppChatSidebar() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Prune deleted custom:<id> keys from agentOrder once a live server list has loaded.
+  // Prune deleted custom:<id> / custom:<source>:<id> keys from agentOrder only for sources whose
+  // live server list has loaded.
   useEffect(() => {
-    if (!customChatsQuery.isFetchedAfterMount || !customChatsQuery.isSuccess) return;
-    const validKeys = new Set(customChatsQuery.data.map((room) => customChatItemKey(room.id)));
-    const pruned = agentOrder.filter(
-      (key) => !key.startsWith(CUSTOM_CHAT_KEY_PREFIX) || validKeys.has(key),
-    );
+    const loadedSources = new Set<string>();
+    const validKeys = new Set<string>();
+    customChatSources.forEach((source, index) => {
+      const result = customChatsResults[index];
+      if (!result?.isFetchedAfterMount || !result.isSuccess) return;
+      loadedSources.add(sourceKey(source));
+      for (const room of result.data ?? []) {
+        validKeys.add(customChatItemKey(room.id, room.source));
+      }
+    });
+    if (loadedSources.size === 0) return;
+    const pruned = agentOrder.filter((key) => {
+      if (!key.startsWith(CUSTOM_CHAT_KEY_PREFIX)) return true;
+      const keySource = sourceKey(customChatKeySource(key));
+      if (!loadedSources.has(keySource)) return true;
+      return validKeys.has(key);
+    });
     if (pruned.length !== agentOrder.length) {
       setAgentOrder(pruned);
     }
-  }, [
-    customChatsQuery.isFetchedAfterMount,
-    customChatsQuery.isSuccess,
-    customChatsQuery.data,
-    agentOrder,
-    setAgentOrder,
-  ]);
+  }, [customChatSources, customChatsResults, agentOrder, setAgentOrder]);
 
   const hoverPopoverRef = useRef<AgentMachinePopoverHandle>(null);
   const filterRef = useRef<HTMLButtonElement>(null);
@@ -324,7 +419,7 @@ export function AppChatSidebar() {
     for (const room of visibleCustomChats) {
       items.push({
         kind: "room",
-        key: customChatItemKey(room.id),
+        key: customChatItemKey(room.id, room.source),
         room,
         updatedAt: room.updated_at,
       });
@@ -363,7 +458,7 @@ export function AppChatSidebar() {
     ? sections.find((section) => section.key === agentDrag.key)
     : undefined;
   const draggedRoom = agentDrag
-    ? visibleCustomChats.find((room) => customChatItemKey(room.id) === agentDrag.key)
+    ? visibleCustomChats.find((room) => customChatItemKey(room.id, room.source) === agentDrag.key)
     : undefined;
   const draggedPinned = agentDrag
     ? pinnedChats.find((conversation) => pinnedChatItemKey(conversation) === agentDrag.key)
@@ -392,30 +487,35 @@ export function AppChatSidebar() {
     setFindAgentOpen(true);
   };
 
-  async function renameCustomRoom(roomId: string, title: string) {
+  async function renameCustomRoom(roomId: string, title: string, source?: string) {
     setCustomActionError(null);
     try {
-      const updated = await updateCustomChat({ id: roomId, title });
-      queryClient.setQueryData(chatQueryKeys.customChat(roomId, undefined), updated);
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
+      const updated = await updateCustomChat({ id: roomId, title }, source);
+      queryClient.setQueryData(chatQueryKeys.customChat(roomId, source), updated);
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
     } catch (error) {
       setCustomActionError(errorText(error));
       throw error;
     }
   }
 
-  async function hideCustomRoom(roomId: string, hidden: boolean) {
+  async function hideCustomRoom(roomId: string, hidden: boolean, source?: string) {
     setCustomActionError(null);
-    const listKey = chatQueryKeys.customChats(undefined);
-    const previous = queryClient.getQueryData<typeof customChatsQuery.data>(listKey);
-    queryClient.setQueryData(listKey, (current: typeof customChatsQuery.data) =>
+    const listKey = chatQueryKeys.customChats(source);
+    const previous = queryClient.getQueryData<CustomChatSummary[]>(listKey);
+    queryClient.setQueryData(listKey, (current: CustomChatSummary[] | undefined) =>
       current?.map((room) => (room.id === roomId ? { ...room, hidden } : room)),
     );
     try {
-      const updated = await updateCustomChat({ id: roomId, hidden });
-      queryClient.setQueryData(chatQueryKeys.customChat(roomId, undefined), updated);
+      const updated = await updateCustomChat({ id: roomId, hidden }, source);
+      queryClient.setQueryData(chatQueryKeys.customChat(roomId, source), updated);
       await queryClient.invalidateQueries({ queryKey: listKey });
-      if (hidden && !includeHidden && activeCustomChatId === roomId) {
+      if (
+        hidden &&
+        !includeHidden &&
+        activeCustomChatId === roomId &&
+        activeCustomChatSource === source
+      ) {
         navigate("/chats", { replace: true });
       }
     } catch (error) {
@@ -425,18 +525,18 @@ export function AppChatSidebar() {
     }
   }
 
-  async function deleteCustomRoom(roomId: string) {
+  async function deleteCustomRoom(roomId: string, source?: string) {
     setCustomActionError(null);
     try {
-      await deleteCustomChat(roomId);
-      removeSavedCustomChat(roomId);
-      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(roomId, undefined) });
-      const key = customChatItemKey(roomId);
+      await deleteCustomChat(roomId, source);
+      removeSavedCustomChat(roomId, source);
+      queryClient.removeQueries({ queryKey: chatQueryKeys.customChat(roomId, source) });
+      const key = customChatItemKey(roomId, source);
       if (agentOrder.includes(key)) {
         setAgentOrder(agentOrder.filter((entry) => entry !== key));
       }
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(undefined) });
-      if (activeCustomChatId === roomId) {
+      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.customChats(source) });
+      if (activeCustomChatId === roomId && activeCustomChatSource === source) {
         navigate("/chats", { replace: true });
       }
     } catch (error) {
@@ -451,7 +551,7 @@ export function AppChatSidebar() {
     openingDirectUserRef.current.add(guardKey);
     setCustomActionError(null);
     try {
-      const existing = findDirectUserRoom(customChatsQuery.data ?? [], user.petname);
+      const existing = findDirectUserRoom(localCustomChatsResult?.data ?? [], user.petname);
       if (existing) {
         if (existing.hidden) {
           const updated = await updateCustomChat({ id: existing.id, hidden: false });
@@ -586,13 +686,13 @@ export function AppChatSidebar() {
           />
         </div>
 
-        {(customActionError || customChatsQuery.isError) && (
+        {(customActionError || localCustomChatsResult?.isError) && (
           <div
             role="alert"
             className="border-destructive/30 bg-destructive/8 text-destructive mb-2 flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px]"
           >
             <span className="min-w-0 flex-1">
-              {customActionError ?? `Custom chats: ${errorText(customChatsQuery.error)}`}
+              {customActionError ?? `Custom chats: ${errorText(localCustomChatsResult?.error)}`}
             </span>
             {customActionError ? (
               <button
@@ -607,7 +707,11 @@ export function AppChatSidebar() {
               <button
                 type="button"
                 className="shrink-0 font-medium underline underline-offset-2"
-                onClick={() => void customChatsQuery.refetch()}
+                onClick={() =>
+                  void queryClient.refetchQueries({
+                    queryKey: chatQueryKeys.customChats(undefined),
+                  })
+                }
               >
                 Retry
               </button>
@@ -630,15 +734,19 @@ export function AppChatSidebar() {
                   key={item.key}
                   room={item.room}
                   agentsByKey={agentsByKey}
+                  userProfiles={userProfilesBySource.get(sourceKey(item.room.source))}
                   itemKey={item.key}
-                  isActive={activeCustomChatId === item.room.id}
+                  isActive={
+                    activeCustomChatId === item.room.id &&
+                    activeCustomChatSource === item.room.source
+                  }
                   isDragging={isDragging}
                   dragHeight={isDragging ? agentDrag.rect.height : undefined}
                   canDrag={canDragRoom}
                   sectionRefs={sectionRefs}
                   suppressClickKeyRef={suppressClickKeyRef}
                   onBeginDrag={beginAgentDrag}
-                  onOpenRoom={(roomId) => navigate(customChatHref(roomId))}
+                  onOpenRoom={(roomId, source) => navigate(customChatHref(roomId, source))}
                   onContextMenu={(room, event) => {
                     dismissMenus();
                     setCustomContextTarget({
@@ -729,6 +837,7 @@ export function AppChatSidebar() {
 
           <StarredUsersSection
             starredUsers={starredUsers}
+            userProfiles={userProfilesBySource.get(sourceKey(undefined))}
             onOpenUser={(user) => void openDirectUserChat(user)}
             onUserContextMenu={(user, event) => {
               dismissMenus();
@@ -819,12 +928,12 @@ export function AppChatSidebar() {
         <CustomChatContextMenu
           key={
             customContextTarget.kind === "room"
-              ? `room:${customContextTarget.room.id}`
+              ? customChatItemKey(customContextTarget.room.id, customContextTarget.room.source)
               : `user:${customContextTarget.user.petname}`
           }
           target={customContextTarget}
           onClose={() => setCustomContextTarget(null)}
-          onOpenRoom={(roomId) => navigate(customChatHref(roomId))}
+          onOpenRoom={(roomId, source) => navigate(customChatHref(roomId, source))}
           onRenameRoom={renameCustomRoom}
           onHideRoom={hideCustomRoom}
           onDeleteRoom={deleteCustomRoom}
@@ -848,7 +957,12 @@ export function AppChatSidebar() {
         <AgentDragPreview drag={agentDrag} agent={draggedSection.agent} />
       )}
       {agentDrag && draggedRoom && (
-        <CustomChatDragPreview drag={agentDrag} room={draggedRoom} agentsByKey={agentsByKey} />
+        <CustomChatDragPreview
+          drag={agentDrag}
+          room={draggedRoom}
+          agentsByKey={agentsByKey}
+          userProfiles={userProfilesBySource.get(sourceKey(draggedRoom.source))}
+        />
       )}
       {agentDrag && draggedPinned && (
         <PinnedChatDragPreview

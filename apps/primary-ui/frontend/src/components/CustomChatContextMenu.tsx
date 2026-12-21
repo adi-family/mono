@@ -47,10 +47,10 @@ export function CustomChatContextMenu({
 }: {
   target: CustomChatContextTarget;
   onClose: () => void;
-  onOpenRoom: (roomId: string) => void;
-  onRenameRoom: (roomId: string, title: string) => Promise<void>;
-  onHideRoom: (roomId: string, hidden: boolean) => Promise<void>;
-  onDeleteRoom: (roomId: string) => Promise<void>;
+  onOpenRoom: (roomId: string, source?: string) => void;
+  onRenameRoom: (roomId: string, title: string, source?: string) => Promise<void>;
+  onHideRoom: (roomId: string, hidden: boolean, source?: string) => Promise<void>;
+  onDeleteRoom: (roomId: string, source?: string) => Promise<void>;
   onOpenUser: (user: StarredUserItem) => void;
   onCreateCustomChatWithUser: (user: StarredUserItem) => void;
   onUnstarUser: (user: StarredUserItem) => void;
@@ -164,7 +164,7 @@ export function CustomChatContextMenu({
               setBusy(true);
               setActionError(null);
               try {
-                await onRenameRoom(target.room.id, nameDraft);
+                await onRenameRoom(target.room.id, nameDraft, target.room.source);
                 close();
               } catch (error) {
                 setActionError(errorText(error));
@@ -233,7 +233,7 @@ export function CustomChatContextMenu({
                   setBusy(true);
                   setActionError(null);
                   try {
-                    await onDeleteRoom(target.room.id);
+                    await onDeleteRoom(target.room.id, target.room.source);
                     close(false);
                   } catch (error) {
                     setActionError(errorText(error));
@@ -253,7 +253,7 @@ export function CustomChatContextMenu({
               type="button"
               className={itemClass}
               onClick={() => {
-                onOpenRoom(target.room.id);
+                onOpenRoom(target.room.id, target.room.source);
                 close(false);
               }}
             >
@@ -265,7 +265,7 @@ export function CustomChatContextMenu({
               type="button"
               className={itemClass}
               onClick={() => {
-                const href = `${window.location.origin}${customChatHref(target.room.id)}`;
+                const href = `${window.location.origin}${customChatHref(target.room.id, target.room.source)}`;
                 void copyText(href);
                 close();
               }}
@@ -310,7 +310,7 @@ export function CustomChatContextMenu({
                   setBusy(true);
                   setActionError(null);
                   try {
-                    await onHideRoom(target.room.id, false);
+                    await onHideRoom(target.room.id, false, target.room.source);
                     close();
                   } catch (error) {
                     setActionError(errorText(error));
@@ -333,7 +333,7 @@ export function CustomChatContextMenu({
                   setBusy(true);
                   setActionError(null);
                   try {
-                    await onHideRoom(target.room.id, true);
+                    await onHideRoom(target.room.id, true, target.room.source);
                     close();
                   } catch (error) {
                     setActionError(errorText(error));

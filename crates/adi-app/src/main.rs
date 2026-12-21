@@ -510,6 +510,23 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
     }
 
     if req.method == "GET"
+        && let Some(file) = req.route_path().strip_prefix("/api/user/avatar/")
+    {
+        return serve_user_avatar(&mut stream, app.agents.config(), file).await;
+    }
+
+    if req.method == "GET"
+        && let Some((node, rest)) = viewer::split_node_path(&req.path)
+        && rest
+            .split('?')
+            .next()
+            .unwrap_or(rest)
+            .starts_with("/api/user/avatar/")
+    {
+        return serve_remote_agent_avatar(&mut stream, &app.secrets, node, rest).await;
+    }
+
+    if req.method == "GET"
         && let Some(id) = dashboard_icon_id(req.route_path())
     {
         let immutable = req.path.contains("?v=") || req.path.contains("&v=");
@@ -1314,6 +1331,18 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             &req.body,
             user_scope(projects, fleet_sender(req)).as_deref(),
         ),
+        ("GET", "/api/user/profile") => {
+            handlers::user_profile_get(agents.config(), fleet_sender(req))
+        }
+        ("PUT" | "POST", "/api/user/profile") => {
+            handlers::user_profile_save(agents.config(), &req.body, fleet_sender(req))
+        }
+        ("GET", "/api/user/profiles") => handlers::user_profiles_list(agents.config()),
+        ("POST", "/api/user/avatar") => handlers::upload_user_avatar(
+            agents.config(),
+            req.header("content-type").unwrap_or(""),
+            &req.body,
+        ),
         ("POST", "/api/custom-chats/create") => handlers::custom_chat_create(agents, &req.body),
         ("GET", "/api/leases/session") => leases::session(
             lease_session,
@@ -1781,6 +1810,18 @@ async fn serve_agent_avatar(
     file: &str,
 ) -> anyhow::Result<()> {
     let Some(avatar) = handlers::agent_avatar_bytes(agents, file) else {
+        return http::write_json(stream, 404, r#"{"ok":false,"error":"no such avatar"}"#).await;
+    };
+    http::write_icon(stream, avatar.content_type, true, &avatar.bytes).await
+}
+
+/// Uploaded user avatars are content-addressed (`<hash>.<ext>`), so they are immutable.
+async fn serve_user_avatar(
+    stream: &mut TcpStream,
+    config: &adi_config::Config,
+    file: &str,
+) -> anyhow::Result<()> {
+    let Some(avatar) = handlers::user_avatar_bytes(config, file) else {
         return http::write_json(stream, 404, r#"{"ok":false,"error":"no such avatar"}"#).await;
     };
     http::write_icon(stream, avatar.content_type, true, &avatar.bytes).await

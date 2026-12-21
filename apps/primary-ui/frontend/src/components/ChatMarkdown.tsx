@@ -10,7 +10,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import { Bot, Check, Code, Copy, Eye, User, Users, X } from "lucide-react";
+import { Check, Code, Copy, Eye, X } from "lucide-react";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -284,6 +284,8 @@ export interface ChatMentionTarget {
   label: string;
   kind: "agent" | "user" | "all";
   source?: string;
+  /** Highlight this mention with higher visual prominence (e.g. mentions of the current viewer or `@all`). */
+  highlight?: boolean;
 }
 
 type AdiRefElementProps = {
@@ -343,6 +345,7 @@ function MentionPill({
   const kind = target?.kind;
   const resolvedHandle = target?.handle ?? handle;
   const label = target && kind !== "all" ? target.label || target.id : handle;
+  const affectsMe = Boolean(target?.highlight || kind === "all");
   const tooltip = target
     ? kind === "all"
       ? target.label
@@ -350,32 +353,18 @@ function MentionPill({
     : `@${handle}`;
 
   const pillClass = cn(
-    "mx-0.5 inline-flex items-center gap-1 rounded-full border px-1.5 py-0 align-baseline text-[0.85em] font-medium leading-[1.45] no-underline transition-colors",
-    kind === "agent"
-      ? "border-primary/30 bg-primary/12 text-foreground"
-      : kind === "user"
-        ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-        : kind === "all"
-          ? "border-amber-500/35 bg-amber-500/14 text-amber-700 dark:text-amber-300"
-          : "border-border bg-muted/80 text-foreground/90",
-    onClick && "cursor-pointer hover:brightness-110",
+    "inline rounded no-underline transition-colors",
+    affectsMe
+      ? "bg-amber-500/20 px-1 py-px font-semibold text-amber-800 hover:bg-amber-500/30 dark:bg-amber-400/20 dark:text-amber-300"
+      : "px-0.5 font-medium text-sky-600 hover:bg-sky-500/10 dark:text-sky-400",
+    onClick && "cursor-pointer hover:underline",
   );
-
-  const icon =
-    kind === "agent" ? (
-      <Bot aria-hidden="true" className="size-3 shrink-0 opacity-80" />
-    ) : kind === "user" ? (
-      <User aria-hidden="true" className="size-3 shrink-0 opacity-80" />
-    ) : kind === "all" ? (
-      <Users aria-hidden="true" className="size-3 shrink-0 opacity-80" />
-    ) : null;
 
   const content = (
     <>
-      {icon}
-      <span>@{kind === "all" ? "all" : label}</span>
+      @{kind === "all" ? "all" : label}
       {target?.source && (
-        <span className="text-muted-foreground text-[0.88em] font-normal">· {target.source}</span>
+        <span className="text-muted-foreground font-normal">·{target.source}</span>
       )}
     </>
   );
@@ -388,6 +377,7 @@ function MentionPill({
         data-adi-token={`@${resolvedHandle}`}
         data-mention-handle={resolvedHandle}
         data-mention-kind={kind ?? "unknown"}
+        data-mention-highlight={affectsMe ? "true" : undefined}
         title={tooltip}
         className={pillClass}
         onClick={() => onClick(resolvedHandle)}
@@ -403,6 +393,7 @@ function MentionPill({
       data-adi-token={`@${resolvedHandle}`}
       data-mention-handle={resolvedHandle}
       data-mention-kind={kind ?? "unknown"}
+      data-mention-highlight={affectsMe ? "true" : undefined}
       title={tooltip}
       className={pillClass}
     >

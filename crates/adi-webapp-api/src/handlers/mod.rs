@@ -65,6 +65,8 @@ mod usage;
 mod usage_events;
 /// Per-user client-specific configuration (`GET|PUT|POST /api/user/me/config`).
 mod user_config;
+/// Server-side user personalisation profiles and custom avatars (`/api/user/profile*`, `/api/user/avatar*`).
+mod user_profiles;
 mod voice;
 mod workflows;
 mod workspaces;
@@ -102,6 +104,7 @@ pub use triggers::*;
 pub use update::*;
 pub use usage::*;
 pub use user_config::*;
+pub use user_profiles::*;
 pub use voice::*;
 pub use workflows::*;
 pub use workspaces::*;

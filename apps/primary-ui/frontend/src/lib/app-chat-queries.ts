@@ -60,6 +60,8 @@ export const chatQueryKeys = {
   all: chatRoot,
   fleet: [...chatRoot, "fleet"] as const,
   userConfig: [...chatRoot, "user-config"] as const,
+  userProfile: (source?: string) => [...chatRoot, "user-profile", sourceKey(source)] as const,
+  userProfiles: (source?: string) => [...chatRoot, "user-profiles", sourceKey(source)] as const,
   customChats: (source?: string) => [...chatRoot, "custom-chats", sourceKey(source)] as const,
   customChat: (id: string, source?: string) =>
     [...chatRoot, "custom-chat", sourceKey(source), id] as const,

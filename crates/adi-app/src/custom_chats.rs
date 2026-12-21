@@ -822,11 +822,13 @@ pub(crate) async fn message(
     let mut sync = sync_room(app, &mut room).await;
     let pre_human_snapshot = room.clone();
 
-    handlers::append_custom_chat_human_message(
+    handlers::append_custom_chat_human_message_for_config(
+        app.agents.config(),
         &mut room,
         sender,
         req.sender_label.as_deref(),
         text,
+        req.reply_to_id.as_deref(),
     );
     reset_relay_state(&room);
 
@@ -996,6 +998,7 @@ mod tests {
                 text: "@all hello".to_string(),
                 at: 1,
                 run_id: None,
+                reply_to: None,
             }],
             agent_links: Vec::new(),
             hidden: false,
@@ -1026,6 +1029,7 @@ mod tests {
             text: "next question".to_string(),
             at: 2,
             run_id: None,
+            reply_to: None,
         });
         assert_eq!(current_relay_rounds(&room), 0);
         remove_room_runtime_state(&room.id);
@@ -1106,6 +1110,7 @@ mod tests {
                 id: view.room.id.clone(),
                 text: "hello".to_string(),
                 sender_label: None,
+                reply_to_id: None,
             })
             .expect("json")
             .as_slice(),

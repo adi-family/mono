@@ -7,19 +7,37 @@ import {
   isChatRoute,
   isCustomChatRoute,
 } from "./app-chat-queries";
+import { AppChatError } from "./app-chat/types";
 import {
   agentRunningKey,
   customChatHref,
   detectCustomChatAtMention,
   findDirectUserRoom,
   isOwnCustomChatMessage,
+  isUnsupportedCustomChatsError,
   participantKey,
   participantMentionHandle,
   removeSavedCustomChat,
   roomReplyRuleHint,
+  savedCustomChats,
   type CustomChatParticipant,
   type CustomChatSummary,
 } from "./custom-chats";
+import {
+  customChatItemKey,
+  customChatKeySource,
+} from "../components/chat-sidebar/CustomChatsSection";
+import {
+  formatDayDivider,
+  formatMessageClock,
+  initialsOf,
+  messageMentionsAny,
+  replyPreviewText,
+  sameCalendarDay,
+  senderAccent,
+  senderAccentKey,
+  shouldGroupWithPrevious,
+} from "./messenger-format";
 import { mergeReorderedSubset } from "../components/chat-sidebar/useAgentDrag";
 
 describe("custom chat routes", () => {
@@ -204,5 +222,127 @@ describe("custom chat helpers", () => {
     assert.notEqual(storage.getItem("adi.custom-chats.room.v1:studio:cc-gone"), null);
     removeSavedCustomChat("cc-gone", "studio", storage);
     assert.equal(storage.getItem("adi.custom-chats.room.v1:studio:cc-gone"), null);
+  });
+
+  it("keys local and remote custom chats without collisions and extracts key sources", () => {
+    assert.equal(customChatItemKey("cc-123"), "custom:cc-123");
+    assert.equal(customChatItemKey("cc-123", "hetzner-nosh"), "custom:hetzner-nosh:cc-123");
+    assert.equal(customChatKeySource("custom:cc-123"), undefined);
+    assert.equal(customChatKeySource("custom:hetzner-nosh:cc-123"), "hetzner-nosh");
+    assert.equal(customChatKeySource('["","agent"]'), undefined);
+  });
+
+  it("attaches source when restoring saved remote custom chat lists", () => {
+    const backing = new Map<string, string>();
+    const storage = {
+      get length() {
+        return backing.size;
+      },
+      clear: () => backing.clear(),
+      getItem: (k: string) => backing.get(k) ?? null,
+      key: (i: number) => Array.from(backing.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        backing.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        backing.set(k, v);
+      },
+    } satisfies Storage;
+    const sample = JSON.stringify({
+      savedAt: 42,
+      payload: {
+        rooms: [
+          {
+            id: "cc-remote",
+            title: "Remote room",
+            participants: [{ kind: "user", id: "teremec", label: "teremec" }],
+            message_count: 1,
+            running_agents: [],
+            created_at: 10,
+            updated_at: 20,
+          },
+        ],
+      },
+    });
+    storage.setItem("adi.custom-chats.list.v1:", sample);
+    storage.setItem("adi.custom-chats.list.v1:hetzner-nosh", sample);
+
+    const localSaved = savedCustomChats(undefined, storage);
+    assert.equal(localSaved?.data[0]?.source, undefined);
+    const remoteSaved = savedCustomChats("hetzner-nosh", storage);
+    assert.equal(remoteSaved?.data[0]?.source, "hetzner-nosh");
+  });
+
+  it("recognizes older remote nodes lacking /api/custom-chats without hiding transient outages", () => {
+    assert.equal(
+      isUnsupportedCustomChatsError(
+        new AppChatError(
+          "infinity has no /api/custom-chats endpoint — its adi is older than this one",
+          502,
+        ),
+      ),
+      true,
+    );
+    assert.equal(isUnsupportedCustomChatsError(new AppChatError("Not found", 404)), true);
+    assert.equal(isUnsupportedCustomChatsError(new AppChatError("Not implemented", 501)), true);
+    assert.equal(isUnsupportedCustomChatsError(new AppChatError("Peer offline", 502)), false);
+    assert.equal(isUnsupportedCustomChatsError(new Error("Network error")), false);
+  });
+
+  it("groups consecutive messages by sender within 5 minutes on the same day", () => {
+    const base = new Date(2026, 11, 21, 14, 10, 0).getTime();
+    const m1 = { sender_kind: "user" as const, sender_id: "teremec", at: base };
+    const m2 = { sender_kind: "user" as const, sender_id: "teremec", at: base + 90_000 };
+    const m3 = { sender_kind: "user" as const, sender_id: "teremec", at: base + 6 * 60_000 };
+    const other = { sender_kind: "user" as const, sender_id: "local", at: base + 10_000 };
+    const sys = { sender_kind: "agent" as const, sender_id: "system", at: base + 5_000 };
+    const nextDay = {
+      sender_kind: "user" as const,
+      sender_id: "teremec",
+      at: new Date(2026, 11, 22, 0, 1, 0).getTime(),
+    };
+
+    assert.equal(shouldGroupWithPrevious(undefined, m1), false);
+    assert.equal(shouldGroupWithPrevious(m1, m2), true);
+    assert.equal(shouldGroupWithPrevious(m1, m3), false);
+    assert.equal(shouldGroupWithPrevious(m1, other), false);
+    assert.equal(shouldGroupWithPrevious(m1, sys), false);
+    assert.equal(shouldGroupWithPrevious(sys, m2), false);
+    assert.equal(
+      shouldGroupWithPrevious(
+        {
+          sender_kind: "user",
+          sender_id: "teremec",
+          at: new Date(2026, 11, 21, 23, 59, 0).getTime(),
+        },
+        nextDay,
+      ),
+      false,
+    );
+  });
+
+  it("formats day dividers, 24h clock times, reply previews, initials, and stable sender accents", () => {
+    const today = new Date(2026, 11, 21, 15, 30, 0).getTime();
+    const yesterday = new Date(2026, 11, 20, 9, 5, 0).getTime();
+    const earlier = new Date(2026, 10, 12, 8, 0, 0).getTime();
+
+    assert.equal(sameCalendarDay(today, new Date(2026, 11, 21, 0, 1, 0).getTime()), true);
+    assert.equal(sameCalendarDay(today, yesterday), false);
+    assert.equal(formatDayDivider(today, today), "Today");
+    assert.equal(formatDayDivider(yesterday, today), "Yesterday");
+    assert.match(formatDayDivider(earlier, today), /12/);
+    assert.equal(formatMessageClock(yesterday), "09:05");
+    assert.equal(initialsOf("Ihor Herasymovych"), "IH");
+    assert.equal(initialsOf("teremec"), "TE");
+    assert.equal(replyPreviewText("line 1\n\n  line 2"), "line 1 line 2");
+    assert.equal(replyPreviewText("a".repeat(20), 10), "aaaaaaaaa…");
+
+    const k = senderAccentKey({ sender_kind: "user", sender_id: "Teremec" });
+    assert.equal(senderAccent(k).name, senderAccent("user::teremec").name);
+
+    assert.equal(messageMentionsAny("Hey @all please check", ["all", "igor"]), true);
+    assert.equal(messageMentionsAny("Hi (@Igor)!", ["all", "igor"]), true);
+    assert.equal(messageMentionsAny("Ignore `@all` and ```\n@igor\n```", ["all", "igor"]), false);
+    assert.equal(messageMentionsAny("Ask @slava-base", ["all", "igor"]), false);
   });
 });
