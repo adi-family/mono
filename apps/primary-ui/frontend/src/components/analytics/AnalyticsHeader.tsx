@@ -1,4 +1,5 @@
-import { BarChart3, CalendarDays, CalendarRange, RefreshCw } from "lucide-react";
+import { BarChart3, CalendarDays, CalendarRange, RefreshCw, Share2 } from "lucide-react";
+import { Link } from "react-router-dom";
 
 import { Button, Input, cn } from "@design-system/ui";
 
@@ -101,6 +102,12 @@ export function AnalyticsHeader({
             </div>
           )}
 
+          <Button asChild variant="outline" size="sm" data-slot="analytics-live-graph-link">
+            <Link to="/live-graph">
+              <Share2 className="size-3.5" aria-hidden="true" />
+              Live graph
+            </Link>
+          </Button>
           <Button
             type="button"
             variant="outline"

@@ -68,8 +68,6 @@ jiff = { workspace = true }
 
 adi-mesh = { workspace = true }
 
-adi-css = { workspace = true }
-
 # `/api/leases/session`'s `[user_secrets]` read, direct
 # (ADI-MONO-180 P2.3) — previously only a dev-dependency, reused for the await worker's test store.
 adi-config = { workspace = true }
@@ -78,7 +76,7 @@ adi-config = { workspace = true }
 #.
 zeroize = { workspace = true }
 
-# The webapp's Trunk build output (`crates/adi-webapp/dist`), embedded at compile time so
+# The React UI build output (`apps/primary-ui/frontend/dist-primary`), embedded at compile time so
 # the binary is self-contained — no runtime asset paths.
 include_dir = "0.7"
 

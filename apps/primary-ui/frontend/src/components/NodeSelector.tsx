@@ -1,12 +1,12 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Check, LockKeyhole, Network } from "lucide-react";
+import { Link } from "react-router-dom";
 
 import { Button, cn } from "@design-system/ui";
 
 import { useAnalyticsSource } from "../lib/analytics-source";
 import { useChatFleet } from "../lib/app-chat-selection";
-import { appHref } from "../lib/app-api";
 import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources";
 import { useEventsSource } from "../lib/events-source";
 import { useFilesSource } from "../lib/files-source";
@@ -72,6 +72,13 @@ function useSelection(pathname: string): NodeSelection {
       prefix: "/analytics",
       heading: "Analytics on",
       label: "Analytics machine",
+      source: analyticsSource,
+      choose: setAnalyticsSource,
+    },
+    {
+      prefix: "/live-graph",
+      heading: "Live graph on",
+      label: "Live graph machine",
       source: analyticsSource,
       choose: setAnalyticsSource,
     },
@@ -296,9 +303,14 @@ function NodeSelectorMenu({
         </p>
       )}
       <div role="separator" className="bg-border my-1 h-px" />
-      <a role="menuitem" href={appHref("/extended/settings/fleet")} className={menuItemClass}>
-        Manage sources in Fleet
-      </a>
+      <Link
+        role="menuitem"
+        to="/settings/users"
+        onClick={() => onClose(false)}
+        className={menuItemClass}
+      >
+        Manage sources in Users &amp; Fleet
+      </Link>
     </div>,
     document.body,
   );

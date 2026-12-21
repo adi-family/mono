@@ -63,6 +63,69 @@ export type FleetInvites = {
   invites: FleetPendingInvite[];
 };
 
+export type FleetJoinRef = {
+  token: string;
+  grant_back: boolean;
+};
+
+export type FleetJoined = {
+  petname: string;
+  viewer: string;
+  viewer_key: string;
+  username: string;
+  password: string;
+  grants: string[];
+  fleet: FleetState;
+};
+
+export type Reach = "reachable" | "refused" | "unreachable" | "mesh_off";
+
+export type NodeReach = {
+  node: string;
+  reach: Reach;
+};
+
+export type FleetReach = {
+  nodes: NodeReach[];
+};
+
+export type NodeDashboard = {
+  id: string;
+  name: string;
+  description?: string | null;
+  service?: string | null;
+  running: boolean;
+  allowed: boolean;
+  url?: string | null;
+  icon?: string | null;
+  icon_url?: string | null;
+  host?: string | null;
+  project?: string | null;
+};
+
+export type NodeDashboards = {
+  node: string;
+  locked: boolean;
+  error?: string | null;
+  me?: string | null;
+  dashboards: NodeDashboard[];
+};
+
+export type FleetDashboards = {
+  nodes: NodeDashboards[];
+};
+
+export type UnlockNode = {
+  node: string;
+  username?: string | null;
+  password: string;
+};
+
+export type NodeServiceRef = {
+  node: string;
+  service: string;
+};
+
 export type InviteDraft = {
   petname: string;
   username: string;
@@ -79,6 +142,9 @@ export const emptyInviteDraft: InviteDraft = {
 
 export const usersKey = (source?: string) => ["settings-users", source ?? ""] as const;
 export const userInvitesKey = (source?: string) => ["settings-user-invites", source ?? ""] as const;
+export const fleetReachKey = (source?: string) => ["settings-fleet-reach", source ?? ""] as const;
+export const fleetDashboardsKey = (source?: string) =>
+  ["settings-fleet-dashboards", source ?? ""] as const;
 
 export const loadUsers =
   (source?: string) =>
@@ -89,6 +155,52 @@ export const loadUserInvites =
   (source?: string) =>
   ({ signal }: { signal: AbortSignal }) =>
     settingsRequest<FleetInvites>(source, "/fleet/invites", undefined, signal);
+
+export const loadFleetReach =
+  (source?: string) =>
+  ({ signal }: { signal?: AbortSignal } = {}) =>
+    settingsRequest<FleetReach>(source, "/fleet/reach", undefined, signal);
+
+export const loadFleetDashboards =
+  (source?: string) =>
+  ({ signal }: { signal?: AbortSignal } = {}) =>
+    settingsRequest<FleetDashboards>(source, "/fleet/dashboards", undefined, signal);
+
+export type ReachDisplay = {
+  variant: "success" | "warning" | "destructive" | "muted";
+  label: string;
+};
+
+export function reachDisplay(reach?: Reach | null): ReachDisplay {
+  switch (reach) {
+    case "reachable":
+      return { variant: "success", label: "Reachable" };
+    case "refused":
+      return { variant: "warning", label: "Refuses this machine" };
+    case "unreachable":
+      return { variant: "destructive", label: "Unreachable" };
+    case "mesh_off":
+      return { variant: "destructive", label: "Mesh is off" };
+    default:
+      return { variant: "muted", label: "Not checked" };
+  }
+}
+
+export function nodeAppHost(petname: string): string {
+  return `app.${petname}.n.adi`;
+}
+
+export function nodeAppUrl(petname: string, protocol: "http:" | "https:" = "http:"): string {
+  return `${protocol}//${nodeAppHost(petname)}/`;
+}
+
+export function indexReachByNode(reach?: FleetReach | null): Record<string, Reach> {
+  const map: Record<string, Reach> = {};
+  for (const entry of reach?.nodes ?? []) {
+    map[entry.node] = entry.reach;
+  }
+  return map;
+}
 
 /** One lowercase DNS label — matches `adi_mesh::fleet` petname validation. */
 const PETNAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;

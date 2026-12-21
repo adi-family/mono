@@ -266,7 +266,7 @@ try {
       await click('button[aria-label="Conversation sources"]');
       const fleet = '[data-slot="node-selector-menu"] a[role="menuitem"]';
       await until(() => evaluate(`!!${q(fleet)}`), "Fleet link is exposed in the sources menu");
-      assert.equal(await evaluate(`${q(fleet)}.href`), `${origin}/extended/settings/fleet`);
+      assert.equal(await evaluate(`${q(fleet)}.href`), `${origin}/settings/users`);
       assert.match(await evaluate(`${q(fleet)}.textContent`), /Fleet/);
       await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
       await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
@@ -284,7 +284,7 @@ try {
       assert.equal(await evaluate("document.title"), "Triggers — Settings — ADI");
       assert.equal(await evaluate(`${q('[data-slot="app-topbar"] h1')}.textContent`), "Settings");
       assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-row"]'),row=>row.dataset.trigger)`), live, "every trigger this machine defines is listed, in the machine's order");
-      assert.equal(await evaluate(`${q('[data-slot="settings-old-ui"]')}.href`), `${origin}/extended/settings`, "the old settings are one click away, on this panel");
+      assert.equal(await evaluate(`${q('[data-slot="settings-setup-wizard"]')}.href`), `${origin}/setup`, "the setup wizard is one click away from Settings");
       assert.match(await evaluate(`${q('button[aria-label="Settings machine"]')}?.textContent ?? ''`), /This machine/);
       assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Settings"] [role="alert"]').length`), 0, "no request errors");
       await tokenColor('[data-slot="trigger-new"]');
@@ -429,12 +429,11 @@ try {
       assert.deepEqual(requests.filter((request) => request.stage === stage && request.method === "POST" && !request.path.endsWith("/diagnostics/query")), [], "listing secrets and opening the form sent nothing and asked for no value");
     });
 
-    await check("native Settings still loads the original control panel", async () => {
-      await navigate("/extended/settings", '.adi-workbench .adi-main h1.adi-bar__title');
-      assert.equal(await evaluate(`${q('.adi-workbench .adi-main h1.adi-bar__title')}.textContent.trim()`), "Settings");
-      assert.equal(await evaluate(`Array.from(document.querySelectorAll('.adi-workbench button.adi-linkrow .adi-linkrow__title'), el=>el.textContent.trim()).includes('Fleet')`), true);
-      assert.equal(await evaluate(`!!${q('[data-slot="global-navigation"]')}`), false, "native Settings uses its original shell");
-      await screenshot("native-settings");
+    await check("legacy /extended/settings bookmark redirects into React Settings", async () => {
+      await navigate("/extended/settings", '[data-slot="settings-triggers"]');
+      assert.equal(await evaluate("location.pathname"), "/settings/triggers");
+      assert.equal(await evaluate(`!!${q('[data-slot="global-navigation"]')}`), true, "legacy bookmark stays inside the React shell");
+      await screenshot("legacy-settings-redirect");
     });
 
   }

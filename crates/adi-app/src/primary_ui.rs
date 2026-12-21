@@ -1,8 +1,8 @@
-//! A primary React build alongside the original control panel, without replacing its assets.
+//! Disk override and path validation for the React control panel UI (`ADI_PRIMARY_UI_DIST`).
 //!
-//! Only the primary UI's explicit document routes receive its SPA shell. Other requests may
-//! read an existing build asset, but never fall back to that shell: the caller retains the
-//! original panel's routing and its separate `ADI_WEBAPP_DIST` override.
+//! Serves static assets from the distribution root when present, rejects traversal/hidden/API
+//! paths, returns `None` for missing static assets under `/assets/`, and falls back to
+//! `index.html` for client-side SPA routes.
 
 use std::fs;
 use std::io;
@@ -38,10 +38,21 @@ impl PrimaryUi {
 
     /// All filesystem work is synchronous; the server calls this on its blocking pool.
     pub(crate) fn read(&self, path: &str) -> Option<Asset> {
-        let relative = relative_path(path)?;
+        let rel = safe_relative_asset(path)?;
+        if !rel.is_empty()
+            && let Some(bytes) = self.read_relative(rel)
+        {
+            return Some(Asset {
+                relative: rel.to_string(),
+                bytes,
+            });
+        }
+        if rel.starts_with("assets/") {
+            return None;
+        }
         Some(Asset {
-            relative: relative.to_string(),
-            bytes: self.read_relative(relative)?,
+            relative: "index.html".to_string(),
+            bytes: self.read_relative("index.html")?,
         })
     }
 
@@ -55,124 +66,43 @@ impl PrimaryUi {
     }
 }
 
-pub(crate) fn relative_path(path: &str) -> Option<&str> {
-    // React Router accepts a trailing slash on document routes. Strip only one so repeated
-    // trailing separators cannot turn an otherwise invalid path into a fixed document match.
-    let document = path.strip_suffix('/').unwrap_or(path);
-    let marketplace_package = document.strip_prefix("/marketplace/").is_some_and(|rest| {
-        let parts: Vec<_> = rest.split('/').collect();
-        parts.len() == 2
-            && parts.iter().all(|part| {
-                !part.is_empty()
-                    && !part.starts_with('.')
-                    && part.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
-                    })
-            })
-    });
-    // Settings is a section tree: `/settings`, a section, and at most two levels below it (one
-    // item of a section, one view of that item). Accepting the shape rather than a list of
-    // sections lets the React app add a section without a native release.
-    let settings = document == "/settings"
-        || document.strip_prefix("/settings/").is_some_and(|rest| {
-            let parts: Vec<_> = rest.split('/').collect();
-            parts.len() <= 3
-                && parts.iter().all(|part| {
-                    !part.is_empty()
-                        && !part.starts_with('.')
-                        && part.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
-                        })
-                })
-        });
-    let chats = document == "/chats"
-        || document == "/chats/custom"
-        || document.strip_prefix("/chats/custom/").is_some_and(|rest| {
-            !rest.is_empty()
-                && !rest.contains('/')
-                && !rest.starts_with('.')
-                && rest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        })
-        || document.strip_prefix("/chats/").is_some_and(|rest| {
-            !rest.is_empty()
-                && !rest.contains('/')
-                && !rest.starts_with('.')
-                && !rest.contains(['\\', '\0'])
-        });
-    let tasks = document == "/tasks"
-        || document.strip_prefix("/tasks/").is_some_and(|rest| {
-            !rest.is_empty()
-                && !rest.contains('/')
-                && !rest.starts_with('.')
-                && rest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        });
-    let apps = document == "/apps"
-        || document.strip_prefix("/apps/").is_some_and(|rest| {
-            !rest.is_empty()
-                && !rest.contains('/')
-                && !rest.starts_with('.')
-                && rest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        });
-    let knowledge = document == "/knowledge";
-    let analytics = document == "/analytics";
-    let events = document == "/events";
-    let files = document == "/files" || path.starts_with("/files/");
-    if path == "/"
-        || matches!(
-            document,
-            "/index.html"
-                | "/interface"
-                | "/mcp-connect"
-                | "/marketplace"
-                | "/marketplace/install"
-                | "/library"
-                | "/library/agents/layout-reviewer"
-                | "/chat"
-                | "/embed/messanger"
-                | "/embed/messanger/full"
-                | "/embed/messenger"
-                | "/embed/messenger/full"
-                | "/embed/chat"
-        )
-        || marketplace_package
-        || settings
-        || chats
-        || tasks
-        || apps
-        || knowledge
-        || analytics
-        || events
-        || files
-        || path.starts_with("/chat/")
-    {
-        return Some("index.html");
+/// Validates a request path and returns its relative asset path (empty for `/`), or `None` for
+/// `/api/*`, traversal, hidden segments, null bytes, backslashes, or double slashes.
+pub(crate) fn safe_relative_asset(path: &str) -> Option<&str> {
+    if path == "/" {
+        return Some("");
     }
-
     let relative = path.strip_prefix('/')?;
-    // These documents always belong to the original panel, even if a build contains a
-    // colliding file. /api is also excluded here as a defence independent of HTTP routing.
-    if matches!(
-        relative.split('/').next(),
-        Some("api" | "extended" | "marketplace" | "embed")
-    ) {
+    if relative.starts_with("api/") || relative == "api" {
         return None;
     }
-    // The URL is not percent-decoded. Reject dot components, hidden files, empty segments,
-    // and Windows separators before joining, so the same rule holds on every platform.
-    if relative.contains(['\\', '\0'])
-        || relative
+    if relative.contains(['\\', '\0']) {
+        return None;
+    }
+    let trimmed = relative.strip_suffix('/').unwrap_or(relative);
+    if trimmed.is_empty()
+        || trimmed
             .split('/')
             .any(|segment| segment.is_empty() || segment.starts_with('.'))
     {
         return None;
     }
-    Some(relative)
+    Some(trimmed)
+}
+
+/// Maps a request path to its embedded relative file path, or `"index.html"` for SPA document
+/// routes. Returns `None` for unsafe paths or `/api/*`.
+#[cfg(test)]
+pub(crate) fn relative_path(path: &str) -> Option<&str> {
+    let rel = safe_relative_asset(path)?;
+    if rel.is_empty() || rel == "index.html" {
+        return Some("index.html");
+    }
+    if rel.starts_with("assets/") || matches!(rel, "sw.js" | "manifest.webmanifest" | "favicon.ico")
+    {
+        return Some(rel);
+    }
+    Some("index.html")
 }
 
 #[cfg(test)]
@@ -215,62 +145,35 @@ mod tests {
     }
 
     #[test]
-    fn primary_documents_and_compatible_chat_bookmarks_receive_the_shell() {
+    fn spa_routes_receive_index_html() {
         let build = Build::new();
         let ui = build.ui();
         for path in [
             "/",
             "/index.html",
-            "/index.html/",
-            "/interface",
-            "/interface/",
             "/chats",
-            "/chats/",
             "/chats/1797479361420-0001",
-            "/chats/1797479361420-0001/",
-            "/chats/run%2Fone%3Fx%3Dy",
-            "/marketplace",
-            "/marketplace/",
-            "/marketplace/install",
-            "/marketplace/install/",
-            "/marketplace/adi/reviewer",
-            "/marketplace/vendor/app/",
-            "/library",
-            "/library/",
-            "/library/agents/layout-reviewer",
-            "/library/agents/layout-reviewer/",
-            "/chat",
-            "/chat/",
-            "/chat/designer/run-one",
-            "/chat/@studio/designer/run-two",
-            "/chats/custom",
-            "/chats/custom/cc-abc123",
-            "/chats/custom/cc-abc123/",
             "/settings",
-            "/settings/",
-            "/settings/triggers",
-            "/settings/triggers/",
-            "/settings/triggers/deploy-hook",
-            "/settings/triggers/deploy_hook.v2/log",
-            "/tasks",
-            "/tasks/",
-            "/tasks/T-214",
-            "/tasks/BUGBOUNTY-1195/",
+            "/settings/channels",
+            "/settings/hive",
+            "/settings/workflows",
+            "/settings/llm-traffic",
+            "/settings/projects",
+            "/settings/tools",
+            "/settings/database",
+            "/settings/mesh",
+            "/settings/ports",
+            "/settings/usage-events",
+            "/live-graph",
+            "/setup",
+            "/extended/settings",
             "/apps",
-            "/apps/",
-            "/apps/nosh",
-            "/apps/debt-ledger/",
+            "/tasks",
             "/knowledge",
-            "/knowledge/",
             "/analytics",
-            "/analytics/",
             "/events",
-            "/events/",
-            "/files",
-            "/files/",
             "/files/projects/demo/config.toml",
-            "/mcp-connect",
-            "/mcp-connect/",
+            "/marketplace/adi/reviewer",
         ] {
             let asset = ui.read(path).unwrap_or_else(|| panic!("missing {path}"));
             assert_eq!(asset.relative, "index.html", "{path}");
@@ -279,91 +182,44 @@ mod tests {
     }
 
     #[test]
-    fn primary_assets_are_served_only_when_the_file_exists() {
+    fn existing_assets_and_pwa_files_are_served_directly() {
         let build = Build::new();
         build.write("assets/primary-abc123.js", b"primary script");
+        build.write("sw.js", b"service worker");
+        build.write("manifest.webmanifest", b"{}");
         let ui = build.ui();
+
         let asset = ui.read("/assets/primary-abc123.js").unwrap();
         assert_eq!(asset.relative, "assets/primary-abc123.js");
         assert_eq!(asset.bytes, b"primary script");
-        for path in [
-            "/assets/legacy-icon.png",
-            "/legacy-123456789abc.js",
-            "/sw.js",
-            "/manifest.webmanifest",
-            "/unknown-page",
-            "/interface/unknown",
-            "/chatsy",
-            "/chats/a/b",
-            "/chats/custom/a/b",
-            "/chats/custom/.hidden",
-            "/chats/.hidden",
-            "/library/unknown",
-            "/chatty",
-            "/settingsx",
-            "/settings/triggers/a/b/c",
-            "/settings/with space",
-            "/settings/%2e%2e",
-            "/tasksy",
-            "/tasks/a/b",
-            "/tasks/with space",
-            "/appsy",
-            "/apps/a/b",
-            "/apps/with space",
-            "/knowledgey",
-            "/knowledge/a/b",
-            "/eventsy",
-            "/events/a",
-        ] {
-            assert!(ui.read(path).is_none(), "must preserve fallback for {path}");
-        }
+
+        let sw = ui.read("/sw.js").unwrap();
+        assert_eq!(sw.relative, "sw.js");
+        assert_eq!(sw.bytes, b"service worker");
+
+        let manifest = ui.read("/manifest.webmanifest").unwrap();
+        assert_eq!(manifest.relative, "manifest.webmanifest");
+
+        assert!(ui.read("/assets/missing-chunk.js").is_none());
     }
 
     #[test]
-    fn legacy_documents_and_api_paths_never_get_the_primary_shell_or_colliding_files() {
-        let build = Build::new();
-        for path in [
-            "extended/settings",
-            "extended/agents",
-            "embed/dashboard-agent",
-            "api/health",
-        ] {
-            build.write(path, b"must not be served");
-        }
-        let ui = build.ui();
-        for path in [
-            "/extended",
-            "/extended/settings",
-            "/extended/settings/fleet",
-            "/extended/agents",
-            "/marketplace/vendor/app/extra",
-            "/marketplace/../app",
-            "/embed/dashboard-agent",
-            "/api/health",
-        ] {
-            assert!(ui.read(path).is_none(), "must preserve fallback for {path}");
-        }
-    }
-
-    #[test]
-    fn unsafe_or_hidden_asset_paths_cannot_leave_the_distribution() {
+    fn api_and_unsafe_paths_are_rejected() {
         let build = Build::new();
         build.write("assets/primary.js", b"safe");
         build.write(".secret", b"hidden");
         let ui = build.ui();
         for path in [
+            "/api",
+            "/api/health",
             "/../index.html",
             "/assets/../index.html",
             "/assets/./primary.js",
             "//index.html",
             "/assets//primary.js",
-            "/interface//",
-            "/chats//",
-            "/library//",
             "/settings//",
             "/settings/../index.html",
             "/settings/.hidden",
-            "/settings/triggers//log",
             "/assets\\..\\index.html",
             "/.secret",
             "/assets/\0primary.js",
@@ -371,17 +227,6 @@ mod tests {
         ] {
             assert!(ui.read(path).is_none(), "must reject {path:?}");
         }
-    }
-
-    #[test]
-    fn invalid_or_removed_builds_fall_back_to_the_original_ui() {
-        let build = Build::new();
-        let ui = build.ui();
-        assert!(PrimaryUi::open(&build.0.join("missing")).is_err());
-        assert!(PrimaryUi::open(&build.0.join("index.html")).is_err());
-        fs::remove_file(build.0.join("index.html")).unwrap();
-        assert!(PrimaryUi::open(&build.0).is_err());
-        assert!(ui.read("/").is_none());
     }
 
     #[cfg(unix)]

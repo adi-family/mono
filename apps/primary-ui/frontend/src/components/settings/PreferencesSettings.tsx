@@ -23,6 +23,7 @@ import {
 import { Button, SettingsSection, Switch } from "@design-system/ui";
 
 import { chatQueryKeys } from "../../lib/app-chat-queries";
+import { useChatNotifications } from "../../lib/notifications";
 import { useTheme, type ThemePreference } from "../../lib/theme";
 import {
   categoryDisplayMode,
@@ -134,6 +135,7 @@ function categorySummary(counts: Record<EventDisplayMode, number>): string {
 export function PreferencesSettings() {
   const [prefs, setPrefs] = useChatPreferences();
   const { preference: themePreference, setPreference: setThemePreference } = useTheme();
+  const notifications = useChatNotifications();
   const queryClient = useQueryClient();
   const atDefaults = isDefaultChatPreferences(prefs) && themePreference === "system";
 
@@ -219,6 +221,27 @@ export function PreferencesSettings() {
                 );
               })}
             </div>
+          </div>
+        </div>
+
+        <div data-slot="preferences-notifications" className="rounded-xl border px-4 py-3.5">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-sm font-medium">Notify when an agent stops</div>
+              <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+                Play a short chime and show a desktop notification when the active conversation
+                finishes or pauses to ask a question.
+                {notifications.permission === "denied"
+                  ? " Browser desktop notifications are blocked in site settings; only the chime will play."
+                  : ""}
+              </p>
+            </div>
+            <Switch
+              data-slot="preferences-notify-switch"
+              aria-label="Notify when an agent stops"
+              checked={notifications.armed}
+              onCheckedChange={(checked) => notifications.setArmed(checked)}
+            />
           </div>
         </div>
 

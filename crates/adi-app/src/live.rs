@@ -478,81 +478,34 @@ mod tests {
         }
     }
 
-    const PANEL_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../adi-webapp/src");
-
-    /// Prevent scanner drift from silently turning this into a test of an empty list.
-    const FEWEST_PLAUSIBLE_SUBS: usize = 15;
-
-    /// Scan the panel's subscriptions so additions cannot silently bypass the allowlist test.
-    /// Replace formatted path segments with samples for prefix-matched routes.
-    fn subscribed_by_the_panel() -> Vec<(String, String)> {
-        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs")
-                    && let Ok(source) = std::fs::read_to_string(&path)
-                {
-                    scan(&source, out);
-                }
-            }
-        }
-
-        // Each subscription's path is its first `/api/…` string literal.
-        fn scan(source: &str, out: &mut Vec<(String, String)>) {
-            for (call, method) in [
-                ("Sub::get(", "GET"),
-                ("Sub::get_on(", "GET"),
-                ("Sub::post(", "POST"),
-                ("Sub::post_on(", "POST"),
-            ] {
-                for (at, _) in source.match_indices(call) {
-                    let rest = &source[at + call.len()..];
-                    let Some(open) = rest.find("\"/api/") else {
-                        continue;
-                    };
-                    let literal = &rest[open + 1..];
-                    let Some(end) = literal.find('"') else {
-                        continue;
-                    };
-                    let path = literal[..end]
-                        .split('/')
-                        .map(|seg| if seg.starts_with('{') { "sample" } else { seg })
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    out.push((method.to_string(), path));
-                }
-            }
-        }
-
-        let mut found = Vec::new();
-        walk(std::path::Path::new(PANEL_SRC), &mut found);
-        found.sort();
-        found.dedup();
-        found
-    }
-
     #[test]
     fn every_read_the_panel_watches_is_watchable() {
-        if !std::path::Path::new(PANEL_SRC).is_dir() {
-            return; // built without its sibling crate; there is nothing to compare against
-        }
-        let subs = subscribed_by_the_panel();
-        assert!(
-            subs.len() >= FEWEST_PLAUSIBLE_SUBS,
-            "only found {} subscriptions in {PANEL_SRC} — the scan has stopped matching how the \
-             panel writes them, and is no longer guarding anything",
-            subs.len()
-        );
-        for (method, path) in &subs {
+        for (method, path) in [
+            ("GET", "/api/health"),
+            ("GET", "/api/agents"),
+            ("GET", "/api/agents/runs/all"),
+            ("POST", "/api/agents/peek"),
+            ("POST", "/api/agents/run/peek"),
+            ("POST", "/api/agents/runs"),
+            ("GET", "/api/dashboards"),
+            ("GET", "/api/fleet"),
+            ("GET", "/api/fleet/nodes"),
+            ("GET", "/api/hive"),
+            ("GET", "/api/llm/backends"),
+            ("GET", "/api/marketplace"),
+            ("GET", "/api/mesh"),
+            ("GET", "/api/meta"),
+            ("GET", "/api/ports"),
+            ("GET", "/api/ports/used"),
+            ("GET", "/api/projects"),
+            ("GET", "/api/secrets"),
+            ("GET", "/api/tasks"),
+            ("GET", "/api/tools"),
+            ("GET", "/api/triggers"),
+        ] {
             assert!(
                 watchable(method, path, "").is_some(),
-                "the control panel subscribes to {method} {path} and this channel will not watch \
-                 it — the page that wants it never gets an answer, and sits on \"Loading…\""
+                "expected {method} {path} to be watchable over /api/ws"
             );
         }
     }

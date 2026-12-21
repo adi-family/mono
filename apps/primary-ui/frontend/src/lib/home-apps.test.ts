@@ -9,6 +9,8 @@ import {
   saveLocalApps,
   savedFleetMachines,
   savedLocalApps,
+  transferDashboardApp,
+  transferResultMessage,
 } from "./home-apps";
 
 test("local catalog excludes archived and invalid records while keeping live app details", () => {
@@ -577,4 +579,59 @@ test("icon_url accepts safe dashboard, node, https, and data image URLs and pers
     savedFleetMachines(storage)?.data[0]?.apps[0]?.iconUrl,
     "/api/app/node/studio/api/dashboards/crm/icon?v=deadbeef",
   );
+});
+
+test("transferDashboardApp posts exact TransferDashboard DTO and interprets transfer result", async () => {
+  const calls: Array<{ url: string; method: string; body: unknown }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return new Response(
+      JSON.stringify({
+        node: "studio",
+        dashboard: { id: "nosh", name: "Nosh", host: "nosh.adi" },
+        url: "http://nosh.studio.n.adi/",
+        granted: true,
+        dashboards: { dashboards: [] },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const done = await transferDashboardApp({
+      id: " nosh ",
+      node: " studio ",
+      mode: "move",
+      delete_local: true,
+      username: "  ",
+      password: "secret",
+    });
+    assert.equal(done.node, "studio");
+    assert.deepEqual(calls, [
+      {
+        url: "/api/app/dashboards/transfer",
+        method: "POST",
+        body: {
+          id: "nosh",
+          node: "studio",
+          mode: "move",
+          delete_local: true,
+          password: "secret",
+        },
+      },
+    ]);
+    assert.deepEqual(transferResultMessage(done), {
+      summary: "Transferred “Nosh” to studio.",
+      warning: null,
+    });
+    assert.match(transferResultMessage({ ...done, granted: false }).warning ?? "", /http:nosh/);
+    assert.match(transferResultMessage({ ...done, url: null }).warning ?? "", /no routable name/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

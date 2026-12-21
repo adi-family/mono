@@ -16,6 +16,7 @@ import { Button, SettingsSection, Switch } from "@design-system/ui";
 import { ChatMarkdown } from "../ChatMarkdown";
 import { appHref } from "../../lib/app-api";
 import { sourceName } from "../../lib/app-chat-sources";
+import { usePwaInstall } from "../../lib/pwa";
 import { settingsRequest } from "../../lib/settings-api";
 import { useSettingsSource } from "../../lib/settings-source";
 
@@ -101,6 +102,7 @@ function formatBytes(bytes: number): string {
 
 export function ControlPanelSettings() {
   const [source] = useSettingsSource();
+  const pwa = usePwaInstall();
   const queryClient = useQueryClient();
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -603,6 +605,24 @@ export function ControlPanelSettings() {
             </div>
           )}
         </div>
+
+        {pwa.canInstall && (
+          <div
+            data-slot="control-panel-pwa"
+            className="flex flex-wrap items-center justify-between gap-4 rounded-xl border px-4 py-3.5"
+          >
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-sm font-medium">Install ADI as an app</div>
+              <p className="text-muted-foreground text-xs">
+                Run the ADI control panel in its own desktop window with offline shell caching.
+              </p>
+            </div>
+            <Button type="button" variant="outline" size="sm" onClick={() => void pwa.install()}>
+              <ArrowDownToLine className="size-3.5" aria-hidden="true" />
+              Install app
+            </Button>
+          </div>
+        )}
 
         {/* Diagnostics */}
         <div

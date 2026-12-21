@@ -1,15 +1,10 @@
-//! Keep the embedded webapp directory in sync with the build.
+//! Keep the embedded React UI build directory in sync with `cargo build`.
 //!
-//! `src/main.rs` embeds `../adi-webapp/dist` with `include_dir!`, which needs the
-//! directory to exist at compile time. On a fresh checkout the webapp hasn't been built
-//! yet, so create it empty here — adi-app then serves a placeholder until `trunk build`
-//! populates it. We also emit `rerun-if-changed` per asset so the binary re-embeds when
-//! the built output changes.
-//!
-//! In a release build we also precompress the dist in place: a `.br` and a `.gz` sibling
-//! next to every compressible asset, so `include_dir!` picks them up as ordinary embedded
-//! files and `main.rs`'s asset server can serve whichever the request's `Accept-Encoding`
-//! prefers without ever compressing per request (see `pick_embedded`/`accepts_coding`).
+//! `src/main.rs` embeds `../../apps/primary-ui/frontend/dist-primary` with `include_dir!`, which
+//! needs the directory to exist at compile time. On a fresh debug checkout it may not have been
+//! built yet, so create it empty here — `adi-app` then serves a placeholder until
+//! `scripts/primary-ui.sh` populates it. Release builds assert `index.html` exists and
+//! precompress compressible assets into `.br` and `.gz` siblings.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -20,9 +15,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ADI_VERSION");
 
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
-    let dist = Path::new(&manifest).join("../adi-webapp/dist");
-    let _ = std::fs::create_dir_all(&dist);
-    emit_rerun(&dist);
     let primary = Path::new(&manifest).join("../../apps/primary-ui/frontend/dist-primary");
     std::fs::create_dir_all(&primary).expect("create primary UI build directory");
     emit_rerun(&primary);
@@ -31,14 +23,7 @@ fn main() {
             primary.join("index.html").is_file(),
             "build the primary UI before a release: scripts/primary-ui.sh"
         );
-    }
-
-    // Only for the release profile: this is a multi-second pass over a ~15 MB wasm file at
-    // brotli's top quality, and nobody wants to pay that on every debug-build iteration of a
-    // handler that has nothing to do with the webapp. A debug build still serves the dist —
-    // just as identity bytes, which `pick_embedded`'s fallback already handles.
-    if std::env::var("PROFILE").as_deref() == Ok("release") {
-        precompress(&dist);
+        precompress(&primary);
     }
 }
 
@@ -58,9 +43,6 @@ fn emit_rerun(dir: &Path) {
     }
 }
 
-/// File extensions worth a build-time `.br`/`.gz` sibling: text and wasm, where brotli/gzip
-/// earn their keep. Already-compressed binary formats (png, woff2, ico) are skipped — nothing
-/// left to gain, and it would only slow the build down.
 const COMPRESSIBLE_EXTENSIONS: &[&str] = &[
     "wasm",
     "js",
@@ -73,10 +55,6 @@ const COMPRESSIBLE_EXTENSIONS: &[&str] = &[
     "map",
 ];
 
-/// Walk `dir` and write a `.br` (brotli, quality 11) and a `.gz` (gzip, level 9) sibling next
-/// to every compressible file. `include_dir!` then embeds them as ordinary files, named by
-/// appending the suffix — `foo.wasm` gets `foo.wasm.br` and `foo.wasm.gz` beside it — so
-/// nothing downstream needs to know these are derived rather than part of the trunk build.
 fn precompress(dir: &Path) {
     for path in list_files(dir) {
         let is_compressible = path
@@ -94,9 +72,6 @@ fn precompress(dir: &Path) {
     }
 }
 
-/// Every regular file under `dir`, recursively. Unlike [`emit_rerun`] this doesn't need to
-/// run before the directory has any content, so it can be a plain `Vec` rather than a walk
-/// interleaved with side effects.
 fn list_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {

@@ -5,11 +5,17 @@ import {
   buildInviteRequest,
   emptyInviteDraft,
   filterUsers,
+  fleetDashboardsKey,
+  fleetReachKey,
   formatRelativeTime,
   formatRemaining,
+  indexReachByNode,
+  nodeAppHost,
+  nodeAppUrl,
   normalizeRole,
   parseGrantsInput,
   petnameError,
+  reachDisplay,
   shortKey,
   userInvitesKey,
   usersKey,
@@ -139,4 +145,35 @@ test("formatRemaining and formatRelativeTime format durations cleanly", () => {
   assert.equal(formatRelativeTime(1700, 2000), "5m ago");
   assert.equal(formatRelativeTime(2000 - 7200, 2000), "2h ago");
   assert.equal(formatRelativeTime(2000 - 86400 * 3, 2000), "3d ago");
+});
+
+test("fleet reach & dashboard helpers cover keys, labels, and node URLs", () => {
+  assert.deepEqual(fleetReachKey(), ["settings-fleet-reach", ""]);
+  assert.deepEqual(fleetReachKey("studio"), ["settings-fleet-reach", "studio"]);
+  assert.deepEqual(fleetDashboardsKey(), ["settings-fleet-dashboards", ""]);
+  assert.deepEqual(fleetDashboardsKey("studio"), ["settings-fleet-dashboards", "studio"]);
+
+  assert.deepEqual(reachDisplay("reachable"), { variant: "success", label: "Reachable" });
+  assert.deepEqual(reachDisplay("refused"), {
+    variant: "warning",
+    label: "Refuses this machine",
+  });
+  assert.deepEqual(reachDisplay("unreachable"), { variant: "destructive", label: "Unreachable" });
+  assert.deepEqual(reachDisplay("mesh_off"), { variant: "destructive", label: "Mesh is off" });
+  assert.deepEqual(reachDisplay(undefined), { variant: "muted", label: "Not checked" });
+
+  assert.equal(nodeAppHost("studio"), "app.studio.n.adi");
+  assert.equal(nodeAppUrl("studio"), "http://app.studio.n.adi/");
+  assert.equal(nodeAppUrl("studio", "https:"), "https://app.studio.n.adi/");
+
+  assert.deepEqual(
+    indexReachByNode({
+      nodes: [
+        { node: "studio", reach: "reachable" },
+        { node: "laptop", reach: "unreachable" },
+      ],
+    }),
+    { studio: "reachable", laptop: "unreachable" },
+  );
+  assert.deepEqual(indexReachByNode(null), {});
 });

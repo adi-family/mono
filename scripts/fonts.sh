@@ -13,7 +13,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DIR="$ROOT/crates/adi-ui/fonts"
+DIR="$ROOT/crates/adi-mesh-client/fonts"
 UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36"
 
 # family-as-css-name | Google Fonts query | file stem | weight range | subsets (space-separated)

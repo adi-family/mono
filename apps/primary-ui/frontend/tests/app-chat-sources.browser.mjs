@@ -460,8 +460,8 @@ try {
     assert.equal(settings.raw, "/settings");
     assert.equal(new URL(settings.href).origin, origin);
     await click('[aria-label="Conversation sources"]');
-    const fleet = await evaluate("(() => {const node=[...document.querySelectorAll('[role=menuitem]')].find(node=>node.textContent.trim()==='Manage sources in Fleet');return {raw:node.getAttribute('href'),href:node.href}})()");
-    assert.equal(fleet.raw, "/extended/settings/fleet");
+    const fleet = await evaluate("(() => {const node=[...document.querySelectorAll('[role=menuitem]')].find(node=>node.textContent.trim().includes('Fleet'));return {raw:node.getAttribute('href'),href:node.href}})()");
+    assert.equal(fleet.raw, "/settings/users");
     assert.equal(new URL(fleet.href).origin, origin);
     await key("Escape");
   });

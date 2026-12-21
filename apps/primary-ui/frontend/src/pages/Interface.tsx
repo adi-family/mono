@@ -6,6 +6,7 @@ import { CallStage } from "../components/call/CallStage";
 import { ChatBody } from "../components/chat/ChatBody";
 import { ChatComposerDock } from "../components/chat/ChatComposerDock";
 import { ChatHeader } from "../components/chat/ChatHeader";
+import { ConversationToolsDrawer } from "../components/chat/ConversationToolsDrawer";
 import { NoStarredAgentsGuide } from "../components/chat/NoStarredAgentsGuide";
 import { loadTools, toolsKey } from "../lib/agents";
 import type { AgentTurn } from "../lib/app-chat";
@@ -16,6 +17,7 @@ import { sameConversation } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { useChatThread } from "../lib/app-chat-thread";
 import { callRoomKeyForConversation } from "../lib/call-protocol";
+import { notifyAgentStopped } from "../lib/notifications";
 import { useChatPreferences } from "../lib/chat-preferences";
 import {
   loadMcpAppAgentCatalog,
@@ -176,6 +178,21 @@ export function Interface() {
     if (!openingRecent) document.title = `${title} — ADI`;
   }, [title, openingRecent]);
 
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const prevRunStateRef = useRef<{ key: string; running: boolean }>({ key: "", running: false });
+  useEffect(() => {
+    const key = active ? `${active.source ?? ""}:${active.agent}:${active.runId}` : "";
+    const prev = prevRunStateRef.current;
+    if (active && prev.key === key && prev.running && !running) {
+      notifyAgentStopped({
+        agent: active.agent,
+        questionHeadline: ask ? ask.headline : null,
+        waiting: Boolean(snapshot?.awaits?.length),
+      });
+    }
+    prevRunStateRef.current = { key, running };
+  }, [active, running, ask, snapshot?.awaits?.length]);
+
   function retry() {
     void refresh().catch(() => {});
   }
@@ -243,7 +260,17 @@ export function Interface() {
           void stopResponse();
         }}
         onRefresh={retry}
+        onOpenTools={active ? () => setToolsOpen(true) : undefined}
       />
+
+      {active && (
+        <ConversationToolsDrawer
+          open={toolsOpen}
+          onClose={() => setToolsOpen(false)}
+          conversation={active}
+          agent={activeAgent}
+        />
+      )}
 
       {active && (
         <CallStage

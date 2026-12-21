@@ -3,11 +3,17 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   Bot,
   Check,
+  Copy,
+  FileText,
+  FlaskConical,
   LoaderCircle,
+  Pencil,
   Plus,
   Search,
+  ShieldAlert,
   Star,
   Trash2,
   X,
@@ -34,7 +40,9 @@ import {
   type AgentsOwnerFilter,
   type AgentsState,
   type SaveAgent,
+  type SpawnRefusal,
 } from "../../lib/agents";
+import { agentPromptsKey, loadAgentPrompts } from "../../lib/agent-tools";
 import { sourceName } from "../../lib/app-chat-sources";
 import {
   isGroupBackend,
@@ -46,6 +54,7 @@ import { useSettingsSource } from "../../lib/settings-source";
 import { AgentAvatar } from "../AgentAvatar";
 import { chatQueryKeys } from "../../lib/app-chat-queries";
 import { AgentEditor } from "./AgentEditor";
+import { AgentSimulatorPanel } from "./AgentSimulatorPanel";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { LoadProblem } from "./shared";
 
@@ -174,6 +183,8 @@ function AgentRow({
   projects,
   actions,
   onAskDelete,
+  onSimulate,
+  onInspectPrompts,
 }: {
   agent: AgentDto;
   source?: string;
@@ -186,6 +197,8 @@ function AgentRow({
   >["data"];
   actions: AgentActions;
   onAskDelete: (agent: AgentDto) => void;
+  onSimulate: (agent: AgentDto) => void;
+  onInspectPrompts: (agent: AgentDto) => void;
 }) {
   const status = agentStatus(agent);
   const model = agentModelSummary(agent, llmBackends?.backends);
@@ -253,7 +266,27 @@ function AgentRow({
         )}
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-slot="agent-simulate"
+          onClick={() => onSimulate(agent)}
+        >
+          <FlaskConical className="size-3.5" aria-hidden="true" />
+          Simulate
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-slot="agent-prompts"
+          onClick={() => onInspectPrompts(agent)}
+        >
+          <FileText className="size-3.5" aria-hidden="true" />
+          Prompts
+        </Button>
         <Button asChild variant="outline" size="sm">
           <Link to={agentHref(agent.name)}>Configure</Link>
         </Button>
@@ -308,73 +341,266 @@ function MachineControls({
   const autoTitle = state.auto_title_enabled ?? true;
   const projectLimits = state.project_run_limits ?? [];
 
+  const [addingProjectLimit, setAddingProjectLimit] = useState(false);
+  const [newLimitProject, setNewLimitProject] = useState("");
+  const [newLimitValue, setNewLimitValue] = useState("2");
+  const [editingProject, setEditingProject] = useState<string | null>(null);
+  const [editingProjectValue, setEditingProjectValue] = useState("");
+
+  const availableProjectsForLimit = useMemo(() => {
+    const existing = new Set(projectLimits.map((r) => r.project));
+    return (projects ?? []).filter((p) => !existing.has(p.id));
+  }, [projects, projectLimits]);
+
+  const saveProjectLimit = async (projectId: string, rawValue: string) => {
+    const trimmedProject = projectId.trim();
+    if (!trimmedProject) return;
+    const parsed = Math.max(0, Math.floor(Number(rawValue) || 0));
+    const result = await actions.setRunLimit(parsed, trimmedProject);
+    if (result) {
+      setAddingProjectLimit(false);
+      setNewLimitProject("");
+      setEditingProject(null);
+      actions.announce(
+        parsed === 0
+          ? `Cleared run limit for project “${projectLabel(trimmedProject, projects)}”.`
+          : `Set run limit for project “${projectLabel(trimmedProject, projects)}” to ${parsed}.`,
+      );
+    }
+  };
+
   return (
     <Card data-slot="agents-machine-controls" className="divide-y gap-0 p-0">
       {/* Concurrent run limit */}
-      <div className="flex flex-wrap items-center justify-between gap-4 p-4">
-        <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium">Concurrent run limit</p>
-          <p className="text-muted-foreground mt-0.5 text-xs">
-            {maxRuns === 0
-              ? `${runningRuns} running · no limit`
-              : `${runningRuns} of ${maxRuns} running`}
-            . Applies to automatic launches; manual runs can override.
-          </p>
+      <div className="space-y-3 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium">Concurrent run limit</p>
+            <p className="text-muted-foreground mt-0.5 text-xs">
+              {maxRuns === 0
+                ? `${runningRuns} running · no limit`
+                : `${runningRuns} of ${maxRuns} running`}
+              . Applies to automatic launches; manual runs can override.
+            </p>
+          </div>
+          {editingLimit ? (
+            <div className="flex items-center gap-2">
+              <Input
+                type="number"
+                min={0}
+                className="w-24"
+                aria-label="Max concurrent runs"
+                value={limitInput}
+                onChange={(e) => setLimitInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void saveLimit();
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={actions.busy !== null}
+                disabledReason="Saving limit"
+                onClick={() => void saveLimit()}
+              >
+                Save
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setLimitInput(String(maxRuns));
+                  setEditingLimit(false);
+                }}
+              >
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <Button type="button" variant="outline" size="sm" onClick={() => setEditingLimit(true)}>
+              Change limit
+            </Button>
+          )}
+        </div>
+
+        {/* Per-project run limits */}
+        <div data-slot="project-run-limits" className="border-t pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-muted-foreground text-xs font-medium">Per-project run limits</p>
+            {!addingProjectLimit && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={actions.busy !== null}
+                disabledReason="Another action is in progress"
+                onClick={() => {
+                  setAddingProjectLimit(true);
+                  setNewLimitProject(availableProjectsForLimit[0]?.id ?? "");
+                  setNewLimitValue("2");
+                }}
+              >
+                <Plus className="size-3.5" aria-hidden="true" />
+                Add project limit
+              </Button>
+            )}
+          </div>
+
           {projectLimits.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {projectLimits.map((row) => (
-                <Badge key={row.project} variant="muted" className="font-mono text-[11px]">
-                  {projectLabel(row.project, projects)}:{" "}
-                  {row.max_concurrent_runs
-                    ? `${row.running_runs ?? 0}/${row.max_concurrent_runs}`
-                    : `${row.running_runs ?? 0} running`}
-                </Badge>
-              ))}
+            <ul className="mt-2 space-y-1.5">
+              {projectLimits.map((row) => {
+                const isEditing = editingProject === row.project;
+                return (
+                  <li
+                    key={row.project}
+                    className="bg-muted/30 flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium">{projectLabel(row.project, projects)}</span>
+                      <Badge variant="muted" className="font-mono text-[11px]">
+                        {row.max_concurrent_runs
+                          ? `${row.running_runs ?? 0}/${row.max_concurrent_runs}`
+                          : `${row.running_runs ?? 0} running`}
+                      </Badge>
+                    </div>
+                    {isEditing ? (
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          type="number"
+                          min={0}
+                          size="sm"
+                          className="w-20"
+                          aria-label={`Limit for ${row.project}`}
+                          value={editingProjectValue}
+                          onChange={(e) => setEditingProjectValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void saveProjectLimit(row.project, editingProjectValue);
+                            }
+                          }}
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={actions.busy !== null}
+                          disabledReason="Saving project limit"
+                          onClick={() => void saveProjectLimit(row.project, editingProjectValue)}
+                        >
+                          Save
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setEditingProject(null)}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={actions.busy !== null}
+                          disabledReason="Another action is in progress"
+                          onClick={() => {
+                            setEditingProject(row.project);
+                            setEditingProjectValue(String(row.max_concurrent_runs ?? 0));
+                          }}
+                        >
+                          <Pencil className="size-3" aria-hidden="true" />
+                          Edit
+                        </Button>
+                        {(row.max_concurrent_runs ?? 0) > 0 && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={actions.busy !== null}
+                            disabledReason="Another action is in progress"
+                            onClick={() => void saveProjectLimit(row.project, "0")}
+                          >
+                            Clear
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {addingProjectLimit && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {availableProjectsForLimit.length > 0 ? (
+                <div className="w-48">
+                  <Select
+                    aria-label="Project for run limit"
+                    size="sm"
+                    options={availableProjectsForLimit.map((p) => ({
+                      value: p.id,
+                      label: p.name,
+                    }))}
+                    value={newLimitProject}
+                    onValueChange={setNewLimitProject}
+                  />
+                </div>
+              ) : (
+                <Input
+                  size="sm"
+                  mono
+                  className="w-44"
+                  aria-label="Project ID for run limit"
+                  placeholder="project-id"
+                  value={newLimitProject}
+                  onChange={(e) => setNewLimitProject(e.target.value)}
+                />
+              )}
+              <Input
+                type="number"
+                min={0}
+                size="sm"
+                className="w-24"
+                aria-label="Max concurrent runs for project"
+                value={newLimitValue}
+                onChange={(e) => setNewLimitValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void saveProjectLimit(newLimitProject, newLimitValue);
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={actions.busy !== null || !newLimitProject.trim()}
+                disabledReason={
+                  actions.busy !== null ? "Saving project limit" : "Choose a project first"
+                }
+                onClick={() => void saveProjectLimit(newLimitProject, newLimitValue)}
+              >
+                Save
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setAddingProjectLimit(false)}
+              >
+                Cancel
+              </Button>
             </div>
           )}
         </div>
-        {editingLimit ? (
-          <div className="flex items-center gap-2">
-            <Input
-              type="number"
-              min={0}
-              className="w-24"
-              aria-label="Max concurrent runs"
-              value={limitInput}
-              onChange={(e) => setLimitInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void saveLimit();
-                }
-              }}
-            />
-            <Button
-              type="button"
-              size="sm"
-              disabled={actions.busy !== null}
-              disabledReason="Saving limit"
-              onClick={() => void saveLimit()}
-            >
-              Save
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                setLimitInput(String(maxRuns));
-                setEditingLimit(false);
-              }}
-            >
-              Cancel
-            </Button>
-          </div>
-        ) : (
-          <Button type="button" variant="outline" size="sm" onClick={() => setEditingLimit(true)}>
-            Change limit
-          </Button>
-        )}
       </div>
 
       {/* Auto-title */}
@@ -430,6 +656,247 @@ function MachineControls({
   );
 }
 
+function SpawnRefusalsCard({
+  refusals,
+  actions,
+}: {
+  refusals: SpawnRefusal[];
+  actions: AgentActions;
+}) {
+  if (refusals.length === 0) return null;
+
+  return (
+    <Card data-slot="agents-spawn-refusals" className="border-warning/40 gap-0 p-0 shadow-none">
+      <div className="border-b px-4 py-3">
+        <div className="flex items-center gap-2">
+          <ShieldAlert className="text-warning size-4 shrink-0" aria-hidden="true" />
+          <h3 className="text-sm font-medium">Would have been refused ({refusals.length})</h3>
+        </div>
+        <p className="text-muted-foreground mt-0.5 text-xs">
+          Agent-to-agent launches whose target does not match the caller’s{" "}
+          <code className="font-mono">can_spawn</code> rules. Allow each valid pair before switching
+          to Enforce.
+        </p>
+      </div>
+      <ul className="divide-y">
+        {refusals.map((refusal) => {
+          const count = refusal.count ?? 1;
+          const times = count === 1 ? "once" : `${count} times`;
+          const lastAt = refusal.last_at ? formatRelativeAge(refusal.last_at) : "";
+          return (
+            <li
+              key={`${refusal.caller}->${refusal.target}`}
+              className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono font-medium">{refusal.caller}</span>
+                <ArrowRight className="text-muted-foreground size-3.5" aria-hidden="true" />
+                <span className="font-mono font-medium">{refusal.target}</span>
+                <span className="text-muted-foreground">
+                  {times}
+                  {lastAt ? `, last ${lastAt}` : ""}
+                </span>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={actions.busy !== null}
+                disabledReason="Another action is in progress"
+                onClick={() => {
+                  void actions.setSpawnRule(refusal.caller, refusal.target, true).then((res) => {
+                    if (res) {
+                      actions.announce(
+                        `Allowed “${refusal.caller}” to launch “${refusal.target}”.`,
+                      );
+                    }
+                  });
+                }}
+              >
+                Allow
+              </Button>
+            </li>
+          );
+        })}
+      </ul>
+    </Card>
+  );
+}
+
+function AgentPromptsDialog({
+  agent,
+  source,
+  onClose,
+  onOpenSimulator,
+}: {
+  agent: AgentDto;
+  source?: string;
+  onClose: () => void;
+  onOpenSimulator: (agent: AgentDto) => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const dialog = ref.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog?.showModal();
+    return () => {
+      dialog?.close();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
+
+  const promptsQuery = useQuery({
+    queryKey: agentPromptsKey(source, agent.name),
+    queryFn: ({ signal }) => loadAgentPrompts(agent.name, { source, signal }),
+  });
+
+  const configuredSystemPrompt =
+    typeof agent.arguments?.system_prompt === "string" ? agent.arguments.system_prompt.trim() : "";
+
+  const copyText = (id: string, text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1500);
+    });
+  };
+
+  return (
+    <dialog
+      ref={ref}
+      data-slot="agent-prompts-dialog"
+      aria-label={`Prompts for ${agent.name}`}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      className="bg-popover text-popover-foreground fixed top-1/2 left-1/2 m-0 max-h-[85dvh] w-[calc(100vw-2rem)] max-w-2xl -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border p-5 shadow-xl backdrop:bg-black/50"
+    >
+      <div className="mb-4 flex items-center justify-between gap-2 border-b pb-3">
+        <div>
+          <h2 className="text-base font-semibold">
+            Prompts · <span className="font-mono">{agent.name}</span>
+          </h2>
+          <p className="text-muted-foreground text-xs">
+            Configured system prompt and recent prompts from{" "}
+            <code className="font-mono">/api/agents/prompts</code>.
+          </p>
+        </div>
+        <Button type="button" variant="ghost" size="icon" aria-label="Close" onClick={onClose}>
+          <X className="size-4" aria-hidden="true" />
+        </Button>
+      </div>
+
+      <div className="space-y-4">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wide">
+              Configured system prompt
+            </h3>
+            <div className="flex items-center gap-1.5">
+              {configuredSystemPrompt && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => copyText("sys", configuredSystemPrompt)}
+                >
+                  {copiedId === "sys" ? (
+                    <Check className="size-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="size-3.5" aria-hidden="true" />
+                  )}
+                  {copiedId === "sys" ? "Copied" : "Copy"}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  onClose();
+                  onOpenSimulator(agent);
+                }}
+              >
+                <FlaskConical className="size-3.5" aria-hidden="true" />
+                Inspect compiled prompt in Simulator
+              </Button>
+            </div>
+          </div>
+          {configuredSystemPrompt ? (
+            <pre className="bg-muted/30 max-h-48 overflow-auto rounded-lg border p-3 font-mono text-xs whitespace-pre-wrap">
+              {configuredSystemPrompt}
+            </pre>
+          ) : (
+            <p className="text-muted-foreground text-xs">
+              No custom system prompt configured on this agent definition.
+            </p>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide">Recent prompts</h3>
+          {promptsQuery.isPending ? (
+            <p className="text-muted-foreground flex items-center gap-2 text-xs">
+              <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" />
+              Loading prompts…
+            </p>
+          ) : promptsQuery.isError ? (
+            <p role="alert" className="text-destructive text-xs">
+              {promptsQuery.error instanceof Error
+                ? promptsQuery.error.message
+                : "Failed to load prompts."}
+            </p>
+          ) : (promptsQuery.data?.prompts ?? []).length === 0 ? (
+            <p className="text-muted-foreground text-xs">No prompts recorded for this agent yet.</p>
+          ) : (
+            <div className="space-y-2">
+              {(promptsQuery.data?.prompts ?? []).map((entry, idx) => {
+                const id = `p-${idx}`;
+                return (
+                  <Card key={`${entry.at}-${idx}`} className="gap-1.5 p-3 shadow-none">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-muted-foreground">
+                        {entry.at ? new Date(entry.at).toLocaleString() : ""}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {(entry.times ?? 1) > 1 && <Badge variant="outline">{entry.times}×</Badge>}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          aria-label="Copy prompt"
+                          onClick={() => copyText(id, entry.text)}
+                        >
+                          {copiedId === id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : (
+                            <Copy className="size-3.5" aria-hidden="true" />
+                          )}
+                        </Button>
+                      </div>
+                    </div>
+                    <pre className="bg-muted/30 max-h-36 overflow-auto rounded border p-2 font-mono text-xs break-words whitespace-pre-wrap">
+                      {entry.text}
+                    </pre>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-5 flex justify-end">
+        <Button type="button" variant="outline" size="sm" onClick={onClose}>
+          Close
+        </Button>
+      </div>
+    </dialog>
+  );
+}
+
 export function AgentsSettings() {
   const [source] = useSettingsSource();
   const machine = source ? sourceName(source) : "this machine";
@@ -443,6 +910,8 @@ export function AgentsSettings() {
   const [ownerFilter, setOwnerFilter] = useState<AgentsOwnerFilter>("mine");
   const [projectFilter, setProjectFilter] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<AgentDto | null>(null);
+  const [simulatingAgent, setSimulatingAgent] = useState<string | null>(null);
+  const [promptsAgent, setPromptsAgent] = useState<AgentDto | null>(null);
 
   const actions = useAgentActions(source);
 
@@ -596,6 +1065,18 @@ export function AgentsSettings() {
           </div>
         )}
 
+        {promptsAgent && (
+          <AgentPromptsDialog
+            agent={promptsAgent}
+            source={source}
+            onClose={() => setPromptsAgent(null)}
+            onOpenSimulator={(a) => {
+              setSimulatingAgent(a.name);
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          />
+        )}
+
         {confirmDelete && (
           <ConfirmDialog
             title={`Delete “${confirmDelete.name}”?`}
@@ -672,7 +1153,15 @@ export function AgentsSettings() {
       ) : state ? (
         <div className="space-y-6">
           {hasNoLlmBackends && <NoLlmBackendBanner machine={machine} />}
+          {simulatingAgent && (
+            <AgentSimulatorPanel
+              agentName={simulatingAgent}
+              source={source}
+              onClose={() => setSimulatingAgent(null)}
+            />
+          )}
           <MachineControls state={state} projects={projects} actions={actions} />
+          <SpawnRefusalsCard refusals={state.spawn_refusals ?? []} actions={actions} />
 
           {/* Filter toolbar */}
           <div className="flex flex-wrap items-center gap-2.5">
@@ -772,6 +1261,11 @@ export function AgentsSettings() {
                     projects={projects}
                     actions={actions}
                     onAskDelete={setConfirmDelete}
+                    onSimulate={(a) => {
+                      setSimulatingAgent(a.name);
+                      window.scrollTo({ top: 0, behavior: "smooth" });
+                    }}
+                    onInspectPrompts={setPromptsAgent}
                   />
                 ))}
               </ul>
@@ -779,6 +1273,18 @@ export function AgentsSettings() {
           )}
         </div>
       ) : null}
+
+      {promptsAgent && (
+        <AgentPromptsDialog
+          agent={promptsAgent}
+          source={source}
+          onClose={() => setPromptsAgent(null)}
+          onOpenSimulator={(a) => {
+            setSimulatingAgent(a.name);
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+        />
+      )}
 
       {confirmDelete && (
         <ConfirmDialog

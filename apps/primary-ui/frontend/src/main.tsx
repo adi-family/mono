@@ -5,9 +5,11 @@ import { BrowserRouter } from "react-router-dom";
 
 import App from "./App";
 import { installChunkErrorRecovery } from "./lib/lazy-retry";
+import { initPwa } from "./lib/pwa";
 import "./index.css";
 
 installChunkErrorRecovery();
+initPwa();
 
 const queryClient = new QueryClient({
   defaultOptions: {

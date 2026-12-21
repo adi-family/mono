@@ -600,18 +600,18 @@ try {
   await send("Fetch.enable", { patterns: [{ urlPattern: "*/api/*", requestStage: "Request" }] });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
 
-  await check("Settings opens on Triggers, in the app shell, with the way back to the old settings", async () => {
+  await check("Settings opens on Triggers, in the app shell, with all migrated sections", async () => {
     await navigate("/settings", row("deploy-hook"));
     await located("");
     assert.equal(await evaluate("document.title"), "Triggers — Settings — ADI");
     assert.equal(await text('[data-slot="app-topbar"] h1'), "Settings");
     const rail = '[data-slot="global-navigation"] a[aria-label="Settings"]';
-    assert.equal(await evaluate(`${q(rail)}.getAttribute('href')`), "/settings", "the rail opens the new settings");
+    assert.equal(await evaluate(`${q(rail)}.getAttribute('href')`), "/settings", "the rail opens settings");
     assert.equal(await evaluate(`${q(rail)}.getAttribute('aria-current')`), "page");
-    const old = await evaluate(`(() => {const a=${q('[data-slot="settings-old-ui"]')};return {tag:a.tagName,href:a.href,text:a.textContent.trim()};})()`);
-    assert.deepEqual([old.tag, old.text], ["A", "Old UI settings"]);
-    assert.equal(new URL(old.href).pathname, "/extended/settings", "the old settings stay one click away");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Agents", null, "/settings/agents"], ["Users", null, "/settings/users"], ["Secrets", null, "/settings/secrets"], ["LLM backends", null, "/settings/llm-backends"], ["Embedding backends", null, "/settings/embedding-backends"], ["Installed software", null, "/settings/software"], ["Preferences", null, "/settings/preferences"], ["Home desktop", null, "/settings/home"], ["Control panel", null, "/settings/control-panel"]]);
+    const setup = await evaluate(`(() => {const a=${q('[data-slot="settings-setup-wizard"]')};return {tag:a.tagName,href:a.href,text:a.textContent.trim()};})()`);
+    assert.deepEqual([setup.tag, setup.text], ["A", "Setup wizard"]);
+    assert.equal(new URL(setup.href).pathname, "/setup", "the setup wizard stays one click away");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current'),item.getAttribute('href')])`), [["Triggers", "page", "/settings/triggers"], ["Projects", null, "/settings/projects"], ["Agents", null, "/settings/agents"], ["Workflows", null, "/settings/workflows"], ["Tools", null, "/settings/tools"], ["Secrets", null, "/settings/secrets"], ["Database", null, "/settings/database"], ["LLM backends", null, "/settings/llm-backends"], ["Embedding backends", null, "/settings/embedding-backends"], ["Hive", null, "/settings/hive"], ["Ports manager", null, "/settings/ports"], ["Mesh", null, "/settings/mesh"], ["Users & Fleet", null, "/settings/users"], ["Installed software", null, "/settings/software"], ["ChatGPT & MCP", null, "/settings/mcp-access"], ["Preferences", null, "/settings/preferences"], ["Home desktop", null, "/settings/home"], ["Usage events", null, "/settings/usage-events"], ["Control panel", null, "/settings/control-panel"]]);
     assert.deepEqual(await rowNames(), ["deploy-hook", "rewards-watch", "task-events"]);
     assert.equal((await text('[data-slot="triggers-count"]')).trim(), "3 triggers · 1 running");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-status"]'),badge=>[badge.dataset.status,badge.textContent])`), [["listening", "Listening"], ["running", "Running"], ["disabled", "Disabled"]]);
@@ -949,7 +949,7 @@ try {
   await check("Secrets lists names, scopes and sign-ins, and never a value", async () => {
     await navigate("/settings/secrets", secretRow("OPENAI_API_KEY"));
     assert.equal(await evaluate("document.title"), "Secrets — Settings — ADI");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Agents", null], ["Secrets", "page"], ["LLM backends", null], ["Installed software", null], ["Preferences", null], ["Home desktop", null], ["Control panel", null]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Projects", null], ["Agents", null], ["Workflows", null], ["Tools", null], ["Secrets", "page"], ["Database", null], ["LLM backends", null], ["Embedding backends", null], ["Hive", null], ["Ports manager", null], ["Mesh", null], ["Users & Fleet", null], ["Installed software", null], ["ChatGPT & MCP", null], ["Preferences", null], ["Home desktop", null], ["Usage events", null], ["Control panel", null]]);
     // Global first, then project by project, each by name.
     assert.deepEqual(await secretRows(), ["global/API_KEY", "global/GMAIL_TOKEN", "global/OPENAI_API_KEY", "project-one/DEPLOY_KEY", "project-two/API_KEY"]);
     assert.equal((await text('[data-slot="secrets-count"]')).trim(), "5 secrets");
@@ -1207,9 +1207,9 @@ try {
     await navigate("/settings/secrets", secretRow("OPENAI_API_KEY"));
   });
 
-  await check("an unknown section says so and offers both ways on", async () => {
+  await check("an unknown section says so and links back to Triggers", async () => {
     await navigate("/settings/appearance", 'main[aria-label="Settings"] [role="alert"]');
-    assert.match(await text('main[aria-label="Settings"] [role="alert"]'), /“appearance” is not a section of the new settings/);
+    assert.match(await text('main[aria-label="Settings"] [role="alert"]'), /“appearance” is not a recognized settings section/);
     assert.equal(await evaluate("document.title"), "Settings — ADI");
     await click('main[aria-label="Settings"] [role="alert"] a[href="/settings/triggers"]');
     await until(() => evaluate(`!!${q(row("deploy-hook"))}`), "Triggers opens");
@@ -1679,7 +1679,7 @@ try {
     await navigate("/settings/triggers", row("deploy-hook"));
     const fits = () => evaluate("document.documentElement.scrollWidth<=document.documentElement.clientWidth");
     assert(await fits(), "the list does not overflow horizontally");
-    assert.equal(await evaluate(`!!${q('[data-slot="settings-old-ui"]')} && ${q('[data-slot="settings-old-ui"]')}.getBoundingClientRect().right<=innerWidth`), true, "the old settings button stays on screen");
+    assert.equal(await evaluate(`!!${q('[data-slot="settings-setup-wizard"]')} && ${q('[data-slot="settings-setup-wizard"]')}.getBoundingClientRect().right<=innerWidth`), true, "the setup wizard button stays on screen");
     assert.equal(await evaluate(`${q('[data-slot="global-navigation"] a[aria-label="Settings"]')}.getAttribute('aria-current')`), "page", "the Settings tab is the active tab");
     await screenshot("mobile-list");
     await navigate("/settings/triggers?trigger=deploy-hook", field("code"));

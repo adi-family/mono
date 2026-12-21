@@ -1,6 +1,7 @@
 //! Control-panel webapp and JSON API behind `app.adi`.
 //!
-//! The Trunk build in `adi-webapp/dist` is embedded at compile time. Set `ADI_WEBAPP_DIST`
+//! The React build in `apps/primary-ui/frontend/dist-primary` is embedded at compile time. Set
+//! `ADI_PRIMARY_UI_DIST` to serve a build from disk while developing.
 //! to serve a build from disk. API handlers and shared DTOs live in `adi_webapp_api`.
 
 mod awaits;
@@ -18,7 +19,6 @@ mod prober;
 mod projects;
 mod relay;
 mod scan;
-mod shared_assets;
 mod transfer;
 mod viewer;
 mod ws;
@@ -26,7 +26,7 @@ mod ws;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -74,9 +74,7 @@ struct App {
     events: Events,
     workflows: adi_workflows::Engine,
     mesh: MeshCtl,
-    /// Overrides the embedded webapp when [`DIST_ENV`] is set.
-    dist: Option<PathBuf>,
-    /// Optional primary React interface; the legacy panel remains available alongside it.
+    /// Optional disk override for the React UI (`ADI_PRIMARY_UI_DIST`).
     primary_ui: Option<primary_ui::PrimaryUi>,
     graphql: adi_webapp_api::graphql::AppSchema,
     start: Instant,
@@ -183,11 +181,9 @@ where
         .unwrap_or_else(|e| handlers::error(500, &format!("the request handler failed: {e}")))
 }
 
-/// Embedded Trunk output; [`serve_asset`] uses a placeholder if `index.html` is absent.
+/// Embedded React UI build; [`serve_asset`] uses a placeholder if `index.html` is absent.
 static PRIMARY_UI: Dir<'_> =
     include_dir!("$CARGO_MANIFEST_DIR/../../apps/primary-ui/frontend/dist-primary");
-
-static WEBAPP: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../adi-webapp/dist");
 
 const SERVICE: &str = "adi-app";
 /// Prefer the release tag from `build.rs` to the workspace version.
@@ -197,8 +193,6 @@ const VERSION: &str = match option_env!("ADI_VERSION") {
 };
 
 const DEFAULT_PORT: u16 = 8090;
-
-const DIST_ENV: &str = "ADI_WEBAPP_DIST";
 
 /// Bound shutdown time for triggers that ignore SIGTERM.
 const TRIGGER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
@@ -340,10 +334,6 @@ async fn main() -> anyhow::Result<()> {
         triggers.clone(),
         format!("http://127.0.0.1:{}", local.port()),
     );
-    let dist = webapp_dist_override();
-    if let Some(dir) = dist.as_ref() {
-        info!(dist = %dir.display(), "serving webapp from disk (dev mode)");
-    }
     let primary_ui = primary_ui_override();
     info!(%local, registry = %ports.config().registry_path.display(), "adi-app listening");
 
@@ -376,7 +366,6 @@ async fn main() -> anyhow::Result<()> {
         events,
         workflows,
         mesh: MeshCtl::default(),
-        dist,
         primary_ui,
         graphql,
         start,
@@ -563,25 +552,23 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
         if let Some(primary) = app.primary_ui.as_ref() {
             let primary = primary.clone();
             let path = req.route_path().to_string();
-            // Resolve symlinks and read files off the async worker. A missing primary file
-            // falls through to the original panel, including if a deployment disappears.
-            if let Some(asset) = tokio::task::spawn_blocking(move || primary.read(&path)).await? {
-                return write_build_file(&mut stream, &asset.relative, None, &asset.bytes).await;
-            }
+            return match tokio::task::spawn_blocking(move || primary.read(&path)).await? {
+                Some(asset) => {
+                    write_build_file(&mut stream, &asset.relative, None, &asset.bytes).await
+                }
+                None => {
+                    http::write_response(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "text/plain; charset=utf-8",
+                        b"Not Found",
+                    )
+                    .await
+                }
+            };
         }
-        if let Some(relative) = primary_ui::relative_path(req.route_path())
-            && let Some(file) = PRIMARY_UI.get_file(relative)
-        {
-            return write_build_file(&mut stream, relative, None, file.contents()).await;
-        }
-        return serve_asset(
-            &mut stream,
-            req.route_path(),
-            app.dist.as_deref(),
-            req.header("host"),
-            req.header("accept-encoding"),
-        )
-        .await;
+        return serve_embedded(&mut stream, req.route_path(), req.header("accept-encoding")).await;
     }
 
     let is_mutation = req.method != "GET"
@@ -1857,38 +1844,25 @@ const RENDERABLE: [&str; 6] = [
     "text/plain",
 ];
 
-/// Unknown asset paths fall back to the SPA shell, or a placeholder if it is not built.
-/// Disk overrides bypass the CDN; embedded assets use `host` for `cdn-when-remote`.
-async fn serve_asset(
-    stream: &mut TcpStream,
-    path: &str,
-    dist: Option<&Path>,
-    host: Option<&str>,
-    accept_encoding: Option<&str>,
-) -> anyhow::Result<()> {
-    let rel = match path.trim_start_matches('/') {
-        "" => "index.html",
-        other => other,
-    };
-    match dist {
-        Some(dir) => serve_from_disk(stream, dir, rel).await,
-        None => serve_embedded(stream, rel, host, accept_encoding).await,
-    }
-}
-
-/// Rewrite only the embedded shell for CDN mode; direct asset requests keep working locally.
-///
-/// Every embedded asset was precompressed at build time (`build.rs`), so negotiating a
-/// coding is a lookup of the matching `.br`/`.gz` sibling, never a per-request compression.
-/// The one exception is a CDN-mode shell rewrite: its bytes depend on `host`, so they can't
-/// have been precompressed in advance, and that one response is sent as identity.
+/// Serve the embedded React UI build, using build-time `.br`/`.gz` siblings when accepted.
+/// Missing files under `/assets/` return 404; all other safe paths fall back to `index.html`.
 async fn serve_embedded(
     stream: &mut TcpStream,
-    rel: &str,
-    host: Option<&str>,
+    path: &str,
     accept_encoding: Option<&str>,
 ) -> anyhow::Result<()> {
-    if rel != "index.html"
+    let Some(rel) = primary_ui::safe_relative_asset(path) else {
+        return http::write_response(
+            stream,
+            404,
+            "Not Found",
+            "text/plain; charset=utf-8",
+            b"Not Found",
+        )
+        .await;
+    };
+    if !rel.is_empty()
+        && rel != "index.html"
         && let Some(hit) = pick_embedded(rel, accept_encoding)
     {
         return write_build_file(stream, rel, hit.encoding, hit.bytes).await;
@@ -1903,20 +1877,9 @@ async fn serve_embedded(
         )
         .await;
     }
-    if let Some(index) = WEBAPP.get_file("index.html") {
-        let html = "text/html; charset=utf-8";
-        return match shared_assets::SharedAssets::active(VERSION, host) {
-            Some(shared) => {
-                let bytes = index.contents();
-                let rewritten = shared_assets::rewrite(&String::from_utf8_lossy(bytes), &shared);
-                http::write_response(stream, 200, "OK", html, rewritten.as_bytes()).await
-            }
-            None => {
-                let hit = pick_embedded("index.html", accept_encoding)
-                    .expect("index.html is embedded, so at least its identity bytes are");
-                http::write_asset(stream, html, hit.encoding, hit.bytes).await
-            }
-        };
+    if let Some(hit) = pick_embedded("index.html", accept_encoding) {
+        return http::write_asset(stream, "text/html; charset=utf-8", hit.encoding, hit.bytes)
+            .await;
     }
     http::write_html(stream, 200, &placeholder_html()).await
 }
@@ -1932,7 +1895,7 @@ struct EmbeddedHit {
 /// identity file. `None` only when `rel` itself isn't embedded at all.
 fn pick_embedded(rel: &str, accept_encoding: Option<&str>) -> Option<EmbeddedHit> {
     if accepts_coding(accept_encoding, "br")
-        && let Some(file) = WEBAPP.get_file(format!("{rel}.br"))
+        && let Some(file) = PRIMARY_UI.get_file(format!("{rel}.br"))
     {
         return Some(EmbeddedHit {
             encoding: Some("br"),
@@ -1940,14 +1903,14 @@ fn pick_embedded(rel: &str, accept_encoding: Option<&str>) -> Option<EmbeddedHit
         });
     }
     if accepts_coding(accept_encoding, "gzip")
-        && let Some(file) = WEBAPP.get_file(format!("{rel}.gz"))
+        && let Some(file) = PRIMARY_UI.get_file(format!("{rel}.gz"))
     {
         return Some(EmbeddedHit {
             encoding: Some("gzip"),
             bytes: file.contents(),
         });
     }
-    WEBAPP.get_file(rel).map(|file| EmbeddedHit {
+    PRIMARY_UI.get_file(rel).map(|file| EmbeddedHit {
         encoding: None,
         bytes: file.contents(),
     })
@@ -1973,29 +1936,6 @@ fn accepts_coding(accept_encoding: Option<&str>, coding: &str) -> bool {
     })
 }
 
-async fn serve_from_disk(stream: &mut TcpStream, dir: &Path, rel: &str) -> anyhow::Result<()> {
-    if is_safe_rel(rel)
-        && let Ok(bytes) = tokio::fs::read(dir.join(rel)).await
-    {
-        return write_build_file(stream, rel, None, &bytes).await;
-    }
-    if is_static_asset_path(rel) {
-        return http::write_response(
-            stream,
-            404,
-            "Not Found",
-            "text/plain; charset=utf-8",
-            b"Not Found",
-        )
-        .await;
-    }
-    if let Ok(bytes) = tokio::fs::read(dir.join("index.html")).await {
-        let html = "text/html; charset=utf-8";
-        return http::write_response(stream, 200, "OK", html, &bytes).await;
-    }
-    http::write_html(stream, 200, &placeholder_html()).await
-}
-
 /// Missing files under `/assets/` are stale or unknown bundles/media, never SPA routes;
 /// returning 200 HTML for a missing `.js` chunk causes a MIME mismatch instead of a clean 404.
 fn is_static_asset_path(rel: &str) -> bool {
@@ -2015,29 +1955,29 @@ async fn write_build_file(
     }
 }
 
-/// Trunk hashes the file name (`<name>-<hash>[_bg].<ext>`), with at least 12 hex digits.
-/// A hash in a snippets directory names the crate, not the file contents, and is not cacheable.
+/// Content-addressed build outputs: Vite hashes JS/CSS/media under `assets/` with an 8+ char
+/// alphanumeric/underscore hash (e.g. `assets/index-BRkzUOJA.js`), while static icons/sw/manifest
+/// stay unhashed and must not be cached as immutable.
 fn is_content_addressed(rel: &str) -> bool {
+    if !rel.starts_with("assets/") {
+        return false;
+    }
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let stem = name.split('.').next().unwrap_or(name);
-    let stem = stem.strip_suffix("_bg").unwrap_or(stem);
-    stem.rsplit_once('-')
-        .is_some_and(|(_, hash)| hash.len() >= 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-/// `rel` has already had its leading slash stripped; reject parent-directory components.
-fn is_safe_rel(rel: &str) -> bool {
-    !rel.split('/').any(|c| c == "..")
-}
-
-fn webapp_dist_override() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os(DIST_ENV)?);
-    if dir.is_dir() {
-        Some(dir)
-    } else {
-        warn!(dist = %dir.display(), "{DIST_ENV} is set but not a directory; ignoring");
-        None
-    }
+    let Some((_, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    let is_vite_hash = hash.len() >= 8
+        && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && hash.bytes().any(|b| b.is_ascii_alphabetic())
+        && hash
+            .bytes()
+            .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
+    is_vite_hash
+        && matches!(
+            name.rsplit('.').next(),
+            Some("js" | "mjs" | "css" | "webp" | "woff2")
+        )
 }
 
 /// Enable GraphiQL on `GET /api/graphql` in debug builds, dev flavor, or when `ADI_GRAPHIQL=1`.
@@ -2065,7 +2005,7 @@ fn primary_ui_override() -> Option<primary_ui::PrimaryUi> {
     let dir = PathBuf::from(std::env::var_os(primary_ui::DIST_ENV)?);
     match primary_ui::PrimaryUi::open(&dir) {
         Ok(primary) => {
-            info!(dist = %dir.display(), "serving primary UI from disk; legacy panel routes remain available");
+            info!(dist = %dir.display(), "serving UI from disk (dev override)");
             Some(primary)
         }
         Err(error) => {
@@ -2076,22 +2016,27 @@ fn primary_ui_override() -> Option<primary_ui::PrimaryUi> {
 }
 
 fn placeholder_html() -> String {
-    format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"color-scheme\" content=\"dark\">\
-         <title>adi</title>{style}</head>\
-         <body><main class=\"adi-container\">\
-         <p class=\"adi-logo\">adi</p>\
-         <h1 class=\"adi-bar__title\" style=\"margin-top:48px\">The control panel is not built yet</h1>\
-         <p class=\"adi-hint\">adi-app is running and serving the API, but there is no web UI in \
-         <code>dist/</code> to hand you. Build it once:</p>\
-         <pre class=\"adi-term\">scripts/build-app.sh</pre>\
-         <p class=\"adi-hint\">or run <code>trunk build</code> in <code>crates/adi-webapp</code>, \
-         then <code>cargo build -p adi-app</code>, and reload.</p>\
-         </main></body></html>",
-        style = adi_css::style_tag(),
-    )
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+     <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+     <meta name=\"color-scheme\" content=\"dark\">\
+     <title>adi</title><style>\
+     body{margin:0;background:#101010;color:#e5e5e5;font:14px/1.6 system-ui,sans-serif}\
+     main{max-width:600px;margin:48px auto;padding:0 24px}\
+     h1{font-size:20px;margin:24px 0 12px}\
+     p{color:#a3a3a3}\
+     pre,code{font-family:ui-monospace,monospace;background:#1a1a1a;border-radius:6px}\
+     code{padding:2px 6px}pre{padding:12px 14px;overflow:auto}\
+     </style></head>\
+     <body><main>\
+     <p style=\"font-weight:600;color:#fff\">adi</p>\
+     <h1>The control panel is not built yet</h1>\
+     <p>adi-app is running and serving the API, but there is no web UI in \
+     <code>dist-primary/</code> to hand you. Build it once:</p>\
+     <pre>scripts/build-app.sh</pre>\
+     <p>or run <code>scripts/primary-ui.sh</code>, \
+     then <code>cargo build -p adi-app</code>, and reload.</p>\
+     </main></body></html>"
+        .to_string()
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -2129,15 +2074,13 @@ mod tests {
         assert!(html.contains("<title>ADI</title>"));
         for part in html.split("/assets/").skip(1) {
             let name = part.split('"').next().unwrap();
-            // The favicon deliberately uses the legacy panel's shared /assets/mark.svg.
-            if name == "mark.svg" {
-                continue;
-            }
             assert!(
                 PRIMARY_UI.get_file(format!("assets/{name}")).is_some(),
                 "missing {name}"
             );
         }
+        assert!(PRIMARY_UI.get_file("manifest.webmanifest").is_some());
+        assert!(PRIMARY_UI.get_file("sw.js").is_some());
         for path in [
             "/",
             "/interface/",
@@ -2148,6 +2091,19 @@ mod tests {
             "/chat/old-bookmark",
             "/settings",
             "/settings/secrets/",
+            "/settings/channels",
+            "/settings/hive",
+            "/settings/workflows",
+            "/settings/llm-traffic",
+            "/settings/projects",
+            "/settings/tools",
+            "/settings/database",
+            "/settings/mesh",
+            "/settings/ports",
+            "/settings/usage-events",
+            "/live-graph",
+            "/setup",
+            "/extended/settings",
             "/embed/messanger",
             "/embed/messanger/full",
             "/embed/messenger",
@@ -2156,14 +2112,7 @@ mod tests {
         ] {
             assert_eq!(primary_ui::relative_path(path), Some("index.html"));
         }
-        for path in [
-            "/extended/settings",
-            "/marketplace/apps",
-            "/embed/dashboard-agent",
-            "/api/health",
-        ] {
-            assert!(primary_ui::relative_path(path).is_none());
-        }
+        assert!(primary_ui::relative_path("/api/health").is_none());
     }
 
     #[test]
@@ -2633,20 +2582,16 @@ mod tests {
 
     #[test]
     fn only_a_build_file_named_by_its_hash_is_cached() {
-        assert!(is_content_addressed("adi-webapp-7fde788d5e37b14c_bg.wasm"));
-        assert!(is_content_addressed("adi-webapp-7fde788d5e37b14c.js"));
-        assert!(is_content_addressed("adi-webapp-81b3a4fdd05fb69_bg.wasm"));
-        assert!(is_content_addressed("main-42001df2ba433658.css"));
+        assert!(is_content_addressed("assets/index-BRkzUOJA.js"));
+        assert!(is_content_addressed("assets/Settings-Bq970oM3.js"));
+        assert!(is_content_addressed("assets/index-3OFp_Sjw.css"));
+        assert!(is_content_addressed("assets/cat_v1-CcCaCaSK.webp"));
         assert!(!is_content_addressed("index.html"));
         assert!(!is_content_addressed("sw.js"));
-        assert!(!is_content_addressed("rerenders.js"));
-        assert!(!is_content_addressed("elements/adi-elements.js"));
         assert!(!is_content_addressed("manifest.webmanifest"));
-        assert!(!is_content_addressed(
-            "snippets/adi-webapp-723bd312eb4d940f/inline0.js"
-        ));
-        assert!(!is_content_addressed("icon-192.png"));
-        assert!(!is_content_addressed("mark-maskable.svg"));
+        assert!(!is_content_addressed("assets/icon-192.png"));
+        assert!(!is_content_addressed("assets/mark.svg"));
+        assert!(!is_content_addressed("assets/mark-maskable.svg"));
     }
 
     #[test]

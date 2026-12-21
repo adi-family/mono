@@ -1,11 +1,12 @@
 import { memo, Suspense, useCallback, useLayoutEffect, useMemo, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, Search } from "lucide-react";
 import { Outlet, useLocation } from "react-router-dom";
 
 import { AppLayout, Button } from "@design-system/ui";
 
 import { chatRouteRunId, customChatRouteId, isChatRoute } from "../lib/app-chat-queries";
 import { useTheme } from "../lib/theme";
+import { CommandPalette } from "./CommandPalette";
 import { ComponentSidebar } from "./ComponentSidebar";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FilesSidebar } from "./FilesSidebar";
@@ -21,11 +22,14 @@ type RouteSection =
   | "knowledge"
   | "files"
   | "analytics"
+  | "live-graph"
+  | "setup"
   | "events"
   | "marketplace"
   | "settings"
   | "library-agent"
-  | "library";
+  | "library"
+  | "not-found";
 
 type SecondaryNavKind = "chat" | "files" | "components" | "none";
 
@@ -93,6 +97,19 @@ const ROUTE_LAYOUT: Record<RouteSection, RouteLayoutConfig> = {
     joined: false,
     secondaryNav: "none",
   },
+  "live-graph": {
+    title: "Live graph",
+    brand: "ADI",
+    joined: true,
+    secondaryNav: "none",
+    contentClassName: JOINED_CONTENT_CLASS,
+  },
+  setup: {
+    title: "Setup",
+    brand: "ADI",
+    joined: false,
+    secondaryNav: "none",
+  },
   events: {
     title: "Event log",
     brand: "ADI",
@@ -123,6 +140,13 @@ const ROUTE_LAYOUT: Record<RouteSection, RouteLayoutConfig> = {
     joined: false,
     secondaryNav: "components",
   },
+  "not-found": {
+    title: "Not found",
+    brand: "ADI",
+    joined: false,
+    secondaryNav: "none",
+    contentClassName: "flex",
+  },
 };
 
 const PREFIX_SECTIONS: ReadonlyArray<readonly [prefix: string, section: RouteSection]> = [
@@ -131,9 +155,12 @@ const PREFIX_SECTIONS: ReadonlyArray<readonly [prefix: string, section: RouteSec
   ["/knowledge", "knowledge"],
   ["/files", "files"],
   ["/analytics", "analytics"],
+  ["/live-graph", "live-graph"],
+  ["/setup", "setup"],
   ["/events", "events"],
   ["/marketplace", "marketplace"],
   ["/settings", "settings"],
+  ["/mcp-connect", "settings"],
 ];
 
 function resolveRouteSection(pathname: string): RouteSection {
@@ -144,7 +171,7 @@ function resolveRouteSection(pathname: string): RouteSection {
   for (const [prefix, section] of PREFIX_SECTIONS) {
     if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return section;
   }
-  return "chats";
+  return "not-found";
 }
 
 function resolveMobileScreen(section: RouteSection, pathname: string, search: string): string {
@@ -260,6 +287,23 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
             <h1 className="truncate text-sm font-medium">{route.title}</h1>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label="Open command palette (⌘K)"
+              title="Command palette (⌘K)"
+              data-slot="topbar-command-palette"
+              onClick={() =>
+                window.dispatchEvent(
+                  new KeyboardEvent("keydown", { code: "KeyK", metaKey: true, bubbles: true }),
+                )
+              }
+              className="text-muted-foreground hover:text-foreground hidden h-7 gap-1.5 px-2 text-xs sm:inline-flex"
+            >
+              <Search aria-hidden="true" className="size-3.5" />
+              <kbd className="font-mono text-[10px]">⌘K</kbd>
+            </Button>
             {/* The chat and files pages hide this topbar on phones and show their own copy in the sidebar. */}
             <NodeSelector
               pathname={pathname}
@@ -306,13 +350,16 @@ export function ShowcaseLayout() {
   const outletContext = useMemo(() => ({ theme, setTheme }), [theme, setTheme]);
 
   return (
-    <ShowcaseLayoutFrame
-      pathname={pathname}
-      mobileScreen={mobileScreen}
-      focusMode={focusMode}
-      onToggleFocus={onToggleFocus}
-      route={route}
-      outletContext={outletContext}
-    />
+    <>
+      <ShowcaseLayoutFrame
+        pathname={pathname}
+        mobileScreen={mobileScreen}
+        focusMode={focusMode}
+        onToggleFocus={onToggleFocus}
+        route={route}
+        outletContext={outletContext}
+      />
+      <CommandPalette />
+    </>
   );
 }

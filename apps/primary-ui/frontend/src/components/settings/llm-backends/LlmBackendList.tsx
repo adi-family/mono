@@ -5,7 +5,6 @@ import { Link } from "react-router-dom";
 
 import { Button, Card, Select, SettingsSection } from "@design-system/ui";
 
-import { appHref } from "../../../lib/app-api";
 import {
   filterBackends,
   isGroupBackend,
@@ -50,14 +49,14 @@ export function LlmBackendList({
       description={
         <>
           {description}{" "}
-          <a
-            href={appHref("/extended/llm")}
+          <Link
+            to="/analytics"
             data-slot="llm-traffic-link"
             className="text-foreground inline-flex items-center gap-0.5 underline underline-offset-4"
           >
-            LLM traffic
+            Analytics
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
-          </a>
+          </Link>
         </>
       }
       actions={

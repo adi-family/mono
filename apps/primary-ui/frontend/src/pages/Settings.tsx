@@ -1,16 +1,24 @@
 import { useEffect, type ReactNode } from "react";
 import {
-  ArrowUpRight,
+  Activity,
   Bot,
   Brain,
+  Database,
+  FolderGit2,
   Gauge,
+  GitBranch,
   KeyRound,
   Layers,
   LayoutDashboard,
+  Network,
   Package,
   Plug,
+  Server,
   SlidersHorizontal,
+  Sparkles,
   Users,
+  Workflow,
+  Wrench,
   Zap,
   type LucideIcon,
 } from "lucide-react";
@@ -20,27 +28,36 @@ import { Button, SettingsLayout, SettingsNavItem } from "@design-system/ui";
 
 import { AgentsSettings } from "../components/settings/AgentsSettings";
 import { ControlPanelSettings } from "../components/settings/ControlPanelSettings";
+import { DatabaseSettings } from "../components/settings/DatabaseSettings";
 import { EmbeddingBackendsSettings } from "../components/settings/EmbeddingBackendsSettings";
+import { HiveSettings } from "../components/settings/HiveSettings";
 import { HomeSettings } from "../components/settings/HomeSettings";
 import { LlmBackendsSettings } from "../components/settings/LlmBackendsSettings";
 import { McpAccessSettings } from "../components/settings/McpAccessSettings";
+import { MeshSettings } from "../components/settings/MeshSettings";
+import { PortsSettings } from "../components/settings/PortsSettings";
 import { PreferencesSettings } from "../components/settings/PreferencesSettings";
+import { ProjectsSettings } from "../components/settings/ProjectsSettings";
 import { SecretsSettings } from "../components/settings/SecretsSettings";
 import { SoftwareSettings } from "../components/settings/SoftwareSettings";
+import { ToolsSettings } from "../components/settings/ToolsSettings";
 import { TriggersSettings } from "../components/settings/TriggersSettings";
+import { UsageEventsSettings } from "../components/settings/UsageEventsSettings";
 import { UsersSettings } from "../components/settings/UsersSettings";
-import { appHref } from "../lib/app-api";
+import { WorkflowsSettings } from "../components/settings/WorkflowsSettings";
 import { sourceName } from "../lib/app-chat-sources";
 import { useSettingsSource } from "../lib/settings-source";
 
 type Section = { id: string; label: string; icon: LucideIcon; element: ReactNode };
 
-/** The sections this page has so far. Everything else still lives in the old settings. */
 const sections: Section[] = [
   { id: "triggers", label: "Triggers", icon: Zap, element: <TriggersSettings /> },
+  { id: "projects", label: "Projects", icon: FolderGit2, element: <ProjectsSettings /> },
   { id: "agents", label: "Agents", icon: Bot, element: <AgentsSettings /> },
-  { id: "users", label: "Users", icon: Users, element: <UsersSettings /> },
+  { id: "workflows", label: "Workflows", icon: Workflow, element: <WorkflowsSettings /> },
+  { id: "tools", label: "Tools", icon: Wrench, element: <ToolsSettings /> },
   { id: "secrets", label: "Secrets", icon: KeyRound, element: <SecretsSettings /> },
+  { id: "database", label: "Database", icon: Database, element: <DatabaseSettings /> },
   {
     id: "llm-backends",
     label: "LLM backends",
@@ -53,6 +70,10 @@ const sections: Section[] = [
     icon: Layers,
     element: <EmbeddingBackendsSettings />,
   },
+  { id: "hive", label: "Hive", icon: Server, element: <HiveSettings /> },
+  { id: "ports", label: "Ports manager", icon: GitBranch, element: <PortsSettings /> },
+  { id: "mesh", label: "Mesh", icon: Network, element: <MeshSettings /> },
+  { id: "users", label: "Users & Fleet", icon: Users, element: <UsersSettings /> },
   {
     id: "software",
     label: "Installed software",
@@ -76,6 +97,12 @@ const sections: Section[] = [
     label: "Home desktop",
     icon: LayoutDashboard,
     element: <HomeSettings />,
+  },
+  {
+    id: "usage-events",
+    label: "Usage events",
+    icon: Activity,
+    element: <UsageEventsSettings />,
   },
   {
     id: "control-panel",
@@ -102,17 +129,17 @@ export function Settings() {
         title="Settings"
         description={
           <>
-            How ADI behaves on{" "}
+            Configure ADI on{" "}
             <span data-slot="settings-machine">{source ? sourceName(source) : "this machine"}</span>
-            . Sections move here one at a time; the rest is still in the old settings.
+            .
           </>
         }
         actions={
-          <Button asChild variant="outline" data-slot="settings-old-ui">
-            <a href={appHref("/extended/settings")}>
-              Old UI settings
-              <ArrowUpRight className="size-3.5" aria-hidden="true" />
-            </a>
+          <Button asChild variant="outline" size="sm" data-slot="settings-setup-wizard">
+            <Link to="/setup">
+              <Sparkles className="size-3.5" aria-hidden="true" />
+              Setup wizard
+            </Link>
           </Button>
         }
         navigation={sections.map(({ id, label, icon: Icon }) => (
@@ -130,15 +157,11 @@ export function Settings() {
           <div role="alert" className="rounded-xl border border-dashed p-8 text-center">
             <h3 className="font-medium">No such settings section</h3>
             <p className="text-muted-foreground mt-2 text-sm">
-              “{sectionId}” is not a section of the new settings. It may still be in the old
-              settings.
+              “{sectionId}” is not a recognized settings section.
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
               <Button asChild variant="outline">
                 <Link to={`/settings/${sections[0].id}`}>Open {sections[0].label}</Link>
-              </Button>
-              <Button asChild variant="ghost">
-                <a href={appHref("/extended/settings")}>Old UI settings</a>
               </Button>
             </div>
           </div>

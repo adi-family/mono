@@ -9,6 +9,7 @@ import { FloatingCallBar } from "./components/call/FloatingCallBar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ShowcaseLayout } from "./components/ShowcaseLayout";
 import { Home } from "./pages/Home";
+import { NotFound } from "./pages/NotFound";
 import { AppChatProvider } from "./lib/app-chat-state";
 import { CallProvider } from "./lib/call-context";
 import { lazyWithRetry } from "./lib/lazy-retry";
@@ -58,6 +59,14 @@ const Analytics = lazyWithRetry(() =>
   import("./pages/Analytics").then((module) => ({ default: module.Analytics })),
 );
 
+const LiveGraph = lazyWithRetry(() =>
+  import("./pages/LiveGraph").then((module) => ({ default: module.LiveGraph })),
+);
+
+const Onboarding = lazyWithRetry(() =>
+  import("./pages/Onboarding").then((module) => ({ default: module.Onboarding })),
+);
+
 const Events = lazyWithRetry(() =>
   import("./pages/Events").then((module) => ({ default: module.Events })),
 );
@@ -75,12 +84,78 @@ const AppContext = lazyWithRetry(() =>
 );
 
 function HomeEntry() {
-  const { key } = useLocation();
+  const { key, search } = useLocation();
+  const params = new URLSearchParams(search);
+  const reconfigure = params.get("reconfigure");
+  if (reconfigure) {
+    return <Navigate to={`/setup?reconfigure=${encodeURIComponent(reconfigure)}`} replace />;
+  }
   // A fresh mobile visit starts with the inbox; Home remains reachable from the tabs.
   if (key === "default" && window.matchMedia("(max-width: 767px)").matches) {
     return <Navigate to="/chats" replace />;
   }
   return <Home />;
+}
+
+const LEGACY_EXTENDED_REDIRECTS: Record<string, string> = {
+  "/extended": "/settings/projects",
+  "/extended/meta": "/setup",
+  "/extended/analytics": "/analytics",
+  "/extended/projects": "/settings/projects",
+  "/extended/tasks": "/tasks",
+  "/extended/agents": "/settings/agents",
+  "/extended/agents/new": "/settings/agents?new=1",
+  "/extended/tools": "/settings/tools",
+  "/extended/secrets": "/settings/secrets",
+  "/extended/knowledge": "/knowledge",
+  "/extended/database": "/settings/database",
+  "/extended/llm": "/analytics",
+  "/extended/triggers": "/settings/triggers",
+  "/extended/workflows": "/settings/workflows",
+  "/extended/dashboards": "/apps",
+  "/extended/marketplace": "/marketplace",
+  "/extended/live-graph": "/live-graph",
+  "/extended/ui": "/library",
+  "/extended/settings": "/settings",
+  "/extended/settings/hive": "/settings/hive",
+  "/extended/settings/ports-manager": "/settings/ports",
+  "/extended/settings/mesh": "/settings/mesh",
+  "/extended/settings/fleet": "/settings/users",
+  "/extended/settings/llm-backends": "/settings/llm-backends",
+  "/extended/settings/embedding-backends": "/settings/embedding-backends",
+  "/extended/settings/usage-events": "/settings/usage-events",
+  "/extended/settings/system": "/settings/control-panel",
+};
+
+function LegacyExtendedRedirect() {
+  const { pathname } = useLocation();
+  const normalized = pathname.replace(/\/+$/, "") || "/extended";
+  const direct = LEGACY_EXTENDED_REDIRECTS[normalized];
+  if (direct) return <Navigate to={direct} replace />;
+  const agentEdit = normalized.match(/^\/extended\/agents\/([^/]+)\/edit$/);
+  if (agentEdit) {
+    return <Navigate to={`/settings/agents?agent=${encodeURIComponent(agentEdit[1])}`} replace />;
+  }
+  const projectDetail = normalized.match(/^\/extended\/projects\/([^/]+)/);
+  if (projectDetail) {
+    return (
+      <Navigate to={`/settings/projects?project=${encodeURIComponent(projectDetail[1])}`} replace />
+    );
+  }
+  const workflowDetail = normalized.match(/^\/extended\/workflows\/(.+)$/);
+  if (workflowDetail) {
+    return (
+      <Navigate
+        to={`/settings/workflows?workflow=${encodeURIComponent(workflowDetail[1])}`}
+        replace
+      />
+    );
+  }
+  const storeFile = normalized.match(/^\/extended\/files\/(.+)$/);
+  if (storeFile) {
+    return <Navigate to={`/files/${storeFile[1]}`} replace />;
+  }
+  return <Navigate to="/settings" replace />;
 }
 
 function LegacyChatRedirect() {
@@ -117,6 +192,8 @@ export default function App() {
           >
             <Routes>
               <Route path="/index.html" element={<Navigate to="/" replace />} />
+              <Route path="/extended/*" element={<LegacyExtendedRedirect />} />
+              <Route path="/extended" element={<LegacyExtendedRedirect />} />
               <Route path="/chat/*" element={<LegacyChatRedirect />} />
               <Route path="/interface" element={<InterfaceRedirect />} />
               <Route path="/embed/messanger" element={<EmbedMessanger />} />
@@ -134,6 +211,8 @@ export default function App() {
                 <Route path="/files" element={<Files />} />
                 <Route path="/files/*" element={<Files />} />
                 <Route path="/analytics" element={<Analytics />} />
+                <Route path="/live-graph" element={<LiveGraph />} />
+                <Route path="/setup" element={<Onboarding />} />
                 <Route path="/events" element={<Events />} />
                 <Route path="/marketplace" element={<Marketplace />} />
                 <Route path="/marketplace/install" element={<MarketplaceInstall />} />
@@ -147,6 +226,7 @@ export default function App() {
                 <Route path="/chats/custom" element={<CustomChat />} />
                 <Route path="/chats/custom/:roomId" element={<CustomChat />} />
                 <Route path="/chats/:runId" element={<Interface />} />
+                <Route path="*" element={<NotFound />} />
               </Route>
             </Routes>
           </Suspense>

@@ -509,3 +509,72 @@ export async function setDashboardAppProject(
 export async function deleteDashboardApp(id: string, source?: string): Promise<void> {
   await postDashboardApi("/dashboards/delete", { id }, source);
 }
+
+export type TransferMode = "copy" | "move";
+
+export type TransferDashboardRequest = {
+  id: string;
+  node: string;
+  mode: TransferMode;
+  delete_local?: boolean;
+  username?: string | null;
+  password: string;
+};
+
+export type DashboardTransferred = {
+  node: string;
+  dashboard: {
+    id: string;
+    name: string;
+    host?: string | null;
+    [key: string]: unknown;
+  };
+  url?: string | null;
+  granted?: boolean;
+  dashboards?: { dashboards?: unknown[] };
+};
+
+export async function transferDashboardApp(
+  input: TransferDashboardRequest,
+  source?: string,
+): Promise<DashboardTransferred> {
+  const username = input.username?.trim();
+  return postDashboardApi<DashboardTransferred>(
+    "/dashboards/transfer",
+    {
+      id: input.id.trim(),
+      node: input.node.trim(),
+      mode: input.mode,
+      delete_local: input.mode === "move" && Boolean(input.delete_local),
+      ...(username ? { username } : {}),
+      password: input.password,
+    },
+    source,
+  );
+}
+
+export function transferResultMessage(done: DashboardTransferred): {
+  summary: string;
+  warning: string | null;
+} {
+  const name = done.dashboard?.name?.trim() || done.dashboard?.id || "Dashboard";
+  const summary = `Transferred “${name}” to ${done.node}.`;
+  if (!done.url) {
+    return {
+      summary,
+      warning: `“${name}” is on ${done.node}, but has no routable name there yet.`,
+    };
+  }
+  if (!done.granted) {
+    const rawHost = typeof done.dashboard?.host === "string" ? done.dashboard.host.trim() : "";
+    const stripped = rawHost.replace(/\.$/, "").endsWith(".adi")
+      ? rawHost.replace(/\.$/, "").slice(0, -4)
+      : "";
+    const service = stripped || "<service>";
+    return {
+      summary,
+      warning: `“${name}” is on ${done.node}, but ${done.url} will refuse until ${done.node} grants this machine http:${service} — add it from ${done.node}’s Fleet settings.`,
+    };
+  }
+  return { summary, warning: null };
+}

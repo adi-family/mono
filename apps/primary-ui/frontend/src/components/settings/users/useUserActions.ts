@@ -3,13 +3,21 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import {
   buildInviteRequest,
+  fleetDashboardsKey,
+  fleetReachKey,
   settingsRequest,
   userInvitesKey,
   usersKey,
+  type FleetDashboards,
   type FleetInvite,
   type FleetInvites,
+  type FleetJoinRef,
+  type FleetJoined,
+  type FleetReach,
   type FleetState,
   type InviteDraft,
+  type NodeServiceRef,
+  type UnlockNode,
 } from "../../../lib/users";
 
 export function fullDate(unixSeconds: number) {
@@ -20,6 +28,8 @@ export function useUserActions(source?: string) {
   const cache = useQueryClient();
   const fleetKey = usersKey(source);
   const invitesKey = userInvitesKey(source);
+  const reachKey = fleetReachKey(source);
+  const dashboardsKey = fleetDashboardsKey(source);
   const pending = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -30,6 +40,7 @@ export function useUserActions(source?: string) {
     path: string,
     body: unknown,
     message?: string,
+    invalidateSources = false,
   ): Promise<FleetState | null> {
     if (pending.current) return null;
     pending.current = true;
@@ -40,6 +51,10 @@ export function useUserActions(source?: string) {
       const state = await settingsRequest<FleetState>(source, path, body);
       await cache.cancelQueries({ queryKey: fleetKey });
       cache.setQueryData(fleetKey, state);
+      if (invalidateSources) {
+        await cache.invalidateQueries({ queryKey: dashboardsKey });
+        await cache.invalidateQueries({ queryKey: reachKey });
+      }
       if (message) setNotice(message);
       return state;
     } catch (cause) {
@@ -97,6 +112,109 @@ export function useUserActions(source?: string) {
     }
   }
 
+  async function joinFleet(token: string, grantBack: boolean): Promise<FleetJoined | null> {
+    const trimmed = token.trim();
+    if (!trimmed || pending.current) return null;
+    pending.current = true;
+    setBusy("join");
+    setError(null);
+    setNotice(null);
+    try {
+      const body: FleetJoinRef = { token: trimmed, grant_back: grantBack };
+      const joined = await settingsRequest<FleetJoined>(source, "/fleet/join", body);
+      await cache.cancelQueries({ queryKey: fleetKey });
+      cache.setQueryData(fleetKey, joined.fleet);
+      await cache.invalidateQueries({ queryKey: dashboardsKey });
+      await cache.invalidateQueries({ queryKey: reachKey });
+      return joined;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not join fleet.");
+      return null;
+    } finally {
+      pending.current = false;
+      setBusy(null);
+    }
+  }
+
+  async function checkReach(): Promise<FleetReach | null> {
+    if (pending.current) return null;
+    pending.current = true;
+    setBusy("reach");
+    setError(null);
+    try {
+      const reach = await settingsRequest<FleetReach>(source, "/fleet/reach");
+      await cache.cancelQueries({ queryKey: reachKey });
+      cache.setQueryData(reachKey, reach);
+      await cache.invalidateQueries({ queryKey: fleetKey });
+      return reach;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not check node reachability.");
+      return null;
+    } finally {
+      pending.current = false;
+      setBusy(null);
+    }
+  }
+
+  async function writeDashboards(
+    label: string,
+    path: string,
+    body: unknown,
+    message?: string,
+  ): Promise<FleetDashboards | null> {
+    if (pending.current) return null;
+    pending.current = true;
+    setBusy(label);
+    setError(null);
+    setNotice(null);
+    try {
+      const fresh = await settingsRequest<FleetDashboards>(source, path, body);
+      await cache.cancelQueries({ queryKey: dashboardsKey });
+      cache.setQueryData(dashboardsKey, fresh);
+      if (message) setNotice(message);
+      return fresh;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "The request failed. Try again.");
+      return null;
+    } finally {
+      pending.current = false;
+      setBusy(null);
+    }
+  }
+
+  async function unlockNode(
+    node: string,
+    password: string,
+    username?: string,
+  ): Promise<FleetDashboards | null> {
+    const trimmedUser = username?.trim();
+    const body: UnlockNode = {
+      node: node.trim(),
+      password,
+      ...(trimmedUser ? { username: trimmedUser } : {}),
+    };
+    return writeDashboards(`unlock:${node}`, "/fleet/dashboards/unlock", body, `Unlocked ${node}.`);
+  }
+
+  async function allowNodeService(node: string, service: string): Promise<FleetDashboards | null> {
+    const body: NodeServiceRef = { node: node.trim(), service: service.trim() };
+    return writeDashboards(
+      `allow:${node}:${service}`,
+      "/fleet/dashboards/allow",
+      body,
+      `Granted http:${service} on ${node}.`,
+    );
+  }
+
+  async function forgetNode(petname: string): Promise<FleetDashboards | null> {
+    return writeDashboards(
+      `forget:${petname}`,
+      "/fleet/dashboards/forget",
+      { petname },
+      `Locked ${petname} and forgot its saved password.`,
+    );
+  }
+
   return {
     busy,
     error,
@@ -107,6 +225,27 @@ export function useUserActions(source?: string) {
     },
     mintInvite,
     cancelInvite,
+    joinFleet,
+    checkReach,
+    unlockNode,
+    allowNodeService,
+    forgetNode,
+    dropSource: (petname: string) =>
+      writeFleet(
+        `drop-source:${petname}`,
+        "/fleet/sources/drop",
+        { petname },
+        `Stopped reading ${petname} as a source.`,
+        true,
+      ),
+    dropViewer: (petname: string) =>
+      writeFleet(
+        `drop-viewer:${petname}`,
+        "/fleet/viewers/drop",
+        { petname },
+        `Revoked viewer access for ${petname}.`,
+        true,
+      ),
     addGrant: (petname: string, grant: string) =>
       writeFleet(
         `grant:${petname}`,
@@ -136,9 +275,10 @@ export function useUserActions(source?: string) {
         "/fleet/rename",
         { petname, to },
         `Renamed ${petname} to ${to}.`,
+        true,
       ),
     unpair: (petname: string) =>
-      writeFleet(`unpair:${petname}`, "/fleet/unpair", { petname }, `Unpaired ${petname}.`),
+      writeFleet(`unpair:${petname}`, "/fleet/unpair", { petname }, `Unpaired ${petname}.`, true),
     acceptNickname: (petname: string) =>
       writeFleet(
         `nick-accept:${petname}`,

@@ -4,6 +4,7 @@ import {
   Activity,
   Archive,
   ArrowLeft,
+  ArrowRightLeft,
   ArrowUpRight,
   BookOpen,
   Check,
@@ -61,11 +62,16 @@ import {
   savedLocalApps,
   setDashboardAppProject,
   startMarketplaceDashboard,
+  transferDashboardApp,
+  transferResultMessage,
   unarchiveDashboardApp,
+  type DashboardTransferred,
   type HomeApp,
+  type TransferMode,
 } from "../lib/home-apps";
 import { knowledgeKey, loadKnowledge } from "../lib/knowledge";
 import { setKnowledgeSource } from "../lib/knowledge-source";
+import { loadUsers, usersKey } from "../lib/users";
 import {
   formatFullTimestamp,
   formatRelativeAge,
@@ -417,6 +423,297 @@ function DeleteAppDialog({
           {busy ? "Deleting…" : "Delete permanently"}
         </Button>
       </div>
+    </dialog>
+  );
+}
+
+function TransferAppDialog({
+  app,
+  source,
+  onTransferred,
+  onClose,
+}: {
+  app: HomeApp;
+  source?: string;
+  onTransferred: (result: DashboardTransferred) => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [node, setNode] = useState("");
+  const [mode, setMode] = useState<TransferMode>("copy");
+  const [deleteLocal, setDeleteLocal] = useState(false);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<DashboardTransferred | null>(null);
+
+  const fleetQuery = useQuery({
+    queryKey: usersKey(source),
+    queryFn: loadUsers(source),
+    retry: false,
+  });
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog?.showModal();
+    return () => {
+      dialog?.close();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
+
+  const nodes = fleetQuery.data?.nodes ?? [];
+  const inputClass =
+    "border-input bg-background focus-visible:ring-ring/50 w-full rounded-md border px-3 py-2 text-sm outline-none focus-visible:ring-2";
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    if (!node) {
+      setError("Pick a paired machine to transfer to.");
+      return;
+    }
+    if (!password) {
+      setError(`${node} needs its password before it will accept a dashboard.`);
+      return;
+    }
+    if (
+      mode === "move" &&
+      deleteLocal &&
+      !window.confirm(
+        `Move “${app.name}” to “${node}” and permanently delete the local copy? Once ${node} has it, the local directory and all its files will be removed.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const done = await transferDashboardApp(
+        {
+          id: app.id,
+          node,
+          mode,
+          delete_local: mode === "move" && deleteLocal,
+          username: username.trim() || undefined,
+          password,
+        },
+        source,
+      );
+      setPassword("");
+      setResult(done);
+      onTransferred(done);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not transfer app.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const outcome = result ? transferResultMessage(result) : null;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      data-slot="transfer-app-dialog"
+      aria-label={`Transfer ${app.name} to machine`}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}
+      className="bg-popover text-popover-foreground fixed top-1/2 left-1/2 m-0 max-h-[90dvh] w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border p-6 shadow-xl backdrop:bg-black/50"
+    >
+      <h2 className="mb-1 text-lg font-semibold">Transfer “{app.name}”</h2>
+      <p className="text-muted-foreground mb-4 text-xs">
+        Copy or move this dashboard bundle to a paired fleet machine over the mesh.
+      </p>
+
+      {result && outcome ? (
+        <div data-slot="transfer-app-result" className="space-y-4">
+          <div className="bg-muted/40 rounded-lg border px-3.5 py-3 text-sm">{outcome.summary}</div>
+          {outcome.warning && (
+            <p
+              role="status"
+              className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed"
+            >
+              {outcome.warning}
+            </p>
+          )}
+          {result.url && result.granted && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
+              <span className="text-muted-foreground">Remote URL</span>
+              <a
+                href={result.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-primary inline-flex items-center gap-1 font-mono hover:underline"
+              >
+                {result.url}
+                <ExternalLink aria-hidden="true" className="size-3" />
+              </a>
+            </div>
+          )}
+          <div className="flex justify-end pt-1">
+            <Button type="button" onClick={onClose}>
+              Done
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3.5">
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">Destination machine</span>
+            <select
+              data-slot="transfer-app-node"
+              value={node}
+              disabled={busy || fleetQuery.isPending}
+              onChange={(event) => setNode(event.target.value)}
+              className={inputClass}
+            >
+              <option value="">
+                {fleetQuery.isPending ? "Loading paired machines…" : "— pick a paired machine —"}
+              </option>
+              {nodes.map((n) => (
+                <option key={n.petname} value={n.petname}>
+                  {n.petname}
+                  {n.nickname && n.nickname !== n.petname ? ` (${n.nickname})` : ""}
+                </option>
+              ))}
+            </select>
+            {!fleetQuery.isPending && nodes.length === 0 && (
+              <span className="text-muted-foreground block pt-1 text-[11px]">
+                No paired machines yet — pair one in Settings → Users first.
+              </span>
+            )}
+          </label>
+
+          <div className="space-y-1.5 text-xs">
+            <span className="text-muted-foreground font-medium">Transfer mode</span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                aria-pressed={mode === "copy"}
+                onClick={() => {
+                  setMode("copy");
+                  setDeleteLocal(false);
+                }}
+                className={cn(
+                  "rounded-lg border px-3 py-2 text-left transition-colors",
+                  mode === "copy"
+                    ? "border-primary bg-primary/5 text-foreground"
+                    : "border-border text-muted-foreground hover:bg-muted/40",
+                )}
+              >
+                <div className="font-medium">Copy</div>
+                <div className="text-[11px] opacity-80">Keep local copy running</div>
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                aria-pressed={mode === "move"}
+                onClick={() => setMode("move")}
+                className={cn(
+                  "rounded-lg border px-3 py-2 text-left transition-colors",
+                  mode === "move"
+                    ? "border-primary bg-primary/5 text-foreground"
+                    : "border-border text-muted-foreground hover:bg-muted/40",
+                )}
+              >
+                <div className="font-medium">Move</div>
+                <div className="text-[11px] opacity-80">Archive local copy after upload</div>
+              </button>
+            </div>
+          </div>
+
+          {mode === "move" && (
+            <label className="flex items-start gap-2 rounded-lg border px-3 py-2 text-xs">
+              <input
+                type="checkbox"
+                checked={deleteLocal}
+                disabled={busy}
+                onChange={(event) => setDeleteLocal(event.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                <span className="font-medium">Delete local files after transfer</span>
+                <span className="text-muted-foreground block text-[11px]">
+                  Removes the local directory once the destination confirms receipt. The remote
+                  machine’s copy becomes the only one.
+                </span>
+              </span>
+            </label>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
+            <label className="block space-y-1 text-xs">
+              <span className="text-muted-foreground font-medium">Username (optional)</span>
+              <input
+                type="text"
+                value={username}
+                disabled={busy}
+                onChange={(event) => setUsername(event.target.value)}
+                placeholder="adi"
+                className={cn(inputClass, "font-mono")}
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-muted-foreground font-medium">Node password</span>
+              <input
+                data-slot="transfer-app-password"
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                disabled={busy}
+                onChange={(event) => setPassword(event.target.value)}
+                placeholder="Printed once when paired"
+                className={inputClass}
+              />
+            </label>
+          </div>
+          <p className="text-muted-foreground text-[11px]">
+            Used for this transfer only — never stored on either machine.
+          </p>
+
+          {(error || fleetQuery.isError) && (
+            <p role="alert" className="text-destructive text-xs">
+              {error ||
+                (fleetQuery.error instanceof Error
+                  ? fleetQuery.error.message
+                  : "Could not load paired machines.")}
+            </p>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              disabledReason="Wait for transfer to finish."
+              onClick={onClose}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              data-slot="transfer-app-submit"
+              disabled={busy || !node || !password}
+              disabledReason={
+                busy
+                  ? "Transferring app bundle…"
+                  : !node
+                    ? "Pick a destination machine first."
+                    : "Enter the destination node's password."
+              }
+            >
+              {busy && <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />}
+              {busy ? "Transferring…" : mode === "move" ? "Move to machine" : "Copy to machine"}
+            </Button>
+          </div>
+        </form>
+      )}
     </dialog>
   );
 }
@@ -968,6 +1265,7 @@ function AppContextWorkspace({
   const [lifecycleError, setLifecycleError] = useState<string>("");
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showTransfer, setShowTransfer] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -979,6 +1277,7 @@ function AppContextWorkspace({
     setLifecycleError("");
     setMenuOpen(false);
     setConfirmDelete(false);
+    setShowTransfer(false);
   }, [appId, source]);
 
   useEffect(() => {
@@ -1473,6 +1772,20 @@ function AppContextWorkspace({
                 Files
               </Link>
             </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 text-xs"
+              data-slot="app-transfer-button"
+              disabled={Boolean(lifecycleBusy)}
+              disabledReason="Wait for the current action to finish."
+              title="Transfer this app to a paired fleet machine"
+              onClick={() => setShowTransfer(true)}
+            >
+              <ArrowRightLeft aria-hidden="true" className="size-3.5" />
+              Transfer to machine
+            </Button>
             {!archived && !matchedApp.neverStarted && matchedApp.href && (
               <Button asChild size="sm" className="h-8 gap-1.5 text-xs">
                 <a
@@ -1536,6 +1849,19 @@ function AppContextWorkspace({
                       Archive app
                     </button>
                   )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={Boolean(lifecycleBusy)}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setShowTransfer(true);
+                    }}
+                    className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none disabled:opacity-50"
+                  >
+                    <ArrowRightLeft aria-hidden="true" className="size-3.5" />
+                    Transfer to machine…
+                  </button>
                   <div role="separator" className="bg-border my-1 h-px" />
                   <button
                     type="button"
@@ -1919,6 +2245,20 @@ function AppContextWorkspace({
           error={lifecycleError}
           onConfirm={() => void handleConfirmDelete()}
           onClose={() => setConfirmDelete(false)}
+        />
+      )}
+
+      {showTransfer && (
+        <TransferAppDialog
+          app={matchedApp}
+          source={source}
+          onTransferred={(done) => {
+            const { summary, warning } = transferResultMessage(done);
+            setLifecycleError("");
+            setLifecycleNotice(warning ? `${summary} ${warning}` : summary);
+            invalidateAll();
+          }}
+          onClose={() => setShowTransfer(false)}
         />
       )}
     </main>

@@ -1,10 +1,20 @@
-import { ArrowLeft, ExternalLink, LoaderCircle, RefreshCw, Square } from "lucide-react";
+import {
+  ArrowLeft,
+  Bell,
+  BellRing,
+  ExternalLink,
+  LoaderCircle,
+  RefreshCw,
+  SlidersHorizontal,
+  Square,
+} from "lucide-react";
 import { Link } from "react-router-dom";
 import { Button } from "@design-system/ui";
 
 import type { Agent, ConversationRef } from "../../lib/app-chat";
 import { appConversationHref, conversationHref } from "../../lib/app-chat-transcript";
 import { callRoomKeyForConversation } from "../../lib/call-protocol";
+import { useChatNotifications } from "../../lib/notifications";
 import { AgentAvatar } from "../AgentAvatar";
 import { CallButton } from "../call/CallButton";
 import { ChatTitle } from "../ChatTitle";
@@ -23,6 +33,7 @@ export interface ChatHeaderProps {
   onStar: (conversation: ConversationRef, starred: boolean) => Promise<void>;
   onStop: () => void;
   onRefresh: () => void;
+  onOpenTools?: () => void;
 }
 
 export function ChatHeader({
@@ -39,7 +50,9 @@ export function ChatHeader({
   onStar,
   onStop,
   onRefresh,
+  onOpenTools,
 }: ChatHeaderProps) {
+  const notifications = useChatNotifications();
   return (
     <header className="flex min-w-0 shrink-0 items-center justify-between gap-3 border-b px-3 py-2 sm:px-4">
       <Button asChild variant="ghost" size="icon" className="shrink-0 md:hidden">
@@ -77,6 +90,43 @@ export function ChatHeader({
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        {active && onOpenTools && (
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            aria-label="Conversation tools (goals, review, tokens, prompt, terminal)"
+            title="Conversation tools (goals, review, tokens, prompt, terminal)"
+            data-slot="chat-open-tools"
+            onClick={onOpenTools}
+          >
+            <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+          </Button>
+        )}
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          aria-label={
+            notifications.armed
+              ? "Disable chime & desktop notification on stop"
+              : "Notify me when agent stops"
+          }
+          title={
+            notifications.armed
+              ? "Notifications armed — click to mute"
+              : "Notify me with a chime when the agent stops"
+          }
+          aria-pressed={notifications.armed}
+          data-slot="chat-notify-bell"
+          onClick={() => notifications.setArmed(!notifications.armed)}
+        >
+          {notifications.armed ? (
+            <BellRing className="text-primary size-3.5" aria-hidden="true" />
+          ) : (
+            <Bell className="size-3.5" aria-hidden="true" />
+          )}
+        </Button>
         {active && (
           <CallButton
             roomKey={callRoomKeyForConversation(active)}

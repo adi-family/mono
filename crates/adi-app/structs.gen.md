@@ -4,7 +4,7 @@
 
 > The adi app: a Rust HTTP backend serving a control-panel SPA at / and a JSON API at /api, fronted by adi-hive at app.adi.
 
-41 structs · 3 enums · 2 type aliases across 13 files.
+40 structs · 3 enums · 2 type aliases across 12 files.
 
 ## Index
 
@@ -18,7 +18,6 @@
 - [`src/primary_ui.rs`](#srcprimary_uirs) — `PrimaryUi`, `Asset`
 - [`src/relay.rs`](#srcrelayrs) — `PulledRecord`, `SenderRequest`
 - [`src/scan.rs`](#srcscanrs) — `Proc`, `ProcessTable`
-- [`src/shared_assets.rs`](#srcshared_assetsrs) — `SharedAssets`
 - [`src/viewer.rs`](#srcviewerrs) — `Credential`, `Credentials`, `HeldCredentials`
 - [`src/ws.rs`](#srcwsrs) — `Frame`, `Reader`
 
@@ -394,7 +393,6 @@ struct App {
     events: Events,
     workflows: adi_workflows::Engine,
     mesh: MeshCtl,
-    dist: Option<PathBuf>,
     primary_ui: Option<primary_ui::PrimaryUi>,
     graphql: adi_webapp_api::graphql::AppSchema,
     start: Instant,
@@ -540,19 +538,6 @@ Index parent-child relationships so usage includes a listener's worker processes
 struct ProcessTable {
     procs: BTreeMap<u32, Proc>,
     children: BTreeMap<u32, Vec<u32>>,
-}
-```
-
----
-
-## `src/shared_assets.rs`
-
-### struct `SharedAssets`
-
-```rust
-pub struct SharedAssets<'a> {
-    base_url: String,
-    version: &'a str,
 }
 ```
 

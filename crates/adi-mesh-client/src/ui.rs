@@ -729,10 +729,10 @@ fn DeepLinkConfirm(
 // shared directory at compile time. Inlined rather than fetched, for the reason [`crate::mark`]
 // is: this client fetches nothing from anywhere, and an icon file would be a second request on a
 // cold phone.
-const ELLIPSIS: &str = include_str!("../../adi-ui/icons/ellipsis.svg");
-const SCAN_LINE: &str = include_str!("../../adi-ui/icons/scan-line.svg");
-const CHEVRON_LEFT: &str = include_str!("../../adi-ui/icons/chevron-left.svg");
-const CHEVRON_RIGHT: &str = include_str!("../../adi-ui/icons/chevron-right.svg");
+const ELLIPSIS: &str = include_str!("../icons/ellipsis.svg");
+const SCAN_LINE: &str = include_str!("../icons/scan-line.svg");
+const CHEVRON_LEFT: &str = include_str!("../icons/chevron-left.svg");
+const CHEVRON_RIGHT: &str = include_str!("../icons/chevron-right.svg");
 
 /// One icon as markup: the paths from a Lucide file, in the frame §9 fixes — stroke 1.5, one of
 /// the four sizes, `currentColor` so it takes the ink of the text beside it.
