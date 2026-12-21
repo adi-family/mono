@@ -372,8 +372,18 @@ export const NodeSelector = memo(function NodeSelector({
           {count > 1 && <span className="text-[10px]">{count}</span>}
         </Button>
       ) : (
-        <Button {...shared} variant="ghost" size="sm" className="h-7 shrink-0 gap-1.5 px-2 text-xs">
-          <Network aria-hidden="true" className="size-3.5" />
+        <Button
+          {...shared}
+          variant="ghost"
+          size="sm"
+          className="border-border bg-card/70 hover:border-foreground/25 hover:bg-card h-7 shrink-0 gap-1.5 rounded-md border px-2.5 text-xs"
+        >
+          <span aria-hidden="true" className="bg-success size-1.5 shrink-0 rounded-full" />
+          <Network
+            aria-hidden="true"
+            strokeWidth={1.5}
+            className="text-muted-foreground size-3.5"
+          />
           <span className="max-w-32 truncate">{count === 1 ? names[0] : `${count} machines`}</span>
         </Button>
       )}

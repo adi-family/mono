@@ -102,7 +102,7 @@ export const ActiveThreadRow = memo(function ActiveThreadRow({
           {item.pendingQuestion && (
             <span
               aria-hidden="true"
-              className="flex size-4.5 shrink-0 items-center justify-center rounded-full bg-orange-500 text-[10px] font-semibold text-white"
+              className="bg-brand text-brand-foreground flex size-4.5 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-semibold"
             >
               1
             </span>
@@ -119,7 +119,7 @@ export const ActiveThreadRow = memo(function ActiveThreadRow({
           {item.age && (
             <time
               data-slot="app-conversation-time"
-              className="shrink-0 text-[10px] transition-opacity group-hover:opacity-0 group-focus-within:opacity-0"
+              className="shrink-0 font-mono text-[10px] transition-opacity group-hover:opacity-0 group-focus-within:opacity-0"
               dateTime={item.lastActivityIso}
               title={item.lastActivityTitle}
               aria-label={`Last activity: ${item.age}`}

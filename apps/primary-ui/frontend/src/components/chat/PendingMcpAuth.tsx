@@ -37,7 +37,7 @@ export function PendingMcpAuth({ item, source, cancelling, onCancel }: PendingMc
   return (
     <div
       data-slot="chat-mcp-auth"
-      className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/30 bg-primary/5 px-3.5 py-2.5 text-sm"
+      className="border-border border-t-brand bg-card mb-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-t-2 px-3.5 py-2.5 text-sm"
     >
       <div className="min-w-0 flex-1">
         <p className="font-medium text-foreground">
@@ -56,6 +56,7 @@ export function PendingMcpAuth({ item, source, cancelling, onCancel }: PendingMc
       <div className="flex shrink-0 items-center gap-1.5">
         <Button
           type="button"
+          variant="brand"
           size="sm"
           disabled={busy || cancelling}
           disabledReason={

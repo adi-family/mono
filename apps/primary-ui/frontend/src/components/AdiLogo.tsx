@@ -2,8 +2,12 @@ import { useId, type ComponentProps } from "react";
 
 import { cn } from "../lib/utils";
 
-// Exact monochrome Cut mark from adi-family/crates/adi-ui/src/mark.rs.
-export function AdiLogo({ className, ...props }: ComponentProps<"svg">) {
+// Exact Cut mark from adi-family/crates/adi-ui/src/mark.rs, with optional brand colors matching the ADI landing.
+export function AdiLogo({
+  className,
+  colored = false,
+  ...props
+}: ComponentProps<"svg"> & { colored?: boolean }) {
   const id = useId();
   const backMask = `${id}-back`;
   const middleMask = `${id}-middle`;
@@ -38,14 +42,14 @@ export function AdiLogo({ className, ...props }: ComponentProps<"svg">) {
         </mask>
       </defs>
       <path
-        fill="currentColor"
-        fillOpacity="0.52"
+        fill={colored ? "#8C8780" : "currentColor"}
+        fillOpacity={colored ? undefined : "0.52"}
         mask={`url(#${backMask})`}
         d="M72.29 68.00 L120.78 96.00 L120.78 152.00 L72.29 180.00 L23.79 152.00 L23.79 96.00 Z"
       />
       <path
-        fill="currentColor"
-        fillOpacity="0.74"
+        fill={colored ? "var(--brand)" : "currentColor"}
+        fillOpacity={colored ? undefined : "0.74"}
         mask={`url(#${middleMask})`}
         d="M127.71 68.00 L176.21 96.00 L176.21 152.00 L127.71 180.00 L79.22 152.00 L79.22 96.00 Z"
       />

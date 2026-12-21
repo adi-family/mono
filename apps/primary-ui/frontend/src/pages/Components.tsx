@@ -25,7 +25,15 @@ import { ChatExamples } from "../components/ChatExamples";
 import { CodeExample } from "../components/CodeExample";
 import { ScrollSidebarExample } from "../components/ScrollSidebarExample";
 
-const variants = ["default", "secondary", "outline", "ghost", "link", "destructive"] as const;
+const variants = [
+  "brand",
+  "default",
+  "secondary",
+  "outline",
+  "ghost",
+  "link",
+  "destructive",
+] as const;
 const sizes = ["sm", "default", "lg"] as const;
 const helpPositions = [
   "top-right",
@@ -36,7 +44,8 @@ const helpPositions = [
   "bottom-left",
 ] as const;
 
-const buttonCode = `<Button>Default</Button>
+const buttonCode = `<Button variant="brand">Brand</Button>
+<Button>Default</Button>
 <Button variant="secondary">Secondary</Button>
 <Button variant="outline">Outline</Button>
 <Button variant="ghost">Ghost</Button>

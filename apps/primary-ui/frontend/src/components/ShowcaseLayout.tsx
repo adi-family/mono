@@ -51,7 +51,7 @@ const ROUTE_LAYOUT: Record<RouteSection, RouteLayoutConfig> = {
     brand: "ADI",
     joined: false,
     secondaryNav: "none",
-    contentClassName: "flex",
+    contentClassName: "flex adi-dot-grid",
   },
   apps: {
     title: "Apps",
@@ -65,7 +65,6 @@ const ROUTE_LAYOUT: Record<RouteSection, RouteLayoutConfig> = {
     brand: "ADI",
     joined: true,
     secondaryNav: "chat",
-    darkSurface: true,
     hideNodeSelectorOnMobile: true,
     contentClassName: JOINED_CONTENT_CLASS,
   },
@@ -273,18 +272,21 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
       }
       secondaryNavigation={<SecondarySidebar kind={route.secondaryNav} />}
       secondaryNavigationProps={
-        hasTintedSidebar ? { className: "bg-muted/50 dark:bg-background" } : undefined
+        hasTintedSidebar ? { className: "bg-canvas/75 dark:bg-[#101010]" } : undefined
       }
       hideSecondaryNavigation={route.secondaryNav === "none"}
       topbar={
         <>
           <div className="flex min-w-0 items-center gap-2">
-            <span className="text-muted-foreground hidden text-sm sm:inline">{route.brand}</span>
+            <span className="text-muted-foreground hidden font-mono text-xs tracking-wider sm:inline">
+              {route.brand}
+            </span>
             <ChevronRight
               aria-hidden="true"
-              className="text-muted-foreground hidden size-3.5 sm:block"
+              strokeWidth={1.5}
+              className="text-muted-foreground/70 hidden size-3.5 sm:block"
             />
-            <h1 className="truncate text-sm font-medium">{route.title}</h1>
+            <h1 className="truncate text-sm font-semibold tracking-tight">{route.title}</h1>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <Button
@@ -299,9 +301,9 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
                   new KeyboardEvent("keydown", { code: "KeyK", metaKey: true, bubbles: true }),
                 )
               }
-              className="text-muted-foreground hover:text-foreground hidden h-7 gap-1.5 px-2 text-xs sm:inline-flex"
+              className="border-border bg-card/70 text-muted-foreground hover:border-foreground/25 hover:bg-card hover:text-foreground hidden h-7 gap-1.5 rounded-md border px-2 text-xs sm:inline-flex"
             >
-              <Search aria-hidden="true" className="size-3.5" />
+              <Search aria-hidden="true" strokeWidth={1.5} className="size-3.5" />
               <kbd className="font-mono text-[10px]">⌘K</kbd>
             </Button>
             {/* The chat and files pages hide this topbar on phones and show their own copy in the sidebar. */}

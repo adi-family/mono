@@ -12,6 +12,7 @@ const badgeVariants = cva(
         secondary: "border-transparent bg-secondary text-secondary-foreground",
         outline: "text-foreground",
         // States keep the neutral surface and carry their meaning in the dot and the word.
+        brand: "text-foreground [--badge-dot:var(--brand)]",
         success: "text-foreground [--badge-dot:var(--success)]",
         warning: "text-foreground [--badge-dot:var(--warning)]",
         destructive: "text-foreground [--badge-dot:var(--destructive)]",
@@ -28,7 +29,7 @@ type BadgeProps = React.ComponentProps<"span"> &
     dot?: boolean;
   };
 
-const stateVariants = new Set(["success", "warning", "destructive", "muted"]);
+const stateVariants = new Set(["brand", "success", "warning", "destructive", "muted"]);
 
 /** A short label for a kind or a state. The word says the state; the colour only repeats it. */
 function Badge({ className, variant, dot, children, ...props }: BadgeProps) {

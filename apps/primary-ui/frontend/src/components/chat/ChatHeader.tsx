@@ -122,7 +122,7 @@ export function ChatHeader({
           onClick={() => notifications.setArmed(!notifications.armed)}
         >
           {notifications.armed ? (
-            <BellRing className="text-primary size-3.5" aria-hidden="true" />
+            <BellRing className="text-brand size-3.5" aria-hidden="true" />
           ) : (
             <Bell className="size-3.5" aria-hidden="true" />
           )}

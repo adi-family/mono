@@ -144,7 +144,7 @@ function AppLayout({
         className={cn(
           joined
             ? cn(
-                "col-start-2 row-start-2 mr-3 mb-3 grid min-h-0 min-w-0 self-stretch overflow-hidden rounded-xl bg-background text-foreground md:mr-4 md:mb-4",
+                "border-border col-start-2 row-start-2 mr-3 mb-3 grid min-h-0 min-w-0 self-stretch overflow-hidden rounded-xl border bg-background text-foreground md:mr-4 md:mb-4",
                 showSecondaryNavigation
                   ? "grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] md:col-span-2 md:grid-cols-[var(--app-sidebar-width)_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]"
                   : "grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)]",
@@ -153,7 +153,7 @@ function AppLayout({
           surfaceProps?.className,
           focusMode &&
             joined &&
-            "col-span-1 col-start-1 row-start-1 m-0 rounded-none md:col-span-1 md:m-0",
+            "col-span-1 col-start-1 row-start-1 m-0 rounded-none border-0 md:col-span-1 md:m-0",
         )}
       >
         {hasSecondaryNavigation && (
@@ -163,7 +163,7 @@ function AppLayout({
             hidden={!showSecondaryNavigation}
             className={cn(
               joined
-                ? "col-start-1 row-start-1 z-40 min-h-0 min-w-0 self-stretch bg-background px-3 pb-3 md:z-10 md:overflow-hidden md:pt-3"
+                ? "border-border col-start-1 row-start-1 z-40 min-h-0 min-w-0 self-stretch bg-background px-3 pb-3 md:z-10 md:overflow-hidden md:border-r md:pt-3"
                 : "static col-start-2 row-start-2 z-40 min-w-0 self-start bg-transparent px-3 pb-3 md:sticky md:top-8 md:col-start-2 md:row-start-1 md:row-span-2 md:z-10 md:pt-3",
               joined && "relative",
               secondaryNavigationProps?.className,

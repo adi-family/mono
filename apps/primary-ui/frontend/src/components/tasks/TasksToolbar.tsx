@@ -327,7 +327,7 @@ export function TasksToolbar({
           role="radiogroup"
           aria-label="Task view"
           data-slot="tasks-view-switch"
-          className="bg-muted inline-flex h-8 items-center rounded-lg p-0.5 text-xs"
+          className="border-border bg-canvas/80 dark:bg-card/80 inline-flex h-8 items-center overflow-hidden rounded-lg border p-0.5 text-xs"
         >
           {(
             [
@@ -346,21 +346,21 @@ export function TasksToolbar({
                 data-view={opt.value}
                 onClick={() => onSwitchViewMode(opt.value)}
                 className={cn(
-                  "focus-visible:ring-ring inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors outline-none focus-visible:ring-2",
+                  "focus-visible:ring-ring inline-flex h-full cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors outline-none focus-visible:ring-2",
                   active
-                    ? "bg-background text-foreground font-medium shadow-xs"
+                    ? "bg-foreground text-background font-medium"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <Icon aria-hidden="true" strokeWidth={1.75} className="size-3.5 shrink-0" />
+                <Icon aria-hidden="true" strokeWidth={1.5} className="size-3.5 shrink-0" />
                 <span className="hidden sm:inline">{opt.label}</span>
               </button>
             );
           })}
         </div>
 
-        <label className="border-input text-muted-foreground focus-within:ring-ring flex h-8 min-w-44 items-center gap-2 rounded-lg border px-2.5 focus-within:ring-2 sm:min-w-52">
-          <Search aria-hidden="true" strokeWidth={2} className="size-3.5 shrink-0" />
+        <label className="border-input bg-card/60 text-muted-foreground focus-within:border-foreground/30 focus-within:ring-ring flex h-8 min-w-44 items-center gap-2 rounded-lg border px-2.5 transition-colors focus-within:ring-2 sm:min-w-52">
+          <Search aria-hidden="true" strokeWidth={1.5} className="size-3.5 shrink-0" />
           <input
             aria-label="Search tasks"
             placeholder="Search tasks"
@@ -382,12 +382,13 @@ export function TasksToolbar({
 
         <Button
           type="button"
+          variant="brand"
           size="sm"
           data-slot="task-new"
           className="h-8 gap-1.5 px-3 text-[13px]"
           onClick={onNewTask}
         >
-          <Plus aria-hidden="true" strokeWidth={2} className="size-3.5" />
+          <Plus aria-hidden="true" strokeWidth={1.75} className="size-3.5" />
           <span className="hidden sm:inline">New task</span>
         </Button>
       </div>

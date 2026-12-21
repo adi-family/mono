@@ -29,12 +29,12 @@ const pages: ReadonlyArray<{ to: string; label: string; icon: LucideIcon; end?: 
 ];
 
 // Phone widths show a bottom tab: icon over label, with colour alone marking the active tab.
-// Desktop keeps the compact rail button with its tinted active square.
+// Desktop keeps the compact rail button with a crisp 2px brand indicator and tinted active square.
 function tabClass(isActive: boolean) {
   return cn(
-    "focus-visible:ring-ring flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-md pt-1.5 pb-1 text-[11px] leading-none font-medium outline-none transition-colors focus-visible:ring-2 max-md:focus-visible:ring-inset md:size-9 md:flex-none md:gap-0 md:rounded-lg md:p-0",
+    "focus-visible:ring-ring relative flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-md pt-1.5 pb-1 text-[11px] leading-none font-medium outline-none transition-colors focus-visible:ring-2 max-md:focus-visible:ring-inset md:size-9 md:flex-none md:gap-0 md:rounded-lg md:p-0",
     isActive
-      ? "text-foreground md:bg-foreground/10"
+      ? "text-foreground md:bg-foreground/10 md:before:bg-brand md:before:absolute md:before:-left-1.5 md:before:top-2 md:before:bottom-2 md:before:w-[2px] md:before:rounded-full"
       : "text-muted-foreground hover:text-foreground md:hover:bg-foreground/5",
   );
 }
@@ -51,11 +51,8 @@ function TabIcon({
   return (
     <Icon
       aria-hidden="true"
-      className={cn(
-        "size-6 md:size-4",
-        active && "fill-current/15 stroke-[2.25] md:fill-none md:stroke-2",
-        className,
-      )}
+      strokeWidth={active ? 1.85 : 1.5}
+      className={cn("size-6 md:size-4", active && "fill-current/15 md:fill-none", className)}
     />
   );
 }
@@ -90,8 +87,8 @@ export const ShowcaseNavigation = memo(function ShowcaseNavigation({
           aria-current={homeActive ? "page" : undefined}
           className={tabClass(homeActive)}
         >
-          {/* The ADI mark is the Home icon on every width; it follows the tab colour. */}
-          <AdiLogo className="size-6 md:size-5" />
+          {/* The ADI mark is the Home icon on every width; uses the signature three-hex brand palette. */}
+          <AdiLogo colored className="size-6 md:size-5" />
           <span className="md:sr-only">Home</span>
         </Link>
       </div>

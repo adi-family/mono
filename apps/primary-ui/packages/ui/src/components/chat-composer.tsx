@@ -177,7 +177,10 @@ function ChatComposer({
     <form
       ref={setFormRef}
       data-slot="chat-composer"
-      className={cn("bg-background flex min-w-0 flex-col gap-2 rounded-xl border p-3", className)}
+      className={cn(
+        "bg-card border-input/90 focus-within:border-foreground/25 flex min-w-0 flex-col gap-2 rounded-xl border p-3 transition-colors",
+        className,
+      )}
       {...props}
       aria-busy={sending || isGenerating || undefined}
       onSubmit={submit}
@@ -380,7 +383,9 @@ function ChatComposer({
               sendingLabel
             ) : sendOnEnter ? (
               // Phones have no Shift + Enter; the keyboard hint only helps on wider screens.
-              <span className="hidden sm:inline">Enter to send · Shift + Enter for a new line</span>
+              <span className="hidden font-mono text-[11px] sm:inline">
+                Enter to send · Shift + Enter for a new line
+              </span>
             ) : (
               "Use the send button to send your message."
             )}
@@ -405,6 +410,7 @@ function ChatComposer({
         ) : (
           <Button
             type="submit"
+            variant="brand"
             size="icon"
             aria-label={sendLabel}
             disabled={cannotSend}

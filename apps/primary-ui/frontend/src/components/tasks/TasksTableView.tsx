@@ -131,8 +131,10 @@ export function TasksTableView({
                   onClick={() => onSelectTask(item.row.id)}
                   onDoubleClick={() => onFocusTask(item.row.id)}
                   className={cn(
-                    "border-border focus-visible:ring-ring grid w-full grid-cols-[minmax(0,1fr)_88px_56px_64px] items-center gap-4 border-b px-5 py-3.5 text-left text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset lg:px-7",
-                    isSelected ? "bg-muted/70" : "hover:bg-muted/40 bg-transparent",
+                    "border-border focus-visible:ring-ring relative grid w-full grid-cols-[minmax(0,1fr)_88px_56px_64px] items-center gap-4 border-b px-5 py-3.5 text-left text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset lg:px-7",
+                    isSelected
+                      ? "bg-accent/70 before:bg-brand before:absolute before:inset-y-0 before:left-0 before:w-[2px]"
+                      : "hover:bg-accent/40 bg-transparent",
                   )}
                 >
                   <span className="flex min-w-0 items-center gap-3">
@@ -148,8 +150,8 @@ export function TasksTableView({
                       >
                         {item.row.title}
                       </span>
-                      <span className="text-muted-foreground flex items-center gap-2 font-mono text-xs">
-                        <span className="shrink-0">{item.row.id}</span>
+                      <span className="text-muted-foreground flex items-center gap-2 font-mono text-[11px]">
+                        <span className="shrink-0 tracking-tight">{item.row.id}</span>
                         {projLabel && (
                           <span className="inline-flex min-w-0 items-center gap-1 font-sans">
                             <Folder
@@ -184,10 +186,7 @@ export function TasksTableView({
                         />
                         <span>{item.subsLabel}</span>
                         <span className="bg-border flex h-1 w-7 shrink-0 overflow-hidden rounded-full">
-                          <span
-                            className="bg-muted-foreground h-1"
-                            style={{ width: `${item.subsPct}%` }}
-                          />
+                          <span className="bg-brand/85 h-1" style={{ width: `${item.subsPct}%` }} />
                         </span>
                       </>
                     ) : (

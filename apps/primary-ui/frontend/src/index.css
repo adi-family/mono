@@ -8,55 +8,63 @@
 :root {
   color-scheme: light;
   --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --canvas: oklch(0.97 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --success: oklch(0.627 0.17 149.2);
-  --warning: oklch(0.72 0.16 70);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
+  --background: #ffffff;
+  --canvas: #f8f8f7;
+  --foreground: #0a0a0a;
+  --card: #ffffff;
+  --card-foreground: #0a0a0a;
+  --popover: #ffffff;
+  --popover-foreground: #0a0a0a;
+  --primary: #0a0a0a;
+  --primary-foreground: #fafafa;
+  --brand: #d6431c;
+  --brand-hover: #c23a15;
+  --brand-foreground: #ffffff;
+  --secondary: #f4f4f2;
+  --secondary-foreground: #171717;
+  --muted: #f4f4f2;
+  --muted-foreground: #6b6862;
+  --accent: #efefec;
+  --accent-foreground: #0a0a0a;
+  --destructive: #dc2626;
+  --success: #10b981;
+  --warning: #d97706;
+  --border: #d8d7d4;
+  --input: #d4d3cf;
+  --ring: #8a8780;
 }
 
 .dark {
   color-scheme: dark;
-  --background: oklch(0.145 0 0);
-  --canvas: oklch(0.205 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --success: oklch(0.765 0.19 150);
-  --warning: oklch(0.82 0.15 80);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
+  --background: #141414;
+  --canvas: #0b0b0b;
+  --foreground: #eceae6;
+  --card: #191919;
+  --card-foreground: #eceae6;
+  --popover: #1a1a1a;
+  --popover-foreground: #eceae6;
+  --primary: #eceae6;
+  --primary-foreground: #111111;
+  --brand: #e8532a;
+  --brand-hover: #d4441d;
+  --brand-foreground: #ffffff;
+  --secondary: #202020;
+  --secondary-foreground: #eceae6;
+  --muted: #1e1e1e;
+  --muted-foreground: #8f8c86;
+  --accent: #232323;
+  --accent-foreground: #eceae6;
+  --destructive: #e25c5c;
+  --success: #10b981;
+  --warning: #e0a84b;
+  --border: rgba(255, 255, 255, 0.09);
+  --input: rgba(255, 255, 255, 0.14);
+  --ring: #6f6c67;
 }
 
 @theme inline {
+  --font-sans: "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --color-background: var(--background);
   --color-canvas: var(--canvas);
   --color-foreground: var(--foreground);
@@ -66,6 +74,9 @@
   --color-popover-foreground: var(--popover-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
+  --color-brand: var(--brand);
+  --color-brand-hover: var(--brand-hover);
+  --color-brand-foreground: var(--brand-foreground);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
@@ -92,8 +103,27 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-canvas text-foreground;
+    @apply bg-canvas text-foreground font-sans antialiased;
+    font-feature-settings: "tnum" 1;
   }
+  code,
+  kbd,
+  pre,
+  .font-mono {
+    font-feature-settings:
+      "zero" 1,
+      "tnum" 1;
+  }
+}
+
+/* Subtle engineering dot-grid canvas inspired by the ADI landing diagram stages. */
+.adi-dot-grid {
+  background-image: radial-gradient(circle, rgba(10, 10, 10, 0.085) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.dark .adi-dot-grid {
+  background-image: radial-gradient(circle, rgba(236, 234, 230, 0.065) 1px, transparent 1px);
 }
 
 /* Chat prose uses semantic Markdown elements; preformatted tool output is outside this scope. */

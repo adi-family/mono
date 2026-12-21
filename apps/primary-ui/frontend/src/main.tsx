@@ -6,6 +6,8 @@ import { BrowserRouter } from "react-router-dom";
 import App from "./App";
 import { installChunkErrorRecovery } from "./lib/lazy-retry";
 import { initPwa } from "./lib/pwa";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "./index.css";
 
 installChunkErrorRecovery();

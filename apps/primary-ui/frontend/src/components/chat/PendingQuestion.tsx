@@ -58,7 +58,7 @@ export function PendingQuestion({ ask, onAnswer }: PendingQuestionProps) {
   return (
     <form
       data-slot="app-chat-question"
-      className="min-w-0 space-y-4 rounded-xl border p-4"
+      className="border-border border-t-brand bg-card min-w-0 space-y-4 rounded-xl border border-t-2 p-4"
       aria-label={ask.headline || "Agent question"}
       aria-busy={sending || undefined}
       onSubmit={submit}
@@ -147,6 +147,7 @@ export function PendingQuestion({ ask, onAnswer }: PendingQuestionProps) {
       <Button
         data-slot="app-chat-answer-submit"
         type="submit"
+        variant="brand"
         size="sm"
         disabled={sending || !hasAnswer}
         disabledReason={
