@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Filter, MessageSquarePlus, Plus, Search, X } from "lucide-react";
+import { Filter, FolderKanban, MessageSquarePlus, Plus, Search, X } from "lucide-react";
 
 import { Button, cn, useLocalStorageState } from "@design-system/ui";
 
@@ -32,6 +32,23 @@ import {
 } from "../lib/user-profiles";
 import { loadUsers, usersKey } from "../lib/users";
 import {
+  ALL_FOLDER_ID,
+  activeFolderPreferenceKey,
+  activeFolderStorageCodec,
+  computeFolderBadge,
+  folderAgentItemKey,
+  folderItemKeyFromSidebarKey,
+  folderPinnedItemKey,
+  folderRoomItemKey,
+  folderThreadItemKey,
+  folderUserItemKey,
+  matchesChatFolder,
+  moveChatFolder,
+  setItemInChatFolder,
+  type ChatFolderBadge,
+  type ChatFolderMatchCandidate,
+} from "../lib/chat-folders";
+import {
   activeThreadConversations,
   conversationFilters,
   conversationSections,
@@ -58,6 +75,8 @@ import { NodeSelector } from "./NodeSelector";
 import { ActiveThreadsSection } from "./chat-sidebar/ActiveThreadsSection";
 import { AgentDragPreview } from "./chat-sidebar/AgentCardContent";
 import { AgentMachinePopover } from "./chat-sidebar/AgentMachinePopover";
+import { ChatFoldersDialog, type ChatFolderPickableItem } from "./chat-sidebar/ChatFoldersDialog";
+import { ChatFolderTabs } from "./chat-sidebar/ChatFolderTabs";
 import { ConversationSectionItem } from "./chat-sidebar/ConversationSectionItem";
 import {
   CUSTOM_CHAT_KEY_PREFIX,
@@ -76,7 +95,7 @@ import {
   type AgentMachinePopoverHandle,
   type SidebarSectionActions,
 } from "./chat-sidebar/sidebar-utils";
-import { useAgentDrag } from "./chat-sidebar/useAgentDrag";
+import { mergeReorderedSubset, useAgentDrag } from "./chat-sidebar/useAgentDrag";
 
 export function AppChatSidebar() {
   const {
@@ -89,6 +108,10 @@ export function AppChatSidebar() {
     agentsLoading,
     featuredAgents,
     featuredUsers,
+    chatFolders,
+    updateChatFolders,
+    saveChatFolder,
+    deleteChatFolder,
     hasUserConfig,
     seenFindAgent,
     markFindAgentSeen,
@@ -124,6 +147,16 @@ export function AppChatSidebar() {
     [],
     agentOrderStorageCodec,
   );
+  const [storedActiveFolderId, setActiveFolderId] = useLocalStorageState<string>(
+    activeFolderPreferenceKey,
+    ALL_FOLDER_ID,
+    activeFolderStorageCodec,
+  );
+  const [foldersDialog, setFoldersDialog] = useState<{
+    open: boolean;
+    editFolderId?: string | null;
+    createWithItem?: ChatFolderPickableItem | null;
+  }>({ open: false });
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [findAgentOpen, setFindAgentOpen] = useState(false);
   const [findDialogMode, setFindDialogMode] = useState<"browse" | "custom">("browse");
@@ -309,7 +342,14 @@ export function AppChatSidebar() {
   const hoverPopoverRef = useRef<AgentMachinePopoverHandle>(null);
   const filterRef = useRef<HTMLButtonElement>(null);
   const findAgentRef = useRef<HTMLButtonElement>(null);
+  const folderTabRefs = useRef(new Map<string, HTMLElement>());
   const navigationId = useId();
+
+  const activeFolder = useMemo(
+    () => chatFolders.find((folder) => folder.id === storedActiveFolderId) ?? null,
+    [chatFolders, storedActiveFolderId],
+  );
+  const activeFolderId = activeFolder ? activeFolder.id : ALL_FOLDER_ID;
 
   const effectiveAgentOrder = useMemo(() => {
     if (agentOrder.length > 0) return agentOrder;
@@ -321,6 +361,12 @@ export function AppChatSidebar() {
     });
   }, [agentOrder, featuredAgents]);
 
+  const activeBaseOrder = useMemo(
+    () =>
+      activeFolder && activeFolder.order.length > 0 ? activeFolder.order : effectiveAgentOrder,
+    [activeFolder, effectiveAgentOrder],
+  );
+
   const dismissMenus = () => {
     setFilterMenuOpen(false);
     setContextTarget(null);
@@ -329,24 +375,65 @@ export function AppChatSidebar() {
   };
 
   const orderedKeysRef = useRef<string[]>([]);
-  const { agentDrag, sectionRefs, suppressClickKeyRef, beginAgentDrag } = useAgentDrag({
-    orderedKeysRef,
-    query,
-    effectiveAgentOrder,
-    featuredAgents,
-    setAgentOrder,
-    updateFeaturedAgents,
-    onDragStart: () => {
-      dismissMenus();
-      hoverPopoverRef.current?.hide();
-    },
-  });
+  const folderCandidatesByKeyRef = useRef(new Map<string, ChatFolderMatchCandidate>());
+
+  const { agentDrag, dropTargetFolderId, sectionRefs, suppressClickKeyRef, beginAgentDrag } =
+    useAgentDrag({
+      orderedKeysRef,
+      query,
+      effectiveAgentOrder,
+      featuredAgents,
+      setAgentOrder,
+      updateFeaturedAgents,
+      onCommitOrder: activeFolder
+        ? (reorderedSubset) => {
+            const nextOrder = mergeReorderedSubset(activeFolder.order, reorderedSubset);
+            saveChatFolder({ ...activeFolder, order: nextOrder });
+          }
+        : undefined,
+      folderTabRefs,
+      onDropOnFolder: (draggedKey, folderId) => {
+        const folder = chatFolders.find((entry) => entry.id === folderId);
+        if (!folder) return;
+        const folderKey = folderItemKeyFromSidebarKey(draggedKey);
+        if (!folderKey) return;
+        const candidate = folderCandidatesByKeyRef.current.get(folderKey) ?? {
+          folderKey,
+          type: folderKey.startsWith(CUSTOM_CHAT_KEY_PREFIX)
+            ? ("rooms" as const)
+            : folderKey.startsWith("pinned:")
+              ? ("pinned" as const)
+              : ("agents" as const),
+        };
+        saveChatFolder(setItemInChatFolder(folder, candidate, true));
+      },
+      onDragStart: () => {
+        dismissMenus();
+        hoverPopoverRef.current?.hide();
+      },
+    });
 
   const noStarredAgents =
     group === "agent" &&
     filter === "starred" &&
+    !searchText &&
+    !activeFolder &&
     !agentsLoading &&
     !newChatAgents.some((item) => item.starred);
+
+  // Agents explicitly included in the active folder survive `filter === "starred"` so placing an
+  // unstarred agent into a custom folder actually shows it inside that folder.
+  const activeFolderIncludedAgentKeys = useMemo(() => {
+    if (!activeFolder) return undefined;
+    const set = new Set<string>();
+    for (const agent of newChatAgents) {
+      const folderKey = folderAgentItemKey(agent.name, agent.source);
+      if (activeFolder.include_items.includes(folderKey)) {
+        set.add(JSON.stringify([sourceKey(agent.source), agent.name]));
+      }
+    }
+    return set.size > 0 ? set : undefined;
+  }, [activeFolder, newChatAgents]);
 
   const dragPreviewOrder = agentDrag?.previewOrder;
   const stableSectionsRef = useRef(new Map<string, ConversationSection>());
@@ -357,6 +444,7 @@ export function AppChatSidebar() {
           agents: newChatAgents,
           filter,
           agentOrder: dragPreviewOrder ?? effectiveAgentOrder,
+          includeAgentKeys: activeFolderIncludedAgentKeys,
         });
     const nextMap = new Map<string, ConversationSection>();
     const stabilized = raw.map((section) => {
@@ -377,8 +465,9 @@ export function AppChatSidebar() {
     filter,
     dragPreviewOrder,
     effectiveAgentOrder,
+    activeFolderIncludedAgentKeys,
   ]);
-  const activeOrder = dragPreviewOrder ?? effectiveAgentOrder;
+  const activeOrder = dragPreviewOrder ?? activeBaseOrder;
 
   const allPinnedChats = useMemo(
     () => (noStarredAgents ? [] : pinnedConversations(loadedActiveThreads, conversations, "")),
@@ -408,19 +497,299 @@ export function AppChatSidebar() {
     }
   }, [allPinnedChats, loadedActiveThreads, conversations, agentOrder, setAgentOrder]);
 
+  const allActiveThreads = useMemo(
+    () =>
+      group === "agent" && !noStarredAgents
+        ? activeThreadConversations(loadedActiveThreads, "", now)
+        : [],
+    [group, noStarredAgents, loadedActiveThreads, now],
+  );
+  const activeThreads = useMemo(
+    () =>
+      group === "agent" && !noStarredAgents
+        ? activeThreadConversations(loadedActiveThreads, query, now)
+        : [],
+    [group, noStarredAgents, loadedActiveThreads, query, now],
+  );
+
+  // Full set of folder candidates (unfiltered by active folder or search) for live tab badges,
+  // drag-to-folder lookup, and the folder editor picker.
+  const allFolderItems = useMemo<ChatFolderPickableItem[]>(() => {
+    const list: ChatFolderPickableItem[] = [];
+    const seenKeys = new Set<string>();
+    const pushUnique = (item: ChatFolderPickableItem) => {
+      if (seenKeys.has(item.folderKey)) return;
+      seenKeys.add(item.folderKey);
+      list.push(item);
+    };
+
+    for (const room of allCustomChats) {
+      if (!includeHidden && room.hidden) continue;
+      pushUnique({
+        folderKey: folderRoomItemKey(room.id, room.source),
+        type: "rooms",
+        source: room.source,
+        running: room.running_agents.length > 0,
+        label: room.title,
+        subtitle: room.source ?? "Custom chat",
+      });
+    }
+    for (const conv of allPinnedChats) {
+      pushUnique({
+        folderKey: folderPinnedItemKey(conv),
+        type: "pinned",
+        source: conv.source,
+        project: conv.project,
+        projectName: conv.projectName,
+        needsAnswer: Boolean(conv.pendingQuestion),
+        running: conv.running,
+        label: conv.title || "Pinned chat",
+        subtitle: conv.agentDisplayName ?? conv.agent,
+      });
+    }
+    for (const section of sections) {
+      if (!section.agent) continue;
+      const meta = section.agent;
+      pushUnique({
+        folderKey: folderAgentItemKey(meta.name, meta.source),
+        type: "agents",
+        source: meta.source,
+        project: meta.record?.project,
+        needsAnswer: meta.attentionCount > 0,
+        running: meta.status === "running",
+        label: meta.displayName,
+        subtitle: meta.source ?? "This machine",
+      });
+    }
+    const explicitlyIncludedKeys = new Set(chatFolders.flatMap((f) => f.include_items));
+    for (const agent of newChatAgents) {
+      const folderKey = folderAgentItemKey(agent.name, agent.source);
+      if (!agent.starred && !explicitlyIncludedKeys.has(folderKey)) continue;
+      pushUnique({
+        folderKey,
+        type: "agents",
+        source: agent.source,
+        project: agent.project,
+        running: agent.running,
+        label: agent.displayName ?? agent.name,
+        subtitle: agent.source ?? "This machine",
+      });
+    }
+    for (const user of starredUsers) {
+      pushUnique({
+        folderKey: folderUserItemKey(user.petname, user.source),
+        type: "users",
+        source: user.source,
+        label: user.label,
+        subtitle: `@${user.petname}`,
+      });
+    }
+    for (const conv of allActiveThreads) {
+      pushUnique({
+        folderKey: folderThreadItemKey(conv),
+        type: "threads",
+        source: conv.source,
+        project: conv.project,
+        projectName: conv.projectName,
+        needsAnswer: Boolean(conv.pendingQuestion),
+        running: conv.running,
+        label: conv.title || "Active thread",
+        subtitle: conv.agentDisplayName ?? conv.agent,
+      });
+    }
+    return list;
+  }, [
+    allCustomChats,
+    includeHidden,
+    allPinnedChats,
+    sections,
+    newChatAgents,
+    chatFolders,
+    starredUsers,
+    allActiveThreads,
+  ]);
+
+  // Complete pickable catalog for the Chat Folders modal (includes unstarred agents and all
+  // paired fleet users so search inside the folder editor finds everything).
+  const pickerFolderItems = useMemo<ChatFolderPickableItem[]>(() => {
+    const list: ChatFolderPickableItem[] = [...allFolderItems];
+    const seenKeys = new Set(list.map((item) => item.folderKey));
+    for (const agent of newChatAgents) {
+      const folderKey = folderAgentItemKey(agent.name, agent.source);
+      if (seenKeys.has(folderKey)) continue;
+      seenKeys.add(folderKey);
+      list.push({
+        folderKey,
+        type: "agents",
+        source: agent.source,
+        project: agent.project,
+        running: agent.running,
+        label: agent.displayName ?? agent.name,
+        subtitle: agent.source ?? "This machine",
+      });
+    }
+    for (const node of fleetUsersQuery.data?.nodes ?? []) {
+      const folderKey = folderUserItemKey(node.petname);
+      if (seenKeys.has(folderKey)) continue;
+      seenKeys.add(folderKey);
+      list.push({
+        folderKey,
+        type: "users",
+        label: node.nickname.trim() || node.petname,
+        subtitle: `@${node.petname}`,
+      });
+    }
+    return list;
+  }, [allFolderItems, newChatAgents, fleetUsersQuery.data]);
+
+  folderCandidatesByKeyRef.current = new Map(allFolderItems.map((item) => [item.folderKey, item]));
+
+  const folderBadges = useMemo(() => {
+    const map = new Map<string, ChatFolderBadge>();
+    for (const folder of chatFolders) {
+      map.set(folder.id, computeFolderBadge(folder, allFolderItems));
+    }
+    return map;
+  }, [chatFolders, allFolderItems]);
+
+  const allBadge = useMemo<ChatFolderBadge>(() => {
+    let attentionCount = 0;
+    let runningCount = 0;
+    for (const item of allFolderItems) {
+      if (item.needsAnswer) attentionCount += 1;
+      if (item.running) runningCount += 1;
+    }
+    return { attentionCount, runningCount, totalCount: allFolderItems.length };
+  }, [allFolderItems]);
+
+  const availableRemoteNodes = useMemo(
+    () => fleetNodes.filter((n) => !n.locked).map((n) => n.node),
+    [fleetNodes],
+  );
+  const availableProjects = useMemo(() => {
+    const set = new Set<string>();
+    for (const agent of newChatAgents) {
+      if (agent.project?.trim()) set.add(agent.project.trim());
+    }
+    for (const conv of conversations) {
+      const p = (conv.projectName ?? conv.project)?.trim();
+      if (p) set.add(p);
+    }
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [newChatAgents, conversations]);
+
+  const folderCustomChats = useMemo(() => {
+    if (!activeFolder) return visibleCustomChats;
+    return visibleCustomChats.filter((room) =>
+      matchesChatFolder(activeFolder, {
+        folderKey: folderRoomItemKey(room.id, room.source),
+        type: "rooms",
+        source: room.source,
+      }),
+    );
+  }, [activeFolder, visibleCustomChats]);
+
+  const folderPinnedChats = useMemo(() => {
+    if (!activeFolder) return pinnedChats;
+    return pinnedChats.filter((conv) =>
+      matchesChatFolder(activeFolder, {
+        folderKey: folderPinnedItemKey(conv),
+        type: "pinned",
+        source: conv.source,
+        project: conv.project,
+        projectName: conv.projectName,
+      }),
+    );
+  }, [activeFolder, pinnedChats]);
+
+  const folderSections = useMemo(() => {
+    if (!activeFolder) return sections;
+    const out: ConversationSection[] = [];
+    for (const section of sections) {
+      if (section.agent) {
+        const meta = section.agent;
+        if (
+          matchesChatFolder(activeFolder, {
+            folderKey: folderAgentItemKey(meta.name, meta.source),
+            type: "agents",
+            source: meta.source,
+            project: meta.record?.project,
+          })
+        ) {
+          out.push(section);
+        }
+        continue;
+      }
+      const matchingConvs = section.conversations.filter((conv) =>
+        matchesChatFolder(activeFolder, {
+          folderKey: folderAgentItemKey(conv.agent, conv.source),
+          type: "agents",
+          source: conv.source,
+          project: conv.project,
+          projectName: conv.projectName,
+        }),
+      );
+      if (matchingConvs.length > 0) {
+        out.push({ ...section, conversations: matchingConvs });
+      }
+    }
+    return out;
+  }, [activeFolder, sections]);
+
+  const folderStarredUsers = useMemo(() => {
+    if (!activeFolder) return starredUsers;
+    const out: StarredUserItem[] = starredUsers.filter((user) =>
+      matchesChatFolder(activeFolder, {
+        folderKey: folderUserItemKey(user.petname, user.source),
+        type: "users",
+        source: user.source,
+      }),
+    );
+    const seen = new Set(out.map((u) => folderUserItemKey(u.petname, u.source)));
+    for (const node of fleetUsersQuery.data?.nodes ?? []) {
+      const folderKey = folderUserItemKey(node.petname);
+      if (seen.has(folderKey) || !activeFolder.include_items.includes(folderKey)) continue;
+      const label = node.nickname.trim() || node.petname;
+      if (searchText && !`${label} ${node.petname}`.toLocaleLowerCase().includes(searchText)) {
+        continue;
+      }
+      seen.add(folderKey);
+      out.push({
+        petname: node.petname,
+        label,
+        active: Boolean(node.active),
+        node,
+      });
+    }
+    return out;
+  }, [activeFolder, starredUsers, fleetUsersQuery.data, searchText]);
+
+  const folderActiveThreads = useMemo(() => {
+    if (!activeFolder) return activeThreads;
+    return activeThreads.filter((conv) =>
+      matchesChatFolder(activeFolder, {
+        folderKey: folderThreadItemKey(conv),
+        type: "threads",
+        source: conv.source,
+        project: conv.project,
+        projectName: conv.projectName,
+      }),
+    );
+  }, [activeFolder, activeThreads]);
+
   type UnifiedSidebarItem =
     | { kind: "section"; key: string; section: ConversationSection }
     | {
         kind: "room";
         key: string;
-        room: (typeof visibleCustomChats)[number];
+        room: (typeof folderCustomChats)[number];
         updatedAt: number;
       }
     | { kind: "pinned"; key: string; conversation: Conversation };
 
   const unifiedItems = useMemo<UnifiedSidebarItem[]>(() => {
     const items: UnifiedSidebarItem[] = [];
-    for (const room of visibleCustomChats) {
+    for (const room of folderCustomChats) {
       items.push({
         kind: "room",
         key: customChatItemKey(room.id, room.source),
@@ -428,18 +797,18 @@ export function AppChatSidebar() {
         updatedAt: room.updated_at,
       });
     }
-    for (const conversation of pinnedChats) {
+    for (const conversation of folderPinnedChats) {
       items.push({
         kind: "pinned",
         key: pinnedChatItemKey(conversation),
         conversation,
       });
     }
-    for (const section of sections) {
+    for (const section of folderSections) {
       items.push({ kind: "section", key: section.key, section });
     }
     return orderUnifiedSidebarItems(items, activeOrder, group);
-  }, [activeOrder, group, visibleCustomChats, pinnedChats, sections]);
+  }, [activeOrder, group, folderCustomChats, folderPinnedChats, folderSections]);
 
   const draggableKeys = useMemo(
     () =>
@@ -450,29 +819,22 @@ export function AppChatSidebar() {
   );
   orderedKeysRef.current = draggableKeys;
 
-  const activeThreads = useMemo(
-    () =>
-      group === "agent" && !noStarredAgents
-        ? activeThreadConversations(loadedActiveThreads, query, now)
-        : [],
-    [group, noStarredAgents, loadedActiveThreads, query, now],
-  );
-
   const draggedSection = agentDrag
-    ? sections.find((section) => section.key === agentDrag.key)
+    ? folderSections.find((section) => section.key === agentDrag.key)
     : undefined;
   const draggedRoom = agentDrag
-    ? visibleCustomChats.find((room) => customChatItemKey(room.id, room.source) === agentDrag.key)
+    ? folderCustomChats.find((room) => customChatItemKey(room.id, room.source) === agentDrag.key)
     : undefined;
   const draggedPinned = agentDrag
-    ? pinnedChats.find((conversation) => pinnedChatItemKey(conversation) === agentDrag.key)
+    ? folderPinnedChats.find((conversation) => pinnedChatItemKey(conversation) === agentDrag.key)
     : undefined;
-  const count = sections.reduce((total, section) => total + section.conversations.length, 0);
+  const count = folderSections.reduce((total, section) => total + section.conversations.length, 0);
   const hasVisibleContent =
-    visibleCustomChats.length > 0 ||
-    pinnedChats.length > 0 ||
-    starredUsers.length > 0 ||
-    (group === "agent" ? sections.length > 0 || activeThreads.length > 0 : count > 0);
+    folderCustomChats.length > 0 ||
+    folderPinnedChats.length > 0 ||
+    folderStarredUsers.length > 0 ||
+    (group === "agent" ? folderSections.length > 0 || folderActiveThreads.length > 0 : count > 0);
+  const canDragItems = !searchText && (draggableKeys.length > 1 || chatFolders.length > 0);
   const sourceCount = Number(sources.local) + sources.nodes.length;
 
   const filterLabel = conversationFilters.find((option) => option.value === filter)?.label;
@@ -647,6 +1009,24 @@ export function AppChatSidebar() {
           <h2 className="mr-auto pl-1 text-sm font-semibold">Chats</h2>
           <NodeSelector mobileOnly />
           <Button
+            variant="ghost"
+            size="icon"
+            className={cn(
+              "size-7 shrink-0",
+              activeFolder
+                ? "text-foreground bg-foreground/8"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            aria-label="Chat folders"
+            title={activeFolder ? `Chat folders (${activeFolder.name})` : "Chat folders"}
+            onClick={() => {
+              dismissMenus();
+              setFoldersDialog({ open: true });
+            }}
+          >
+            <FolderKanban aria-hidden="true" className="size-3.5" />
+          </Button>
+          <Button
             ref={filterRef}
             variant="ghost"
             size="icon"
@@ -691,6 +1071,33 @@ export function AppChatSidebar() {
           />
         </div>
 
+        {chatFolders.length > 0 && (
+          <ChatFolderTabs
+            folders={chatFolders}
+            activeFolderId={activeFolderId}
+            badges={folderBadges}
+            allBadge={allBadge}
+            dropTargetFolderId={dropTargetFolderId}
+            folderTabRefs={folderTabRefs}
+            onSelectFolder={setActiveFolderId}
+            onManageFolders={() => {
+              dismissMenus();
+              setFoldersDialog({ open: true });
+            }}
+            onEditFolder={(folderId) => {
+              dismissMenus();
+              setFoldersDialog({ open: true, editFolderId: folderId });
+            }}
+            onMoveFolder={(folderId, delta) => {
+              updateChatFolders(moveChatFolder(chatFolders, folderId, delta));
+            }}
+            onDeleteFolder={(folderId) => {
+              if (activeFolderId === folderId) setActiveFolderId(ALL_FOLDER_ID);
+              deleteChatFolder(folderId);
+            }}
+          />
+        )}
+
         {(customActionError || localCustomChatsResult?.isError) && (
           <div
             role="alert"
@@ -733,7 +1140,7 @@ export function AppChatSidebar() {
           {unifiedItems.map((item) => {
             if (item.kind === "room") {
               const isDragging = agentDrag?.key === item.key;
-              const canDragRoom = !hasQuery && draggableKeys.length > 1;
+              const canDragRoom = canDragItems;
               return (
                 <CustomChatSidebarRow
                   key={item.key}
@@ -768,7 +1175,7 @@ export function AppChatSidebar() {
 
             if (item.kind === "pinned") {
               const isDragging = agentDrag?.key === item.key;
-              const canDragPinned = !hasQuery && draggableKeys.length > 1;
+              const canDragPinned = canDragItems;
               const isPinnedActive = Boolean(
                 !activeCustomChatId && active && sameConversation(item.conversation, active),
               );
@@ -819,7 +1226,7 @@ export function AppChatSidebar() {
                 ? activeConversationHref
                 : null;
             const isDragging = agentMeta !== undefined && agentDrag?.key === section.key;
-            const canDragAgent = agentMeta !== undefined && !hasQuery && draggableKeys.length > 1;
+            const canDragAgent = agentMeta !== undefined && canDragItems;
             return (
               <ConversationSectionItem
                 key={section.key}
@@ -841,7 +1248,7 @@ export function AppChatSidebar() {
           })}
 
           <StarredUsersSection
-            starredUsers={starredUsers}
+            starredUsers={folderStarredUsers}
             userProfiles={userProfilesBySource.get(sourceKey(undefined))}
             onOpenUser={(user) => void openDirectUserChat(user)}
             onUserContextMenu={(user, event) => {
@@ -858,25 +1265,51 @@ export function AppChatSidebar() {
           />
 
           <ActiveThreadsSection
-            activeThreads={activeThreads}
+            activeThreads={folderActiveThreads}
             activeHref={activeThreadHref}
             sourceCount={sourceCount}
             now={now}
             actionsRef={sectionActionsRef}
           />
 
-          {!hasVisibleContent && (
-            <SidebarEmptyState
-              isLoading={isLoading}
-              conversationCount={conversations.length}
-              hasQuery={hasQuery}
-              indexFailing={indexFailing}
-              filter={filter}
-              group={group}
-              onOpenFindAgent={() => openFindAgent("browse")}
-              onChangeFilter={() => filterRef.current?.click()}
-            />
-          )}
+          {!hasVisibleContent &&
+            (activeFolder && !hasQuery ? (
+              <div className="px-3 py-8 text-center">
+                <p className="text-sm font-medium">No chats in “{activeFolder.name}”</p>
+                <p className="text-muted-foreground mt-1 text-xs">
+                  Add chats or rules to this folder, or drag any chat onto its tab.
+                </p>
+                <div className="mt-3 flex items-center justify-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setFoldersDialog({ open: true, editFolderId: activeFolder.id })}
+                  >
+                    Edit folder
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setActiveFolderId(ALL_FOLDER_ID)}
+                  >
+                    All chats
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <SidebarEmptyState
+                isLoading={isLoading}
+                conversationCount={conversations.length}
+                hasQuery={hasQuery}
+                indexFailing={indexFailing}
+                filter={filter}
+                group={group}
+                onOpenFindAgent={() => openFindAgent("browse")}
+                onChangeFilter={() => filterRef.current?.click()}
+              />
+            ))}
         </nav>
 
         <div className="border-border/60 mt-2 flex shrink-0 items-center gap-1 border-t pt-2">
@@ -918,6 +1351,7 @@ export function AppChatSidebar() {
           key={conversationHref(contextTarget.conversation)}
           target={contextTarget}
           onClose={() => setContextTarget(null)}
+          onCreateFolderWithItem={(item) => setFoldersDialog({ open: true, createWithItem: item })}
         />
       )}
       {agentContextTarget && (
@@ -928,6 +1362,7 @@ export function AppChatSidebar() {
           ])}
           target={agentContextTarget}
           onClose={() => setAgentContextTarget(null)}
+          onCreateFolderWithItem={(item) => setFoldersDialog({ open: true, createWithItem: item })}
         />
       )}
       {customContextTarget && (
@@ -948,6 +1383,25 @@ export function AppChatSidebar() {
             openFindAgent("custom", [{ kind: "user", id: user.petname, label: user.label }])
           }
           onUnstarUser={(user) => toggleFeaturedUser(user.petname, user.source)}
+          onCreateFolderWithItem={(item) => setFoldersDialog({ open: true, createWithItem: item })}
+        />
+      )}
+      {foldersDialog.open && (
+        <ChatFoldersDialog
+          folders={chatFolders}
+          items={pickerFolderItems}
+          remoteNodes={availableRemoteNodes}
+          projects={availableProjects}
+          initialEditFolderId={foldersDialog.editFolderId}
+          initialCreateWithItem={foldersDialog.createWithItem}
+          onSaveFolder={saveChatFolder}
+          onDeleteFolder={(folderId) => {
+            if (activeFolderId === folderId) setActiveFolderId(ALL_FOLDER_ID);
+            deleteChatFolder(folderId);
+          }}
+          onReorderFolders={updateChatFolders}
+          onSelectFolder={setActiveFolderId}
+          onClose={() => setFoldersDialog({ open: false })}
         />
       )}
       {filterMenuOpen && <SidebarFilterMenu anchor={filterRef} onClose={closeFilterMenu} />}

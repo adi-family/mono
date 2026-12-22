@@ -5,17 +5,22 @@ import { useForm } from "react-hook-form";
 import { copyAdiRef } from "../lib/adi-refs";
 import type { Agent } from "../lib/app-chat";
 import { useChatSelection } from "../lib/app-chat-selection";
+import { folderAgentItemKey } from "../lib/chat-folders";
 import { AgentAvatarDialog } from "./AgentAvatarPicker";
+import type { ChatFolderPickableItem } from "./chat-sidebar/ChatFoldersDialog";
+import { FolderMembershipMenuSection } from "./chat-sidebar/FolderMembershipMenuSection";
 
 export type AgentContextTarget = { agent: Agent; x: number; y: number; trigger: HTMLElement };
 export function AgentContextMenu({
   target,
   onClose,
+  onCreateFolderWithItem,
 }: {
   target: AgentContextTarget;
   onClose: () => void;
+  onCreateFolderWithItem?: (item: ChatFolderPickableItem) => void;
 }) {
-  const { setAgentOverride, toggleFeaturedAgent } = useChatSelection();
+  const { setAgentOverride, toggleFeaturedAgent, chatFolders, saveChatFolder } = useChatSelection();
   const element = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: target.x, top: target.y });
   const [renaming, setRenaming] = useState(false);
@@ -200,6 +205,30 @@ export function AgentContextMenu({
             <span className="flex-1">Change avatar</span>
             <span className="text-muted-foreground text-[10px]">All users</span>
           </button>
+          <FolderMembershipMenuSection
+            folders={chatFolders}
+            candidate={{
+              folderKey: folderAgentItemKey(target.agent.name, target.agent.source),
+              type: "agents",
+              source: target.agent.source,
+              project: target.agent.project,
+            }}
+            onSaveFolder={saveChatFolder}
+            onCreateFolderWithItem={
+              onCreateFolderWithItem
+                ? () =>
+                    onCreateFolderWithItem({
+                      folderKey: folderAgentItemKey(target.agent.name, target.agent.source),
+                      type: "agents",
+                      source: target.agent.source,
+                      project: target.agent.project,
+                      label: target.agent.displayName ?? target.agent.name,
+                      subtitle: target.agent.source ?? "This machine",
+                    })
+                : undefined
+            }
+            onClose={() => close(false)}
+          />
         </>
       )}
       <p className="text-muted-foreground px-2 py-1 text-xs">

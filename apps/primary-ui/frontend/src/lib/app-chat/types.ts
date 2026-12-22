@@ -10,10 +10,25 @@ export interface FleetNode {
   locked: boolean;
 }
 
+export type ChatFolderItemType = "agents" | "rooms" | "users" | "pinned" | "threads";
+
+export interface ChatFolder {
+  id: string;
+  name: string;
+  icon?: string;
+  include_types: ChatFolderItemType[];
+  include_sources: string[];
+  include_projects: string[];
+  include_items: string[];
+  exclude_items: string[];
+  order: string[];
+}
+
 export interface UserConfig {
   featured_agents: string[];
   featured_users: string[];
   seen_find_agent?: boolean;
+  chat_folders?: ChatFolder[];
 }
 
 export interface AgentCapabilities {

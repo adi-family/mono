@@ -3784,6 +3784,37 @@ pub struct AllAgentRuns {
     pub groups: Vec<RunGroup>,
 }
 
+/// A Telegram-style chat folder that organizes agents, custom chats, pinned threads, and people
+/// into a non-exclusive tab in the Chats sidebar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFolder {
+    /// Stable folder id (`[a-zA-Z0-9_-]`, max 64 chars).
+    pub id: String,
+    /// Display name shown on the folder tab (max 32 chars).
+    pub name: String,
+    /// Optional Lucide icon key (e.g. `"folder"`, `"bot"`, `"users"`, `"briefcase"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional item-kind rules (`"agents"`, `"rooms"`, `"users"`, `"pinned"`, `"threads"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_types: Vec<String>,
+    /// Optional machine scopes (`"local"` for this machine, or paired node petnames).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_sources: Vec<String>,
+    /// Optional project ids/names narrowing agent/thread rule matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_projects: Vec<String>,
+    /// Explicitly included sidebar item keys (`agent:*`, `custom:*`, `pinned:*`, `user:*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_items: Vec<String>,
+    /// Explicitly excluded sidebar item keys overriding rule matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_items: Vec<String>,
+    /// Per-folder sidebar display order for unified top items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+
 /// `GET /api/user/me/config` & `PUT|POST /api/user/me/config` — the caller's client-specific
 /// configuration stored on the server under the caller's user scope (`local` for a direct caller
 /// on this machine, or the mesh user id for a paired user).
@@ -3800,6 +3831,9 @@ pub struct UserConfig {
     /// Whether this user has clicked "Find agent or user" at least once (hides the onboarding arrow).
     #[serde(default)]
     pub seen_find_agent: bool,
+    /// User-defined Telegram-style chat folders shown as tabs in the Chats sidebar, in display order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_folders: Vec<ChatFolder>,
 }
 
 /// Server-side user personalisation profile (`<config>/user-profiles/<id>.json`).

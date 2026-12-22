@@ -21,6 +21,7 @@ import {
   renameConversation,
   savedConversationIndex,
   starConversation,
+  type Agent,
   type AgentConversationsPage,
   type Conversation,
   type ConversationIndex,
@@ -251,12 +252,21 @@ function useListState() {
       );
       if (matched) rememberRunAgent(matched.runId, matched.agent, matched.source);
     }
-    // Hydrate agent metadata directly from Conversations' nested `agentInfo`, avoiding a separate Agents poll.
+    // Merge live agent metadata from Conversations' nested `agentInfo` into the full agent catalog
+    // without clobbering unstarred agents (since `Conversations` may filter to `featuredAgents`).
     sourceList.forEach((source, position) => {
       const agentsInfo = indexResults[position]?.data?.agentsInfo;
-      if (agentsInfo && agentsInfo.length > 0) {
-        client.setQueryData(chatQueryKeys.agents(source), agentsInfo);
-      }
+      if (!agentsInfo || agentsInfo.length === 0) return;
+      client.setQueryData<Agent[]>(chatQueryKeys.agents(source), (existing) => {
+        if (!existing || existing.length === 0) return agentsInfo;
+        const incomingByName = new Map(agentsInfo.map((a) => [a.name, a]));
+        const merged = existing.map((a) => incomingByName.get(a.name) ?? a);
+        const existingNames = new Set(existing.map((a) => a.name));
+        for (const a of agentsInfo) {
+          if (!existingNames.has(a.name)) merged.push(a);
+        }
+        return merged;
+      });
     });
   }, [indexResults, activeThreadsResults, sourceList, client, active, rememberRunAgent]);
 

@@ -28,6 +28,7 @@ import {
   savedFleetNodes,
   savedUserConfig,
   type Agent,
+  type ChatFolder,
   type ConversationIndex,
   type ConversationRef,
   type UserConfig,
@@ -163,6 +164,10 @@ function useSelectionState() {
     () => userConfigQuery.data?.featured_users ?? [],
     [userConfigQuery.data],
   );
+  const chatFolders = useMemo(
+    () => userConfigQuery.data?.chat_folders ?? [],
+    [userConfigQuery.data],
+  );
   const seenFindAgent = userConfigQuery.data?.seen_find_agent === true;
   const featuredSet = useMemo(() => new Set(featuredAgents), [featuredAgents]);
   const featuredUserSet = useMemo(() => new Set(featuredUsers), [featuredUsers]);
@@ -189,22 +194,16 @@ function useSelectionState() {
     }),
   );
   const agentResults = useQueries({
-    queries: sourceList.map((source, position) => {
-      // In primary-ui, agent metadata for GraphQL-capable sources (local and remote) arrives
-      // nested inside the live `Conversations` query, so skip redundant Agents polling/fetches.
-      const hydratedByConversations =
-        IS_PRIMARY_APP && remoteGraphqlStates[position] !== "unsupported";
-      return {
-        queryKey: chatQueryKeys.agents(source),
-        queryFn: ({ signal }: { signal: AbortSignal }) => getAgents(signal, source),
-        enabled: enabled && !hydratedByConversations,
-        refetchInterval:
-          hydratedByConversations || liveLegacyAgents[position] ? false : agentPollMs,
-        retry: false,
-        initialData: () => savedAgents(source)?.data,
-        initialDataUpdatedAt: () => savedAgents(source)?.savedAt,
-      };
-    }),
+    queries: sourceList.map((source, position) => ({
+      queryKey: chatQueryKeys.agents(source),
+      queryFn: ({ signal }: { signal: AbortSignal }) => getAgents(signal, source),
+      enabled,
+      staleTime: 30_000,
+      refetchInterval: liveLegacyAgents[position] ? false : agentPollMs,
+      retry: false,
+      initialData: () => savedAgents(source)?.data,
+      initialDataUpdatedAt: () => savedAgents(source)?.savedAt,
+    })),
     combine: queryOutcomes<Agent[]>,
   });
   const { overrides, setOverride } = usePersonalOverrides();
@@ -359,7 +358,28 @@ function useSelectionState() {
       featured_agents: cached?.featured_agents ?? featuredAgents,
       featured_users: cached?.featured_users ?? featuredUsers,
       seen_find_agent: cached?.seen_find_agent ?? seenFindAgent,
+      chat_folders: cached?.chat_folders ?? chatFolders,
     };
+  }
+
+  function updateChatFolders(next: ChatFolder[]) {
+    const current = currentUserConfig();
+    saveNextUserConfig({ ...current, chat_folders: next });
+  }
+
+  function saveChatFolder(folder: ChatFolder) {
+    const current = currentUserConfig().chat_folders ?? [];
+    const exists = current.some((entry) => entry.id === folder.id);
+    const next = exists
+      ? current.map((entry) => (entry.id === folder.id ? folder : entry))
+      : [...current, folder];
+    updateChatFolders(next);
+  }
+
+  function deleteChatFolder(folderId: string) {
+    const current = currentUserConfig().chat_folders ?? [];
+    const next = current.filter((entry) => entry.id !== folderId);
+    if (next.length !== current.length) updateChatFolders(next);
   }
 
   function updateFeaturedAgents(next: string[]) {
@@ -413,6 +433,10 @@ function useSelectionState() {
     featuredAgents,
     featuredUsers,
     featuredUserSet,
+    chatFolders,
+    updateChatFolders,
+    saveChatFolder,
+    deleteChatFolder,
     hasUserConfig,
     seenFindAgent,
     markFindAgentSeen,

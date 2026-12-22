@@ -325,6 +325,30 @@ test("agent groups respect starred filter and search across both agent names and
     ["support"],
   );
 
+  // Searching under `filter: "starred"` still discovers matching unstarred agents.
+  const searchUnderStarred = conversationSections(
+    [chat],
+    [state(undefined, [chat])],
+    "agent",
+    "devops",
+    { agents, filter: "starred" },
+  );
+  assert.deepEqual(
+    searchUnderStarred.map((section) => section.agent?.name),
+    ["devops"],
+  );
+
+  // Explicitly included folder agents survive `filter: "starred"` even with an empty search.
+  const folderIncluded = conversationSections([chat], [state(undefined, [chat])], "agent", "", {
+    agents,
+    filter: "starred",
+    includeAgentKeys: new Set([JSON.stringify(["", "devops"])]),
+  });
+  assert.deepEqual(
+    folderIncluded.map((section) => section.agent?.name),
+    ["support", "devops"],
+  );
+
   const byAgentName = conversationSections([chat], [state(undefined, [chat])], "agent", "devops", {
     agents,
   });

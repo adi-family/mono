@@ -17,6 +17,9 @@ interface UseAgentDragOptions {
   featuredAgents: string[];
   setAgentOrder: (next: string[]) => void;
   updateFeaturedAgents: (next: string[]) => void;
+  onCommitOrder?: (reorderedSubset: string[]) => void;
+  folderTabRefs?: RefObject<Map<string, HTMLElement>>;
+  onDropOnFolder?: (draggedKey: string, folderId: string) => void;
   onDragStart: () => void;
 }
 
@@ -71,9 +74,13 @@ export function useAgentDrag({
   featuredAgents,
   setAgentOrder,
   updateFeaturedAgents,
+  onCommitOrder,
+  folderTabRefs,
+  onDropOnFolder,
   onDragStart,
 }: UseAgentDragOptions) {
   const [agentDrag, setAgentDrag] = useState<AgentDragState | null>(null);
+  const [dropTargetFolderId, setDropTargetFolderId] = useState<string | null>(null);
   const sectionRefs = useRef(new Map<string, HTMLElement>());
   const suppressClickKeyRef = useRef<string | null>(null);
   const activeCleanupRef = useRef<(() => void) | null>(null);
@@ -86,13 +93,31 @@ export function useAgentDrag({
     [],
   );
 
+  function hitTestFolderTab(clientX: number, clientY: number): string | null {
+    const map = folderTabRefs?.current;
+    if (!map || map.size === 0) return null;
+    for (const [folderId, element] of map) {
+      const rect = element.getBoundingClientRect();
+      if (
+        clientX >= rect.left - 2 &&
+        clientX <= rect.right + 2 &&
+        clientY >= rect.top - 4 &&
+        clientY <= rect.bottom + 4
+      ) {
+        return folderId;
+      }
+    }
+    return null;
+  }
+
   function beginAgentDrag(
     event: ReactPointerEvent<HTMLElement>,
     sectionKey: string,
     isCollapsed: boolean,
   ) {
     const keys = orderedKeysRef.current;
-    if (event.button !== 0 || query.trim() || keys.length <= 1) return;
+    const hasFolderTargets = (folderTabRefs?.current.size ?? 0) > 0;
+    if (event.button !== 0 || query.trim() || (keys.length <= 1 && !hasFolderTargets)) return;
     activeCleanupRef.current?.();
     activeCleanupRef.current = null;
     onDragStart();
@@ -101,6 +126,7 @@ export function useAgentDrag({
     const startClientY = event.clientY;
     let moved = false;
     let currentOrder = [...keys];
+    let hoveredFolderId: string | null = null;
 
     const handleMove = (moveEvent: PointerEvent) => {
       const dx = moveEvent.clientX - startClientX;
@@ -111,23 +137,31 @@ export function useAgentDrag({
         window.getSelection()?.removeAllRanges();
       }
 
-      // Reorder live whenever the pointer crosses another agent section's vertical midpoint.
-      const pointerY = moveEvent.clientY;
-      for (const candidateKey of currentOrder) {
-        if (candidateKey === sectionKey) continue;
-        const element = sectionRefs.current.get(candidateKey);
-        if (!element) continue;
-        const rect = element.getBoundingClientRect();
-        const midY = rect.top + rect.height / 2;
-        const draggedIndex = currentOrder.indexOf(sectionKey);
-        const candidateIndex = currentOrder.indexOf(candidateKey);
-        if (draggedIndex < candidateIndex && pointerY > midY) {
-          currentOrder = reorderAgentKeys(currentOrder, sectionKey, candidateKey, "after");
-          break;
-        }
-        if (draggedIndex > candidateIndex && pointerY < midY) {
-          currentOrder = reorderAgentKeys(currentOrder, sectionKey, candidateKey, "before");
-          break;
+      const nextFolderHit = hitTestFolderTab(moveEvent.clientX, moveEvent.clientY);
+      if (nextFolderHit !== hoveredFolderId) {
+        hoveredFolderId = nextFolderHit;
+        setDropTargetFolderId(hoveredFolderId);
+      }
+
+      if (!hoveredFolderId && currentOrder.length > 1) {
+        // Reorder live whenever the pointer crosses another agent section's vertical midpoint.
+        const pointerY = moveEvent.clientY;
+        for (const candidateKey of currentOrder) {
+          if (candidateKey === sectionKey) continue;
+          const element = sectionRefs.current.get(candidateKey);
+          if (!element) continue;
+          const rect = element.getBoundingClientRect();
+          const midY = rect.top + rect.height / 2;
+          const draggedIndex = currentOrder.indexOf(sectionKey);
+          const candidateIndex = currentOrder.indexOf(candidateKey);
+          if (draggedIndex < candidateIndex && pointerY > midY) {
+            currentOrder = reorderAgentKeys(currentOrder, sectionKey, candidateKey, "after");
+            break;
+          }
+          if (draggedIndex > candidateIndex && pointerY < midY) {
+            currentOrder = reorderAgentKeys(currentOrder, sectionKey, candidateKey, "before");
+            break;
+          }
         }
       }
 
@@ -156,12 +190,22 @@ export function useAgentDrag({
     const finish = (commit: boolean) => {
       detachListeners();
       setAgentDrag(null);
+      setDropTargetFolderId(null);
       if (moved) {
         suppressClickKeyRef.current = sectionKey;
         window.setTimeout(() => {
           if (suppressClickKeyRef.current === sectionKey) suppressClickKeyRef.current = null;
         }, 0);
         if (commit) {
+          if (hoveredFolderId && onDropOnFolder) {
+            onDropOnFolder(sectionKey, hoveredFolderId);
+            return;
+          }
+          if (currentOrder.length <= 1) return;
+          if (onCommitOrder) {
+            onCommitOrder(currentOrder);
+            return;
+          }
           const nextOrder = mergeReorderedSubset(effectiveAgentOrder, currentOrder);
           setAgentOrder(nextOrder);
           const featuredSet = new Set(featuredAgents);
@@ -197,6 +241,7 @@ export function useAgentDrag({
 
   return {
     agentDrag,
+    dropTargetFolderId,
     sectionRefs,
     suppressClickKeyRef,
     beginAgentDrag,

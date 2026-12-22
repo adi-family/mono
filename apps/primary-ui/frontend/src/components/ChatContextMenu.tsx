@@ -7,6 +7,10 @@ import { copyAdiRef } from "../lib/adi-refs";
 import type { Conversation } from "../lib/app-chat";
 import { copyText } from "../lib/copy-text";
 import { useChatList } from "../lib/app-chat-list";
+import { useChatSelection } from "../lib/app-chat-selection";
+import { folderPinnedItemKey } from "../lib/chat-folders";
+import type { ChatFolderPickableItem } from "./chat-sidebar/ChatFoldersDialog";
+import { FolderMembershipMenuSection } from "./chat-sidebar/FolderMembershipMenuSection";
 
 export type ChatContextTarget = {
   conversation: Conversation;
@@ -17,11 +21,14 @@ export type ChatContextTarget = {
 export function ChatContextMenu({
   target,
   onClose,
+  onCreateFolderWithItem,
 }: {
   target: ChatContextTarget;
   onClose: () => void;
+  onCreateFolderWithItem?: (item: ChatFolderPickableItem) => void;
 }) {
   const { renameChat, starChat, hideChat } = useChatList();
+  const { chatFolders, saveChatFolder } = useChatSelection();
   const element = useRef<HTMLDivElement>(null);
   const [editing, setEditing] = useState(false);
   const { register, handleSubmit, reset } = useForm<{ name: string }>({
@@ -212,6 +219,34 @@ export function ChatContextMenu({
               <EyeOff aria-hidden="true" className="size-3.5" />
               Hide
             </button>
+          )}
+          {target.conversation.starred && (
+            <FolderMembershipMenuSection
+              folders={chatFolders}
+              candidate={{
+                folderKey: folderPinnedItemKey(target.conversation),
+                type: "pinned",
+                source: target.conversation.source,
+                project: target.conversation.project,
+                projectName: target.conversation.projectName,
+              }}
+              onSaveFolder={saveChatFolder}
+              onCreateFolderWithItem={
+                onCreateFolderWithItem
+                  ? () =>
+                      onCreateFolderWithItem({
+                        folderKey: folderPinnedItemKey(target.conversation),
+                        type: "pinned",
+                        source: target.conversation.source,
+                        project: target.conversation.project,
+                        projectName: target.conversation.projectName,
+                        label: target.conversation.title || "Pinned chat",
+                        subtitle: target.conversation.agentDisplayName ?? target.conversation.agent,
+                      })
+                  : undefined
+              }
+              onClose={() => close(false)}
+            />
           )}
         </>
       )}

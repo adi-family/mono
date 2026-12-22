@@ -14,9 +14,13 @@ import {
 import { Button } from "@design-system/ui";
 
 import { errorText } from "../lib/app-chat-errors";
+import { useChatSelection } from "../lib/app-chat-selection";
+import { folderRoomItemKey, folderUserItemKey } from "../lib/chat-folders";
 import { copyText } from "../lib/copy-text";
 import { customChatHref, type CustomChatSummary } from "../lib/custom-chats";
+import type { ChatFolderPickableItem } from "./chat-sidebar/ChatFoldersDialog";
 import type { StarredUserItem } from "./chat-sidebar/CustomChatsSection";
+import { FolderMembershipMenuSection } from "./chat-sidebar/FolderMembershipMenuSection";
 
 export type CustomChatContextTarget =
   | {
@@ -44,6 +48,7 @@ export function CustomChatContextMenu({
   onOpenUser,
   onCreateCustomChatWithUser,
   onUnstarUser,
+  onCreateFolderWithItem,
 }: {
   target: CustomChatContextTarget;
   onClose: () => void;
@@ -54,7 +59,9 @@ export function CustomChatContextMenu({
   onOpenUser: (user: StarredUserItem) => void;
   onCreateCustomChatWithUser: (user: StarredUserItem) => void;
   onUnstarUser: (user: StarredUserItem) => void;
+  onCreateFolderWithItem?: (item: ChatFolderPickableItem) => void;
 }) {
+  const { chatFolders, saveChatFolder } = useChatSelection();
   const element = useRef<HTMLDivElement>(null);
   const [editing, setEditing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -346,6 +353,29 @@ export function CustomChatContextMenu({
                 Hide
               </button>
             )}
+            <FolderMembershipMenuSection
+              folders={chatFolders}
+              candidate={{
+                folderKey: folderRoomItemKey(target.room.id, target.room.source),
+                type: "rooms",
+                source: target.room.source,
+              }}
+              onSaveFolder={saveChatFolder}
+              onCreateFolderWithItem={
+                onCreateFolderWithItem
+                  ? () =>
+                      onCreateFolderWithItem({
+                        folderKey: folderRoomItemKey(target.room.id, target.room.source),
+                        type: "rooms",
+                        source: target.room.source,
+                        label: target.room.title,
+                        subtitle: target.room.source ?? "Custom chat",
+                      })
+                  : undefined
+              }
+              onClose={() => close(false)}
+            />
+            <div className="bg-border my-1 h-px" role="separator" />
             <button
               role="menuitem"
               type="button"
@@ -403,6 +433,28 @@ export function CustomChatContextMenu({
             <Copy aria-hidden="true" className="size-3.5" />
             Copy @{target.user.petname}
           </button>
+          <FolderMembershipMenuSection
+            folders={chatFolders}
+            candidate={{
+              folderKey: folderUserItemKey(target.user.petname, target.user.source),
+              type: "users",
+              source: target.user.source,
+            }}
+            onSaveFolder={saveChatFolder}
+            onCreateFolderWithItem={
+              onCreateFolderWithItem
+                ? () =>
+                    onCreateFolderWithItem({
+                      folderKey: folderUserItemKey(target.user.petname, target.user.source),
+                      type: "users",
+                      source: target.user.source,
+                      label: target.user.label,
+                      subtitle: `@${target.user.petname}`,
+                    })
+                : undefined
+            }
+            onClose={() => close(false)}
+          />
           <div className="bg-border my-1 h-px" role="separator" />
           <button
             role="menuitem"

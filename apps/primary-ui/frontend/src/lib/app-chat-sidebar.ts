@@ -84,6 +84,8 @@ export interface ConversationSectionsOptions {
   agents?: Agent[];
   filter?: ConversationFilter;
   agentOrder?: string[];
+  /** Sidebar section keys (`JSON.stringify([sourceKey, agentName])`) to keep even under `filter: "starred"`. */
+  includeAgentKeys?: ReadonlySet<string>;
 }
 
 export type PageToken = number | "ellipsis-left" | "ellipsis-right";
@@ -373,8 +375,15 @@ export function conversationSections(
     >();
     const filter = options.filter ?? "all";
     for (const agent of options.agents ?? []) {
-      if (filter === "starred" && !agent.starred) continue;
       const key = JSON.stringify([sourceKey(agent.source), agent.name]);
+      if (
+        filter === "starred" &&
+        !agent.starred &&
+        !search &&
+        !options.includeAgentKeys?.has(key)
+      ) {
+        continue;
+      }
       entries.set(key, {
         key,
         name: agent.name,
