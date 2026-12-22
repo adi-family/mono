@@ -20,6 +20,19 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.66.0 — 2026-12-22
+
+### Added
+
+- **Redesigned `/setup` onboarding & automatic CLI pairing**: streamlined provider setup with 1-click CLI installation and automatic background pairing (`claude setup-token`, `codex login --device-auth`, `agy login --no-browser`), detected local account identity and plan metadata, an optional Step 2 prestep for model/permissions and Amazon Bedrock / Vertex / custom API servers, and a Playwright E2E persona test suite.
+- **Post-onboarding quick actions, auto-starred primary agent & Find-agent hint**: fresh single-agent installs automatically star `adi-agent` so new users land ready to chat instead of an empty screen, while keeping a dismissible **Find agent or user** hint arrow persisted in `user_config` (`seen_find_agent`) until clicked. Both `/chats` (for `adi-agent`) and empty Home propose quick actions (**Import a project**, **Create a project**, **Create an app**, **Browse Marketplace**, plus conditional **Migrate from Claude Code / Codex** only when prior local sessions or configs exist).
+- **`ReportToAdi` bug & feedback webhook tool**: lets agents submit structured bug reports and feedback with user approval, plus platform-wide and per-agent controls.
+
+### Fixed
+
+- **Marketplace instant styling & empty catalog state**: bundled `marketplace-store.css` into the main stylesheet to eliminate unstyled flashes and lazy CSS preload errors when navigating to `/marketplace`, and improved the empty-catalog state with a **Refresh catalog** action.
+- **Hive front-door probe**: gated front-door health probes on install state and targeted the selected node in Control Panel.
+
 ## 1.65.0 — 2026-12-21
 
 ### Added
