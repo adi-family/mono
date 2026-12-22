@@ -163,6 +163,7 @@ function useSelectionState() {
     () => userConfigQuery.data?.featured_users ?? [],
     [userConfigQuery.data],
   );
+  const seenFindAgent = userConfigQuery.data?.seen_find_agent === true;
   const featuredSet = useMemo(() => new Set(featuredAgents), [featuredAgents]);
   const featuredUserSet = useMemo(() => new Set(featuredUsers), [featuredUsers]);
   const hasUserConfig = userConfigQuery.data !== undefined;
@@ -352,38 +353,45 @@ function useSelectionState() {
       .catch(() => {});
   }
 
+  function currentUserConfig(): UserConfig {
+    const cached = queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig);
+    return {
+      featured_agents: cached?.featured_agents ?? featuredAgents,
+      featured_users: cached?.featured_users ?? featuredUsers,
+      seen_find_agent: cached?.seen_find_agent ?? seenFindAgent,
+    };
+  }
+
   function updateFeaturedAgents(next: string[]) {
     const deduped = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
-    const currentUsers =
-      queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig)?.featured_users ??
-      featuredUsers;
-    saveNextUserConfig({ featured_agents: deduped, featured_users: currentUsers });
+    const current = currentUserConfig();
+    saveNextUserConfig({ ...current, featured_agents: deduped });
   }
 
   function toggleFeaturedAgent(item: Pick<Agent, "name" | "source">) {
     const id = agentFeatureId(item.name, item.source);
-    const current =
-      queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig)?.featured_agents ??
-      featuredAgents;
+    const current = currentUserConfig().featured_agents;
     const next = current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id];
     updateFeaturedAgents(next);
   }
 
   function updateFeaturedUsers(next: string[]) {
     const deduped = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
-    const currentAgents =
-      queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig)?.featured_agents ??
-      featuredAgents;
-    saveNextUserConfig({ featured_agents: currentAgents, featured_users: deduped });
+    const current = currentUserConfig();
+    saveNextUserConfig({ ...current, featured_users: deduped });
   }
 
   function toggleFeaturedUser(petname: string, source?: string) {
     const id = userFeatureId(petname, source);
-    const current =
-      queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig)?.featured_users ??
-      featuredUsers;
+    const current = currentUserConfig().featured_users;
     const next = current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id];
     updateFeaturedUsers(next);
+  }
+
+  function markFindAgentSeen() {
+    const current = currentUserConfig();
+    if (current.seen_find_agent) return;
+    saveNextUserConfig({ ...current, seen_find_agent: true });
   }
 
   return {
@@ -405,6 +413,9 @@ function useSelectionState() {
     featuredAgents,
     featuredUsers,
     featuredUserSet,
+    hasUserConfig,
+    seenFindAgent,
+    markFindAgentSeen,
     toggleFeaturedAgent,
     updateFeaturedAgents,
     toggleFeaturedUser,

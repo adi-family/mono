@@ -22,6 +22,7 @@ import { chatQueryKeys, chatRouteRunId, invalidSourceMessage } from "./app-chat-
 import { useChatSelection } from "./app-chat-selection";
 import { useChatThread } from "./app-chat-thread";
 import { conversationHref } from "./app-chat-transcript";
+import { focusChatComposerInput } from "./quick-actions";
 
 type ImageUpload =
   | { status: "uploading" }
@@ -456,6 +457,7 @@ function useComposerState() {
       navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`, {
         replace: true,
       });
+      window.requestAnimationFrame(() => focusChatComposerInput());
       return;
     }
 

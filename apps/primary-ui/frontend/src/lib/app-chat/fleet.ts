@@ -54,6 +54,7 @@ function userConfigOf(data: JsonObject): UserConfig {
   return {
     featured_agents: dedupeStrings(data.featured_agents),
     featured_users: dedupeStrings(data.featured_users),
+    seen_find_agent: data.seen_find_agent === true,
   };
 }
 
@@ -62,6 +63,7 @@ export async function getUserConfig(signal?: AbortSignal): Promise<UserConfig> {
   writeSaved(savedUserConfigKey, {
     featured_agents: config.featured_agents,
     featured_users: config.featured_users,
+    seen_find_agent: config.seen_find_agent === true,
   });
   return config;
 }
@@ -70,12 +72,14 @@ export async function saveUserConfig(config: UserConfig): Promise<UserConfig> {
   const payload = {
     featured_agents: config.featured_agents,
     featured_users: config.featured_users,
+    seen_find_agent: config.seen_find_agent === true,
   };
   writeSaved(savedUserConfigKey, payload);
   const saved = userConfigOf(await request("/user/me/config", undefined, payload));
   writeSaved(savedUserConfigKey, {
     featured_agents: saved.featured_agents,
     featured_users: saved.featured_users,
+    seen_find_agent: saved.seen_find_agent === true,
   });
   return saved;
 }

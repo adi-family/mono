@@ -1,10 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import { Globe } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
 import { FreeformContextMenu, type FreeformContextTarget } from "../components/FreeformContextMenu";
+import { QuickActionsPanel } from "../components/QuickActionsPanel";
 import {
   buildAppContextTarget,
   buildBackgroundContextTarget,
@@ -40,9 +42,12 @@ import {
   type HomeFolder,
   type HomeMode,
 } from "../lib/home-layout";
+import { loadMeta, metaKey, readCachedMeta } from "../lib/onboarding";
+import { primaryAgentDraftHref } from "../lib/quick-actions";
 
 export function Home() {
   const { newConversation, sources } = useChatSelection();
+  const navigate = useNavigate();
   const [mode] = useState<HomeMode>(() => readHomeMode());
   const layout = useHomeLayoutActions();
   const [contextMenu, setContextMenu] = useState<FreeformContextTarget | null>(null);
@@ -54,7 +59,19 @@ export function Home() {
 
   // Home opens with the catalogs this browser last read and refreshes them in the background:
   // the first frame already has the apps, and a refresh only changes what really changed.
-  const [saved] = useState(() => ({ local: savedLocalApps(), fleet: savedFleetMachines() }));
+  const [saved] = useState(() => ({
+    local: savedLocalApps(),
+    fleet: savedFleetMachines(),
+    meta: readCachedMeta(),
+  }));
+  const metaQuery = useQuery({
+    queryKey: metaKey(),
+    queryFn: loadMeta(),
+    staleTime: 30_000,
+    retry: false,
+    initialData: saved.meta?.data,
+    initialDataUpdatedAt: saved.meta?.savedAt,
+  });
   const local = useQuery({
     queryKey: ["home-apps", "local"],
     queryFn: ({ signal }) => getLocalApps(signal),
@@ -284,12 +301,15 @@ export function Home() {
     return remote ? "No apps on the selected machines yet." : "No apps on this machine yet.";
   })();
 
+  const showEmptyQuickActions =
+    !loading && !search && shownApps.length === 0 && layout.folders.length === 0;
+
   const statusNotice = (
     <p
       role="status"
       className={cn(
         "text-muted-foreground mt-4 text-sm",
-        !loading && !search && apps.length > 0 && "sr-only",
+        ((!loading && !search && apps.length > 0) || showEmptyQuickActions) && "sr-only",
       )}
     >
       {appsStatusMessage}
@@ -316,7 +336,24 @@ export function Home() {
           <div className="bg-background/30 dark:bg-background/45 absolute inset-0" />
         </div>
       )}
-      {mode === "strict" ? (
+      {showEmptyQuickActions ? (
+        <section
+          aria-label="Get started"
+          className="relative z-10 mx-auto my-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center px-2 py-8"
+        >
+          <QuickActionsPanel
+            variant="home"
+            migrationSources={metaQuery.data?.detected_migration_sources}
+            primaryAgentReady={metaQuery.data ? Boolean(metaQuery.data.agent) : true}
+            onSelectChatAction={(action) => {
+              if (!action.prompt) return;
+              navigate(primaryAgentDraftHref(action.prompt));
+            }}
+            onNavigateRoute={(to) => navigate(to)}
+          />
+          {statusNotice}
+        </section>
+      ) : mode === "strict" ? (
         <HomeStrictGrid
           apps={apps}
           totalCount={shownApps.length}

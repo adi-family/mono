@@ -3753,6 +3753,9 @@ pub struct UserConfig {
     /// Each entry is the user's fleet petname (or `<node>:<petname>` when from a remote source).
     #[serde(default)]
     pub featured_users: Vec<String>,
+    /// Whether this user has clicked "Find agent or user" at least once (hides the onboarding arrow).
+    #[serde(default)]
+    pub seen_find_agent: bool,
 }
 
 /// Server-side user personalisation profile (`<config>/user-profiles/<id>.json`).
@@ -4628,6 +4631,23 @@ pub struct DetectedAccountDto {
     pub source: String,
 }
 
+/// Prior local usage of another AI coding CLI (Claude Code, Codex) detected on this computer.
+/// Only emitted when existing sessions or user-authored config/skills are found — never for a
+/// freshly installed CLI with only login credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedMigrationSourceDto {
+    /// Tool slug (`"claude-code"` or `"codex"`).
+    pub tool: String,
+    /// Human-readable tool name (`"Claude Code"` or `"Codex"`).
+    pub label: String,
+    /// Number of prior local session files detected (capped scan).
+    #[serde(default)]
+    pub session_count: usize,
+    /// Number of prior user-authored config/skill/agent items detected.
+    #[serde(default)]
+    pub config_items: usize,
+}
+
 /// `GET /api/meta` — the state of the Meta page, which manages one well-known global agent named
 /// `adi-agent`: the default ADI agent (a "meta-agent" that helps set up and operate this
 /// environment). The page reuses the agents endpoints (`/api/agents/save`, `/run`, `/peek`) to
@@ -4655,6 +4675,9 @@ pub struct MetaState {
     /// Local provider logins detected on this computer (identity metadata only, never tokens).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detected_accounts: Vec<DetectedAccountDto>,
+    /// Prior local Claude Code / Codex sessions or custom configs detected on this computer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_migration_sources: Vec<DetectedMigrationSourceDto>,
 }
 
 // ---- triggers (code blocks launched by a webhook or supervised in the background) ----

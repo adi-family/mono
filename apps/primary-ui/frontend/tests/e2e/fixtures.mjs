@@ -1068,7 +1068,21 @@ export function createPlatformFixture({
       };
     }
     if (nativePath === "/api/user/me/config") {
-      return { status: 200, data: { featured_agents: ["adi-agent", "code-reviewer"] } };
+      if (!state.userConfig) {
+        state.userConfig = {
+          featured_agents: ["adi-agent", "code-reviewer"],
+          featured_users: [],
+          seen_find_agent: persona === "configuredMachine",
+        };
+      }
+      if ((method === "POST" || method === "PUT") && body) {
+        state.userConfig = {
+          featured_agents: Array.isArray(body.featured_agents) ? body.featured_agents : state.userConfig.featured_agents,
+          featured_users: Array.isArray(body.featured_users) ? body.featured_users : state.userConfig.featured_users,
+          seen_find_agent: body.seen_find_agent === true,
+        };
+      }
+      return { status: 200, data: state.userConfig };
     }
     if (nativePath === "/api/usage-events") {
       return { status: 200, data: { enabled: true, install_id: "inst-demo", adi_reports_enabled: true } };

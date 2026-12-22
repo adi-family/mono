@@ -9,7 +9,7 @@
     "build:primary": "tsc -b && VITE_APP_API_BASE=/api vite build --outDir dist-primary",
     "graphql:codegen": "graphql-codegen --config codegen.ts",
     "typecheck": "tsc -b --noEmit",
-    "test:home": "bun test src/lib/home-apps.test.ts src/lib/home-layout.test.ts src/lib/saved-results.test.ts src/lib/app-context.test.ts",
+    "test:home": "bun test src/lib/home-apps.test.ts src/lib/home-layout.test.ts src/lib/saved-results.test.ts src/lib/app-context.test.ts src/lib/quick-actions.test.ts",
     "test:home:browser": "bun tests/home-apps.browser.mjs",
     "test:primary": "bun test src/lib/primary-routes.test.ts src/lib/lazy-retry.test.ts src/lib/app-api.test.ts src/lib/node-version.test.ts src/lib/graphql-client.test.ts src/lib/live-ws.test.ts && VITE_APP_API_BASE=/api bun test src/lib/app-api.test.ts src/lib/node-version.test.ts src/lib/graphql-client.test.ts src/lib/live-ws.test.ts",
     "test:primary:browser": "bun tests/primary-app.browser.mjs",

@@ -13,7 +13,7 @@ use adi_config::software::SoftwareRegistry;
 use adi_tools::Tools;
 use base64::Engine as _;
 
-use crate::types::{DetectedAccountDto, MetaState};
+use crate::types::{DetectedAccountDto, DetectedMigrationSourceDto, MetaState};
 
 use super::agents::agents_state;
 use super::guides::{ensure_guides, prompt_section, render};
@@ -48,6 +48,7 @@ pub fn meta(store: &Agents, tools: &Tools) -> Response {
         agent,
         form: state.form,
         detected_accounts: detect_local_accounts(store.config()),
+        detected_migration_sources: detect_local_migration_sources(),
     })
 }
 
@@ -249,6 +250,173 @@ fn parse_agy_login_status(stdout: &str) -> Option<String> {
         }
     }
     None
+}
+
+const MIGRATION_SCAN_CAP: usize = 200;
+
+fn count_files_with_ext_recursive(
+    dir: &Path,
+    exts: &[&str],
+    max_depth: usize,
+    cap: usize,
+) -> usize {
+    fn walk(
+        dir: &Path,
+        exts: &[&str],
+        depth: usize,
+        max_depth: usize,
+        count: &mut usize,
+        cap: usize,
+    ) {
+        if *count >= cap || depth > max_depth {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *count >= cap {
+                return;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                walk(&path, exts, depth + 1, max_depth, count, cap);
+            } else if ft.is_file() {
+                let matches = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|wanted| e.eq_ignore_ascii_case(wanted)));
+                if matches {
+                    *count += 1;
+                }
+            }
+        }
+    }
+
+    let mut count = 0;
+    walk(dir, exts, 0, max_depth, &mut count, cap);
+    count
+}
+
+fn non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn count_visible_entries(dir: &Path, cap: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|name| !name.starts_with('.'))
+        })
+        .take(cap)
+        .count()
+}
+
+fn detect_claude_migration_source(
+    home: &Path,
+    claude_config_dir: Option<&Path>,
+) -> Option<DetectedMigrationSourceDto> {
+    let dir = claude_config_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+
+    let mut session_count =
+        count_files_with_ext_recursive(&dir.join("projects"), &["jsonl"], 2, MIGRATION_SCAN_CAP);
+    if session_count == 0 && non_empty_file(&dir.join("history.jsonl")) {
+        session_count = 1;
+    }
+
+    let mut config_items = 0usize;
+    if non_empty_file(&dir.join("CLAUDE.md")) {
+        config_items += 1;
+    }
+    config_items += count_files_with_ext_recursive(&dir.join("agents"), &["md"], 1, 50);
+    config_items += count_files_with_ext_recursive(&dir.join("commands"), &["md"], 1, 50);
+    config_items += count_visible_entries(&dir.join("skills"), 50);
+
+    if session_count == 0 && config_items == 0 {
+        return None;
+    }
+    Some(DetectedMigrationSourceDto {
+        tool: "claude-code".to_string(),
+        label: "Claude Code".to_string(),
+        session_count,
+        config_items,
+    })
+}
+
+fn detect_codex_migration_source(
+    home: &Path,
+    codex_home: Option<&Path>,
+) -> Option<DetectedMigrationSourceDto> {
+    let dir = codex_home
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+
+    let mut session_count = count_files_with_ext_recursive(
+        &dir.join("sessions"),
+        &["jsonl", "json"],
+        4,
+        MIGRATION_SCAN_CAP,
+    );
+    if session_count == 0 && non_empty_file(&dir.join("history.jsonl")) {
+        session_count = 1;
+    }
+
+    let mut config_items = 0usize;
+    if non_empty_file(&dir.join("AGENTS.md")) {
+        config_items += 1;
+    }
+    config_items += count_visible_entries(&dir.join("skills"), 50);
+
+    if session_count == 0 && config_items == 0 {
+        return None;
+    }
+    Some(DetectedMigrationSourceDto {
+        tool: "codex".to_string(),
+        label: "Codex".to_string(),
+        session_count,
+        config_items,
+    })
+}
+
+fn detect_local_migration_sources_in(
+    home: &Path,
+    claude_config_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+) -> Vec<DetectedMigrationSourceDto> {
+    let mut sources = Vec::new();
+    if let Some(claude) = detect_claude_migration_source(home, claude_config_dir) {
+        sources.push(claude);
+    }
+    if let Some(codex) = detect_codex_migration_source(home, codex_home) {
+        sources.push(codex);
+    }
+    sources
+}
+
+/// Inspect `$HOME` for existing Claude Code / Codex sessions or custom configs that can be
+/// migrated into ADI. Returns empty when CLIs were freshly installed with only auth files.
+fn detect_local_migration_sources() -> Vec<DetectedMigrationSourceDto> {
+    let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
+        return Vec::new();
+    };
+    let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+    detect_local_migration_sources_in(&home, claude_config_dir.as_deref(), codex_home.as_deref())
 }
 
 /// The tools a saved `adi-agent` gets enabled: **every active tool** in the store — the seeded
@@ -545,6 +713,61 @@ mod tests {
             Some("mgorunuch.igor@gmail.com".to_string())
         );
         assert_eq!(parse_agy_login_status("Not signed in."), None);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn detects_migration_sources_only_when_prior_sessions_or_config_exist() {
+        let home = std::env::temp_dir().join(format!(
+            "adi-meta-migrations-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+
+        // Login credentials alone (fresh install during /setup) must NOT trigger migration prompts.
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"fresh@example.com"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".codex").join("auth.json"),
+            r#"{"auth_mode":"chatgpt"}"#,
+        )
+        .unwrap();
+        assert!(detect_local_migration_sources_in(&home, None, None).is_empty());
+
+        // Seed prior Claude Code sessions + Codex rollout sessions -> both detected.
+        let claude_proj = home
+            .join(".claude")
+            .join("projects")
+            .join("-Users-dev-myapp");
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        std::fs::write(claude_proj.join("s1.jsonl"), "{\"type\":\"user\"}\n").unwrap();
+        std::fs::write(claude_proj.join("s2.jsonl"), "{\"type\":\"user\"}\n").unwrap();
+
+        let codex_day = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("22");
+        std::fs::create_dir_all(&codex_day).unwrap();
+        std::fs::write(
+            codex_day.join("rollout-1.jsonl"),
+            "{\"type\":\"session\"}\n",
+        )
+        .unwrap();
+
+        let detected = detect_local_migration_sources_in(&home, None, None);
+        assert_eq!(detected.len(), 2);
+        assert_eq!(detected[0].tool, "claude-code");
+        assert_eq!(detected[0].session_count, 2);
+        assert_eq!(detected[1].tool, "codex");
+        assert_eq!(detected[1].session_count, 1);
 
         let _ = std::fs::remove_dir_all(&home);
     }

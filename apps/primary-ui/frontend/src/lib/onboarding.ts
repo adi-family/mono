@@ -43,6 +43,13 @@ export interface DetectedAccount {
   source: string;
 }
 
+export interface DetectedMigrationSource {
+  tool: string;
+  label: string;
+  session_count: number;
+  config_items?: number;
+}
+
 export interface MetaState {
   name: string;
   default_prompt: string;
@@ -50,6 +57,7 @@ export interface MetaState {
   agent?: AgentDto | null;
   form: MetaFormSpec;
   detected_accounts?: DetectedAccount[];
+  detected_migration_sources?: DetectedMigrationSource[];
 }
 
 export interface RuntimeGuide {

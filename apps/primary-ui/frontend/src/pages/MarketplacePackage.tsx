@@ -38,7 +38,6 @@ import {
   type MarketplaceState,
 } from "../lib/marketplace";
 import { useMarketplaceSource } from "../lib/marketplace-source";
-import "../styles/marketplace-store.css";
 
 function PackagePage({
   app,

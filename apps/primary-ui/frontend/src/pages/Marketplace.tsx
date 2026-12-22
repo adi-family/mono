@@ -31,7 +31,6 @@ import {
   type MarketplaceState,
 } from "../lib/marketplace";
 import { useMarketplaceSource } from "../lib/marketplace-source";
-import "../styles/marketplace-store.css";
 
 const componentFilters = ["All", "Agents", "Tools", "Dashboards", "Services"] as const;
 const componentKinds: Record<string, string | undefined> = {
@@ -506,6 +505,26 @@ function Catalog({ source }: { source?: string }) {
             {items.map((item) => (
               <ListingCard key={`${item.marketplace}/${item.slug}`} item={item} />
             ))}
+          </div>
+        ) : allApps.length === 0 ? (
+          <div className="st-panel py-12 text-center">
+            <Package className="mx-auto mb-3 size-6 text-[var(--st-ink-3)]" />
+            <h3 className="font-medium">No packages in the catalog yet</h3>
+            <p className="mt-1 text-sm text-[var(--st-ink-2)]">
+              Sync the catalog to load available dashboards, agents, tools, and services.
+            </p>
+            <button
+              type="button"
+              className="st-btn mt-4"
+              disabled={sync.isPending}
+              onClick={() => sync.mutate()}
+            >
+              <RefreshCw
+                className={cn("size-3.5", sync.isPending && "motion-safe:animate-spin")}
+                aria-hidden="true"
+              />
+              {sync.isPending ? "Refreshing…" : "Refresh catalog"}
+            </button>
           </div>
         ) : (
           <div className="st-panel py-12 text-center">

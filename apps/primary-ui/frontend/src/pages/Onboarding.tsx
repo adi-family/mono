@@ -750,6 +750,7 @@ export function Onboarding() {
         queryClient.invalidateQueries({ queryKey: metaKey() }),
         queryClient.invalidateQueries({ queryKey: agentsKey() }),
         queryClient.invalidateQueries({ queryKey: chatQueryKeys.all }),
+        queryClient.refetchQueries({ queryKey: chatQueryKeys.userConfig }),
       ]);
       navigate(reconfigureName ? "/settings/agents" : "/chats", { replace: true });
     } catch (cause) {

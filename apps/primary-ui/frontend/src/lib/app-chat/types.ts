@@ -13,6 +13,7 @@ export interface FleetNode {
 export interface UserConfig {
   featured_agents: string[];
   featured_users: string[];
+  seen_find_agent?: boolean;
 }
 
 export interface AgentCapabilities {

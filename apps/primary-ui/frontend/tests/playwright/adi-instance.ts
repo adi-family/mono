@@ -107,7 +107,11 @@ export interface FreshAdiInstance {
     organizationType?: string;
     planDisplayName?: string;
   }): Promise<void>;
+  /** Seed realistic prior Claude Code session files under `$HOME/.claude/projects/` (simulating an existing user). */
+  seedClaudeSessions(opts?: { count?: number; projectDir?: string }): Promise<void>;
   seedCodexLogin(opts?: { email?: string; plan?: string }): Promise<void>;
+  /** Seed realistic prior Codex rollout sessions under `$HOME/.codex/sessions/` (simulating an existing user). */
+  seedCodexSessions(opts?: { count?: number }): Promise<void>;
   /** Complete a running virtual `codex login --device-auth` background PTY session as if approved in the browser. */
   approveCodexDeviceAuth(opts?: { email?: string; plan?: string }): Promise<void>;
   clearSeededLogins(): Promise<void>;
@@ -409,6 +413,34 @@ esac
     });
   }
 
+  async function seedClaudeSessions({
+    count = 2,
+    projectDir = "-Users-dev-existing-app",
+  }: {
+    count?: number;
+    projectDir?: string;
+  } = {}): Promise<void> {
+    const dir = join(homeDir, ".claude", "projects", projectDir);
+    await mkdir(dir, { recursive: true });
+    for (let i = 1; i <= count; i++) {
+      await writeFile(
+        join(dir, `session-${i}.jsonl`),
+        JSON.stringify({ type: "user", message: { content: `Existing Claude task ${i}` } }) + "\n",
+      );
+    }
+  }
+
+  async function seedCodexSessions({ count = 1 }: { count?: number } = {}): Promise<void> {
+    const dir = join(homeDir, ".codex", "sessions", "2026", "12", "22");
+    await mkdir(dir, { recursive: true });
+    for (let i = 1; i <= count; i++) {
+      await writeFile(
+        join(dir, `rollout-2026-12-22-${i}.jsonl`),
+        JSON.stringify({ type: "session_meta", id: `codex-session-${i}` }) + "\n",
+      );
+    }
+  }
+
   async function seedCodexLogin({
     email = "ihor@withadi.dev",
     plan = "plus",
@@ -455,7 +487,9 @@ esac
     logs,
     api,
     seedClaudeLogin,
+    seedClaudeSessions,
     seedCodexLogin,
+    seedCodexSessions,
     approveCodexDeviceAuth,
     clearSeededLogins,
     installVirtualCli,

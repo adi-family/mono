@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, MessageSquare, Star } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { ChevronLeft, ChevronRight, MessageSquare, Sparkles, Star } from "lucide-react";
 import { Select, cn } from "@design-system/ui";
 import { AgentAvatar } from "./AgentAvatar";
 import { AgentContextMenu, type AgentContextTarget } from "./AgentContextMenu";
+import { QuickActionsPanel } from "./QuickActionsPanel";
 import { entityOverrideKey } from "../lib/personal-overrides";
 import { getAgentConversationsPage, type Conversation } from "../lib/app-chat";
+import { useChatComposer } from "../lib/app-chat-composer";
 import { errorText } from "../lib/app-chat-errors";
 import { useChatList } from "../lib/app-chat-list";
 import { chatQueryKeys, indexPollMs } from "../lib/app-chat-queries";
@@ -13,6 +16,8 @@ import { useChatSelection } from "../lib/app-chat-selection";
 import { isLaunchable } from "../lib/app-chat-model";
 import { conversationAge, paginationTokens } from "../lib/app-chat-sidebar";
 import { conversationKey, selectedSources, sourceKey, sourceName } from "../lib/app-chat-sources";
+import { loadMeta, metaKey, readCachedMeta } from "../lib/onboarding";
+import { focusChatComposerInput, PRIMARY_AGENT_NAME } from "../lib/quick-actions";
 
 const AGENT_PREVIEW_THREADS = 5;
 const AGENT_THREADS_PAGE_SIZE = 10;
@@ -34,6 +39,8 @@ export function NewChatSetup() {
     personalAgentOverrides,
   } = useChatSelection();
   const { conversations, activeThreads, sourceStates } = useChatList();
+  const { setDraft } = useChatComposer();
+  const navigate = useNavigate();
   const [contextTarget, setContextTarget] = useState<AgentContextTarget | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [page, setPage] = useState(1);
@@ -42,6 +49,18 @@ export function NewChatSetup() {
   const targetAgent = selected?.name ?? agent;
   const targetSource = selected ? selected.source : activeSource;
   const targetSourceKey = sourceKey(targetSource);
+  const isPrimaryAgent = targetAgent === PRIMARY_AGENT_NAME && !targetSource;
+
+  const [cachedMeta] = useState(() => readCachedMeta());
+  const metaQuery = useQuery({
+    queryKey: metaKey(),
+    queryFn: loadMeta(),
+    enabled: group === "agent" && isPrimaryAgent,
+    staleTime: 30_000,
+    retry: false,
+    initialData: cachedMeta?.data,
+    initialDataUpdatedAt: cachedMeta?.savedAt,
+  });
 
   useEffect(() => {
     setExpanded(false);
@@ -170,21 +189,49 @@ export function NewChatSetup() {
       >
         <div className="flex flex-col items-center space-y-2">
           {selected && <AgentAvatar avatar={selected.avatar} source={selected.source} size="xl" />}
-          <h2 className="text-lg font-semibold">
-            {selectedLabel ? selectedLabel : "Start a thread"}
-          </h2>
-          <p className="text-muted-foreground text-sm">
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <h2 className="text-lg font-semibold">
+              {selectedLabel ? selectedLabel : "Start a thread"}
+            </h2>
+            {isPrimaryAgent && (
+              <span
+                data-slot="primary-agent-badge"
+                className="bg-primary/10 text-primary inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+              >
+                <Sparkles aria-hidden="true" className="size-3" />
+                Primary agent
+              </span>
+            )}
+          </div>
+          <p className="text-muted-foreground max-w-md text-sm leading-relaxed">
             {selectedLabel
               ? launchable
-                ? totalThreads > 0
-                  ? "Write a message below to start a new thread, or continue a recent thread."
-                  : `Write a message below to start a new thread with ${selectedLabel}.`
+                ? isPrimaryAgent
+                  ? totalThreads > 0
+                    ? "Your primary ADI agent — write a message below to start a new thread, or continue a recent one."
+                    : "Your primary ADI agent — ask it to import or create projects, build apps, set up specialized agents, or help with anything in your workspace."
+                  : totalThreads > 0
+                    ? "Write a message below to start a new thread, or continue a recent thread."
+                    : `Write a message below to start a new thread with ${selectedLabel}.`
                 : totalThreads > 0
                   ? "Select a thread below to view its history."
                   : `No threads yet for ${selectedLabel}.`
               : "Choose an agent from the sidebar, then write a message below to start a thread."}
           </p>
         </div>
+
+        {isPrimaryAgent && launchable && totalThreads === 0 && (
+          <QuickActionsPanel
+            variant="chat"
+            migrationSources={metaQuery.data?.detected_migration_sources}
+            onSelectChatAction={(action) => {
+              if (!action.prompt) return;
+              setDraft(action.prompt);
+              window.requestAnimationFrame(() => focusChatComposerInput());
+            }}
+            onNavigateRoute={(to) => navigate(to)}
+          />
+        )}
 
         {(visibleThreads.length > 0 || agentPageQuery.isError) && (
           <div data-slot="agent-recent-threads" className="w-full space-y-2 text-left">

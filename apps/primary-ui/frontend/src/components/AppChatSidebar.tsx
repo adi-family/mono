@@ -53,6 +53,7 @@ import { AgentContextMenu, type AgentContextTarget } from "./AgentContextMenu";
 import { ChatContextMenu, type ChatContextTarget } from "./ChatContextMenu";
 import { CustomChatContextMenu, type CustomChatContextTarget } from "./CustomChatContextMenu";
 import { FindAgentDialog } from "./FindAgentDialog";
+import { FindAgentHintArrow } from "./chat/FindAgentHintArrow";
 import { NodeSelector } from "./NodeSelector";
 import { ActiveThreadsSection } from "./chat-sidebar/ActiveThreadsSection";
 import { AgentDragPreview } from "./chat-sidebar/AgentCardContent";
@@ -88,6 +89,9 @@ export function AppChatSidebar() {
     agentsLoading,
     featuredAgents,
     featuredUsers,
+    hasUserConfig,
+    seenFindAgent,
+    markFindAgentSeen,
     updateFeaturedAgents,
     toggleFeaturedUser,
     filter,
@@ -482,6 +486,7 @@ export function AppChatSidebar() {
     initialSelected: CustomChatParticipant[] = [],
   ) => {
     dismissMenus();
+    markFindAgentSeen();
     setFindDialogMode(mode);
     setFindInitialSelected(initialSelected);
     setFindAgentOpen(true);
@@ -881,10 +886,11 @@ export function AppChatSidebar() {
             data-slot="app-find-agent"
             className={cn(
               "focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset",
-              noStarredAgents &&
-                starredUsers.length === 0 &&
-                visibleCustomChats.length === 0 &&
-                pinnedChats.length === 0
+              (hasUserConfig && !seenFindAgent) ||
+                (noStarredAgents &&
+                  starredUsers.length === 0 &&
+                  visibleCustomChats.length === 0 &&
+                  pinnedChats.length === 0)
                 ? "bg-amber-500/12 text-foreground ring-2 ring-amber-500/60 hover:bg-amber-500/18"
                 : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
             )}
@@ -952,6 +958,9 @@ export function AppChatSidebar() {
           initialSelected={findInitialSelected}
           onClose={() => setFindAgentOpen(false)}
         />
+      )}
+      {hasUserConfig && !seenFindAgent && !noStarredAgents && !findAgentOpen && (
+        <FindAgentHintArrow />
       )}
       {agentDrag && draggedSection?.agent && (
         <AgentDragPreview drag={agentDrag} agent={draggedSection.agent} />
