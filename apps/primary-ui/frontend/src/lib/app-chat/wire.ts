@@ -4,6 +4,7 @@ import {
   type Agent,
   type AgentAsk,
   type AgentAwait,
+  type AgentAwaitAdiReport,
   type AgentAwaitMcpAuth,
   type AgentCapabilities,
   type AgentChatStats,
@@ -229,6 +230,19 @@ export function awaitOf(value: unknown): AgentAwait {
           serverName: typeof rawAuth.server_name === "string" ? rawAuth.server_name : null,
         }
       : undefined;
+  const rawReport = item.adi_report ? object(item.adi_report) : null;
+  const adiReport: AgentAwaitAdiReport | undefined =
+    rawReport && text(rawReport.report_id)
+      ? {
+          reportId: text(rawReport.report_id),
+          kind: text(rawReport.kind) || "feedback",
+          title: text(rawReport.title),
+          description: text(rawReport.description),
+          severity: typeof rawReport.severity === "string" ? rawReport.severity : null,
+          component: typeof rawReport.component === "string" ? rawReport.component : null,
+          context: typeof rawReport.context === "string" ? rawReport.context : null,
+        }
+      : undefined;
   const events = Array.isArray(item.events)
     ? item.events.filter((e): e is string => typeof e === "string" && e.length > 0)
     : undefined;
@@ -257,6 +271,7 @@ export function awaitOf(value: unknown): AgentAwait {
       : {}),
     ...(typeof item.check === "string" ? { check: item.check } : {}),
     ...(mcpAuth ? { mcpAuth } : {}),
+    ...(adiReport ? { adiReport } : {}),
   };
 }
 

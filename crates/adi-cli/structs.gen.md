@@ -4,12 +4,12 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-8 structs · 32 enums across 26 files.
+8 structs · 33 enums across 26 files.
 
 ## Index
 
 - [`src/agents.rs`](#srcagentsrs) — `AgentsCommand`, `AwaitsCommand`, `RunRow`
-- [`src/analytics.rs`](#srcanalyticsrs) — `AnalyticsCommand`
+- [`src/analytics.rs`](#srcanalyticsrs) — `AnalyticsCommand`, `AgentReportsCommand`
 - [`src/channels.rs`](#srcchannelsrs) — `ChannelsCommand`
 - [`src/db.rs`](#srcdbrs) — `DbCommand`
 - [`src/dns.rs`](#srcdnsrs) — `DnsCommand`
@@ -129,6 +129,10 @@ pub(crate) enum AgentsCommand {
         code_only: Option<String>,
         #[arg(long, conflicts_with = "code_only")]
         no_code_only: bool,
+        #[arg(long, value_name = "POLICY")]
+        adi_reports: Option<String>,
+        #[arg(long, conflicts_with = "adi_reports")]
+        no_adi_reports: bool,
         #[arg(long = "prelude", value_name = "COMMAND")]
         prelude: Vec<String>,
         #[arg(long, conflicts_with = "prelude")]
@@ -323,6 +327,10 @@ struct RunRow {
 pub(crate) enum AnalyticsCommand {
     Enable,
     Disable,
+    Reports {
+        #[command(subcommand)]
+        action: AgentReportsCommand,
+    },
     Status {
         #[arg(long)]
         json: bool,
@@ -330,6 +338,19 @@ pub(crate) enum AnalyticsCommand {
     Id,
     Forget,
     Llm(crate::llm_help::LlmHelp),
+}
+```
+
+### enum `AgentReportsCommand`
+
+```rust
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub(crate) enum AgentReportsCommand {
+    Enable,
+    Disable,
+    Inherit,
+    Confirm,
+    NoConfirm,
 }
 ```
 

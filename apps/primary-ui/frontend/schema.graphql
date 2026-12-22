@@ -40,6 +40,7 @@ type Agent {
 	pycode: Boolean!
 	tscode: Boolean!
 	codeOnly: String
+	adiReports: String!
 	runnable: Boolean!
 	running: Boolean!
 	state: String

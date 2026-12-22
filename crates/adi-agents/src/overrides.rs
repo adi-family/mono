@@ -187,6 +187,7 @@ mod tests {
                 memory: false,
                 dispatch: false,
                 can_spawn: Vec::new(),
+                adi_reports: crate::feedback::AdiReportsPolicy::Inherit,
                 backends: Vec::new(),
                 secrets: Vec::new(),
                 path: Vec::new(),

@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-191 structs · 55 enums · 6 type aliases across 71 files.
+194 structs · 57 enums · 6 type aliases across 72 files.
 
 ## Index
 
@@ -14,7 +14,7 @@
 - [`src/arguments.rs`](#srcargumentsrs) — `PtyClaudeArguments`, `ProcessClaudeArguments`, `PtyCodexArguments`, `ProcessCodexArguments`, `PtyAntigravityArguments`, `ProcessAntigravityArguments`, `HarnessClaudeSdkArguments`, `HarnessAdiArguments`, `AgentSummaryArguments`, `Boolish`, `U64ish`, `F64ish`
 - [`src/auto_title.rs`](#srcauto_titlers) — `AutoTitleSettings`
 - [`src/avatar.rs`](#srcavatarrs) — `AvatarBytes`, `AvatarError`
-- [`src/awaits.rs`](#srcawaitsrs) — `Await`, `AwaitMcpAuth`, `LastCheck`, `Cause`, `Woken`, `Retired`, `Awaits`, `Scheduler`, `Request`, `Caller`, `Change`, `Pulse`, `CheckOutcome`
+- [`src/awaits.rs`](#srcawaitsrs) — `Await`, `AwaitAdiReport`, `AwaitMcpAuth`, `LastCheck`, `Cause`, `Woken`, `Retired`, `Awaits`, `Scheduler`, `Request`, `Caller`, `Change`, `Pulse`, `CheckOutcome`
 - [`src/backend.rs`](#srcbackendrs) — `Backend`
 - [`src/backends/adi_events.rs`](#srcbackendsadi_eventsrs) — `Sink`
 - [`src/backends/code_only.rs`](#srcbackendscode_onlyrs) — `Door`
@@ -35,6 +35,7 @@
 - [`src/dispatch.rs`](#srcdispatchrs) — `Dispatched`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/events.rs`](#srceventsrs) — `AgentSaved`, `AgentDeleted`, `AgentRunStarted`, `AgentRunStopped`, `AgentRunFinished`, `AgentRunIdle`, `AgentRunWaitingOnUnlock`, `AgentSpawnRefused`, `AgentRunDeleted`, `AgentRunReported`, `AgentQuestionAsked`, `AgentQuestionAnswered`, `AgentGoalSet`, `AgentGoalNudged`, `AgentGoalClosed`, `AgentGoalMet`, `AgentGoalGivenUp`
+- [`src/feedback.rs`](#srcfeedbackrs) — `AdiReportsPolicy`, `EffectiveAdiReports`, `AdiReport`, `SendOutcome`
 - [`src/goals.rs`](#srcgoalsrs) — `Nudged`
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
@@ -161,6 +162,8 @@ pub struct AgentManifest<Args> {
     pub dispatch: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub can_spawn: Vec<String>,
+    #[serde( default, skip_serializing_if = "crate::feedback::AdiReportsPolicy::is_default" )]
+    pub adi_reports: crate::feedback::AdiReportsPolicy,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<crate::llm::AgentBackendEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -775,6 +778,28 @@ pub struct Await {
     pub last_check: Option<LastCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_auth: Option<AwaitMcpAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adi_report: Option<AwaitAdiReport>,
+}
+```
+
+### struct `AwaitAdiReport`
+
+Metadata attached to an `Await` created by `ReportToAdi` when user confirmation is required, so the chat UI renders a review card with Send / Decline actions.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitAdiReport {
+    pub report_id: String,
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 ```
 
@@ -1310,6 +1335,7 @@ pub(crate) struct Ctx<'a> {
     pub unattended: bool,
     pub code: CodeTools,
     pub mcp: Hub,
+    pub adi_reports: crate::feedback::EffectiveAdiReports,
 }
 ```
 
@@ -1474,6 +1500,7 @@ What an agent's definition says about the tools this server hands out: the thing
 pub(crate) struct Standing {
     pub(crate) unattended: bool,
     pub(crate) code: CodeTools,
+    pub(crate) adi_reports: crate::feedback::EffectiveAdiReports,
     pub(crate) mcp: Hub,
 }
 ```
@@ -1953,6 +1980,72 @@ A goal was given up on, with the reason it could not be met.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct AgentGoalGivenUp(pub AgentGoalClosed);
+```
+
+---
+
+## `src/feedback.rs`
+
+### enum `AdiReportsPolicy`
+
+Per-agent policy for the `ReportToAdi` tool.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdiReportsPolicy {
+    #[default]
+    Inherit,
+    Auto,
+    Confirm,
+    Disabled,
+}
+```
+
+### enum `EffectiveAdiReports`
+
+The resolved runtime behavior of `ReportToAdi` for one agent turn.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EffectiveAdiReports {
+    Disabled,
+    #[default]
+    Auto,
+    Confirm,
+}
+```
+
+### struct `AdiReport`
+
+A bug report, feedback note, or feature request to deliver to ADI.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdiReport {
+    pub report_id: String,
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+```
+
+### struct `SendOutcome`
+
+What `send_report` returns once the ADI webhook accepts the payload.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOutcome {
+    pub report_id: String,
+    pub status_code: u16,
+}
 ```
 
 ---

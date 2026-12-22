@@ -153,6 +153,7 @@ export function buildOnboardingSaveBody(params: {
     pycode: params.existing?.pycode ?? false,
     tscode: params.existing?.tscode ?? false,
     code_only: params.existing?.code_only ?? "",
+    adi_reports: params.existing?.adi_reports ?? "inherit",
     rename_from: null,
   };
 }

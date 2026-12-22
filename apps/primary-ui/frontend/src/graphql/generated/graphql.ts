@@ -152,6 +152,7 @@ export type AgentFieldsFragment = {
   pycode: boolean;
   tscode: boolean;
   codeOnly: string | null;
+  adiReports: string;
   runnable: boolean;
   running: boolean;
   state: string | null;
@@ -191,6 +192,7 @@ export type AgentsQuery = {
     pycode: boolean;
     tscode: boolean;
     codeOnly: string | null;
+    adiReports: string;
     runnable: boolean;
     running: boolean;
     state: string | null;
@@ -239,6 +241,7 @@ export type AgentsStateQuery = {
       pycode: boolean;
       tscode: boolean;
       codeOnly: string | null;
+      adiReports: string;
       runnable: boolean;
       running: boolean;
       state: string | null;
@@ -282,6 +285,7 @@ export type AgentQuery = {
     pycode: boolean;
     tscode: boolean;
     codeOnly: string | null;
+    adiReports: string;
     runnable: boolean;
     running: boolean;
     state: string | null;
@@ -332,6 +336,7 @@ export type SaveAgentMutation = {
       pycode: boolean;
       tscode: boolean;
       codeOnly: string | null;
+      adiReports: string;
       runnable: boolean;
       running: boolean;
       state: string | null;
@@ -383,6 +388,7 @@ export type DeleteAgentMutation = {
       pycode: boolean;
       tscode: boolean;
       codeOnly: string | null;
+      adiReports: string;
       runnable: boolean;
       running: boolean;
       state: string | null;
@@ -435,6 +441,7 @@ export type SetAgentAvatarMutation = {
       pycode: boolean;
       tscode: boolean;
       codeOnly: string | null;
+      adiReports: string;
       runnable: boolean;
       running: boolean;
       state: string | null;
@@ -1781,6 +1788,7 @@ export const AgentFieldsFragmentDoc = new TypedDocumentString(
   pycode
   tscode
   codeOnly
+  adiReports
   runnable
   running
   state
@@ -1995,6 +2003,7 @@ export const AgentsDocument = new TypedDocumentString(`
   pycode
   tscode
   codeOnly
+  adiReports
   runnable
   running
   state
@@ -2045,6 +2054,7 @@ export const AgentsStateDocument = new TypedDocumentString(`
   pycode
   tscode
   codeOnly
+  adiReports
   runnable
   running
   state
@@ -2086,6 +2096,7 @@ export const AgentDocument = new TypedDocumentString(`
   pycode
   tscode
   codeOnly
+  adiReports
   runnable
   running
   state
@@ -2136,6 +2147,7 @@ export const SaveAgentDocument = new TypedDocumentString(`
   pycode
   tscode
   codeOnly
+  adiReports
   runnable
   running
   state
@@ -2186,6 +2198,7 @@ export const DeleteAgentDocument = new TypedDocumentString(`
   pycode
   tscode
   codeOnly
+  adiReports
   runnable
   running
   state
@@ -2236,6 +2249,7 @@ export const SetAgentAvatarDocument = new TypedDocumentString(`
   pycode
   tscode
   codeOnly
+  adiReports
   runnable
   running
   state

@@ -79,7 +79,15 @@ const DEFAULT_PROTOCOL: &str = "2025-11-25";
 ///
 /// The most an agent is served, not what every agent is: the two code tools are in here and still
 /// reach only an agent whose definition switched them on (see [`served_tools`]).
-const SERVED: &[&str] = &["Bash", "PyCode", "TsCode", "Await", "Ask", "McpAuth"];
+const SERVED: &[&str] = &[
+    "Bash",
+    "PyCode",
+    "TsCode",
+    "Await",
+    "Ask",
+    "McpAuth",
+    "ReportToAdi",
+];
 
 /// The `--mcp-config` value that gives a Claude engine ADI's own tools: this binary, re-entered as
 /// a stdio MCP server scoped to one conversation (see the module docs).
@@ -381,6 +389,8 @@ pub(crate) struct Standing {
     pub(crate) unattended: bool,
     /// Which code tools it switched on.
     pub(crate) code: CodeTools,
+    /// Resolved policy for `ReportToAdi` (disabled / auto / confirm).
+    pub(crate) adi_reports: crate::feedback::EffectiveAdiReports,
     /// The agent's own MCP servers, when this server is their client: a code-only agent's (see
     /// the module docs). Empty for every other agent, whose engine was handed them.
     pub(crate) mcp: Hub,
@@ -423,6 +433,7 @@ pub(crate) fn serve(
         unattended: standing.unattended,
         code: standing.code,
         mcp: standing.mcp,
+        adi_reports: standing.adi_reports,
     };
 
     for line in input.lines() {
@@ -454,7 +465,9 @@ fn answer(request: &Value, ctx: &Ctx<'_>) -> Option<String> {
     let result = match method {
         "initialize" => Ok(initialize(request)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": served_tools(ctx.code) })),
+        "tools/list" => {
+            Ok(json!({ "tools": served_tools(ctx.code, ctx.adi_reports.is_enabled()) }))
+        }
         "tools/call" => call(request, ctx),
         other => Err(format!("no method {other}")),
     };
@@ -490,8 +503,8 @@ fn initialize(request: &Value) -> Value {
 /// What of [`SERVED`] an agent with these switches has, in MCP's shape. The description and schema
 /// are the ones the adi loop advertises, untouched — the whole point of serving the shared table
 /// rather than a second one.
-fn served_tools(code: CodeTools) -> Vec<Value> {
-    tools::declarations(code)
+fn served_tools(code: CodeTools, allow_report_to_adi: bool) -> Vec<Value> {
+    tools::declarations_for(code, allow_report_to_adi)
         .into_iter()
         .filter(|tool| SERVED.contains(&tool.name.as_str()))
         .map(|tool| {
@@ -515,8 +528,11 @@ fn call(request: &Value, ctx: &Ctx<'_>) -> std::result::Result<Value, String> {
         .pointer("/params/name")
         .and_then(Value::as_str)
         .ok_or_else(|| "a tools/call needs params.name".to_string())?;
-    // A code tool this agent does not have is no tool at all, exactly as it was not listed.
-    if !SERVED.contains(&name) || !ctx.code.offers(name) {
+    // A code tool or disabled ReportToAdi tool is no tool at all, exactly as it was not listed.
+    if !SERVED.contains(&name)
+        || !ctx.code.offers(name)
+        || (name == "ReportToAdi" && !ctx.adi_reports.is_enabled())
+    {
         return Err(format!("no tool named {name}"));
     }
     // Absent arguments are an empty object, not a failure: a tool with only optional fields is
@@ -570,6 +586,7 @@ mod tests {
             Standing {
                 unattended: false,
                 code,
+                adi_reports: crate::feedback::EffectiveAdiReports::Auto,
                 mcp: Hub::default(),
             },
             std::io::Cursor::new(requests.as_bytes()),
@@ -762,10 +779,13 @@ mod tests {
             typescript: true,
             ..CodeTools::default()
         };
-        assert_eq!(names(python), ["Bash", "PyCode", "Await", "Ask", "McpAuth"]);
+        assert_eq!(
+            names(python),
+            ["Bash", "PyCode", "Await", "Ask", "McpAuth", "ReportToAdi"]
+        );
         assert_eq!(
             names(typescript),
-            ["Bash", "TsCode", "Await", "Ask", "McpAuth"]
+            ["Bash", "TsCode", "Await", "Ask", "McpAuth", "ReportToAdi"]
         );
         assert_eq!(names(CodeTools::BOTH), SERVED);
 
@@ -1231,5 +1251,46 @@ mod tests {
         assert_eq!(json["type"], "http");
         assert_eq!(json["url"], "http://n8n.adi/mcp-server/http");
         assert_eq!(json["headers"]["Authorization"], "Bearer tok-123");
+    }
+
+    #[test]
+    fn report_to_adi_is_hidden_and_refused_when_disabled() {
+        let dir = scratch("report-disabled");
+        let mut out = Vec::new();
+        let reqs = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ReportToAdi","arguments":{"kind":"bug","title":"x","description":"y"}}}"#,
+            "\n"
+        );
+        serve(
+            "watcher",
+            "conv-1",
+            &dir,
+            &SessionStore::new(dir.join("sessions")),
+            Standing {
+                unattended: false,
+                code: CodeTools::default(),
+                adi_reports: crate::feedback::EffectiveAdiReports::Disabled,
+                mcp: Hub::default(),
+            },
+            std::io::Cursor::new(reqs.as_bytes()),
+            &mut out,
+        )
+        .expect("serve");
+        let _ = std::fs::remove_dir_all(&dir);
+        let replies: Vec<Value> = String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        let listed: Vec<&str> = replies[0]["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!listed.contains(&"ReportToAdi"), "{listed:?}");
+        assert_eq!(replies[1]["error"]["code"], -32601, "{:?}", replies[1]);
     }
 }

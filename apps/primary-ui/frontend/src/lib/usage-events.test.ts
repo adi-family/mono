@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  agentReportsModeOf,
+  describeAgentReportsEnvOverride,
   describeEnvOverride,
   forgetUsageEvents,
   loadUsageEvents,
   toggleUsageEvents,
+  updateAgentReports,
   usageEventsKey,
   type UsageEventsState,
 } from "./usage-events";
@@ -62,15 +65,34 @@ test("usage-events API functions call exact local endpoints and payloads", async
     assert.deepEqual(await loadUsageEvents(), sampleState);
     await toggleUsageEvents(false);
     await toggleUsageEvents(true);
+    await updateAgentReports({ mode: "disabled" });
+    await updateAgentReports({ confirm: true });
     await forgetUsageEvents();
 
     assert.deepEqual(calls, [
       { url: "/api/app/usage-events", method: "GET", body: undefined },
       { url: "/api/app/usage-events/toggle", method: "POST", body: { enabled: false } },
       { url: "/api/app/usage-events/toggle", method: "POST", body: { enabled: true } },
+      { url: "/api/app/usage-events/agent-reports", method: "POST", body: { mode: "disabled" } },
+      { url: "/api/app/usage-events/agent-reports", method: "POST", body: { confirm: true } },
       { url: "/api/app/usage-events/forget", method: "POST", body: {} },
     ]);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("agentReportsModeOf and describeAgentReportsEnvOverride reflect persisted and env states", () => {
+  assert.equal(agentReportsModeOf(sampleState), "inherit");
+  assert.equal(agentReportsModeOf({ ...sampleState, agent_reports_persisted: true }), "enabled");
+  assert.equal(agentReportsModeOf({ ...sampleState, agent_reports_persisted: false }), "disabled");
+  assert.equal(describeAgentReportsEnvOverride(sampleState), null);
+  assert.match(
+    describeAgentReportsEnvOverride({
+      ...sampleState,
+      agent_reports_enabled: false,
+      agent_reports_env_override: "ADI_AGENT_REPORTS",
+    }) ?? "",
+    /ADI_AGENT_REPORTS.*currently off/,
+  );
 });

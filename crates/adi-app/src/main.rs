@@ -1087,6 +1087,9 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/usage-events/toggle") => {
             handlers::set_usage_events(projects.config(), &req.body)
         }
+        ("POST", "/api/usage-events/agent-reports") => {
+            handlers::set_agent_reports(projects.config(), &req.body)
+        }
         ("POST", "/api/usage-events/forget") => handlers::forget_usage_events(projects.config()),
         ("GET", "/api/ports") => handlers::ports(ports),
         ("GET", "/api/ports/used") => handlers::used_ports(scan::listening_ports()),
@@ -1459,6 +1462,12 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/agents/goal/set") => handlers::set_agent_goal(agents, &req.body),
         ("POST", "/api/agents/goal/close") => handlers::close_agent_goal(agents, &req.body),
         ("POST", "/api/agents/await/ignore") => handlers::ignore_await(agents, &req.body),
+        ("POST", "/api/agents/adi-report/approve") => {
+            handlers::approve_adi_report(agents, &req.body)
+        }
+        ("POST", "/api/agents/adi-report/decline") => {
+            handlers::decline_adi_report(agents, &req.body)
+        }
         // Retokenizing the transcript is too expensive for the polled peek response.
         ("POST", "/api/agents/run/tokens") => handlers::run_tokens(agents, &req.body),
         ("POST", "/api/agents/run/review") => handlers::review_run(agents, &req.body),

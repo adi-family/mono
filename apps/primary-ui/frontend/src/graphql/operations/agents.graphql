@@ -27,6 +27,7 @@ fragment AgentFields on Agent {
   pycode
   tscode
   codeOnly
+  adiReports
   runnable
   running
   state

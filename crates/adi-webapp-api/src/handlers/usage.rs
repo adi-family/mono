@@ -10,7 +10,7 @@
 
 use adi_config::Config;
 
-use crate::types::{SetUsageEvents, UsageEventsState};
+use crate::types::{SetAgentReports, SetUsageEvents, UsageEventsState};
 
 use super::response::{Response, ok_json};
 
@@ -46,20 +46,62 @@ pub fn forget_usage_events(cfg: &Config) -> Response {
     ok_json(&snapshot(cfg))
 }
 
+/// `POST /api/usage-events/agent-reports` — update platform-wide agent bug/feedback report
+/// settings (`mode`: `"inherit" | "enabled" | "disabled"`, `confirm`: `true | false`).
+#[must_use]
+pub fn set_agent_reports(cfg: &Config, body: &[u8]) -> Response {
+    let req = require!(body, SetAgentReports);
+    let module = adi_usage::module(cfg);
+    if let Some(mode) = req.mode.as_deref() {
+        let parsed = match mode.trim().to_ascii_lowercase().as_str() {
+            "inherit" | "default" => None,
+            "enabled" | "on" | "true" => Some(true),
+            "disabled" | "off" | "false" => Some(false),
+            other => {
+                return super::response::error(
+                    400,
+                    &format!(
+                        "invalid agent-reports mode `{other}` — expected `inherit`, `enabled`, or `disabled`"
+                    ),
+                );
+            }
+        };
+        if let Err(e) = adi_usage::set_agent_reports(&module, parsed) {
+            return super::response::error(500, &format!("saving agent-reports setting: {e}"));
+        }
+    }
+    if let Some(confirm) = req.confirm
+        && let Err(e) = adi_usage::set_agent_reports_confirm(&module, confirm)
+    {
+        return super::response::error(500, &format!("saving agent-reports confirmation: {e}"));
+    }
+    ok_json(&snapshot(cfg))
+}
+
 fn snapshot(cfg: &Config) -> UsageEventsState {
     let module = adi_usage::module(cfg);
-    let persisted = adi_usage::Settings::load(&module).enabled;
+    let settings = adi_usage::Settings::load(&module);
     let env_override = adi_usage::env_override().map(|(name, _)| name.to_string());
+    let agent_reports_env_override =
+        adi_usage::agent_reports_env_override(&module).map(|(name, _)| name.to_string());
     UsageEventsState {
         enabled: adi_usage::effective(&module),
-        persisted,
+        persisted: settings.enabled,
         env_override,
         install_id: adi_usage::State::load(&module).install_id,
+        agent_reports_enabled: adi_usage::agent_reports_effective(&module),
+        agent_reports_persisted: settings.agent_reports,
+        agent_reports_env_override,
+        agent_reports_confirm: settings.agent_reports_confirm,
     }
 }
 
 impl super::response::FromBody for SetUsageEvents {
     const EXPECTED: &'static str = "expected JSON body { \"enabled\": true|false }";
+}
+
+impl super::response::FromBody for SetAgentReports {
+    const EXPECTED: &'static str = "expected JSON body { \"mode\"?: \"inherit\"|\"enabled\"|\"disabled\", \"confirm\"?: true|false }";
 }
 
 #[cfg(test)]
@@ -144,5 +186,29 @@ mod tests {
         let cfg = scratch("bad-body");
         let res = set_usage_events(&cfg, b"not json");
         assert_eq!(res.status, 400);
+    }
+
+    #[test]
+    fn agent_reports_endpoint_updates_mode_and_confirmation_without_touching_telemetry() {
+        let cfg = scratch("agent-reports");
+        let initial = body(&cfg, usage_events_state);
+        assert!(initial.agent_reports_enabled);
+        assert_eq!(initial.agent_reports_persisted, None);
+        assert!(!initial.agent_reports_confirm);
+
+        let disabled = set_agent_reports(&cfg, br#"{"mode":"disabled","confirm":true}"#);
+        assert_eq!(disabled.status, 200, "{}", disabled.body);
+        let state: UsageEventsState = serde_json::from_str(&disabled.body).expect("state");
+        assert!(state.enabled, "telemetry stayed enabled");
+        assert!(!state.agent_reports_enabled);
+        assert_eq!(state.agent_reports_persisted, Some(false));
+        assert!(state.agent_reports_confirm);
+
+        let inherited = set_agent_reports(&cfg, br#"{"mode":"inherit","confirm":false}"#);
+        assert_eq!(inherited.status, 200, "{}", inherited.body);
+        let state: UsageEventsState = serde_json::from_str(&inherited.body).expect("state");
+        assert!(state.agent_reports_enabled);
+        assert_eq!(state.agent_reports_persisted, None);
+        assert!(!state.agent_reports_confirm);
     }
 }

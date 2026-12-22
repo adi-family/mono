@@ -67,6 +67,7 @@ pub struct AgentGql {
     pub pycode: bool,
     pub tscode: bool,
     pub code_only: Option<String>,
+    pub adi_reports: String,
     pub runnable: bool,
     pub running: bool,
     pub state: Option<String>,
@@ -196,6 +197,10 @@ impl AgentGql {
 
     async fn code_only(&self) -> Option<&str> {
         self.code_only.as_deref()
+    }
+
+    async fn adi_reports(&self) -> &str {
+        &self.adi_reports
     }
 
     async fn runnable(&self) -> bool {
@@ -356,6 +361,7 @@ impl From<AgentDto> for AgentGql {
             pycode: a.pycode,
             tscode: a.tscode,
             code_only: a.code_only,
+            adi_reports: a.adi_reports,
             runnable: a.runnable,
             running: a.running,
             state,
@@ -399,6 +405,7 @@ impl AgentGql {
             pycode: false,
             tscode: false,
             code_only: None,
+            adi_reports: "inherit".to_string(),
             runnable: false,
             running: false,
             state: None,

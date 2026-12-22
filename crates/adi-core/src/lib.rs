@@ -50,11 +50,11 @@ pub use adi_agents::llm;
 pub use adi_agents::migrations;
 pub use adi_agents::store::{Ask, Goal, GoalClosed, GoalState, SetBy};
 pub use adi_agents::{
-    Agent, AgentManifest, AgentQuestionAsked, AgentRunFinished, AgentRunIdle, AgentRunReported,
-    Agents, Backend, CodeOnly, DEFAULT_MAX_CONCURRENT_RUNS, Error as AgentsError, LEASE_CAP_ENV,
-    LEASE_CAP_URL_ENV, Launch, LaunchOptions, MANIFEST_VERSION, RawAgentArguments, RunInfo,
-    RunLifecycle, RunLimits, RunOverrides, SecretAttachment, Sent, SpawnPolicy, StoredAgent,
-    StoredAgentManifest, UNVERSIONED, contains_json_null,
+    AdiReportsPolicy, Agent, AgentManifest, AgentQuestionAsked, AgentRunFinished, AgentRunIdle,
+    AgentRunReported, Agents, Backend, CodeOnly, DEFAULT_MAX_CONCURRENT_RUNS, Error as AgentsError,
+    LEASE_CAP_ENV, LEASE_CAP_URL_ENV, Launch, LaunchOptions, MANIFEST_VERSION, RawAgentArguments,
+    RunInfo, RunLifecycle, RunLimits, RunOverrides, SecretAttachment, Sent, SpawnPolicy,
+    StoredAgent, StoredAgentManifest, UNVERSIONED, contains_json_null,
 };
 /// Installed software auto-detection, manual entries, and per-category defaults.
 pub use adi_config::software;

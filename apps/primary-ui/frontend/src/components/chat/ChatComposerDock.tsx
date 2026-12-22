@@ -15,6 +15,7 @@ import { AppChatAttachments } from "../AppChatTranscript";
 import { ChatMicrophone } from "../ChatMicrophone";
 import { renderTurnsContext } from "../../lib/voice-realtime";
 import { RichComposerInput } from "../RichComposerInput";
+import { PendingAdiReport } from "./PendingAdiReport";
 import { PendingMcpAuth } from "./PendingMcpAuth";
 
 export interface ChatComposerDockProps {
@@ -83,10 +84,22 @@ export function ChatComposerDock({
             onCancel={() => onCancelWaiting(item.id)}
           />
         ))}
+      {active &&
+        (snapshot?.awaits ?? [])
+          .filter((item) => Boolean(item.adiReport))
+          .map((item) => (
+            <PendingAdiReport
+              key={item.id}
+              item={item}
+              agent={active.agent}
+              runId={active.runId}
+              source={activeSource}
+            />
+          ))}
       <ChatWaitingStatus
         className="mb-2"
         items={(snapshot?.awaits ?? [])
-          .filter((item) => !item.mcpAuth)
+          .filter((item) => !item.mcpAuth && !item.adiReport)
           .map((item) => {
             const formatted = formatAwait(item, activeSource);
             const { target } = formatted;

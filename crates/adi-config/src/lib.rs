@@ -33,6 +33,7 @@
 //! # Ok::<(), adi_config::Error>(())
 //! ```
 
+pub mod analytics;
 mod duration;
 mod error;
 mod file;

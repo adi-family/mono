@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use adi_agents::AdiReportsPolicy;
 use adi_agents::AgentManifest;
 use adi_agents::Agents;
 use adi_agents::Backend;
@@ -22,11 +23,11 @@ use crate::types::{
     AgentSteps, AgentToken, AgentTokenSite, AgentTokenSource, AgentTokenSplit, AgentTokens,
     AgentToolStatus, AgentTurn, AgentTurnMetrics, AgentsState, AllAgentRuns, AnswerRun,
     CanSpawnRuleDto, CloseGoal, GoalsOf, HideRun, IgnoreAwait, PendingAsk, PendingAsks,
-    ProjectRunLimit, PromptsOf, QueueMode, RenameRun, ReplyToRun, ReviewRun, RewindConversation,
-    RunAgent, RunGroup, RunRef, RunState, RunSteps, SaveAgent, SecretRef, SetAgentAvatar,
-    SetAutoTitle, SetGoal, SetRunLimit, SetSpawnPolicy, SimulateAgent, SimulateTurn,
-    SpawnRefusalDto, SpawnRuleEdit, SpawnedByDto, StarRun, TranscriptView, TurnMarker,
-    UnqueueFromRun,
+    ProjectRunLimit, PromptsOf, QueueMode, RenameRun, ReplyToRun, ResolveAdiReport, ReviewRun,
+    RewindConversation, RunAgent, RunGroup, RunRef, RunState, RunSteps, SaveAgent, SecretRef,
+    SetAgentAvatar, SetAutoTitle, SetGoal, SetRunLimit, SetSpawnPolicy, SimulateAgent,
+    SimulateTurn, SpawnRefusalDto, SpawnRuleEdit, SpawnedByDto, StarRun, TranscriptView,
+    TurnMarker, UnqueueFromRun,
 };
 
 use super::response::{FromBody, Response, clean, error, ok_json, parse_body};
@@ -1225,6 +1226,34 @@ pub fn ignore_await(store: &Agents, body: &[u8]) -> Response {
     }
 }
 
+/// `POST /api/agents/adi-report/approve` — send a staged `ReportToAdi` report to the ADI webhook
+/// and wake the waiting conversation.
+#[must_use]
+pub fn approve_adi_report(store: &Agents, body: &[u8]) -> Response {
+    let req = require!(body, ResolveAdiReport);
+    let (name, run_id, id) = (req.name.trim(), req.run_id.trim(), req.id.trim());
+    match adi_agents::approve_pending_report(store, name, run_id, id) {
+        Ok(_) => ok_json(&AgentAwaits {
+            awaits: awaits_of(store, name, run_id),
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// `POST /api/agents/adi-report/decline` — decline a staged `ReportToAdi` report without sending
+/// it and wake the waiting conversation.
+#[must_use]
+pub fn decline_adi_report(store: &Agents, body: &[u8]) -> Response {
+    let req = require!(body, ResolveAdiReport);
+    let (name, run_id, id) = (req.name.trim(), req.run_id.trim(), req.id.trim());
+    match adi_agents::decline_pending_report(store, name, run_id, id) {
+        Ok(()) => ok_json(&AgentAwaits {
+            awaits: awaits_of(store, name, run_id),
+        }),
+        Err(e) => Response::from(&e),
+    }
+}
+
 /// `POST /api/agents/goals` — one conversation's goals, or every open goal on the machine when the
 /// body names neither an agent nor a run.
 ///
@@ -1999,6 +2028,18 @@ fn agent_await(a: &adi_agents::awaits::Await) -> AgentAwait {
                 agent: m.agent.clone(),
                 server_name: m.server_name.clone(),
             }),
+        adi_report: a
+            .adi_report
+            .as_ref()
+            .map(|r| crate::types::AgentAwaitAdiReport {
+                report_id: r.report_id.clone(),
+                kind: r.kind.clone(),
+                title: r.title.clone(),
+                description: r.description.clone(),
+                severity: r.severity.clone(),
+                component: r.component.clone(),
+                context: r.context.clone(),
+            }),
     }
 }
 
@@ -2325,6 +2366,13 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
             Err(e) => return error(400, &e),
         },
     };
+    let adi_reports = match req.adi_reports.as_deref().map(str::trim) {
+        None => None,
+        Some(raw) => match raw.parse::<AdiReportsPolicy>() {
+            Ok(policy) => Some(policy),
+            Err(e) => return error(400, &e),
+        },
+    };
     let avatar = match req.avatar.as_deref().map(str::trim) {
         None => None,
         Some("") => Some(None),
@@ -2530,6 +2578,8 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
         // And the mode that makes one of them the only tool — omit-to-keep for the same reason,
         // and more so: silence here must never hand an agent back every tool it was denied.
         code_only: code_only.unwrap_or_else(|| stored.as_ref().and_then(|m| m.code_only)),
+        adi_reports: adi_reports
+            .unwrap_or_else(|| stored.as_ref().map(|m| m.adi_reports).unwrap_or_default()),
         // Only takes effect if this save turns out to create the definition — the store ignores it
         // on an edit (`Agents::save`) — so it costs nothing to compute even when `stored` says this
         // is a resave. Absent is a person: this endpoint's caller is the control panel, and somebody
@@ -2871,6 +2921,7 @@ fn agent_dto(
         pycode: m.pycode,
         tscode: m.tscode,
         code_only: m.code_only.map(|language| language.as_str().to_string()),
+        adi_reports: m.adi_reports.as_str().to_string(),
         created_by: m.created_by,
         created_at: m.created_at,
         updated_at: m.updated_at,
@@ -3555,6 +3606,22 @@ fn agent_form_spec() -> AgentFormSpec {
         .into();
     fields.push(code_only);
 
+    let mut adi_reports = agent_field(
+        "adi_reports",
+        "Report bugs & feedback to ADI",
+        AgentFormFieldKind::Select,
+    );
+    adi_reports.options = opts(&[
+        ("inherit", "Follow platform setting (default)"),
+        ("auto", "Enabled — send automatically"),
+        ("confirm", "Enabled — ask confirmation before sending"),
+        ("disabled", "Disabled for this agent"),
+    ]);
+    adi_reports.hint = "controls whether this agent has the ReportToAdi tool to send bug reports, \
+                        feedback, or feature requests, and whether sending requires confirmation"
+        .into();
+    fields.push(adi_reports);
+
     let mut tags = agent_field("tags", "Tags", AgentFormFieldKind::Text);
     tags.placeholder = "comma-separated (dispatch / filtering)".into();
     tags.wide = true;
@@ -4134,6 +4201,14 @@ impl FromBody for IgnoreAwait {
 
     // All three, because dropping an await is scoped to the conversation that owns it: an id on its
     // own would be a way to cancel somebody else's wake.
+    fn is_complete(&self) -> bool {
+        !self.name.trim().is_empty() && !self.run_id.trim().is_empty() && !self.id.trim().is_empty()
+    }
+}
+
+impl FromBody for ResolveAdiReport {
+    const EXPECTED: &'static str = "expected JSON body { \"name\": \"…\", \"run_id\": \"…\", \"id\": \"…\" } with a non-empty name, run_id and id";
+
     fn is_complete(&self) -> bool {
         !self.name.trim().is_empty() && !self.run_id.trim().is_empty() && !self.id.trim().is_empty()
     }

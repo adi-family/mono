@@ -249,6 +249,26 @@ pub struct Await {
     /// chat UI renders a direct Sign in button for `(server, agent)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_auth: Option<AwaitMcpAuth>,
+    /// When set, this await is waiting for the user to review and approve (or decline) sending a
+    /// bug/feedback/feature report staged by `ReportToAdi`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adi_report: Option<AwaitAdiReport>,
+}
+
+/// Metadata attached to an [`Await`] created by `ReportToAdi` when user confirmation is required,
+/// so the chat UI renders a review card with Send / Decline actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitAdiReport {
+    pub report_id: String,
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 /// Metadata attached to an [`Await`] created by the `McpAuth` tool so the UI can render a
@@ -837,7 +857,7 @@ pub struct Request {
 /// [`Error::Arguments`] for a request that can never fire or a conversation over the cap, or
 /// [`Error::Config`] if the record can't be written.
 pub fn register(store: &Awaits, agent: &str, conv: &str, req: &Request) -> Result<Await> {
-    register_inner(store, agent, conv, req, None)
+    register_inner(store, agent, conv, req, None, None)
 }
 
 /// Register an await that is waiting for the user to complete an MCP OAuth 2.1 login.
@@ -848,7 +868,19 @@ pub fn register_mcp_auth(
     req: &Request,
     mcp_auth: AwaitMcpAuth,
 ) -> Result<Await> {
-    register_inner(store, agent, conv, req, Some(mcp_auth))
+    register_inner(store, agent, conv, req, Some(mcp_auth), None)
+}
+
+/// Register an await waiting for the user to confirm or decline sending a staged `ReportToAdi`
+/// submission.
+pub fn register_adi_report(
+    store: &Awaits,
+    agent: &str,
+    conv: &str,
+    req: &Request,
+    adi_report: AwaitAdiReport,
+) -> Result<Await> {
+    register_inner(store, agent, conv, req, None, Some(adi_report))
 }
 
 fn register_inner(
@@ -857,6 +889,7 @@ fn register_inner(
     conv: &str,
     req: &Request,
     mcp_auth: Option<AwaitMcpAuth>,
+    adi_report: Option<AwaitAdiReport>,
 ) -> Result<Await> {
     let now = now_unix();
     // A poll's first look is one interval away: `every_seconds` alone means "look every minute",
@@ -938,6 +971,7 @@ fn register_inner(
         broken: 0,
         last_check: None,
         mcp_auth,
+        adi_report,
     };
     store.save(&record)?;
     // Best-effort: the await is registered either way, and a conversation that cannot take the row
@@ -1953,6 +1987,7 @@ mod tests {
             broken: 0,
             last_check: None,
             mcp_auth: None,
+            adi_report: None,
         };
         assert!(!a.wants(AgentRunFinished::NAME, "not json at all"));
         assert!(!a.wants(AgentRunFinished::NAME, "[]"));
@@ -2484,6 +2519,7 @@ mod tests {
             broken: 0,
             last_check: None,
             mcp_auth: None,
+            adi_report: None,
         };
         let outcome = run_check(&a, "sleep 30", Cause::Timer, 200);
         assert!(!outcome.passed, "a killed check must never wake a run");
@@ -2515,6 +2551,7 @@ mod tests {
             broken: 0,
             last_check: None,
             mcp_auth: None,
+            adi_report: None,
         };
         let text = wake_message(
             &a,

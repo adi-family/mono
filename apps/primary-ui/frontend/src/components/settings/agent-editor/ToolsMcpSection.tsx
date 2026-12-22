@@ -298,6 +298,59 @@ export function ToolsMcpSection({
         )}
       </div>
 
+      <div className="space-y-3">
+        <p className="text-xs font-medium text-muted-foreground">
+          ADI bug &amp; feedback reporting
+        </p>
+        <div className="rounded-lg border px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium">ReportToAdi tool</p>
+              <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+                Lets this agent report platform bugs, send feedback, or request features to ADI.
+                Defaults to platform telemetry settings (enabled without confirmation). Disabled
+                globally if platform reports are turned off.
+              </p>
+            </div>
+            <div
+              role="radiogroup"
+              aria-label="ReportToAdi policy"
+              data-slot="agent-adi-reports-picker"
+              data-value={draft.adi_reports}
+              className="bg-muted inline-flex shrink-0 flex-wrap items-center rounded-lg p-0.5 text-xs"
+            >
+              {(
+                [
+                  { value: "inherit", label: "Platform default" },
+                  { value: "auto", label: "Auto-send" },
+                  { value: "confirm", label: "Ask first" },
+                  { value: "disabled", label: "Disabled" },
+                ] as const
+              ).map((option) => {
+                const active = draft.adi_reports === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => onUpdate({ adi_reports: option.value })}
+                    className={cn(
+                      "focus-visible:ring-ring/50 cursor-pointer rounded-md px-2.5 py-1 transition-colors outline-none focus-visible:ring-2",
+                      active
+                        ? "bg-background text-foreground font-medium shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+
       {(activeToolsCount > 0 || draft.bin_tools.length > 0) && (
         <div className="space-y-2">
           <p className="text-xs font-medium text-muted-foreground">ADI tools</p>

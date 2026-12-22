@@ -1,17 +1,21 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, AlertCircle, Info, LoaderCircle, RefreshCw, Trash2, X } from "lucide-react";
+import { Activity, AlertCircle, Bug, Info, LoaderCircle, RefreshCw, Trash2, X } from "lucide-react";
 
 import { Badge, Button, Card, SettingsSection, Switch, cn } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
+  agentReportsModeOf,
+  describeAgentReportsEnvOverride,
   describeEnvOverride,
   forgetUsageEvents,
   loadUsageEvents,
   toggleUsageEvents,
+  updateAgentReports,
   usageEventsKey,
+  type AgentReportsMode,
   type UsageEventsState,
 } from "../../lib/usage-events";
 import { LoadProblem } from "./shared";
@@ -24,7 +28,7 @@ export function UsageEventsSettings() {
   const [source] = useSettingsSource();
   const queryClient = useQueryClient();
 
-  const [busy, setBusy] = useState<"toggle" | "forget" | null>(null);
+  const [busy, setBusy] = useState<"toggle" | "forget" | "reports" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -34,7 +38,7 @@ export function UsageEventsSettings() {
   });
 
   async function apply(
-    kind: "toggle" | "forget",
+    kind: "toggle" | "forget" | "reports",
     fn: () => Promise<UsageEventsState>,
     successMessage?: string,
   ) {
@@ -56,6 +60,10 @@ export function UsageEventsSettings() {
 
   const data = usageQuery.data;
   const overrideMessage = data ? describeEnvOverride(data) : null;
+  const reportsOverrideMessage = data ? describeAgentReportsEnvOverride(data) : null;
+  const reportsEnabled = data ? (data.agent_reports_enabled ?? data.enabled) : false;
+  const reportsMode: AgentReportsMode = data ? agentReportsModeOf(data) : "inherit";
+  const reportsConfirm = Boolean(data?.agent_reports_confirm);
 
   return (
     <SettingsSection
@@ -204,6 +212,136 @@ export function UsageEventsSettings() {
                 , or by setting{" "}
                 <code className="bg-muted rounded px-1 py-0.5 font-mono">DO_NOT_TRACK=1</code> in
                 the environment.
+              </p>
+            </Card>
+
+            <Card data-slot="usage-events-agent-reports-card" className="space-y-4 p-4">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Bug className="text-muted-foreground size-4" aria-hidden="true" />
+                    <span className="text-sm font-semibold">
+                      Agent bug &amp; feedback reports (ReportToAdi)
+                    </span>
+                    <Badge
+                      data-slot="agent-reports-status"
+                      variant={reportsEnabled ? "success" : "muted"}
+                    >
+                      {reportsEnabled ? "On" : "Off"}
+                    </Badge>
+                    {data.agent_reports_env_override && (
+                      <Badge
+                        data-slot="agent-reports-env-badge"
+                        variant="warning"
+                        className="font-mono text-[11px]"
+                      >
+                        {data.agent_reports_env_override}
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-muted-foreground text-xs leading-relaxed">
+                    Gives agents the{" "}
+                    <code className="bg-muted rounded px-1 py-0.5 font-mono">ReportToAdi</code> tool
+                    to report platform bugs, send feedback, or request features to ADI via webhook.
+                    Follows usage events by default (on when telemetry is enabled) and can also be
+                    disabled or overridden per agent.
+                  </p>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="Platform agent reports policy"
+                  data-slot="agent-reports-mode-picker"
+                  data-value={reportsMode}
+                  className="bg-muted inline-flex shrink-0 items-center rounded-lg p-0.5 text-xs"
+                >
+                  {(
+                    [
+                      { value: "inherit", label: "Follow telemetry" },
+                      { value: "enabled", label: "Always on" },
+                      { value: "disabled", label: "Disabled" },
+                    ] as const
+                  ).map((option) => {
+                    const active = reportsMode === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={Boolean(data.agent_reports_env_override) || busy !== null}
+                        onClick={() =>
+                          void apply(
+                            "reports",
+                            () => updateAgentReports({ mode: option.value }),
+                            option.value === "disabled"
+                              ? "Agent reports disabled across this platform."
+                              : option.value === "enabled"
+                                ? "Agent reports enabled."
+                                : "Agent reports now follow usage events.",
+                          )
+                        }
+                        className={cn(
+                          "focus-visible:ring-ring/50 cursor-pointer rounded-md px-2.5 py-1 transition-colors outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50",
+                          active
+                            ? "bg-background text-foreground font-medium shadow-xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {reportsOverrideMessage && (
+                <div
+                  role="status"
+                  data-slot="agent-reports-env-override"
+                  className="bg-muted/50 flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed"
+                >
+                  <Info
+                    className="text-muted-foreground mt-0.5 size-4 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>{reportsOverrideMessage}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-4 border-t pt-3.5">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="text-sm font-medium">Require confirmation before sending</div>
+                  <p className="text-muted-foreground text-xs leading-relaxed">
+                    Off by default — agents submit reports directly without asking. Turn on to pause
+                    and show a Send / Decline review card in chat before anything leaves this
+                    machine.
+                  </p>
+                </div>
+                <Switch
+                  aria-label="Require confirmation before sending agent reports"
+                  data-slot="agent-reports-confirm-switch"
+                  checked={reportsConfirm}
+                  disabled={busy !== null}
+                  onCheckedChange={(checked) =>
+                    void apply(
+                      "reports",
+                      () => updateAgentReports({ confirm: checked }),
+                      checked
+                        ? "Agent reports now require user confirmation before sending."
+                        : "Agent reports will now send automatically without confirmation.",
+                    )
+                  }
+                />
+              </div>
+
+              <p className="text-muted-foreground border-t pt-3 text-xs leading-relaxed">
+                Configure via CLI with{" "}
+                <code className="bg-muted rounded px-1 py-0.5 font-mono">
+                  adi-mono analytics reports disable
+                </code>{" "}
+                / <code className="bg-muted rounded px-1 py-0.5 font-mono">confirm</code>, or set{" "}
+                <code className="bg-muted rounded px-1 py-0.5 font-mono">ADI_AGENT_REPORTS=0</code>{" "}
+                in the environment.
               </p>
             </Card>
 

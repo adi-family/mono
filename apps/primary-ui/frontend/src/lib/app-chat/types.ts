@@ -183,6 +183,16 @@ export interface AgentAwaitMcpAuth {
   serverName?: string | null;
 }
 
+export interface AgentAwaitAdiReport {
+  reportId: string;
+  kind: string;
+  title: string;
+  description: string;
+  severity?: string | null;
+  component?: string | null;
+  context?: string | null;
+}
+
 export interface AgentAwait {
   id: string;
   note: string;
@@ -195,6 +205,7 @@ export interface AgentAwait {
   createdAt?: number;
   check?: string;
   mcpAuth?: AgentAwaitMcpAuth | null;
+  adiReport?: AgentAwaitAdiReport | null;
 }
 
 /** The server caps failure references, but the per-tool totals cover the whole chat. */

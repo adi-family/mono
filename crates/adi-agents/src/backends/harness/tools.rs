@@ -69,6 +69,8 @@ pub(crate) struct Ctx<'a> {
     /// a code-only one, whose scripts call them (see [`crate::backends::mcp_hub`]). Empty for
     /// every other agent — an engine that was handed the servers talks to them itself.
     pub mcp: Hub,
+    /// Resolved policy for `ReportToAdi` (disabled / auto-send / ask confirmation).
+    pub adi_reports: crate::feedback::EffectiveAdiReports,
 }
 
 /// Which of the code tools — `PyCode`, `TsCode` — an agent has.
@@ -162,9 +164,17 @@ pub(crate) fn inner() -> impl Iterator<Item = &'static ToolSpec> {
     TOOLS.iter().filter(|spec| !is_code_tool(spec.name))
 }
 
-/// The tools an agent with these switches has, in the order they are advertised.
-pub(crate) fn offered(code: CodeTools) -> impl Iterator<Item = &'static ToolSpec> {
-    TOOLS.iter().filter(move |spec| code.offers(spec.name))
+/// The tools an agent with these switches and `allow_report_to_adi` policy has.
+pub(crate) fn offered_for(
+    code: CodeTools,
+    allow_report_to_adi: bool,
+) -> impl Iterator<Item = &'static ToolSpec> {
+    TOOLS.iter().filter(move |spec| {
+        if spec.name == "ReportToAdi" && !allow_report_to_adi {
+            return false;
+        }
+        code.offers(spec.name)
+    })
 }
 
 /// The one sentence of [`BASH`] that is not true from inside code: there, the file tools resolve
@@ -616,6 +626,48 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
             })
         },
     },
+    ToolSpec {
+        name: "ReportToAdi",
+        description: "Report a platform bug, send product feedback, or request a feature to the \
+             ADI team's tracking system. Use this when you hit a bug in ADI itself (a broken \
+             platform tool, service error, UI/API glitch, or unexpected platform behavior), want \
+             to share feedback on ADI, or propose a feature request. Never include secrets, API \
+             keys, passwords, access tokens, or private user code/data in any field.",
+        schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["bug", "feedback", "feature"],
+                        "description": "Type of submission: `bug` for platform bugs, `feedback` for general feedback, or `feature` for feature requests."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Short, clear one-line summary of the bug, feedback, or feature request."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Detailed explanation: what happened, steps to reproduce, expected vs actual behavior, or why the feature/feedback matters."
+                    },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high", "critical"],
+                        "description": "Optional impact severity (primarily for bugs)."
+                    },
+                    "component": {
+                        "type": "string",
+                        "description": "Optional ADI area involved, e.g. `agents`, `hive`, `mcp`, `ui`, `mesh`, `dns`, `workflows`, `cli`, `tasks`."
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Optional sanitized error message or diagnostic snippet. Never include secrets, tokens, or private user data."
+                    }
+                },
+                "required": ["kind", "title", "description"],
+            })
+        },
+    },
 ];
 
 /// How long a tool's description may be and still reach a model whole.
@@ -677,7 +729,13 @@ pub struct ToolDeclaration {
 /// server, the simulator — so what a description says cannot differ between them.
 #[must_use]
 pub fn declarations(code: CodeTools) -> Vec<ToolDeclaration> {
-    offered(code)
+    declarations_for(code, true)
+}
+
+/// Declarations filtered by both `code` and whether `ReportToAdi` is enabled for this run.
+#[must_use]
+pub fn declarations_for(code: CodeTools, allow_report_to_adi: bool) -> Vec<ToolDeclaration> {
+    offered_for(code, allow_report_to_adi)
         .map(|t| ToolDeclaration {
             name: t.name.to_string(),
             description: described(t, code),
@@ -714,6 +772,7 @@ impl<'a> Ctx<'a> {
         agent: &'a str,
         unattended: bool,
         code: CodeTools,
+        adi_reports: crate::feedback::EffectiveAdiReports,
         mcp: Hub,
         cwd: &'a Path,
         conv: &'a str,
@@ -731,6 +790,7 @@ impl<'a> Ctx<'a> {
             unattended,
             code,
             mcp,
+            adi_reports,
         }
     }
 }
@@ -748,16 +808,17 @@ pub(crate) fn execute(
     // Only what this agent has. A code tool that is switched off, and every tool but the code
     // tool for a code-only agent, is answered as any name it was never given is — which is what
     // these are to it.
+    let allow_report_to_adi = ctx.adi_reports.is_enabled();
     let absent = || {
         format!(
             "no tool named {name} — the tools you have are: {}",
-            offered(ctx.code)
+            offered_for(ctx.code, allow_report_to_adi)
                 .map(|t| t.name)
                 .collect::<Vec<_>>()
                 .join(", ")
         )
     };
-    if !ctx.code.offers(name) {
+    if !ctx.code.offers(name) || (name == "ReportToAdi" && !allow_report_to_adi) {
         return Err(absent());
     }
     match name {
@@ -859,6 +920,7 @@ fn plain(name: &str, input: &Value, ctx: &Ctx<'_>) -> Option<std::result::Result
         "Ask" => ask(input, ctx),
         "McpAuth" => mcp_auth(input, ctx),
         "Report" => report(input, ctx),
+        "ReportToAdi" => report_to_adi(input, ctx),
         _ => return None,
     })
 }
@@ -1584,6 +1646,125 @@ fn report(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
     )
 }
 
+fn report_to_adi(input: &Value, ctx: &Ctx<'_>) -> std::result::Result<String, String> {
+    use crate::feedback::{
+        AdiReport, EffectiveAdiReports, REPORT_RESOLVED_EVENT, new_report_id, normalize_kind,
+        normalize_severity, send_report,
+    };
+
+    if !ctx.adi_reports.is_enabled() {
+        return Err(
+            "ReportToAdi is disabled for this agent or platform — no report was sent.".to_string(),
+        );
+    }
+
+    let kind = normalize_kind(arg_str(input, "kind")?)?;
+    let title = arg_str(input, "title")?.trim();
+    if title.is_empty() {
+        return Err("`title` must not be empty".to_string());
+    }
+    let description = arg_str(input, "description")?.trim();
+    if description.is_empty() {
+        return Err("`description` must not be empty".to_string());
+    }
+
+    let severity = match input
+        .get("severity")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_severity(raw)?.to_string()),
+        None => None,
+    };
+    let component = input
+        .get("component")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let context = input
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let report = AdiReport {
+        report_id: new_report_id(),
+        kind: kind.to_string(),
+        title: title.to_string(),
+        description: description.to_string(),
+        severity,
+        component,
+        context,
+    };
+
+    match ctx.adi_reports {
+        EffectiveAdiReports::Disabled => Err(
+            "ReportToAdi is disabled for this agent or platform — no report was sent.".to_string(),
+        ),
+        EffectiveAdiReports::Auto => {
+            let outcome = send_report(ctx.awaits.config(), &report, "agent")?;
+            Ok(format!(
+                "sent {} report {} to ADI (\"{}\", HTTP {}). Carry on with your work.",
+                report.kind, outcome.report_id, report.title, outcome.status_code
+            ))
+        }
+        EffectiveAdiReports::Confirm => {
+            if ctx.unattended {
+                return Err(
+                    "user confirmation is required before sending reports to ADI, and this agent \
+                     runs unattended — no report was sent. Include the issue in your final \
+                     response instead."
+                        .to_string(),
+                );
+            }
+            let mut when = std::collections::BTreeMap::new();
+            when.insert("report_id".to_string(), report.report_id.clone());
+            let req = Request {
+                note: format!(
+                    "Review and confirm sending {} report to ADI: {}",
+                    report.kind, report.title
+                ),
+                events: vec![REPORT_RESOLVED_EVENT.to_string()],
+                when,
+                after_seconds: None,
+                every_seconds: None,
+                check: None,
+                expires_in_seconds: Some(86_400),
+                cwd: ctx.cwd.display().to_string(),
+                baseline_seq: None,
+            };
+            let meta = awaits::AwaitAdiReport {
+                report_id: report.report_id.clone(),
+                kind: report.kind.clone(),
+                title: report.title.clone(),
+                description: report.description.clone(),
+                severity: report.severity.clone(),
+                component: report.component.clone(),
+                context: report.context.clone(),
+            };
+            let registered =
+                awaits::register_adi_report(&ctx.awaits, ctx.agent, ctx.conv, &req, meta)
+                    .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "staged {} report {} (\"{}\") as confirmation await {}. A review card with Send / \
+                 Decline buttons is now shown in the chat UI. Finish this turn and wait — you \
+                 will be woken once the user approves or declines submission.{}",
+                report.kind,
+                report.report_id,
+                report.title,
+                registered.id,
+                ctx.awaits
+                    .scheduler()
+                    .warning(adi_config::now_unix())
+                    .unwrap_or_default()
+            ))
+        }
+    }
+}
+
 fn resolve(path: &str, cwd: &Path) -> PathBuf {
     let p = Path::new(path);
     if p.is_absolute() {
@@ -1942,6 +2123,7 @@ mod tests {
             unattended: false,
             code: CodeTools::BOTH,
             mcp: Hub::default(),
+            adi_reports: crate::feedback::EffectiveAdiReports::Auto,
         }
     }
 
@@ -1987,6 +2169,7 @@ mod tests {
                 unattended: false,
                 code: CodeTools::BOTH,
                 mcp: Hub::default(),
+                adi_reports: crate::feedback::EffectiveAdiReports::Auto,
             }
         }
     }
@@ -3441,7 +3624,7 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         .expect("the cell runs");
         assert_eq!(
             asked,
-            "`await Edit({ new_string, old_string, path, replace_all? })` | true | true | Read Write Edit Bash Glob Grep Await Ask McpAuth Report",
+            "`await Edit({ new_string, old_string, path, replace_all? })` | true | true | Read Write Edit Bash Glob Grep Await Ask McpAuth Report ReportToAdi",
             "each says how it is called, and the list is in the order the instructions give it"
         );
 
@@ -3508,7 +3691,7 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
         let unknown = execute_inner("Fetch", &json!({}), &ctx, soon).expect_err("no such tool");
         assert_eq!(
             unknown,
-            "no tool named Fetch — the functions there are: Read, Write, Edit, Bash, Glob, Grep, Await, Ask, McpAuth, Report"
+            "no tool named Fetch — the functions there are: Read, Write, Edit, Bash, Glob, Grep, Await, Ask, McpAuth, Report, ReportToAdi"
         );
         assert!(
             !dir.join("conv-1.ts-kernel").exists(),
@@ -3555,5 +3738,51 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn report_to_adi_respects_disabled_confirm_and_unattended_policies() {
+        let dir = scratch("report-policy");
+        let mut ctx = ctx_in(&dir, "report-policy");
+        let args = json!({
+            "kind": "bug",
+            "title": "Sample platform bug",
+            "description": "Something went wrong",
+            "severity": "medium",
+            "component": "agents"
+        });
+
+        // Disabled: hidden from declarations and refused on execute.
+        assert!(
+            !declarations_for(CodeTools::default(), false)
+                .iter()
+                .any(|t| t.name == "ReportToAdi")
+        );
+        ctx.adi_reports = crate::feedback::EffectiveAdiReports::Disabled;
+        let err = execute("ReportToAdi", &args, &ctx).expect_err("disabled");
+        assert!(err.contains("no tool named ReportToAdi"), "{err}");
+
+        // Confirm + unattended: refused so an unattended run doesn't hang forever.
+        ctx.adi_reports = crate::feedback::EffectiveAdiReports::Confirm;
+        ctx.unattended = true;
+        let err = execute("ReportToAdi", &args, &ctx).expect_err("unattended confirm");
+        assert!(err.contains("unattended"), "{err}");
+
+        // Confirm + attended: stages an AwaitAdiReport awaiting REPORT_RESOLVED_EVENT.
+        ctx.unattended = false;
+        let ok = execute("ReportToAdi", &args, &ctx).expect("staged");
+        assert!(ok.contains("confirmation await"), "{ok}");
+        let pending = ctx.awaits.for_conversation(ctx.agent, ctx.conv);
+        assert_eq!(pending.len(), 1);
+        let staged = pending[0].adi_report.as_ref().expect("adi_report metadata");
+        assert_eq!(staged.kind, "bug");
+        assert_eq!(staged.title, "Sample platform bug");
+        assert_eq!(staged.component.as_deref(), Some("agents"));
+        assert_eq!(
+            pending[0].events,
+            vec![crate::feedback::REPORT_RESOLVED_EVENT]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

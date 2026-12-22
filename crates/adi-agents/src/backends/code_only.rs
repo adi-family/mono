@@ -525,6 +525,7 @@ fn answer(message: &Value, ctx: &Ctx<'_>, deadline: Instant) -> Value {
         unattended: ctx.unattended,
         code: ctx.code,
         mcp: ctx.mcp.clone(),
+        adi_reports: ctx.adi_reports,
     };
     match tools::execute_inner(name, &input, &inner, deadline) {
         Ok(text) => json!({ "ok": true, "text": text }),
@@ -542,7 +543,7 @@ mod tests {
     #[test]
     fn the_description_leads_with_what_became_of_the_other_tools() {
         let ts = describe("BASE.", Language::TypeScript);
-        assert!(ts.starts_with("**This is your only tool.** Your other tools — `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `Await`, `Ask`, `McpAuth`, `Report`, and each MCP server as `mcp.<server>` — are functions to `await` in this code."), "{ts}");
+        assert!(ts.starts_with("**This is your only tool.** Your other tools — `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, `Await`, `Ask`, `McpAuth`, `Report`, `ReportToAdi`, and each MCP server as `mcp.<server>` — are functions to `await` in this code."), "{ts}");
         assert!(
             ts.contains("\"What your code can call\" in your instructions"),
             "{ts}"

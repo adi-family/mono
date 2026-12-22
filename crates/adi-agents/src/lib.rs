@@ -39,6 +39,7 @@ mod diagnostics;
 pub mod dispatch;
 mod error;
 mod events;
+pub mod feedback;
 pub mod goals;
 mod knowledge;
 mod launch;
@@ -87,6 +88,10 @@ pub use events::{
     AgentQuestionAnswered, AgentQuestionAsked, AgentRunDeleted, AgentRunFinished, AgentRunIdle,
     AgentRunReported, AgentRunStarted, AgentRunStopped, AgentRunWaitingOnUnlock, AgentSaved,
     AgentSpawnRefused, RUN_REPORTED, event_catalog, event_types,
+};
+pub use feedback::{
+    AdiReport, AdiReportsPolicy, EffectiveAdiReports, REPORT_RESOLVED_EVENT, SendOutcome,
+    approve_pending_report, decline_pending_report,
 };
 pub use lease::{
     CAP_ENV as LEASE_CAP_ENV, CAP_URL_ENV as LEASE_CAP_URL_ENV, LeaseCapability, LeaseRef,
@@ -3571,6 +3576,13 @@ impl Agents {
             .as_ref()
             .map(|a| a.manifest.code_tools())
             .unwrap_or_default();
+        let adi_reports = feedback::resolve(
+            &self.config,
+            definition
+                .as_ref()
+                .map(|a| a.manifest.adi_reports)
+                .unwrap_or_default(),
+        );
         // A code-only agent's MCP servers are this process's to talk to: its engine was told
         // about none of them (see `backends::mcp`'s module docs).
         let servers = definition
@@ -3586,6 +3598,7 @@ impl Agents {
             backends::mcp::Standing {
                 unattended,
                 code,
+                adi_reports,
                 mcp: backends::mcp_hub::Hub::new(servers, cwd),
             },
             stdin.lock(),
@@ -4752,6 +4765,7 @@ impl Agents {
             name,
             agent.manifest.unattended,
             agent.manifest.code_tools(),
+            feedback::resolve(&self.config, agent.manifest.adi_reports),
             backends::mcp_hub::Hub::new(self.code_only_servers(&agent), &cwd),
             &cwd,
             run_id,

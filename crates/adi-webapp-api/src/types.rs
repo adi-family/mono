@@ -245,6 +245,26 @@ pub struct UsageEventsState {
     /// events have run at least once while on, and always `None` while they are off — an
     /// install that keeps them off never has one to show.
     pub install_id: Option<String>,
+    /// Whether agent bug/feedback reports (`ReportToAdi`) are effectively enabled on this platform.
+    /// Defaults to following `enabled` (telemetry).
+    #[serde(default = "default_true")]
+    pub agent_reports_enabled: bool,
+    /// Explicit platform override for agent reports: `None` = follow telemetry, `Some(true)` = on,
+    /// `Some(false)` = off.
+    #[serde(default)]
+    pub agent_reports_persisted: Option<bool>,
+    /// Env var overriding agent reports (`DO_NOT_TRACK`, `ADI_AGENT_REPORTS`, or `ADI_ANALYTICS`
+    /// when inheriting telemetry), if any.
+    #[serde(default)]
+    pub agent_reports_env_override: Option<String>,
+    /// Whether agents must request user confirmation before sending a report to ADI.
+    /// Default `false` (send directly without confirmation).
+    #[serde(default)]
+    pub agent_reports_confirm: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `POST /api/usage-events/toggle` — the whole body is the new value of
@@ -252,6 +272,17 @@ pub struct UsageEventsState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetUsageEvents {
     pub enabled: bool,
+}
+
+/// `POST /api/usage-events/agent-reports` — update platform-wide `ReportToAdi` settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAgentReports {
+    /// `"inherit"` (follow telemetry), `"enabled"`, or `"disabled"`. Omit to leave unchanged.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Whether to require user confirmation before sending agent reports. Omit to leave unchanged.
+    #[serde(default)]
+    pub confirm: Option<bool>,
 }
 
 /// An inclusive `[start, end]` port interval — used for both the allocatable range and
@@ -1926,6 +1957,10 @@ pub struct AgentDto {
     /// is set, [`pycode`](Self::pycode) and [`tscode`](Self::tscode) decide nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_only: Option<String>,
+    /// Per-agent policy for the `ReportToAdi` tool: `"inherit"`, `"auto"`, `"confirm"`, or
+    /// `"disabled"`.
+    #[serde(default = "default_adi_reports_policy")]
+    pub adi_reports: String,
     /// Whether this agent's backend has a run adapter, i.e. whether ▶ Run can work at all.
     #[serde(default)]
     pub runnable: bool,
@@ -2188,6 +2223,10 @@ pub struct SaveAgent {
     /// the agent already has** — for the same reason as the two above. Anything else is refused.
     #[serde(default)]
     pub code_only: Option<String>,
+    /// Per-agent policy for `ReportToAdi`: `"inherit"`, `"auto"`, `"confirm"`, or `"disabled"`.
+    /// Omit to keep whatever the agent already has.
+    #[serde(default)]
+    pub adi_reports: Option<String>,
     /// The agent's previous name when an edit renames it. The manifest is moved first (keeping
     /// `created_at`), then saved under `name`, so no orphan is left behind. Omitted — or equal to
     /// `name` — for a plain create/update.
@@ -2699,6 +2738,26 @@ pub struct AgentAwaitMcpAuth {
     pub server_name: Option<String>,
 }
 
+/// Metadata attached to an [`AgentAwait`] created by `ReportToAdi` when user confirmation is
+/// required, so the chat UI renders a review & Send / Decline card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAwaitAdiReport {
+    pub report_id: String,
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+fn default_adi_reports_policy() -> String {
+    "inherit".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAwait {
     /// The await's id — what `POST /api/agents/await/ignore` names to drop it.
@@ -2738,6 +2797,18 @@ pub struct AgentAwait {
     /// button directly in the chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_auth: Option<AgentAwaitMcpAuth>,
+    /// Present when this await is waiting for the user to confirm or decline sending a staged
+    /// `ReportToAdi` bug/feedback/feature report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adi_report: Option<AgentAwaitAdiReport>,
+}
+
+/// `POST /api/agents/adi-report/approve` and `/decline` request body.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResolveAdiReport {
+    pub name: String,
+    pub run_id: String,
+    pub id: String,
 }
 
 /// `POST /api/agents/await/ignore` request — drop one pending await of one conversation.

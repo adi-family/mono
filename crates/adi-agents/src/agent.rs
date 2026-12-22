@@ -239,6 +239,17 @@ pub struct AgentManifest<Args> {
     /// array-of-tables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub can_spawn: Vec<String>,
+    /// Per-agent policy for the `ReportToAdi` tool (bug reports, feedback, feature requests).
+    ///
+    /// Defaults to [`AdiReportsPolicy::Inherit`](crate::feedback::AdiReportsPolicy::Inherit),
+    /// which follows the platform-wide setting (enabled without confirmation when telemetry is on).
+    /// Declared ahead of [`backends`](Self::backends) and [`secrets`](Self::secrets) for TOML
+    /// key ordering.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::feedback::AdiReportsPolicy::is_default"
+    )]
+    pub adi_reports: crate::feedback::AdiReportsPolicy,
     /// The ordered list of LLM backends this agent may answer on — its whole model configuration,
     /// and the only one it has.
     ///
@@ -399,6 +410,7 @@ impl<Args> AgentManifest<Args> {
             memory: self.memory,
             dispatch: self.dispatch,
             can_spawn: self.can_spawn.clone(),
+            adi_reports: self.adi_reports,
             backends: self.backends.clone(),
             secrets: self.secrets.clone(),
             path: self.path.clone(),
@@ -698,5 +710,27 @@ mod tests {
                 "{name:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn adi_reports_defaults_to_inherit_and_round_trips_alongside_secrets() {
+        assert_eq!(
+            StoredAgentManifest::default().adi_reports,
+            crate::feedback::AdiReportsPolicy::Inherit
+        );
+        let manifest = StoredAgentManifest {
+            backend: Some("harness:adi".into()),
+            adi_reports: crate::feedback::AdiReportsPolicy::Confirm,
+            secrets: vec![SecretAttachment {
+                project: None,
+                name: "API_KEY".into(),
+            }],
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&manifest).expect("toml");
+        assert!(text.contains("adi_reports = \"confirm\""), "{text}");
+        let back: StoredAgentManifest = toml::from_str(&text).expect("parse back");
+        assert_eq!(back.adi_reports, crate::feedback::AdiReportsPolicy::Confirm);
+        assert_eq!(back.secrets, manifest.secrets);
     }
 }

@@ -4,14 +4,13 @@
 
 > First-party usage events (ADI-MONO-157): reads the platform event bus, applies the collector's allowlist, and POSTs batches to relay.withadi.dev/v1/app. On by default — see settings::DEFAULT_ENABLED.
 
-4 structs · 1 enum across 5 files.
+3 structs · 1 enum across 4 files.
 
 ## Index
 
 - [`src/client.rs`](#srcclientrs) — `FlushOutcome`
 - [`src/dispatch.rs`](#srcdispatchrs) — `Usage`
 - [`src/queue.rs`](#srcqueuers) — `QueuedEvent`
-- [`src/settings.rs`](#srcsettingsrs) — `Settings`
 - [`src/state.rs`](#srcstaters) — `State`
 
 ---
@@ -67,22 +66,6 @@ pub struct QueuedEvent {
     pub event: String,
     pub ts_ms: u64,
     pub properties: serde_json::Value,
-}
-```
-
----
-
-## `src/settings.rs`
-
-### struct `Settings`
-
-`analytics/settings.toml`'s whole shape — one field, on purpose (§7 of the plan: "a toggle under Settings, and the same toggle on the first-run screen").
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub enabled: bool,
 }
 ```
 

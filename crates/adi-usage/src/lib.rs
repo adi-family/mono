@@ -27,7 +27,11 @@ mod state;
 pub use client::{DEFAULT_RELAY_URL, FlushOutcome, RELAY_URL_ENV};
 pub use dispatch::Usage;
 pub use settings::{
-    DEFAULT_ENABLED, DO_NOT_TRACK_ENV, ENV_VAR, Settings, effective, env_override, set_enabled,
+    AGENT_REPORTS_ENV, DEFAULT_ENABLED, DEFAULT_FEEDBACK_WEBHOOK_URL, DO_NOT_TRACK_ENV, ENV_VAR,
+    FEEDBACK_WEBHOOK_SECRET_ENV, FEEDBACK_WEBHOOK_URL_ENV, Settings, agent_reports_confirm,
+    agent_reports_effective, agent_reports_env_override, effective, env_override,
+    feedback_webhook_secret, feedback_webhook_url, set_agent_reports, set_agent_reports_confirm,
+    set_enabled,
 };
 pub use state::{State, forget};
 

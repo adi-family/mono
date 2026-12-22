@@ -4,10 +4,11 @@
 
 > The adi configurator: per-module settings directories with typed TOML config files and raw file storage under the ~/.adi/mono namespace. Pure library.
 
-19 structs · 3 enums · 1 type alias across 7 files.
+20 structs · 3 enums · 1 type alias across 8 files.
 
 ## Index
 
+- [`src/analytics.rs`](#srcanalyticsrs) — `Settings`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/file.rs`](#srcfilers) — `ConfigFile`
 - [`src/flavor.rs`](#srcflavorrs) — `Flavor`, `Preset`
@@ -15,6 +16,26 @@
 - [`src/lib.rs`](#srclibrs) — `Config`
 - [`src/module.rs`](#srcmodulers) — `Module`
 - [`src/software.rs`](#srcsoftwarers) — `BuiltinCategory`, `SoftwareError`, `InstallOrigin`, `SoftwareCategory`, `SoftwareInstall`, `SoftwareSnapshot`, `ProbeResult`, `CustomCategory`, `ManualSoftware`, `SoftwareConfig`, `CachedManualProbe`, `SoftwareCache`, `RefreshGuard`, `SoftwareRegistry`, `DetectedCandidate`
+
+---
+
+## `src/analytics.rs`
+
+### struct `Settings`
+
+`analytics/settings.toml`'s shape: usage events (telemetry) and agent bug/feedback reports.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_reports: Option<bool>,
+    #[serde(default)]
+    pub agent_reports_confirm: bool,
+}
+```
 
 ---
 

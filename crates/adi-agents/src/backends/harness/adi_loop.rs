@@ -171,6 +171,7 @@ pub(crate) fn run_turn(
         &agent.name,
         agent.manifest.unattended,
         agent.manifest.code_tools(),
+        crate::feedback::resolve(&adi_config::Config::open(), agent.manifest.adi_reports),
         // This loop has no engine to hand an agent's MCP servers to, so the only ones that ever
         // reach it are a code-only agent's, which its scripts call through this process.
         crate::backends::mcp_hub::Hub::new(mcp_servers, &cwd),
@@ -446,7 +447,7 @@ impl<'a> RunCtx<'a> {
 
     /// The same round, declared the tools the agent behind `ctx` has.
     fn offering(mut self, ctx: &tools::Ctx<'_>) -> Self {
-        self.tools = tools::declarations(ctx.code);
+        self.tools = tools::declarations_for(ctx.code, ctx.adi_reports.is_enabled());
         self
     }
 

@@ -65,6 +65,8 @@ export type ProjectRunLimit = {
 
 export type RunState = "running" | "waiting" | "idle" | string;
 
+export type AdiReportsPolicy = "inherit" | "auto" | "confirm" | "disabled";
+
 export type AgentDto = {
   name: string;
   backend: string;
@@ -94,6 +96,7 @@ export type AgentDto = {
   pycode?: boolean;
   tscode?: boolean;
   code_only?: string | null;
+  adi_reports?: string;
   runnable?: boolean;
   running?: boolean;
   state?: RunState | null;
@@ -134,6 +137,7 @@ export type SaveAgent = {
   pycode: boolean;
   tscode: boolean;
   code_only: string;
+  adi_reports?: string;
   rename_from?: string | null;
 };
 
@@ -230,6 +234,7 @@ function mapAgentFragment(agent: AgentFieldsFragment): AgentDto {
     pycode: agent.pycode,
     tscode: agent.tscode,
     code_only: agent.codeOnly,
+    adi_reports: agent.adiReports ?? "inherit",
     runnable: agent.runnable,
     running: agent.running,
     state: agent.state,
@@ -436,6 +441,7 @@ export const TOP_LEVEL_FIELDS = new Set([
   "pycode",
   "tscode",
   "code_only",
+  "adi_reports",
 ]);
 
 /**
@@ -451,6 +457,7 @@ export const NOT_RUNTIME_FIELDS = new Set([
   "pycode",
   "tscode",
   "code_only",
+  "adi_reports",
   "tools",
   "system_prompt",
   "model",
@@ -470,6 +477,7 @@ export type AgentDraft = {
   pycode: boolean;
   tscode: boolean;
   code_only: string;
+  adi_reports: AdiReportsPolicy;
   backends: AgentBackendRow[];
   /** Scalar string representations of schema-driven argument fields (including `tools` and `system_prompt`). */
   argumentValues: Record<string, string>;
@@ -547,6 +555,7 @@ export function emptyAgentDraft(spec?: AgentFormSpec | null, defaultProject = ""
     pycode: false,
     tscode: false,
     code_only: "",
+    adi_reports: "inherit",
     backends: [],
     argumentValues: {},
     rawArguments: {},
@@ -581,6 +590,7 @@ export function agentDraftOf(agent: AgentDto): AgentDraft {
     pycode: Boolean(agent.pycode),
     tscode: Boolean(agent.tscode),
     code_only: agent.code_only ?? "",
+    adi_reports: normalizeAdiReportsPolicy(agent.adi_reports),
     backends: (agent.backends ?? []).map((row) => ({
       backend: row.backend,
       overrides: row.overrides ? { ...row.overrides } : undefined,
@@ -768,8 +778,48 @@ export function saveAgentBody(
     pycode: draft.pycode,
     tscode: draft.tscode,
     code_only: draft.code_only.trim(),
+    adi_reports: draft.adi_reports,
     rename_from: editingName && editingName !== name ? editingName : null,
   };
+}
+
+export function normalizeAdiReportsPolicy(raw?: string | null): AdiReportsPolicy {
+  switch ((raw ?? "").trim().toLowerCase()) {
+    case "auto":
+      return "auto";
+    case "confirm":
+      return "confirm";
+    case "disabled":
+      return "disabled";
+    default:
+      return "inherit";
+  }
+}
+
+export function approveAdiReport(
+  name: string,
+  runId: string,
+  awaitId: string,
+  source?: string,
+): Promise<{ awaits: unknown[] }> {
+  return settingsRequest<{ awaits: unknown[] }>(source, "/agents/adi-report/approve", {
+    name,
+    run_id: runId,
+    id: awaitId,
+  });
+}
+
+export function declineAdiReport(
+  name: string,
+  runId: string,
+  awaitId: string,
+  source?: string,
+): Promise<{ awaits: unknown[] }> {
+  return settingsRequest<{ awaits: unknown[] }>(source, "/agents/adi-report/decline", {
+    name,
+    run_id: runId,
+    id: awaitId,
+  });
 }
 
 /** Moves an item in an array from `from` to `to` without mutating the input. */

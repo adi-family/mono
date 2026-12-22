@@ -185,6 +185,13 @@ pub(crate) enum AgentsCommand {
         /// Give the agent its ordinary tools back (see `--code-only`).
         #[arg(long, conflicts_with = "code_only")]
         no_code_only: bool,
+        /// Per-agent policy for the `ReportToAdi` tool (`inherit`, `auto`, `confirm`, `disabled`).
+        /// Omit both this and `--no-adi-reports` to leave the setting as it was.
+        #[arg(long, value_name = "POLICY")]
+        adi_reports: Option<String>,
+        /// Disable the `ReportToAdi` tool for this agent (shorthand for `--adi-reports disabled`).
+        #[arg(long, conflicts_with = "adi_reports")]
+        no_adi_reports: bool,
         /// A command every run of this agent really runs before its first message reaches the
         /// model — its standing orientation read. Repeatable, run in order, in the run's own shell
         /// and directory; the real output is carried into the opening message, labelled as the
@@ -581,6 +588,8 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
             no_tscode,
             code_only,
             no_code_only,
+            adi_reports,
+            no_adi_reports,
             prelude,
             no_prelude,
             knowledge,
@@ -755,6 +764,13 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
                         .transpose()?,
                     old.map(|m| m.code_only),
                 ),
+                adi_reports: if no_adi_reports {
+                    adi_core::AdiReportsPolicy::Disabled
+                } else if let Some(raw) = adi_reports {
+                    raw.parse::<adi_core::AdiReportsPolicy>()?
+                } else {
+                    old.map(|m| m.adi_reports).unwrap_or_default()
+                },
                 // Kept verbatim, not split on commas the way `--knowledge` is: a shell command
                 // routinely contains one, and a prelude cut in half at `--json,--limit` would run
                 // two commands neither of which was asked for.
@@ -1533,6 +1549,9 @@ fn print_agent(agent: &StoredAgent) {
         );
     } else if !code.is_empty() {
         println!("  code tools: {}", code.join(", "));
+    }
+    if !agent.manifest.adi_reports.is_default() {
+        println!("  adi reports: {}", agent.manifest.adi_reports);
     }
     // One line per command rather than a joined list: these are shell commands, and a reader
     // scanning a comma-separated line of them cannot tell a separator from a command's own comma.
