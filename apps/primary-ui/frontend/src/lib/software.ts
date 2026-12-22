@@ -138,6 +138,75 @@ export const loadSoftware =
     return state;
   };
 
+export async function rescanSoftware(source?: string): Promise<SoftwareState> {
+  const state = await settingsRequest<SoftwareState>(source, "/software/rescan", {});
+  writeCachedSoftware(source, state);
+  return state;
+}
+
+export type InstallSoftwareResult = {
+  ok: boolean;
+  category: string;
+  installed: boolean;
+  output: string;
+  error?: string | null;
+  state: SoftwareState;
+};
+
+export async function installSoftware(
+  category: string,
+  source?: string,
+): Promise<InstallSoftwareResult> {
+  const result = await settingsRequest<InstallSoftwareResult>(source, "/software/install", {
+    category,
+  });
+  if (result.state) {
+    writeCachedSoftware(source, result.state);
+  }
+  return result;
+}
+
+export type SoftwareAuthStatus = {
+  category: string;
+  status: "idle" | "starting" | "waiting_browser" | "needs_code" | "completed" | "failed" | string;
+  auth_url?: string | null;
+  device_code?: string | null;
+  needs_code: boolean;
+  token_saved: boolean;
+  secret_name?: string | null;
+  error?: string | null;
+};
+
+export async function startSoftwareAuth(
+  category: string,
+  source?: string,
+): Promise<SoftwareAuthStatus> {
+  return settingsRequest<SoftwareAuthStatus>(source, "/software/auth/start", { category });
+}
+
+export async function getSoftwareAuthStatus(
+  category: string,
+  source?: string,
+): Promise<SoftwareAuthStatus> {
+  const query = new URLSearchParams({ category }).toString();
+  return settingsRequest<SoftwareAuthStatus>(source, `/software/auth/status?${query}`);
+}
+
+export async function submitSoftwareAuthCode(
+  category: string,
+  code: string,
+  source?: string,
+): Promise<SoftwareAuthStatus> {
+  return settingsRequest<SoftwareAuthStatus>(source, "/software/auth/submit", { category, code });
+}
+
+export async function cancelSoftwareAuth(
+  category: string,
+  source?: string,
+): Promise<SoftwareAuthStatus> {
+  return settingsRequest<SoftwareAuthStatus>(source, "/software/auth/cancel", { category });
+}
+
 export function softwareHref(entryId?: string): string {
   if (!entryId) return "/settings/software";
   return `/settings/software?${new URLSearchParams({ entry: entryId })}`;

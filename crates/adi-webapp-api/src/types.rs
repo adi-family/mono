@@ -4610,6 +4610,24 @@ pub struct AgentSimTurn {
 
 // ---- meta (the default ADI agent — a single well-known global agent) ----------------
 
+/// Account metadata read from a local provider tool's login state (never secrets or tokens),
+/// surfaced on `/setup` so the user sees which account and plan ADI found and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedAccountDto {
+    /// Software category slug (`claude-code`, `codex`, `gemini-cli`, …).
+    pub category: String,
+    /// Human-readable provider company / service name (`Anthropic`, `OpenAI`, `Google`).
+    pub provider: String,
+    /// Signed-in account email when present in the tool's local metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Human-readable subscription or plan tier (e.g. `"Max plan"`, `"Plus plan"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Where ADI found this login (e.g. `"Claude Code login"`, `"Codex login"`).
+    pub source: String,
+}
+
 /// `GET /api/meta` — the state of the Meta page, which manages one well-known global agent named
 /// `adi-agent`: the default ADI agent (a "meta-agent" that helps set up and operate this
 /// environment). The page reuses the agents endpoints (`/api/agents/save`, `/run`, `/peek`) to
@@ -4634,6 +4652,9 @@ pub struct MetaState {
     pub agent: Option<AgentDto>,
     /// The agent create/edit form schema — its `backends` list drives the setup page's picker.
     pub form: AgentFormSpec,
+    /// Local provider logins detected on this computer (identity metadata only, never tokens).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_accounts: Vec<DetectedAccountDto>,
 }
 
 // ---- triggers (code blocks launched by a webhook or supervised in the background) ----
@@ -8097,6 +8118,63 @@ pub struct ProbeSoftwareRequest {
     pub path: String,
     #[serde(default)]
     pub version_args: Vec<String>,
+}
+
+/// `POST /api/software/install` — install one of the allowlisted built-in AI CLI tools
+/// (`claude-code`, `codex`, `antigravity`), rescan software, and return the updated snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallSoftwareRequest {
+    pub category: String,
+}
+
+/// Result of `POST /api/software/install`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallSoftwareResponseDto {
+    pub ok: bool,
+    pub category: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub state: SoftwareStateDto,
+}
+
+/// `POST /api/software/auth/start` / `POST /api/software/auth/cancel` — start or stop a
+/// background PTY sign-in flow for an allowlisted AI CLI (`claude-code`, `codex`, `antigravity`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartSoftwareAuthRequest {
+    pub category: String,
+}
+
+/// `POST /api/software/auth/submit` — submit an OAuth authorization code to a running background
+/// CLI sign-in session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitSoftwareAuthRequest {
+    pub category: String,
+    pub code: String,
+}
+
+/// Live status of a background CLI sign-in session (`claude setup-token`, `codex login`, `agy login`).
+/// Never includes raw secret/token values — captured tokens are persisted directly into the
+/// encrypted secrets store and reported only via `token_saved` + `secret_name`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareAuthStatusDto {
+    pub category: String,
+    /// `"idle"` | `"starting"` | `"waiting_browser"` | `"needs_code"` | `"completed"` | `"failed"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_code: Option<String>,
+    #[serde(default)]
+    pub needs_code: bool,
+    #[serde(default)]
+    pub token_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Result of `POST /api/software/probe`.

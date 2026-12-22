@@ -993,7 +993,7 @@
       button.inline-flex.cursor-pointer,
       [data-slot="home-floating-dock"] :is(button, a),
       [data-slot="app-topbar"] :is(button, a)
-    ):not(.underline-offset-4):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"]) {
+    ):not(.underline-offset-4):not([data-plain="true"]):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"]) {
     position: relative;
     isolation: isolate;
     cursor: pointer;
@@ -1008,7 +1008,7 @@
       button.inline-flex.cursor-pointer,
       [data-slot="home-floating-dock"] :is(button, a),
       [data-slot="app-topbar"] :is(button, a)
-    ):not(.underline-offset-4):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"]) {
+    ):not(.underline-offset-4):not([data-plain="true"]):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"]) {
     box-shadow:
       0 1px 1px rgb(0 0 0 / 0.24),
       0 1.5px 4px -1px rgb(0 0 0 / 0.3);
@@ -1019,7 +1019,7 @@
       button.inline-flex.cursor-pointer,
       [data-slot="home-floating-dock"] :is(button, a),
       [data-slot="app-topbar"] :is(button, a)
-    ):not(.underline-offset-4):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"])::after {
+    ):not(.underline-offset-4):not([data-plain="true"]):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"])::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -1052,7 +1052,7 @@
       button.inline-flex.cursor-pointer,
       [data-slot="home-floating-dock"] :is(button, a),
       [data-slot="app-topbar"] :is(button, a)
-    ):not(.underline-offset-4):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"])::after {
+    ):not(.underline-offset-4):not([data-plain="true"]):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"])::after {
     background:
       radial-gradient(
         115% 60% at 50% -26%,
@@ -1156,7 +1156,7 @@
       button.inline-flex.cursor-pointer,
       [data-slot="home-floating-dock"] :is(button, a),
       [data-slot="app-topbar"] :is(button, a)
-    ):not(.underline-offset-4):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"]):active:not(:disabled)::after {
+    ):not(.underline-offset-4):not([data-plain="true"]):not([data-slot="workspace-expand"]):not([data-slot="chat-tool-call-trigger"]):active:not(:disabled)::after {
     opacity: 0.65;
   }
 }

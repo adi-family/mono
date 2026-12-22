@@ -47,6 +47,8 @@ apps/ios/shots/*/store/_plate/
 
 # Compiled primary interface (release artifact, never source).
 /apps/primary-ui/frontend/dist-primary/
+/apps/primary-ui/frontend/playwright-report/
+/apps/primary-ui/frontend/test-results/
 # Local scratch: PDFs, codex deploy/restore working dirs, DS_Store
 output/
 tmp/

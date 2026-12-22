@@ -23,6 +23,7 @@ server = [
     "dep:adi-core",
     "dep:adi-osext",
     "dep:adi-ports-manager",
+    "dep:adi-pty",
     "dep:adi-mesh",
     # `shared::Wake` + `config::route_key` — `POST /api/hive/start` asks the hive's own on-demand
     # supervisor to start a service rather than spawning one itself (see services.rs). Already in
@@ -113,6 +114,7 @@ adi-templates = { workspace = true, optional = true }
 adi-core = { workspace = true, optional = true }
 adi-osext = { workspace = true, optional = true }
 adi-ports-manager = { workspace = true, optional = true }
+adi-pty = { workspace = true, optional = true }
 adi-mesh = { workspace = true, optional = true }
 adi-hive = { workspace = true, optional = true }
 adi-projects = { workspace = true, optional = true }

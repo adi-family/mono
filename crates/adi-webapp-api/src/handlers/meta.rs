@@ -4,11 +4,16 @@
 //! it exists, its current definition, and the defaults to seed a new one with (its system prompt
 //! and the tools to enable on it).
 
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
 use adi_agents::Agents;
 use adi_config::Config;
+use adi_config::software::SoftwareRegistry;
 use adi_tools::Tools;
+use base64::Engine as _;
 
-use crate::types::MetaState;
+use crate::types::{DetectedAccountDto, MetaState};
 
 use super::agents::agents_state;
 use super::guides::{ensure_guides, prompt_section, render};
@@ -42,7 +47,208 @@ pub fn meta(store: &Agents, tools: &Tools) -> Response {
         default_bin_tools: default_bin_tools(tools),
         agent,
         form: state.form,
+        detected_accounts: detect_local_accounts(store.config()),
     })
+}
+
+/// Inspect local provider login metadata (email, plan, provenance) for the `/setup` screen.
+/// Reads only non-secret identity fields; never returns tokens, keys, or raw credentials.
+fn detect_local_accounts(config: &Config) -> Vec<DetectedAccountDto> {
+    let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
+        return Vec::new();
+    };
+    let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+    let mut accounts =
+        detect_local_accounts_in(&home, claude_config_dir.as_deref(), codex_home.as_deref());
+    if let Some(agy) = detect_antigravity_account(config) {
+        accounts.push(agy);
+    }
+    accounts
+}
+
+fn detect_local_accounts_in(
+    home: &Path,
+    claude_config_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+) -> Vec<DetectedAccountDto> {
+    let mut accounts = Vec::new();
+    if let Some(claude) = detect_claude_account(home, claude_config_dir) {
+        accounts.push(claude);
+    }
+    if let Some(codex) = detect_codex_account(home, codex_home) {
+        accounts.push(codex);
+    }
+    if let Some(gemini) = detect_gemini_account(home) {
+        accounts.push(gemini);
+    }
+    accounts
+}
+
+fn non_empty_str(v: Option<&serde_json::Value>) -> Option<String> {
+    v.and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn format_plan_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(" plan") {
+        return Some(trimmed.to_string());
+    }
+    let mapped = match lower.as_str() {
+        "claude_max" | "max" => "Max plan".to_string(),
+        "claude_pro" | "pro" => "Pro plan".to_string(),
+        "claude_team" | "team" => "Team plan".to_string(),
+        "claude_enterprise" | "enterprise" => "Enterprise plan".to_string(),
+        "plus" => "Plus plan".to_string(),
+        "business" => "Business plan".to_string(),
+        "free" => "Free plan".to_string(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => format!("{}{} plan", first.to_uppercase(), chars.as_str()),
+                None => return None,
+            }
+        }
+    };
+    Some(mapped)
+}
+
+fn detect_claude_account(
+    home: &Path,
+    claude_config_dir: Option<&Path>,
+) -> Option<DetectedAccountDto> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = claude_config_dir {
+        candidates.push(dir.join(".claude.json"));
+    }
+    candidates.push(home.join(".claude.json"));
+    candidates.push(home.join(".claude").join(".claude.json"));
+
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(oauth) = parsed
+            .get("oauthAccount")
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        let email = non_empty_str(oauth.get("emailAddress"));
+        let plan = non_empty_str(oauth.get("planDisplayName"))
+            .or_else(|| non_empty_str(oauth.get("organizationType")))
+            .or_else(|| non_empty_str(oauth.get("subscriptionType")))
+            .and_then(|s| format_plan_label(&s));
+        if email.is_some() || plan.is_some() {
+            return Some(DetectedAccountDto {
+                category: "claude-code".to_string(),
+                provider: "Anthropic".to_string(),
+                email,
+                plan,
+                source: "Claude Code login".to_string(),
+            });
+        }
+    }
+    None
+}
+
+fn detect_codex_account(home: &Path, codex_home: Option<&Path>) -> Option<DetectedAccountDto> {
+    let auth_path = codex_home
+        .map(|dir| dir.join("auth.json"))
+        .unwrap_or_else(|| home.join(".codex").join("auth.json"));
+    let raw = std::fs::read_to_string(&auth_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let id_token = parsed
+        .get("tokens")
+        .and_then(|t| t.get("id_token"))
+        .and_then(serde_json::Value::as_str)?;
+    let payload_b64 = id_token.split('.').nth(1)?;
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+    let email = non_empty_str(claims.get("email"));
+    let plan = claims
+        .get("https://api.openai.com/auth")
+        .and_then(|auth| non_empty_str(auth.get("chatgpt_plan_type")))
+        .and_then(|s| format_plan_label(&s));
+    if email.is_none() && plan.is_none() {
+        return None;
+    }
+    Some(DetectedAccountDto {
+        category: "codex".to_string(),
+        provider: "OpenAI".to_string(),
+        email,
+        plan,
+        source: "Codex login".to_string(),
+    })
+}
+
+fn detect_gemini_account(home: &Path) -> Option<DetectedAccountDto> {
+    let raw = std::fs::read_to_string(home.join(".gemini").join("google_accounts.json")).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let email = non_empty_str(parsed.get("active"))?;
+    Some(DetectedAccountDto {
+        category: "gemini-cli".to_string(),
+        provider: "Google".to_string(),
+        email: Some(email),
+        plan: None,
+        source: "Google sign-in".to_string(),
+    })
+}
+
+fn detect_antigravity_account(config: &Config) -> Option<DetectedAccountDto> {
+    let install = SoftwareRegistry::with_config(config.clone()).resolve("antigravity")?;
+    let mut cmd = Command::new(&install.path);
+    cmd.args(&install.args)
+        .args(["login", "--status"])
+        .env("PATH", adi_config::augmented_path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in &install.env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let email = parse_agy_login_status(&stdout);
+    Some(DetectedAccountDto {
+        category: "antigravity".to_string(),
+        provider: "Google".to_string(),
+        email,
+        plan: None,
+        source: "Antigravity login".to_string(),
+    })
+}
+
+fn parse_agy_login_status(stdout: &str) -> Option<String> {
+    for word in stdout.split_whitespace() {
+        let trimmed = word.trim_matches(|c: char| matches!(c, '.' | ',' | '(' | ')' | '"' | '\''));
+        if let Some((local, domain)) = trimmed.split_once('@') {
+            if !local.is_empty() && domain.contains('.') && !domain.contains('@') {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The tools a saved `adi-agent` gets enabled: **every active tool** in the store — the seeded
@@ -278,5 +484,68 @@ mod tests {
             .expect("create");
         tools.archive(&tool.id).expect("archive");
         assert!(!default_bin_tools(&tools).contains(&tool.id));
+    }
+
+    #[test]
+    fn detects_local_claude_codex_and_gemini_account_metadata() {
+        let home = std::env::temp_dir().join(format!(
+            "adi-meta-accounts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"ihor@example.com","organizationType":"claude_max"}}"#,
+        )
+        .unwrap();
+
+        let claims = serde_json::json!({
+            "email": "ihor@withadi.dev",
+            "https://api.openai.com/auth": { "chatgpt_plan_type": "plus" }
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).unwrap());
+        let fake_jwt = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
+        std::fs::write(
+            home.join(".codex").join("auth.json"),
+            serde_json::json!({ "auth_mode": "chatgpt", "tokens": { "id_token": fake_jwt } })
+                .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            home.join(".gemini").join("google_accounts.json"),
+            r#"{"active":"ihor@gmail.com"}"#,
+        )
+        .unwrap();
+
+        let detected = detect_local_accounts_in(&home, None, None);
+        assert_eq!(detected.len(), 3);
+        assert_eq!(detected[0].category, "claude-code");
+        assert_eq!(detected[0].email.as_deref(), Some("ihor@example.com"));
+        assert_eq!(detected[0].plan.as_deref(), Some("Max plan"));
+        assert_eq!(detected[0].source, "Claude Code login");
+
+        assert_eq!(detected[1].category, "codex");
+        assert_eq!(detected[1].email.as_deref(), Some("ihor@withadi.dev"));
+        assert_eq!(detected[1].plan.as_deref(), Some("Plus plan"));
+        assert_eq!(detected[1].source, "Codex login");
+
+        assert_eq!(detected[2].category, "gemini-cli");
+        assert_eq!(detected[2].email.as_deref(), Some("ihor@gmail.com"));
+        assert_eq!(detected[2].plan, None);
+        assert_eq!(detected[2].source, "Google sign-in");
+
+        assert_eq!(
+            parse_agy_login_status("Signed in as mgorunuch.igor@gmail.com (Google OAuth)."),
+            Some("mgorunuch.igor@gmail.com".to_string())
+        );
+        assert_eq!(parse_agy_login_status("Not signed in."), None);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

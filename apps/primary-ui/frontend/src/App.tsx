@@ -10,6 +10,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ShowcaseLayout } from "./components/ShowcaseLayout";
 import { Home } from "./pages/Home";
 import { NotFound } from "./pages/NotFound";
+import { Onboarding } from "./pages/Onboarding";
 import { AppChatProvider } from "./lib/app-chat-state";
 import { CallProvider } from "./lib/call-context";
 import { lazyWithRetry } from "./lib/lazy-retry";
@@ -61,10 +62,6 @@ const Analytics = lazyWithRetry(() =>
 
 const LiveGraph = lazyWithRetry(() =>
   import("./pages/LiveGraph").then((module) => ({ default: module.LiveGraph })),
-);
-
-const Onboarding = lazyWithRetry(() =>
-  import("./pages/Onboarding").then((module) => ({ default: module.Onboarding })),
 );
 
 const Events = lazyWithRetry(() =>
@@ -201,6 +198,7 @@ export default function App() {
               <Route path="/embed/messenger" element={<EmbedMessanger />} />
               <Route path="/embed/messenger/full" element={<EmbedMessanger />} />
               <Route path="/embed/chat" element={<EmbedMessanger />} />
+              <Route path="/setup" element={<Onboarding />} />
               <Route element={<ShowcaseLayout />}>
                 <Route path="/" element={<HomeEntry />} />
                 <Route path="/apps" element={<AppContext />} />
@@ -212,7 +210,6 @@ export default function App() {
                 <Route path="/files/*" element={<Files />} />
                 <Route path="/analytics" element={<Analytics />} />
                 <Route path="/live-graph" element={<LiveGraph />} />
-                <Route path="/setup" element={<Onboarding />} />
                 <Route path="/events" element={<Events />} />
                 <Route path="/marketplace" element={<Marketplace />} />
                 <Route path="/marketplace/install" element={<MarketplaceInstall />} />

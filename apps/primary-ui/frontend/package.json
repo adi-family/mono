@@ -24,7 +24,17 @@
     "test:knowledge": "bun test src/lib/knowledge.test.ts src/lib/knowledge-similarity.test.ts src/lib/knowledge-feed.test.ts",
     "test:files": "bun test src/lib/files.test.ts src/lib/tabular.test.ts src/lib/undo-history.test.ts src/lib/file-diff.test.ts src/lib/pptx-codec.test.ts",
     "test:settings": "bun test src/lib/triggers.test.ts src/lib/secrets.test.ts src/lib/llm-backends.test.ts src/lib/embedding-backends.test.ts src/lib/software.test.ts src/lib/chat-preferences.test.ts src/lib/agents.test.ts src/lib/analytics.test.ts src/lib/week-timeline.test.ts src/lib/users.test.ts src/lib/channels.test.ts src/lib/hive.test.ts src/lib/workflows.test.ts src/lib/projects.test.ts src/lib/tools.test.ts src/lib/database.test.ts src/lib/mesh.test.ts src/lib/ports.test.ts src/lib/usage-events.test.ts src/lib/agent-tools.test.ts src/lib/live-graph.test.ts src/lib/pwa.test.ts src/lib/notifications.test.ts src/lib/onboarding.test.ts",
-    "test:settings:browser": "bun tests/settings.browser.mjs"
+    "test:settings:browser": "bun tests/settings.browser.mjs",
+    "test:e2e": "playwright test",
+    "test:e2e:ui": "playwright test --ui",
+    "test:e2e:headed": "playwright test --headed",
+    "test:e2e:onboarding": "playwright test onboarding",
+    "test:e2e:fresh": "playwright test --project=fresh-instance",
+    "test:e2e:personas": "playwright test --project=personas",
+    "test:e2e:mobile": "playwright test --project=mobile",
+    "test:e2e:report": "playwright show-report",
+    "test:e2e:legacy": "bun tests/e2e/run.mjs",
+    "test:e2e:legacy:live": "bun tests/e2e/run.mjs --live"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",
@@ -52,6 +62,7 @@
   "devDependencies": {
     "@graphql-codegen/cli": "^8.0.0",
     "@graphql-codegen/client-preset": "^7.0.1",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/vite": "4.3.3",
     "@types/node": "26.6.6",
     "@types/react": "19.3.0",

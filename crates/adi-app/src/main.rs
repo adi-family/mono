@@ -1026,6 +1026,10 @@ fn member_blocked(method: &str, path: &str, body: &[u8], petname: &str) -> Optio
                     | "/api/custom-chats/create"
                     | "/api/custom-chats/update"
                     | "/api/custom-chats/delete"
+                    | "/api/software/install"
+                    | "/api/software/auth/start"
+                    | "/api/software/auth/submit"
+                    | "/api/software/auth/cancel"
             ))
         || (method == "POST" && path == "/api/agents/limit")
         || (method == "POST" && path == "/api/hive/create");
@@ -1284,6 +1288,19 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             handlers::set_software_default(agents.config(), &req.body)
         }
         ("POST", "/api/software/probe") => handlers::probe_software(agents.config(), &req.body),
+        ("POST", "/api/software/install") => handlers::install_software(agents.config(), &req.body),
+        ("POST", "/api/software/auth/start") => {
+            handlers::start_software_auth(agents.config(), secrets, &req.body)
+        }
+        ("GET", "/api/software/auth/status") => handlers::software_auth_status(
+            agents.config(),
+            secrets,
+            req.query_param("category").as_deref().unwrap_or(""),
+        ),
+        ("POST", "/api/software/auth/submit") => {
+            handlers::submit_software_auth(agents.config(), secrets, &req.body)
+        }
+        ("POST", "/api/software/auth/cancel") => handlers::cancel_software_auth(&req.body),
 
         // Not watchable: embedding settings change only through the panel; see `live::watchable`.
         ("GET", "/api/embeddings/backends") => handlers::embedding_backends(agents),

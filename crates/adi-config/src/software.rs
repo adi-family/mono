@@ -38,6 +38,11 @@ pub const CONFIG_FILE: &str = "config.toml";
 /// Cached results of the last system scan (`<store>/software/cache.toml`).
 pub const CACHE_FILE: &str = "cache.toml";
 
+/// Optional environment override restricting software auto-detection to explicit directories
+/// (PATH-separated list; an empty string disables auto-detection completely). Used by isolated
+/// integration and E2E instances so they do not pick up host binaries under Homebrew or `PATH`.
+pub const SOFTWARE_SEARCH_DIRS_ENV: &str = "ADI_SOFTWARE_SEARCH_DIRS";
+
 /// Age in seconds after which a cached snapshot triggers a non-blocking background rescan.
 pub const CACHE_STALE_SECS: u64 = 300;
 
@@ -454,6 +459,16 @@ impl SoftwareRegistry {
     /// Open against an explicit [`Config`] store.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
+        if let Some(raw) = std::env::var_os(SOFTWARE_SEARCH_DIRS_ENV) {
+            let dirs: Vec<PathBuf> = std::env::split_paths(&raw)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            return Self {
+                config,
+                search_dirs_override: Some(dirs),
+                isolated: true,
+            };
+        }
         Self {
             config,
             search_dirs_override: None,

@@ -791,6 +791,7 @@ dependencies = [
  "adi-osext",
  "adi-ports-manager",
  "adi-projects",
+ "adi-pty",
  "adi-secrets",
  "adi-tasks",
  "adi-templates",
