@@ -20,6 +20,17 @@ extraction script cares about.
 
 ## Unreleased
 
+## 1.67.0 — 2026-12-22
+
+### Added
+
+- **Telegram-style Chat Folders in the Chats sidebar**: organize agents, custom group chats, paired fleet users, pinned threads, and active threads into non-exclusive scrollable folder tabs synced per user in `user_config` (`chat_folders`). Supports item-type rules, machine/project scopes, explicit include/exclude overrides, live attention and running tab badges, drag-to-folder, per-folder custom ordering, right-click folder membership menus, and one-click recommended folders.
+- **Role- and rule-based ACL across all surfaces**: added fine-grained permission presets and `<permission>[@<resource_glob>]` allow/deny rules (`adi-acl`) enforced across mesh peers, REST/GraphQL APIs, CLI, and Control Panel UI.
+
+### Fixed
+
+- **Full agent catalog search across Find agent/user, sidebar search, and Chat Folders**: always load and merge the complete agent catalog rather than overwriting it with the starred-only `Conversations` subset, so unstarred agents remain searchable in **Find agent or user**, the Chats sidebar search box, and the **Chat folders** picker (and stay visible inside folders that explicitly include them).
+
 ## 1.66.0 — 2026-12-22
 
 ### Added
