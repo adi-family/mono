@@ -20,6 +20,8 @@ import {
 } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 
+import { PageLoader } from "../PageLoader";
+
 import {
   Badge,
   Button,
@@ -912,10 +914,7 @@ function ToolsSection({ source }: { source?: string }) {
 
         {/* Loading / Error / List */}
         {query.isPending ? (
-          <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
-            <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-            Loading tools…
-          </p>
+          <PageLoader variant="compact" label="Loading tools…" />
         ) : query.isError && !query.data ? (
           <LoadProblem subject="tools" machine={machine} query={query} />
         ) : activeTools.length === 0 && archivedTools.length === 0 ? (

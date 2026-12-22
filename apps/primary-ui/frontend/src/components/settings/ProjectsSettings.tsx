@@ -111,6 +111,7 @@ import {
 } from "../../lib/projects";
 import { settingsProjectsKey } from "../../lib/settings-api";
 import { useSettingsSource } from "../../lib/settings-source";
+import { PageLoader } from "../PageLoader";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { Disclosure, Fact, LoadProblem, Messages } from "./shared";
 
@@ -2622,10 +2623,7 @@ function ProjectsSection({ source }: { source?: string }) {
       )}
 
       {query.isPending ? (
-        <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
-          <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-          Loading projects…
-        </p>
+        <PageLoader variant="compact" label="Loading projects…" />
       ) : query.isError && !query.data ? (
         <LoadProblem subject="projects" machine={machine} query={query} />
       ) : activeProjects.length === 0 && archivedProjects.length === 0 ? (

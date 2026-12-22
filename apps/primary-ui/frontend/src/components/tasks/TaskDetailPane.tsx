@@ -31,6 +31,7 @@ import { newChatHref } from "../../lib/app-chat-model";
 import {
   formatFullTimestamp,
   formatRelativeAge,
+  parseAssignees,
   statusLabel,
   type EnrichedTask,
   type TaskActivity,
@@ -221,7 +222,8 @@ export function TaskDetailPane({
     ...(row.title ? { label: row.title } : {}),
   };
 
-  const newChatUrl = newChatHref(row.assignee?.trim() || "", source, `${formatAdiRef(taskRef)} `);
+  const assignees = parseAssignees(row.assignee);
+  const newChatUrl = newChatHref(assignees[0] ?? "", source, `${formatAdiRef(taskRef)} `);
 
   async function handleCopyId() {
     if (await copyAdiRef(taskRef)) {
@@ -463,10 +465,17 @@ export function TaskDetailPane({
               {projectLabel}
             </span>
           )}
-          {row.assignee && (
-            <span className="inline-flex items-center gap-1.5">
-              <User aria-hidden="true" strokeWidth={1.75} className="size-3.5" />
-              {row.assignee}
+          {assignees.length > 0 && (
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <User aria-hidden="true" strokeWidth={1.75} className="size-3.5 shrink-0" />
+              {assignees.map((name) => (
+                <span
+                  key={name}
+                  className="bg-muted/80 text-foreground/90 rounded-full px-2 py-0.5 text-xs font-medium"
+                >
+                  {name}
+                </span>
+              ))}
             </span>
           )}
           <span

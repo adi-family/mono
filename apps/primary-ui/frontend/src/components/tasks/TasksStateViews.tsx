@@ -1,19 +1,12 @@
-import { LoaderCircle, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 
 import { Button } from "@design-system/ui";
 
 import { hasActiveExtraFilters, type TaskFilterState } from "../../lib/tasks";
+import { PageLoader } from "../PageLoader";
 
 export function TasksLoadingState({ machine }: { machine: string }) {
-  return (
-    <div
-      role="status"
-      className="text-muted-foreground flex flex-1 items-center justify-center gap-2 p-10 text-sm"
-    >
-      <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
-      Loading tasks on {machine}…
-    </div>
-  );
+  return <PageLoader label={`Loading tasks on ${machine}…`} />;
 }
 
 export function TasksErrorState({

@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@design-system/ui";
 
+import { PageLoader } from "../components/PageLoader";
+
 import {
   MarketplaceInstallForm,
   type MarketplaceProjectsData,
@@ -323,12 +325,7 @@ export function MarketplacePackage() {
   });
   const apps = catalog.data?.apps ?? [];
   const app = apps.find((item) => item.marketplace === marketplace && item.slug === slug);
-  if (catalog.isPending)
-    return (
-      <p role="status" className="p-6 text-sm">
-        Loading package…
-      </p>
-    );
+  if (catalog.isPending) return <PageLoader label="Loading package…" />;
   if (catalog.isError)
     return (
       <div role="alert" className="space-y-4 p-6">

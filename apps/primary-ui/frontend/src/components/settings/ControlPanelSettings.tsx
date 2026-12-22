@@ -14,6 +14,7 @@ import {
 import { Button, SettingsSection, Switch } from "@design-system/ui";
 
 import { ChatMarkdown } from "../ChatMarkdown";
+import { PageLoader } from "../PageLoader";
 import { useAcl } from "../../lib/acl";
 import { appApiBase, appHref } from "../../lib/app-api";
 import { sourceName } from "../../lib/app-chat-sources";
@@ -434,9 +435,8 @@ function ControlPanelSection({ source }: { source?: string }) {
         <div data-slot="control-panel-services" className="space-y-2.5">
           <h4 className="text-sm font-medium">Services</h4>
           {systemQuery.isLoading ? (
-            <div className="text-muted-foreground flex items-center gap-2 rounded-xl border px-4 py-6 text-xs">
-              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-              Loading services…
+            <div className="rounded-xl border">
+              <PageLoader variant="compact" label="Loading services…" />
             </div>
           ) : (
             <ul className="divide-y overflow-hidden rounded-xl border">

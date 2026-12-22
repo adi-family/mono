@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LoaderCircle } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 
 import { Button, useLocalStorageState } from "@design-system/ui";
+
+import { PageLoader } from "../components/PageLoader";
 
 import { KnowledgeDialogs, type NoteDialogState } from "../components/knowledge/KnowledgeDialogs";
 import { KnowledgeHomeView } from "../components/knowledge/KnowledgeHomeView";
@@ -356,13 +357,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
       />
 
       {data.knowledgeQuery.isPending && !data.knowledgeQuery.data ? (
-        <div
-          role="status"
-          className="text-muted-foreground flex flex-1 items-center justify-center gap-2 p-10 text-sm"
-        >
-          <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
-          Loading knowledge on {machine}…
-        </div>
+        <PageLoader label={`Loading knowledge on ${machine}…`} />
       ) : data.knowledgeQuery.isError && !data.knowledgeQuery.data ? (
         <div className="flex flex-1 items-center justify-center p-8">
           <div role="alert" className="max-w-md rounded-xl border p-6">

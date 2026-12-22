@@ -4,7 +4,6 @@ import {
   ChevronRight,
   ExternalLink,
   GitBranch,
-  LoaderCircle,
   Maximize2,
   Minus,
   Plus,
@@ -14,6 +13,8 @@ import {
 import { useNavigate } from "react-router-dom";
 
 import { Badge, Button, cn } from "@design-system/ui";
+
+import { PageLoader } from "../components/PageLoader";
 
 import { agentsKey, analyticsRunsKey, loadAgents, loadAnalyticsRuns } from "../lib/analytics";
 import { useAnalyticsSource } from "../lib/analytics-source";
@@ -401,10 +402,7 @@ export function LiveGraph() {
         }}
       >
         {loading ? (
-          <div className="text-muted-foreground flex h-full items-center justify-center gap-2 text-sm">
-            <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-            Loading live graph…
-          </div>
+          <PageLoader label="Loading live graph…" className="h-full" />
         ) : failed ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
             <p className="text-sm font-medium">Couldn’t load runs for {machine}.</p>

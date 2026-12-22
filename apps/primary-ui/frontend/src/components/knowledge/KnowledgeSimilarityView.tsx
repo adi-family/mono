@@ -1,8 +1,10 @@
 import { memo, useMemo } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ArrowLeft, GitCompareArrows, Network, X } from "lucide-react";
+import { ArrowLeft, GitCompareArrows, Network } from "lucide-react";
 
 import { cn } from "@design-system/ui";
+
+import { NotificationPopover } from "../NotificationPopover";
 
 import type { KnowledgeBaseDto, KnowledgeNoteDto } from "../../lib/knowledge";
 import {
@@ -274,24 +276,11 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
             </div>
           </div>
         </div>
-        {notice && (
-          <div
-            role="status"
-            className="border-border bg-muted/50 text-foreground flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-xs"
-          >
-            <span>{notice}</span>
-            {onDismissNotice && (
-              <button
-                type="button"
-                aria-label="Dismiss notice"
-                onClick={onDismissNotice}
-                className="text-muted-foreground hover:text-foreground"
-              >
-                <X aria-hidden="true" className="size-3.5" />
-              </button>
-            )}
-          </div>
-        )}
+        <NotificationPopover
+          notice={notice}
+          noticeSlot="knowledge-similarity-notice"
+          onDismissNotice={onDismissNotice}
+        />
       </header>
 
       {/* Active tab body */}

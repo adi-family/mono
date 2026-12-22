@@ -10,6 +10,7 @@ import { CommandPalette } from "./CommandPalette";
 import { ComponentSidebar } from "./ComponentSidebar";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FilesSidebar } from "./FilesSidebar";
+import { PageLoader } from "./PageLoader";
 import { ShowcaseNavigation } from "./ShowcaseNavigation";
 import { AppChatSidebar } from "./AppChatSidebar";
 import { NodeSelector } from "./NodeSelector";
@@ -322,13 +323,7 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
     >
       {/* A page chunk that is still loading leaves the navigation and header in place. */}
       <ErrorBoundary resetKey={pathname}>
-        <Suspense
-          fallback={
-            <p role="status" className="text-muted-foreground p-5 text-sm">
-              Loading…
-            </p>
-          }
-        >
+        <Suspense fallback={<PageLoader />}>
           <Outlet context={outletContext} />
         </Suspense>
       </ErrorBoundary>

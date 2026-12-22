@@ -17,6 +17,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Card, Input, Select, cn } from "@design-system/ui";
 
 import { AdiLogo } from "../components/AdiLogo";
+import { PageLoader } from "../components/PageLoader";
 import { softwareIconFor } from "../components/settings/SoftwareIcon";
 import { agentsKey, loadAgents } from "../lib/agents";
 import { chatQueryKeys } from "../lib/app-chat-queries";
@@ -1593,10 +1594,7 @@ export function Onboarding() {
           id="page-content"
           className="mx-auto flex w-full max-w-lg flex-1 items-center justify-center px-5 py-16"
         >
-          <p role="status" className="text-foreground/75 flex items-center gap-2 text-sm">
-            <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-            Preparing setup…
-          </p>
+          <PageLoader label="Preparing setup…" />
         </main>
       ) : metaQuery.isError && !meta ? (
         <main

@@ -74,9 +74,10 @@ export function InviteCreator({
                 mono
                 placeholder="alice"
                 value={draft.username}
-                onChange={(event) =>
-                  setDraft((prev) => ({ ...prev, username: event.currentTarget.value }))
-                }
+                onChange={(event) => {
+                  const value = event.currentTarget.value;
+                  setDraft((prev) => ({ ...prev, username: value }));
+                }}
               />
             )}
           </Field>
@@ -93,9 +94,10 @@ export function InviteCreator({
                 mono
                 placeholder="alice-laptop"
                 value={draft.petname}
-                onChange={(event) =>
-                  setDraft((prev) => ({ ...prev, petname: event.currentTarget.value }))
-                }
+                onChange={(event) => {
+                  const value = event.currentTarget.value;
+                  setDraft((prev) => ({ ...prev, petname: value }));
+                }}
               />
             )}
           </Field>
@@ -111,9 +113,10 @@ export function InviteCreator({
                 mono
                 placeholder={GRANT_PLACEHOLDER}
                 value={draft.grants}
-                onChange={(event) =>
-                  setDraft((prev) => ({ ...prev, grants: event.currentTarget.value }))
-                }
+                onChange={(event) => {
+                  const value = event.currentTarget.value;
+                  setDraft((prev) => ({ ...prev, grants: value }));
+                }}
               />
             )}
           </Field>

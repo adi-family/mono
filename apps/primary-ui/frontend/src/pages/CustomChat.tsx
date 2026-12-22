@@ -31,6 +31,7 @@ import {
 import { Button, ChatComposer, ChatThread, ChatTypingIndicator, cn } from "@design-system/ui";
 
 import { AgentAvatar } from "../components/AgentAvatar";
+import { PageLoader } from "../components/PageLoader";
 import { UserAvatar } from "../components/UserAvatar";
 import { CallButton } from "../components/call/CallButton";
 import { CallStage } from "../components/call/CallStage";
@@ -802,10 +803,7 @@ export function CustomChat() {
   if (roomQuery.isPending && !room) {
     return (
       <main className="flex h-full flex-1 items-center justify-center p-6">
-        <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
-          <Loader2 aria-hidden="true" className="size-4 animate-spin" />
-          Loading custom chat…
-        </p>
+        <PageLoader label="Loading custom chat…" />
       </main>
     );
   }

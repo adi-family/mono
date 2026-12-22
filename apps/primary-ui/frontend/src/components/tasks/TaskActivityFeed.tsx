@@ -18,6 +18,7 @@ import {
   buildTaskFeedItems,
   formatFullTimestamp,
   formatTimelineStamp,
+  parseAssignees,
   taskConversationsKey,
   taskDetailKey,
   tasksWorkspaceKey,
@@ -156,7 +157,11 @@ export function TaskActivityFeed({
         source={source}
         agents={agents}
         launchableAgents={launchableAgents}
-        preferredAgent={row.assignee}
+        preferredAgent={
+          parseAssignees(row.assignee).find((name) => agentsByName.has(name)) ??
+          parseAssignees(row.assignee)[0] ??
+          row.assignee
+        }
         preferredBadgeLabel="Assignee"
         inputLabel="Ask an agent about this task"
         placeholderForAgent={(agent) =>

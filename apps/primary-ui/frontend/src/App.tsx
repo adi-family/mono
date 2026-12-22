@@ -7,6 +7,7 @@ import { Suspense } from "react";
 import { ChatMutationNotice } from "./components/ChatMutationNotice";
 import { FloatingCallBar } from "./components/call/FloatingCallBar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { PageLoader } from "./components/PageLoader";
 import { ShowcaseLayout } from "./components/ShowcaseLayout";
 import { Home } from "./pages/Home";
 import { NotFound } from "./pages/NotFound";
@@ -180,13 +181,7 @@ export default function App() {
       <AppChatProvider>
         <CallProvider>
           <TrailingSlashGuard />
-          <Suspense
-            fallback={
-              <p role="status" className="text-muted-foreground p-5 text-sm">
-                Loading…
-              </p>
-            }
-          >
+          <Suspense fallback={<PageLoader variant="fullscreen" />}>
             <Routes>
               <Route path="/index.html" element={<Navigate to="/" replace />} />
               <Route path="/extended/*" element={<LegacyExtendedRedirect />} />

@@ -16,6 +16,8 @@ import {
 } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 
+import { PageLoader } from "../PageLoader";
+
 import {
   Badge,
   Button,
@@ -235,10 +237,7 @@ function DatabaseSection({ source }: { source?: string }) {
           </CardHeader>
           <CardContent className="px-4">
             {dbQuery.isPending ? (
-              <p className="text-muted-foreground flex items-center gap-2 py-4 text-sm">
-                <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-                Loading databases…
-              </p>
+              <PageLoader variant="compact" label="Loading databases…" />
             ) : dbQuery.isError && !dbQuery.data ? (
               <LoadProblem subject="databases" machine={machine} query={dbQuery} />
             ) : databases.length === 0 ? (

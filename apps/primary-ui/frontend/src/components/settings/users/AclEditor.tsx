@@ -228,8 +228,7 @@ function AclEditorInner({
     onChange(role, setExplicitOverride(norm, permId, nextState));
   }
 
-  function submitCustomRule(event: React.FormEvent) {
-    event.preventDefault();
+  function addCustomRule() {
     const trimmed = customRule.trim();
     if (!trimmed) return;
     onChange(role, addPolicyRule(norm, customKind, trimmed));
@@ -361,7 +360,7 @@ function AclEditorInner({
           )}
         </div>
 
-        <form onSubmit={submitCustomRule} className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Select
             options={[
               { value: "allow", label: "Allow" },
@@ -381,19 +380,26 @@ function AclEditorInner({
             value={customRule}
             disabled={busy}
             onChange={(e) => setCustomRule(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addCustomRule();
+              }
+            }}
           />
           <Button
-            type="submit"
+            type="button"
             size="sm"
             variant="outline"
             data-slot="acl-custom-rule-add"
             disabled={busy || !customRule.trim()}
             disabledReason={busy ? "Saving ACL…" : "Enter an ACL rule first."}
+            onClick={addCustomRule}
           >
             <Plus className="size-3.5" aria-hidden="true" />
             Add rule
           </Button>
-        </form>
+        </div>
 
         {(customRules.allow.length > 0 || customRules.deny.length > 0) && (
           <div className="flex flex-wrap gap-1.5 pt-1">

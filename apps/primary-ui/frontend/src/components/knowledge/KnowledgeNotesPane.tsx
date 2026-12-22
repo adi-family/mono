@@ -16,6 +16,8 @@ import {
 
 import { Button, cn } from "@design-system/ui";
 
+import { NotificationPopover } from "../NotificationPopover";
+
 import {
   baseSubtitle,
   formatKnowledgeAge,
@@ -358,22 +360,11 @@ export function KnowledgeNotesPane({
             </div>
           )}
 
-          {notice && (
-            <div
-              role="status"
-              className="border-border bg-muted/50 text-foreground flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-xs"
-            >
-              <span>{notice}</span>
-              <button
-                type="button"
-                aria-label="Dismiss notice"
-                onClick={onDismissNotice}
-                className="text-muted-foreground hover:text-foreground"
-              >
-                <X aria-hidden="true" className="size-3.5" />
-              </button>
-            </div>
-          )}
+          <NotificationPopover
+            notice={notice}
+            noticeSlot="knowledge-notice"
+            onDismissNotice={onDismissNotice}
+          />
 
           {/* Per-base search */}
           <div className="flex items-center gap-2">

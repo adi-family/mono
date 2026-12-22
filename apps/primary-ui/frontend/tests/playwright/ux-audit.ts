@@ -182,7 +182,9 @@ export async function assertWarmReloadInstant(page: Page, readySelector: string)
   await page.addInitScript(() => {
     (window as unknown as { __sawSpinner?: boolean }).__sawSpinner = false;
     const obs = new MutationObserver(() => {
-      if (document.querySelector('main [role="status"] .animate-spin')) {
+      if (
+        document.querySelector('main [role="status"] .animate-spin, main [data-slot="page-loader"]')
+      ) {
         (window as unknown as { __sawSpinner?: boolean }).__sawSpinner = true;
       }
     });

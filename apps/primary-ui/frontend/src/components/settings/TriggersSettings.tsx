@@ -16,6 +16,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Card, SettingsSection, Switch, cn } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
+import { NotificationPopover } from "../NotificationPopover";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
   enabledBody,
@@ -259,20 +260,14 @@ function TriggerList({
         </Button>
       }
     >
-      {actions.notice && (
-        <p
-          role="status"
-          data-slot="trigger-notice"
-          className="bg-muted mb-4 rounded-lg border p-3 text-sm"
-        >
-          {actions.notice}
-        </p>
-      )}
-      {actions.error && (
-        <p role="alert" className="text-destructive mb-4 rounded-lg border p-3 text-sm">
-          {actions.error}
-        </p>
-      )}
+      <NotificationPopover
+        notice={actions.notice}
+        error={actions.error}
+        noticeSlot="trigger-notice"
+        errorSlot="trigger-error"
+        onDismissNotice={actions.clear}
+        onDismissError={actions.clear}
+      />
       {query.isPending ? (
         <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
           <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" /> Loading
@@ -599,20 +594,14 @@ function TriggerDetail({
             ))}
           </nav>
         )}
-        {actions.notice && (
-          <p
-            role="status"
-            data-slot="trigger-notice"
-            className="bg-muted mb-5 rounded-lg border p-3 text-sm"
-          >
-            {actions.notice}
-          </p>
-        )}
-        {actions.error && !confirmDelete && view === "log" && (
-          <p role="alert" className="text-destructive mb-5 rounded-lg border p-3 text-sm">
-            {actions.error}
-          </p>
-        )}
+        <NotificationPopover
+          notice={actions.notice}
+          error={!confirmDelete && view === "log" ? actions.error : null}
+          noticeSlot="trigger-notice"
+          errorSlot="trigger-error"
+          onDismissNotice={actions.clear}
+          onDismissError={actions.clear}
+        />
         {trigger && view === "log" ? (
           <TriggerLogPane source={source} name={trigger.name} />
         ) : (

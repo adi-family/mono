@@ -18,6 +18,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { Badge, Button, Card, CodeEditor, SettingsSection, Switch, cn } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
+import { PageLoader } from "../PageLoader";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
   WORKFLOW_TABS,
@@ -523,10 +524,7 @@ function WorkflowDetailView({
     return (
       <>
         {back}
-        <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
-          <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-          Loading workflows…
-        </p>
+        <PageLoader variant="compact" label="Loading workflows…" />
       </>
     );
   }
@@ -723,10 +721,7 @@ function WorkflowsSection({ source }: { source?: string }) {
         )}
 
         {query.isPending ? (
-          <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
-            <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-            Loading workflows…
-          </p>
+          <PageLoader variant="compact" label="Loading workflows…" />
         ) : query.isError && !query.data ? (
           <LoadProblem subject="workflows" machine={machine} query={query} />
         ) : workflows.length === 0 ? (

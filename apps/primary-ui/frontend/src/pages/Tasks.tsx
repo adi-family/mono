@@ -473,6 +473,7 @@ function TasksWorkspace({ source }: { source?: string }) {
       )}
 
       <TasksDialogs
+        source={source}
         formDialog={formDialog}
         editingTask={formDialog?.mode === "edit" ? index.byId.get(formDialog.taskId) : undefined}
         givingUpTask={giveUpTaskId ? index.byId.get(giveUpTaskId) : undefined}

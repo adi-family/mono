@@ -1,15 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import {
-  Database,
-  FileCode,
-  FileSpreadsheet,
-  FileText,
-  Folder,
-  LoaderCircle,
-  Presentation,
-} from "lucide-react";
+import { Database, FileCode, FileSpreadsheet, FileText, Folder, Presentation } from "lucide-react";
 
 import { Button } from "@design-system/ui";
+
+import { PageLoader } from "../PageLoader";
 
 import {
   fileKindForPath,
@@ -60,14 +54,7 @@ export function DirectoryView({
   });
 
   if (listing.isPending) {
-    return (
-      <div className="flex flex-1 items-center justify-center p-6">
-        <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
-          <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
-          Loading folder…
-        </p>
-      </div>
-    );
+    return <PageLoader label="Loading folder…" />;
   }
 
   if (listing.isError) {

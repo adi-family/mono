@@ -8,6 +8,7 @@ export type TaskFormDialogState =
   | null;
 
 export function TasksDialogs({
+  source,
   formDialog,
   editingTask,
   givingUpTask,
@@ -25,6 +26,7 @@ export function TasksDialogs({
   onConfirmDelete,
   onCloseDelete,
 }: {
+  source?: string;
   formDialog: TaskFormDialogState;
   editingTask: TaskRow | undefined;
   givingUpTask: TaskRow | undefined;
@@ -46,6 +48,7 @@ export function TasksDialogs({
     <>
       {formDialog && (
         <TaskFormDialog
+          source={source}
           mode={formDialog.mode}
           task={editingTask}
           defaultParent={formDialog.mode === "create" ? formDialog.defaultParent : undefined}

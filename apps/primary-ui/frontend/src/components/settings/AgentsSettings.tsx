@@ -52,6 +52,8 @@ import {
 } from "../../lib/llm-backends";
 import { useSettingsSource } from "../../lib/settings-source";
 import { AgentAvatar } from "../AgentAvatar";
+import { NotificationPopover } from "../NotificationPopover";
+import { PageLoader } from "../PageLoader";
 import { chatQueryKeys } from "../../lib/app-chat-queries";
 import { AgentEditor } from "./AgentEditor";
 import { AgentSimulatorPanel } from "./AgentSimulatorPanel";
@@ -1016,25 +1018,11 @@ export function AgentsSettings() {
         ) : (
           <div className="space-y-4">
             {hasNoLlmBackends && <NoLlmBackendBanner machine={machine} inEditor />}
-            {actions.notice && (
-              <div
-                role="status"
-                className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
-              >
-                <span className="flex items-center gap-2">
-                  <Check className="size-4 shrink-0" aria-hidden="true" />
-                  {actions.notice}
-                </span>
-                <button
-                  type="button"
-                  aria-label="Dismiss"
-                  onClick={actions.clear}
-                  className="opacity-70 hover:opacity-100"
-                >
-                  <X className="size-4" aria-hidden="true" />
-                </button>
-              </div>
-            )}
+            <NotificationPopover
+              notice={actions.notice}
+              noticeSlot="agent-notice"
+              onDismissNotice={actions.clear}
+            />
             <Card className="p-5 sm:p-6">
               <AgentEditor
                 source={source}
@@ -1106,48 +1094,17 @@ export function AgentsSettings() {
         </Button>
       }
     >
-      {actions.notice && (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3.5 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
-        >
-          <span className="flex items-center gap-2">
-            <Check className="size-4 shrink-0" aria-hidden="true" />
-            {actions.notice}
-          </span>
-          <button
-            type="button"
-            aria-label="Dismiss"
-            onClick={actions.clear}
-            className="opacity-70 hover:opacity-100"
-          >
-            <X className="size-4" aria-hidden="true" />
-          </button>
-        </div>
-      )}
-
-      {actions.error && (
-        <div
-          role="alert"
-          className="border-destructive/40 bg-destructive/5 text-destructive flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-sm"
-        >
-          <span>{actions.error}</span>
-          <button
-            type="button"
-            aria-label="Dismiss"
-            onClick={actions.clear}
-            className="opacity-70 hover:opacity-100"
-          >
-            <X className="size-4" aria-hidden="true" />
-          </button>
-        </div>
-      )}
+      <NotificationPopover
+        notice={actions.notice}
+        error={actions.error}
+        noticeSlot="agent-notice"
+        errorSlot="agent-error"
+        onDismissNotice={actions.clear}
+        onDismissError={actions.clear}
+      />
 
       {agentsQuery.isPending && !state ? (
-        <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
-          <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-          Loading agents…
-        </p>
+        <PageLoader variant="compact" label="Loading agents…" />
       ) : agentsQuery.isError && !state ? (
         <LoadProblem subject="agents" machine={machine} query={agentsQuery} />
       ) : state ? (

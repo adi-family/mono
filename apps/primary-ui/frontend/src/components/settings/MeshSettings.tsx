@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertCircle,
   ArrowRight,
   LoaderCircle,
   Network,
@@ -11,12 +10,13 @@ import {
   ShieldCheck,
   Square,
   Trash2,
-  X,
 } from "lucide-react";
 
 import { Badge, Button, Card, Field, Input, SettingsSection, cn } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
+import { NotificationPopover } from "../NotificationPopover";
+import { PageLoader } from "../PageLoader";
 import {
   addMeshForward,
   allowMeshPeer,
@@ -183,50 +183,17 @@ export function MeshSettings() {
           </div>
         )}
 
-        {error && (
-          <div
-            role="alert"
-            data-slot="mesh-error"
-            className="border-destructive/40 bg-destructive/5 text-destructive flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm"
-          >
-            <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <span>{error}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setError(null)}
-              aria-label="Dismiss error"
-              className="shrink-0 opacity-70 hover:opacity-100"
-            >
-              <X className="size-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {notice && (
-          <div
-            role="status"
-            data-slot="mesh-notice"
-            className="bg-muted/60 flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm"
-          >
-            <span>{notice}</span>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              aria-label="Dismiss notice"
-              className="shrink-0 opacity-70 hover:opacity-100"
-            >
-              <X className="size-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
+        <NotificationPopover
+          notice={notice}
+          error={error}
+          noticeSlot="mesh-notice"
+          errorSlot="mesh-error"
+          onDismissNotice={() => setNotice(null)}
+          onDismissError={() => setError(null)}
+        />
 
         {meshQuery.isPending ? (
-          <div className="text-muted-foreground flex items-center gap-2 py-8 text-sm">
-            <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-            Loading mesh state…
-          </div>
+          <PageLoader variant="compact" label="Loading mesh state…" />
         ) : meshQuery.isError || !mesh ? (
           <LoadProblem subject="mesh settings" machine="this machine" query={meshQuery} />
         ) : (

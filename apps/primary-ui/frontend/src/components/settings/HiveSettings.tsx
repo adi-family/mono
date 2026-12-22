@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { NotificationPopover } from "../NotificationPopover";
+import { PageLoader } from "../PageLoader";
 import {
   ArrowDown,
   ArrowUp,
@@ -584,30 +586,17 @@ function HiveSection({ source }: { source?: string }) {
           />
         )}
 
-        {notice && (
-          <p
-            role="status"
-            data-slot="hive-notice"
-            className="bg-muted rounded-lg border p-3 text-sm"
-          >
-            {notice}
-          </p>
-        )}
-        {error && (
-          <p
-            role="alert"
-            data-slot="hive-error"
-            className="text-destructive rounded-lg border p-3 text-sm"
-          >
-            {error}
-          </p>
-        )}
+        <NotificationPopover
+          notice={notice}
+          error={error}
+          noticeSlot="hive-notice"
+          errorSlot="hive-error"
+          onDismissNotice={() => setNotice(null)}
+          onDismissError={() => setError(null)}
+        />
 
         {hiveQuery.isPending ? (
-          <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
-            <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
-            Loading Hive services…
-          </p>
+          <PageLoader variant="compact" label="Loading Hive services…" />
         ) : hiveQuery.isError && !hiveQuery.data ? (
           <LoadProblem subject="Hive services" machine={machine} query={hiveQuery} />
         ) : services.length === 0 ? (

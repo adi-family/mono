@@ -6,7 +6,6 @@ import {
   Download,
   FolderKanban,
   LayoutGrid,
-  LoaderCircle,
   Package,
   Plug,
   RefreshCw,
@@ -17,6 +16,7 @@ import {
 } from "lucide-react";
 import { cn } from "@design-system/ui";
 import { Link, useSearchParams } from "react-router-dom";
+import { PageLoader } from "../components/PageLoader";
 import {
   appCategories,
   categoryTitle,
@@ -473,25 +473,7 @@ function Catalog({ source }: { source?: string }) {
           ))}
 
         {catalog.isPending ? (
-          <div className="space-y-4">
-            <p role="status" className="flex items-center gap-2 text-sm text-[var(--st-ink-2)]">
-              <LoaderCircle className="size-4 motion-safe:animate-spin" /> Loading packages…
-            </p>
-            <div className="st-shelf" aria-hidden="true">
-              {Array.from({ length: 6 }).map((_, idx) => (
-                <div key={idx} className="st-card h-36 animate-pulse p-4">
-                  <div className="flex items-start gap-3">
-                    <div className="size-10 rounded-lg bg-[var(--st-bg-active)]" />
-                    <div className="flex-1 space-y-2 pt-1">
-                      <div className="h-4 w-1/2 rounded bg-[var(--st-bg-active)]" />
-                      <div className="h-3 w-full rounded bg-[var(--st-bg-active)]" />
-                      <div className="h-3 w-3/4 rounded bg-[var(--st-bg-active)]" />
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+          <PageLoader label="Loading packages…" />
         ) : catalog.isError ? (
           <div role="alert" className="st-panel">
             <p className="font-medium">Couldn’t load the marketplace on {machine}.</p>

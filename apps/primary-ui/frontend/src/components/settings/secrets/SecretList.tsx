@@ -1,9 +1,11 @@
 import { useState } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
-import { KeyRound, LoaderCircle, Plus, Search, X } from "lucide-react";
+import { KeyRound, Plus, Search, X } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { Button, Card, Select, SettingsSection } from "@design-system/ui";
+
+import { PageLoader } from "../../PageLoader";
 
 import { IS_PRIMARY_APP } from "../../../lib/app-api";
 import {
@@ -58,10 +60,7 @@ export function SecretList({
     >
       <Messages actions={actions} slotPrefix="secret" />
       {query.isPending ? (
-        <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
-          <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" /> Loading
-          secrets…
-        </p>
+        <PageLoader variant="compact" label="Loading secrets…" />
       ) : query.isError && !query.data ? (
         <LoadProblem subject="secrets" machine={machine} query={query} />
       ) : secrets.length === 0 ? (

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { LoaderCircle } from "lucide-react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import { Button } from "@design-system/ui";
+
+import { PageLoader } from "../components/PageLoader";
 
 import { SqliteViewer } from "../components/file-viewers/SqliteViewer";
 import { DirectoryView } from "../components/files/DirectoryView";
@@ -339,12 +340,7 @@ export function Files() {
         (isBinaryKind && binaryQuery.isPending) ||
         buffers.docxDecoding ||
         buffers.pptxDecoding ? (
-        <div className="flex flex-1 items-center justify-center p-6">
-          <p role="status" className="text-muted-foreground flex items-center gap-2 text-sm">
-            <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
-            Loading file…
-          </p>
-        </div>
+        <PageLoader label="Loading file…" />
       ) : (isTextKind && fileQuery.isError) ||
         (isBinaryKind && binaryQuery.isError) ||
         buffers.docxDecodeError ||

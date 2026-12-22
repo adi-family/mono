@@ -221,14 +221,41 @@ export function collectProjectOptions(
   return options;
 }
 
+/** Parse a comma-separated assignee string into a deduplicated ordered list of names. */
+export function parseAssignees(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/** Serialize one or more assignees into the wire `assignee` string. */
+export function formatAssignees(assignees: readonly string[]): string {
+  return parseAssignees(assignees.join(",")).join(", ");
+}
+
 export function collectDistinctValues(
   tasks: readonly TaskRow[],
   field: "assignee" | "tag",
 ): string[] {
   const set = new Set<string>();
   for (const task of tasks) {
-    const value = task[field]?.trim();
-    if (value) set.add(value);
+    if (field === "assignee") {
+      for (const name of parseAssignees(task.assignee)) {
+        set.add(name);
+      }
+    } else {
+      const value = task[field]?.trim();
+      if (value) set.add(value);
+    }
   }
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 }

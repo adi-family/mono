@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertCircle, LoaderCircle, Plus, Radio, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { LoaderCircle, Plus, Radio, RefreshCw, Search, Trash2 } from "lucide-react";
 
 import { Badge, Button, Card, Field, Input, SettingsSection, cn } from "@design-system/ui";
+
+import { NotificationPopover } from "../NotificationPopover";
 
 import { sourceName } from "../../lib/app-chat-sources";
 import {
@@ -20,6 +22,7 @@ import {
 } from "../../lib/ports";
 import { useSettingsSource } from "../../lib/settings-source";
 import { LoadProblem } from "./shared";
+import { PageLoader } from "../PageLoader";
 
 const description =
   "Static port lease registry for managed services and a live scan of listening TCP ports.";
@@ -136,44 +139,14 @@ export function PortsSettings() {
       }
     >
       <div className="space-y-5">
-        {error && (
-          <div
-            role="alert"
-            data-slot="ports-error"
-            className="border-destructive/40 bg-destructive/5 text-destructive flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm"
-          >
-            <div className="flex items-start gap-2">
-              <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <span>{error}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setError(null)}
-              aria-label="Dismiss error"
-              className="shrink-0 opacity-70 hover:opacity-100"
-            >
-              <X className="size-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {notice && (
-          <div
-            role="status"
-            data-slot="ports-notice"
-            className="bg-muted/60 flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm"
-          >
-            <span>{notice}</span>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              aria-label="Dismiss notice"
-              className="shrink-0 opacity-70 hover:opacity-100"
-            >
-              <X className="size-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
+        <NotificationPopover
+          notice={notice}
+          error={error}
+          noticeSlot="ports-notice"
+          errorSlot="ports-error"
+          onDismissNotice={() => setNotice(null)}
+          onDismissError={() => setError(null)}
+        />
 
         {/* Port registry & leases */}
         <Card data-slot="ports-registry" className="space-y-4 p-4">
@@ -192,10 +165,7 @@ export function PortsSettings() {
           </div>
 
           {portsQuery.isPending ? (
-            <div className="text-muted-foreground flex items-center gap-2 py-6 text-sm">
-              <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-              Loading port registry…
-            </div>
+            <PageLoader variant="compact" label="Loading port registry…" />
           ) : portsQuery.isError ? (
             <LoadProblem subject="port registry" machine={machine} query={portsQuery} />
           ) : (

@@ -21,6 +21,8 @@ import {
 import { Badge, Button, Card, Field, Input, SettingsSection, Switch, cn } from "@design-system/ui";
 
 import { aclCatalogKey, loadAclCatalog } from "../../lib/acl";
+import { NotificationPopover } from "../NotificationPopover";
+import { PageLoader } from "../PageLoader";
 import { sourceName } from "../../lib/app-chat-sources";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
@@ -263,41 +265,14 @@ export function UsersSettings() {
       }
     >
       <div className="space-y-5">
-        {actions.error && (
-          <div
-            role="alert"
-            data-slot="users-error"
-            className="border-destructive/40 bg-destructive/5 text-destructive flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm"
-          >
-            <span>{actions.error}</span>
-            <button
-              type="button"
-              onClick={actions.clear}
-              aria-label="Dismiss error"
-              className="shrink-0 opacity-70 hover:opacity-100"
-            >
-              <X className="size-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {actions.notice && (
-          <div
-            role="status"
-            data-slot="users-notice"
-            className="bg-muted/60 flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm"
-          >
-            <span>{actions.notice}</span>
-            <button
-              type="button"
-              onClick={actions.clear}
-              aria-label="Dismiss notice"
-              className="shrink-0 opacity-70 hover:opacity-100"
-            >
-              <X className="size-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
+        <NotificationPopover
+          notice={actions.notice}
+          error={actions.error}
+          noticeSlot="users-notice"
+          errorSlot="users-error"
+          onDismissNotice={actions.clear}
+          onDismissError={actions.clear}
+        />
 
         {minted && (
           <MintedInviteCard minted={minted} nowMs={nowMs} onDismiss={() => setMinted(null)} />
@@ -475,10 +450,7 @@ export function UsersSettings() {
         )}
 
         {fleetQuery.isPending ? (
-          <div className="text-muted-foreground flex items-center gap-2 py-8 text-sm">
-            <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-            Loading users on {machine}…
-          </div>
+          <PageLoader variant="compact" label={`Loading users on ${machine}…`} />
         ) : fleetQuery.isError ? (
           <LoadProblem subject="users" machine={machine} query={fleetQuery} />
         ) : (

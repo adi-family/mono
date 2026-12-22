@@ -15,6 +15,8 @@ import {
 
 import { Button, Card, Input, cn } from "@design-system/ui";
 
+import { PageLoader } from "../components/PageLoader";
+
 import { conversationAge } from "../lib/app-chat-sidebar";
 import { sourceName } from "../lib/app-chat-sources";
 import {
@@ -691,13 +693,7 @@ function EventsView({ source }: { source?: string }) {
 
         {/* Analytical log table */}
         {loading && events.length === 0 ? (
-          <div
-            role="status"
-            className="text-muted-foreground flex items-center justify-center gap-2 px-6 py-12 text-xs"
-          >
-            <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-            Loading logs…
-          </div>
+          <PageLoader variant="compact" label="Loading logs…" />
         ) : events.length === 0 ? (
           <div className="px-6 py-14 text-center">
             <ScrollText

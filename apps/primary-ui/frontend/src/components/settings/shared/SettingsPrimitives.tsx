@@ -3,6 +3,8 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { Badge, Button, cn } from "@design-system/ui";
 
+import { NotificationPopover } from "../../NotificationPopover";
+
 export interface LoadProblemQuery {
   error: unknown;
   refetch: () => Promise<unknown>;
@@ -51,41 +53,30 @@ export interface ActionMessagesState {
   notice: string | null;
   error: string | null;
   saveError?: string | null;
+  clear?: () => void;
 }
 
 export interface MessagesProps {
   /** Action state containing `notice`, `error`, and optional `saveError` (which suppresses the banner error so the form can display it). */
   actions: ActionMessagesState;
-  /** Suppresses the error banner (e.g. while an inline editor or confirmation dialog handles it). */
+  /** Suppresses the error popover (e.g. while an inline editor or confirmation dialog handles it). */
   quiet?: boolean;
   /** Prefix for `data-slot` attributes: `${slotPrefix}-notice` and `${slotPrefix}-error`. */
   slotPrefix: string;
 }
 
-/** The result of the last action. A refused save is left to the form that sent it. */
+/** The result of the last action as a floating notification popover. A refused save is left to the form that sent it. */
 export function Messages({ actions, quiet = false, slotPrefix }: MessagesProps) {
   const error = quiet || actions.saveError ? null : actions.error;
   return (
-    <>
-      {actions.notice && (
-        <p
-          role="status"
-          data-slot={`${slotPrefix}-notice`}
-          className="bg-muted mb-4 rounded-lg border p-3 text-sm"
-        >
-          {actions.notice}
-        </p>
-      )}
-      {error && (
-        <p
-          role="alert"
-          data-slot={`${slotPrefix}-error`}
-          className="text-destructive mb-4 rounded-lg border p-3 text-sm"
-        >
-          {error}
-        </p>
-      )}
-    </>
+    <NotificationPopover
+      notice={actions.notice}
+      error={error}
+      noticeSlot={`${slotPrefix}-notice`}
+      errorSlot={`${slotPrefix}-error`}
+      onDismissNotice={actions.clear}
+      onDismissError={actions.clear}
+    />
   );
 }
 

@@ -29,6 +29,8 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 
 import { Button, cn } from "@design-system/ui";
 
+import { PageLoader } from "../components/PageLoader";
+
 import {
   ConversationCommentCard,
   InlineAgentComposer,
@@ -1165,10 +1167,7 @@ function AppsOverview() {
         )}
 
         {isLoading && visibleApps.length === 0 ? (
-          <div className="text-muted-foreground flex items-center gap-2 py-8 text-sm">
-            <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
-            Loading apps…
-          </div>
+          <PageLoader variant="compact" label="Loading apps…" />
         ) : visibleApps.length === 0 ? (
           <div className="border-border text-muted-foreground flex flex-col items-center gap-3 rounded-xl border border-dashed p-8 text-center text-sm">
             <p>{statusFilter === "archived" ? "No archived apps." : "No matching apps found."}</p>
@@ -1430,10 +1429,7 @@ function AppContextWorkspace({
           data-slot="app-context-loading"
           className="flex h-full min-h-0 flex-1 items-center justify-center p-8"
         >
-          <div className="text-muted-foreground flex items-center gap-2 text-sm">
-            <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />
-            Loading app…
-          </div>
+          <PageLoader label="Loading app…" />
         </main>
       );
     }

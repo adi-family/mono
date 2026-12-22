@@ -1,5 +1,5 @@
 import type { SettingsProject } from "../settings-api";
-import { projectSubtreeIds } from "./tree";
+import { parseAssignees, projectSubtreeIds } from "./tree";
 import {
   NO_PROJECT_VALUE,
   UNASSIGNED_VALUE,
@@ -127,10 +127,10 @@ export function filterTasks(
     }
 
     if (filters.assignee !== "all") {
-      const assignee = row.assignee?.trim() || "";
+      const assignees = parseAssignees(row.assignee);
       if (filters.assignee === UNASSIGNED_VALUE) {
-        if (assignee !== "") continue;
-      } else if (assignee !== filters.assignee) {
+        if (assignees.length > 0) continue;
+      } else if (!assignees.includes(filters.assignee)) {
         continue;
       }
     }

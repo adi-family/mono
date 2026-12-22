@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { LoaderCircle } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 
 import {
@@ -9,6 +8,8 @@ import {
   useLocalStorageState,
   type LocalStorageCodec,
 } from "@design-system/ui";
+
+import { PageLoader } from "../components/PageLoader";
 
 import { ActivityChartCard } from "../components/analytics/ActivityChartCard";
 import { AgentsBreakdownCard } from "../components/analytics/AgentsBreakdownCard";
@@ -211,10 +212,7 @@ export function Analytics() {
           }}
         />
       ) : loading ? (
-        <p role="status" className="text-muted-foreground flex items-center gap-2 py-12 text-sm">
-          <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-          Loading analytics…
-        </p>
+        <PageLoader label="Loading analytics…" />
       ) : failed ? (
         <div role="alert" className="rounded-xl border p-6">
           <p className="font-medium">Couldn’t load analytics for {machine}.</p>
