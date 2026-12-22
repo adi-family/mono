@@ -10,6 +10,7 @@ members = ["crates/*"]
 # directory upward, so a build started at the repo root never sees it — build that crate from
 # its own directory, or through `scripts/build-mesh-client.sh`.
 default-members = [
+    "crates/adi-acl",
     "crates/adi-agents",
     "crates/adi-app",
     "crates/adi-channels",
@@ -76,6 +77,7 @@ repository = "https://github.com/adi-family/mono"
 # `some-dep = { workspace = true }` so versions stay aligned repo-wide.
 [workspace.dependencies]
 # Internal crates
+adi-acl = { path = "crates/adi-acl" }
 adi-agents = { path = "crates/adi-agents" }
 adi-channels = { path = "crates/adi-channels" }
 adi-config = { path = "crates/adi-config" }

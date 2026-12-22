@@ -352,6 +352,14 @@ impl Role {
     pub fn is_admin(self) -> bool {
         matches!(self, Self::Admin)
     }
+
+    #[must_use]
+    pub const fn to_acl_base(self) -> adi_acl::BaseRole {
+        match self {
+            Self::Admin => adi_acl::BaseRole::Admin,
+            Self::Member => adi_acl::BaseRole::Member,
+        }
+    }
 }
 
 impl fmt::Display for Role {
@@ -415,12 +423,6 @@ pub struct NodeRecord {
     /// node). `None` adds nothing, which is every node until an operator sets one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_instructions: Option<String>,
-    /// Free-form labels filed at pairing (ADI-MONO-171 G1) — an invite's `InviteSpec::labels`,
-    /// applied once, on the fresh pairing that spends it. Never read for anything this machine
-    /// enforces; a label is metadata for whoever minted the invite to recognise the peer by later
-    /// (a principal, a cabinet, a display name), not a grant.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
     /// The user id this peer's credential belongs to (ADI-MONO-179)
     /// — `Some` for a peer this server has minted or pinned a user for, `None` for the legacy
     /// default `adi` pairing and for a [`crate::join::record_viewer`] filing (the far side chose
@@ -434,6 +436,16 @@ pub struct NodeRecord {
     /// answer: a record has no user until it is (re-)paired under this scheme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Free-form labels filed at pairing (ADI-MONO-171 G1) — an invite's `InviteSpec::labels`,
+    /// applied once, on the fresh pairing that spends it. Never read for anything this machine
+    /// enforces; a label is metadata for whoever minted the invite to recognise the peer by later
+    /// (a principal, a cabinet, a display name), not a grant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// Comprehensive per-peer ACL policy layered over [`role`](Self::role) (`preset`, `allow`,
+    /// `deny`). Empty for legacy records, which inherit the full defaults of [`role`](Self::role).
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
     /// The Basic-auth credential this node's requests must carry.
     pub auth: Credential,
 }
@@ -483,6 +495,12 @@ impl NodeRecord {
     #[must_use]
     pub fn verify_password(&self, username: &str, password: &str) -> bool {
         self.auth.verify(username, password)
+    }
+
+    /// Build the compiled ACL evaluator for this peer record.
+    #[must_use]
+    pub fn effective_acl(&self) -> adi_acl::EffectiveAcl {
+        adi_acl::EffectiveAcl::for_peer(self.role.to_acl_base(), &self.acl)
     }
 }
 
@@ -814,8 +832,9 @@ impl FleetRegistry {
                 role: Role::default(),
                 grants: Vec::new(),
                 agent_instructions: None,
-                labels: BTreeMap::new(),
                 user: None,
+                labels: BTreeMap::new(),
+                acl: adi_acl::AclPolicy::default(),
                 auth: Credential::default(),
             },
         );
@@ -1762,18 +1781,33 @@ grants = ["ftp:*"]
         record
             .labels
             .insert("principal".to_string(), "p42".to_string());
+        record.user = Some("u-test123".to_string());
+        record.acl = adi_acl::AclPolicy {
+            preset: Some("operator".to_string()),
+            allow: vec!["update:run".to_string()],
+            deny: vec!["system:manage".to_string()],
+        };
 
         let written = toml::to_string(&registry).expect("save");
         assert!(written.contains("role = \"member\""), "{written}");
         assert!(written.contains("[nodes.laptop-b.labels]"), "{written}");
         assert!(written.contains("principal = \"p42\""), "{written}");
+        assert!(written.contains("[nodes.laptop-b.acl]"), "{written}");
 
         let reloaded: FleetRegistry = toml::from_str(&written).expect("reload");
         let record = reloaded.get("laptop-b").expect("laptop-b");
         assert_eq!(record.role, Role::Member);
+        assert_eq!(record.user.as_deref(), Some("u-test123"));
         assert_eq!(
             record.labels.get("principal").map(String::as_str),
             Some("p42")
+        );
+        assert_eq!(record.acl.preset.as_deref(), Some("operator"));
+        assert!(record.effective_acl().can(adi_acl::perm::UPDATE_RUN, None));
+        assert!(
+            !record
+                .effective_acl()
+                .can(adi_acl::perm::SYSTEM_MANAGE, None)
         );
     }
 

@@ -135,10 +135,69 @@ struct Topic {
     unwatched_since: Option<Instant>,
 }
 
+/// Owned copy of a mesh peer's identity headers attached to a live WebSocket connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConnSender {
+    petname: String,
+    nickname: String,
+    user: String,
+}
+
+impl ConnSender {
+    fn from_req(req: &http::Request) -> Option<Self> {
+        let sender = crate::fleet_sender(req)?;
+        Some(Self {
+            petname: sender.petname.to_string(),
+            nickname: sender.nickname.to_string(),
+            user: sender.user.to_string(),
+        })
+    }
+
+    fn as_fleet_sender(&self) -> crate::handlers::FleetSender<'_> {
+        crate::handlers::FleetSender {
+            petname: &self.petname,
+            nickname: &self.nickname,
+            user: &self.user,
+        }
+    }
+}
+
+/// Check whether `sender` is allowed to watch `watch` over `/api/ws`.
+/// Returns `Some((status, json_body))` when denied.
+fn watch_acl_refusal(
+    store: &adi_config::Config,
+    sender: Option<&ConnSender>,
+    watch: &Watch,
+) -> Option<(u16, String)> {
+    let sender = sender?;
+    let route_path = watch.path.split('?').next().unwrap_or(&watch.path);
+    if let Some(refusal) = crate::handlers::check_http_acl(
+        store,
+        Some(sender.as_fleet_sender()),
+        &watch.method,
+        route_path,
+        watch.body.as_bytes(),
+    ) {
+        return Some((refusal.status, refusal.body));
+    }
+    if watch.method == "POST" && route_path == "/api/graphql" {
+        let fields = adi_webapp_api::graphql::query_field_names(watch.body.as_bytes())?;
+        let acl = crate::handlers::resolve_caller_acl(store, Some(sender.as_fleet_sender()));
+        for field in fields {
+            if let Err(msg) = adi_acl::graphql_requirement(false, &field, None).check(&acl) {
+                let refusal = crate::handlers::error(403, &msg);
+                return Some((refusal.status, refusal.body));
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     topics: HashMap<String, Topic>,
     conns: HashMap<u64, mpsc::Sender<Arc<String>>>,
+    conn_senders: HashMap<u64, ConnSender>,
 }
 
 impl Inner {
@@ -187,17 +246,65 @@ impl Hub {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn attach(&self) -> (u64, mpsc::Receiver<Arc<String>>) {
+    fn attach_with_sender(&self, sender: Option<ConnSender>) -> (u64, mpsc::Receiver<Arc<String>>) {
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(QUEUE);
-        self.lock().conns.insert(id, tx);
+        let mut inner = self.lock();
+        inner.conns.insert(id, tx);
+        if let Some(sender) = sender {
+            inner.conn_senders.insert(id, sender);
+        }
         (id, rx)
+    }
+
+    #[cfg(test)]
+    fn attach(&self) -> (u64, mpsc::Receiver<Arc<String>>) {
+        self.attach_with_sender(None)
     }
 
     fn detach(&self, id: u64) {
         let mut inner = self.lock();
         inner.conns.remove(&id);
+        inner.conn_senders.remove(&id);
         inner.release(id, |_| false, Instant::now());
+    }
+
+    /// Re-check all active watches belonging to `petname` after a role or ACL policy update,
+    /// immediately unsubscribing any watch that is no longer permitted and notifying the client.
+    pub fn revalidate_peer(&self, store: &adi_config::Config, petname: &str) {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        let affected: Vec<(u64, ConnSender)> = inner
+            .conn_senders
+            .iter()
+            .filter(|(_, s)| s.petname == petname)
+            .map(|(&id, s)| (id, s.clone()))
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        let mut drops: Vec<(u64, String, String)> = Vec::new();
+        for (conn_id, sender) in affected {
+            for (key, topic) in &mut inner.topics {
+                if !topic.watchers.contains(&conn_id) {
+                    continue;
+                }
+                if let Some((status, body)) = watch_acl_refusal(store, Some(&sender), &topic.watch)
+                {
+                    topic.watchers.remove(&conn_id);
+                    if topic.watchers.is_empty() {
+                        topic.unwatched_since = Some(now);
+                    }
+                    drops.push((conn_id, key.clone(), message(key, status, &body)));
+                }
+            }
+        }
+        for (conn_id, _key, notice) in drops {
+            if let Some(tx) = inner.conns.get(&conn_id) {
+                let _ = tx.try_send(Arc::new(notice));
+            }
+        }
+        inner.prune(now);
     }
 
     /// Replace a connection's watch list, returning cached snapshots and reads to start now.
@@ -386,9 +493,10 @@ pub async fn serve(
     };
     ws::write_upgrade(&mut stream, key).await?;
 
+    let sender = ConnSender::from_req(req);
     let (mut rd, mut wr) = stream.into_split();
     let mut reader = ws::Reader::new(req.rest.clone());
-    let (id, mut rx) = app.live.attach();
+    let (id, mut rx) = app.live.attach_with_sender(sender.clone());
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await; // the first tick is immediate; we want the first ping a period out
@@ -398,7 +506,7 @@ pub async fn serve(
         let step = tokio::select! {
             frame = reader.next(&mut rd) => match frame {
                 Ok(Some(ws::Frame::Text(text))) => {
-                    match take_subscription(app, id, &text, &mut wr).await {
+                    match take_subscription(app, id, sender.as_ref(), &text, &mut wr).await {
                         Ok(fresh) => {
                             for (key, watch) in fresh {
                                 let app = Arc::clone(app);
@@ -435,6 +543,7 @@ pub async fn serve(
 async fn take_subscription<W: tokio::io::AsyncWrite + Unpin>(
     app: &Arc<App>,
     id: u64,
+    sender: Option<&ConnSender>,
     text: &str,
     wr: &mut W,
 ) -> anyhow::Result<Vec<(String, Watch)>> {
@@ -444,23 +553,33 @@ async fn take_subscription<W: tokio::io::AsyncWrite + Unpin>(
     let Some(Value::Array(subs)) = message.get("sub") else {
         return Ok(Vec::new());
     };
-    let wanted = subs
-        .iter()
-        .filter_map(|sub| {
-            Some(Watch {
-                method: sub.get("method")?.as_str()?.to_string(),
-                path: sub.get("path")?.as_str()?.to_string(),
-                body: sub
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            })
-        })
-        .collect();
+    let mut denied = Vec::new();
+    let mut allowed = Vec::new();
+    for sub in subs {
+        let Some(method) = sub.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(path) = sub.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let watch = Watch {
+            method: method.to_string(),
+            path: path.to_string(),
+            body: sub
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        };
+        if let Some((status, body)) = watch_acl_refusal(app.projects.config(), sender, &watch) {
+            denied.push(Arc::new(self::message(&watch.key(), status, &body)));
+        } else {
+            allowed.push(watch);
+        }
+    }
 
-    let (snapshots, fresh) = app.live.subscribe(id, wanted);
-    for snapshot in snapshots {
+    let (snapshots, fresh) = app.live.subscribe(id, allowed);
+    for snapshot in denied.into_iter().chain(snapshots) {
         ws::write_text(wr, &snapshot).await?;
     }
     Ok(fresh)

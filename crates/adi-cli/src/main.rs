@@ -230,6 +230,11 @@ enum Command {
         #[command(subcommand)]
         command: MeshCommand,
     },
+    /// Access control (ACL) commands: inspect permissions, presets, and manage per-peer roles and allow/deny rules.
+    Acl {
+        #[command(subcommand)]
+        command: mesh::AclCommand,
+    },
     /// Apps marketplace commands: manifest sources you host anywhere, synced and installed
     /// from this store. Installed is not started — `marketplace start` is the act that runs it.
     Marketplace {
@@ -368,6 +373,9 @@ fn llm_help_requested(command: &Command) -> Option<&'static llm_help::Group> {
         Command::Mesh {
             command: MeshCommand::Llm(_),
         } => "mesh",
+        Command::Acl {
+            command: mesh::AclCommand::Llm(_),
+        } => "acl",
         Command::Marketplace {
             command: MarketplaceCommand::Llm(_),
         } => "marketplace",
@@ -564,6 +572,7 @@ fn dispatch_command(adi: Adi, command: Command) -> i32 {
         Command::Indexer { command } => finish_cli(run_indexer(command)),
         // The one group that does not take the `adi` facade: its state is the mesh module's own.
         Command::Mesh { command } => finish_cli(run_mesh(command)),
+        Command::Acl { command } => finish_cli(mesh::run_acl(command)),
         // Like `mesh`: the marketplace's state is its own module under the store.
         Command::Marketplace { command } => finish_cli(run_marketplace(command)),
         // Like `mesh`/`marketplace`: no `adi` facade — every verb calls `adi-app`'s own

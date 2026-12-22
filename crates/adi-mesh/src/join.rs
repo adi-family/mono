@@ -277,6 +277,9 @@ pub struct InviteSpec {
     /// Labels filed on the node's record, applied only on a fresh pairing (see [`role`](Self::role)).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// Initial ACL policy (`preset`, `allow`, `deny`) filed on a fresh pairing alongside [`role`](Self::role).
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
 }
 
 impl InviteSpec {
@@ -648,6 +651,7 @@ pub fn decide(
     if fresh {
         record.role = spec.role.unwrap_or_default();
         record.labels = spec.labels.clone();
+        record.acl = spec.acl.clone();
     }
 
     JoinReply::Accepted(Accepted {
@@ -1784,6 +1788,11 @@ mod tests {
             role: Some(Role::Member),
             grants: vec!["http:app".parse().unwrap(), "http:hub".parse().unwrap()],
             labels,
+            acl: adi_acl::AclPolicy {
+                preset: Some("operator".to_string()),
+                allow: vec!["update:run".to_string()],
+                deny: vec!["secrets:reveal".to_string()],
+            },
         };
         let (mut book, nonce) = book_with_open_invite_spec(1_000, spec);
         let mut registry = FleetRegistry::default();

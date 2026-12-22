@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-8 structs · 33 enums across 26 files.
+8 structs · 34 enums across 26 files.
 
 ## Index
 
@@ -25,7 +25,7 @@
 - [`src/main.rs`](#srcmainrs) — `Cli`, `Command`
 - [`src/marketplace.rs`](#srcmarketplacers) — `MarketplaceCommand`
 - [`src/mcp.rs`](#srcmcprs) — `McpCommand`, `ExposeCommand`
-- [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`
+- [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`, `AclCommand`
 - [`src/projects.rs`](#srcprojectsrs) — `ProjectsCommand`, `WorkspaceCommand`, `HookCommand`, `WorkspaceRow`, `HookRow`
 - [`src/qr.rs`](#srcqrrs) — `Rendered`
 - [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`
@@ -1322,6 +1322,10 @@ enum Command {
         #[command(subcommand)]
         command: MeshCommand,
     },
+    Acl {
+        #[command(subcommand)]
+        command: mesh::AclCommand,
+    },
     Marketplace {
         #[command(subcommand)]
         command: MarketplaceCommand,
@@ -1616,6 +1620,12 @@ pub(crate) enum MeshCommand {
         labels: Vec<String>,
         #[arg(long)]
         role: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+        #[arg(long = "deny")]
+        deny: Vec<String>,
     },
     Join {
         token: String,
@@ -1694,6 +1704,69 @@ pub(crate) enum MeshCommand {
     },
     Lock {
         server: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Llm(crate::llm_help::LlmHelp),
+}
+```
+
+### enum `AclCommand`
+
+```rust
+#[derive(Debug, Subcommand)]
+pub(crate) enum AclCommand {
+    Catalog {
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        petname: String,
+        #[arg(long)]
+        json: bool,
+    },
+    SetRole {
+        petname: String,
+        role: String,
+        #[arg(long)]
+        json: bool,
+    },
+    SetPreset {
+        petname: String,
+        preset: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Allow {
+        petname: String,
+        #[arg(required = true)]
+        rules: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Deny {
+        petname: String,
+        #[arg(required = true)]
+        rules: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Remove {
+        petname: String,
+        #[arg(required = true)]
+        rules: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Clear {
+        petname: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Check {
+        petname: String,
+        permission: String,
+        resource: Option<String>,
         #[arg(long)]
         json: bool,
     },

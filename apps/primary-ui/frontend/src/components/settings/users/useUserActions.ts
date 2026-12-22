@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import type { AclPolicy } from "../../../lib/acl";
 import {
   buildInviteRequest,
   fleetDashboardsKey,
@@ -14,6 +15,7 @@ import {
   type FleetJoinRef,
   type FleetJoined,
   type FleetReach,
+  type FleetRole,
   type FleetState,
   type InviteDraft,
   type NodeServiceRef,
@@ -268,6 +270,20 @@ export function useUserActions(source?: string) {
         instructions.trim()
           ? `Saved standing instructions for ${petname}.`
           : `Cleared standing instructions for ${petname}.`,
+      ),
+    setRole: (petname: string, role: FleetRole) =>
+      writeFleet(
+        `role:${petname}`,
+        "/fleet/role",
+        { petname, role },
+        `Updated role for ${petname} to ${role}.`,
+      ),
+    saveAcl: (petname: string, acl: AclPolicy, role?: FleetRole) =>
+      writeFleet(
+        `acl:${petname}`,
+        "/fleet/acl",
+        { petname, ...(role ? { role } : {}), acl },
+        `Saved ACL policy for ${petname}.`,
       ),
     rename: (petname: string, to: string) =>
       writeFleet(

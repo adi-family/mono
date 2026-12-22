@@ -77,17 +77,22 @@ test("buildInviteRequest omits empty fields and preserves role and grants", () =
       username: " bob ",
       role: "admin",
       grants: "http:app, http:*",
+      acl: { preset: "operator", allow: ["update:run"], deny: ["secrets:reveal"] },
     }),
     {
       role: "admin",
       petname: "bob-phone",
       username: "bob",
       grants: ["http:app", "http:*"],
+      acl: { preset: "operator", allow: ["update:run"], deny: ["secrets:reveal"] },
     },
   );
-  assert.deepEqual(buildInviteRequest({ petname: "", username: "", role: "member", grants: "" }), {
-    role: "member",
-  });
+  assert.deepEqual(
+    buildInviteRequest({ petname: "", username: "", role: "member", grants: "", acl: {} }),
+    {
+      role: "member",
+    },
+  );
 });
 
 test("normalizeRole defaults anything other than member to admin", () => {

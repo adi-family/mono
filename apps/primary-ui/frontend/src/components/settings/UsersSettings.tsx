@@ -20,6 +20,7 @@ import {
 
 import { Badge, Button, Card, Field, Input, SettingsSection, Switch, cn } from "@design-system/ui";
 
+import { aclCatalogKey, loadAclCatalog } from "../../lib/acl";
 import { sourceName } from "../../lib/app-chat-sources";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
@@ -86,6 +87,13 @@ export function UsersSettings() {
   const invitesQuery = useQuery({
     queryKey: userInvitesKey(source),
     queryFn: loadUserInvites(source),
+  });
+
+  const aclCatalogQuery = useQuery({
+    queryKey: aclCatalogKey(source),
+    queryFn: loadAclCatalog(source),
+    staleTime: 5 * 60_000,
+    retry: false,
   });
 
   const nodes = fleetQuery.data?.nodes ?? [];
@@ -298,6 +306,7 @@ export function UsersSettings() {
         {showInviteForm && (
           <InviteCreator
             actions={actions}
+            aclCatalog={aclCatalogQuery.data}
             onMinted={(invite) =>
               setMinted({
                 invite,
@@ -573,6 +582,7 @@ export function UsersSettings() {
                       <UserCard
                         key={node.petname}
                         node={node}
+                        aclCatalog={aclCatalogQuery.data}
                         actions={actions}
                         nowUnix={nowUnix}
                         onRequestUnpair={(target) =>

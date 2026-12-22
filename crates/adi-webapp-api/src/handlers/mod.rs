@@ -19,6 +19,7 @@ macro_rules! require {
     };
 }
 
+mod acl;
 mod agents;
 mod channels;
 mod custom_chats;
@@ -71,6 +72,7 @@ mod voice;
 mod workflows;
 mod workspaces;
 
+pub use acl::*;
 pub use agents::*;
 pub use channels::*;
 pub use custom_chats::*;

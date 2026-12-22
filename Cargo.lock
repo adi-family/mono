@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe438c63458706e03479442743baae6c88256498e6431708f6dfc520a26515d3"
 
 [[package]]
+name = "adi-acl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "adi-agents"
 version = "0.1.0"
 dependencies = [
@@ -45,6 +54,7 @@ dependencies = [
 name = "adi-app"
 version = "0.1.0"
 dependencies = [
+ "adi-acl",
  "adi-agents",
  "adi-channels",
  "adi-config",
@@ -131,6 +141,7 @@ dependencies = [
 name = "adi-cli"
 version = "0.1.0"
 dependencies = [
+ "adi-acl",
  "adi-channels",
  "adi-config",
  "adi-core",
@@ -502,6 +513,7 @@ dependencies = [
 name = "adi-mesh"
 version = "0.1.0"
 dependencies = [
+ "adi-acl",
  "adi-config",
  "adi-db",
  "adi-hive",
@@ -771,6 +783,7 @@ dependencies = [
 name = "adi-webapp-api"
 version = "0.1.0"
 dependencies = [
+ "adi-acl",
  "adi-agents",
  "adi-channels",
  "adi-config",

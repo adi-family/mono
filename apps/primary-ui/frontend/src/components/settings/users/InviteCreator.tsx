@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { LoaderCircle, UserPlus, X } from "lucide-react";
 
-import { Button, Card, Field, Input, Select } from "@design-system/ui";
+import { Button, Card, Field, Input } from "@design-system/ui";
 
+import type { AclCatalog } from "../../../lib/acl";
 import {
   GRANT_PLACEHOLDER,
   emptyInviteDraft,
@@ -10,19 +11,17 @@ import {
   type FleetInvite,
   type InviteDraft,
 } from "../../../lib/users";
+import { AclEditor } from "./AclEditor";
 import type { UserActions } from "./useUserActions";
-
-const roleOptions = [
-  { value: "member", label: "Member (restricted)" },
-  { value: "admin", label: "Admin (full access)" },
-] as const;
 
 export function InviteCreator({
   actions,
+  aclCatalog,
   onMinted,
   onClose,
 }: {
   actions: UserActions;
+  aclCatalog?: AclCatalog;
   onMinted: (invite: FleetInvite) => void;
   onClose: () => void;
 }) {
@@ -63,24 +62,7 @@ export function InviteCreator({
       </div>
 
       <form onSubmit={(event) => void submit(event)} className="mt-4 space-y-4">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field
-            label="Role"
-            hint="Members can chat and use granted endpoints; admins can also manage system, secrets, and users."
-          >
-            {(control) => (
-              <Select
-                {...control}
-                data-slot="users-invite-role"
-                options={roleOptions}
-                value={draft.role}
-                onValueChange={(value) =>
-                  setDraft((prev) => ({ ...prev, role: value === "admin" ? "admin" : "member" }))
-                }
-              />
-            )}
-          </Field>
-
+        <div className="grid gap-4 sm:grid-cols-3">
           <Field
             label="Username (optional)"
             hint="Basic-auth username for this user's credential. Leave blank for the default."
@@ -119,7 +101,7 @@ export function InviteCreator({
           </Field>
 
           <Field
-            label="Grants (optional)"
+            label="HTTP Grants (optional)"
             hint="Comma- or space-separated HTTP grants. Defaults to http:app when left blank."
           >
             {(control) => (
@@ -135,6 +117,19 @@ export function InviteCreator({
               />
             )}
           </Field>
+        </div>
+
+        <div className="border-t pt-4">
+          <AclEditor
+            catalog={aclCatalog}
+            role={draft.role}
+            policy={draft.acl}
+            busy={busy}
+            compact
+            onChange={(nextRole, nextPolicy) =>
+              setDraft((prev) => ({ ...prev, role: nextRole, acl: nextPolicy }))
+            }
+          />
         </div>
 
         <div className="flex flex-wrap justify-end gap-2">

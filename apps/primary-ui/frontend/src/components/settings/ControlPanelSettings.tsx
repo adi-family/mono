@@ -14,6 +14,7 @@ import {
 import { Button, SettingsSection, Switch } from "@design-system/ui";
 
 import { ChatMarkdown } from "../ChatMarkdown";
+import { useAcl } from "../../lib/acl";
 import { appApiBase, appHref } from "../../lib/app-api";
 import { sourceName } from "../../lib/app-chat-sources";
 import { usePwaInstall } from "../../lib/pwa";
@@ -110,6 +111,13 @@ function formatBytes(bytes: number): string {
 
 function ControlPanelSection({ source }: { source?: string }) {
   const machine = source ? sourceName(source) : "this machine";
+  const acl = useAcl(source);
+  const canSystemRead = acl.can("system:read");
+  const canSystemManage = acl.can("system:manage");
+  const canSystemDiagnose = acl.can("system:diagnose");
+  const canUpdateRead = acl.can("update:read");
+  const canUpdateCheck = acl.can("update:check");
+  const canUpdateRun = acl.can("update:run");
   const pwa = usePwaInstall();
   const queryClient = useQueryClient();
 
@@ -128,6 +136,7 @@ function ControlPanelSection({ source }: { source?: string }) {
   const systemQuery = useQuery({
     queryKey: systemKey,
     queryFn: ({ signal }) => settingsRequest<SystemStatus>(source, "/system", undefined, signal),
+    enabled: canSystemRead,
     refetchInterval: restarting ? false : source ? 10_000 : 4_000,
     retry: false,
   });
@@ -135,6 +144,7 @@ function ControlPanelSection({ source }: { source?: string }) {
   const updateQuery = useQuery({
     queryKey: updateKey,
     queryFn: ({ signal }) => settingsRequest<UpdateState>(source, "/update", undefined, signal),
+    enabled: canUpdateRead,
     refetchInterval: (query) => (query.state.data?.installing || installingUpdate ? 2_000 : 30_000),
     retry: false,
   });
@@ -142,6 +152,7 @@ function ControlPanelSection({ source }: { source?: string }) {
   const changelogQuery = useInfiniteQuery({
     queryKey: changelogKey,
     initialPageParam: 0,
+    enabled: canUpdateRead,
     queryFn: ({ pageParam, signal }) =>
       settingsRequest<ChangelogPage>(
         source,
@@ -343,11 +354,13 @@ function ControlPanelSection({ source }: { source?: string }) {
           type="button"
           variant="outline"
           size="sm"
-          disabled={restarting || busyAction !== null}
+          disabled={!canSystemManage || restarting || busyAction !== null}
           disabledReason={
-            restarting
-              ? "Services are already restarting."
-              : "Wait for the current action to finish."
+            !canSystemManage
+              ? "Missing system:manage permission."
+              : restarting
+                ? "Services are already restarting."
+                : "Wait for the current action to finish."
           }
           onClick={() => void handleRestart()}
           data-slot="control-panel-restart"
@@ -514,9 +527,13 @@ function ControlPanelSection({ source }: { source?: string }) {
                 <Button
                   type="button"
                   size="sm"
-                  disabled={restarting || checkingUpdate}
+                  disabled={!canUpdateRun || restarting || checkingUpdate}
                   disabledReason={
-                    restarting ? "Services are restarting." : "Wait for the update check to finish."
+                    !canUpdateRun
+                      ? "Missing update:run permission."
+                      : restarting
+                        ? "Services are restarting."
+                        : "Wait for the update check to finish."
                   }
                   onClick={() => void handleRunUpdate()}
                 >
@@ -527,13 +544,15 @@ function ControlPanelSection({ source }: { source?: string }) {
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={checkingUpdate || isUpdating || restarting}
+                disabled={!canUpdateCheck || checkingUpdate || isUpdating || restarting}
                 disabledReason={
-                  isUpdating
-                    ? "An update is currently installing."
-                    : restarting
-                      ? "Services are restarting."
-                      : "Already checking for updates."
+                  !canUpdateCheck
+                    ? "Missing update:check permission."
+                    : isUpdating
+                      ? "An update is currently installing."
+                      : restarting
+                        ? "Services are restarting."
+                        : "Already checking for updates."
                 }
                 onClick={() => void handleCheckUpdate()}
               >
@@ -670,11 +689,13 @@ function ControlPanelSection({ source }: { source?: string }) {
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={collectingReport || restarting}
+                disabled={!canSystemDiagnose || collectingReport || restarting}
                 disabledReason={
-                  collectingReport
-                    ? "Collecting diagnostic report."
-                    : "Wait for services to finish restarting."
+                  !canSystemDiagnose
+                    ? "Missing system:diagnose permission."
+                    : collectingReport
+                      ? "Collecting diagnostic report."
+                      : "Wait for services to finish restarting."
                 }
                 onClick={() => void handleDiagnose()}
               >

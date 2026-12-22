@@ -237,10 +237,12 @@ pub struct NodeRecord {
     pub grants: Vec<Grant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_instructions: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
     pub auth: Credential,
 }
 ```
@@ -482,6 +484,8 @@ pub struct InviteSpec {
     pub grants: Vec<Grant>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
 }
 ```
 

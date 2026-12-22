@@ -467,6 +467,15 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
         return http::write_json(&mut stream, response.status, &response.body).await;
     }
 
+    // Enforce comprehensive ACL on EVERY /api/* request (including WebSocket upgrades, binary
+    // downloads, remote node proxies, and GraphiQL) before any fast-path branch runs.
+    if req.route_path().starts_with("/api")
+        && let Some(refusal) = acl_refusal(&app.projects, &req)
+    {
+        record_api_access(&req, i32::from(refusal.status), started, refusal.body.len());
+        return http::write_json(&mut stream, refusal.status, &refusal.body).await;
+    }
+
     if req.method == "GET" && req.route_path() == "/api/ws" && req.is_websocket_upgrade() {
         record_api_access(&req, 101, started, 0);
         return live::serve(stream, &req, app).await;
@@ -643,12 +652,10 @@ fn record_api_access(req: &http::Request, status: i32, started: Instant, bytes_o
 
 /// Common routing for HTTP requests and live subscriptions.
 ///
-/// The member-role gate (ADI-MONO-171 G3) runs first, ahead of both routers below: a blocked
-/// route is blocked whether it would otherwise have been answered on the async path (most of
-/// `/api/fleet/*`, `/api/mesh*`) or the blocking one (`/api/system/*`, `/api/secrets/*`, …), and
-/// computing it once here is what lets neither router repeat the check.
+/// The comprehensive ACL gate runs first, ahead of both routers below: a blocked route is blocked
+/// whether it would otherwise have been answered on the async path or the blocking one.
 async fn answer(app: &Arc<App>, req: http::Request) -> Arc<Response> {
-    if let Some(refusal) = member_refusal(&app.projects, &req) {
+    if let Some(refusal) = acl_refusal(&app.projects, &req) {
         return Arc::new(refusal);
     }
     match async_route(app, &req).await {
@@ -909,11 +916,7 @@ fn fleet_sender(req: &http::Request) -> Option<handlers::FleetSender<'_>> {
     })
 }
 
-/// This peer's role (`adi_mesh::fleet::Role`, ADI-MONO-171 G3): [`adi_mesh::fleet::Role::Admin`]
-/// for a local caller (`sender: None`), which is every request this panel answered before roles
-/// existed; [`adi_mesh::fleet::Role::Member`] — the safe default, not an open one — when the
-/// registry cannot be read or no longer carries this petname, since both are reasons to trust a
-/// peer with *less*, never more; otherwise whatever role the registry has on file for it.
+#[cfg(test)]
 fn peer_role(
     projects: &Projects,
     sender: Option<handlers::FleetSender<'_>>,
@@ -974,76 +977,17 @@ fn sender_device_key(
     Some(registry.get(sender.petname)?.key.clone())
 }
 
-/// Refuse a member peer's request to a route ADI-MONO-171 G3 reserves for an admin — computed
-/// once, ahead of both the async and blocking routers (`answer`), so neither has to repeat it.
-/// `None` for a local caller, an admin peer, or a route the role does not restrict; everyone can
-/// still read and run everything, because that part of the panel is collaborative by design.
-fn member_refusal(projects: &Projects, req: &http::Request) -> Option<Response> {
-    let sender = fleet_sender(req)?;
-    if peer_role(projects, Some(sender)) != adi_mesh::fleet::Role::Member {
-        return None;
-    }
-    member_blocked(
+/// Enforce the comprehensive ACL policy for any mesh peer request.
+/// `None` for local loopback callers or when the caller's effective ACL satisfies the route's
+/// requirement; `Some(403)` when denied.
+fn acl_refusal(projects: &Projects, req: &http::Request) -> Option<Response> {
+    handlers::check_http_acl(
+        projects.config(),
+        fleet_sender(req),
         req.method.as_str(),
         req.route_path(),
         &req.body,
-        sender.petname,
     )
-}
-
-/// The routes a member may never reach — `/api/system/*`, `/api/update/*`, `/api/licence*`,
-/// `/api/mesh*`; every `/api/fleet/*` write except adding an `http:<label>` grant to its own
-/// record; every secrets action that can read, write or refresh a secret (there is only one
-/// scope today, global, but the gate is written to cover every scope there ever is), plus the
-/// server's own `[user_secrets]` policy (ADI-MONO-178) — the
-/// `/api/secrets/mine/*` routes are a member's own scope and are deliberately not named here
-/// (§7: they are separate paths, not a carved-out exception); the run-limit setting; and creating
-/// a hive service. Everything else (including every `GET`) is unrestricted.
-fn member_blocked(method: &str, path: &str, body: &[u8], petname: &str) -> Option<Response> {
-    let blocked = path.starts_with("/api/system")
-        // Shared diagnostics can include other users' session context and process errors.
-        || path.starts_with("/api/diagnostics")
-        || path.starts_with("/api/update")
-        || path.starts_with("/api/licence")
-        || path.starts_with("/api/mesh")
-        || (method == "POST"
-            && path.starts_with("/api/fleet/")
-            && !is_own_http_grant(path, body, petname))
-        || (method == "POST"
-            && matches!(
-                path,
-                "/api/secrets/reveal"
-                    | "/api/secrets/set"
-                    | "/api/secrets/set-oauth"
-                    | "/api/secrets/remove"
-                    | "/api/secrets/refresh"
-                    | "/api/secrets/policy"
-                    | "/api/mcp/oauth/start"
-                    | "/api/mcp/oauth/disconnect"
-                    | "/api/mcp/app/call"
-                    | "/api/mcp/app/resource/raw"
-                    | "/api/tools/ui/write"
-                    | "/api/custom-chats/create"
-                    | "/api/custom-chats/update"
-                    | "/api/custom-chats/delete"
-                    | "/api/software/install"
-                    | "/api/software/auth/start"
-                    | "/api/software/auth/submit"
-                    | "/api/software/auth/cancel"
-            ))
-        || (method == "POST" && path == "/api/agents/limit")
-        || (method == "POST" && path == "/api/hive/create");
-    blocked.then(|| handlers::error(403, "a member peer may not reach this"))
-}
-
-/// The one `/api/fleet/*` write a member keeps: granting itself an `http:<label>` scratch
-/// dashboard grant, which the panel already allows ("listing may also grant" — the fleet page's
-/// own rule, not a new exception).
-fn is_own_http_grant(path: &str, body: &[u8], petname: &str) -> bool {
-    path == "/api/fleet/grants/add"
-        && serde_json::from_slice::<adi_webapp_api::types::FleetGrantRef>(body).is_ok_and(|req| {
-            req.petname.trim() == petname && req.grant.trim_start().starts_with("http:")
-        })
 }
 
 /// Runs on the blocking pool because handlers perform file I/O and spawn subprocesses.
@@ -1073,6 +1017,8 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
     let path = req.route_path();
     match (req.method.as_str(), path) {
         ("GET", "/api/health") => handlers::health(SERVICE, VERSION, start),
+        ("GET", "/api/acl/catalog") => handlers::acl_catalog(),
+        ("GET", "/api/acl/me") => handlers::acl_me(projects.config(), fleet_sender(req)),
         ("GET", "/api/update") => handlers::update_state(),
         ("GET", "/api/update/changelog") => handlers::update_changelog(
             req.query_param("offset").and_then(|n| n.parse().ok()),
@@ -1206,6 +1152,28 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         }
         ("POST", "/api/fleet/instructions") => {
             handlers::fleet_instructions(projects.config(), &req.body)
+        }
+        ("POST", "/api/fleet/role") => {
+            let response = handlers::fleet_set_role(projects.config(), &req.body);
+            if response.status == 200
+                && let Ok(parsed) =
+                    serde_json::from_slice::<adi_webapp_api::types::FleetRoleUpdate>(&req.body)
+            {
+                app.live
+                    .revalidate_peer(projects.config(), parsed.petname.trim());
+            }
+            response
+        }
+        ("POST", "/api/fleet/acl") => {
+            let response = handlers::fleet_set_acl(projects.config(), &req.body);
+            if response.status == 200
+                && let Ok(parsed) =
+                    serde_json::from_slice::<adi_webapp_api::types::FleetAclUpdate>(&req.body)
+            {
+                app.live
+                    .revalidate_peer(projects.config(), parsed.petname.trim());
+            }
+            response
         }
         ("POST", "/api/fleet/nickname/accept") => {
             handlers::fleet_accept_nickname(projects.config(), &req.body)
@@ -1402,7 +1370,8 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ),
         ("GET", "/api/leases") => leases::list(
             leases,
-            peer_role(projects, fleet_sender(req)).is_admin(),
+            handlers::resolve_caller_acl(projects.config(), fleet_sender(req))
+                .can(adi_acl::perm::SECRETS_MANAGE, None),
             user_scope(projects, fleet_sender(req)).as_deref(),
         ),
         ("GET", "/api/voice") => handlers::voice(secrets),
@@ -2444,17 +2413,45 @@ mod tests {
         );
     }
 
-    /// The exact route list ADI-MONO-171 G3 names: system/update/licence/mesh outright, every
-    /// fleet write except granting itself an `http:<label>`, every secrets action — including
-    /// `set-oauth` and `refresh`, both missing from this gate until ADI-MONO-174 — the run-limit
-    /// setting, and creating a hive service. Everything else — including every `GET` — is
-    /// unrestricted.
+    fn pair_with_acl(
+        projects: &Projects,
+        petname: &str,
+        role: adi_mesh::fleet::Role,
+        acl: adi_acl::AclPolicy,
+    ) {
+        let mut registry =
+            adi_mesh::fleet::FleetRegistry::load_from(projects.config()).expect("load");
+        registry.nodes.insert(
+            petname.to_string(),
+            adi_mesh::fleet::NodeRecord {
+                key: std::iter::repeat_n('a', 52).collect(),
+                nickname: petname.to_string(),
+                role,
+                acl,
+                ..adi_mesh::fleet::NodeRecord::default()
+            },
+        );
+        registry.save_to(projects.config()).expect("save");
+    }
+
+    fn member_check(method: &str, path: &str, body: &[u8], petname: &str) -> Option<Response> {
+        let member = adi_acl::EffectiveAcl::for_peer(
+            adi_acl::BaseRole::Member,
+            &adi_acl::AclPolicy::default(),
+        );
+        adi_acl::http_route_requirement(method, path, body, Some(petname))
+            .check(&member)
+            .err()
+            .map(|msg| handlers::error(403, &msg))
+    }
+
     #[test]
-    fn member_blocked_matches_the_documented_route_list() {
+    fn member_acl_blocks_admin_and_dangerous_routes_and_allows_collaborative_routes() {
         let petname = "p42-device";
         for (method, path) in [
             ("GET", "/api/system"),
             ("POST", "/api/system/restart"),
+            ("GET", "/api/system/diagnose/download/report.tar.gz"),
             ("GET", "/api/update"),
             ("POST", "/api/update/run"),
             ("GET", "/api/licence"),
@@ -2468,24 +2465,42 @@ mod tests {
             ("POST", "/api/secrets/set-oauth"),
             ("POST", "/api/secrets/remove"),
             ("POST", "/api/secrets/refresh"),
+            ("POST", "/api/secrets/policy"),
             ("POST", "/api/agents/limit"),
             ("POST", "/api/hive/create"),
             ("POST", "/api/fleet/unpair"),
             ("POST", "/api/fleet/invite"),
             ("POST", "/api/fleet/rename"),
+            ("POST", "/api/fleet/role"),
+            ("POST", "/api/fleet/acl"),
+            ("GET", "/api/node/studio/api/system"),
+            ("POST", "/api/fs/write"),
+            ("POST", "/api/db/exec"),
+            ("POST", "/api/projects/workspaces/terminal/send"),
+            ("POST", "/api/marketplace/install"),
+            ("POST", "/api/tools/run"),
         ] {
             assert!(
-                member_blocked(method, path, b"", petname).is_some(),
-                "{method} {path} should be blocked for a member"
+                member_check(method, path, b"", petname).is_some(),
+                "{method} {path} should be blocked for a default member"
             );
         }
 
         for (method, path, body) in [
-            ("GET", "/api/fleet", b"".as_slice()),
+            ("GET", "/api/health", b"".as_slice()),
+            ("GET", "/api/acl/catalog", b""),
+            ("GET", "/api/acl/me", b""),
+            ("GET", "/api/fleet", b""),
             ("GET", "/api/agents", b""),
             ("POST", "/api/agents/run", b"{}"),
             ("POST", "/api/agents/run/stop", b"{}"),
             ("POST", "/api/agents/save", b"{}"),
+            ("POST", "/api/hive/start", b"{}"),
+            ("POST", "/api/marketplace/start", b"{}"),
+            ("GET", "/api/secrets/mine", b""),
+            ("POST", "/api/secrets/mine/set", b"{}"),
+            ("POST", "/api/secrets/mine/remove", b"{}"),
+            ("POST", "/api/secrets/mine/settings", b"{}"),
             (
                 "POST",
                 "/api/fleet/grants/add",
@@ -2493,69 +2508,27 @@ mod tests {
             ),
         ] {
             assert!(
-                member_blocked(method, path, body, petname).is_none(),
-                "{method} {path} should be open to a member"
+                member_check(method, path, body, petname).is_none(),
+                "{method} {path} should be open to a default member"
             );
         }
     }
 
-    /// ADI-MONO-174: `/api/secrets/set-oauth` and `/api/secrets/refresh` let a member overwrite
-    /// or refresh a global OAuth secret (e.g. `CLAUDE_CODE_OAUTH_TOKEN`) because they were absent
-    /// from `member_blocked`, unlike the sibling `set`/`remove`/`reveal` routes.
-    #[test]
-    fn member_blocked_covers_set_oauth_and_refresh_like_the_other_secrets_routes() {
-        let petname = "p42-device";
-        assert!(
-            member_blocked("POST", "/api/secrets/set-oauth", b"{}", petname).is_some(),
-            "a member must not overwrite a global OAuth secret"
-        );
-        assert!(
-            member_blocked("POST", "/api/secrets/refresh", b"{}", petname).is_some(),
-            "a member must not refresh a global secret"
-        );
-    }
-
-    /// ADI-MONO-178 §4.1: the server's own `[user_secrets]` policy is admin-only, exactly like
-    /// the global-scope secrets actions — but the `/mine` routes need no exception carved into
-    /// this list at all, because they are separate paths this list never names (§7).
-    #[test]
-    fn member_blocked_covers_the_policy_route_but_never_the_mine_routes() {
-        let petname = "p42-device";
-        assert!(
-            member_blocked("POST", "/api/secrets/policy", b"{}", petname).is_some(),
-            "a member must not change the server's own user-secrets policy"
-        );
-        for path in [
-            "/api/secrets/mine",
-            "/api/secrets/mine/set",
-            "/api/secrets/mine/remove",
-            "/api/secrets/mine/settings",
-        ] {
-            assert!(
-                member_blocked("POST", path, b"{}", petname).is_none(),
-                "{path} is a member's own scope, never blocked"
-            );
-        }
-    }
-
-    /// The one `/api/fleet/*` write a member keeps: granting itself an `http:<label>` on its own
-    /// record. The same path refuses a grant for anybody else's record, a non-`http:` grant, or
-    /// the one other fleet write (`grants/remove`) the task names as still restricted.
     #[test]
     fn a_member_may_only_grant_itself_an_http_label_on_its_own_record() {
         let petname = "p42-device";
         assert!(
-            member_blocked(
+            member_check(
                 "POST",
                 "/api/fleet/grants/add",
                 br#"{"petname":"p42-device","grant":"http:nosh"}"#,
                 petname
             )
             .is_none(),
-            "granting itself an http label is the one exception"
+            "granting itself an http label is allowed"
         );
         assert!(
-            member_blocked(
+            member_check(
                 "POST",
                 "/api/fleet/grants/add",
                 br#"{"petname":"someone-else","grant":"http:nosh"}"#,
@@ -2565,7 +2538,7 @@ mod tests {
             "granting another record anything is still blocked"
         );
         assert!(
-            member_blocked(
+            member_check(
                 "POST",
                 "/api/fleet/grants/add",
                 br#"{"petname":"p42-device","grant":"tcp:127.0.0.1:22"}"#,
@@ -2575,44 +2548,91 @@ mod tests {
             "a non-http grant is still blocked"
         );
         assert!(
-            member_blocked(
+            member_check(
                 "POST",
                 "/api/fleet/grants/remove",
                 br#"{"petname":"p42-device","grant":"http:nosh"}"#,
                 petname
             )
             .is_some(),
-            "removing a grant is not the exception, only adding one is"
+            "removing a grant is still blocked"
         );
     }
 
     #[test]
-    fn member_refusal_refuses_a_member_peer_and_lets_everyone_else_through() {
-        let projects = scratch("member-refusal");
+    fn acl_refusal_enforces_roles_custom_allows_and_admin_denies() {
+        let projects = scratch("acl-refusal");
         pair_with_role(&projects, "p42-device", adi_mesh::fleet::Role::Member);
         pair_with_role(&projects, "laptop-b", adi_mesh::fleet::Role::Admin);
+        pair_with_acl(
+            &projects,
+            "updater",
+            adi_mesh::fleet::Role::Member,
+            adi_acl::AclPolicy {
+                preset: None,
+                allow: vec![
+                    "update:*".to_string(),
+                    "marketplace:install@crm".to_string(),
+                ],
+                deny: vec!["apps:launch@blocked-app".to_string()],
+            },
+        );
+        pair_with_acl(
+            &projects,
+            "no-secrets-admin",
+            adi_mesh::fleet::Role::Admin,
+            adi_acl::AclPolicy {
+                preset: None,
+                allow: Vec::new(),
+                deny: vec!["secrets:reveal".to_string()],
+            },
+        );
 
         let blocked = with_petname(request("GET", "/api/system", ""), "p42-device");
-        let refusal = member_refusal(&projects, &blocked).expect("a member is refused");
+        let refusal = acl_refusal(&projects, &blocked).expect("a member is refused");
         assert_eq!(refusal.status, 403);
 
         let admin_same_route = with_petname(request("GET", "/api/system", ""), "laptop-b");
         assert!(
-            member_refusal(&projects, &admin_same_route).is_none(),
+            acl_refusal(&projects, &admin_same_route).is_none(),
             "an admin peer is unrestricted"
         );
 
         let local = request("GET", "/api/system", "");
         assert!(
-            member_refusal(&projects, &local).is_none(),
+            acl_refusal(&projects, &local).is_none(),
             "a local caller is unrestricted"
         );
 
-        let open_route = with_petname(request("GET", "/api/fleet", ""), "p42-device");
-        assert!(
-            member_refusal(&projects, &open_route).is_none(),
-            "a route the role does not restrict is unaffected"
+        // Member explicitly granted update:* can run updates and install scoped marketplace app.
+        let updater_run = with_petname(request("POST", "/api/update/run", ""), "updater");
+        assert!(acl_refusal(&projects, &updater_run).is_none());
+        let updater_crm = with_petname(
+            request("POST", "/api/marketplace/install", r#"{"id":"crm"}"#),
+            "updater",
         );
+        assert!(acl_refusal(&projects, &updater_crm).is_none());
+        let updater_other = with_petname(
+            request("POST", "/api/marketplace/install", r#"{"id":"other"}"#),
+            "updater",
+        );
+        assert!(acl_refusal(&projects, &updater_other).is_some());
+
+        // Scoped deny overrides member default apps:launch.
+        let updater_blocked_app = with_petname(
+            request("POST", "/api/marketplace/start", r#"{"id":"blocked-app"}"#),
+            "updater",
+        );
+        assert!(acl_refusal(&projects, &updater_blocked_app).is_some());
+
+        // Explicit deny overrides Admin role.
+        let admin_reveal = with_petname(
+            request("POST", "/api/secrets/reveal", r#"{"name":"FOO"}"#),
+            "no-secrets-admin",
+        );
+        assert!(acl_refusal(&projects, &admin_reveal).is_some());
+        let admin_update = with_petname(request("POST", "/api/update/run", ""), "no-secrets-admin");
+        assert!(acl_refusal(&projects, &admin_update).is_none());
     }
 
     #[test]

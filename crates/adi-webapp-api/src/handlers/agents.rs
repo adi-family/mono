@@ -2389,7 +2389,7 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
     let rename_from = clean(req.rename_from).filter(|from| *from != name);
     let existing_name = rename_from.clone().unwrap_or_else(|| name.clone());
     let existing = store.get(&existing_name).ok().flatten().map(|a| a.manifest);
-    if let Some(refusal) = member_agent_refusal(store, existing.as_ref(), sender) {
+    if let Some(refusal) = member_agent_refusal(store, &existing_name, existing.as_ref(), sender) {
         return refusal;
     }
     // Move the manifest first, so the save below is an ordinary edit of an existing file — that is
@@ -2611,7 +2611,7 @@ pub fn delete_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>
     let req = require!(body, AgentRef);
     let name = req.name.trim();
     let existing = store.get(name).ok().flatten().map(|a| a.manifest);
-    if let Some(refusal) = member_agent_refusal(store, existing.as_ref(), sender) {
+    if let Some(refusal) = member_agent_refusal(store, name, existing.as_ref(), sender) {
         return refusal;
     }
     match store.delete(name) {
@@ -2710,33 +2710,23 @@ fn restricted_run_mutation<R>(
     ok_json(&runs_response(store, &agent))
 }
 
-/// This peer's role (`adi_mesh::fleet::Role`) — [`adi_mesh::fleet::Role::Admin`] for a local
-/// caller (`sender: None`, every request before ADI-MONO-171 G3 existed), and
-/// [`adi_mesh::fleet::Role::Member`] — the safe default, not an open one — when the registry
-/// cannot be read or no longer carries this petname.
-fn peer_role(store: &Agents, sender: Option<FleetSender<'_>>) -> adi_mesh::fleet::Role {
-    let Some(sender) = sender else {
-        return adi_mesh::fleet::Role::Admin;
-    };
-    adi_mesh::fleet::FleetRegistry::load_from(store.config())
-        .ok()
-        .and_then(|registry| registry.get(sender.petname).map(|record| record.role))
-        .unwrap_or(adi_mesh::fleet::Role::Member)
-}
-
-/// 403 when `sender` is a member peer acting on a run somebody else launched — "members may
-/// stop/delete/hide only sessions with `launched_by == human:<self>`" (ADI-MONO-171 G3). `None`
-/// (proceed) for a local caller, an admin peer, or a run that is not found at all, so the
-/// idempotent no-op every one of these already is for an unknown run id stays exactly that
-/// instead of turning into a 403 a member could not act on anyway.
+/// 403 when `sender` may only manage its own runs (`agents:sessions:manage_own`) and acts on a
+/// run somebody else launched, or holds neither `manage_own` nor `manage_any`.
 fn member_run_refusal(
     store: &Agents,
     agent: &StoredAgent,
     run_id: &str,
     sender: Option<FleetSender<'_>>,
 ) -> Option<Response> {
-    if peer_role(store, sender) != adi_mesh::fleet::Role::Member {
+    let acl = super::acl::resolve_caller_acl(store.config(), sender);
+    if acl.can(adi_acl::perm::AGENTS_SESSIONS_MANAGE_ANY, Some(&agent.name)) {
         return None;
+    }
+    if !acl.can(adi_acl::perm::AGENTS_SESSIONS_MANAGE_OWN, Some(&agent.name)) {
+        return Some(error(
+            403,
+            "access denied: missing permission to manage agent sessions",
+        ));
     }
     let refusal = || Some(error(403, "members may only act on sessions they launched"));
     let Some(self_user) = asking_user(sender) else {
@@ -2750,17 +2740,24 @@ fn member_run_refusal(
     }
 }
 
-/// 403 when `sender` is a member peer editing or deleting an agent it did not create — "members
-/// may edit only agents they created (`created_by`)" (ADI-MONO-171 G3). `existing` is `None` for
-/// a brand-new agent, which is always allowed: the restriction is about *somebody else's*
-/// definition, and a save that creates one has nobody else's to clash with.
+/// 403 when `sender` may only edit agents it created (`agents:manage_own`) and edits or deletes
+/// somebody else's agent, or holds neither `manage_own` nor `manage_any`.
 fn member_agent_refusal(
     store: &Agents,
+    agent_name: &str,
     existing: Option<&StoredAgentManifest>,
     sender: Option<FleetSender<'_>>,
 ) -> Option<Response> {
-    if peer_role(store, sender) != adi_mesh::fleet::Role::Member {
+    let acl = super::acl::resolve_caller_acl(store.config(), sender);
+    let resource = (!agent_name.is_empty()).then_some(agent_name);
+    if acl.can(adi_acl::perm::AGENTS_MANAGE_ANY, resource) {
         return None;
+    }
+    if !acl.can(adi_acl::perm::AGENTS_MANAGE_OWN, resource) {
+        return Some(error(
+            403,
+            "access denied: missing permission to create or edit agents",
+        ));
     }
     let existing = existing?;
     let refusal = || Some(error(403, "members may only edit agents they created"));
@@ -4132,7 +4129,7 @@ pub fn set_agent_avatar(store: &Agents, body: &[u8], sender: Option<FleetSender<
         Ok(None) => return error(404, &format!("no such agent: {name}")),
         Err(e) => return Response::from(&e),
     };
-    if let Some(refusal) = member_agent_refusal(store, Some(&existing), sender) {
+    if let Some(refusal) = member_agent_refusal(store, name, Some(&existing), sender) {
         return refusal;
     }
     let mut updated = existing;

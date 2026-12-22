@@ -26,6 +26,7 @@ import {
   cn,
 } from "@design-system/ui";
 
+import { useAcl } from "../../lib/acl";
 import { sourceName } from "../../lib/app-chat-sources";
 import {
   FRONT_DOOR_READ_ONLY_REASON,
@@ -406,6 +407,9 @@ function CreateServiceCard({
 function HiveSection({ source }: { source?: string }) {
   const remoteMachine = source ? sourceName(source) : undefined;
   const machine = remoteMachine ?? "this machine";
+  const acl = useAcl(source);
+  const canHiveControl = acl.canAnyOf(["hive:control", "apps:launch"]);
+  const canHiveManage = acl.can("hive:manage");
   const cache = useQueryClient();
 
   const [search, setSearch] = useState("");
@@ -520,7 +524,13 @@ function HiveSection({ source }: { source?: string }) {
             />
             Reload config
           </Button>
-          <Button type="button" size="sm" onClick={() => setShowCreate((open) => !open)}>
+          <Button
+            type="button"
+            size="sm"
+            disabled={!canHiveManage}
+            disabledReason="Missing hive:manage permission."
+            onClick={() => setShowCreate((open) => !open)}
+          >
             <Plus className="size-3.5" aria-hidden="true" />
             Add service
           </Button>
@@ -832,8 +842,12 @@ function HiveSection({ source }: { source?: string }) {
                                     type="button"
                                     variant="outline"
                                     size="sm"
-                                    disabled={busyRow !== null}
-                                    disabledReason="Wait for the current action to finish."
+                                    disabled={!canHiveControl || busyRow !== null}
+                                    disabledReason={
+                                      !canHiveControl
+                                        ? "Missing hive:control or apps:launch permission."
+                                        : "Wait for the current action to finish."
+                                    }
                                     title="Stop this service"
                                     onClick={() => void handleToggleService(service, false)}
                                   >
@@ -852,8 +866,12 @@ function HiveSection({ source }: { source?: string }) {
                                     type="button"
                                     variant="outline"
                                     size="sm"
-                                    disabled={busyRow !== null}
-                                    disabledReason="Wait for the current action to finish."
+                                    disabled={!canHiveControl || busyRow !== null}
+                                    disabledReason={
+                                      !canHiveControl
+                                        ? "Missing hive:control or apps:launch permission."
+                                        : "Wait for the current action to finish."
+                                    }
                                     title={
                                       service.state === "idle-stopped"
                                         ? "Start it now rather than waiting for a visit to its host"

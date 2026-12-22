@@ -105,6 +105,15 @@ pub(crate) enum MeshCommand {
         /// Only takes effect on a fresh pairing — never on a re-pair.
         #[arg(long)]
         role: Option<String>,
+        /// Optional ACL preset (`admin`, `operator`, `developer`, `member`, `viewer`, `minimal`).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Explicit ACL allow rule (repeatable).
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+        /// Explicit ACL deny rule (repeatable).
+        #[arg(long = "deny")]
+        deny: Vec<String>,
     },
     /// Join a fleet with an invite token (run this on the node). Dials out; opens nothing.
     Join {
@@ -244,6 +253,75 @@ pub(crate) enum MeshCommand {
     Llm(crate::llm_help::LlmHelp),
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum AclCommand {
+    /// Print the canonical catalog of ACL domains, permissions, and built-in presets.
+    Catalog {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a paired peer's role, preset, explicit allow/deny rules, and effective permissions.
+    Show {
+        petname: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a paired peer's base role (`admin` or `member`).
+    SetRole {
+        petname: String,
+        role: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or clear a paired peer's ACL preset (`admin`, `operator`, `developer`, `member`, `viewer`, `minimal`, or `default`).
+    SetPreset {
+        petname: String,
+        preset: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add one or more explicit allow rules to a paired peer (e.g. `update:run`, `apps:launch@nosh`).
+    Allow {
+        petname: String,
+        #[arg(required = true)]
+        rules: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add one or more explicit deny rules to a paired peer (deny overrides allow and admin).
+    Deny {
+        petname: String,
+        #[arg(required = true)]
+        rules: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one or more rules from a paired peer's allow and deny lists.
+    Remove {
+        petname: String,
+        #[arg(required = true)]
+        rules: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear a paired peer's custom preset and allow/deny overrides back to its role defaults.
+    Clear {
+        petname: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate whether a paired peer is allowed a permission (optionally for a specific resource).
+    Check {
+        petname: String,
+        permission: String,
+        resource: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Help written for a language model rather than for a person. Bare `llm` prints it too.
+    Llm(crate::llm_help::LlmHelp),
+}
+
 /// Dispatch a `mesh` subcommand over the mesh store.
 ///
 /// The only command group that does not go through the `adi-core` facade: its state is the mesh
@@ -265,7 +343,12 @@ pub(crate) fn run_mesh(command: MeshCommand) -> Result<(), String> {
             grants,
             labels,
             role,
-        } => invite(ttl, qr, no_qr, json, petname, user, grants, labels, role),
+            preset,
+            allow,
+            deny,
+        } => invite(
+            ttl, qr, no_qr, json, petname, user, grants, labels, role, preset, allow, deny,
+        ),
         MeshCommand::Join {
             token,
             json,
@@ -312,6 +395,7 @@ pub(crate) fn run_mesh(command: MeshCommand) -> Result<(), String> {
 ///
 /// The token is always printed as text as well. A code the camera cannot read is a dead end unless
 /// there is something to copy, and some terminals render half-blocks with seams.
+#[allow(clippy::too_many_arguments)]
 fn invite(
     ttl_minutes: u64,
     qr: bool,
@@ -322,10 +406,13 @@ fn invite(
     grants: Vec<String>,
     labels: Vec<String>,
     role: Option<String>,
+    preset: Option<String>,
+    allow: Vec<String>,
+    deny: Vec<String>,
 ) -> Result<(), String> {
     use std::io::IsTerminal as _;
 
-    let spec = invite_spec(petname, user, grants, labels, role)?;
+    let spec = invite_spec(petname, user, grants, labels, role, preset, allow, deny)?;
     let token = join::mint_invite_with(Duration::from_secs(ttl_minutes.saturating_mul(60)), spec)
         .map_err(|e| e.to_string())?;
     // Read the expiry back out of the token we just minted rather than recomputing it, so what is
@@ -382,12 +469,16 @@ fn invite(
 /// # Errors
 /// If a `--grant` does not parse as a [`Grant`], a `--label` is not `key=value`, or `--role` is
 /// neither `admin` nor `member`.
+#[allow(clippy::too_many_arguments)]
 fn invite_spec(
     petname: Option<String>,
     user: Option<String>,
     grants: Vec<String>,
     labels: Vec<String>,
     role: Option<String>,
+    preset: Option<String>,
+    allow: Vec<String>,
+    deny: Vec<String>,
 ) -> Result<join::InviteSpec, String> {
     let grants = grants
         .iter()
@@ -406,13 +497,234 @@ fn invite_spec(
                 .map_err(|e| e.to_string())
         })
         .transpose()?;
+    let acl = adi_acl::AclPolicy {
+        preset,
+        allow,
+        deny,
+    }
+    .validated()
+    .map_err(|e| e.to_string())?;
     Ok(join::InviteSpec {
         petname,
         username: user,
         role,
         grants,
         labels: label_map,
+        acl,
     })
+}
+
+pub(crate) fn run_acl(command: AclCommand) -> Result<(), String> {
+    match command {
+        AclCommand::Llm(_) => unreachable!("`llm` is answered in main"),
+        AclCommand::Catalog { json } => acl_catalog(json),
+        AclCommand::Show { petname, json } => acl_show(&petname, json),
+        AclCommand::SetRole {
+            petname,
+            role,
+            json,
+        } => acl_set_role(&petname, &role, json),
+        AclCommand::SetPreset {
+            petname,
+            preset,
+            json,
+        } => acl_set_preset(&petname, &preset, json),
+        AclCommand::Allow {
+            petname,
+            rules,
+            json,
+        } => acl_mutate_rules(&petname, &rules, true, false, json),
+        AclCommand::Deny {
+            petname,
+            rules,
+            json,
+        } => acl_mutate_rules(&petname, &rules, false, false, json),
+        AclCommand::Remove {
+            petname,
+            rules,
+            json,
+        } => acl_mutate_rules(&petname, &rules, false, true, json),
+        AclCommand::Clear { petname, json } => acl_clear(&petname, json),
+        AclCommand::Check {
+            petname,
+            permission,
+            resource,
+            json,
+        } => acl_check(&petname, &permission, resource.as_deref(), json),
+    }
+}
+
+fn acl_catalog(json: bool) -> Result<(), String> {
+    let cat = adi_acl::catalog();
+    if json {
+        print_json(&cat);
+        return Ok(());
+    }
+    println!("Presets:");
+    for preset in &cat.presets {
+        println!("  {:<12} {}", preset.id, preset.description);
+    }
+    println!();
+    for domain in &cat.domains {
+        println!("{} ({}) — {}", domain.label, domain.id, domain.description);
+        for p in cat.permissions.iter().filter(|p| p.domain == domain.id) {
+            let scope = p
+                .resource_hint
+                .as_deref()
+                .map_or(String::new(), |h| format!(" [@<{h}>]"));
+            println!("  {:<30} [{:?}]{} {}", p.id, p.risk, scope, p.description);
+        }
+        println!();
+    }
+    Ok(())
+}
+
+fn acl_show(petname: &str, json: bool) -> Result<(), String> {
+    let registry = FleetRegistry::load().map_err(|e| e.to_string())?;
+    let record = registry
+        .get(petname)
+        .ok_or_else(|| format!("no paired node named {petname:?}"))?;
+    let eff = record.effective_acl();
+    if json {
+        print_json(&serde_json::json!({
+            "petname": petname,
+            "role": record.role.to_string(),
+            "preset": eff.preset(),
+            "is_full_admin": eff.is_full_admin(),
+            "acl": record.acl,
+            "grants": record.grants.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "permissions": eff.effective_map(),
+        }));
+        return Ok(());
+    }
+    println!("Peer:   {petname}");
+    println!("Role:   {}", record.role);
+    println!("Preset: {}", eff.preset());
+    if !record.acl.allow.is_empty() {
+        println!("Allow:  {}", record.acl.allow.join(", "));
+    }
+    if !record.acl.deny.is_empty() {
+        println!("Deny:   {}", record.acl.deny.join(", "));
+    }
+    if !record.grants.is_empty() {
+        println!(
+            "HTTP:   {}",
+            record
+                .grants
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let allowed: Vec<String> = eff
+        .effective_map()
+        .into_iter()
+        .filter_map(|(k, v)| v.then_some(k))
+        .collect();
+    println!(
+        "Effective ({} permissions): {}",
+        allowed.len(),
+        allowed.join(", ")
+    );
+    Ok(())
+}
+
+fn acl_set_role(petname: &str, role: &str, json: bool) -> Result<(), String> {
+    let parsed: adi_mesh::fleet::Role = role.parse().map_err(|e| format!("{e}"))?;
+    let mut registry = FleetRegistry::load().map_err(|e| e.to_string())?;
+    let record = registry
+        .get_mut(petname)
+        .ok_or_else(|| format!("no paired node named {petname:?}"))?;
+    record.role = parsed;
+    registry.save().map_err(|e| e.to_string())?;
+    acl_show(petname, json)
+}
+
+fn acl_set_preset(petname: &str, preset: &str, json: bool) -> Result<(), String> {
+    let preset_opt = match preset.trim() {
+        "" | "default" | "none" => None,
+        other => {
+            if adi_acl::find_preset(other).is_none() {
+                return Err(format!(
+                    "unknown ACL preset {other:?} (expected: admin, operator, developer, member, viewer, minimal, or default)"
+                ));
+            }
+            Some(other.to_string())
+        }
+    };
+    let mut registry = FleetRegistry::load().map_err(|e| e.to_string())?;
+    let record = registry
+        .get_mut(petname)
+        .ok_or_else(|| format!("no paired node named {petname:?}"))?;
+    record.acl.preset = preset_opt;
+    registry.save().map_err(|e| e.to_string())?;
+    acl_show(petname, json)
+}
+
+fn acl_mutate_rules(
+    petname: &str,
+    rules: &[String],
+    allow: bool,
+    remove: bool,
+    json: bool,
+) -> Result<(), String> {
+    let mut registry = FleetRegistry::load().map_err(|e| e.to_string())?;
+    let record = registry
+        .get_mut(petname)
+        .ok_or_else(|| format!("no paired node named {petname:?}"))?;
+    for rule in rules {
+        if remove {
+            record.acl.remove_rule(rule);
+        } else if allow {
+            record.acl.add_allow(rule).map_err(|e| e.to_string())?;
+        } else {
+            record.acl.add_deny(rule).map_err(|e| e.to_string())?;
+        }
+    }
+    registry.save().map_err(|e| e.to_string())?;
+    acl_show(petname, json)
+}
+
+fn acl_clear(petname: &str, json: bool) -> Result<(), String> {
+    let mut registry = FleetRegistry::load().map_err(|e| e.to_string())?;
+    let record = registry
+        .get_mut(petname)
+        .ok_or_else(|| format!("no paired node named {petname:?}"))?;
+    record.acl = adi_acl::AclPolicy::default();
+    registry.save().map_err(|e| e.to_string())?;
+    acl_show(petname, json)
+}
+
+fn acl_check(
+    petname: &str,
+    permission: &str,
+    resource: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
+    let registry = FleetRegistry::load().map_err(|e| e.to_string())?;
+    let record = registry
+        .get(petname)
+        .ok_or_else(|| format!("no paired node named {petname:?}"))?;
+    let decision = record.effective_acl().check(permission, resource);
+    if json {
+        print_json(&decision);
+        return Ok(());
+    }
+    let verdict = if decision.allowed { "ALLOW" } else { "DENY" };
+    let res = decision
+        .resource
+        .as_deref()
+        .map_or(String::new(), |r| format!("@{r}"));
+    let via = decision
+        .matched_rule
+        .as_deref()
+        .map_or(String::new(), |r| format!(" (matched `{r}`)"));
+    println!(
+        "{verdict} {petname} → {}{res} [{:?}]{via}",
+        decision.permission, decision.reason
+    );
+    Ok(())
 }
 
 /// Dial the viewer, complete the handshake, and print the credentials **once**.
@@ -1098,14 +1410,19 @@ mod tests {
                 grants,
                 labels,
                 role,
+                preset,
+                allow,
+                deny,
             } => {
                 assert_eq!(ttl, expected);
                 // Neither flag set is the interesting default: whether a QR is drawn is then
                 // decided by whether stdout is a terminal, which is not clap's business.
                 assert!(!qr && !no_qr && !json);
                 // And the invite spec is entirely unset — the no-flags call's whole contract.
-                assert!(petname.is_none() && user.is_none() && role.is_none());
-                assert!(grants.is_empty() && labels.is_empty());
+                assert!(petname.is_none() && user.is_none() && role.is_none() && preset.is_none());
+                assert!(
+                    grants.is_empty() && labels.is_empty() && allow.is_empty() && deny.is_empty()
+                );
             }
             other => panic!("expected invite, got {other:?}"),
         }
@@ -1168,11 +1485,17 @@ mod tests {
             vec!["http:app".to_string(), "http:hub".to_string()],
             vec!["principal=p42".to_string()],
             Some("member".to_string()),
+            Some("operator".to_string()),
+            vec!["update:run".to_string()],
+            vec!["secrets:reveal".to_string()],
         )
         .expect("a valid spec");
         assert_eq!(spec.petname.as_deref(), Some("p42-device"));
         assert_eq!(spec.username.as_deref(), Some("p42"));
         assert_eq!(spec.role, Some(adi_mesh::fleet::Role::Member));
+        assert_eq!(spec.acl.preset.as_deref(), Some("operator"));
+        assert_eq!(spec.acl.allow, vec!["update:run"]);
+        assert_eq!(spec.acl.deny, vec!["secrets:reveal"]);
         assert_eq!(
             spec.grants,
             vec!["http:app".parse().unwrap(), "http:hub".parse().unwrap()]
@@ -1182,13 +1505,62 @@ mod tests {
             Some("p42")
         );
 
-        assert!(invite_spec(None, None, vec!["ftp:*".to_string()], vec![], None).is_err());
-        assert!(invite_spec(None, None, vec![], vec!["no-equals-sign".to_string()], None).is_err());
-        assert!(invite_spec(None, None, vec![], vec![], Some("owner".to_string())).is_err());
+        assert!(
+            invite_spec(
+                None,
+                None,
+                vec!["ftp:*".to_string()],
+                vec![],
+                None,
+                None,
+                vec![],
+                vec![]
+            )
+            .is_err()
+        );
+        assert!(
+            invite_spec(
+                None,
+                None,
+                vec![],
+                vec!["no-equals-sign".to_string()],
+                None,
+                None,
+                vec![],
+                vec![]
+            )
+            .is_err()
+        );
+        assert!(
+            invite_spec(
+                None,
+                None,
+                vec![],
+                vec![],
+                Some("owner".to_string()),
+                None,
+                vec![],
+                vec![]
+            )
+            .is_err()
+        );
+        assert!(
+            invite_spec(
+                None,
+                None,
+                vec![],
+                vec![],
+                None,
+                None,
+                vec!["bogus:perm".to_string()],
+                vec![]
+            )
+            .is_err()
+        );
 
         // No flags at all is the empty spec — the no-flags call's whole contract.
         assert_eq!(
-            invite_spec(None, None, vec![], vec![], None).expect("default"),
+            invite_spec(None, None, vec![], vec![], None, None, vec![], vec![]).expect("default"),
             join::InviteSpec::default()
         );
     }

@@ -538,6 +538,9 @@ pub struct FleetNode {
     /// on the fresh pairing that spends it. Empty for every node paired before this existed.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Comprehensive per-peer ACL policy layered over `role` (`preset`, `allow`, `deny`).
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
 }
 
 /// `"admin"`, for a `#[serde(default)]` that must agree with `adi_mesh::fleet::Role::default()`.
@@ -615,6 +618,42 @@ pub struct FleetInstructions {
     pub instructions: String,
 }
 
+/// Request body setting a paired peer's base role (`POST /api/fleet/role`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetRoleUpdate {
+    pub petname: String,
+    pub role: String,
+}
+
+/// Request body setting a paired peer's ACL policy and optional base role (`POST /api/fleet/acl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetAclUpdate {
+    pub petname: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub acl: adi_acl::AclPolicy,
+}
+
+/// Resolved identity and effective ACL permissions for the calling client (`GET /api/acl/me`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclMe {
+    pub local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub petname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub role: String,
+    pub preset: String,
+    pub is_full_admin: bool,
+    pub policy: adi_acl::AclPolicy,
+    /// Every catalog permission id → whether it is globally permitted (`can(id, None)`).
+    pub permissions: BTreeMap<String, bool>,
+    /// Every catalog permission id → whether it is permitted globally or for at least one
+    /// resource (`can_any(id)`).
+    pub permissions_any: BTreeMap<String, bool>,
+}
+
 /// Where a pairing QR is meant to be pointed: the browser mesh client.
 ///
 /// The code carries the token and nothing else — not a URL, so it never reaches an address bar or
@@ -690,6 +729,9 @@ pub struct FleetInviteRequest {
     /// `role` above.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Initial ACL policy (`preset`, `allow`, `deny`) filed on a fresh pairing alongside `role`.
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
 }
 
 /// `GET /api/fleet/invites` — every invite minted here that is still open (unspent and
@@ -715,6 +757,8 @@ pub struct FleetPendingInvite {
     pub grants: Vec<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "adi_acl::AclPolicy::is_empty")]
+    pub acl: adi_acl::AclPolicy,
 }
 
 /// Request body for `POST /api/fleet/invites/cancel`.

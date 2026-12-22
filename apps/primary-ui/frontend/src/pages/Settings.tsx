@@ -47,77 +47,176 @@ import { TriggersSettings } from "../components/settings/TriggersSettings";
 import { UsageEventsSettings } from "../components/settings/UsageEventsSettings";
 import { UsersSettings } from "../components/settings/UsersSettings";
 import { WorkflowsSettings } from "../components/settings/WorkflowsSettings";
+import { useAcl } from "../lib/acl";
 import { sourceName } from "../lib/app-chat-sources";
 import { useSettingsSource } from "../lib/settings-source";
 
-type Section = { id: string; label: string; icon: LucideIcon; element: ReactNode };
+type Section = {
+  id: string;
+  label: string;
+  icon: LucideIcon;
+  element: ReactNode;
+  /** If any listed permission is allowed (globally or scoped), the section is visible. */
+  anyPermission?: readonly string[];
+};
 
 const sections: Section[] = [
-  { id: "triggers", label: "Triggers", icon: Zap, element: <TriggersSettings /> },
-  { id: "projects", label: "Projects", icon: FolderGit2, element: <ProjectsSettings /> },
-  { id: "agents", label: "Agents", icon: Bot, element: <AgentsSettings /> },
-  { id: "workflows", label: "Workflows", icon: Workflow, element: <WorkflowsSettings /> },
-  { id: "tools", label: "Tools", icon: Wrench, element: <ToolsSettings /> },
-  { id: "secrets", label: "Secrets", icon: KeyRound, element: <SecretsSettings /> },
-  { id: "database", label: "Database", icon: Database, element: <DatabaseSettings /> },
+  {
+    id: "triggers",
+    label: "Triggers",
+    icon: Zap,
+    element: <TriggersSettings />,
+    anyPermission: ["triggers:read", "triggers:manage"],
+  },
+  {
+    id: "projects",
+    label: "Projects",
+    icon: FolderGit2,
+    element: <ProjectsSettings />,
+    anyPermission: ["projects:read", "projects:manage"],
+  },
+  {
+    id: "agents",
+    label: "Agents",
+    icon: Bot,
+    element: <AgentsSettings />,
+    anyPermission: ["agents:read", "agents:manage_own", "agents:manage_any"],
+  },
+  {
+    id: "workflows",
+    label: "Workflows",
+    icon: Workflow,
+    element: <WorkflowsSettings />,
+    anyPermission: ["workflows:read", "workflows:run", "workflows:manage"],
+  },
+  {
+    id: "tools",
+    label: "Tools",
+    icon: Wrench,
+    element: <ToolsSettings />,
+    anyPermission: ["tools:read", "tools:run", "tools:manage"],
+  },
+  {
+    id: "secrets",
+    label: "Secrets",
+    icon: KeyRound,
+    element: <SecretsSettings />,
+    anyPermission: ["secrets:read", "secrets:manage", "secrets:mine"],
+  },
+  {
+    id: "database",
+    label: "Database",
+    icon: Database,
+    element: <DatabaseSettings />,
+    anyPermission: ["db:read", "db:write"],
+  },
   {
     id: "llm-backends",
     label: "LLM backends",
     icon: Brain,
     element: <LlmBackendsSettings />,
+    anyPermission: ["llm:read", "llm:manage"],
   },
   {
     id: "embedding-backends",
     label: "Embedding backends",
     icon: Layers,
     element: <EmbeddingBackendsSettings />,
+    anyPermission: ["embeddings:read", "embeddings:manage"],
   },
-  { id: "hive", label: "Hive", icon: Server, element: <HiveSettings /> },
-  { id: "ports", label: "Ports manager", icon: GitBranch, element: <PortsSettings /> },
-  { id: "mesh", label: "Mesh", icon: Network, element: <MeshSettings /> },
-  { id: "users", label: "Users & Fleet", icon: Users, element: <UsersSettings /> },
-  { id: "profile", label: "Profile", icon: UserCircle, element: <ProfileSettings /> },
+  {
+    id: "hive",
+    label: "Hive",
+    icon: Server,
+    element: <HiveSettings />,
+    anyPermission: ["hive:read", "hive:control", "hive:manage", "apps:launch"],
+  },
+  {
+    id: "ports",
+    label: "Ports manager",
+    icon: GitBranch,
+    element: <PortsSettings />,
+    anyPermission: ["ports:read", "ports:manage"],
+  },
+  {
+    id: "mesh",
+    label: "Mesh",
+    icon: Network,
+    element: <MeshSettings />,
+    anyPermission: ["mesh:read", "mesh:manage"],
+  },
+  {
+    id: "users",
+    label: "Users & Fleet",
+    icon: Users,
+    element: <UsersSettings />,
+    anyPermission: ["fleet:read", "fleet:manage"],
+  },
+  {
+    id: "profile",
+    label: "Profile",
+    icon: UserCircle,
+    element: <ProfileSettings />,
+    anyPermission: ["user:self"],
+  },
   {
     id: "software",
     label: "Installed software",
     icon: Package,
     element: <SoftwareSettings />,
+    anyPermission: ["software:read", "software:manage", "software:install", "software:auth"],
   },
   {
     id: "mcp-access",
     label: "ChatGPT & MCP",
     icon: Plug,
     element: <McpAccessSettings />,
+    anyPermission: ["mcp_bridge:read", "mcp_bridge:manage"],
   },
   {
     id: "preferences",
     label: "Preferences",
     icon: SlidersHorizontal,
     element: <PreferencesSettings />,
+    anyPermission: ["user:self", "settings:read"],
   },
   {
     id: "home",
     label: "Home desktop",
     icon: LayoutDashboard,
     element: <HomeSettings />,
+    anyPermission: ["user:self", "apps:read"],
   },
   {
     id: "usage-events",
     label: "Usage events",
     icon: Activity,
     element: <UsageEventsSettings />,
+    anyPermission: ["settings:read", "settings:manage"],
   },
   {
     id: "control-panel",
     label: "Control panel",
     icon: Gauge,
     element: <ControlPanelSettings />,
+    anyPermission: [
+      "system:read",
+      "system:manage",
+      "system:diagnose",
+      "update:read",
+      "update:check",
+      "update:run",
+    ],
   },
 ];
 
 export function Settings() {
   const { section: sectionId } = useParams();
   const [source] = useSettingsSource();
+  const acl = useAcl(source);
+  const visibleSections = sections.filter(
+    (item) => !item.anyPermission || acl.canAnyOf(item.anyPermission),
+  );
   const section = sections.find((item) => item.id === sectionId);
 
   useEffect(() => {
@@ -145,7 +244,7 @@ export function Settings() {
             </Link>
           </Button>
         }
-        navigation={sections.map(({ id, label, icon: Icon }) => (
+        navigation={visibleSections.map(({ id, label, icon: Icon }) => (
           <SettingsNavItem key={id} asChild>
             <NavLink to={`/settings/${id}`}>
               <Icon aria-hidden="true" />

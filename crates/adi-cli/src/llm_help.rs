@@ -151,6 +151,11 @@ pub(crate) const GROUPS: &[Group] = &[
         text: Text::Intro(INTRO_MESH),
     },
     Group {
+        name: "acl",
+        prog: "adi-mono acl",
+        text: Text::Intro(INTRO_ACL),
+    },
+    Group {
         name: "marketplace",
         prog: "adi-mono marketplace",
         text: Text::Intro(INTRO_MARKETPLACE),
@@ -334,6 +339,10 @@ const INTRO_MESH: &str = r"adi-mono mesh — the fleet: other adi machines paire
   A node reaches only what it is granted (`grant <PETNAME> http:<name>`); `revoke` takes a
   grant back, `unpair` forgets the node both ways.
 ";
+
+const INTRO_ACL: &str = r"adi-mono acl — role- and rule-based access control for paired peers.
+Deny overrides allow; allow overrides preset; default-deny for unmapped routes.
+Rules use `<perm>` (`update:run`, `apps:launch`), `<domain>:*`, `*`, or `<perm>@<resource_glob>`.";
 
 const INTRO_MARKETPLACE: &str = r"adi-mono marketplace — apps from manifest sources you host anywhere.
 

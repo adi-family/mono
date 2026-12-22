@@ -849,6 +849,7 @@ pub struct AgentsQuery;
 impl AgentsQuery {
     /// Full agents state including form metadata and concurrency settings.
     async fn agents_state(&self, ctx: &Context<'_>) -> async_graphql::Result<AgentsStateGql> {
+        super::require_acl(ctx, false, "agentsState", None)?;
         let store = app_ctx(ctx)?.agents.clone();
         let state: AgentsState = run_blocking(move || decode_handler(agents(&store))).await?;
         Ok(AgentsStateGql::from(state))
@@ -861,6 +862,7 @@ impl AgentsQuery {
         ctx: &Context<'_>,
         ids: Option<Vec<String>>,
     ) -> async_graphql::Result<Vec<AgentGql>> {
+        super::require_acl(ctx, false, "agents", None)?;
         let look = ctx.look_ahead();
         let needs_runs = look.field("conversations").exists()
             || look.field("interactive").exists()
@@ -939,6 +941,7 @@ impl AgentsQuery {
         filter: Option<String>,
         limit: Option<usize>,
     ) -> async_graphql::Result<Vec<ConversationGql>> {
+        super::require_acl(ctx, false, "activeThreads", None)?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let window_ms = recent_ms.unwrap_or(DEFAULT_ACTIVE_THREAD_RECENT_MS);
@@ -1004,6 +1007,7 @@ impl AgentsQuery {
         ctx: &Context<'_>,
         name: String,
     ) -> async_graphql::Result<Option<AgentGql>> {
+        super::require_acl(ctx, false, "agent", Some(&name))?;
         let store = app_ctx(ctx)?.agents.clone();
         let target = name.trim().to_string();
         let state: AgentsState = run_blocking(move || decode_handler(agents(&store))).await?;
@@ -1020,6 +1024,7 @@ impl AgentsQuery {
         ctx: &Context<'_>,
         input: ConversationViewInput,
     ) -> async_graphql::Result<ConversationGql> {
+        super::require_acl(ctx, false, "conversation", Some(&input.agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let mut payload = serde_json::Map::new();
         payload.insert("name".into(), serde_json::Value::String(input.agent));
@@ -1062,6 +1067,7 @@ impl AgentsQuery {
         from: usize,
         to: usize,
     ) -> async_graphql::Result<Json<serde_json::Value>> {
+        super::require_acl(ctx, false, "messageSteps", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let payload = serde_json::json!({
             "name": agent,
@@ -1093,6 +1099,8 @@ impl AgentsMutation {
         ctx: &Context<'_>,
         input: Json<serde_json::Value>,
     ) -> async_graphql::Result<AgentsStateGql> {
+        let agent_name = input.0.get("name").and_then(serde_json::Value::as_str);
+        super::require_acl(ctx, true, "saveAgent", agent_name)?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let state: AgentsState = run_blocking(move || {
@@ -1110,6 +1118,7 @@ impl AgentsMutation {
         ctx: &Context<'_>,
         name: String,
     ) -> async_graphql::Result<AgentsStateGql> {
+        super::require_acl(ctx, true, "deleteAgent", Some(&name))?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let payload = serde_json::json!({ "name": name });
@@ -1129,6 +1138,7 @@ impl AgentsMutation {
         name: String,
         avatar: Option<String>,
     ) -> async_graphql::Result<AgentsStateGql> {
+        super::require_acl(ctx, true, "setAgentAvatar", Some(&name))?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let payload = serde_json::json!({ "name": name, "avatar": avatar });
@@ -1147,6 +1157,7 @@ impl AgentsMutation {
         ctx: &Context<'_>,
         input: StartConversationInput,
     ) -> async_graphql::Result<StartedConversationGql> {
+        super::require_acl(ctx, true, "startConversation", Some(&input.agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let agent = input.agent.clone();
@@ -1178,6 +1189,7 @@ impl AgentsMutation {
         ctx: &Context<'_>,
         input: SendMessageInput,
     ) -> async_graphql::Result<ConversationGql> {
+        super::require_acl(ctx, true, "sendMessage", Some(&input.agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let mut payload = serde_json::Map::new();
@@ -1219,6 +1231,7 @@ impl AgentsMutation {
         agent: String,
         run_id: String,
     ) -> async_graphql::Result<bool> {
+        super::require_acl(ctx, true, "stopConversation", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let payload = serde_json::json!({ "name": agent, "run_id": run_id });
@@ -1237,6 +1250,7 @@ impl AgentsMutation {
         agent: String,
         run_id: String,
     ) -> async_graphql::Result<bool> {
+        super::require_acl(ctx, true, "deleteConversation", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let payload = serde_json::json!({ "name": agent, "run_id": run_id });
@@ -1256,6 +1270,7 @@ impl AgentsMutation {
         run_id: String,
         hidden: bool,
     ) -> async_graphql::Result<bool> {
+        super::require_acl(ctx, true, "hideConversation", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let caller = caller_opt(ctx);
         let payload = serde_json::json!({ "name": agent, "run_id": run_id, "hidden": hidden });
@@ -1275,6 +1290,7 @@ impl AgentsMutation {
         run_id: String,
         starred: bool,
     ) -> async_graphql::Result<bool> {
+        super::require_acl(ctx, true, "starConversation", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let payload = serde_json::json!({ "name": agent, "run_id": run_id, "starred": starred });
         run_blocking(move || {
@@ -1292,6 +1308,7 @@ impl AgentsMutation {
         run_id: String,
         title: String,
     ) -> async_graphql::Result<bool> {
+        super::require_acl(ctx, true, "renameConversation", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let payload = serde_json::json!({ "name": agent, "run_id": run_id, "title": title });
         run_blocking(move || {
@@ -1314,6 +1331,7 @@ impl AgentsMutation {
         visible_events: Option<Vec<String>>,
         hidden_events: Option<Vec<String>>,
     ) -> async_graphql::Result<ConversationGql> {
+        super::require_acl(ctx, true, "cancelQueuedMessage", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let mut payload = serde_json::Map::new();
         payload.insert("name".into(), serde_json::Value::String(agent));
@@ -1352,6 +1370,7 @@ impl AgentsMutation {
         visible_events: Option<Vec<String>>,
         hidden_events: Option<Vec<String>>,
     ) -> async_graphql::Result<ConversationGql> {
+        super::require_acl(ctx, true, "rewindConversation", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let mut payload = serde_json::Map::new();
         payload.insert("name".into(), serde_json::Value::String(agent));
@@ -1391,6 +1410,7 @@ impl AgentsMutation {
         visible_events: Option<Vec<String>>,
         hidden_events: Option<Vec<String>>,
     ) -> async_graphql::Result<ConversationGql> {
+        super::require_acl(ctx, true, "answerQuestion", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let mut payload = serde_json::Map::new();
         payload.insert("name".into(), serde_json::Value::String(agent));
@@ -1425,6 +1445,7 @@ impl AgentsMutation {
         run_id: String,
         id: String,
     ) -> async_graphql::Result<Json<serde_json::Value>> {
+        super::require_acl(ctx, true, "ignoreAwait", Some(&agent))?;
         let store = app_ctx(ctx)?.agents.clone();
         let payload = serde_json::json!({ "name": agent, "run_id": run_id, "id": id });
         let value: serde_json::Value = run_blocking(move || {

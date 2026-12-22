@@ -4,7 +4,7 @@
 
 > The adi app: a Rust HTTP backend serving a control-panel SPA at / and a JSON API at /api, fronted by adi-hive at app.adi.
 
-40 structs · 3 enums · 2 type aliases across 12 files.
+41 structs · 3 enums · 2 type aliases across 12 files.
 
 ## Index
 
@@ -12,7 +12,7 @@
 - [`src/calls.rs`](#srccallsrs) — `CallPeerInfo`, `ActiveCallRoom`, `ActiveCallsResponse`, `ClientControl`, `WriterDirect`, `PeerMediaQueueInner`, `PeerMediaQueue`, `PeerHandle`, `RoomState`, `CallHub`
 - [`src/custom_chats.rs`](#srccustom_chatsrs) — `RemoteRunId`, `RelayState`, `SyncRoomResult`
 - [`src/leases.rs`](#srcleasesrs) — `LeaseGranted`, `LeaseRevoked`, `Lease`, `LeaseTable`, `LeaseSummary`, `SessionInfo`, `SealedEntry`, `UnlockRequest`, `RenewRequest`
-- [`src/live.rs`](#srclivers) — `Watch`, `Topic`, `Inner`, `Hub`
+- [`src/live.rs`](#srclivers) — `Watch`, `Topic`, `ConnSender`, `Inner`, `Hub`
 - [`src/main.rs`](#srcmainrs) — `App`, `MeshCtl`, `Reads`, `EmbeddedHit`
 - [`src/node.rs`](#srcnoders) — `CallError`, `Payload`
 - [`src/primary_ui.rs`](#srcprimary_uirs) — `PrimaryUi`, `Asset`
@@ -347,6 +347,19 @@ struct Topic {
 }
 ```
 
+### struct `ConnSender`
+
+Owned copy of a mesh peer's identity headers attached to a live WebSocket connection.
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConnSender {
+    petname: String,
+    nickname: String,
+    user: String,
+}
+```
+
 ### struct `Inner`
 
 ```rust
@@ -354,6 +367,7 @@ struct Topic {
 struct Inner {
     topics: HashMap<String, Topic>,
     conns: HashMap<u64, mpsc::Sender<Arc<String>>>,
+    conn_senders: HashMap<u64, ConnSender>,
 }
 ```
 

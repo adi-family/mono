@@ -1,3 +1,4 @@
+import { normalizePolicy, type AclPolicy } from "./acl";
 import { settingsRequest } from "./settings-api";
 
 export { settingsRequest } from "./settings-api";
@@ -28,6 +29,7 @@ export type FleetNode = {
   source?: boolean;
   role: string;
   labels?: Record<string, string>;
+  acl?: AclPolicy;
 };
 
 export type FleetState = {
@@ -40,6 +42,7 @@ export type FleetInviteRequest = {
   role?: FleetRole;
   grants?: string[];
   labels?: Record<string, string>;
+  acl?: AclPolicy;
 };
 
 export type FleetInvite = {
@@ -57,6 +60,7 @@ export type FleetPendingInvite = {
   role?: string | null;
   grants?: string[];
   labels?: Record<string, string>;
+  acl?: AclPolicy;
 };
 
 export type FleetInvites = {
@@ -131,6 +135,7 @@ export type InviteDraft = {
   username: string;
   role: FleetRole;
   grants: string;
+  acl: AclPolicy;
 };
 
 export const emptyInviteDraft: InviteDraft = {
@@ -138,6 +143,7 @@ export const emptyInviteDraft: InviteDraft = {
   username: "",
   role: "member",
   grants: "http:app",
+  acl: {},
 };
 
 export const usersKey = (source?: string) => ["settings-users", source ?? ""] as const;
@@ -245,6 +251,14 @@ export function buildInviteRequest(draft: InviteDraft): FleetInviteRequest {
   if (username) req.username = username;
   const grants = parseGrantsInput(draft.grants);
   if (grants.length > 0) req.grants = grants;
+  const normAcl = normalizePolicy(draft.acl);
+  if (normAcl.preset || normAcl.allow.length > 0 || normAcl.deny.length > 0) {
+    req.acl = {
+      ...(normAcl.preset ? { preset: normAcl.preset } : {}),
+      ...(normAcl.allow.length > 0 ? { allow: normAcl.allow } : {}),
+      ...(normAcl.deny.length > 0 ? { deny: normAcl.deny } : {}),
+    };
+  }
   return req;
 }
 

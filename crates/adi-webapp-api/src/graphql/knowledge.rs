@@ -483,6 +483,7 @@ pub struct KnowledgeQuery;
 impl KnowledgeQuery {
     /// Every knowledge base, supported providers, and the active embedding model.
     async fn knowledge(&self, ctx: &Context<'_>) -> async_graphql::Result<KnowledgeStateGql> {
+        super::require_acl(ctx, false, "knowledge", None)?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let state: KnowledgeState = run_blocking(move || decode_handler(knowledge(&store))).await?;
         Ok(KnowledgeStateGql::from(state))
@@ -496,6 +497,7 @@ impl KnowledgeQuery {
         tags: Option<Vec<String>>,
         limit: Option<usize>,
     ) -> async_graphql::Result<KnowledgeNotesGql> {
+        super::require_acl(ctx, false, "knowledgeNotes", Some(&base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = KnowledgeBaseRef {
             base,
@@ -517,6 +519,7 @@ impl KnowledgeQuery {
         base: String,
         id: String,
     ) -> async_graphql::Result<Option<KnowledgeNoteGql>> {
+        super::require_acl(ctx, false, "knowledgeNote", Some(&base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = KnowledgeNoteRef { base, id };
         let resp = run_blocking(move || {
@@ -537,6 +540,7 @@ impl KnowledgeQuery {
         ctx: &Context<'_>,
         input: SearchKnowledgeInput,
     ) -> async_graphql::Result<KnowledgeResultsGql> {
+        super::require_acl(ctx, false, "searchKnowledge", None)?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = KnowledgeSearch {
             query: input.query,
@@ -558,6 +562,7 @@ impl KnowledgeQuery {
         ctx: &Context<'_>,
         input: SimilarKnowledgeNotesInput,
     ) -> async_graphql::Result<KnowledgeSimilarResponseGql> {
+        super::require_acl(ctx, false, "similarKnowledgeNotes", Some(&input.base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = KnowledgeSimilarRequest {
             base: input.base,
@@ -580,6 +585,7 @@ impl KnowledgeQuery {
         ctx: &Context<'_>,
         input: Option<SimilarKnowledgePairsInput>,
     ) -> async_graphql::Result<KnowledgeSimilarPairsResponseGql> {
+        super::require_acl(ctx, false, "similarKnowledgePairs", None)?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = match input {
             Some(i) => KnowledgeSimilarPairsRequest {
@@ -603,6 +609,7 @@ impl KnowledgeQuery {
         ctx: &Context<'_>,
         input: Option<KnowledgeSimilarityMapInput>,
     ) -> async_graphql::Result<KnowledgeSimilarityMapResponseGql> {
+        super::require_acl(ctx, false, "knowledgeSimilarityMap", None)?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = match input {
             Some(i) => KnowledgeSimilarityMapRequest {
@@ -635,6 +642,7 @@ impl KnowledgeMutation {
         ctx: &Context<'_>,
         input: CreateKnowledgeBaseInput,
     ) -> async_graphql::Result<KnowledgeStateGql> {
+        super::require_acl(ctx, true, "createKnowledgeBase", Some(&input.base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = NewKnowledgeBase {
             base: input.base,
@@ -655,6 +663,7 @@ impl KnowledgeMutation {
         ctx: &Context<'_>,
         base: String,
     ) -> async_graphql::Result<KnowledgeStateGql> {
+        super::require_acl(ctx, true, "removeKnowledgeBase", Some(&base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = KnowledgeBaseRef {
             base,
@@ -675,6 +684,7 @@ impl KnowledgeMutation {
         ctx: &Context<'_>,
         base: String,
     ) -> async_graphql::Result<KnowledgeReembedGql> {
+        super::require_acl(ctx, true, "reembedKnowledge", Some(&base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = KnowledgeBaseRef {
             base,
@@ -695,6 +705,7 @@ impl KnowledgeMutation {
         ctx: &Context<'_>,
         input: AddKnowledgeNoteInput,
     ) -> async_graphql::Result<KnowledgeSavedGql> {
+        super::require_acl(ctx, true, "addKnowledgeNote", Some(&input.base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = NewKnowledgeNote {
             base: input.base,
@@ -717,6 +728,7 @@ impl KnowledgeMutation {
         ctx: &Context<'_>,
         input: EditKnowledgeNoteInput,
     ) -> async_graphql::Result<KnowledgeSavedGql> {
+        super::require_acl(ctx, true, "editKnowledgeNote", Some(&input.base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let payload = serde_json::json!({
             "base": input.base,
@@ -741,6 +753,7 @@ impl KnowledgeMutation {
         base: String,
         id: String,
     ) -> async_graphql::Result<KnowledgeNotesGql> {
+        super::require_acl(ctx, true, "removeKnowledgeNote", Some(&base))?;
         let store = app_ctx(ctx)?.knowledge.clone();
         let req = KnowledgeNoteRef { base, id };
         let notes: KnowledgeNotes = run_blocking(move || {

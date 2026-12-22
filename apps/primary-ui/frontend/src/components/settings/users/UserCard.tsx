@@ -1,8 +1,18 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronUp, KeyRound, Plus, Shield, Trash2, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronUp,
+  KeyRound,
+  Plus,
+  Shield,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-react";
 
 import { Badge, Button, Card, Field, Input, Textarea } from "@design-system/ui";
 
+import { normalizePolicy, type AclCatalog } from "../../../lib/acl";
 import {
   GRANT_PLACEHOLDER,
   formatRelativeTime,
@@ -12,16 +22,19 @@ import {
   type FleetNode,
   type FleetRole,
 } from "../../../lib/users";
+import { AclEditorWithSave } from "./AclEditor";
 import { CopyButton } from "./CopyButton";
 import { fullDate, type UserActions } from "./useUserActions";
 
 export function UserCard({
   node,
+  aclCatalog,
   actions,
   nowUnix,
   onRequestUnpair,
 }: {
   node: FleetNode;
+  aclCatalog?: AclCatalog;
   actions: UserActions;
   nowUnix: number;
   onRequestUnpair: (node: FleetNode) => void;
@@ -40,6 +53,8 @@ export function UserCard({
   }, [node.petname]);
 
   const role: FleetRole = normalizeRole(node.role);
+  const acl = normalizePolicy(node.acl);
+  const aclKey = `${node.petname}:${role}:${acl.preset ?? ""}:${acl.allow.join(",")}:${acl.deny.join(",")}`;
   const labels = Object.entries(node.labels ?? {});
   const renameProblem = renameTo.trim() !== node.petname ? petnameError(renameTo) : null;
   const instructionsDirty = instructions !== (node.agent_instructions ?? "");
@@ -79,6 +94,23 @@ export function UserCard({
               {role === "admin" && <Shield className="size-3" aria-hidden="true" />}
               {role}
             </Badge>
+            {acl.preset && acl.preset !== role && (
+              <Badge data-slot="user-preset" variant="outline" dot={false}>
+                preset: {acl.preset}
+              </Badge>
+            )}
+            {(acl.allow.length > 0 || acl.deny.length > 0) && (
+              <Badge
+                data-slot="user-acl-summary"
+                variant="outline"
+                dot={false}
+                className="font-mono text-[11px]"
+              >
+                {acl.allow.length > 0 ? `+${acl.allow.length}` : ""}
+                {acl.allow.length > 0 && acl.deny.length > 0 ? " / " : ""}
+                {acl.deny.length > 0 ? `-${acl.deny.length}` : ""} rules
+              </Badge>
+            )}
             <Badge
               data-slot="user-activity"
               variant={node.active ? "success" : "muted"}
@@ -169,8 +201,26 @@ export function UserCard({
 
       {expanded && (
         <div data-slot="user-details" className="mt-4 space-y-5 border-t pt-4">
+          {/* Comprehensive ACL editor */}
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-semibold">
+              <ShieldCheck className="text-muted-foreground size-3.5" aria-hidden="true" />
+              <span>Access Control (ACL)</span>
+            </div>
+            <AclEditorWithSave
+              key={aclKey}
+              catalog={aclCatalog}
+              savedRole={role}
+              savedPolicy={acl}
+              busy={actions.busy === `acl:${node.petname}`}
+              onSave={async (nextRole, nextPolicy) => {
+                await actions.saveAcl(node.petname, nextPolicy, nextRole);
+              }}
+            />
+          </div>
+
           {/* Add grant */}
-          <form onSubmit={(event) => void submitGrant(event)} className="space-y-1.5">
+          <form onSubmit={(event) => void submitGrant(event)} className="space-y-1.5 border-t pt-4">
             <label htmlFor={`grant-${node.petname}`} className="text-xs font-medium">
               Add grant
             </label>

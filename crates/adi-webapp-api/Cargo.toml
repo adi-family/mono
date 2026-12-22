@@ -99,8 +99,9 @@ tokio = { workspace = true, features = ["net", "io-util", "time"], optional = tr
 serde = { workspace = true }
 
 # The on-disk dashboard contract: manifest, hive file, and the bundle a dashboard travels as.
-# Non-optional (not behind `server`) because the bundle DTOs are part of the wire contract the
-# wasm client deserializes — see the re-export in `types.rs`.
+# Non-optional (not behind `server`) because the bundle and ACL DTOs are part of the wire contract
+# the wasm client deserializes — see the re-export in `types.rs`.
+adi-acl = { workspace = true }
 adi-dashboards = { workspace = true }
 
 adi-config = { workspace = true, optional = true }

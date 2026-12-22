@@ -748,8 +748,8 @@ pub fn custom_chat_user_scope(config: &Config, sender: Option<FleetSender<'_>>) 
 }
 
 /// Check whether `sender` is allowed to read or participate in `room`.
-/// Local callers and paired admin peers are always allowed; member peers must be listed as a
-/// `User` participant in the room.
+/// Local callers and peers holding `chats:manage` for the room are always allowed; other peers
+/// require `chats:read` for the room AND must be listed as a `User` participant in the room.
 #[must_use]
 pub fn custom_chat_sender_allowed(
     config: &Config,
@@ -759,11 +759,12 @@ pub fn custom_chat_sender_allowed(
     let Some(sender) = sender else {
         return true;
     };
-    if let Ok(registry) = adi_mesh::fleet::FleetRegistry::load_from(config)
-        && let Some(record) = registry.get(sender.petname)
-        && record.role == adi_mesh::fleet::Role::Admin
-    {
+    let acl = super::acl::resolve_caller_acl(config, Some(sender));
+    if acl.can(adi_acl::perm::CHATS_MANAGE, Some(&room.id)) {
         return true;
+    }
+    if !acl.can(adi_acl::perm::CHATS_READ, Some(&room.id)) {
+        return false;
     }
     room.participants.iter().any(|p| {
         p.kind == CustomChatParticipantKind::User && p.id.eq_ignore_ascii_case(sender.petname)

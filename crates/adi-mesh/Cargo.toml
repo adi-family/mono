@@ -13,6 +13,7 @@ name = "adi-mesh"
 path = "src/main.rs"
 
 [dependencies]
+adi-acl = { workspace = true }
 adi-config = { workspace = true }
 adi-osext = { workspace = true, features = ["signals"] }
 

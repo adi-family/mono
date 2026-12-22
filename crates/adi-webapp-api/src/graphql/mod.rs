@@ -188,6 +188,52 @@ pub fn classify_live_query(body: &[u8]) -> Option<LiveQueryCadence> {
     })
 }
 
+/// Extract the top-level query field names from a GraphQL JSON request body, for live WS ACL
+/// gating. Returns `None` if the body is invalid or contains a non-query operation.
+#[must_use]
+pub fn query_field_names(body: &[u8]) -> Option<Vec<String>> {
+    let payload: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let query = payload.get("query")?.as_str()?;
+    let op_name = payload
+        .get("operationName")
+        .and_then(serde_json::Value::as_str);
+    let doc = parse_query(query).ok()?;
+    let mut fields = Vec::new();
+    match &doc.operations {
+        ast::DocumentOperations::Single(op) => {
+            if op.node.ty != ast::OperationType::Query {
+                return None;
+            }
+            collect_selection_fields(&op.node.selection_set.node, &mut fields);
+        }
+        ast::DocumentOperations::Multiple(ops) => {
+            for (name, op) in ops {
+                if let Some(target) = op_name
+                    && name.as_str() != target
+                {
+                    continue;
+                }
+                if op.node.ty != ast::OperationType::Query {
+                    return None;
+                }
+                collect_selection_fields(&op.node.selection_set.node, &mut fields);
+            }
+        }
+    }
+    (!fields.is_empty()).then_some(fields)
+}
+
+fn collect_selection_fields(set: &ast::SelectionSet, out: &mut Vec<String>) {
+    for item in &set.items {
+        if let ast::Selection::Field(field) = &item.node {
+            let name = field.node.name.node.as_str();
+            if !name.starts_with("__") {
+                out.push(name.to_string());
+            }
+        }
+    }
+}
+
 fn selection_is_fast(set: &ast::SelectionSet) -> bool {
     set.items.iter().any(|item| match &item.node {
         ast::Selection::Field(field) => field.node.name.node.as_str() == "conversation",
@@ -248,6 +294,31 @@ pub(crate) fn app_ctx<'a>(ctx: &'a Context<'_>) -> async_graphql::Result<&'a Gra
 
 pub(crate) fn caller_opt(ctx: &Context<'_>) -> Option<GraphqlCaller> {
     ctx.data_opt::<GraphqlCaller>().cloned()
+}
+
+/// Enforce the ACL requirement for one GraphQL query/mutation field before running the resolver.
+pub(crate) fn require_acl(
+    ctx: &Context<'_>,
+    is_mutation: bool,
+    field: &str,
+    resource: Option<&str>,
+) -> async_graphql::Result<()> {
+    let caller = caller_opt(ctx);
+    let Some(caller) = caller else {
+        return Ok(());
+    };
+    let app = app_ctx(ctx)?;
+    let acl =
+        crate::handlers::resolve_caller_acl(app.projects.config(), Some(caller.as_fleet_sender()));
+    let req = adi_acl::graphql_requirement(
+        is_mutation,
+        field,
+        resource
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+    );
+    req.check(&acl).map_err(GqlError::new)
 }
 
 pub(crate) async fn run_blocking<T, E, F>(work: F) -> async_graphql::Result<T>
@@ -522,6 +593,7 @@ impl CoreQuery {
 
     /// All registered projects.
     async fn projects(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<ProjectGql>> {
+        require_acl(ctx, false, "projects", None)?;
         let store = app_ctx(ctx)?.projects.clone();
         let state = run_blocking(move || projects_state(&store)).await?;
         Ok(state.projects.into_iter().map(ProjectGql::from).collect())
@@ -533,6 +605,7 @@ impl CoreQuery {
         ctx: &Context<'_>,
         id: String,
     ) -> async_graphql::Result<Option<ProjectGql>> {
+        require_acl(ctx, false, "project", Some(&id))?;
         let store = app_ctx(ctx)?.projects.clone();
         let id = id.trim().to_string();
         let state = run_blocking(move || projects_state(&store)).await?;
@@ -545,6 +618,7 @@ impl CoreQuery {
 
     /// The full task tree as a flat list ordered by task number.
     async fn tasks(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, false, "tasks", None)?;
         let store = app_ctx(ctx)?.tasks.clone();
         let state = run_blocking(move || tasks_state(&store)).await?;
         Ok(state.tasks.into_iter().map(TaskGql::from).collect())
@@ -552,6 +626,7 @@ impl CoreQuery {
 
     /// Look up a single task by id.
     async fn task(&self, ctx: &Context<'_>, id: String) -> async_graphql::Result<Option<TaskGql>> {
+        require_acl(ctx, false, "task", None)?;
         let store = app_ctx(ctx)?.tasks.clone();
         let id = id.trim().to_string();
         let state = run_blocking(move || tasks_state(&store)).await?;
@@ -567,6 +642,7 @@ impl CoreQuery {
         &self,
         ctx: &Context<'_>,
     ) -> async_graphql::Result<Vec<TaskConversationCountGql>> {
+        require_acl(ctx, false, "taskConversations", None)?;
         let app = app_ctx(ctx)?;
         let tasks = app.tasks.clone();
         let agents = app.agents.clone();
@@ -586,6 +662,7 @@ impl CoreQuery {
         ctx: &Context<'_>,
         id: String,
     ) -> async_graphql::Result<TaskDetailGql> {
+        require_acl(ctx, false, "taskDetail", None)?;
         let trimmed = id.trim().to_string();
         if trimmed.is_empty() {
             return Err(GqlError::new("task id is required"));
@@ -614,6 +691,7 @@ impl CoreMutation {
         ctx: &Context<'_>,
         input: CreateProjectInput,
     ) -> async_graphql::Result<Vec<ProjectGql>> {
+        require_acl(ctx, true, "createProject", Some(&input.name))?;
         if input.name.trim().is_empty() {
             return Err(GqlError::new("project name is required"));
         }
@@ -632,6 +710,7 @@ impl CoreMutation {
         ctx: &Context<'_>,
         id: String,
     ) -> async_graphql::Result<Vec<ProjectGql>> {
+        require_acl(ctx, true, "archiveProject", Some(&id))?;
         let id = id.trim().to_string();
         if id.is_empty() {
             return Err(GqlError::new("project id is required"));
@@ -651,6 +730,7 @@ impl CoreMutation {
         ctx: &Context<'_>,
         id: String,
     ) -> async_graphql::Result<Vec<ProjectGql>> {
+        require_acl(ctx, true, "unarchiveProject", Some(&id))?;
         let id = id.trim().to_string();
         if id.is_empty() {
             return Err(GqlError::new("project id is required"));
@@ -670,6 +750,7 @@ impl CoreMutation {
         ctx: &Context<'_>,
         id: String,
     ) -> async_graphql::Result<Vec<ProjectGql>> {
+        require_acl(ctx, true, "removeProject", Some(&id))?;
         let id = id.trim().to_string();
         if id.is_empty() {
             return Err(GqlError::new("project id is required"));
@@ -689,6 +770,7 @@ impl CoreMutation {
         ctx: &Context<'_>,
         input: CreateTaskInput,
     ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "createTask", input.project.as_deref())?;
         if input.title.trim().is_empty() {
             return Err(GqlError::new("task title is required"));
         }
@@ -716,6 +798,7 @@ impl CoreMutation {
         ctx: &Context<'_>,
         input: UpdateTaskInput,
     ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "updateTask", None)?;
         let id = input.id.trim().to_string();
         if id.is_empty() {
             return Err(GqlError::new("task id is required"));
@@ -746,6 +829,7 @@ impl CoreMutation {
         id: String,
         cascade: Option<bool>,
     ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "archiveTask", None)?;
         let cascade = cascade.unwrap_or(false);
         let id = id.trim().to_string();
         if id.is_empty() {
@@ -766,6 +850,7 @@ impl CoreMutation {
         ctx: &Context<'_>,
         id: String,
     ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "reopenTask", None)?;
         let id = id.trim().to_string();
         if id.is_empty() {
             return Err(GqlError::new("task id is required"));
@@ -785,6 +870,7 @@ impl CoreMutation {
         ctx: &Context<'_>,
         id: String,
     ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "deleteTask", None)?;
         let id = id.trim().to_string();
         if id.is_empty() {
             return Err(GqlError::new("task id is required"));
@@ -805,6 +891,7 @@ impl CoreMutation {
         id: String,
         result: Option<Json<serde_json::Value>>,
     ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "completeTask", None)?;
         let id = id.trim().to_string();
         if id.is_empty() {
             return Err(GqlError::new("task id is required"));
@@ -825,6 +912,7 @@ impl CoreMutation {
         id: String,
         reason: String,
     ) -> async_graphql::Result<Vec<TaskGql>> {
+        require_acl(ctx, true, "giveUpTask", None)?;
         let id = id.trim().to_string();
         let reason = reason.trim().to_string();
         if id.is_empty() || reason.is_empty() {

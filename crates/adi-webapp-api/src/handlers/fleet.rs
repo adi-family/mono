@@ -49,9 +49,9 @@ use adi_mesh::{activity, join, ticket};
 use serde::de::DeserializeOwned;
 
 use crate::types::{
-    FleetGrantRef, FleetInstructions, FleetInvite, FleetInviteCancel, FleetInviteRequest,
-    FleetInvites, FleetJoinRef, FleetJoined, FleetNode, FleetPendingInvite, FleetRef, FleetRename,
-    FleetState,
+    FleetAclUpdate, FleetGrantRef, FleetInstructions, FleetInvite, FleetInviteCancel,
+    FleetInviteRequest, FleetInvites, FleetJoinRef, FleetJoined, FleetNode, FleetPendingInvite,
+    FleetRef, FleetRename, FleetRoleUpdate, FleetState,
 };
 
 use super::response::{Response, error, ok_json};
@@ -142,6 +142,10 @@ fn invite_spec(body: &[u8]) -> Result<InviteSpec, Response> {
         .map(str::parse::<Role>)
         .transpose()
         .map_err(|e| error(400, &format!("invalid role: {e}")))?;
+    let acl = req
+        .acl
+        .validated()
+        .map_err(|e| error(400, &format!("invalid ACL policy: {e}")))?;
     Ok(InviteSpec {
         petname: req
             .petname
@@ -154,6 +158,7 @@ fn invite_spec(body: &[u8]) -> Result<InviteSpec, Response> {
         role,
         grants,
         labels: req.labels,
+        acl,
     })
 }
 
@@ -216,6 +221,7 @@ fn pending_invite(invite: &join::PendingInvite) -> FleetPendingInvite {
         role: invite.spec.role.map(|r| r.to_string()),
         grants: invite.spec.grants.iter().map(ToString::to_string).collect(),
         labels: invite.spec.labels.clone(),
+        acl: invite.spec.acl.clone(),
     }
 }
 
@@ -607,6 +613,75 @@ pub fn fleet_revoke(store: &Config, body: &[u8]) -> Response {
     })
 }
 
+/// `POST /api/fleet/role` — change a paired peer's base role (`admin` or `member`).
+///
+/// # Errors
+/// 400 for an unusable body or unknown role, 404 when no node goes by that petname, 500 on I/O.
+#[must_use]
+pub fn fleet_set_role(store: &Config, body: &[u8]) -> Response {
+    let req: FleetRoleUpdate = match parse(body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    let petname = trimmed(&req.petname);
+    if petname.is_empty() {
+        return error(
+            400,
+            "expected JSON body { \"petname\": \"<node>\", \"role\": \"admin\"|\"member\" }",
+        );
+    }
+    let role: Role = match req.role.parse() {
+        Ok(role) => role,
+        Err(e) => return error(400, &format!("invalid role: {e}")),
+    };
+    fleet_edit(store, move |registry| {
+        let record = registry
+            .get_mut(&petname)
+            .ok_or_else(|| not_paired(&petname))?;
+        record.role = role;
+        Ok(())
+    })
+}
+
+/// `POST /api/fleet/acl` — update a paired peer's ACL policy (`preset`, `allow`, `deny`) and
+/// optionally its base `role`.
+///
+/// # Errors
+/// 400 for an unusable body, unknown role, unknown preset, or invalid rule; 404 when no node goes
+/// by that petname; 500 on I/O.
+#[must_use]
+pub fn fleet_set_acl(store: &Config, body: &[u8]) -> Response {
+    let req: FleetAclUpdate = match parse(body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    let petname = trimmed(&req.petname);
+    if petname.is_empty() {
+        return error(
+            400,
+            "expected JSON body { \"petname\": \"<node>\", \"role\"?: \"…\", \"acl\": { … } }",
+        );
+    }
+    let role = match req.role.as_deref().map(str::parse::<Role>).transpose() {
+        Ok(role) => role,
+        Err(e) => return error(400, &format!("invalid role: {e}")),
+    };
+    let acl = match req.acl.validated() {
+        Ok(acl) => acl,
+        Err(e) => return error(400, &format!("invalid ACL policy: {e}")),
+    };
+    fleet_edit(store, move |registry| {
+        let record = registry
+            .get_mut(&petname)
+            .ok_or_else(|| not_paired(&petname))?;
+        if let Some(role) = role {
+            record.role = role;
+        }
+        record.acl = acl;
+        Ok(())
+    })
+}
+
 /// `POST /api/fleet/instructions` — set or clear a node's standing agent instructions
 /// (`adi_mesh::fleet::NodeRecord::agent_instructions`), spliced into any conversation *it* opens
 /// here from now on. An empty `instructions` clears it.
@@ -738,6 +813,7 @@ fn snapshot(store: &Config) -> Result<FleetState, String> {
                     agent_instructions: record.agent_instructions,
                     role: record.role.to_string(),
                     labels: record.labels,
+                    acl: record.acl,
                 }
             })
             .collect(),
