@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, AuthOutcome};
 use crate::config::Mode;
-use crate::store::{DeleteOutcome, PulledRecord};
+use crate::store::{CallbackSummary, DeleteOutcome, PulledCallbackRecord, PulledRecord};
 use crate::{AppState, Response, err, now_secs, ok, today};
 
 const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -28,6 +28,23 @@ fn mint_endpoint_id() -> String {
         .expect("the OS random source is unavailable");
     let mut id = String::with_capacity(25);
     id.push_str("wh_");
+    for b in bytes {
+        id.push(BASE32_ALPHABET[usize::from(b % 32)] as char);
+    }
+    id
+}
+
+/// Same scheme as [`mint_endpoint_id`], `"cb_"` instead of `"wh_"` — the two id namespaces never
+/// collide, which is what lets the root path dispatch (`main.rs::dispatch`) tell a callback
+/// ingress hit apart from every other route without a prefix segment of its own.
+fn mint_callback_id() -> String {
+    use rand::TryRng as _;
+    let mut bytes = [0u8; 22];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("the OS random source is unavailable");
+    let mut id = String::with_capacity(25);
+    id.push_str("cb_");
     for b in bytes {
         id.push(BASE32_ALPHABET[usize::from(b % 32)] as char);
     }
@@ -398,6 +415,336 @@ pub async fn pull(
             () = state.notify.notified() => {}
             () = tokio::time::sleep(remaining) => {}
         }
+    }
+}
+
+// ---- OAuth callback relay route family (ADI-MONO-248) ------------------------------------
+//
+// A sibling of the six routes above, sharing [`authenticate`], [`AppState`], and the whole
+// signing/sealing scheme — see `crates/adi-relay-server/README.md`'s "Callback relay" section
+// for why this lives in the same binary rather than a second one. Four node-side (signed) calls
+// — register, list, delete, pull — plus one browser-facing (unauthenticated) ingress, `GET
+// /<id>` at the hostname's own root rather than under a prefix like `/h/`, exactly the shape
+// `callback.withadi.dev/<id>` the task names.
+
+#[derive(Debug, Deserialize)]
+struct RegisterCallbackRequest {
+    name: String,
+    sealing_key: String,
+    #[serde(default)]
+    return_url: Option<String>,
+    #[serde(default)]
+    retention_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct RegisterCallbackResponse {
+    id: String,
+    retention_secs: u64,
+    url: String,
+}
+
+/// A `return_url` the node sets at registration — never from the browser's own request, the one
+/// rule the whole route family exists to enforce (see [`callback_ingress`]). `https://` or
+/// `http://` only, so a sender can never be redirected to a `javascript:`/`data:` URL.
+fn valid_return_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// `POST /v1/callbacks`: register (or re-register) this node's sealing key against `relay_url`
+/// under `req.name` — **idempotent**, unlike [`register`]'s webhook endpoint. Registering the
+/// same `name` twice, from the same node identity, always answers with the same `id`/`url`:
+/// that stability is the entire point (a provider like X needs an exact URL registered once in
+/// its own developer portal, not a fresh one every time a node re-registers).
+///
+/// # Panics
+/// Never in practice: the id-collision retry loop only runs out after five collisions in a row,
+/// astronomically unlikely at ~110 bits of entropy per id — identical to [`register`]'s own.
+pub async fn callback_register(
+    state: &AppState,
+    headers: &HashMap<String, String>,
+    path_and_query: &str,
+    body: &[u8],
+    remote_ip: &str,
+) -> Response {
+    let key = match authenticate(state, headers, "POST", path_and_query, body, remote_ip) {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    let fingerprint = Fingerprint::of_key(&key);
+    let key_line = adi_relay::openssh::encode(&key);
+
+    let req: RegisterCallbackRequest = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(_) => {
+            return err(
+                400,
+                "bad_request",
+                "expected { name, sealing_key, return_url?, retention_secs? }",
+            );
+        }
+    };
+    if req.name.trim().is_empty() || req.name.len() > 200 {
+        return err(400, "bad_request", "name must be 1-200 characters");
+    }
+    if decode_sealing_key(&req.sealing_key).is_err() {
+        return err(400, "bad_request", "sealing_key must be base64 of 32 bytes");
+    }
+    if let Some(url) = req.return_url.as_deref()
+        && !valid_return_url(url)
+    {
+        return err(400, "bad_request", "return_url must be an http(s) URL");
+    }
+
+    // Enterprise licence gating and public per-IP registration limits apply identically to a
+    // callback registration — see this module's own `register` for why both exist; nothing
+    // about a callback changes either rule, so neither is duplicated here.
+    match state.config.mode {
+        Mode::Public => {
+            let day = today(now_secs());
+            let count = state.store.registrations_today(remote_ip, &day).unwrap_or(i64::MAX);
+            if count >= i64::from(state.config.limits.max_registrations_per_ip_per_day) {
+                return err(429, "too_many_endpoints", "too many registrations from this address today");
+            }
+        }
+        Mode::Enterprise => {
+            let licence_req = RegisterRequest {
+                sealing_key: req.sealing_key.clone(),
+                retention_secs: None,
+                licence_code: None,
+            };
+            if let Some(resp) = check_licence(state, &licence_req, &fingerprint).await {
+                return resp;
+            }
+        }
+        Mode::SelfHost => {}
+    }
+
+    let existing = state.store.count_callbacks(fingerprint.as_str()).unwrap_or(i64::MAX);
+    let limit = i64::from(state.config.callback_limits.max_callbacks_per_key);
+    // A repeat registration of a name this key already owns must never be refused just because
+    // the key is already at its cap — only a genuinely *new* name should ever hit this check.
+    let already_registered = state
+        .store
+        .list_callbacks(fingerprint.as_str())
+        .unwrap_or_default()
+        .iter()
+        .any(|c| c.name == req.name);
+    if existing >= limit && !already_registered {
+        return err(429, "too_many_endpoints", "this key already owns the maximum number of callbacks");
+    }
+
+    let retention = req
+        .retention_secs
+        .unwrap_or(state.config.callback_limits.default_retention_secs)
+        .min(state.config.callback_limits.max_retention_secs);
+    let now = i64::try_from(now_secs()).unwrap_or(0);
+
+    for _ in 0..5 {
+        let candidate = mint_callback_id();
+        match state.store.callback_exists(&candidate) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => return err(500, "internal_error", e.to_string()),
+        }
+        return match state.store.find_or_create_callback(
+            &candidate,
+            fingerprint.as_str(),
+            &key_line,
+            &req.name,
+            &req.sealing_key,
+            req.return_url.as_deref(),
+            retention,
+            now,
+        ) {
+            Ok((id, _was_new)) => ok(
+                201,
+                &RegisterCallbackResponse {
+                    url: state.config.callback_url(&id),
+                    id,
+                    retention_secs: retention,
+                },
+            ),
+            Err(e) => err(500, "internal_error", e.to_string()),
+        };
+    }
+    err(500, "internal_error", "could not mint a unique callback id")
+}
+
+// ---- GET /v1/callbacks — list ----------------------------------------------------------------
+
+pub fn callback_list(state: &AppState, headers: &HashMap<String, String>, path_and_query: &str, remote_ip: &str) -> Response {
+    let key = match authenticate(state, headers, "GET", path_and_query, b"", remote_ip) {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    let fingerprint = Fingerprint::of_key(&key);
+    match state.store.list_callbacks(fingerprint.as_str()) {
+        Ok(rows) => ok(200, &serde_json::json!({ "callbacks": rows.iter().map(callback_summary_json).collect::<Vec<_>>() })),
+        Err(e) => err(500, "internal_error", e.to_string()),
+    }
+}
+
+fn callback_summary_json(r: &CallbackSummary) -> serde_json::Value {
+    serde_json::json!({
+        "id": r.id,
+        "name": r.name,
+        "retention_secs": r.retention_secs,
+        "created_at": r.created_at,
+        "pending": r.pending,
+    })
+}
+
+// ---- DELETE /v1/callbacks/<id> — delete --------------------------------------------------------
+
+pub fn callback_delete(state: &AppState, headers: &HashMap<String, String>, path_and_query: &str, id: &str, remote_ip: &str) -> Response {
+    let key = match authenticate(state, headers, "DELETE", path_and_query, b"", remote_ip) {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    let fingerprint = Fingerprint::of_key(&key);
+    match state.store.delete_callback(id, fingerprint.as_str()) {
+        Ok(DeleteOutcome::Deleted) => Response {
+            status: 204,
+            body: String::new(),
+        },
+        Ok(DeleteOutcome::Forbidden) => err(403, "forbidden", "this callback belongs to a different key"),
+        Ok(DeleteOutcome::NotFound) => err(404, "not_found", format!("no such callback: {id}")),
+        Err(e) => err(500, "internal_error", e.to_string()),
+    }
+}
+
+// ---- GET /v1/callback-pull — long-poll, the node's only read path ------------------------------
+
+fn callback_pull_response(records: Vec<PulledCallbackRecord>) -> serde_json::Value {
+    let records: Vec<_> = records
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "callback_id": r.callback_id,
+                "received_at": r.received_at,
+                "sealed": {
+                    "ephemeral_pubkey": r.sealed.ephemeral_pubkey_b64(),
+                    "nonce": r.sealed.nonce_b64(),
+                    "ciphertext": r.sealed.ciphertext_b64(),
+                },
+            })
+        })
+        .collect();
+    serde_json::json!({ "records": records, "has_more": false })
+}
+
+/// `GET /v1/callback-pull` — the OAuth flow's own twin of [`pull`]: waits up to the callback
+/// limits' own `pull_long_poll_secs` for at least one record across every callback the caller's
+/// key owns, woken early by [`AppState::notify`] the same `Notify` ingress and webhook ingress
+/// both use — one waiter list for the whole relay, not two.
+pub async fn callback_pull(state: &AppState, headers: &HashMap<String, String>, path_and_query: &str, remote_ip: &str) -> Response {
+    let key = match authenticate(state, headers, "GET", path_and_query, b"", remote_ip) {
+        Ok(key) => key,
+        Err(resp) => return resp,
+    };
+    let fingerprint = Fingerprint::of_key(&key);
+    let batch = state.config.callback_limits.pull_batch_max;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(state.config.callback_limits.pull_long_poll_secs);
+    loop {
+        match state.store.pull_callbacks(fingerprint.as_str(), batch) {
+            Ok(records) if !records.is_empty() => return ok(200, &callback_pull_response(records)),
+            Ok(_) => {}
+            Err(e) => return err(500, "internal_error", e.to_string()),
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return ok(200, &callback_pull_response(Vec::new()));
+        }
+        tokio::select! {
+            () = state.notify.notified() => {}
+            () = tokio::time::sleep(remaining) => {}
+        }
+    }
+}
+
+// ---- GET /<id> — browser-facing callback ingress, unauthenticated ------------------------------
+
+/// The page a browser sees once a provider redirects it here — never more than this, by design:
+/// no account state, no "continue to app" link to a URL taken from the request (only ever the
+/// node's own `return_url`, set at registration, never a query param). See this crate's README,
+/// "Callback relay", "Honest limits" for why there is nothing more to show.
+fn signed_in_page(return_url: Option<&str>) -> String {
+    let continue_html = return_url
+        .filter(|u| valid_return_url(u))
+        .map(|u| format!(r#"<p><a href="{u}">Continue</a></p>"#))
+        .unwrap_or_default();
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Signed in</title></head>\
+         <body style=\"font-family:sans-serif;text-align:center;padding:4rem 1rem\">\
+         <p>You're signed in. You can close this tab.</p>{continue_html}</body></html>"
+    )
+}
+
+fn error_page(message: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sign-in problem</title></head>\
+         <body style=\"font-family:sans-serif;text-align:center;padding:4rem 1rem\">\
+         <p>{message}</p></body></html>"
+    )
+}
+
+/// `GET /<id>` — the exact URL a provider redirects the browser back to. Captures the raw query
+/// string only (`code`/`state`/`error` — whatever the provider sent), never a header or a body:
+/// a callback hit is a browser navigation, not an API call, and nothing here needs to be
+/// anything but the query the provider actually produced.
+///
+/// **Single-use, enforced here rather than left to the node's own pull**: at most one
+/// undelivered record per callback id at a time (the pending-cap check below) — a double
+/// navigation (a back-button, a provider that pings the URL twice) during the short window
+/// before the node's next pull is refused with [`error_page`] rather than silently queuing a
+/// second record a pull could deliver out of order, or overwriting the first one a legitimate
+/// in-flight login is still waiting on.
+///
+/// Returns `(status, html)` rather than a JSON [`Response`] — the one route in this whole crate
+/// a browser, not a machine, reads.
+pub fn callback_ingress(state: &AppState, callback_id: &str, query: &str) -> (u16, String) {
+    let callback = match state.store.get_callback(callback_id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return (404, error_page("This sign-in link is no longer valid.")),
+        Err(e) => return (500, error_page(&e.to_string())),
+    };
+
+    let now = i64::try_from(now_secs()).unwrap_or(0);
+    let recent = state.store.callback_records_since(callback_id, now - 60).unwrap_or(i64::MAX);
+    if recent >= i64::from(state.config.callback_limits.max_requests_per_minute_per_callback) {
+        return (429, error_page("Too many attempts. Please try again in a minute."));
+    }
+    let pending = state.store.pending_callback_count(callback_id).unwrap_or(i64::MAX);
+    if pending >= 1 {
+        return (
+            409,
+            error_page("A sign-in is already waiting to be picked up for this link. Try again in a moment."),
+        );
+    }
+
+    let record = query.as_bytes();
+    if record.len() as u64 > 8192 {
+        return (413, error_page("This request is too large."));
+    }
+    let Ok(sealing_public) = decode_sealing_key(&callback.sealing_key_b64) else {
+        return (500, error_page("This link is misconfigured."));
+    };
+
+    let expires_at = now + i64::try_from(callback.retention_secs).unwrap_or(i64::MAX);
+    #[allow(clippy::cast_possible_wrap)]
+    let byte_len = record.len() as i64;
+    match state
+        .store
+        .insert_sealed_callback_record(callback_id, &sealing_public, now, expires_at, byte_len, record)
+    {
+        Ok(()) => {
+            state.notify.notify_waiters();
+            (200, signed_in_page(callback.return_url.as_deref()))
+        }
+        Err(e) => (500, error_page(&e.to_string())),
     }
 }
 

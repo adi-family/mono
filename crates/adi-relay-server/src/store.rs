@@ -70,6 +70,37 @@ CREATE TABLE IF NOT EXISTS registrations_by_ip (
   count INTEGER NOT NULL,
   PRIMARY KEY (ip, day)
 );
+
+-- The OAuth callback relay's route family (ADI-MONO-248), a sibling of `endpoints`/`records`
+-- above, not a reuse of them: a callback is looked up by `(owner_fingerprint, name)` so
+-- registering the same name twice mints no second id (the one property a webhook endpoint
+-- deliberately doesn't have), and a callback record holds a browser redirect's query string,
+-- never a method/headers/body.
+CREATE TABLE IF NOT EXISTS callbacks (
+  id                 TEXT PRIMARY KEY,
+  owner_fingerprint  TEXT NOT NULL,
+  owner_key          TEXT NOT NULL,
+  sealing_key        TEXT NOT NULL,
+  name               TEXT NOT NULL,
+  return_url         TEXT,
+  retention_secs     INTEGER NOT NULL,
+  created_at         INTEGER NOT NULL,
+  UNIQUE (owner_fingerprint, name)
+);
+CREATE INDEX IF NOT EXISTS idx_callbacks_owner ON callbacks(owner_fingerprint);
+
+CREATE TABLE IF NOT EXISTS callback_records (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  callback_id       TEXT NOT NULL REFERENCES callbacks(id),
+  received_at       INTEGER NOT NULL,
+  expires_at        INTEGER NOT NULL,
+  byte_len          INTEGER NOT NULL,
+  ephemeral_pubkey  BLOB NOT NULL,
+  nonce             BLOB NOT NULL,
+  ciphertext        BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_callback_records_callback ON callback_records(callback_id);
+CREATE INDEX IF NOT EXISTS idx_callback_records_expires  ON callback_records(expires_at);
 ";
 
 #[derive(Debug)]
@@ -112,6 +143,39 @@ pub enum DeleteOutcome {
     Deleted,
     Forbidden,
     NotFound,
+}
+
+/// One registered callback (ADI-MONO-248) — a sibling of [`EndpointRow`], looked up by id for
+/// ingress/delete the same way, but never minted fresh on a repeat `register`: see
+/// [`Store::find_or_create_callback`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackRow {
+    pub id: String,
+    pub owner_fingerprint: String,
+    pub sealing_key_b64: String,
+    pub return_url: Option<String>,
+    pub retention_secs: u64,
+}
+
+/// `GET /v1/callbacks`'s own listing row — a sibling of [`EndpointSummary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackSummary {
+    pub id: String,
+    pub name: String,
+    pub retention_secs: u64,
+    pub created_at: i64,
+    pub pending: i64,
+}
+
+/// One record off `GET /v1/callback-pull` — a sibling of [`PulledRecord`], carrying `callback_id`
+/// instead of `endpoint_id` (the AAD this sealed with is `"<callback_id>|<record_id>"`, the same
+/// shape [`crate::seal::aad`] builds either way).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledCallbackRecord {
+    pub id: i64,
+    pub callback_id: String,
+    pub received_at: i64,
+    pub sealed: Sealed,
 }
 
 impl Store {
@@ -496,11 +560,254 @@ impl Store {
         self.lock()
             .execute("DELETE FROM registrations_by_ip WHERE day < ?1", params![before_day])
     }
+
+    // ---- callbacks (ADI-MONO-248: register/list/delete, the signed node-side calls) ---------
+
+    /// How many callbacks `owner_fingerprint` already owns — the `register`-time check against
+    /// the mode's `max_callbacks_per_key`.
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn count_callbacks(&self, owner_fingerprint: &str) -> rusqlite::Result<i64> {
+        self.lock().query_row(
+            "SELECT COUNT(*) FROM callbacks WHERE owner_fingerprint = ?1",
+            params![owner_fingerprint],
+            |row| row.get(0),
+        )
+    }
+
+    /// Register-by-name's idempotent core: if `owner_fingerprint` already registered `name`,
+    /// refresh its `sealing_key`/`return_url` in place and return the **existing** id (a node's
+    /// sealing key is stable for its lifetime — see this crate's own "no rotation" story — so
+    /// this almost never actually changes anything, but a defensive refresh costs nothing and
+    /// means a stale value can never linger). Otherwise insert a fresh row under `mint_id`
+    /// (the caller's id-collision retry loop owns minting, same division of labour as
+    /// [`Store::insert_endpoint`]). Returns `(id, was_new)`.
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    #[allow(clippy::too_many_arguments)] // one row's worth of columns; a params struct for a
+    // single call site buys nothing a doc comment doesn't already give.
+    pub fn find_or_create_callback(
+        &self,
+        mint_id: &str,
+        owner_fingerprint: &str,
+        owner_key: &str,
+        name: &str,
+        sealing_key_b64: &str,
+        return_url: Option<&str>,
+        retention_secs: u64,
+        created_at: i64,
+    ) -> rusqlite::Result<(String, bool)> {
+        let conn = self.lock();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM callbacks WHERE owner_fingerprint = ?1 AND name = ?2",
+                params![owner_fingerprint, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            conn.execute(
+                "UPDATE callbacks SET sealing_key = ?1, return_url = ?2 WHERE id = ?3",
+                params![sealing_key_b64, return_url, id],
+            )?;
+            return Ok((id, false));
+        }
+        conn.execute(
+            "INSERT INTO callbacks (id, owner_fingerprint, owner_key, sealing_key, name, return_url, retention_secs, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![mint_id, owner_fingerprint, owner_key, sealing_key_b64, name, return_url, retention_secs, created_at],
+        )?;
+        Ok((mint_id.to_string(), true))
+    }
+
+    /// Does `id` already exist? Used by `register`'s id-collision retry loop, exactly like
+    /// [`Store::endpoint_exists`].
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn callback_exists(&self, id: &str) -> rusqlite::Result<bool> {
+        self.lock()
+            .query_row("SELECT 1 FROM callbacks WHERE id = ?1", params![id], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+    }
+
+    /// Look up one callback by id, for the browser-ingress path and `delete`'s ownership check.
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn get_callback(&self, id: &str) -> rusqlite::Result<Option<CallbackRow>> {
+        self.lock()
+            .query_row(
+                "SELECT id, owner_fingerprint, sealing_key, return_url, retention_secs FROM callbacks WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(CallbackRow {
+                        id: row.get(0)?,
+                        owner_fingerprint: row.get(1)?,
+                        sealing_key_b64: row.get(2)?,
+                        return_url: row.get(3)?,
+                        retention_secs: row.get::<_, i64>(4)?.max(0).cast_unsigned(),
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Every callback `owner_fingerprint` owns, with its pending-record count — `GET
+    /// /v1/callbacks`.
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn list_callbacks(&self, owner_fingerprint: &str) -> rusqlite::Result<Vec<CallbackSummary>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.name, c.retention_secs, c.created_at,
+                    (SELECT COUNT(*) FROM callback_records r WHERE r.callback_id = c.id)
+             FROM callbacks c WHERE c.owner_fingerprint = ?1
+             ORDER BY c.created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![owner_fingerprint], |row| {
+            Ok(CallbackSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                retention_secs: row.get::<_, i64>(2)?.max(0).cast_unsigned(),
+                created_at: row.get(3)?,
+                pending: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Delete a callback and every one of its queued records — `Forbidden`/`NotFound` exactly
+    /// like [`Store::delete_endpoint`].
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn delete_callback(&self, id: &str, owner_fingerprint: &str) -> rusqlite::Result<DeleteOutcome> {
+        let conn = self.lock();
+        let owner: Option<String> = conn
+            .query_row("SELECT owner_fingerprint FROM callbacks WHERE id = ?1", params![id], |row| row.get(0))
+            .optional()?;
+        match owner {
+            None => Ok(DeleteOutcome::NotFound),
+            Some(owner) if owner != owner_fingerprint => Ok(DeleteOutcome::Forbidden),
+            Some(_) => {
+                conn.execute("DELETE FROM callback_records WHERE callback_id = ?1", params![id])?;
+                conn.execute("DELETE FROM callbacks WHERE id = ?1", params![id])?;
+                Ok(DeleteOutcome::Deleted)
+            }
+        }
+    }
+
+    // ---- callback records (browser ingress, node pull) ---------------------------------------
+
+    /// How many records are already queued for `callback_id` — the single-pending-record cap
+    /// a browser hit enforces before queuing a second: see `routes::callback_ingress`'s own doc
+    /// comment for why that cap is 1, not a configurable number the way a webhook endpoint's is.
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn pending_callback_count(&self, callback_id: &str) -> rusqlite::Result<i64> {
+        self.lock().query_row(
+            "SELECT COUNT(*) FROM callback_records WHERE callback_id = ?1",
+            params![callback_id],
+            |row| row.get(0),
+        )
+    }
+
+    /// How many records `callback_id` has accepted since `since` (unix seconds) — the ingress
+    /// rate limit, exactly like [`Store::records_since`].
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn callback_records_since(&self, callback_id: &str, since: i64) -> rusqlite::Result<i64> {
+        self.lock().query_row(
+            "SELECT COUNT(*) FROM callback_records WHERE callback_id = ?1 AND received_at >= ?2",
+            params![callback_id, since],
+            |row| row.get(0),
+        )
+    }
+
+    /// Seal `plaintext` (the browser's raw query string) to `sealing_public` and store it for
+    /// `callback_id` — the browser-ingress path, atomic the same way [`Store::insert_sealed_record`]
+    /// is and for the same reason (the AAD binds to a row id SQLite only assigns at insert time).
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn insert_sealed_callback_record(
+        &self,
+        callback_id: &str,
+        sealing_public: &[u8; 32],
+        received_at: i64,
+        expires_at: i64,
+        byte_len: i64,
+        plaintext: &[u8],
+    ) -> rusqlite::Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO callback_records (callback_id, received_at, expires_at, byte_len, ephemeral_pubkey, nonce, ciphertext)
+             VALUES (?1, ?2, ?3, ?4, x'', x'', x'')",
+            params![callback_id, received_at, expires_at, byte_len],
+        )?;
+        let record_id = conn.last_insert_rowid();
+        let sealed = adi_relay::seal::seal(sealing_public, callback_id, record_id, plaintext);
+        conn.execute(
+            "UPDATE callback_records SET ephemeral_pubkey = ?1, nonce = ?2, ciphertext = ?3 WHERE id = ?4",
+            params![sealed.ephemeral_pubkey.as_slice(), sealed.nonce.as_slice(), sealed.ciphertext, record_id],
+        )?;
+        Ok(())
+    }
+
+    /// Delete-at-handout, across every callback `owner_fingerprint` owns — the same
+    /// `DELETE … RETURNING` shape [`Store::pull`] uses, batched at a small fixed cap (a node's
+    /// OAuth flow is one code at a time, never a webhook's bursty volume, so there is no
+    /// operator-configurable `batch` param on the wire contract for this call either).
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn pull_callbacks(&self, owner_fingerprint: &str, batch_max: u32) -> rusqlite::Result<Vec<PulledCallbackRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "DELETE FROM callback_records WHERE id IN (
+                SELECT r.id FROM callback_records r JOIN callbacks c ON c.id = r.callback_id
+                WHERE c.owner_fingerprint = ?1
+                ORDER BY r.id ASC LIMIT ?2
+             )
+             RETURNING id, callback_id, received_at, ephemeral_pubkey, nonce, ciphertext",
+        )?;
+        let rows = stmt.query_map(params![owner_fingerprint, batch_max], |row| {
+            Ok(PulledCallbackRecord {
+                id: row.get(0)?,
+                callback_id: row.get(1)?,
+                received_at: row.get(2)?,
+                sealed: Sealed {
+                    ephemeral_pubkey: row.get::<_, Vec<u8>>(3)?.try_into().unwrap_or_default(),
+                    nonce: row.get::<_, Vec<u8>>(4)?.try_into().unwrap_or_default(),
+                    ciphertext: row.get(5)?,
+                },
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Purge every callback record whose `expires_at` has passed — a sibling of
+    /// [`Store::purge_expired_records`], run by the same sweep.
+    ///
+    /// # Errors
+    /// Any `rusqlite` error.
+    pub fn purge_expired_callback_records(&self, now: i64) -> rusqlite::Result<usize> {
+        self.lock()
+            .execute("DELETE FROM callback_records WHERE expires_at < ?1", params![now])
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
     fn store() -> Store {
         Store::open_in_memory().expect("open")
@@ -720,5 +1027,99 @@ mod tests {
         assert!(!s.endpoint_exists("wh_a").unwrap());
         s.insert_endpoint("wh_a", "fp1", "k", "seal", 300, 1000).unwrap();
         assert!(s.endpoint_exists("wh_a").unwrap());
+    }
+
+    // ---- callbacks (ADI-MONO-248) ----------------------------------------------------------
+
+    #[test]
+    fn find_or_create_callback_mints_once_and_is_idempotent_by_name() {
+        let s = store();
+        let (id1, was_new1) = s
+            .find_or_create_callback("cb_a", "fp1", "k", "google/MY_TOKEN", "seal1", None, 600, 1000)
+            .expect("first register");
+        assert_eq!(id1, "cb_a");
+        assert!(was_new1);
+
+        // Same owner, same name, a different candidate mint id and a changed sealing key (the
+        // node refreshed its own key material) — still the same id back, and the row's sealing
+        // key is refreshed in place rather than a second row minted.
+        let (id2, was_new2) = s
+            .find_or_create_callback("cb_b", "fp1", "k", "google/MY_TOKEN", "seal2", Some("https://app/done"), 600, 2000)
+            .expect("second register");
+        assert_eq!(id2, "cb_a", "the same (owner, name) must always resolve to the same id");
+        assert!(!was_new2);
+        assert_eq!(s.count_callbacks("fp1").unwrap(), 1, "never a second row for the same name");
+
+        let row = s.get_callback("cb_a").unwrap().expect("present");
+        assert_eq!(row.sealing_key_b64, "seal2", "a repeat register refreshes the sealing key");
+        assert_eq!(row.return_url.as_deref(), Some("https://app/done"));
+    }
+
+    #[test]
+    fn find_or_create_callback_mints_distinct_ids_for_distinct_names_or_owners() {
+        let s = store();
+        let (id_a, _) = s.find_or_create_callback("cb_a", "fp1", "k", "x/NAME_A", "seal", None, 600, 1000).unwrap();
+        let (id_b, _) = s.find_or_create_callback("cb_b", "fp1", "k", "x/NAME_B", "seal", None, 600, 1000).unwrap();
+        assert_ne!(id_a, id_b, "different names under the same owner get different ids");
+        let (id_c, _) = s.find_or_create_callback("cb_c", "fp2", "k", "x/NAME_A", "seal", None, 600, 1000).unwrap();
+        assert_ne!(id_a, id_c, "the same name under a different owner gets a different id too");
+        assert_eq!(s.count_callbacks("fp1").unwrap(), 2);
+    }
+
+    #[test]
+    fn callback_list_and_delete_round_trip() {
+        let s = store();
+        s.find_or_create_callback("cb_a", "fp1", "k", "x/NAME", "seal", None, 600, 1000).unwrap();
+        let list = s.list_callbacks("fp1").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "cb_a");
+        assert_eq!(list[0].name, "x/NAME");
+        assert_eq!(list[0].pending, 0);
+
+        assert_eq!(s.delete_callback("cb_a", "fp-other").unwrap(), DeleteOutcome::Forbidden);
+        assert_eq!(s.delete_callback("cb_missing", "fp1").unwrap(), DeleteOutcome::NotFound);
+        assert_eq!(s.delete_callback("cb_a", "fp1").unwrap(), DeleteOutcome::Deleted);
+        assert!(s.get_callback("cb_a").unwrap().is_none());
+    }
+
+    #[test]
+    fn callback_ingress_and_pull_round_trips_through_the_seal_and_deletes_at_handout() {
+        let (sealing_public, sealing_secret) = node();
+        let s = store();
+        s.find_or_create_callback(
+            "cb_a",
+            "fp1",
+            "k",
+            "x/NAME",
+            &base64::engine::general_purpose::STANDARD.encode(sealing_public),
+            None,
+            600,
+            1000,
+        )
+        .unwrap();
+        s.insert_sealed_callback_record("cb_a", &sealing_public, 1_111, 9_999, 17, b"code=abc&state=xyz")
+            .unwrap();
+        assert_eq!(s.pending_callback_count("cb_a").unwrap(), 1);
+
+        let pulled = s.pull_callbacks("fp1", 10).expect("pull");
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].callback_id, "cb_a");
+        let secret = x25519_dalek::StaticSecret::from(sealing_secret);
+        let opened = adi_relay::seal::open(&secret, "cb_a", pulled[0].id, &pulled[0].sealed).expect("open");
+        assert_eq!(&*opened, b"code=abc&state=xyz");
+
+        assert!(s.pull_callbacks("fp1", 10).unwrap().is_empty(), "delete-at-handout");
+        assert_eq!(s.pending_callback_count("cb_a").unwrap(), 0);
+    }
+
+    #[test]
+    fn purge_expired_callback_records_removes_only_whats_expired() {
+        let (sealing_public, _secret) = node();
+        let s = store();
+        s.find_or_create_callback("cb_a", "fp1", "k", "x/NAME", "seal", None, 600, 1000).unwrap();
+        s.insert_sealed_callback_record("cb_a", &sealing_public, 1, 50, 1, b"old").unwrap();
+        s.insert_sealed_callback_record("cb_a", &sealing_public, 1, 500, 1, b"new").unwrap();
+        assert_eq!(s.purge_expired_callback_records(100).unwrap(), 1);
+        assert_eq!(s.pull_callbacks("fp1", 10).unwrap().len(), 1, "only the unexpired one is left");
     }
 }

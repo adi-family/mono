@@ -21,6 +21,9 @@ pub fn purge_once(state: &AppState) {
     if let Err(e) = state.store.purge_expired_records(now) {
         tracing::warn!(error = %e, "purging expired records failed");
     }
+    if let Err(e) = state.store.purge_expired_callback_records(now) {
+        tracing::warn!(error = %e, "purging expired callback records failed");
+    }
     if let Err(e) = state.store.purge_expired_nonces(now) {
         tracing::warn!(error = %e, "purging expired nonces failed");
     }

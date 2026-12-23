@@ -169,6 +169,30 @@ pub async fn write_text(stream: &mut TcpStream, status: u16, text: &str) -> anyh
     Ok(())
 }
 
+/// Write an HTML response — the browser-facing callback-ingress page
+/// (`routes::callback_ingress`), the one place this service renders anything for a human to
+/// read rather than a machine to parse.
+///
+/// # Errors
+/// Fails if the socket write fails.
+pub async fn write_html(stream: &mut TcpStream, status: u16, html: &str) -> anyhow::Result<()> {
+    let reason = reason_phrase(status);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {len}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\
+         \r\n",
+        len = html.len(),
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(html.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",

@@ -4,15 +4,46 @@
 
 > Client half of the webhook relay (ADI-MONO-220/222/227): a node's own ed25519 signing key and X25519 sealing key, request signing against the relay's wire contract, sealed-box open/seal, OpenSSH rendering/parsing of the public signing key, and the register/deregister HTTP calls a trigger save or delete makes (register module). Used by adi-app (the poller, the panel's save) and adi-cli (the node side, ADI-MONO-223, and `triggers save`'s own save) as well as by adi-relay-server (verification and sealing, never a node's own keys or the register module's HTTP calls).
 
-6 structs · 4 enums across 5 files.
+8 structs · 4 enums across 6 files.
 
 ## Index
 
+- [`src/callback.rs`](#srccallbackrs) — `RegisteredCallback`, `PulledCallback`
 - [`src/keys.rs`](#srckeysrs) — `RelayIdentity`
 - [`src/openssh.rs`](#srcopensshrs) — `ParseError`, `Fingerprint`
 - [`src/register.rs`](#srcregisterrs) — `Registered`, `Cleanup`, `Plan`
 - [`src/seal.rs`](#srcsealrs) — `Sealed`, `OpenError`
 - [`src/sign.rs`](#srcsignrs) — `SignedRequest`, `VerifyError`
+
+---
+
+## `src/callback.rs`
+
+### struct `RegisteredCallback`
+
+A freshly (or previously) registered callback endpoint.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredCallback {
+    pub id: String,
+    pub url: String,
+}
+```
+
+### struct `PulledCallback`
+
+One record off `GET /v1/callback-pull`, decoded from the wire — the sealed envelope opens to the browser's raw query string (`code=…&state=…`, or `error=…`), never a method or headers: a callback ingress captures nothing else.
+
+```rust
+#[derive(Debug, Clone)]
+pub struct PulledCallback {
+    pub id: i64,
+    pub callback_id: String,
+    pub received_at: i64,
+    pub sealed: Sealed,
+}
+```
 
 ---
 
