@@ -5,9 +5,14 @@
 //! that project's runs). The page lists names and descriptions only — a value is shown solely
 //! after an explicit Reveal from the row's menu, and never persists across a reload.
 //!
-//! A value can be **typed** or **obtained through an OAuth flow**: choosing OAuth sends the user
-//! to the [`oauth-router`](https://oauth-router.withadi.dev) worker, which returns the token in
-//! the redirect fragment; the page captures it and stores it via `/api/secrets/set-oauth`. An
+//! A value can be **typed**, **obtained through an OAuth flow** (via the shared
+//! [`oauth-router`](https://oauth-router.withadi.dev) worker), or **obtained via the callback
+//! relay** (ADI-MONO-248): this node registers its own stable callback URL on
+//! `callback.withadi.dev`, exchanges the code itself, and stores the result the same way —
+//! the difference is where the client secret lives (this node's own `adi-secrets`, never a
+//! shared worker) and that no browser redirect fragment is involved, just `/api/oauth/*` polling.
+//! Choosing OAuth sends the user to the oauth-router worker, which returns the token in the
+//! redirect fragment; the page captures it and stores it via `/api/secrets/set-oauth`. An
 //! OAuth secret shows a provider tag with its expiry, and can be **refreshed** (server-side,
 //! using its stored refresh token) or **re-authorized**.
 //!
@@ -85,6 +90,7 @@ pub(crate) fn secret_create_form(
 ) -> AnyView {
     let text_project = project.clone();
     let oauth_project = project.clone();
+    let relay_project = project.clone();
     view! {
         <div class="adi-form">
             <div class="adi-field">
@@ -92,6 +98,7 @@ pub(crate) fn secret_create_form(
                 <div class="adi-segmented" role="group" aria-label="Where the value comes from">
                     {source_toggle_button(form, "text", "Typed")}
                     {source_toggle_button(form, "oauth", "OAuth")}
+                    {source_toggle_button(form, "relay", "Callback relay")}
                 </div>
             </div>
             <TextField id="secret-name" label="Name" mono=true placeholder="API_KEY"
@@ -103,10 +110,10 @@ pub(crate) fn secret_create_form(
                     placeholder="global" hint="A project id scopes it to that project's runs."
                     value=form.project />
             })}
-            {move || if form.source.get() == "oauth" {
-                oauth_authorize_row(state, form, oauth_project.clone())
-            } else {
-                text_value_row(state, form, text_project.clone())
+            {move || match form.source.get().as_str() {
+                "oauth" => oauth_authorize_row(state, form, oauth_project.clone()),
+                "relay" => relay_authorize_row(state, form, relay_project.clone()),
+                _ => text_value_row(state, form, text_project.clone()),
             }}
         </div>
     }
@@ -166,6 +173,171 @@ fn oauth_authorize_row(state: State, form: SecretsForm, project: Option<String>)
         </p>
     }
     .into_any()
+}
+
+/// The callback-relay branch of the create form (ADI-MONO-248): a provider picker (X first,
+/// since the `DevRel` dashboard's own worked example is X), the Connect button, and a status
+/// line the background poll loop updates. Unlike the OAuth-router branch above, this node
+/// registers its own callback URL and exchanges the code itself — nothing but this node and
+/// the provider ever see the client secret or the code.
+fn relay_authorize_row(state: State, form: SecretsForm, project: Option<String>) -> AnyView {
+    let callback_url_project = project.clone();
+    view! {
+        <div class="adi-field">
+            <label class="adi-field__label" for="secret-relay-provider">"Provider"</label>
+            <select class="adi-input" id="secret-relay-provider"
+                prop:value=move || current_relay_provider(form)
+                on:change=move |ev| form.provider.set(event_target_value(&ev))>
+                <option value="x">"X"</option>
+                <option value="google">"Google"</option>
+                <option value="github">"GitHub"</option>
+                <option value="slack">"Slack"</option>
+            </select>
+        </div>
+        <button class="adi-btn adi-btn--primary" type="button" prop:disabled=move || form.busy.get()
+            on:click=move |_| start_relay_oauth(state, form, project.clone())>
+            {move || format!("Connect {}", provider_label(&current_relay_provider(form)))}
+        </button>
+        <button class="adi-btn adi-btn--ghost" type="button" prop:disabled=move || form.busy.get()
+            on:click=move |_| show_relay_callback_url(state, form, callback_url_project.clone())>
+            "Show callback URL"
+        </button>
+        {move || form.relay_status.get().map(|msg| view! { <p class="adi-hint">{msg}</p> }.into_any())}
+        <p class="adi-hint">
+            "Opens the provider in a new tab. This node pulls the result back through "
+            <code>"callback.withadi.dev"</code>
+            " — no inbound connection to this machine is needed. Set "
+            <code>{move || format!("{}_CLIENT_ID", current_relay_provider(form).to_uppercase())}</code>
+            " and "
+            <code>{move || format!("{}_CLIENT_SECRET", current_relay_provider(form).to_uppercase())}</code>
+            " first (as typed secrets, same scope), and register the callback URL this prints "
+            "with the provider — it stays the same across logins."
+        </p>
+    }
+    .into_any()
+}
+
+/// The provider currently selected for the callback-relay branch, defaulting to `x` —
+/// deliberately not sharing [`current_provider`]'s own `google` default, since the two branches
+/// are shown one at a time and each should default to its own most likely choice.
+fn current_relay_provider(form: SecretsForm) -> String {
+    let p = form.provider.get();
+    if p.is_empty() || matches!(p.as_str(), "x" | "google" | "github" | "slack") {
+        if p.is_empty() { "x".to_string() } else { p }
+    } else {
+        "x".to_string()
+    }
+}
+
+/// Register (idempotently) and show this node's stable callback URL for the name/provider
+/// currently in the form — the same thing `adi-mono secrets oauth callback-url` prints, for a
+/// human who wants to paste it into a provider's portal before they even have a client id to put
+/// in `adi-secrets`.
+fn show_relay_callback_url(state: State, form: SecretsForm, scoped: Option<String>) {
+    let name = form.name.get().trim().to_string();
+    if name.is_empty() {
+        state
+            .flash
+            .set(Some(Flash::err("A secret name is required.".to_string())));
+        return;
+    }
+    let provider = current_relay_provider(form);
+    let project = resolve_scope(form, scoped.as_ref());
+    form.relay_status.set(Some("Looking up the callback URL…".to_string()));
+    spawn_local(async move {
+        match fetch::oauth_callback_url(name, provider, project).await {
+            Ok(url) => form.relay_status.set(Some(format!("Callback URL: {url}"))),
+            Err(e) => form.relay_status.set(Some(format!("Error: {e}"))),
+        }
+    });
+}
+
+/// Begin a callback-relay sign-in: open a blank tab synchronously (inside this click handler, so
+/// it counts as a user gesture and isn't popup-blocked — see `oauth_initiate`'s own note on
+/// the same trick for the router flow), then once `/api/oauth/start` answers, point that tab at
+/// the real authorize URL and start polling.
+fn start_relay_oauth(state: State, form: SecretsForm, scoped: Option<String>) {
+    let name = form.name.get().trim().to_string();
+    if name.is_empty() {
+        state
+            .flash
+            .set(Some(Flash::err("A secret name is required.".to_string())));
+        return;
+    }
+    let provider = current_relay_provider(form);
+    let project = resolve_scope(form, scoped.as_ref());
+    let description = form.description.get().trim().to_string();
+    let description = (!description.is_empty()).then_some(description);
+
+    let opened = web_sys::window().and_then(|w| w.open_with_url_and_target("about:blank", "_blank").ok()).flatten();
+    form.busy.set(true);
+    form.relay_status.set(Some("Starting…".to_string()));
+    spawn_local(async move {
+        let body = adi_webapp_api::types::StartOAuthFlow {
+            name,
+            provider,
+            project,
+            scope: None,
+            description,
+        };
+        match fetch::oauth_start(body).await {
+            Ok(started) => {
+                if let Some(win) = opened.as_ref() {
+                    let _ = win.location().set_href(&started.authorize_url);
+                }
+                form.relay_status.set(Some("Waiting for sign-in…".to_string()));
+                spawn_local(poll_oauth_flow(state, form, started.flow_id));
+            }
+            Err(e) => {
+                if let Some(win) = opened.as_ref() {
+                    let _ = win.close();
+                }
+                form.relay_status.set(Some(format!("Error: {e}")));
+                form.busy.set(false);
+            }
+        }
+    });
+}
+
+/// Poll a callback-relay flow's status every 1.5s until it reaches a terminal state, then refresh
+/// the secrets list on success — `status` alone never carries a fresh `SecretsState` the way
+/// every other secrets mutation does, since starting a flow doesn't change what's stored until
+/// `Done`.
+async fn poll_oauth_flow(state: State, form: SecretsForm, flow_id: String) {
+    loop {
+        gloo_timers::future::TimeoutFuture::new(1_500).await;
+        match fetch::oauth_status(&flow_id).await {
+            Ok(adi_webapp_api::types::OAuthFlowStatusDto::Pending) => {
+                form.relay_status.set(Some("Waiting for sign-in…".to_string()));
+            }
+            Ok(adi_webapp_api::types::OAuthFlowStatusDto::Exchanging) => {
+                form.relay_status.set(Some("Exchanging the code…".to_string()));
+            }
+            Ok(adi_webapp_api::types::OAuthFlowStatusDto::Done { name }) => {
+                form.relay_status.set(Some(format!("Connected — stored as {name}.")));
+                form.busy.set(false);
+                if let Ok(fresh) = fetch::secrets().await {
+                    state.secrets.set(Some(fresh));
+                }
+                return;
+            }
+            Ok(adi_webapp_api::types::OAuthFlowStatusDto::Error { message }) => {
+                form.relay_status.set(Some(format!("Error: {message}")));
+                form.busy.set(false);
+                return;
+            }
+            Ok(adi_webapp_api::types::OAuthFlowStatusDto::Unknown) => {
+                form.relay_status.set(Some("Lost track of this sign-in.".to_string()));
+                form.busy.set(false);
+                return;
+            }
+            Err(e) => {
+                form.relay_status.set(Some(format!("Error: {e}")));
+                form.busy.set(false);
+                return;
+            }
+        }
+    }
 }
 
 /// The selectable access scopes for a provider, as `(scope, label)` — rendered as checkboxes.

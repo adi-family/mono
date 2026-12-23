@@ -21,7 +21,8 @@ use adi_webapp_api::types::{
     LlmCallDetail, LlmCallRef, LlmCalls, LlmQuery, LlmSummary, MarketplaceDone, MarketplaceState,
     MeshForwardRef, MeshListenRef, MeshPeerRef, MeshPortRef, MeshState, MetaState, NewDashboard,
     NewKnowledgeBase, NewKnowledgeNote, NewProject, NewProjectHook, NewService, NewTask, NewTool,
-    NewWorkspace, NodeServiceRef, PauseChannel, PortsState, ProjectDetail, ProjectHookLog,
+    NewWorkspace, NodeServiceRef, OAuthCallbackUrlRequest, OAuthCallbackUrlResponse, OAuthFlowStatusDto,
+    PauseChannel, PortsState, ProjectDetail, ProjectHookLog,
     ProjectHookRef, ProjectHookRunResult, ProjectRef, ProjectRenamed, ProjectsState, PromptsOf, QueueMode,
     RealtimeSessionDto, RealtimeSessionRequest,
     RelayKey, ReleaseResponse, RenameProject, RenameRun, ReplyToRun, ReserveResponse, RevealedSecret,
@@ -31,7 +32,8 @@ use adi_webapp_api::types::{
     SaveEmbeddingSettings, SaveLlmBackend, SaveLlmSettings, SaveTrigger, SecretRef, SecretsState,
     SetAutoTitle, SetDashboardProject, SetGoal, SetOAuthSecret, SetRunLimit, SetSecret,
     SetSharedAssets, SetSpawnPolicy, SetSystemPower, SetUsageEvents, SharedAssetsMode, SharedAssetsState,
-    SimulateAgent, SimulateTurn, SpawnRuleEdit, StarRun, StartMarketplaceApp,
+    SimulateAgent, SimulateTurn, SpawnRuleEdit, StarRun, StartMarketplaceApp, StartOAuthFlow,
+    StartedOAuthFlow,
     StartMarketplaceService, StartResult, StartService, StopResult, SystemStatus, TaskRef,
     TasksState, TestEmbeddingBackend,
     TestLlmBackend, TestResultDto, ToolRef, ToolRunResult, ToolScript, ToolsState, Transcript,
@@ -581,6 +583,29 @@ pub async fn set_oauth_secret(body: SetOAuthSecret) -> Result<SecretsState, Stri
 /// refresh token never reaches the browser.
 pub async fn refresh_secret(project: Option<String>, name: String) -> Result<SecretsState, String> {
     post("/api/secrets/refresh", &SecretRef { project, name }).await
+}
+
+// OAuth via the callback relay (ADI-MONO-248) — a separate value source from the oauth-router
+// flow above: this node registers its own callback URL and exchanges the code itself, never
+// through oauth-router. `start`/`callback_url` don't return a fresh `SecretsState` the way every
+// other secrets mutation does, because starting a flow doesn't change what's stored yet — only
+// `status` reaching `Done` does, which the caller notices by polling and then re-fetching
+/// [`secrets`] itself.
+
+/// Register (idempotently) this node's stable callback URL for `(provider, project, name)`.
+pub async fn oauth_callback_url(name: String, provider: String, project: Option<String>) -> Result<String, String> {
+    let resp: OAuthCallbackUrlResponse = post("/api/oauth/callback-url", &OAuthCallbackUrlRequest { name, provider, project }).await?;
+    Ok(resp.callback_url)
+}
+
+/// Start an OAuth sign-in through the callback relay.
+pub async fn oauth_start(body: StartOAuthFlow) -> Result<StartedOAuthFlow, String> {
+    post("/api/oauth/start", &body).await
+}
+
+/// Poll one flow's status.
+pub async fn oauth_status(flow_id: &str) -> Result<OAuthFlowStatusDto, String> {
+    get(&format!("/api/oauth/status?flow={flow_id}")).await
 }
 
 // The shared SQLite store. `query` and `exec` are separate endpoints because the server holds a

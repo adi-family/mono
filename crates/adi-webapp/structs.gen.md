@@ -2144,6 +2144,7 @@ pub(crate) struct SecretsForm {
     pub(crate) scopes: RwSignal<Vec<String>>,
     pub(crate) busy: RwSignal<bool>,
     pub(crate) revealed: RwSignal<BTreeMap<String, String>>,
+    pub(crate) relay_status: RwSignal<Option<String>>,
 }
 ```
 

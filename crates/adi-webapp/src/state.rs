@@ -1105,6 +1105,9 @@ pub(crate) struct SecretsForm {
     /// Revealed plaintext values, keyed by `reveal_key(project, name)`. Empty by default; a row
     /// masks its value until its key is present here.
     pub(crate) revealed: RwSignal<BTreeMap<String, String>>,
+    /// The callback-relay flow's own status line (ADI-MONO-248) — `None` until "Connect" is
+    /// pressed, then a short human-readable progress message until the flow finishes.
+    pub(crate) relay_status: RwSignal<Option<String>>,
 }
 
 impl SecretsForm {
@@ -1125,6 +1128,7 @@ impl SecretsForm {
             ]),
             busy: RwSignal::new(false),
             revealed: RwSignal::new(BTreeMap::new()),
+            relay_status: RwSignal::new(None),
         }
     }
 
