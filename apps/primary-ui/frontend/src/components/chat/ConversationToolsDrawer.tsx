@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  ChartGantt,
   Check,
   CheckCircle2,
   Coins,
@@ -20,9 +21,18 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
-import { Badge, Button, Card, Input, Textarea, cn } from "@design-system/ui";
+import {
+  Autocomplete,
+  Badge,
+  Button,
+  Card,
+  Input,
+  Textarea,
+  cn,
+  type ChoiceOption,
+} from "@design-system/ui";
 
 import {
   PTY_SPECIAL_KEYS,
@@ -48,9 +58,21 @@ import {
   type PtyAgentPeek,
 } from "../../lib/agent-tools";
 import { formatTokenCount } from "../../lib/analytics";
+import { getAgents, savedAgents } from "../../lib/app-chat/agents";
 import type { Agent, ConversationRef } from "../../lib/app-chat/types";
+import { isLaunchable } from "../../lib/app-chat-model";
+import { chatQueryKeys } from "../../lib/app-chat-queries";
+import { TraceTimelineView } from "../trace/TraceTimelineView";
 
-export type ConversationToolTab = "goals" | "review" | "tokens" | "prompt" | "terminal";
+export type ConversationToolTab =
+  "goals" | "review" | "tokens" | "prompt" | "timeline" | "terminal";
+
+export function conversationTraceHref(conversation: ConversationRef): string {
+  const params = new URLSearchParams();
+  if (conversation.source) params.set("node", conversation.source);
+  params.set("agent", conversation.agent);
+  return `/chats/${encodeURIComponent(conversation.runId)}/trace?${params.toString()}`;
+}
 
 export interface ConversationToolsDrawerProps {
   open: boolean;
@@ -400,6 +422,39 @@ function GoalsTab({ conversation }: { conversation: ConversationRef }) {
 
 // ---- Tab 2: Review -------------------------------------------------------------------------
 
+export function reviewerAgentOptions(agents: readonly Agent[]): ChoiceOption[] {
+  return [...agents]
+    .filter(isLaunchable)
+    .sort((a, b) => {
+      const aDefault = a.name === "adi-agent";
+      const bDefault = b.name === "adi-agent";
+      if (aDefault !== bDefault) return aDefault ? -1 : 1;
+      return (
+        Number(Boolean(b.starred)) - Number(Boolean(a.starred)) ||
+        (a.displayName ?? a.name).localeCompare(b.displayName ?? b.name) ||
+        a.name.localeCompare(b.name)
+      );
+    })
+    .map((agent) => {
+      const label = agent.displayName?.trim() || agent.name;
+      const details: string[] = [];
+      if (label !== agent.name) details.push(agent.name);
+      if (agent.name === "adi-agent") details.push("default");
+      if (agent.project) details.push(agent.project);
+      return {
+        value: agent.name,
+        label,
+        description: details.length > 0 ? details.join(" · ") : undefined,
+        keywords: [
+          agent.name,
+          ...(agent.displayName ? [agent.displayName] : []),
+          ...(agent.project ? [agent.project] : []),
+          ...(agent.name === "adi-agent" ? ["default"] : []),
+        ],
+      };
+    });
+}
+
 function ReviewTab({
   conversation,
   onOpenConversation,
@@ -407,10 +462,33 @@ function ReviewTab({
   conversation: ConversationRef;
   onOpenConversation?: (ref: ConversationRef) => void;
 }) {
-  const [reviewer, setReviewer] = useState("");
+  const [reviewer, setReviewer] = useState<ChoiceOption | null>(null);
+  const [focus, setFocus] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState<AgentReviewStarted | null>(null);
+
+  const agentsQuery = useQuery({
+    queryKey: chatQueryKeys.agents(conversation.source),
+    queryFn: ({ signal }) => getAgents(signal, conversation.source),
+    staleTime: 30_000,
+    retry: false,
+    initialData: () => savedAgents(conversation.source)?.data,
+    initialDataUpdatedAt: () => savedAgents(conversation.source)?.savedAt,
+  });
+
+  const reviewerOptions = useMemo(
+    () => reviewerAgentOptions(agentsQuery.data ?? []),
+    [agentsQuery.data],
+  );
+
+  useEffect(() => {
+    setReviewer(null);
+  }, [conversation.source]);
+
+  useEffect(() => {
+    setFocus("");
+  }, [conversation.source, conversation.agent, conversation.runId]);
 
   const handleStartReview = async () => {
     if (busy) return;
@@ -418,7 +496,8 @@ function ReviewTab({
     setError(null);
     try {
       const res = await reviewAgentRun(conversation.agent, conversation.runId, {
-        reviewer: reviewer.trim() || undefined,
+        reviewer: reviewer?.value.trim() || undefined,
+        focus: focus.trim() || undefined,
         source: conversation.source,
       });
       setStarted(res);
@@ -446,14 +525,30 @@ function ReviewTab({
           <label htmlFor="conv-reviewer-input" className="text-xs font-medium">
             Reviewer agent (optional)
           </label>
-          <Input
+          <Autocomplete
             id="conv-reviewer-input"
             size="sm"
-            mono
+            options={reviewerOptions}
+            value={reviewer}
+            onValueChange={setReviewer}
             disabled={busy}
             placeholder="adi-agent (default)"
-            value={reviewer}
-            onChange={(e) => setReviewer(e.target.value)}
+            emptyMessage={agentsQuery.isLoading ? "Loading agents…" : "No matching agents."}
+            clearLabel="Reset to default reviewer"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="conv-review-focus" className="text-xs font-medium">
+            Review focus area (optional)
+          </label>
+          <Textarea
+            id="conv-review-focus"
+            rows={3}
+            disabled={busy}
+            placeholder="e.g. Why did it loop on auth errors, or which repeated steps should become a tool?"
+            value={focus}
+            onChange={(e) => setFocus(e.target.value)}
           />
         </div>
 
@@ -1078,6 +1173,7 @@ export function ConversationToolsDrawer({
   initialTab = "goals",
   onOpenConversation,
 }: ConversationToolsDrawerProps) {
+  const navigate = useNavigate();
   const isPty = Boolean(agent?.caps?.interactive || agent?.backend?.startsWith("pty:"));
   const [tab, setTab] = useState<ConversationToolTab>(initialTab);
 
@@ -1090,7 +1186,7 @@ export function ConversationToolsDrawer({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !event.defaultPrevented) onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -1103,6 +1199,12 @@ export function ConversationToolsDrawer({
       { id: "tokens" as const, label: "Tokens", icon: Coins },
       { id: "prompt" as const, label: "Prompt", icon: FileText },
       {
+        id: "timeline" as const,
+        label: "Timeline",
+        title: "Execution Timeline (timings, spawns, waits, problems)",
+        icon: ChartGantt,
+      },
+      {
         id: "terminal" as const,
         label: isPty ? "Terminal" : "PTY",
         icon: Terminal,
@@ -1112,6 +1214,8 @@ export function ConversationToolsDrawer({
   );
 
   if (!open) return null;
+
+  const isTimeline = tab === "timeline";
 
   return (
     <div
@@ -1129,7 +1233,13 @@ export function ConversationToolsDrawer({
       />
 
       {/* Drawer panel */}
-      <aside className="bg-background relative z-10 flex h-full w-full max-w-lg flex-col border-l shadow-2xl">
+      <aside
+        data-slot="conversation-tools-panel"
+        className={cn(
+          "bg-background relative z-10 flex h-full w-full flex-col border-l shadow-2xl transition-[max-width] duration-200",
+          isTimeline ? "max-w-5xl" : "max-w-lg",
+        )}
+      >
         <header className="flex items-center justify-between gap-2 border-b px-4 py-3">
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold">
@@ -1165,6 +1275,8 @@ export function ConversationToolsDrawer({
                 key={item.id}
                 type="button"
                 role="tab"
+                data-tab={item.id}
+                title={"title" in item ? item.title : undefined}
                 aria-selected={active}
                 onClick={() => setTab(item.id)}
                 className={cn(
@@ -1182,13 +1294,38 @@ export function ConversationToolsDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4">
+        <div
+          className={cn("min-h-0 flex-1", isTimeline ? "overflow-hidden" : "overflow-y-auto p-4")}
+        >
           {tab === "goals" && <GoalsTab conversation={conversation} />}
           {tab === "review" && (
             <ReviewTab conversation={conversation} onOpenConversation={onOpenConversation} />
           )}
           {tab === "tokens" && <TokensTab conversation={conversation} />}
           {tab === "prompt" && <PromptTab conversation={conversation} />}
+          {tab === "timeline" && (
+            <TraceTimelineView
+              runId={conversation.runId}
+              agent={conversation.agent}
+              source={conversation.source}
+              onOpenFullPage={() => {
+                onClose();
+                navigate(conversationTraceHref(conversation));
+              }}
+              onOpenChat={
+                onOpenConversation
+                  ? (targetAgent, targetRunId) => {
+                      onClose();
+                      onOpenConversation({
+                        agent: targetAgent,
+                        runId: targetRunId,
+                        source: conversation.source,
+                      });
+                    }
+                  : undefined
+              }
+            />
+          )}
           {tab === "terminal" && <TerminalTab conversation={conversation} open={open} />}
         </div>
       </aside>

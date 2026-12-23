@@ -34,7 +34,7 @@ use crate::progress::{Step, ToolStatus};
 use crate::store::{SessionRecord, Turn};
 
 /// How much of a conversation to describe, and how much of the agent's past to fold in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// The agent's most recent sessions to count into the cross-session tallies, newest first. Each
     /// costs one indexed read of its turns, so this is the knob between "what this agent is like"
@@ -42,6 +42,8 @@ pub struct Options {
     pub history_sessions: usize,
     /// The longest the document may get, in bytes. See the module note on why it is what it is.
     pub budget: usize,
+    /// Optional focus area or specific question to steer the reviewer's brief.
+    pub focus: Option<String>,
 }
 
 impl Default for Options {
@@ -49,6 +51,7 @@ impl Default for Options {
         Self {
             history_sessions: 20,
             budget: 28_000,
+            focus: None,
         }
     }
 }
@@ -223,7 +226,7 @@ fn totals(turns: &[Turn]) -> Totals {
 /// about *this* conversation, and it ends with the question, which is the one thing the dossier
 /// deliberately does not contain.
 #[must_use]
-pub fn brief(evidence: &Evidence<'_>, path: &Path) -> String {
+pub fn brief(evidence: &Evidence<'_>, path: &Path, focus: Option<&str>) -> String {
     let t = totals(evidence.turns);
     let r = evidence.report;
     let mut out = String::new();
@@ -280,9 +283,24 @@ pub fn brief(evidence: &Evidence<'_>, path: &Path) -> String {
     );
 
     let name = &evidence.agent.name;
+    let custom_focus = focus.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(area) = custom_focus {
+        let _ = writeln!(
+            out,
+            "## Focus area\n\n\
+             Pay particular attention to this when reading the dossier and making \
+             recommendations:\n\n\
+             {area}\n"
+        );
+    }
+    let lead = if custom_focus.is_some() {
+        "Read that file first, then answer in five parts (prioritizing the focus area above):"
+    } else {
+        "Read that file first, then answer in five parts:"
+    };
     let _ = writeln!(
         out,
-        "Read that file first, then answer in five parts:\n\
+        "{lead}\n\
          \n\
          1. **Workflow** — what this conversation did the long way, and what would make it one step. \
          Cite the turns you mean.\n\
@@ -1426,6 +1444,7 @@ mod tests {
                 &[],
             ),
             Path::new("/tmp/sessions/solver/0000000000000-0001.review.md"),
+            None,
         );
         assert!(
             brief.contains("/tmp/sessions/solver/0000000000000-0001.review.md"),
@@ -1434,6 +1453,33 @@ mod tests {
         assert!(brief.contains("2 tool calls"), "{brief}");
         assert!(brief.contains("1 of them failed"), "{brief}");
         assert!(brief.contains("Change nothing else"), "{brief}");
+        assert!(!brief.contains("## Focus area"), "{brief}");
+    }
+
+    #[test]
+    fn the_brief_includes_a_custom_focus_area_when_supplied() {
+        let (agent, record, turns) = (agent(), record(), conversation());
+        let report = TokenReport::default();
+        let history = History::default();
+        let ev = evidence(&agent, &record, &turns, &report, &history, &[]);
+        let focused = brief(
+            &ev,
+            Path::new("/tmp/x.review.md"),
+            Some("  Why did it loop on auth retries?  "),
+        );
+        assert!(focused.contains("## Focus area"), "{focused}");
+        assert!(
+            focused.contains("Why did it loop on auth retries?"),
+            "{focused}"
+        );
+        assert!(
+            focused.contains("prioritizing the focus area above"),
+            "{focused}"
+        );
+
+        let blank = brief(&ev, Path::new("/tmp/x.review.md"), Some("   \n\t "));
+        assert!(!blank.contains("## Focus area"), "{blank}");
+        assert_eq!(blank, brief(&ev, Path::new("/tmp/x.review.md"), None));
     }
 
     /// Part 5 is the one instruction in the brief that is carried out rather than proposed, and it
@@ -1453,6 +1499,7 @@ mod tests {
                 &[],
             ),
             Path::new("/tmp/x.review.md"),
+            None,
         );
         assert!(brief.contains("agent:solver/memory"), "{brief}");
         assert!(brief.contains("adi-knowledge-root add"), "{brief}");
@@ -1476,6 +1523,7 @@ mod tests {
                 &[],
             ),
             Path::new("/tmp/x.review.md"),
+            None,
         );
         assert!(without.contains("agents save solver --memory"), "{without}");
 
@@ -1490,6 +1538,7 @@ mod tests {
                 &[],
             ),
             Path::new("/tmp/x.review.md"),
+            None,
         );
         assert!(
             !with_memory.contains("agents save solver --memory"),
@@ -1561,6 +1610,7 @@ mod tests {
                     &[],
                 ),
                 Path::new("/tmp/sessions/solver/0000000000000-0001.review.md"),
+                None,
             )
         );
     }

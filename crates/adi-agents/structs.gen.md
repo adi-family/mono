@@ -3348,10 +3348,11 @@ pub struct Settled {
 How much of a conversation to describe, and how much of the agent's past to fold in.
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub history_sessions: usize,
     pub budget: usize,
+    pub focus: Option<String>,
 }
 ```
 

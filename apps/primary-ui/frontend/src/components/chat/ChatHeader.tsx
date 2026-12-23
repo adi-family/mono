@@ -1,23 +1,11 @@
-import {
-  ArrowLeft,
-  Bell,
-  BellRing,
-  ChartGantt,
-  ExternalLink,
-  LoaderCircle,
-  RefreshCw,
-  SlidersHorizontal,
-  Square,
-} from "lucide-react";
+import { ArrowLeft, Bell, BellRing, LoaderCircle, SlidersHorizontal, Square } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Button } from "@design-system/ui";
 
 import type { Agent, ConversationRef } from "../../lib/app-chat";
-import { appConversationHref, conversationHref } from "../../lib/app-chat-transcript";
-import { callRoomKeyForConversation } from "../../lib/call-protocol";
+import { useExpertMode } from "../../lib/expert-mode";
 import { useChatNotifications } from "../../lib/notifications";
 import { AgentAvatar } from "../AgentAvatar";
-import { CallButton } from "../call/CallButton";
 import { ChatTitle } from "../ChatTitle";
 
 export interface ChatHeaderProps {
@@ -29,11 +17,9 @@ export interface ChatHeaderProps {
   starred: boolean;
   running: boolean;
   isStopping: boolean;
-  isLoading: boolean;
   onRename: (conversation: ConversationRef, title: string) => Promise<void>;
   onStar: (conversation: ConversationRef, starred: boolean) => Promise<void>;
   onStop: () => void;
-  onRefresh: () => void;
   onOpenTools?: () => void;
 }
 
@@ -46,22 +32,13 @@ export function ChatHeader({
   starred,
   running,
   isStopping,
-  isLoading,
   onRename,
   onStar,
   onStop,
-  onRefresh,
   onOpenTools,
 }: ChatHeaderProps) {
   const notifications = useChatNotifications();
-  const traceHref = active
-    ? (() => {
-        const params = new URLSearchParams();
-        if (active.source) params.set("node", active.source);
-        params.set("agent", active.agent);
-        return `/chats/${encodeURIComponent(active.runId)}/trace?${params.toString()}`;
-      })()
-    : null;
+  const expertMode = useExpertMode();
   return (
     <header className="flex min-w-0 shrink-0 items-center justify-between gap-3 border-b px-3 py-2 sm:px-4">
       <Button asChild variant="ghost" size="icon" className="shrink-0 md:hidden">
@@ -99,25 +76,13 @@ export function ChatHeader({
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        {traceHref && (
-          <Button asChild size="icon" variant="ghost">
-            <Link
-              to={traceHref}
-              aria-label="Execution timeline (timings, spawns, waits, problems)"
-              title="Execution timeline (timings, spawns, waits, problems)"
-              data-slot="chat-open-trace"
-            >
-              <ChartGantt className="size-3.5" aria-hidden="true" />
-            </Link>
-          </Button>
-        )}
-        {active && onOpenTools && (
+        {expertMode.enabled && active && onOpenTools && (
           <Button
             type="button"
             size="icon"
             variant="ghost"
-            aria-label="Conversation tools (goals, review, tokens, prompt, terminal)"
-            title="Conversation tools (goals, review, tokens, prompt, terminal)"
+            aria-label="Conversation tools (goals, review, tokens, prompt, timeline, terminal)"
+            title="Conversation tools (goals, review, tokens, prompt, timeline, terminal)"
             data-slot="chat-open-tools"
             onClick={onOpenTools}
           >
@@ -148,14 +113,6 @@ export function ChatHeader({
             <Bell className="size-3.5" aria-hidden="true" />
           )}
         </Button>
-        {active && (
-          <CallButton
-            roomKey={callRoomKeyForConversation(active)}
-            source={active.source}
-            title={title}
-            href={conversationHref(active)}
-          />
-        )}
         {active && running && (
           <Button
             type="button"
@@ -171,32 +128,6 @@ export function ChatHeader({
             ) : (
               <Square className="size-3 fill-current" aria-hidden="true" />
             )}
-          </Button>
-        )}
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          aria-label="Refresh chat"
-          disabled={isLoading}
-          disabledReason="The chat is loading."
-          onClick={onRefresh}
-        >
-          <RefreshCw
-            className={`size-3.5${isLoading ? " motion-safe:animate-spin" : ""}`}
-            aria-hidden="true"
-          />
-        </Button>
-        {active && (
-          <Button asChild size="icon" variant="ghost" className="hidden md:inline-flex">
-            <a
-              href={appConversationHref(active)}
-              target="_blank"
-              rel="noreferrer"
-              aria-label="Open in ADI"
-            >
-              <ExternalLink className="size-3.5" aria-hidden="true" />
-            </a>
           </Button>
         )}
       </div>

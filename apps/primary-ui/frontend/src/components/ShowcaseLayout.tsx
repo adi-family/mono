@@ -9,6 +9,7 @@ import { useTheme } from "../lib/theme";
 import { CommandPalette } from "./CommandPalette";
 import { ComponentSidebar } from "./ComponentSidebar";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { ExpertModeToggle } from "./ExpertModeToggle";
 import { FilesSidebar } from "./FilesSidebar";
 import { PageLoader } from "./PageLoader";
 import { ShowcaseNavigation } from "./ShowcaseNavigation";
@@ -290,6 +291,7 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
             <h1 className="truncate text-sm font-semibold tracking-tight">{route.title}</h1>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            <ExpertModeToggle />
             <Button
               type="button"
               variant="ghost"

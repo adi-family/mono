@@ -45,6 +45,7 @@ import { useNavigate } from "react-router-dom";
 import { cn } from "@design-system/ui";
 
 import { useChatSelection } from "../lib/app-chat-selection";
+import { useExpertMode } from "../lib/expert-mode";
 import { getLocalApps, savedLocalApps } from "../lib/home-apps";
 import { usePwaInstall } from "../lib/pwa";
 import { useTheme } from "../lib/theme";
@@ -62,6 +63,7 @@ interface PaletteItem {
 export function CommandPalette() {
   const navigate = useNavigate();
   const { newConversation } = useChatSelection();
+  const expertMode = useExpertMode();
   const { preference: themePref, setPreference: setThemePref } = useTheme();
   const pwa = usePwaInstall();
 
@@ -417,6 +419,18 @@ export function CommandPalette() {
         },
       });
     }
+    list.push({
+      id: "preferences:expert-mode",
+      group: "Appearance",
+      label: expertMode.enabled ? "Disable Expert mode" : "Enable Expert mode",
+      hint: expertMode.enabled ? "Hide advanced controls" : "Show advanced controls",
+      icon: SlidersHorizontal,
+      keywords: "expert mode advanced developer timeline",
+      run: () => {
+        expertMode.toggle();
+        setOpen(false);
+      },
+    });
     if (pwa.canInstall) {
       list.push({
         id: "system:install-pwa",
@@ -452,7 +466,7 @@ export function CommandPalette() {
     }
 
     return list;
-  }, [navigate, newConversation, themePref, setThemePref, pwa, localAppsQuery.data]);
+  }, [navigate, newConversation, expertMode, themePref, setThemePref, pwa, localAppsQuery.data]);
 
   const filtered = useMemo(() => {
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);

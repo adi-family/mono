@@ -17,6 +17,7 @@ import { sameConversation } from "../lib/app-chat-sources";
 import { conversationHref } from "../lib/app-chat-transcript";
 import { useChatThread } from "../lib/app-chat-thread";
 import { callRoomKeyForConversation } from "../lib/call-protocol";
+import { useExpertMode } from "../lib/expert-mode";
 import { notifyAgentStopped } from "../lib/notifications";
 import { useChatPreferences } from "../lib/chat-preferences";
 import {
@@ -57,6 +58,7 @@ export function Interface() {
   } = useChatThread();
   const { conversations, isLoading, renameChat, starChat } = useChatList();
   const [preferences] = useChatPreferences();
+  const expertMode = useExpertMode();
   const {
     draft,
     setDraft,
@@ -179,6 +181,9 @@ export function Interface() {
   }, [title, openingRecent]);
 
   const [toolsOpen, setToolsOpen] = useState(false);
+  useEffect(() => {
+    if (!expertMode.enabled) setToolsOpen(false);
+  }, [expertMode.enabled]);
   const prevRunStateRef = useRef<{ key: string; running: boolean }>({ key: "", running: false });
   useEffect(() => {
     const key = active ? `${active.source ?? ""}:${active.agent}:${active.runId}` : "";
@@ -253,22 +258,24 @@ export function Interface() {
         starred={conversation?.starred === true}
         running={running}
         isStopping={isStopping}
-        isLoading={isLoading}
         onRename={renameChat}
         onStar={starChat}
         onStop={() => {
           void stopResponse();
         }}
-        onRefresh={retry}
-        onOpenTools={active ? () => setToolsOpen(true) : undefined}
+        onOpenTools={expertMode.enabled && active ? () => setToolsOpen(true) : undefined}
       />
 
-      {active && (
+      {expertMode.enabled && active && (
         <ConversationToolsDrawer
           open={toolsOpen}
           onClose={() => setToolsOpen(false)}
           conversation={active}
           agent={activeAgent}
+          onOpenConversation={(ref) => {
+            setToolsOpen(false);
+            openConversation(ref);
+          }}
         />
       )}
 

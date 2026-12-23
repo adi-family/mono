@@ -3026,9 +3026,10 @@ impl Agents {
         let dir = store.agent_dir(&agent.name);
         std::fs::create_dir_all(&dir).map_err(Error::Io)?;
         let path = dir.join(format!("{conv_id}.review.md"));
+        let focus = opts.focus.clone();
         std::fs::write(&path, review::document(&evidence, opts)).map_err(Error::Io)?;
 
-        let brief = review::brief(&evidence, &path);
+        let brief = review::brief(&evidence, &path, focus.as_deref());
         Ok(review::Review { path, brief })
     }
 

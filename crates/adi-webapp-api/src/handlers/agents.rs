@@ -964,7 +964,12 @@ pub fn review_run(store: &Agents, body: &[u8]) -> Response {
     // been deleted would fail the launch over something the review does not depend on.
     let working_dir = cwd.is_dir().then(|| cwd.display().to_string());
 
-    let review = match store.review(&agent, run_id, adi_agents::review::Options::default()) {
+    let focus = req.focus.trim();
+    let opts = adi_agents::review::Options {
+        focus: (!focus.is_empty()).then(|| focus.to_string()),
+        ..adi_agents::review::Options::default()
+    };
+    let review = match store.review(&agent, run_id, opts) {
         Ok(review) => review,
         Err(e) => return Response::from(&e),
     };

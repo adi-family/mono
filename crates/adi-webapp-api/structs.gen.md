@@ -4760,6 +4760,8 @@ pub struct ReviewRun {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reviewer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub focus: String,
 }
 ```
 

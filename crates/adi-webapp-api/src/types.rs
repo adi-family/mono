@@ -4100,6 +4100,9 @@ pub struct ReviewRun {
     /// Who reviews. Blank/absent means the root agent.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reviewer: String,
+    /// Optional focus area or specific question to steer the reviewer's brief.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub focus: String,
 }
 
 /// `POST /api/agents/run/review` — where the review is being written, and where its evidence went.

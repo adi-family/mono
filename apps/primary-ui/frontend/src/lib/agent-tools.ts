@@ -284,9 +284,10 @@ export type AgentReviewStarted = {
 export function reviewAgentRun(
   name: string,
   runId: string,
-  options?: { reviewer?: string; source?: string; signal?: AbortSignal },
+  options?: { reviewer?: string; focus?: string; source?: string; signal?: AbortSignal },
 ): Promise<AgentReviewStarted> {
   const reviewer = options?.reviewer?.trim() ?? "";
+  const focus = options?.focus?.trim() ?? "";
   return settingsRequest<AgentReviewStarted>(
     options?.source,
     "/agents/run/review",
@@ -294,6 +295,7 @@ export function reviewAgentRun(
       name,
       run_id: runId,
       ...(reviewer ? { reviewer } : {}),
+      ...(focus ? { focus } : {}),
     },
     options?.signal,
   );

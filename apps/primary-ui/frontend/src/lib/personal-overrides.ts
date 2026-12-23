@@ -77,7 +77,7 @@ function subscribe(callback: () => void) {
   };
 }
 export function usePersonalOverrides() {
-  const overrides = useSyncExternalStore(subscribe, snapshot);
+  const overrides = useSyncExternalStore(subscribe, snapshot, snapshot);
   return {
     overrides,
     setOverride: (key: string, field: string, value: unknown) => {

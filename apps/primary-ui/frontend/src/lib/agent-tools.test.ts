@@ -136,6 +136,23 @@ test("goals, review, tokens, prompts, and PTY API functions match exact Rust end
   assert.deepEqual(calls[0].body, { name: "coder", run_id: "run-9" });
 
   calls = mockFetch({
+    reviewer: "sec-reviewer",
+    run_id: "rev-2",
+    dossier: "/tmp/dossier2.md",
+    reviewed: { name: "coder", run_id: "run-9" },
+  });
+  await reviewAgentRun("coder", "run-9", {
+    reviewer: " sec-reviewer ",
+    focus: " Focus on tool failures ",
+  });
+  assert.deepEqual(calls[0].body, {
+    name: "coder",
+    run_id: "run-9",
+    reviewer: "sec-reviewer",
+    focus: "Focus on tool failures",
+  });
+
+  calls = mockFetch({
     name: "coder",
     run_id: "run-9",
     encoding: "o200k_base",

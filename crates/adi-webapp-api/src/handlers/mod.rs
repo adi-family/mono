@@ -1175,7 +1175,8 @@ mod tests {
         );
         let (run_id, dossier) = seed_conversation(&store, "solver");
 
-        let body = format!(r#"{{"name":"solver","run_id":"{run_id}"}}"#);
+        let body =
+            format!(r#"{{"name":"solver","run_id":"{run_id}","focus":"Check permission blocks"}}"#);
         let Response { status, .. } = review_run(&store, body.as_bytes());
         assert_eq!(status, 400, "the scratch store's harness has no provider");
         let text = std::fs::read_to_string(&dossier).expect("the dossier survives the refusal");
