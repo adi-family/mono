@@ -25,6 +25,9 @@ adi-core = { workspace = true }
 # identity material, not a `Config`-shaped store value.
 adi-relay = { workspace = true }
 
+# `secrets oauth start`/`callback-url` (ADI-MONO-248).
+adi-oauth = { workspace = true }
+
 # The `mesh` command group. This is what pulls iroh into `adi-mono`, and it is
 # a deliberate trade: a node is enrolled over ssh or cloud-init, where there is no control panel
 # and often no second binary, so pairing has to be reachable from a shell on the box itself. The

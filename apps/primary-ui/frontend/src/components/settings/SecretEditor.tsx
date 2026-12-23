@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { Controller, useForm, type ResolverResult } from "react-hook-form";
 import { Link } from "react-router-dom";
@@ -16,13 +16,19 @@ import {
 
 import { IS_PRIMARY_APP } from "../../lib/app-api";
 import {
+  oauthCallbackUrl,
+  oauthFlowStatus,
   oauthProviders,
   projectName,
   providerAccesses,
   providerLabel,
+  relayProviders,
   secretHref,
   secretId,
   secretNameProblem,
+  secretsKey,
+  startOAuthFlow,
+  type OAuthFlowStatus,
   type PendingOAuth,
   type Secret,
   type SetSecret,
@@ -81,15 +87,17 @@ export function SecretValueInput({
 }
 
 const oauthOnlyHere = "Sign-in returns to the ADI app itself. Open this page there to authorize.";
+const relayBusyReason = "A sign-in is already in progress.";
 
 type NewSecretValues = {
-  kind: "typed" | "oauth";
+  kind: "typed" | "oauth" | "relay";
   name: string;
   project: string;
   description: string;
   value: string;
   provider: string;
   scopes: string[];
+  relayProvider: string;
 };
 
 /** A new secret: typed in, or obtained by signing in to a provider. */
@@ -129,6 +137,7 @@ export function NewSecretForm({
       value: "",
       provider: oauthProviders[0].value,
       scopes: [],
+      relayProvider: relayProviders[0].value,
     },
     mode: "onSubmit",
     reValidateMode: "onSubmit",
@@ -146,11 +155,17 @@ export function NewSecretForm({
       return { values, errors: {} };
     },
   });
+  const queryClient = useQueryClient();
   const [opened, setOpened] = useState<string | null>(null);
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayStatus, setRelayStatus] = useState<string | null>(null);
+  const [relayFlowId, setRelayFlowId] = useState<string | null>(null);
   const kind = watch("kind");
   const name = watch("name");
   const project = watch("project");
+  const description = watch("description");
   const provider = watch("provider");
+  const relayProvider = watch("relayProvider");
   const problem = errors.root?.validate?.message ?? null;
 
   useEffect(() => {
@@ -160,6 +175,109 @@ export function NewSecretForm({
     });
     return () => subscription.unsubscribe();
   }, [watch, clearErrors]);
+
+  useEffect(() => {
+    setRelayStatus(null);
+    setRelayFlowId(null);
+    setRelayBusy(false);
+  }, [kind]);
+
+  // Poll a callback-relay flow every 1.5s until it reaches a terminal state, then refresh the
+  // secrets list on success — starting a flow doesn't change what's stored until `status` says
+  // `done`, unlike every other secrets mutation which answers with a fresh list itself.
+  useEffect(() => {
+    if (!relayFlowId) return;
+    let cancelled = false;
+    async function poll() {
+      while (!cancelled) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        if (cancelled) return;
+        let result: OAuthFlowStatus;
+        try {
+          result = await oauthFlowStatus(source, relayFlowId!);
+        } catch (cause) {
+          if (cancelled) return;
+          setRelayStatus(
+            `Error: ${cause instanceof Error ? cause.message : "The request failed."}`,
+          );
+          setRelayBusy(false);
+          setRelayFlowId(null);
+          return;
+        }
+        if (cancelled) return;
+        if (result.status === "pending") {
+          setRelayStatus("Waiting for sign-in…");
+          continue;
+        }
+        if (result.status === "exchanging") {
+          setRelayStatus("Exchanging the code…");
+          continue;
+        }
+        setRelayBusy(false);
+        setRelayFlowId(null);
+        if (result.status === "done") {
+          setRelayStatus(`Connected — stored as ${result.name}.`);
+          void queryClient.invalidateQueries({ queryKey: secretsKey(source) });
+        } else if (result.status === "error") {
+          setRelayStatus(`Error: ${result.message}`);
+        } else {
+          setRelayStatus("Lost track of this sign-in.");
+        }
+        return;
+      }
+    }
+    void poll();
+    return () => {
+      cancelled = true;
+    };
+  }, [relayFlowId, source, queryClient]);
+
+  async function handleShowRelayCallbackUrl() {
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setRelayStatus("Error: a secret name is required.");
+      return;
+    }
+    setRelayStatus("Looking up the callback URL…");
+    try {
+      const { callback_url: callbackUrl } = await oauthCallbackUrl(source, {
+        name: trimmedName,
+        provider: relayProvider,
+        project: project || null,
+      });
+      setRelayStatus(`Callback URL: ${callbackUrl}`);
+    } catch (cause) {
+      setRelayStatus(`Error: ${cause instanceof Error ? cause.message : "The request failed."}`);
+    }
+  }
+
+  async function handleRelayConnect() {
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setRelayStatus("Error: a secret name is required.");
+      return;
+    }
+    // Opened synchronously inside the click itself, so it counts as a user gesture and isn't
+    // popup-blocked; navigated to the real authorize URL once `/oauth/start` answers.
+    const opened = window.open("about:blank", "_blank");
+    setRelayBusy(true);
+    setRelayStatus("Starting…");
+    try {
+      const started = await startOAuthFlow(source, {
+        name: trimmedName,
+        provider: relayProvider,
+        project: project || null,
+        description: description.trim() || null,
+      });
+      if (opened) opened.location.href = started.authorize_url;
+      setRelayStatus("Waiting for sign-in…");
+      setRelayFlowId(started.flow_id);
+    } catch (cause) {
+      opened?.close();
+      setRelayStatus(`Error: ${cause instanceof Error ? cause.message : "The request failed."}`);
+      setRelayBusy(false);
+    }
+  }
 
   const projects = useQuery({
     queryKey: settingsProjectsKey(source),
@@ -198,6 +316,9 @@ export function NewSecretForm({
           });
           return;
         }
+        // The callback-relay branch below never submits the form: Connect and Show callback URL
+        // are independent actions, each with its own button, not one "value from" submission.
+        if (values.kind === "relay") return;
         const currentAccesses = providerAccesses(values.provider);
         onAuthorize(
           {
@@ -217,6 +338,7 @@ export function NewSecretForm({
           [
             ["typed", "Typed value"],
             ["oauth", "OAuth sign-in"],
+            ["relay", "Callback relay"],
           ] as const
         ).map(([id, label]) => (
           <Button
@@ -310,6 +432,69 @@ export function NewSecretForm({
               />
             )}
           </Field>
+        ) : kind === "relay" ? (
+          <>
+            <Field label="Provider">
+              {(controlProps) => (
+                <Controller
+                  control={control}
+                  name="relayProvider"
+                  render={({ field }) => (
+                    <Select
+                      {...controlProps}
+                      name={field.name}
+                      options={relayProviders}
+                      value={field.value}
+                      onValueChange={field.onChange}
+                      onBlur={field.onBlur}
+                    />
+                  )}
+                />
+              )}
+            </Field>
+            <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+              <Button
+                type="button"
+                data-slot="secret-relay-connect"
+                disabled={relayBusy}
+                disabledReason={relayBusyReason}
+                onClick={() => void handleRelayConnect()}
+              >
+                {relayBusy && (
+                  <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
+                )}
+                Connect {providerLabel(relayProvider)}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                data-slot="secret-relay-callback-url"
+                disabled={relayBusy}
+                disabledReason={relayBusyReason}
+                onClick={() => void handleShowRelayCallbackUrl()}
+              >
+                Show callback URL
+              </Button>
+            </div>
+            {relayStatus && (
+              <p
+                role="status"
+                data-slot="secret-relay-status"
+                className="bg-muted rounded-lg border p-3 text-sm sm:col-span-2"
+              >
+                {relayStatus}
+              </p>
+            )}
+            <p className="text-muted-foreground text-xs leading-relaxed sm:col-span-2">
+              Opens the provider in a new tab. This node pulls the result back through{" "}
+              <span className="font-mono">callback.withadi.dev</span> — no inbound connection to
+              this machine is needed. Set{" "}
+              <span className="font-mono">{relayProvider.toUpperCase()}_CLIENT_ID</span> and{" "}
+              <span className="font-mono">{relayProvider.toUpperCase()}_CLIENT_SECRET</span> first
+              (as typed secrets, same scope), and register the callback URL this prints with the
+              provider — it stays the same across logins.
+            </p>
+          </>
         ) : (
           <>
             <Field label="Provider">
@@ -415,7 +600,7 @@ export function NewSecretForm({
             )}
             {busy ? "Saving…" : existing ? "Replace existing secret" : "Save secret"}
           </Button>
-        ) : (
+        ) : kind === "oauth" ? (
           <Button
             type="submit"
             data-slot="secret-authorize"
@@ -425,7 +610,7 @@ export function NewSecretForm({
             Authorize with {providerLabel(provider)}
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
           </Button>
-        )}
+        ) : null}
         <Button asChild variant="ghost">
           <Link to={secretHref()}>Cancel</Link>
         </Button>

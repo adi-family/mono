@@ -14,6 +14,19 @@ use clap::Subcommand;
 
 use crate::format::{print_json, resolve_scope, scope_label};
 
+/// `block_on` for the OAuth subcommands below — the same shape `adi-cli/src/triggers.rs`'s own
+/// `block_on` is (a one-shot multi-threaded runtime for a CLI subcommand that never needs one
+/// for anything else): [`adi_oauth::registry::FlowRegistry`]'s background poller is
+/// `tokio::spawn`ed, so this has to be a *real* runtime a `start` command can keep polling on
+/// while it waits, not a bare `Builder::new_current_thread().block_on(...)`.
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("building a tokio runtime for this one-shot CLI subcommand")
+        .block_on(future)
+}
+
 /// How long a `--node` request waits before giving up — generous for a loopback hop plus a QUIC
 /// round trip to the peer, short enough that an unreachable or unpaired node fails as that rather
 /// than hanging the shell.
@@ -135,10 +148,62 @@ pub(crate) enum SecretsCommand {
     },
     /// Help written for a language model rather than for a person. Bare `llm` prints it too.
     Llm(crate::llm_help::LlmHelp),
+    /// OAuth via the callback relay (ADI-MONO-248): sign in to a provider without this node
+    /// ever accepting an inbound connection — the node registers a stable callback URL on
+    /// `callback.withadi.dev`, the browser is sent to the provider, and this node pulls the
+    /// code back the same way a webhook trigger pulls a delivery.
+    #[command(subcommand)]
+    Oauth(OauthCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum OauthCommand {
+    /// Start a sign-in: prints the authorize URL to open in a browser and the callback URL
+    /// registered for it (paste that into the provider's portal once, it never changes for
+    /// this (node, project, name)), then waits and reports the result.
+    Start {
+        /// The secret name the access token will be stored under.
+        name: String,
+        /// A built-in provider id (`google`, `github`, `slack`, `x`) or any other registered
+        /// one — see `adi-oauth`'s own provider registry.
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Override the provider's own default scopes. Required for a provider with no
+        /// default (Slack).
+        #[arg(long, value_delimiter = ',')]
+        scope: Option<Vec<String>>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print this node's stable callback URL for `(provider, name)` without starting a
+    /// sign-in — for pasting into a provider's developer portal *before* you have a client id
+    /// yet, which a provider like X needs registered exactly once.
+    CallbackUrl {
+        name: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Dispatch a `secrets` subcommand over the adi-core facade, surfacing any store error as a
 /// `String` (like the other command groups) so error families print uniformly.
+/// `get --reveal` and `read`'s shared value-returning read: a callback-relay OAuth secret
+/// (ADI-MONO-248) refreshes here if it's due, the same [`adi_oauth::token::reveal_or_refresh`]
+/// `/api/secrets/reveal` goes through — so the HTTP path and this one never disagree about
+/// whether a given read counts as "due".
+fn reveal_value(store: &Secrets, project: Option<&str>, name: &str) -> Result<String, String> {
+    block_on(adi_oauth::token::reveal_or_refresh(store, project, name))?
+        .ok_or_else(|| format!("no such secret: {name}"))
+}
+
 pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), String> {
     let store = adi.secrets();
     match command {
@@ -211,10 +276,7 @@ pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), Strin
         } => {
             let scope = resolve_scope(global, project)?;
             if reveal {
-                let value = store
-                    .reveal(scope.as_deref(), &name)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("no such secret: {name}"))?;
+                let value = reveal_value(&store, scope.as_deref(), &name)?;
                 if json {
                     print_json(&serde_json::json!({ "name": name, "value": value }));
                 } else {
@@ -240,10 +302,7 @@ pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), Strin
         } => {
             use std::io::Write as _;
             let scope = resolve_scope(global, project)?;
-            let value = store
-                .reveal(scope.as_deref(), &name)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("no such secret: {name}"))?;
+            let value = reveal_value(&store, scope.as_deref(), &name)?;
             // The exact bytes, no added newline — faithful for a shell capture or an agent read.
             print!("{value}");
             let _ = std::io::stdout().flush();
@@ -301,6 +360,100 @@ pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), Strin
             json,
         )?,
         SecretsCommand::Leases { node, json } => run_leases(node, json)?,
+        SecretsCommand::Oauth(command) => run_oauth(command)?,
+    }
+    Ok(())
+}
+
+/// `secrets oauth ...`: both subcommands act on this machine's own node — there is no `--node`
+/// here, unlike every other scope-aware verb in this file, because the whole point of the
+/// callback relay is that it is *this* node's own relay identity and *this* node's own
+/// `adi-secrets` store that end up holding the token; a remote node would need to run its own
+/// `start`, not have this one reach into it.
+fn run_oauth(command: OauthCommand) -> Result<(), String> {
+    let registry = adi_oauth::registry::FlowRegistry::open(adi_core::Adi::new().secrets())
+        .map_err(|e| e.to_string())?;
+    match command {
+        OauthCommand::CallbackUrl {
+            name,
+            provider,
+            project,
+            json,
+        } => {
+            if adi_oauth::provider::resolve(&provider).is_none() {
+                return Err(format!("unknown provider {provider:?}"));
+            }
+            let url = block_on(registry.register_callback_url(project.as_deref(), &name))?;
+            if json {
+                print_json(&serde_json::json!({ "callback_url": url }));
+            } else {
+                println!("{url}");
+            }
+        }
+        OauthCommand::Start {
+            name,
+            provider,
+            project,
+            scope,
+            description,
+            json,
+        } => {
+            let scopes = scope.unwrap_or_default();
+            let started = block_on(registry.start(
+                &provider,
+                project.as_deref(),
+                &name,
+                scopes,
+                description,
+            ))?;
+            if !json {
+                println!(
+                    "Callback URL (register this with {provider} once): {}",
+                    started.callback_url
+                );
+                println!("Open to sign in: {}", started.authorize_url);
+                eprintln!("Waiting for the sign-in to complete…");
+            }
+            let status = block_on(async {
+                loop {
+                    match registry.status(&started.flow_id) {
+                        Some(
+                            adi_oauth::registry::FlowStatus::Pending
+                            | adi_oauth::registry::FlowStatus::Exchanging,
+                        )
+                        | None => {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                        Some(terminal) => return terminal,
+                    }
+                }
+            });
+            match status {
+                adi_oauth::registry::FlowStatus::Done { name } => {
+                    if json {
+                        print_json(
+                            &serde_json::json!({ "status": "done", "name": name, "callback_url": started.callback_url }),
+                        );
+                    } else {
+                        println!(
+                            "Signed in. Stored as secret {name} in {}.",
+                            scope_label(project.as_deref())
+                        );
+                    }
+                }
+                adi_oauth::registry::FlowStatus::Error { message } => {
+                    if json {
+                        print_json(&serde_json::json!({ "status": "error", "message": message }));
+                        return Ok(());
+                    }
+                    return Err(message);
+                }
+                adi_oauth::registry::FlowStatus::Pending
+                | adi_oauth::registry::FlowStatus::Exchanging => {
+                    unreachable!("the loop above only returns a terminal status")
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -761,6 +914,65 @@ mod tests {
     fn require_node_refuses_user_with_no_node() {
         assert!(require_node(None).is_err());
         assert_eq!(require_node(Some("box-b")).unwrap(), "box-b");
+    }
+
+    /// `get --reveal`/`read`'s shared `reveal_value` — the CLI half of ADI-MONO-248's
+    /// refresh-on-read (the HTTP half, `/api/secrets/reveal`, goes through the exact same
+    /// `adi_oauth::token::reveal_or_refresh` this calls). A plain secret and a non-due OAuth
+    /// secret (relay or oauth-router) all come back as stored, with no network attempt
+    /// possible — proof is that this test has no fake provider server to answer one. The
+    /// "refreshes an expired relay secret and persists the rotation" guarantee itself is
+    /// proven once, against a real fake token endpoint, in `adi_oauth::token`'s own test suite
+    /// — this crate shares that exact function rather than re-implementing it.
+    #[test]
+    fn reveal_value_is_refresh_aware_and_leaves_what_is_not_due_untouched() {
+        let store = scratch("reveal-value");
+        store
+            .set(None, "PLAIN", "p-value", None)
+            .expect("set plain");
+        assert_eq!(reveal_value(&store, None, "PLAIN").unwrap(), "p-value");
+
+        store
+            .set_oauth(
+                None,
+                "FRESH_RELAY",
+                &adi_secrets::OAuthToken {
+                    provider: "x".into(),
+                    access_token: "at-fresh".into(),
+                    refresh_token: Some("rt-fresh".into()),
+                    expires_at: Some(adi_config::now_unix() + 3600),
+                    scope: None,
+                    via_relay: true,
+                },
+                None,
+            )
+            .expect("set fresh relay secret");
+        assert_eq!(
+            reveal_value(&store, None, "FRESH_RELAY").unwrap(),
+            "at-fresh"
+        );
+
+        store
+            .set_oauth(
+                None,
+                "EXPIRED_ROUTER",
+                &adi_secrets::OAuthToken {
+                    provider: "google".into(),
+                    access_token: "at-stale-router".into(),
+                    refresh_token: Some("rt-router".into()),
+                    expires_at: Some(adi_config::now_unix().saturating_sub(10)),
+                    scope: None,
+                    via_relay: false,
+                },
+                None,
+            )
+            .expect("set expired router secret");
+        assert_eq!(
+            reveal_value(&store, None, "EXPIRED_ROUTER").unwrap(),
+            "at-stale-router"
+        );
+
+        assert!(reveal_value(&store, None, "NOPE").is_err());
     }
 
     #[test]

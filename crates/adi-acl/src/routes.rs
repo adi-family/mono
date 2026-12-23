@@ -600,6 +600,14 @@ pub fn http_route_requirement(
             RouteRequirement::require_any(&[perm::SECRETS_MINE, perm::SECRETS_MANAGE], None)
         }
 
+        // OAuth via the callback relay (ADI-MONO-248) — `start`/`callback-url` register and
+        // exchange this node's own client secrets, and `status` can report a secret name. Same
+        // manage-only treatment as the secrets routes above, not split by read/write.
+        ("POST", "/api/oauth/start" | "/api/oauth/callback-url") => {
+            RouteRequirement::require(perm::SECRETS_MANAGE)
+        }
+        ("GET", "/api/oauth/status") => RouteRequirement::require(perm::SECRETS_MANAGE),
+
         // Voice
         ("GET", "/api/voice") => RouteRequirement::require(perm::VOICE_READ),
         ("POST", "/api/voice/transcribe" | "/api/voice/realtime/session") => {

@@ -305,7 +305,17 @@ impl Triggers {
     /// if the secrets store can't be read or decrypted, the launch proceeds with no injected
     /// secrets rather than failing.
     pub(crate) fn run_env(&self, project: Option<&str>) -> Vec<(String, String)> {
-        let mut env: Vec<(String, String)> = adi_secrets::Secrets::with_config(self.config.clone())
+        let secrets = adi_secrets::Secrets::with_config(self.config.clone());
+        // Whichever secret in scope is a due callback-relay OAuth secret (ADI-MONO-248)
+        // refreshes here, before `resolve` below reads it — so the env a trigger fires with is
+        // never a token already dead at the moment of injection. Best-effort, like the rest of
+        // this function; a long-lived supervised trigger can still outlive the token it started
+        // with. A plain secret or an oauth-router one is untouched.
+        adi_oauth::token::refresh_relay_secrets_sync(
+            &secrets,
+            adi_oauth::token::relay_secrets_in_scope(&secrets, project),
+        );
+        let mut env: Vec<(String, String)> = secrets
             .resolve(project)
             .unwrap_or_default()
             .into_iter()
@@ -547,5 +557,53 @@ mod tests {
         }
         assert_eq!(store.read_log("pinger").as_deref(), Some("fired"));
         assert!(store.last_fired("pinger").is_some());
+    }
+
+    /// `run_env`'s pre-fire refresh pass (ADI-MONO-248 follow-up) only ever touches a *due*
+    /// callback-relay OAuth secret: a fresh relay secret and an oauth-router-sourced one
+    /// (`via_relay: false`), expired or not, both resolve exactly as stored — proof is that
+    /// this test has no fake provider server to answer a refresh and still passes.
+    #[test]
+    fn run_env_leaves_non_due_and_non_relay_oauth_secrets_untouched() {
+        let store = scratch("run-env-oauth-untouched");
+        let secrets = adi_secrets::Secrets::with_config(store.config.clone());
+        secrets
+            .set_oauth(
+                None,
+                "FRESH_RELAY",
+                &adi_secrets::OAuthToken {
+                    provider: "x".into(),
+                    access_token: "at-fresh".into(),
+                    refresh_token: Some("rt-fresh".into()),
+                    expires_at: Some(adi_config::now_unix() + 3600),
+                    scope: None,
+                    via_relay: true,
+                },
+                None,
+            )
+            .expect("set fresh relay secret");
+        secrets
+            .set_oauth(
+                None,
+                "EXPIRED_ROUTER",
+                &adi_secrets::OAuthToken {
+                    provider: "google".into(),
+                    access_token: "at-stale-router".into(),
+                    refresh_token: Some("rt-router".into()),
+                    expires_at: Some(adi_config::now_unix().saturating_sub(10)),
+                    scope: None,
+                    via_relay: false,
+                },
+                None,
+            )
+            .expect("set expired router secret");
+
+        let env: std::collections::BTreeMap<String, String> =
+            store.run_env(None).into_iter().collect();
+        assert_eq!(env.get("FRESH_RELAY").map(String::as_str), Some("at-fresh"));
+        assert_eq!(
+            env.get("EXPIRED_ROUTER").map(String::as_str),
+            Some("at-stale-router")
+        );
     }
 }

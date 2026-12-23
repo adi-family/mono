@@ -309,6 +309,54 @@ export function oauthSecretBody(
   };
 }
 
+// ---- OAuth via the callback relay (ADI-MONO-248) ------------------------------------------
+//
+// A third value source, separate from the oauth-router flow above: this node registers its own
+// stable callback URL on `callback.withadi.dev` and exchanges the code itself, so the client
+// secret never leaves this machine and no browser redirect fragment is involved — the panel
+// starts a flow and polls `/oauth/status` until it is done.
+
+export type OAuthCallbackUrlRequest = { name: string; provider: string; project?: string | null };
+export type OAuthCallbackUrlResponse = { callback_url: string };
+
+export type StartOAuthFlow = {
+  name: string;
+  provider: string;
+  project?: string | null;
+  scope?: string[] | null;
+  description?: string | null;
+};
+export type StartedOAuthFlow = { flow_id: string; authorize_url: string; callback_url: string };
+
+export type OAuthFlowStatus =
+  | { status: "pending" }
+  | { status: "exchanging" }
+  | { status: "done"; name: string }
+  | { status: "error"; message: string }
+  /** `flow_id` named nothing this node knows about — an unrecognized id, or one whose entry
+   * already aged out after finishing. */
+  | { status: "unknown" };
+
+/** X first: the DevRel dashboard's own worked example is X. */
+export const relayProviders = [
+  { value: "x", label: "X" },
+  { value: "google", label: "Google" },
+  { value: "github", label: "GitHub" },
+  { value: "slack", label: "Slack" },
+] as const;
+
+/** Register (idempotently) this node's stable callback URL for `(provider, project, name)`. */
+export const oauthCallbackUrl = (source: string | undefined, body: OAuthCallbackUrlRequest) =>
+  settingsRequest<OAuthCallbackUrlResponse>(source, "/oauth/callback-url", body);
+
+/** Start an OAuth sign-in through the callback relay. */
+export const startOAuthFlow = (source: string | undefined, body: StartOAuthFlow) =>
+  settingsRequest<StartedOAuthFlow>(source, "/oauth/start", body);
+
+/** Poll one flow's status. */
+export const oauthFlowStatus = (source: string | undefined, flowId: string) =>
+  settingsRequest<OAuthFlowStatus>(source, `/oauth/status?flow=${encodeURIComponent(flowId)}`);
+
 export const CUSTOM_SECRET_SENTINEL = "__custom__";
 
 function shortSecretDescription(description?: string | null): string | null {

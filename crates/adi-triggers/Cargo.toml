@@ -22,8 +22,14 @@ adi-sdk = { workspace = true }
 # on the shared event log (adi-events) and fires the triggers whose patterns match.
 adi-events = { workspace = true }
 
-# Firing a trigger injects its resolved secrets (global + the trigger's project) as env vars.
+# Firing a trigger injects its resolved secrets (global + the trigger's project) as env vars. A
+# due callback-relay OAuth secret (ADI-MONO-248) among them is refreshed first — the one place
+# this crate's own dependency graph picks up tokio/reqwest unconditionally rather than behind
+# `supervisor`, since the refresh itself is `adi-oauth`'s own sync-bridged helper, never anything
+# async in this crate's own code; a one-shot CLI fire already pulls the same transitively through
+# `adi-cli`'s own direct `adi-oauth` dependency, so this adds no new weight to the real binary.
 adi-secrets = { workspace = true }
+adi-oauth = { workspace = true }
 
 serde = { workspace = true }
 # Reading the `project` a fire's payload names, so a trigger's `trigger_on` allowlist can gate it.

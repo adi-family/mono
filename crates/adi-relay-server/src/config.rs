@@ -107,6 +107,60 @@ impl Limits {
     }
 }
 
+/// The resolved limits for the OAuth callback relay's own route family (ADI-MONO-248) — a
+/// sibling of [`Limits`], deliberately a separate struct rather than more fields bolted onto it:
+/// a callback's own numbers are much smaller on every axis (one node, one code at a time, a
+/// code that's useless within minutes) and an operator editing `[limits]` for their webhook
+/// traffic should never have to wonder whether a given field also governs OAuth callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallbackLimits {
+    pub max_callbacks_per_key: u32,
+    pub max_requests_per_minute_per_callback: u32,
+    pub default_retention_secs: u64,
+    pub max_retention_secs: u64,
+    pub pull_batch_max: u32,
+    pub pull_long_poll_secs: u64,
+}
+
+impl CallbackLimits {
+    /// Short TTLs by design: an authorization code is a bearer-ish credential that's only ever
+    /// useless to a thief because PKCE requires the verifier too (see this crate's README,
+    /// "Honest limits" for the callback relay) — the retention window is how long a stolen code
+    /// sitting in this relay's storage stays live for, so shorter is strictly better here than
+    /// the 15-minute webhook ceiling. `max_callbacks_per_key` is small because "one app per
+    /// provider per node" is the whole point of registering by name — a node legitimately
+    /// running dozens of distinct OAuth integrations is not the shape this was built for.
+    #[must_use]
+    pub fn defaults_for(mode: Mode) -> Self {
+        match mode {
+            Mode::Public => Self {
+                max_callbacks_per_key: 20,
+                max_requests_per_minute_per_callback: 10,
+                default_retention_secs: 120,
+                max_retention_secs: 300,
+                pull_batch_max: 20,
+                pull_long_poll_secs: 25,
+            },
+            Mode::Enterprise => Self {
+                max_callbacks_per_key: 200,
+                max_requests_per_minute_per_callback: 60,
+                default_retention_secs: 300,
+                max_retention_secs: 900,
+                pull_batch_max: 50,
+                pull_long_poll_secs: 25,
+            },
+            Mode::SelfHost => Self {
+                max_callbacks_per_key: u32::MAX,
+                max_requests_per_minute_per_callback: 60,
+                default_retention_secs: 120,
+                max_retention_secs: u64::MAX,
+                pull_batch_max: 50,
+                pull_long_poll_secs: 25,
+            },
+        }
+    }
+}
+
 /// Enterprise-mode licence gating. **`public_key` is not in the task's own sample `relay.toml` —
 /// added here, a deliberate deviation from the original design sketch: the relay must verify the
 /// licence service's beam signature itself (the same "CLIENT ACCEPTANCE" rule
@@ -145,6 +199,8 @@ struct RawConfig {
     hostname: String,
     #[serde(default)]
     limits: RawLimits,
+    #[serde(default)]
+    callback_limits: RawCallbackLimits,
     licence: Option<LicenceConfig>,
     self_host: Option<SelfHostConfig>,
 }
@@ -189,6 +245,38 @@ impl RawLimits {
     }
 }
 
+/// `[callback_limits]`'s own optional-every-field shape, parsed and resolved exactly like
+/// [`RawLimits`] — a separate struct for the same reason [`CallbackLimits`] is its own type.
+#[derive(Debug, Default, Deserialize)]
+struct RawCallbackLimits {
+    max_callbacks_per_key: Option<u32>,
+    max_requests_per_minute_per_callback: Option<u32>,
+    default_retention_secs: Option<u64>,
+    max_retention_secs: Option<u64>,
+    pull_batch_max: Option<u32>,
+    pull_long_poll_secs: Option<u64>,
+}
+
+impl RawCallbackLimits {
+    fn resolve(self, mode: Mode) -> CallbackLimits {
+        let d = CallbackLimits::defaults_for(mode);
+        CallbackLimits {
+            max_callbacks_per_key: self
+                .max_callbacks_per_key
+                .unwrap_or(d.max_callbacks_per_key),
+            max_requests_per_minute_per_callback: self
+                .max_requests_per_minute_per_callback
+                .unwrap_or(d.max_requests_per_minute_per_callback),
+            default_retention_secs: self
+                .default_retention_secs
+                .unwrap_or(d.default_retention_secs),
+            max_retention_secs: self.max_retention_secs.unwrap_or(d.max_retention_secs),
+            pull_batch_max: self.pull_batch_max.unwrap_or(d.pull_batch_max),
+            pull_long_poll_secs: self.pull_long_poll_secs.unwrap_or(d.pull_long_poll_secs),
+        }
+    }
+}
+
 /// The resolved configuration one running instance uses.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -197,6 +285,7 @@ pub struct Config {
     pub db_path: PathBuf,
     pub hostname: String,
     pub limits: Limits,
+    pub callback_limits: CallbackLimits,
     pub licence: Option<LicenceConfig>,
     pub self_host: Option<SelfHostConfig>,
 }
@@ -231,6 +320,7 @@ impl Config {
             db_path: raw.db_path,
             hostname: raw.hostname,
             limits: raw.limits.resolve(mode),
+            callback_limits: raw.callback_limits.resolve(mode),
             licence: raw.licence,
             self_host: raw.self_host,
         })
@@ -250,6 +340,15 @@ impl Config {
     #[must_use]
     pub fn endpoint_url(&self, endpoint_id: &str) -> String {
         format!("https://{}/h/{endpoint_id}", self.hostname)
+    }
+
+    /// The public URL a callback's `register` echoes back — at the hostname's own root, not
+    /// under `/h/`, matching `callback.withadi.dev/<id>` exactly as the task names it: a
+    /// callback relay is deployed on its own hostname, so there is no `/h/`-style sibling
+    /// namespace to share the root with the way the webhook relay's `/healthz`/`/v1/*` do.
+    #[must_use]
+    pub fn callback_url(&self, callback_id: &str) -> String {
+        format!("https://{}/{callback_id}", self.hostname)
     }
 }
 
@@ -382,6 +481,44 @@ ip_allowlist          = ["203.0.113.0/24"]
         );
     }
 
+    /// `crates/adi-relay-server/README.md`'s own full `relay.toml` example (public mode, both
+    /// `[limits]` and `[callback_limits]` spelled out) — a regression test for the same reason
+    /// the self-host guide's sample already is one: a doc that quietly drifts from the real
+    /// schema is worse than no doc.
+    #[test]
+    fn readme_full_public_sample_parses_and_resolves_every_field() {
+        let toml = r#"
+mode     = "public"
+bind     = "0.0.0.0:8080"
+db_path  = "/data/relay.db"
+hostname = "eu.webhooks.withadi.dev"
+
+[limits]
+max_endpoints_per_key                = 5
+max_body_bytes                       = 262144
+max_requests_per_minute_per_endpoint = 60
+max_registrations_per_ip_per_day     = 10
+default_retention_secs               = 300
+max_retention_secs                   = 900
+pull_batch_max                       = 50
+pull_long_poll_secs                  = 25
+
+[callback_limits]
+max_callbacks_per_key                       = 20
+max_requests_per_minute_per_callback        = 10
+default_retention_secs                      = 120
+max_retention_secs                          = 300
+pull_batch_max                              = 20
+pull_long_poll_secs                         = 25
+"#;
+        let cfg = Config::parse(toml).expect("the README's own full sample relay.toml must parse");
+        assert_eq!(cfg.limits.max_endpoints_per_key, 5);
+        assert_eq!(cfg.limits.max_retention_secs, 900);
+        assert_eq!(cfg.callback_limits.max_callbacks_per_key, 20);
+        assert_eq!(cfg.callback_limits.default_retention_secs, 120);
+        assert_eq!(cfg.callback_limits.max_retention_secs, 300);
+    }
+
     #[test]
     fn an_unknown_mode_is_refused() {
         let toml = PUBLIC_TOML.replace("public", "pro");
@@ -395,5 +532,34 @@ ip_allowlist          = ["203.0.113.0/24"]
             cfg.endpoint_url("wh_abc"),
             "https://eu.webhooks.withadi.dev/h/wh_abc"
         );
+    }
+
+    #[test]
+    fn callback_url_is_built_at_the_hostnames_own_root() {
+        let cfg = Config::parse(PUBLIC_TOML).expect("parses");
+        assert_eq!(
+            cfg.callback_url("cb_abc"),
+            "https://eu.webhooks.withadi.dev/cb_abc"
+        );
+    }
+
+    #[test]
+    fn callback_limits_resolve_to_public_defaults_and_are_shorter_lived_than_webhooks() {
+        let cfg = Config::parse(PUBLIC_TOML).expect("parses");
+        assert_eq!(cfg.callback_limits.default_retention_secs, 120);
+        assert_eq!(cfg.callback_limits.max_retention_secs, 300);
+        assert!(
+            cfg.callback_limits.max_retention_secs < cfg.limits.max_retention_secs,
+            "a stolen OAuth code should sit in storage for less time than a webhook record"
+        );
+    }
+
+    #[test]
+    fn an_explicit_callback_limit_overrides_its_modes_default() {
+        let toml = format!("{PUBLIC_TOML}\n[callback_limits]\nmax_callbacks_per_key = 2\n");
+        let cfg = Config::parse(&toml).expect("parses");
+        assert_eq!(cfg.callback_limits.max_callbacks_per_key, 2);
+        // Everything else untouched still resolves to public's default.
+        assert_eq!(cfg.callback_limits.default_retention_secs, 120);
     }
 }

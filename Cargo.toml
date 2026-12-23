@@ -37,6 +37,7 @@ default-members = [
     "crates/adi-mcpd",
     "crates/adi-mesh",
     "crates/adi-mesh-ffi",
+    "crates/adi-oauth",
     "crates/adi-ports-manager",
     "crates/adi-projects",
     "crates/adi-pty",
@@ -98,6 +99,7 @@ adi-knowledge = { path = "crates/adi-knowledge" }
 adi-llm-gateway = { path = "crates/adi-llm-gateway" }
 adi-mesh = { path = "crates/adi-mesh" }
 adi-mesh-ffi = { path = "crates/adi-mesh-ffi" }
+adi-oauth = { path = "crates/adi-oauth" }
 adi-osext = { path = "crates/adi-osext" }
 adi-ports-manager = { path = "crates/adi-ports-manager" }
 adi-projects = { path = "crates/adi-projects" }

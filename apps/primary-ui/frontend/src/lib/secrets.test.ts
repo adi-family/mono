@@ -15,6 +15,7 @@ import {
   projectName,
   providerAccesses,
   providerLabel,
+  relayProviders,
   scopeFilterValue,
   secretHref,
   secretId,
@@ -279,6 +280,17 @@ test("a returning sign-in is a token, a provider error, or nothing to do with OA
       { ...token, provider: null },
     ).provider,
     "github",
+  );
+});
+
+test("the callback relay offers X first, since the DevRel dashboard's worked example is X", () => {
+  assert.deepEqual(
+    relayProviders.map((p) => p.value),
+    ["x", "google", "github", "slack"],
+  );
+  assert.deepEqual(
+    relayProviders.map((p) => providerLabel(p.value)),
+    ["X", "Google", "GitHub", "Slack"],
   );
 });
 

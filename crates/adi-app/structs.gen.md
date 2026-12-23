@@ -413,6 +413,7 @@ struct App {
     reads: Reads,
     live: live::Hub,
     calls: calls::CallHub,
+    oauth_flows: Option<Arc<adi_oauth::registry::FlowRegistry>>,
 }
 ```
 

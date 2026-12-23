@@ -15,17 +15,25 @@ unaffected either way. Records are **deleted the instant a `pull` returns them**
 lease, no redelivery. See "Honest limits" below before relying on this for anything where that
 loss is expensive.
 
-This binary runs three ways, picked by `relay.toml`'s `mode`:
+**This binary now answers a second, unrelated kind of pull-based traffic too** (ADI-MONO-248):
+an OAuth provider's browser redirect, `GET /<callback-id>?code=…&state=…`. See "OAuth
+callback relay" below for that route family on its own — everything through here down to
+"Our hosted deploy" is the original webhook relay, unchanged by its addition.
 
-- **`public`** — we host it (`eu.webhooks.withadi.dev`, `us.webhooks.withadi.dev`). Any key
-  self-registers; strict limits.
+This binary runs three ways, picked by `relay.toml`'s `mode` — the same three modes gate both
+route families identically, see "OAuth callback relay" for why one mode axis serves both rather
+than a fourth mode per capability:
+
+- **`public`** — we host it (`eu.webhooks.withadi.dev`, `us.webhooks.withadi.dev`,
+  `callback.withadi.dev`). Any key self-registers; strict limits.
 - **`enterprise`** — we host it too (`eu.ent.webhooks.withadi.dev`, `us.ent.webhooks.withadi.dev`).
   Registration needs a valid ADI licence, checked against `adi-licence-service`; generous limits.
 - **`self-host`** — you run it. Only keys you list in an `authorized_keys` file are accepted; no
   licence check, no self-registration; limits you set.
 
 The client half (keys, request signing, sealed-box open/seal) is `crates/adi-relay`, used by both
-this binary and by `adi-app`/`adi-cli` on the node side.
+this binary and by `adi-app`/`adi-cli` on the node side for the webhook relay, and by the
+`adi-oauth` crate's `adi_relay::callback` module for the OAuth callback relay.
 
 ## Why not `apps/channel-router`
 
@@ -249,6 +257,14 @@ max_retention_secs                   = 900        # 15 min
 pull_batch_max                       = 50
 pull_long_poll_secs                  = 25
 
+[callback_limits]                        # the OAuth callback relay's own route family (ADI-MONO-248)
+max_callbacks_per_key                       = 20
+max_requests_per_minute_per_callback        = 10
+default_retention_secs                      = 120
+max_retention_secs                          = 300
+pull_batch_max                              = 20
+pull_long_poll_secs                         = 25
+
 [licence]                                # enterprise only
 service_url          = "https://licence.withadi.dev"
 public_key            = "<base64 ed25519 public key the licence service signs verdicts with>"
@@ -271,6 +287,10 @@ Every field under `[limits]` is optional — an absent one resolves to its mode'
 | `max_requests_per_minute_per_endpoint` | 60 | 600 | 600, operator sets |
 | `max_registrations_per_ip_per_day` | 10 | n/a (licence-gated instead) | n/a |
 | `pull_batch_max` | 50 | 200 | 200, operator sets |
+
+`[callback_limits]` is the OAuth callback relay's own sibling table, resolved by the same `mode`
+(`CallbackLimits::defaults_for` in `src/config.rs`) — see "OAuth callback relay" below for its
+own defaults table and why every number on it is smaller/shorter than `[limits]`'s own.
 
 `[licence].public_key` is not optional in enterprise mode and is not part of the task's original
 design sketch — it was added because the relay must verify the licence service's beam signature
@@ -473,6 +493,144 @@ Hostnames: `eu.webhooks.withadi.dev`, `us.webhooks.withadi.dev`, `eu.ent.webhook
 that one machine's volume, and nothing in this design replicates, forwards, or compares data
 between regions.
 
+
+## OAuth callback relay (ADI-MONO-248)
+
+A browser finishing an OAuth 2.0 authorization-code flow has to land somewhere: the provider
+redirects it to `redirect_uri?code=…&state=…` (or `?error=…`), and that URL has to be a public
+address someone (X, Google, Slack, …) can reach — exactly the problem `/h/<endpoint-id>` solves
+for a webhook sender, one browser navigation instead of one HTTP call. This section is that
+same pull model, a second route family on this binary, answering `GET /<callback-id>` at
+`https://callback.withadi.dev/<id>` instead of `/h/<id>`.
+
+### Why a route family, not a fourth mode
+
+`mode` (`public`/`enterprise`/`self-host`) answers one question — **whose key is accepted** —
+and that question is identical for a webhook endpoint and an OAuth callback: the same
+`authorized_keys` file, the same licence check, the same per-IP registration cap all mean the
+same thing regardless of which capability is being registered. Making "callback" a fourth mode
+would have meant either duplicating that whole gate for no reason, or threading capability
+through every mode-specific check as a second axis next to the one that already exists. A route
+family — new tables (`callbacks`, `callback_records`), a new `CallbackLimits` resolved by the
+same `Mode` the existing `Limits` already is, new handlers in `routes.rs`, no change to `auth.rs`
+or `licence.rs` at all — gets the identical gating for free and costs nothing a fourth mode
+wouldn't have, which is why every real public/enterprise/self-host deployment of this binary now
+serves both families from one running instance, one `relay.toml`, one `authorized_keys` file.
+
+The one place this *isn't* free: `Config::hostname` is a single string a running instance
+stamps into every URL it mints (`endpoint_url`, `callback_url`). An instance answering two
+public hostnames at once — say `eu.webhooks.withadi.dev` *and* `callback.withadi.dev` on the
+same process — would echo the wrong one back on whichever hostname a caller actually used. That
+is why "Our hosted deploy" below runs the callback relay as **its own container with its own
+`relay.toml`**, sharing the EC2 instance and the Docker network the existing webhook containers
+already run on, not sharing a process with either of them.
+
+### Wire contract: the callback route family
+
+Four signed, node-side calls (same four `X-Relay-*` headers, same canonical string, same
+clock-skew/nonce-replay rules as the webhook family — see "Request signing" above, unchanged):
+
+- **`POST /v1/callbacks`** — register. Body `{ name, sealing_key, return_url?, retention_secs? }`.
+  **Idempotent by `(owner key, name)`** — the one real difference from `POST /v1/endpoints`,
+  which always mints a fresh id. Registering the same `name` again (a restart, a second login)
+  answers with the exact same `{ id, url }`, refreshing `sealing_key`/`return_url` in place
+  rather than minting a second row. This is deliberate, not a simplification of the webhook
+  shape: point 4 of the task is that a provider like X needs the redirect URI registered in its
+  own developer portal exactly once, byte for byte — a relay that minted a fresh id per login
+  would make that permanently impossible to satisfy. `name` is the caller's own namespacing (the
+  node side keys it on `adi-secrets` scope + secret name — see `adi-oauth/src/registry.rs`); the
+  relay itself treats it as an opaque string, unique only in combination with the caller's own
+  key.
+- **`GET /v1/callbacks`** / **`DELETE /v1/callbacks/<id>`** — list / delete, same shapes and same
+  `403 forbidden` (not `404`) on someone else's id as the webhook family's own `GET
+  /v1/endpoints` / `DELETE /v1/endpoints/<id>`.
+- **`GET /v1/callback-pull`** — long-poll, delete-at-handout, scoped to the caller's key across
+  every callback it owns — the OAuth flow's own twin of `GET /v1/pull`, woken by the same
+  `AppState::notify` ingress already uses (one waiter list for the whole relay, not two).
+- **`GET /<callback-id>`** — the browser-facing route, unauthenticated by necessity (a browser
+  can't sign with the node's key), matched by the `cb_` id prefix a registration mints rather
+  than "any path that isn't one of the other routes", so a webhook-only deployment's genuinely
+  unknown paths keep answering their ordinary JSON `404` unaffected. Captures **only the raw
+  query string** — `code`/`state`, or `error`/`error_description` — never a header or a body,
+  because a callback hit is a browser navigation with nothing else worth keeping. Answers a
+  plain HTML page: `"You're signed in. You can close this tab."`, plus a `Continue` link **only**
+  to the `return_url` the node itself set at registration — never a URL taken from the request,
+  the one rule this whole route exists to enforce; there is no `?redirect=` or similar query
+  param this route reads at all. **Single pending record per callback id**: a second browser hit
+  before the node's next pull is refused `409`, not queued — a webhook endpoint's
+  `max_pending_per_endpoint` (10,000) makes no sense for a flow that is, by construction, one
+  human doing one sign-in at a time; queuing a second code behind an unclaimed first would just
+  let a stale code silently win a race the moment the node did pull.
+
+### `relay.toml`'s `[callback_limits]`
+
+A sibling of `[limits]`, resolved by the same `mode` default table, deliberately **shorter and
+smaller on every axis** than the webhook family's own numbers:
+
+| | public | enterprise | self-host |
+|---|---|---|---|
+| `max_callbacks_per_key` | 20 | 200 | unlimited |
+| `max_requests_per_minute_per_callback` | 10 | 60 | 60, operator sets |
+| `default_retention_secs` / `max_retention_secs` | 120 / 300 | 300 / 900 | 120 / unlimited |
+| `pull_batch_max` | 20 | 50 | 50, operator sets |
+
+Compare to the webhook family's public `300`/`900`: an authorization code is useful for minutes,
+not the quarter-hour a webhook record's own ceiling allows, and "one app per provider per node"
+is the entire shape this was built for — a node legitimately running dozens of distinct OAuth
+integrations under one relay key is not a case to make room for. Every field is optional and
+resolves to its mode's default exactly like `[limits]` does; see `CallbackLimits::defaults_for`
+in `src/config.rs` if these numbers ever need revisiting.
+
+### Node side: `crates/adi-oauth`
+
+The callback relay's own node-side HTTP calls (`register`/`pull`/`delete_best_effort`) live in
+`adi_relay::callback`, a sibling of the webhook family's `adi_relay::register` sharing the same
+`http_client`/`signed_headers`/`relay_error_message`. Everything *above* that — the provider
+registry (auth/token URL, default scopes, PKCE, Basic-vs-body token auth — moved node-side from
+`apps/oauth-router`'s own TypeScript conventions), the PKCE/state mechanics, the token exchange
+and refresh calls run directly against the provider (never through any router), and the
+orchestration that ties a relay registration + a browser wait + an exchange + an `adi-secrets`
+write into one flow a CLI or an HTTP handler can call — is `crates/adi-oauth`, a separate crate
+from this one. See that crate's own `src/registry.rs` for the orchestration and
+`crates/adi-cli/src/secrets.rs`'s `oauth` subcommand / `crates/adi-webapp-api/src/handlers/oauth.rs`
+for the two surfaces built on it.
+
+## Our hosted deploy (continued): `callback.withadi.dev`
+
+**Not built or deployed in this change** (ADI-MONO-248's own brief leaves this out, Enterprise
+build included) — this is the exact plan for whoever does it next, written down rather than left
+implicit:
+
+- **Where it runs**: a third Docker container, `relay-callback`, added to the *existing*
+  webhook-relay EC2 instance in **one** region (pick one — `us-east-1`, say; unlike the webhook
+  relay's own `eu`/`us` pair, `callback.withadi.dev` is one hostname with no regional split in
+  v1, so a second region would be spare capacity nothing routes to, not redundancy). Same AMI,
+  same `scripts/deploy-webhook-relay-aws.sh`-style provisioning (`git archive` through S3, build
+  the Docker image over SSM, no SSH), same Docker network the `relay-public`/`relay-enterprise`
+  containers already run on so Caddy reaches all three by container name — this is an extension
+  of that script's existing shape (a third `docker run` + a third `relay.toml`), not a new one.
+- **`relay.toml`**: `mode = "public"` (self-registration, no licence — the DevRel dashboard case
+  this shipped for, and every other node that will ever want to connect an OAuth provider, needs
+  to be able to register without a paid licence the way a webhook trigger's `public-eu`/`public-us`
+  already can), `hostname = "callback.withadi.dev"`, its own `db_path` (a fresh SQLite file —
+  never shared with `relay-public.db`/`relay-enterprise.db`, even though the schema would permit
+  it, so the webhook relay's own retention/pending-count queries never need to reason about rows
+  a different capability wrote), `[callback_limits]` left at defaults unless real traffic says
+  otherwise.
+- **DNS**: one Cloudflare A record, `callback.withadi.dev` → the instance's EIP, **created before
+  Caddy's first start** on that container — the same ACME-ordering rule every other hostname on
+  this binary already has to observe (`self-host`'s own README section above gives the long
+  version of why).
+- **Caddy**: one more host block on the existing Caddyfile, `callback.withadi.dev {
+  reverse_proxy relay-callback:8080 }`, alongside the four already there.
+- **What the human registers**: nothing with the relay itself — registration is self-service,
+  the same way a webhook trigger's `public-eu` already is. The human step is entirely on the
+  *provider's* side: create the OAuth app (X's developer portal, Google Cloud Console, …), run
+  `adi-mono secrets oauth callback-url <NAME> --provider <id>` on the node that will hold the
+  token to get the exact `https://callback.withadi.dev/cb_…` URL, paste **that** into the
+  provider's own "redirect URI" field, then set `<PROVIDER>_CLIENT_ID`/`_CLIENT_SECRET` in
+  `adi-secrets` and run `adi-mono secrets oauth start <NAME> --provider <id>`.
+
 ## Threat model and honest limits
 
 - **A relay operator (including us) can read a payload for the instant it takes to seal it**, and
@@ -492,3 +650,33 @@ between regions.
   legitimate endpoint under the new key too.
 - **Self-host's `authorized_keys` is only as good as the file it reads** — the exact failure mode
   real SSH `authorized_keys` files have always had.
+
+### The OAuth callback relay's own honest limits (ADI-MONO-248)
+
+Everything above still applies (one relay process, one sealing scheme, one signing scheme) —
+these are what's different about a browser redirect carrying an authorization code rather than a
+sender's own webhook payload:
+
+- **This relay (and, briefly, Caddy in front of it) sees a live authorization code in plaintext
+  the instant the browser's `GET` arrives** — the same "plaintext exists in process memory
+  until sealing completes" window the webhook family's own "Honest limit" section above
+  describes, not a new weakness, just a different kind of credential sitting in it for that one
+  instant.
+- **PKCE is what makes that code worthless to anyone but this one node**, not the relay's own
+  sealing or the id's own unguessability. A provider requiring PKCE (`pkce: true` in the
+  provider registry — X mandates it) binds the authorization code to a `code_verifier` that
+  **never leaves the node that generated it**: it isn't in the authorize URL, the callback URL,
+  the query string the relay captures, or anywhere else a relay operator, a network observer, or
+  a browser-history/Referer leak could ever see it. A relay operator (or anyone else) who captured
+  a code in flight still cannot redeem it without the verifier, which this relay never holds and
+  was never sent. For a provider that does *not* require PKCE, the code is exactly as sensitive
+  as a webhook payload ever is — short retention and a confidential client's own token-endpoint
+  authentication (Basic or body) are what limit that case, the same as they always have for a
+  provider that never offered PKCE at all.
+- **The single-pending-record cap is a correctness guard, not a secrecy one.** It stops a second
+  browser hit from racing an unclaimed first code, nothing about who can read either.
+- **`return_url` is set once, at registration, by the node — never by the request.** The
+  browser-facing route reads no redirect target from its own query string at all; the only link
+  the "You're signed in" page can ever offer is the one the node itself chose when it registered,
+  which is what makes "never redirect anywhere the request asked for" a property of the code path
+  rather than a filter that could be bypassed by a cleverly-crafted query string.

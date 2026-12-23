@@ -86,6 +86,17 @@ pub(crate) struct OAuthMeta {
     /// The AEAD ciphertext of the refresh token, base64.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_ciphertext: Option<String>,
+    /// Whether this token was minted through the callback relay (`adi-oauth`, ADI-MONO-248) —
+    /// this node's own direct-to-provider PKCE flow — rather than the shared `oauth-router`
+    /// worker. The two overlap in provider id (both can mint a `google` secret), so this is the
+    /// one thing on disk that actually says which refresh path owns it: only a relay-minted
+    /// token is ever refreshed automatically on read (`adi_oauth::token::read_access_token`); an
+    /// oauth-router one keeps its existing manual-refresh-via-`/api/secrets/refresh` behavior
+    /// untouched. Absent on anything written before this field existed, which decodes to
+    /// `false` — the safe default, since every secret on disk before ADI-MONO-248's follow-up
+    /// came from oauth-router or was never OAuth at all.
+    #[serde(default)]
+    pub via_relay: bool,
 }
 
 /// A stored secret's **metadata** — its scope, name, description, and timestamps. It carries
@@ -141,6 +152,9 @@ pub struct OAuthInfo {
     pub scope: Option<String>,
     /// Whether a refresh token is stored, so a UI can offer "refresh" vs only "re-authorize".
     pub has_refresh: bool,
+    /// Whether this token was minted through the callback relay rather than `oauth-router` —
+    /// see [`OAuthMeta::via_relay`].
+    pub via_relay: bool,
 }
 
 /// A freshly obtained OAuth token, handed to [`Secrets::set_oauth`](crate::Secrets::set_oauth)
@@ -153,6 +167,8 @@ pub struct OAuthToken {
     pub refresh_token: Option<String>,
     pub expires_at: Option<u64>,
     pub scope: Option<String>,
+    /// Whether this token was minted through the callback relay — see [`OAuthMeta::via_relay`].
+    pub via_relay: bool,
 }
 
 /// Validate a secret **key name**. A secret is delivered to runs as an environment variable,

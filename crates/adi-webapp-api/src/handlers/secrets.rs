@@ -54,6 +54,10 @@ pub fn set_oauth_secret(store: &Secrets, body: &[u8]) -> Response {
         refresh_token: clean(req.refresh_token),
         expires_at,
         scope: clean(req.scope),
+        // This endpoint is only ever hit by the oauth-router browser-redirect capture
+        // (`fetch::set_oauth_secret`) — the callback relay stores its own secrets directly
+        // through `adi_oauth::token::store_token`, never through here.
+        via_relay: false,
     };
     match store.set_oauth(
         project.as_deref(),
@@ -78,20 +82,23 @@ pub fn remove_secret(store: &Secrets, body: &[u8]) -> Response {
 }
 
 /// `POST /api/secrets/reveal` — the one endpoint that returns a decrypted value. Kept separate
-/// from listing so revealing is always a deliberate, single-secret request.
-#[must_use]
-pub fn reveal_secret(store: &Secrets, body: &[u8]) -> Response {
+/// from listing so revealing is always a deliberate, single-secret request. A callback-relay
+/// OAuth secret (ADI-MONO-248) is refreshed first if it's due — see
+/// [`adi_oauth::token::reveal_or_refresh`] — which is why this, unlike every other `/api/secrets/*`
+/// handler, is async and dispatched from `adi-app`'s `async_route` rather than the blocking
+/// pool (the same reason `/api/secrets/refresh` already is).
+pub async fn reveal_secret(store: &Secrets, body: &[u8]) -> Response {
     let req = require!(body, SecretRef);
     let project = clean(req.project);
     let name = req.name.trim();
-    match store.reveal(project.as_deref(), name) {
+    match adi_oauth::token::reveal_or_refresh(store, project.as_deref(), name).await {
         Ok(Some(value)) => ok_json(&RevealedSecret {
             project,
             name: name.to_string(),
             value,
         }),
         Ok(None) => error(404, &format!("no such secret: {name}")),
-        Err(e) => Response::from(&e),
+        Err(e) => error(502, &e),
     }
 }
 

@@ -4,17 +4,17 @@
 
 > The webhook relay service (ADI-MONO-220/222): a small self-hostable binary that answers unauthenticated sender webhooks at /h/<endpoint-id> and a signed, polled pull API for the node that owns them. One binary, one relay.toml, three modes (public/enterprise/self-host) differing only in whose key is accepted. Deliberately not built on adi-db or adi-config — a self-hosting customer has neither installed.
 
-23 structs · 4 enums · 1 type alias across 7 files.
+30 structs · 4 enums · 1 type alias across 7 files.
 
 ## Index
 
 - [`src/auth.rs`](#srcauthrs) — `AuthOutcome`, `AuthorizedKeys`, `KeysState`
-- [`src/config.rs`](#srcconfigrs) — `Mode`, `Limits`, `LicenceConfig`, `SelfHostConfig`, `RawConfig`, `RawLimits`, `Config`
+- [`src/config.rs`](#srcconfigrs) — `Mode`, `Limits`, `CallbackLimits`, `LicenceConfig`, `SelfHostConfig`, `RawConfig`, `RawLimits`, `RawCallbackLimits`, `Config`
 - [`src/http.rs`](#srchttprs) — `Request`
 - [`src/lib.rs`](#srclibrs) — `AppState`, `SharedState`, `Response`
 - [`src/licence.rs`](#srclicencers) — `BeamRequest`, `BeamResponse`, `VerdictFields`, `LicenceOutcome`, `LicenceError`, `LicenceClient`
-- [`src/routes.rs`](#srcroutesrs) — `IngressAck`, `RegisterRequest`, `RegisterResponse`
-- [`src/store.rs`](#srcstorers) — `Store`, `EndpointRow`, `EndpointSummary`, `PulledRecord`, `DeleteOutcome`
+- [`src/routes.rs`](#srcroutesrs) — `IngressAck`, `RegisterRequest`, `RegisterResponse`, `RegisterCallbackRequest`, `RegisterCallbackResponse`
+- [`src/store.rs`](#srcstorers) — `Store`, `EndpointRow`, `EndpointSummary`, `PulledRecord`, `DeleteOutcome`, `CallbackRow`, `CallbackSummary`, `PulledCallbackRecord`
 
 ---
 
@@ -91,6 +91,22 @@ pub struct Limits {
 }
 ```
 
+### struct `CallbackLimits`
+
+The resolved limits for the OAuth callback relay's own route family (ADI-MONO-248) — a sibling of `Limits`, deliberately a separate struct rather than more fields bolted onto it: a callback's own numbers are much smaller on every axis (one node, one code at a time, a code that's useless within minutes) and an operator editing `[limits]` for their webhook traffic should never have to wonder whether a given field also governs OAuth callbacks.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallbackLimits {
+    pub max_callbacks_per_key: u32,
+    pub max_requests_per_minute_per_callback: u32,
+    pub default_retention_secs: u64,
+    pub max_retention_secs: u64,
+    pub pull_batch_max: u32,
+    pub pull_long_poll_secs: u64,
+}
+```
+
 ### struct `LicenceConfig`
 
 Enterprise-mode licence gating. **`public_key` is not in the task's own sample `relay.toml` — added here, a deliberate deviation from the original design sketch: the relay must verify the licence service's beam signature itself (the same "CLIENT ACCEPTANCE" rule `adi-enterprise-beam-wire-contract-v1` states for every beam client), and there is nowhere else to configure the key it verifies against.**
@@ -133,6 +149,8 @@ struct RawConfig {
     hostname: String,
     #[serde(default)]
     limits: RawLimits,
+    #[serde(default)]
+    callback_limits: RawCallbackLimits,
     licence: Option<LicenceConfig>,
     self_host: Option<SelfHostConfig>,
 }
@@ -155,6 +173,22 @@ struct RawLimits {
 }
 ```
 
+### struct `RawCallbackLimits`
+
+`[callback_limits]`'s own optional-every-field shape, parsed and resolved exactly like `RawLimits` — a separate struct for the same reason `CallbackLimits` is its own type.
+
+```rust
+#[derive(Debug, Default, Deserialize)]
+struct RawCallbackLimits {
+    max_callbacks_per_key: Option<u32>,
+    max_requests_per_minute_per_callback: Option<u32>,
+    default_retention_secs: Option<u64>,
+    max_retention_secs: Option<u64>,
+    pull_batch_max: Option<u32>,
+    pull_long_poll_secs: Option<u64>,
+}
+```
+
 ### struct `Config`
 
 The resolved configuration one running instance uses.
@@ -167,6 +201,7 @@ pub struct Config {
     pub db_path: PathBuf,
     pub hostname: String,
     pub limits: Limits,
+    pub callback_limits: CallbackLimits,
     pub licence: Option<LicenceConfig>,
     pub self_host: Option<SelfHostConfig>,
 }
@@ -341,6 +376,31 @@ struct RegisterResponse {
 }
 ```
 
+### struct `RegisterCallbackRequest`
+
+```rust
+#[derive(Debug, Deserialize)]
+struct RegisterCallbackRequest {
+    name: String,
+    sealing_key: String,
+    #[serde(default)]
+    return_url: Option<String>,
+    #[serde(default)]
+    retention_secs: Option<u64>,
+}
+```
+
+### struct `RegisterCallbackResponse`
+
+```rust
+#[derive(Debug, Serialize)]
+struct RegisterCallbackResponse {
+    id: String,
+    retention_secs: u64,
+    url: String,
+}
+```
+
 ---
 
 ## `src/store.rs`
@@ -401,6 +461,50 @@ pub enum DeleteOutcome {
     Deleted,
     Forbidden,
     NotFound,
+}
+```
+
+### struct `CallbackRow`
+
+One registered callback (ADI-MONO-248) — a sibling of `EndpointRow`, looked up by id for ingress/delete the same way, but never minted fresh on a repeat `register`: see `Store::find_or_create_callback`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackRow {
+    pub id: String,
+    pub owner_fingerprint: String,
+    pub sealing_key_b64: String,
+    pub return_url: Option<String>,
+    pub retention_secs: u64,
+}
+```
+
+### struct `CallbackSummary`
+
+`GET /v1/callbacks`'s own listing row — a sibling of `EndpointSummary`.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackSummary {
+    pub id: String,
+    pub name: String,
+    pub retention_secs: u64,
+    pub created_at: i64,
+    pub pending: i64,
+}
+```
+
+### struct `PulledCallbackRecord`
+
+One record off `GET /v1/callback-pull` — a sibling of `PulledRecord`, carrying `callback_id` instead of `endpoint_id` (the AAD this sealed with is `"<callback_id>|<record_id>"`, the same shape `crate::seal::aad` builds either way).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledCallbackRecord {
+    pub id: i64,
+    pub callback_id: String,
+    pub received_at: i64,
+    pub sealed: Sealed,
 }
 ```
 

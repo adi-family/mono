@@ -81,6 +81,10 @@ struct App {
     reads: Reads,
     live: live::Hub,
     calls: calls::CallHub,
+    /// `None` only if this node's relay keypair couldn't be loaded at startup (the same rare
+    /// failure `relay::start` logs and disables the webhook poller for) — every `/api/oauth/*`
+    /// handler answers 500 rather than panicking when this is absent.
+    oauth_flows: Option<Arc<adi_oauth::registry::FlowRegistry>>,
 }
 
 /// Owns the in-process mesh daemon; the mutex serializes start, stop, and join.
@@ -334,6 +338,16 @@ async fn main() -> anyhow::Result<()> {
         triggers.clone(),
         format!("http://127.0.0.1:{}", local.port()),
     );
+    // The OAuth callback relay flow registry (ADI-MONO-248) — shares this node's relay keypair
+    // with the webhook poller above (one relay identity, two capabilities), loaded once here
+    // rather than inside every handler.
+    let oauth_flows = match adi_oauth::registry::FlowRegistry::open(secrets.clone()) {
+        Ok(registry) => Some(registry),
+        Err(error) => {
+            warn!(%error, "could not load this node's relay keypair; /api/oauth/* is disabled for this boot");
+            None
+        }
+    };
     let primary_ui = primary_ui_override();
     info!(%local, registry = %ports.config().registry_path.display(), "adi-app listening");
 
@@ -372,6 +386,7 @@ async fn main() -> anyhow::Result<()> {
         reads: Reads::default(),
         live: live::Hub::default(),
         calls: calls::CallHub::default(),
+        oauth_flows,
     });
 
     live::start(Arc::clone(&app));
@@ -714,6 +729,11 @@ async fn async_route(app: &Arc<App>, req: &http::Request) -> Option<Response> {
             }
         }
         ("POST", "/api/secrets/refresh") => refresh_secret(&app.secrets, &req.body).await,
+        ("POST", "/api/secrets/reveal") => handlers::reveal_secret(&app.secrets, &req.body).await,
+        ("POST", "/api/oauth/callback-url") => {
+            handlers::callback_url(app.oauth_flows.as_ref(), &req.body).await
+        }
+        ("POST", "/api/oauth/start") => handlers::start(app.oauth_flows.as_ref(), &req.body).await,
         ("POST", "/api/dashboards/transfer") => {
             transfer::transfer_dashboard(&app.projects, &app.ports, &req.body).await
         }
@@ -1011,6 +1031,7 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         events,
         workflows,
         start,
+        oauth_flows,
         ..
     } = app;
     let start = *start;
@@ -1300,7 +1321,6 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/secrets/set") => handlers::set_secret(secrets, &req.body),
         ("POST", "/api/secrets/set-oauth") => handlers::set_oauth_secret(secrets, &req.body),
         ("POST", "/api/secrets/remove") => handlers::remove_secret(secrets, &req.body),
-        ("POST", "/api/secrets/reveal") => handlers::reveal_secret(secrets, &req.body),
         ("GET", "/api/secrets/mine") => {
             handlers::secrets_mine(secrets, user_scope(projects, fleet_sender(req)).as_deref())
         }
@@ -1373,6 +1393,10 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             handlers::resolve_caller_acl(projects.config(), fleet_sender(req))
                 .can(adi_acl::perm::SECRETS_MANAGE, None),
             user_scope(projects, fleet_sender(req)).as_deref(),
+        ),
+        ("GET", "/api/oauth/status") => handlers::status(
+            oauth_flows.as_ref(),
+            &req.query_param("flow").unwrap_or_default(),
         ),
         ("GET", "/api/voice") => handlers::voice(secrets),
         ("POST", "/api/voice/transcribe") => handlers::transcribe(
@@ -1757,6 +1781,10 @@ async fn refresh_secret(secrets: &Secrets, body: &[u8]) -> Response {
         refresh_token: rotated.or(Some(refresh_token)),
         expires_at,
         scope,
+        // This endpoint only ever refreshes an oauth-router-sourced secret (it posts to
+        // oauth-router's own `/refresh/<provider>`, not a provider directly) — a relay-sourced
+        // secret refreshes through `adi_oauth::token::read_access_token` instead.
+        via_relay: false,
     };
     match secrets.set_oauth(project, name, &token, secret.description.as_deref()) {
         Ok(_) => handlers::secrets(secrets),
@@ -2480,6 +2508,12 @@ mod tests {
             ("POST", "/api/projects/workspaces/terminal/send"),
             ("POST", "/api/marketplace/install"),
             ("POST", "/api/tools/run"),
+            // ADI-MONO-248: `start`/`callback-url` touch this node's own client secrets and
+            // relay identity, and `status` can report a secret name — same manage-only
+            // treatment as the other secrets routes above.
+            ("POST", "/api/oauth/start"),
+            ("POST", "/api/oauth/callback-url"),
+            ("GET", "/api/oauth/status"),
         ] {
             assert!(
                 member_check(method, path, b"", petname).is_some(),

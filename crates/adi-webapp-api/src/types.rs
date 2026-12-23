@@ -6632,6 +6632,72 @@ pub struct RevealedSecret {
     pub value: String,
 }
 
+// MARK: OAuth via the callback relay (ADI-MONO-248) — a dashboard's own "Connect" button talks
+// to these three, never to `adi-secrets` directly: a flow runs in the background on this node
+// after `start` returns, so a dashboard is meant to poll `status` rather than hold the
+// connection open.
+
+/// `POST /api/oauth/callback-url` — register (idempotently) this node's stable callback URL for
+/// `(provider, project, name)` without starting a sign-in, so a human can paste it into the
+/// provider's own developer portal before they even have a client id to put in `adi-secrets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthCallbackUrlRequest {
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthCallbackUrlResponse {
+    pub callback_url: String,
+}
+
+/// `POST /api/oauth/start` — begin a sign-in. The client id/secret for `provider` must already
+/// be in `adi-secrets` (`<PROVIDER>_CLIENT_ID`/`_CLIENT_SECRET`, same scope as `project`/global
+/// fallback); `scope` overrides the provider's own default scopes, required when it has none
+/// (Slack).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartOAuthFlow {
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub scope: Option<Vec<String>>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// What `POST /api/oauth/start` answers with — `authorize_url` is where to send the browser
+/// (a new tab, a popup — the dashboard's own choice); `flow_id` is what `GET /api/oauth/status`
+/// polls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartedOAuthFlow {
+    pub flow_id: String,
+    pub authorize_url: String,
+    pub callback_url: String,
+}
+
+/// `GET /api/oauth/status?flow=<id>` — a dashboard polls this until `status` is `done` or
+/// `error`. `pending`/`exchanging` both mean "keep polling"; there is deliberately no
+/// distinction a caller needs to act on between them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OAuthFlowStatusDto {
+    Pending,
+    Exchanging,
+    Done {
+        name: String,
+    },
+    Error {
+        message: String,
+    },
+    /// `flow_id` named nothing this node knows about — an unrecognized id, or one whose entry
+    /// already aged out after finishing (see `adi_oauth::registry`'s own retention window).
+    Unknown,
+}
+
 // MARK: a user's own scope — `/api/secrets/mine/*` and `/api/secrets/policy`
 //. This scope is write-only: no route here
 // ever returns a value, for an admin or for the user themselves.

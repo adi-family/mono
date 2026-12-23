@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-8 structs · 34 enums across 26 files.
+8 structs · 35 enums across 26 files.
 
 ## Index
 
@@ -28,7 +28,7 @@
 - [`src/mesh.rs`](#srcmeshrs) — `MeshCommand`, `AclCommand`
 - [`src/projects.rs`](#srcprojectsrs) — `ProjectsCommand`, `WorkspaceCommand`, `HookCommand`, `WorkspaceRow`, `HookRow`
 - [`src/qr.rs`](#srcqrrs) — `Rendered`
-- [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`
+- [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`, `OauthCommand`
 - [`src/tasks.rs`](#srctasksrs) — `TasksCommand`
 - [`src/tools.rs`](#srctoolsrs) — `ToolsCommand`
 - [`src/triggers.rs`](#srctriggersrs) — `TriggersCommand`
@@ -2017,6 +2017,38 @@ pub(crate) enum SecretsCommand {
         json: bool,
     },
     Llm(crate::llm_help::LlmHelp),
+    #[command(subcommand)]
+    Oauth(OauthCommand),
+}
+```
+
+### enum `OauthCommand`
+
+```rust
+#[derive(Debug, Subcommand)]
+pub(crate) enum OauthCommand {
+    Start {
+        name: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        scope: Option<Vec<String>>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    CallbackUrl {
+        name: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 ```
 
