@@ -538,6 +538,7 @@ async fn async_route(app: &App, req: &http::Request) -> Option<Response> {
     }
     let response = match (req.method.as_str(), req.route_path()) {
         ("POST", "/api/secrets/refresh") => refresh_secret(&app.secrets, &req.body).await,
+        ("POST", "/api/secrets/reveal") => handlers::reveal_secret(&app.secrets, &req.body).await,
         ("POST", "/api/oauth/callback-url") => handlers::callback_url(app.oauth_flows.as_ref(), &req.body).await,
         ("POST", "/api/oauth/start") => handlers::start(app.oauth_flows.as_ref(), &req.body).await,
         ("POST", "/api/dashboards/transfer") => {
@@ -1032,7 +1033,6 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/secrets/set") => handlers::set_secret(secrets, &req.body),
         ("POST", "/api/secrets/set-oauth") => handlers::set_oauth_secret(secrets, &req.body),
         ("POST", "/api/secrets/remove") => handlers::remove_secret(secrets, &req.body),
-        ("POST", "/api/secrets/reveal") => handlers::reveal_secret(secrets, &req.body),
         ("GET", "/api/secrets/mine") => {
             handlers::secrets_mine(secrets, user_scope(projects, fleet_sender(req)).as_deref())
         }
@@ -1439,6 +1439,10 @@ async fn refresh_secret(secrets: &Secrets, body: &[u8]) -> Response {
         refresh_token: rotated.or(Some(refresh_token)),
         expires_at,
         scope,
+        // This endpoint only ever refreshes an oauth-router-sourced secret (it posts to
+        // oauth-router's own `/refresh/<provider>`, not a provider directly) — a relay-sourced
+        // secret refreshes through `adi_oauth::token::read_access_token` instead.
+        via_relay: false,
     };
     match secrets.set_oauth(project, name, &token, secret.description.as_deref()) {
         Ok(_) => handlers::secrets(secrets),

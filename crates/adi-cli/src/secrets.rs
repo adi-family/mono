@@ -193,6 +193,14 @@ pub(crate) enum OauthCommand {
 
 /// Dispatch a `secrets` subcommand over the adi-core facade, surfacing any store error as a
 /// `String` (like the other command groups) so error families print uniformly.
+/// `get --reveal` and `read`'s shared value-returning read: a callback-relay OAuth secret
+/// (ADI-MONO-248) refreshes here if it's due, the same [`adi_oauth::token::reveal_or_refresh`]
+/// `/api/secrets/reveal` goes through — so the HTTP path and this one never disagree about
+/// whether a given read counts as "due".
+fn reveal_value(store: &Secrets, project: Option<&str>, name: &str) -> Result<String, String> {
+    block_on(adi_oauth::token::reveal_or_refresh(store, project, name))?.ok_or_else(|| format!("no such secret: {name}"))
+}
+
 pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), String> {
     let store = adi.secrets();
     match command {
@@ -264,10 +272,7 @@ pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), Strin
         } => {
             let scope = resolve_scope(global, project)?;
             if reveal {
-                let value = store
-                    .reveal(scope.as_deref(), &name)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("no such secret: {name}"))?;
+                let value = reveal_value(&store, scope.as_deref(), &name)?;
                 if json {
                     print_json(&serde_json::json!({ "name": name, "value": value }));
                 } else {
@@ -293,10 +298,7 @@ pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), Strin
         } => {
             use std::io::Write as _;
             let scope = resolve_scope(global, project)?;
-            let value = store
-                .reveal(scope.as_deref(), &name)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("no such secret: {name}"))?;
+            let value = reveal_value(&store, scope.as_deref(), &name)?;
             // The exact bytes, no added newline — faithful for a shell capture or an agent read.
             print!("{value}");
             let _ = std::io::stdout().flush();
@@ -859,6 +861,57 @@ mod tests {
     fn require_node_refuses_user_with_no_node() {
         assert!(require_node(None).is_err());
         assert_eq!(require_node(Some("box-b")).unwrap(), "box-b");
+    }
+
+    /// `get --reveal`/`read`'s shared `reveal_value` — the CLI half of ADI-MONO-248's
+    /// refresh-on-read (the HTTP half, `/api/secrets/reveal`, goes through the exact same
+    /// `adi_oauth::token::reveal_or_refresh` this calls). A plain secret and a non-due OAuth
+    /// secret (relay or oauth-router) all come back as stored, with no network attempt
+    /// possible — proof is that this test has no fake provider server to answer one. The
+    /// "refreshes an expired relay secret and persists the rotation" guarantee itself is
+    /// proven once, against a real fake token endpoint, in `adi_oauth::token`'s own test suite
+    /// — this crate shares that exact function rather than re-implementing it.
+    #[test]
+    fn reveal_value_is_refresh_aware_and_leaves_what_is_not_due_untouched() {
+        let store = scratch("reveal-value");
+        store.set(None, "PLAIN", "p-value", None).expect("set plain");
+        assert_eq!(reveal_value(&store, None, "PLAIN").unwrap(), "p-value");
+
+        store
+            .set_oauth(
+                None,
+                "FRESH_RELAY",
+                &adi_secrets::OAuthToken {
+                    provider: "x".into(),
+                    access_token: "at-fresh".into(),
+                    refresh_token: Some("rt-fresh".into()),
+                    expires_at: Some(adi_config::now_unix() + 3600),
+                    scope: None,
+                    via_relay: true,
+                },
+                None,
+            )
+            .expect("set fresh relay secret");
+        assert_eq!(reveal_value(&store, None, "FRESH_RELAY").unwrap(), "at-fresh");
+
+        store
+            .set_oauth(
+                None,
+                "EXPIRED_ROUTER",
+                &adi_secrets::OAuthToken {
+                    provider: "google".into(),
+                    access_token: "at-stale-router".into(),
+                    refresh_token: Some("rt-router".into()),
+                    expires_at: Some(adi_config::now_unix().saturating_sub(10)),
+                    scope: None,
+                    via_relay: false,
+                },
+                None,
+            )
+            .expect("set expired router secret");
+        assert_eq!(reveal_value(&store, None, "EXPIRED_ROUTER").unwrap(), "at-stale-router");
+
+        assert!(reveal_value(&store, None, "NOPE").is_err());
     }
 
     #[test]
