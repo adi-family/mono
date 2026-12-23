@@ -462,6 +462,44 @@ ip_allowlist          = ["203.0.113.0/24"]
         assert_eq!(cfg.self_host.unwrap().ip_allowlist, vec!["203.0.113.0/24".to_string()]);
     }
 
+    /// `crates/adi-relay-server/README.md`'s own full `relay.toml` example (public mode, both
+    /// `[limits]` and `[callback_limits]` spelled out) — a regression test for the same reason
+    /// the self-host guide's sample already is one: a doc that quietly drifts from the real
+    /// schema is worse than no doc.
+    #[test]
+    fn readme_full_public_sample_parses_and_resolves_every_field() {
+        let toml = r#"
+mode     = "public"
+bind     = "0.0.0.0:8080"
+db_path  = "/data/relay.db"
+hostname = "eu.webhooks.withadi.dev"
+
+[limits]
+max_endpoints_per_key                = 5
+max_body_bytes                       = 262144
+max_requests_per_minute_per_endpoint = 60
+max_registrations_per_ip_per_day     = 10
+default_retention_secs               = 300
+max_retention_secs                   = 900
+pull_batch_max                       = 50
+pull_long_poll_secs                  = 25
+
+[callback_limits]
+max_callbacks_per_key                       = 20
+max_requests_per_minute_per_callback        = 10
+default_retention_secs                      = 120
+max_retention_secs                          = 300
+pull_batch_max                              = 20
+pull_long_poll_secs                         = 25
+"#;
+        let cfg = Config::parse(toml).expect("the README's own full sample relay.toml must parse");
+        assert_eq!(cfg.limits.max_endpoints_per_key, 5);
+        assert_eq!(cfg.limits.max_retention_secs, 900);
+        assert_eq!(cfg.callback_limits.max_callbacks_per_key, 20);
+        assert_eq!(cfg.callback_limits.default_retention_secs, 120);
+        assert_eq!(cfg.callback_limits.max_retention_secs, 300);
+    }
+
     #[test]
     fn an_unknown_mode_is_refused() {
         let toml = PUBLIC_TOML.replace("public", "pro");
