@@ -14,6 +14,19 @@ use clap::Subcommand;
 
 use crate::format::{print_json, resolve_scope, scope_label};
 
+/// `block_on` for the OAuth subcommands below — the same shape `adi-cli/src/triggers.rs`'s own
+/// `block_on` is (a one-shot multi-threaded runtime for a CLI subcommand that never needs one
+/// for anything else): [`adi_oauth::registry::FlowRegistry`]'s background poller is
+/// `tokio::spawn`ed, so this has to be a *real* runtime a `start` command can keep polling on
+/// while it waits, not a bare `Builder::new_current_thread().block_on(...)`.
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("building a tokio runtime for this one-shot CLI subcommand")
+        .block_on(future)
+}
+
 /// How long a `--node` request waits before giving up — generous for a loopback hop plus a QUIC
 /// round trip to the peer, short enough that an unreachable or unpaired node fails as that rather
 /// than hanging the shell.
@@ -130,6 +143,49 @@ pub(crate) enum SecretsCommand {
     Leases {
         #[arg(long)]
         node: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// OAuth via the callback relay (ADI-MONO-248): sign in to a provider without this node
+    /// ever accepting an inbound connection — the node registers a stable callback URL on
+    /// `callback.withadi.dev`, the browser is sent to the provider, and this node pulls the
+    /// code back the same way a webhook trigger pulls a delivery.
+    #[command(subcommand)]
+    Oauth(OauthCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum OauthCommand {
+    /// Start a sign-in: prints the authorize URL to open in a browser and the callback URL
+    /// registered for it (paste that into the provider's portal once, it never changes for
+    /// this (node, project, name)), then waits and reports the result.
+    Start {
+        /// The secret name the access token will be stored under.
+        name: String,
+        /// A built-in provider id (`google`, `github`, `slack`, `x`) or any other registered
+        /// one — see `adi-oauth`'s own provider registry.
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Override the provider's own default scopes. Required for a provider with no
+        /// default (Slack).
+        #[arg(long, value_delimiter = ',')]
+        scope: Option<Vec<String>>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print this node's stable callback URL for `(provider, name)` without starting a
+    /// sign-in — for pasting into a provider's developer portal *before* you have a client id
+    /// yet, which a provider like X needs registered exactly once.
+    CallbackUrl {
+        name: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        project: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -298,6 +354,78 @@ pub(crate) fn run_secrets(adi: Adi, command: SecretsCommand) -> Result<(), Strin
             json,
         )?,
         SecretsCommand::Leases { node, json } => run_leases(node, json)?,
+        SecretsCommand::Oauth(command) => run_oauth(command)?,
+    }
+    Ok(())
+}
+
+/// `secrets oauth ...`: both subcommands act on this machine's own node — there is no `--node`
+/// here, unlike every other scope-aware verb in this file, because the whole point of the
+/// callback relay is that it is *this* node's own relay identity and *this* node's own
+/// `adi-secrets` store that end up holding the token; a remote node would need to run its own
+/// `start`, not have this one reach into it.
+fn run_oauth(command: OauthCommand) -> Result<(), String> {
+    let registry = adi_oauth::registry::FlowRegistry::open(adi_core::Adi::new().secrets()).map_err(|e| e.to_string())?;
+    match command {
+        OauthCommand::CallbackUrl {
+            name,
+            provider,
+            project,
+            json,
+        } => {
+            if adi_oauth::provider::resolve(&provider).is_none() {
+                return Err(format!("unknown provider {provider:?}"));
+            }
+            let url = block_on(registry.register_callback_url(project.as_deref(), &name))?;
+            if json {
+                print_json(&serde_json::json!({ "callback_url": url }));
+            } else {
+                println!("{url}");
+            }
+        }
+        OauthCommand::Start {
+            name,
+            provider,
+            project,
+            scope,
+            description,
+            json,
+        } => {
+            let scopes = scope.unwrap_or_default();
+            let started = block_on(registry.start(&provider, project.as_deref(), &name, scopes, description))?;
+            if !json {
+                println!("Callback URL (register this with {provider} once): {}", started.callback_url);
+                println!("Open to sign in: {}", started.authorize_url);
+                eprintln!("Waiting for the sign-in to complete…");
+            }
+            let status = block_on(async {
+                loop {
+                    match registry.status(&started.flow_id) {
+                        Some(adi_oauth::registry::FlowStatus::Pending | adi_oauth::registry::FlowStatus::Exchanging) | None => {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                        Some(terminal) => return terminal,
+                    }
+                }
+            });
+            match status {
+                adi_oauth::registry::FlowStatus::Done { name } => {
+                    if json {
+                        print_json(&serde_json::json!({ "status": "done", "name": name, "callback_url": started.callback_url }));
+                    } else {
+                        println!("Signed in. Stored as secret {name} in {}.", scope_label(project.as_deref()));
+                    }
+                }
+                adi_oauth::registry::FlowStatus::Error { message } => {
+                    if json {
+                        print_json(&serde_json::json!({ "status": "error", "message": message }));
+                        return Ok(());
+                    }
+                    return Err(message);
+                }
+                adi_oauth::registry::FlowStatus::Pending | adi_oauth::registry::FlowStatus::Exchanging => unreachable!("the loop above only returns a terminal status"),
+            }
+        }
     }
     Ok(())
 }

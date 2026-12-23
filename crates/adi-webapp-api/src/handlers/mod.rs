@@ -40,6 +40,7 @@ mod marketplace;
 mod mcp;
 mod mesh;
 mod meta;
+mod oauth;
 mod ports;
 mod projects;
 /// Drawing a pairing invite as a QR code. Private: nothing outside answers with one, and the
@@ -81,6 +82,7 @@ pub use marketplace::*;
 pub use mcp::*;
 pub use mesh::*;
 pub use meta::*;
+pub use oauth::*;
 pub use ports::*;
 pub use projects::*;
 pub use response::{Response, error, ok_json};

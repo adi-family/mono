@@ -225,6 +225,7 @@ struct App {
     start: Instant,
     reads: Reads,
     live: live::Hub,
+    oauth_flows: Option<Arc<adi_oauth::registry::FlowRegistry>>,
 }
 ```
 

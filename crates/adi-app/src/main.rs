@@ -77,6 +77,10 @@ struct App {
     start: Instant,
     reads: Reads,
     live: live::Hub,
+    /// `None` only if this node's relay keypair couldn't be loaded at startup (the same rare
+    /// failure `relay::start` logs and disables the webhook poller for) — every `/api/oauth/*`
+    /// handler answers 500 rather than panicking when this is absent.
+    oauth_flows: Option<Arc<adi_oauth::registry::FlowRegistry>>,
 }
 
 /// Owns the in-process mesh daemon; the mutex serializes start, stop, and join.
@@ -319,6 +323,16 @@ async fn main() -> anyhow::Result<()> {
     // the same reason `agents.with_lease_url` above is: the replay this exercises is honoured
     // only from this process's own listener, never the address a peer would dial this node at.
     relay::start(triggers.clone(), format!("http://127.0.0.1:{}", local.port()));
+    // The OAuth callback relay flow registry (ADI-MONO-248) — shares this node's relay keypair
+    // with the webhook poller above (one relay identity, two capabilities), loaded once here
+    // rather than inside every handler.
+    let oauth_flows = match adi_oauth::registry::FlowRegistry::open(secrets.clone()) {
+        Ok(registry) => Some(registry),
+        Err(error) => {
+            warn!(%error, "could not load this node's relay keypair; /api/oauth/* is disabled for this boot");
+            None
+        }
+    };
     let dist = webapp_dist_override();
     if let Some(dir) = dist.as_ref() {
         info!(dist = %dir.display(), "serving webapp from disk (dev mode)");
@@ -348,6 +362,7 @@ async fn main() -> anyhow::Result<()> {
         start: Instant::now(),
         reads: Reads::default(),
         live: live::Hub::default(),
+        oauth_flows,
     });
 
     live::start(Arc::clone(&app));
@@ -523,6 +538,8 @@ async fn async_route(app: &App, req: &http::Request) -> Option<Response> {
     }
     let response = match (req.method.as_str(), req.route_path()) {
         ("POST", "/api/secrets/refresh") => refresh_secret(&app.secrets, &req.body).await,
+        ("POST", "/api/oauth/callback-url") => handlers::callback_url(app.oauth_flows.as_ref(), &req.body).await,
+        ("POST", "/api/oauth/start") => handlers::start(app.oauth_flows.as_ref(), &req.body).await,
         ("POST", "/api/dashboards/transfer") => {
             transfer::transfer_dashboard(&app.projects, &app.ports, &req.body).await
         }
@@ -773,6 +790,11 @@ fn member_blocked(method: &str, path: &str, body: &[u8], petname: &str) -> Optio
         || path.starts_with("/api/update")
         || path.starts_with("/api/licence")
         || path.starts_with("/api/mesh")
+        // The whole OAuth-via-callback-relay surface (ADI-MONO-248): `start`/`callback-url`
+        // touch this node's own client secrets and relay identity, and `status` can report a
+        // secret name — same blanket treatment `/api/system`/`/api/mesh` get above, simpler
+        // than picking apart which of the three a member could safely see.
+        || path.starts_with("/api/oauth")
         || (method == "POST"
             && path.starts_with("/api/fleet/")
             && !is_own_http_grant(path, body, petname))
@@ -822,6 +844,7 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         events,
         workflows,
         start,
+        oauth_flows,
         ..
     } = app;
     let start = *start;
@@ -1060,6 +1083,7 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             peer_role(projects, fleet_sender(req)).is_admin(),
             user_scope(projects, fleet_sender(req)).as_deref(),
         ),
+        ("GET", "/api/oauth/status") => handlers::status(oauth_flows.as_ref(), req.query_param("flow").unwrap_or_default()),
         ("GET", "/api/voice") => handlers::voice(secrets),
         ("POST", "/api/voice/transcribe") => handlers::transcribe(
             secrets,
@@ -1983,6 +2007,24 @@ mod tests {
             member_blocked("POST", "/api/secrets/refresh", b"{}", petname).is_some(),
             "a member must not refresh a global secret"
         );
+    }
+
+    /// ADI-MONO-248: the whole `/api/oauth/*` surface is blocked for a member — `start` and
+    /// `callback-url` touch this node's own client secrets and relay identity, and `status`
+    /// can report a secret name.
+    #[test]
+    fn member_blocked_covers_the_whole_oauth_surface() {
+        let petname = "p42-device";
+        for (method, path) in [
+            ("POST", "/api/oauth/start"),
+            ("POST", "/api/oauth/callback-url"),
+            ("GET", "/api/oauth/status"),
+        ] {
+            assert!(
+                member_blocked(method, path, b"{}", petname).is_some(),
+                "{method} {path} should be blocked for a member"
+            );
+        }
     }
 
     /// ADI-MONO-178 §4.1: the server's own `[user_secrets]` policy is admin-only, exactly like
