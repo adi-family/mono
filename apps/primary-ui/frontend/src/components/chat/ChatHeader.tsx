@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Bell,
   BellRing,
+  ChartGantt,
   ExternalLink,
   LoaderCircle,
   RefreshCw,
@@ -53,6 +54,14 @@ export function ChatHeader({
   onOpenTools,
 }: ChatHeaderProps) {
   const notifications = useChatNotifications();
+  const traceHref = active
+    ? (() => {
+        const params = new URLSearchParams();
+        if (active.source) params.set("node", active.source);
+        params.set("agent", active.agent);
+        return `/chats/${encodeURIComponent(active.runId)}/trace?${params.toString()}`;
+      })()
+    : null;
   return (
     <header className="flex min-w-0 shrink-0 items-center justify-between gap-3 border-b px-3 py-2 sm:px-4">
       <Button asChild variant="ghost" size="icon" className="shrink-0 md:hidden">
@@ -90,6 +99,18 @@ export function ChatHeader({
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        {traceHref && (
+          <Button asChild size="icon" variant="ghost">
+            <Link
+              to={traceHref}
+              aria-label="Execution timeline (timings, spawns, waits, problems)"
+              title="Execution timeline (timings, spawns, waits, problems)"
+              data-slot="chat-open-trace"
+            >
+              <ChartGantt className="size-3.5" aria-hidden="true" />
+            </Link>
+          </Button>
+        )}
         {active && onOpenTools && (
           <Button
             type="button"

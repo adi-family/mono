@@ -629,6 +629,7 @@ pub fn http_route_requirement(
             | "/api/agents/run/peek"
             | "/api/agents/run/steps"
             | "/api/agents/run/tokens"
+            | "/api/agents/run/trace"
             | "/api/agents/goals"
             | "/api/agents/prompts"
             | "/api/agents/peek",

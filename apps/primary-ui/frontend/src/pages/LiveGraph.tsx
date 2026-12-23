@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
+  ChartGantt,
   ChevronRight,
   ExternalLink,
   GitBranch,
@@ -280,19 +281,38 @@ export function LiveGraph() {
             Reset view
           </Button>
           {focusedChat && (
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => {
-                const href = `/chats/${encodeURIComponent(focusedChat.runId)}${
-                  source ? `?node=${encodeURIComponent(source)}` : ""
-                }`;
-                navigate(href);
-              }}
-            >
-              <ExternalLink className="size-3.5" aria-hidden="true" />
-              Open chat
-            </Button>
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const params = new URLSearchParams();
+                  if (source) params.set("node", source);
+                  params.set("agent", focusedChat.agent);
+                  const qs = params.toString();
+                  navigate(
+                    `/chats/${encodeURIComponent(focusedChat.runId)}/trace${qs ? `?${qs}` : ""}`,
+                  );
+                }}
+              >
+                <ChartGantt className="size-3.5" aria-hidden="true" />
+                Timings
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  const href = `/chats/${encodeURIComponent(focusedChat.runId)}${
+                    source ? `?node=${encodeURIComponent(source)}` : ""
+                  }`;
+                  navigate(href);
+                }}
+              >
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                Open chat
+              </Button>
+            </>
           )}
           <Button
             type="button"

@@ -1455,6 +1455,7 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         }
         // Retokenizing the transcript is too expensive for the polled peek response.
         ("POST", "/api/agents/run/tokens") => handlers::run_tokens(agents, &req.body),
+        ("POST", "/api/agents/run/trace") => handlers::run_trace(agents, &req.body),
         ("POST", "/api/agents/run/review") => handlers::review_run(agents, &req.body),
         ("POST", "/api/agents/simulate") => handlers::simulate_agent(agents, &req.body),
         ("POST", "/api/agents/simulate/prompt") => handlers::simulate_prompt(agents, &req.body),

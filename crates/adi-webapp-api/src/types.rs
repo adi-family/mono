@@ -4535,6 +4535,24 @@ pub struct AgentTokens {
     pub near_duplicates: Vec<AgentNearDup>,
 }
 
+/// `POST /api/agents/run/trace` request — hierarchical execution timing trace (waterfall / Gantt)
+/// for a conversation and its spawned agent tree.
+///
+/// `name` may be omitted or empty when the caller only knows `run_id` (e.g. a direct URL); the
+/// server resolves the owning agent from the session store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTraceRequest {
+    #[serde(default)]
+    pub name: String,
+    pub run_id: String,
+    /// Walk up to the root ancestor conversation before expanding descendants. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub include_ancestors: bool,
+    /// Optional cap on the number of conversations expanded in the trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+}
+
 // ---- the simulator (a run with a person in the model's seat) ------------------------
 
 /// `POST /api/agents/simulate` request — open a run of `name` with a person in the model's seat.

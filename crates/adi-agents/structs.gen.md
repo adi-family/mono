@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-194 structs · 57 enums · 6 type aliases across 72 files.
+205 structs · 59 enums · 6 type aliases across 73 files.
 
 ## Index
 
@@ -80,6 +80,7 @@
 - [`src/store/record.rs`](#srcstorerecordrs) — `SessionRecord`, `RunOutcome`
 - [`src/store/session.rs`](#srcstoresessionrs) — `SessionRef`, `StateSource`, `StoredState`
 - [`src/store/transcript.rs`](#srcstoretranscriptrs) — `Turn`, `TranscriptPage`
+- [`src/trace.rs`](#srctracers) — `TraceOptions`, `TraceStatus`, `TraceSpanKind`, `RunTrace`, `TraceSummary`, `TraceNode`, `TraceSpan`, `TraceTool`, `TraceEvent`, `TraceLink`, `TraceProblem`, `ConvKey`, `LoadedConv`
 
 ---
 
@@ -4341,6 +4342,310 @@ pub struct TranscriptPage {
     pub turns: Vec<(usize, Turn)>,
     pub total: usize,
     pub recorded: usize,
+}
+```
+
+---
+
+## `src/trace.rs`
+
+### struct `TraceOptions`
+
+Tuning knobs for `build_trace`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceOptions {
+    pub include_ancestors: bool,
+    pub max_nodes: usize,
+}
+```
+
+### enum `TraceStatus`
+
+Visual/semantic status of a node or span in the trace waterfall.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceStatus {
+    Running,
+    Waiting,
+    Completed,
+    Warning,
+    Error,
+    Stopped,
+}
+```
+
+### enum `TraceSpanKind`
+
+Kind of interval inside a conversation's timeline.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceSpanKind {
+    Turn,
+    Await,
+    Ask,
+    QueueWait,
+    Idle,
+}
+```
+
+### struct `RunTrace`
+
+Complete hierarchical timing trace for a conversation tree.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTrace {
+    pub focus_agent: String,
+    pub focus_run_id: String,
+    pub root_agent: String,
+    pub root_run_id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub now_ms: u64,
+    pub live: bool,
+    pub truncated: bool,
+    pub summary: TraceSummary,
+    pub nodes: Vec<TraceNode>,
+    pub links: Vec<TraceLink>,
+    pub problems: Vec<TraceProblem>,
+}
+```
+
+### struct `TraceSummary`
+
+Roll-up numbers shown in the trace header strip.
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceSummary {
+    pub total_nodes: usize,
+    pub total_turns: usize,
+    pub total_tools: usize,
+    pub total_awaits: usize,
+    pub total_asks: usize,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub wall_ms: u64,
+    pub active_ms: u64,
+    pub wait_ms: u64,
+    pub idle_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+```
+
+### struct `TraceNode`
+
+One conversation row in the trace tree (ordered in DFS pre-order).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceNode {
+    pub id: String,
+    pub agent: String,
+    pub run_id: String,
+    pub title: String,
+    pub backend: String,
+    pub launched_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub depth: usize,
+    pub is_focus: bool,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    pub active_ms: u64,
+    pub wait_ms: u64,
+    pub idle_ms: u64,
+    pub status: TraceStatus,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    pub turn_count: usize,
+    pub tool_count: usize,
+    pub error_count: usize,
+    pub child_count: usize,
+    pub spans: Vec<TraceSpan>,
+}
+```
+
+### struct `TraceSpan`
+
+One time interval inside a conversation: a turn, an await, a human ask, a queue wait, or idle.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceSpan {
+    pub id: String,
+    pub kind: TraceSpanKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub status: TraceStatus,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_rounds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub await_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub await_cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub await_event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_fails: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_broken: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<TraceTool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<TraceEvent>,
+}
+```
+
+### struct `TraceTool`
+
+One tool call inside a turn span.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceTool {
+    pub id: String,
+    pub index: usize,
+    pub name: String,
+    pub input: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub estimated: bool,
+}
+```
+
+### struct `TraceEvent`
+
+One platform milestone recorded inside a turn (e.g. `agent.started`, `await.registered`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceEvent {
+    pub name: String,
+    pub event_type: String,
+    pub at_ms: u64,
+    pub estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+```
+
+### struct `TraceLink`
+
+A causality link between two nodes in the waterfall (`spawn` or `wake`).
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceLink {
+    pub kind: String,
+    pub from_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_span_id: Option<String>,
+    pub to_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_span_id: Option<String>,
+    pub at_ms: u64,
+    pub label: String,
+}
+```
+
+### struct `TraceProblem`
+
+An error, failure, or active blocker surfaced for quick triage.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceProblem {
+    pub id: String,
+    pub severity: String,
+    pub kind: String,
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    pub agent: String,
+    pub run_id: String,
+    pub at_ms: u64,
+    pub title: String,
+    pub detail: String,
+}
+```
+
+### struct `ConvKey`
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ConvKey {
+    agent: String,
+    run_id: String,
+}
+```
+
+### struct `LoadedConv`
+
+```rust
+struct LoadedConv {
+    record: SessionRecord,
+    turns: Vec<Turn>,
+    running: bool,
+    active_awaits: Vec<Await>,
+    retired_awaits: Vec<Retired>,
+    asks: Vec<Ask>,
 }
 ```
 

@@ -65,14 +65,11 @@ pub(crate) use record::{head, started_at};
 pub use session::SessionRef;
 pub use transcript::{TranscriptPage, Turn, assistant_turn, user_turn, user_turn_with};
 
+pub(crate) use transcript::ROLE_ASSISTANT;
 /// The role a question carries — what the agent layer reads to tell an unanswered turn from a
 /// settled one before it commits an answer behind it.
 pub(crate) use transcript::ROLE_USER;
 pub(crate) use transcript::splice_events;
-// Only the tests read it back: nothing in the crate branches on a turn being the assistant's, it
-// only ever *writes* one through `assistant_turn`.
-#[cfg(test)]
-pub(crate) use transcript::ROLE_ASSISTANT;
 
 /// How many sessions to keep per agent before [`prune_old`](SessionStore::prune_old) sweeps the
 /// oldest finished ones.
@@ -416,6 +413,26 @@ impl SessionStore {
             return Vec::new();
         };
         stmt.query_map([agent], record::from_row)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Every session whose `launched_by` equals `launched_by`, oldest first.
+    ///
+    /// Used by the execution trace builder to discover child runs spawned by an agent even when
+    /// they predate explicit `agent.started` turn events.
+    #[must_use]
+    pub fn list_launched_by(&self, launched_by: &str) -> Vec<SessionRecord> {
+        let Ok(conn) = self.conn() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare_cached(&format!(
+            "SELECT {RECORD_COLUMNS} FROM sessions
+             WHERE launched_by = ?1 ORDER BY started_at ASC, id ASC"
+        )) else {
+            return Vec::new();
+        };
+        stmt.query_map([launched_by], record::from_row)
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
     }

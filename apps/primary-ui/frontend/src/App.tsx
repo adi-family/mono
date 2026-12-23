@@ -65,6 +65,10 @@ const LiveGraph = lazyWithRetry(() =>
   import("./pages/LiveGraph").then((module) => ({ default: module.LiveGraph })),
 );
 
+const RunTrace = lazyWithRetry(() =>
+  import("./pages/RunTrace").then((module) => ({ default: module.RunTrace })),
+);
+
 const Events = lazyWithRetry(() =>
   import("./pages/Events").then((module) => ({ default: module.Events })),
 );
@@ -217,6 +221,7 @@ export default function App() {
                 <Route path="/chats" element={<Interface />} />
                 <Route path="/chats/custom" element={<CustomChat />} />
                 <Route path="/chats/custom/:roomId" element={<CustomChat />} />
+                <Route path="/chats/:runId/trace" element={<RunTrace />} />
                 <Route path="/chats/:runId" element={<Interface />} />
                 <Route path="*" element={<NotFound />} />
               </Route>

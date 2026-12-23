@@ -24,8 +24,8 @@ use crate::types::{
     AgentToolStatus, AgentTurn, AgentTurnMetrics, AgentsState, AllAgentRuns, AnswerRun,
     CanSpawnRuleDto, CloseGoal, GoalsOf, HideRun, IgnoreAwait, PendingAsk, PendingAsks,
     ProjectRunLimit, PromptsOf, QueueMode, RenameRun, ReplyToRun, ResolveAdiReport, ReviewRun,
-    RewindConversation, RunAgent, RunGroup, RunRef, RunState, RunSteps, SaveAgent, SecretRef,
-    SetAgentAvatar, SetAutoTitle, SetGoal, SetRunLimit, SetSpawnPolicy, SimulateAgent,
+    RewindConversation, RunAgent, RunGroup, RunRef, RunState, RunSteps, RunTraceRequest, SaveAgent,
+    SecretRef, SetAgentAvatar, SetAutoTitle, SetGoal, SetRunLimit, SetSpawnPolicy, SimulateAgent,
     SimulateTurn, SpawnRefusalDto, SpawnRuleEdit, SpawnedByDto, StarRun, TranscriptView,
     TurnMarker, UnqueueFromRun,
 };
@@ -792,6 +792,23 @@ pub fn run_steps(store: &Agents, body: &[u8]) -> Response {
         from,
         steps: all[from..to].iter().cloned().map(agent_step).collect(),
     })
+}
+
+/// `POST /api/agents/run/trace` — hierarchical execution timing trace (waterfall / Gantt) for a
+/// conversation, its root ancestor (when `include_ancestors` is true), and every spawned child.
+///
+/// Takes a [`RunTraceRequest`]; `name` may be left empty to resolve the agent from `run_id`.
+#[must_use]
+pub fn run_trace(store: &Agents, body: &[u8]) -> Response {
+    let req = require!(body, RunTraceRequest);
+    let options = adi_agents::trace::TraceOptions {
+        include_ancestors: req.include_ancestors,
+        max_nodes: req.max_nodes.unwrap_or(120),
+    };
+    match store.trace_run(req.name.trim(), req.run_id.trim(), options) {
+        Ok(trace) => ok_json(&trace),
+        Err(e) => Response::from(&e),
+    }
 }
 
 /// `POST /api/agents/run/tokens` — what one conversation spent its context on, and what it spent
@@ -4185,6 +4202,15 @@ impl FromBody for RunRef {
     }
 }
 
+impl FromBody for RunTraceRequest {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"run_id\": \"…\" } with a non-empty run_id";
+
+    fn is_complete(&self) -> bool {
+        !self.run_id.trim().is_empty()
+    }
+}
+
 impl FromBody for RunSteps {
     const EXPECTED: &'static str = "expected JSON body { \"name\": \"…\", \"run_id\": \"…\", \"turn\": N, \"from\": N, \"to\": N } with a non-empty name and run_id";
 
@@ -4367,6 +4393,46 @@ mod tests {
 
     fn saved(store: &Agents) -> AgentManifest<adi_agents::RawAgentArguments> {
         store.get("solver").expect("get").expect("agent").manifest
+    }
+
+    #[test]
+    fn run_trace_handler_resolves_agent_and_validates_requests() {
+        let store = scratch("run-trace");
+        store
+            .save(
+                "leader",
+                StoredAgentManifest {
+                    backend: Some("harness:adi".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sessions =
+            adi_agents::store::SessionStore::new(store.config().module("sessions").dir());
+        let rec = sessions
+            .create("leader", Backend::HarnessAdi, "/tmp", "plan release")
+            .unwrap();
+
+        // Missing run_id -> 400
+        let bad = run_trace(&store, br#"{"name":"leader","run_id":""}"#);
+        assert_eq!(bad.status, 400);
+
+        // Unknown run_id -> 404
+        let missing = run_trace(&store, br#"{"run_id":"does-not-exist"}"#);
+        assert_eq!(missing.status, 404);
+
+        // Omitting name resolves the owning agent from run_id -> 200
+        let ok = run_trace(
+            &store,
+            serde_json::json!({ "run_id": rec.id })
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(ok.status, 200, "{}", ok.body);
+        let parsed: adi_agents::trace::RunTrace = serde_json::from_str(&ok.body).unwrap();
+        assert_eq!(parsed.root_agent, "leader");
+        assert_eq!(parsed.root_run_id, rec.id);
+        assert_eq!(parsed.nodes.len(), 1);
     }
 
     /// The page cannot link `adi_agents`, so the one word of the launcher vocabulary that crosses

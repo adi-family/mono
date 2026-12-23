@@ -62,6 +62,7 @@ pub mod runner;
 pub mod spawn;
 pub mod store;
 mod tool_help;
+pub mod trace;
 mod workspace;
 
 use std::collections::BTreeMap;
@@ -2766,6 +2767,11 @@ impl Agents {
         let Some(record) = store.get(agent, conv_id) else {
             return Err(Error::NotFound(format!("{agent}: no session {conv_id}")));
         };
+        let mut metadata = metadata;
+        if let serde_json::Value::Object(ref mut map) = metadata {
+            map.entry("at".to_string())
+                .or_insert_with(|| serde_json::json!(store::now_ms()));
+        }
         let step = Step::Event {
             name: name.into(),
             event_type: event_type.into(),
@@ -2830,6 +2836,51 @@ impl Agents {
         }
         let live = with_live_events(&store, &agent.name, conv_id, live, running);
         store.transcript(&agent.name, conv_id, Some(live), running)
+    }
+
+    /// Read a session's transcript and live running status for trace reconstruction, without
+    /// requiring the agent's manifest to still exist or advancing queues.
+    pub(crate) fn read_session_for_trace(&self, record: &SessionRecord) -> (Vec<Turn>, bool) {
+        let store = self.sessions();
+        let Some(runner) = runner_of(record) else {
+            return (
+                store.transcript(&record.agent, &record.id, None, false),
+                false,
+            );
+        };
+        let session = store.session(&record.agent, &record.id);
+        let running = Self::still_launching(record) || runner.is_alive(&session);
+        let live = if running {
+            let content = live_content(&self.config, runner.as_ref(), &session, true);
+            Some(with_live_events(
+                &store,
+                &record.agent,
+                &record.id,
+                content,
+                true,
+            ))
+        } else {
+            None
+        };
+        (
+            store.transcript(&record.agent, &record.id, live, running),
+            running,
+        )
+    }
+
+    /// Build a hierarchical execution timing trace (waterfall / Gantt) for a conversation, walking
+    /// up to its root ancestor (when `options.include_ancestors` is true) and recursively down to
+    /// every spawned child conversation.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] if the requested session does not exist.
+    pub fn trace_run(
+        &self,
+        agent: &str,
+        run_id: &str,
+        options: trace::TraceOptions,
+    ) -> Result<trace::RunTrace> {
+        trace::build_trace(self, agent, run_id, options)
     }
 
     /// One page of that transcript: the newest `limit` turns, or the `limit` turns before `before`.
@@ -11957,14 +12008,28 @@ mod tests {
         let steps = &turns[1].steps;
         assert_eq!(steps.len(), 3, "t1, event, t2: {steps:?}");
         assert!(matches!(&steps[0], Step::Tool { name, .. } if name == "Bash"));
-        assert_eq!(
-            steps[1],
+        match &steps[1] {
             Step::Event {
-                name: "Agent worker started".to_string(),
-                event_type: "agent.started".to_string(),
-                metadata: serde_json::json!({ "agent": "worker", "run_id": "run-child-1" }),
+                name,
+                event_type,
+                metadata,
+            } => {
+                assert_eq!(name, "Agent worker started");
+                assert_eq!(event_type, "agent.started");
+                assert_eq!(metadata.get("agent"), Some(&serde_json::json!("worker")));
+                assert_eq!(
+                    metadata.get("run_id"),
+                    Some(&serde_json::json!("run-child-1"))
+                );
+                assert!(
+                    metadata
+                        .get("at")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some()
+                );
             }
-        );
+            other => panic!("expected agent.started event, got {other:?}"),
+        }
         assert!(matches!(&steps[2], Step::Tool { name, .. } if name == "Read"));
 
         agents
