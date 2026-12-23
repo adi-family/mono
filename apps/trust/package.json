@@ -1,0 +1,27 @@
+{
+  "name": "adi-trust",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "astro dev",
+    "start": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "pages:dev": "wrangler pages dev dist",
+    "deploy": "wrangler pages deploy dist --project-name=adi-trust",
+    "setup": "./scripts/setup-cf.sh",
+    "typecheck": "astro check",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@lucide/astro": "^0.545.0",
+    "astro": "^7.4.13"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.10",
+    "@cloudflare/workers-types": "^4.20250601.0",
+    "typescript": "^5.7.3",
+    "wrangler": "^4.169.0"
+  }
+}

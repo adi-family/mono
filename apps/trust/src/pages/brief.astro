@@ -1,0 +1,250 @@
+---
+import { ArrowLeft, Printer, Download } from '@lucide/astro';
+import TrustLayout from '../layouts/TrustLayout.astro';
+import AdiMark from '../components/AdiMark.astro';
+import ArchitectureDiagram from '../components/ArchitectureDiagram.astro';
+import {
+	COMPLIANCE_ITEMS,
+	OUTBOUND_CONNECTIONS,
+	REPO_URL,
+	SECURITY_CONTROLS,
+	SUBPROCESSORS,
+	TRUST_META,
+	VDP_POLICY,
+} from '../data/trust';
+---
+
+<TrustLayout
+	title="ADI Security & Architecture Brief"
+	description="Printable enterprise security and architecture brief for ADI by With ADI, Inc."
+	path="/brief"
+>
+	<div class="shell" style="grid-template-rows: var(--bar-h) 1fr;">
+		<header class="topbar no-print">
+			<a href="/" class="brand">
+				<AdiMark />
+				<span translate="no">adi</span>
+				<span class="brand-sep">/</span>
+				<span class="brand-sub">security brief</span>
+			</a>
+			<div class="topbar-actions">
+				<a href="/" class="btn quiet sm">
+					<ArrowLeft size={14} stroke-width={1.5} />
+					Trust Center
+				</a>
+				<a href="/trust.json" class="btn sm">
+					<Download size={14} stroke-width={1.5} />
+					trust.json
+				</a>
+				<button type="button" class="btn primary sm" id="print-brief-btn">
+					<Printer size={14} stroke-width={1.5} />
+					Print / Save PDF
+				</button>
+			</div>
+		</header>
+
+		<main class="main" style="margin: 0 auto; width: 100%; max-width: 960px;">
+			<section class="section">
+				<h1 class="page-title">ADI Security &amp; Architecture Brief</h1>
+				<p class="lead">
+					Prepared by {TRUST_META.company}. Source-verified against{' '}
+					<a href={REPO_URL} target="_blank" rel="noopener">
+						<span class="mono">github.com/adi-family/mono</span>
+					</a>{' '}
+					on {TRUST_META.lastVerifiedDate}.
+				</p>
+
+				<div class="stats-strip">
+					<div>
+						<div class="stat-value">0 bytes</div>
+						<div class="stat-label">Workspace data stored on ADI servers</div>
+						<div class="stat-detail">Prompts, files, knowledge, and tasks remain under ~/.adi/mono</div>
+					</div>
+					<div>
+						<div class="stat-value">95 / 26</div>
+						<div class="stat-label">ACL permissions across 26 domains</div>
+						<div class="stat-detail">7 built-in presets, deny-overrides-allow, fail-closed routes</div>
+					</div>
+					<div>
+						<div class="stat-value mono">XChaCha20-Poly1305</div>
+						<div class="stat-label">Secrets encryption at rest</div>
+						<div class="stat-detail">256-bit CSPRNG key, 192-bit nonce, scope/name AAD</div>
+					</div>
+				</div>
+			</section>
+
+			<section class="section">
+				<div class="section-header">
+					<div>
+						<h2 class="section-title">1. Trust boundary &amp; data flow</h2>
+						<p class="section-desc">
+							ADI executes locally on customer hardware with loopback service isolation and outbound-only
+							optional relays.
+						</p>
+					</div>
+				</div>
+				<ArchitectureDiagram />
+			</section>
+
+			<section class="section">
+				<div class="section-header">
+					<div>
+						<h2 class="section-title">2. Implemented &amp; planned security controls</h2>
+						<p class="section-desc">Every control references its verifiable implementation in the monorepo.</p>
+					</div>
+				</div>
+				<div class="table-wrap">
+					<table class="adi-table">
+						<thead>
+							<tr>
+								<th>ID</th>
+								<th>Control</th>
+								<th>Mechanism</th>
+								<th>Status</th>
+								<th>Reference</th>
+							</tr>
+						</thead>
+						<tbody>
+							{
+								SECURITY_CONTROLS.map((c) => (
+									<tr>
+										<td class="cell-mono">{c.id}</td>
+										<td class="cell-primary">
+											{c.title}
+											<span class="cell-sub">{c.summary}</span>
+										</td>
+										<td class="cell-mono">{c.mechanism}</td>
+										<td>
+											<span class={`pill ${c.status === 'implemented' ? 'ok' : c.status === 'configurable' ? '' : 'warn'}`}>
+												{c.status}
+											</span>
+										</td>
+										<td class="cell-mono">{c.sourcePath}</td>
+									</tr>
+								))
+							}
+						</tbody>
+					</table>
+				</div>
+			</section>
+
+			<section class="section">
+				<div class="section-header">
+					<div>
+						<h2 class="section-title">3. Outbound network inventory</h2>
+						<p class="section-desc">Every external endpoint ADI can contact and the exact off-switch for each.</p>
+					</div>
+				</div>
+				<div class="table-wrap">
+					<table class="adi-table">
+						<thead>
+							<tr>
+								<th>Connection</th>
+								<th>Default</th>
+								<th>Destination</th>
+								<th>Off switch</th>
+							</tr>
+						</thead>
+						<tbody>
+							{
+								OUTBOUND_CONNECTIONS.map((conn) => (
+									<tr>
+										<td class="cell-primary">
+											{conn.service}
+											<span class="cell-sub">{conn.dataSent}</span>
+										</td>
+										<td>{conn.defaultOn}</td>
+										<td class="cell-mono">{conn.host}</td>
+										<td class="cell-mono">{conn.offSwitch}</td>
+									</tr>
+								))
+							}
+						</tbody>
+					</table>
+				</div>
+			</section>
+
+			<section class="section">
+				<div class="section-header">
+					<div>
+						<h2 class="section-title">4. Compliance posture &amp; subprocessors</h2>
+					</div>
+				</div>
+				<div class="table-wrap">
+					<table class="adi-table">
+						<thead>
+							<tr>
+								<th>Framework</th>
+								<th>Status</th>
+								<th>Scope &amp; notes</th>
+							</tr>
+						</thead>
+						<tbody>
+							{
+								COMPLIANCE_ITEMS.map((item) => (
+									<tr>
+										<td class="cell-primary">{item.framework}</td>
+										<td>{item.statusLabel}</td>
+										<td>
+											{item.scope}
+											<span class="cell-sub">{item.notes}</span>
+										</td>
+									</tr>
+								))
+							}
+						</tbody>
+					</table>
+				</div>
+
+				<h3 class="sub-heading">Infrastructure subprocessors (optional hosted plane &amp; distribution)</h3>
+				<div class="table-wrap">
+					<table class="adi-table">
+						<thead>
+							<tr>
+								<th>Provider</th>
+								<th>Role</th>
+								<th>Regions</th>
+								<th>Required for local-only?</th>
+							</tr>
+						</thead>
+						<tbody>
+							{
+								SUBPROCESSORS.map((sp) => (
+									<tr>
+										<td class="cell-primary">{sp.name}</td>
+										<td>
+											{sp.role}
+											<span class="cell-sub mono">{sp.services}</span>
+										</td>
+										<td>{sp.regions}</td>
+										<td>{sp.requiredForLocal}</td>
+									</tr>
+								))
+							}
+						</tbody>
+					</table>
+				</div>
+			</section>
+
+			<section class="section">
+				<div class="section-header">
+					<div>
+						<h2 class="section-title">5. Vulnerability disclosure &amp; contacts</h2>
+					</div>
+				</div>
+				<p class="section-desc">
+					Security reports: <span class="mono">{VDP_POLICY.contactEmail}</span> · Commercial licensing &amp;
+					enterprise DPA: <span class="mono">{TRUST_META.salesEmail}</span> · RFC 9116 metadata:{' '}
+					<span class="mono">{VDP_POLICY.securityTxtUrl}</span>
+				</p>
+				<p class="callout-line">{VDP_POLICY.safeHarbor}</p>
+			</section>
+		</main>
+	</div>
+
+	<script>
+		document.getElementById('print-brief-btn')?.addEventListener('click', () => {
+			window.print();
+		});
+	</script>
+</TrustLayout>

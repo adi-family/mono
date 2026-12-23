@@ -1,0 +1,22 @@
+# Cloudflare **Pages** config for the ADI Trust Center (trust.withadi.dev).
+#
+# Static Astro output lives in `dist/`; dynamic endpoints live in `functions/api/*`
+# (`GET /api/status` for live posture & release checksums, `POST /api/access-request`
+# for gated security-pack requests).
+#
+# Optional secrets (set via `npx wrangler pages secret put <NAME> --project-name adi-trust`):
+#   TRUST_REQUEST_WEBHOOK_URL     Webhook URL receiving document access requests (e.g. ADI trigger)
+#   TRUST_REQUEST_WEBHOOK_SECRET  Optional value sent in `X-ADI-Hook-Secret` header
+#
+# First-time setup:  ./scripts/setup-cf.sh
+# Deploy:            npx wrangler pages deploy dist --project-name adi-trust --branch main
+# Local with APIs:   bun run build && npx wrangler pages dev dist
+
+name = "adi-trust"
+pages_build_output_dir = "dist"
+compatibility_date = "2025-06-01"
+
+[vars]
+TRUST_ORIGIN = "https://trust.withadi.dev"
+SECURITY_EMAIL = "security@withadi.dev"
+RELEASE_MANIFEST_URL = "https://github.com/adi-family/mono/releases/latest/download/manifest.json"

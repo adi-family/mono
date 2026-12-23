@@ -1,0 +1,126 @@
+---
+import { X } from '@lucide/astro';
+import { TRUST_DOCUMENTS, TRUST_META } from '../data/trust';
+
+const gatedDocs = TRUST_DOCUMENTS.filter((d) => d.access === 'gated');
+---
+
+<dialog id="access-request-dialog" class="adi-dialog" aria-labelledby="access-dialog-title">
+	<div class="dialog-header">
+		<div>
+			<h2 id="access-dialog-title" class="section-title">Request security pack</h2>
+			<p class="help-text">
+				Delivered by {TRUST_META.company} security team ({TRUST_META.securityEmail}).
+			</p>
+		</div>
+		<button type="button" class="btn quiet" data-close-dialog aria-label="Close dialog">
+			<X size={16} stroke-width={1.5} />
+		</button>
+	</div>
+
+	<form id="access-request-form" novalidate>
+		<div class="dialog-body">
+			<div class="honeypot" aria-hidden="true">
+				<label for="ar-website">Website</label>
+				<input id="ar-website" name="website" type="text" tabindex="-1" autocomplete="off" />
+			</div>
+
+			<div class="field-grid">
+				<div class="field">
+					<label class="field-label" for="ar-name">Full name</label>
+					<input
+						id="ar-name"
+						name="name"
+						type="text"
+						class="input"
+						required
+						autocomplete="name"
+						placeholder="Alex Rivera"
+					/>
+				</div>
+				<div class="field">
+					<label class="field-label" for="ar-email">Work email</label>
+					<input
+						id="ar-email"
+						name="email"
+						type="email"
+						class="input"
+						required
+						autocomplete="email"
+						placeholder="alex@company.com"
+					/>
+				</div>
+			</div>
+
+			<div class="field-grid">
+				<div class="field">
+					<label class="field-label" for="ar-company">Organization</label>
+					<input
+						id="ar-company"
+						name="company"
+						type="text"
+						class="input"
+						required
+						autocomplete="organization"
+						placeholder="Acme Corp"
+					/>
+				</div>
+				<div class="field">
+					<label class="field-label" for="ar-role">Role</label>
+					<input
+						id="ar-role"
+						name="role"
+						type="text"
+						class="input"
+						placeholder="Security Engineering / Legal / IT"
+					/>
+				</div>
+			</div>
+
+			<div class="field">
+				<span class="field-label">Documents requested</span>
+				<div class="check-list">
+					{
+						gatedDocs.map((doc) => (
+							<label class="check-row">
+								<input type="checkbox" name="documents" value={doc.id} checked />
+								<span>
+									<span style="color: var(--ink); font-weight: 500;">{doc.title}</span>
+									<span class="cell-sub">{doc.format} — {doc.description}</span>
+								</span>
+							</label>
+						))
+					}
+				</div>
+			</div>
+
+			<div class="field">
+				<label class="field-label" for="ar-notes">Context or specific questions (optional)</label>
+				<textarea
+					id="ar-notes"
+					name="notes"
+					class="textarea"
+					rows="3"
+					placeholder="Deployment model (self-hosted vs enterprise relay), seat count, or questionnaire deadline."
+				></textarea>
+			</div>
+
+			<div class="field" style="margin-bottom: 0;">
+				<label class="check-row">
+					<input type="checkbox" id="ar-nda" name="ndaAccepted" required />
+					<span>
+						I understand confidential security artifacts are shared solely for evaluating ADI and may
+						require a mutual NDA before distribution.
+					</span>
+				</label>
+			</div>
+
+			<div id="ar-feedback" class="form-feedback" hidden role="status" aria-live="polite"></div>
+		</div>
+
+		<div class="dialog-footer">
+			<button type="button" class="btn quiet" data-close-dialog>Cancel</button>
+			<button type="submit" class="btn strong" id="ar-submit">Submit request</button>
+		</div>
+	</form>
+</dialog>

@@ -1,0 +1,1105 @@
+/* ADI Trust Center styles — strictly derived from design/DESIGN.md and design/tokens.css.
+   Zero hardcoded hex values outside the canonical token definitions below.
+   Rules enforced:
+   - Surfaces, not boxes: flush panels on --bg-side and --bg separated by 1px --line hairlines.
+   - One orange (--accent) per screen: the primary "Request security pack" CTA button only.
+   - Sentence case everywhere: no uppercase tracked labels.
+   - Mono means machine: --mono only for paths, hashes, hosts, commands, ciphers, IDs, versions.
+   - Semantic colors (--ok, --warn, --err) as 6px dots or 12% soft pills only. */
+
+:root {
+	--bg-side: #101010;
+	--bg: #161616;
+	--bg-hover: #1b1b1b;
+	--bg-raise: #1e1e1e;
+	--bg-active: #232323;
+
+	--line: rgba(255, 255, 255, 0.07);
+	--line-strong: rgba(255, 255, 255, 0.13);
+
+	--ink: #eceae6;
+	--ink-2: #a9a6a0;
+	--ink-3: #6f6c67;
+	--code: #d6d3cd;
+
+	--accent: #e8532a;
+	--accent-hover: #f05f35;
+	--on-accent: #ffffff;
+
+	--ok: #4cb77a;
+	--warn: #e0a84b;
+	--err: #e25c5c;
+	--ok-soft: rgba(76, 183, 122, 0.12);
+	--warn-soft: rgba(224, 168, 75, 0.12);
+	--err-soft: rgba(226, 92, 92, 0.12);
+
+	--chip: rgba(255, 255, 255, 0.07);
+	--chip-hover: rgba(255, 255, 255, 0.11);
+	--btn: rgba(255, 255, 255, 0.08);
+	--btn-hover: rgba(255, 255, 255, 0.12);
+	--scrim: rgba(0, 0, 0, 0.65);
+
+	--sans: 'Geist', system-ui, -apple-system, sans-serif;
+	--mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+	--r-sm: 4px;
+	--r: 6px;
+	--r-lg: 10px;
+	--r-pill: 999px;
+
+	--s1: 4px;
+	--s2: 8px;
+	--s3: 12px;
+	--s4: 16px;
+	--s6: 24px;
+	--s8: 32px;
+	--s12: 48px;
+
+	--bar-h: 48px;
+	--status-h: 28px;
+	--side-w: 248px;
+	--transition: 120ms ease;
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+html {
+	background: var(--bg);
+	color: var(--ink);
+	scroll-behavior: smooth;
+	scroll-padding-top: calc(var(--bar-h) + var(--s6));
+}
+
+body {
+	margin: 0;
+	font-family: var(--sans);
+	font-size: 14px;
+	line-height: 1.55;
+	color: var(--ink);
+	background: var(--bg);
+	-webkit-font-smoothing: antialiased;
+	font-feature-settings: 'tnum';
+}
+
+a {
+	color: var(--ink);
+	text-decoration: underline;
+	text-decoration-color: var(--line-strong);
+	text-underline-offset: 3px;
+	transition: color var(--transition), text-decoration-color var(--transition);
+}
+
+a:hover {
+	text-decoration-color: var(--ink-2);
+}
+
+:focus-visible {
+	outline: 1.5px solid var(--ink-2);
+	outline-offset: 2px;
+}
+
+code,
+.mono {
+	font-family: var(--mono);
+	font-size: 12.5px;
+	color: var(--code);
+}
+
+code {
+	background: var(--chip);
+	padding: 1px 5px;
+	border-radius: var(--r-sm);
+}
+
+/* ---- Shell (DESIGN.md §5: 48px top bar, 248px left sidebar, main content, 28px status bar) ---- */
+
+.shell {
+	min-height: 100vh;
+	display: grid;
+	grid-template-rows: var(--bar-h) 1fr var(--status-h);
+}
+
+.topbar {
+	position: sticky;
+	top: 0;
+	z-index: 30;
+	height: var(--bar-h);
+	background: var(--bg-side);
+	border-bottom: 1px solid var(--line);
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 0 var(--s4);
+	gap: var(--s4);
+}
+
+.brand {
+	display: inline-flex;
+	align-items: center;
+	gap: 10px;
+	text-decoration: none;
+	color: var(--ink);
+	font-size: 15px;
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.brand-sep {
+	color: var(--ink-3);
+	font-weight: 400;
+}
+
+.brand-sub {
+	color: var(--ink-2);
+	font-weight: 500;
+}
+
+.topbar-actions {
+	display: flex;
+	align-items: center;
+	gap: var(--s2);
+}
+
+.topbar-link {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--s1);
+	padding: 6px 10px;
+	border-radius: var(--r);
+	color: var(--ink-2);
+	font-size: 13.5px;
+	font-weight: 500;
+	text-decoration: none;
+	transition: background var(--transition), color var(--transition);
+}
+
+.topbar-link:hover {
+	background: var(--bg-hover);
+	color: var(--ink);
+}
+
+.workspace {
+	display: grid;
+	grid-template-columns: var(--side-w) minmax(0, 1fr);
+	min-height: 0;
+}
+
+.sidebar {
+	background: var(--bg-side);
+	border-right: 1px solid var(--line);
+	position: sticky;
+	top: var(--bar-h);
+	height: calc(100vh - var(--bar-h) - var(--status-h));
+	overflow-y: auto;
+	padding: var(--s4) var(--s3);
+	display: flex;
+	flex-direction: column;
+	gap: var(--s6);
+}
+
+.nav-group {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.nav-label {
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--ink-3);
+	padding: 0 var(--s2) var(--s1);
+}
+
+.nav-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s2);
+	padding: 7px 8px;
+	border-radius: var(--r);
+	color: var(--ink-2);
+	font-size: 13.5px;
+	text-decoration: none;
+	transition: background var(--transition), color var(--transition);
+}
+
+.nav-item-left {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--s2);
+	min-width: 0;
+}
+
+.nav-item:hover {
+	background: var(--bg-hover);
+	color: var(--ink);
+}
+
+.nav-item[aria-current='location'],
+.nav-item.is-active {
+	background: var(--bg-active);
+	color: var(--ink);
+	font-weight: 500;
+}
+
+.nav-meta {
+	font-size: 12px;
+	color: var(--ink-3);
+}
+
+.sidebar-kv {
+	margin-top: auto;
+	padding-top: var(--s4);
+	border-top: 1px solid var(--line);
+	display: grid;
+	grid-template-columns: 74px 1fr;
+	gap: 6px 10px;
+	font-size: 12.5px;
+}
+
+.sidebar-kv dt {
+	color: var(--ink-3);
+}
+
+.sidebar-kv dd {
+	margin: 0;
+	color: var(--ink-2);
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.main {
+	min-width: 0;
+	background: var(--bg);
+}
+
+.section {
+	padding: var(--s8) var(--s8);
+	border-bottom: 1px solid var(--line);
+	max-width: 1080px;
+}
+
+.section:last-child {
+	border-bottom: none;
+}
+
+.statusbar {
+	position: sticky;
+	bottom: 0;
+	z-index: 20;
+	height: var(--status-h);
+	background: var(--bg-side);
+	border-top: 1px solid var(--line);
+	padding: 0 var(--s4);
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s4);
+	font-size: 12px;
+	color: var(--ink-3);
+}
+
+.statusbar-group {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--s4);
+	min-width: 0;
+}
+
+.statusbar a {
+	color: var(--ink-3);
+	text-decoration: none;
+}
+
+.statusbar a:hover {
+	color: var(--ink-2);
+}
+
+/* ---- Type roles (DESIGN.md §4) ---- */
+
+.page-title {
+	margin: 0;
+	font-size: 22px;
+	font-weight: 600;
+	letter-spacing: -0.01em;
+	line-height: 1.25;
+	color: var(--ink);
+}
+
+.lead {
+	margin: var(--s2) 0 0;
+	font-size: 15px;
+	line-height: 1.6;
+	color: var(--ink-2);
+	max-width: 72ch;
+}
+
+.section-header {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: var(--s4);
+	margin-bottom: var(--s6);
+	flex-wrap: wrap;
+}
+
+.section-title {
+	margin: 0;
+	font-size: 16px;
+	font-weight: 600;
+	color: var(--ink);
+	display: inline-flex;
+	align-items: center;
+	gap: var(--s2);
+}
+
+.section-desc {
+	margin: var(--s1) 0 0;
+	font-size: 13.5px;
+	color: var(--ink-2);
+	max-width: 68ch;
+}
+
+.sub-heading {
+	margin: var(--s6) 0 var(--s3);
+	font-size: 13px;
+	font-weight: 500;
+	color: var(--ink-2);
+}
+
+.help-text {
+	font-size: 13px;
+	color: var(--ink-3);
+	margin: var(--s1) 0 0;
+}
+
+/* ---- Buttons (DESIGN.md §6: only ONE .primary orange button on the screen) ---- */
+
+.btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: var(--s2);
+	padding: 7px 14px;
+	border-radius: var(--r);
+	border: none;
+	background: var(--btn);
+	color: var(--ink);
+	font-family: var(--sans);
+	font-size: 13.5px;
+	font-weight: 500;
+	line-height: 1.3;
+	text-decoration: none;
+	cursor: pointer;
+	white-space: nowrap;
+	transition: background var(--transition), color var(--transition);
+}
+
+.btn:hover {
+	background: var(--btn-hover);
+}
+
+.btn.primary {
+	background: var(--accent);
+	color: var(--on-accent);
+}
+
+.btn.primary:hover {
+	background: var(--accent-hover);
+}
+
+.btn.strong {
+	background: var(--ink);
+	color: var(--bg);
+}
+
+.btn.strong:hover {
+	opacity: 0.9;
+}
+
+.btn.quiet {
+	background: transparent;
+	color: var(--ink-2);
+	padding: 7px 10px;
+}
+
+.btn.quiet:hover {
+	background: var(--bg-hover);
+	color: var(--ink);
+}
+
+.btn.sm {
+	padding: 5px 10px;
+	font-size: 13px;
+}
+
+.btn:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+
+.action-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--s2);
+	margin-top: var(--s4);
+}
+
+/* ---- Stats strip (DESIGN.md §6: NOT boxes — 3 numbers, 20px/500, 12px label) ---- */
+
+.stats-strip {
+	margin-top: var(--s6);
+	padding-top: var(--s6);
+	border-top: 1px solid var(--line);
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: var(--s6);
+}
+
+.stat-value {
+	font-size: 20px;
+	font-weight: 500;
+	line-height: 1.25;
+	color: var(--ink);
+}
+
+.stat-value.mono {
+	font-family: var(--mono);
+	font-size: 16px;
+}
+
+.stat-label {
+	margin-top: var(--s1);
+	font-size: 12px;
+	color: var(--ink-3);
+}
+
+.stat-detail {
+	margin-top: var(--s1);
+	font-size: 12.5px;
+	color: var(--ink-2);
+}
+
+/* ---- Status dots & soft pills (DESIGN.md §3 & §6: never bright filled badges) ---- */
+
+.status-inline {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	font-size: 13px;
+	color: var(--ink-2);
+	white-space: nowrap;
+}
+
+.dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	flex-shrink: 0;
+	background: var(--ink-3);
+}
+
+.dot.ok {
+	background: var(--ok);
+}
+
+.dot.warn {
+	background: var(--warn);
+}
+
+.dot.err {
+	background: var(--err);
+}
+
+.pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 2px 9px;
+	border-radius: var(--r-pill);
+	font-size: 12px;
+	line-height: 1.5;
+	background: var(--chip);
+	color: var(--ink-2);
+	white-space: nowrap;
+}
+
+.pill.ok {
+	background: var(--ok-soft);
+	color: var(--ok);
+}
+
+.pill.warn {
+	background: var(--warn-soft);
+	color: var(--warn);
+}
+
+.pill.err {
+	background: var(--err-soft);
+	color: var(--err);
+}
+
+/* ---- Notice line (DESIGN.md §6: hairline below, no box) ---- */
+
+.notice-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s4);
+	padding: 10px var(--s8);
+	background: var(--bg-side);
+	border-bottom: 1px solid var(--line);
+	font-size: 13px;
+	color: var(--ink-3);
+}
+
+.notice-bar strong {
+	color: var(--ink-2);
+	font-weight: 600;
+}
+
+/* ---- Inputs & Segmented control (DESIGN.md §6) ---- */
+
+.toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s3);
+	margin-bottom: var(--s4);
+}
+
+.seg-control {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 2px;
+	padding: 3px;
+	background: var(--bg-raise);
+	border: 1px solid var(--line-strong);
+	border-radius: var(--r);
+}
+
+.seg-btn {
+	border: none;
+	background: transparent;
+	color: var(--ink-2);
+	font-family: var(--sans);
+	font-size: 13px;
+	font-weight: 400;
+	padding: 5px 10px;
+	border-radius: var(--r-sm);
+	cursor: pointer;
+	transition: background var(--transition), color var(--transition);
+}
+
+.seg-btn:hover {
+	color: var(--ink);
+}
+
+.seg-btn[aria-pressed='true'] {
+	background: var(--bg-active);
+	color: var(--ink);
+	font-weight: 500;
+}
+
+.input,
+.textarea,
+.select {
+	background: var(--bg-raise);
+	border: 1px solid var(--line-strong);
+	border-radius: var(--r);
+	padding: 8px 12px;
+	color: var(--ink);
+	font-family: var(--sans);
+	font-size: 14px;
+	line-height: 1.4;
+	width: 100%;
+}
+
+.input::placeholder,
+.textarea::placeholder {
+	color: var(--ink-3);
+}
+
+.search-wrap {
+	position: relative;
+	min-width: 220px;
+	flex: 0 1 280px;
+}
+
+.search-wrap svg {
+	position: absolute;
+	left: 10px;
+	top: 50%;
+	transform: translateY(-50%);
+	color: var(--ink-3);
+	pointer-events: none;
+}
+
+.search-wrap .input {
+	padding-left: 32px;
+	padding-top: 6px;
+	padding-bottom: 6px;
+	font-size: 13.5px;
+}
+
+/* ---- Tables (DESIGN.md §6: NO card around a table, sentence-case 12px headers) ---- */
+
+.table-wrap {
+	width: 100%;
+	overflow-x: auto;
+}
+
+table.adi-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 13.5px;
+	text-align: left;
+}
+
+table.adi-table th {
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--ink-3);
+	padding: 8px 12px 8px 0;
+	border-bottom: 1px solid var(--line-strong);
+	white-space: nowrap;
+}
+
+table.adi-table td {
+	padding: 10px 12px 10px 0;
+	border-bottom: 1px solid var(--line);
+	vertical-align: top;
+	color: var(--ink-2);
+}
+
+table.adi-table tbody tr {
+	transition: background var(--transition);
+}
+
+table.adi-table tbody tr:hover {
+	background: var(--bg-hover);
+}
+
+table.adi-table td.cell-primary {
+	color: var(--ink);
+	font-weight: 500;
+}
+
+table.adi-table td.cell-mono {
+	font-family: var(--mono);
+	font-size: 12.5px;
+	color: var(--code);
+}
+
+table.adi-table td.cell-dim {
+	color: var(--ink-3);
+}
+
+table.adi-table td.cell-actions {
+	text-align: right;
+	padding-right: 0;
+	white-space: nowrap;
+}
+
+.cell-sub {
+	display: block;
+	margin-top: 3px;
+	font-size: 12.5px;
+	font-weight: 400;
+	color: var(--ink-3);
+}
+
+/* ---- Detachable surfaces (DESIGN.md §5: cards only for genuinely detachable things) ---- */
+
+.code-block {
+	background: var(--bg-raise);
+	border: 1px solid var(--line);
+	border-radius: var(--r-lg);
+	padding: var(--s4);
+	overflow-x: auto;
+	font-family: var(--mono);
+	font-size: 12.5px;
+	line-height: 1.6;
+	color: var(--code);
+	margin: var(--s3) 0 0;
+}
+
+.code-block-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s2);
+	margin-bottom: var(--s2);
+	padding-bottom: var(--s2);
+	border-bottom: 1px solid var(--line);
+	font-family: var(--sans);
+	font-size: 12px;
+	color: var(--ink-3);
+}
+
+.code-block pre {
+	margin: 0;
+	white-space: pre;
+	font-family: inherit;
+}
+
+.verifier-panel {
+	margin-top: var(--s6);
+	padding: var(--s4);
+	background: var(--bg-raise);
+	border: 1px solid var(--line);
+	border-radius: var(--r-lg);
+}
+
+.verifier-drop {
+	margin-top: var(--s3);
+	padding: var(--s4);
+	border: 1px dashed var(--line-strong);
+	border-radius: var(--r);
+	background: var(--bg);
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s3);
+}
+
+.verifier-drop.is-dragover {
+	background: var(--bg-active);
+	border-color: var(--ink-2);
+}
+
+.verifier-result {
+	margin-top: var(--s3);
+	padding-top: var(--s3);
+	border-top: 1px solid var(--line);
+	font-size: 13px;
+	color: var(--ink-2);
+}
+
+/* ---- Architecture SVG diagram ---- */
+
+.arch-diagram {
+	background: var(--bg-raise);
+	border: 1px solid var(--line);
+	border-radius: var(--r-lg);
+	padding: var(--s4);
+	overflow-x: auto;
+}
+
+.arch-diagram svg {
+	display: block;
+	width: 100%;
+	min-width: 680px;
+	height: auto;
+}
+
+/* ---- FAQ disclosure rows (flush hairline list, no boxes) ---- */
+
+.faq-list {
+	border-top: 1px solid var(--line);
+}
+
+details.faq-item {
+	border-bottom: 1px solid var(--line);
+}
+
+details.faq-item summary {
+	list-style: none;
+	cursor: pointer;
+	padding: 13px 0;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s4);
+	font-size: 14px;
+	font-weight: 500;
+	color: var(--ink);
+}
+
+details.faq-item summary::-webkit-details-marker {
+	display: none;
+}
+
+details.faq-item summary:hover {
+	color: var(--ink);
+}
+
+.faq-chevron {
+	color: var(--ink-3);
+	flex-shrink: 0;
+	transition: transform var(--transition);
+}
+
+details.faq-item[open] .faq-chevron {
+	transform: rotate(90deg);
+}
+
+.faq-body {
+	padding: 0 0 var(--s4);
+	font-size: 13.5px;
+	line-height: 1.6;
+	color: var(--ink-2);
+	max-width: 76ch;
+}
+
+/* ---- Two-column split inside content (VDP scope, legal summary) ---- */
+
+.split-2 {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--s6);
+}
+
+.plain-list {
+	margin: var(--s2) 0 0;
+	padding-left: 18px;
+	color: var(--ink-2);
+	font-size: 13.5px;
+	line-height: 1.65;
+}
+
+.plain-list li {
+	margin-bottom: var(--s1);
+}
+
+.callout-line {
+	border-left: 2px solid var(--line-strong);
+	padding-left: var(--s4);
+	margin: var(--s4) 0;
+	font-size: 13.5px;
+	line-height: 1.6;
+	color: var(--ink-2);
+	max-width: 72ch;
+}
+
+/* ---- Dialog modal for Access Request (detachable card surface per DESIGN.md §5) ---- */
+
+dialog.adi-dialog {
+	margin: auto;
+	padding: 0;
+	width: min(560px, calc(100vw - 32px));
+	max-height: calc(100vh - 48px);
+	overflow-y: auto;
+	background: var(--bg);
+	color: var(--ink);
+	border: 1px solid var(--line-strong);
+	border-radius: var(--r-lg);
+}
+
+dialog.adi-dialog::backdrop {
+	background: var(--scrim);
+}
+
+.dialog-header {
+	padding: var(--s4) var(--s6);
+	border-bottom: 1px solid var(--line);
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s3);
+}
+
+.dialog-body {
+	padding: var(--s6);
+}
+
+.field {
+	margin-bottom: var(--s4);
+}
+
+.field-label {
+	display: block;
+	font-size: 13px;
+	color: var(--ink-2);
+	margin-bottom: 6px;
+}
+
+.field-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--s3);
+}
+
+.check-list {
+	display: flex;
+	flex-direction: column;
+	gap: var(--s2);
+}
+
+.check-row {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--s2);
+	font-size: 13.5px;
+	color: var(--ink-2);
+	cursor: pointer;
+}
+
+.check-row input[type='checkbox'] {
+	margin-top: 3px;
+	accent-color: var(--ink);
+}
+
+.dialog-footer {
+	padding: var(--s4) var(--s6);
+	border-top: 1px solid var(--line);
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--s2);
+}
+
+.honeypot {
+	position: absolute;
+	left: -9999px;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+}
+
+.form-feedback {
+	margin-top: var(--s3);
+	padding: var(--s3);
+	border-radius: var(--r);
+	font-size: 13px;
+	border: 1px solid var(--line-strong);
+	background: var(--bg-raise);
+	color: var(--ink-2);
+}
+
+.form-feedback.ok {
+	border-color: var(--ok);
+	color: var(--ink);
+}
+
+.form-feedback.err {
+	border-color: var(--err);
+	color: var(--ink);
+}
+
+.empty-state {
+	padding: var(--s6) 0;
+	color: var(--ink-3);
+	font-size: 13.5px;
+}
+
+/* ---- Mobile nav drawer toggle ---- */
+
+.mobile-menu-btn {
+	display: none;
+}
+
+@media (max-width: 900px) {
+	.workspace {
+		grid-template-columns: 1fr;
+	}
+
+	.sidebar {
+		display: none;
+		position: fixed;
+		top: var(--bar-h);
+		left: 0;
+		right: 0;
+		bottom: var(--status-h);
+		height: auto;
+		z-index: 25;
+		border-right: none;
+	}
+
+	.sidebar.is-open {
+		display: flex;
+	}
+
+	.mobile-menu-btn {
+		display: inline-flex;
+	}
+
+	.section {
+		padding: var(--s6) var(--s4);
+	}
+
+	.notice-bar {
+		padding: 10px var(--s4);
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--s1);
+	}
+
+	.stats-strip,
+	.split-2,
+	.field-grid {
+		grid-template-columns: 1fr;
+		gap: var(--s4);
+	}
+}
+
+/* ---- Print stylesheet (used by /brief and printing /) ---- */
+
+@media print {
+	html,
+	body {
+		background: #ffffff;
+		color: #111111;
+	}
+
+	.topbar,
+	.sidebar,
+	.statusbar,
+	.notice-bar,
+	.no-print {
+		display: none !important;
+	}
+
+	.workspace {
+		display: block;
+	}
+
+	.section {
+		padding: 16px 0;
+		border-bottom: 1px solid #dddddd;
+		max-width: none;
+		break-inside: avoid-page;
+	}
+
+	.page-title,
+	.section-title,
+	table.adi-table td.cell-primary {
+		color: #111111;
+	}
+
+	.lead,
+	.section-desc,
+	table.adi-table td,
+	.plain-list,
+	.faq-body {
+		color: #333333;
+	}
+
+	table.adi-table th {
+		color: #555555;
+		border-bottom: 1px solid #999999;
+	}
+
+	table.adi-table td {
+		border-bottom: 1px solid #e0e0e0;
+	}
+
+	code,
+	.mono {
+		color: #111111;
+		background: #f2f2f2;
+	}
+
+	.code-block,
+	.arch-diagram {
+		background: #fafafa;
+		border-color: #cccccc;
+	}
+}

@@ -1,0 +1,1369 @@
+---
+import {
+	Activity,
+	ArrowUpRight,
+	ChevronRight,
+	Copy,
+	Download,
+	FileCheck2,
+	FileText,
+	Lock,
+	Mail,
+	Menu,
+	Network,
+	RefreshCw,
+	Scale,
+	Search,
+	Server,
+	ShieldCheck,
+	Upload,
+} from '@lucide/astro';
+import TrustLayout from '../layouts/TrustLayout.astro';
+import AdiMark from '../components/AdiMark.astro';
+import ArchitectureDiagram from '../components/ArchitectureDiagram.astro';
+import AccessRequestDialog from '../components/AccessRequestDialog.astro';
+import {
+	COMPLIANCE_ITEMS,
+	CONTROL_DOMAINS,
+	DOCS_URL,
+	LIVE_ENDPOINTS,
+	OUTBOUND_CONNECTIONS,
+	RELEASE_MANIFEST_URL,
+	REPO_URL,
+	SECURITY_CONTROLS,
+	SECURITY_FAQ,
+	SUBPROCESSORS,
+	TERRITORY_AVAILABILITY,
+	TRUST_DOCUMENTS,
+	TRUST_META,
+	VDP_POLICY,
+	WEBSITE_URL,
+} from '../data/trust';
+
+const securityTxtPreview = [
+	`Contact: mailto:${VDP_POLICY.contactEmail}`,
+	'Expires: 2027-12-31T23:59:59.000Z',
+	'Preferred-Languages: en',
+	`Canonical: ${VDP_POLICY.securityTxtUrl}`,
+	'Policy: https://trust.withadi.dev/#vdp',
+	`Hiring: ${WEBSITE_URL}`,
+].join('\n');
+
+const implementedCount = SECURITY_CONTROLS.filter((c) => c.status === 'implemented').length;
+const publicDocsCount = TRUST_DOCUMENTS.filter((d) => d.access === 'public').length;
+const gatedDocsCount = TRUST_DOCUMENTS.filter((d) => d.access === 'gated').length;
+---
+
+<TrustLayout
+	title="ADI Trust Center"
+	description="Security architecture, cryptographic controls, outbound network disclosures, compliance posture, release verification, and vulnerability disclosure for ADI."
+	path="/"
+>
+	<div class="shell">
+		<!-- Top bar (48px, --bg-side) -->
+		<header class="topbar">
+			<div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+				<button
+					type="button"
+					class="btn quiet sm mobile-menu-btn"
+					id="mobile-menu-btn"
+					aria-label="Toggle navigation"
+					aria-expanded="false"
+					aria-controls="trust-sidebar"
+				>
+					<Menu size={16} stroke-width={1.5} />
+				</button>
+				<a href="/" class="brand">
+					<AdiMark />
+					<span translate="no">adi</span>
+					<span class="brand-sep">/</span>
+					<span class="brand-sub">trust</span>
+				</a>
+			</div>
+
+			<nav class="topbar-actions" aria-label="External links">
+				<a href="/brief" class="topbar-link">Security brief</a>
+				<a href={DOCS_URL} target="_blank" rel="noopener" class="topbar-link">
+					Docs
+					<ArrowUpRight size={14} stroke-width={1.5} />
+				</a>
+				<a href={REPO_URL} target="_blank" rel="noopener" class="topbar-link">
+					GitHub
+					<ArrowUpRight size={14} stroke-width={1.5} />
+				</a>
+				<a href={WEBSITE_URL} target="_blank" rel="noopener" class="btn sm">
+					Website
+					<ArrowUpRight size={14} stroke-width={1.5} />
+				</a>
+			</nav>
+		</header>
+
+		<div class="workspace">
+			<!-- Left navigation sidebar (248px, --bg-side) -->
+			<aside class="sidebar" id="trust-sidebar" aria-label="Trust Center sections">
+				<div class="nav-group">
+					<div class="nav-label">Posture</div>
+					<a href="#overview" class="nav-item is-active" data-nav-link="overview">
+						<span class="nav-item-left">
+							<ShieldCheck size={16} stroke-width={1.5} />
+							Overview
+						</span>
+					</a>
+					<a href="#live-posture" class="nav-item" data-nav-link="live-posture">
+						<span class="nav-item-left">
+							<Activity size={16} stroke-width={1.5} />
+							Live verification
+						</span>
+						<span class="dot ok" id="nav-live-dot" title="Status indicator"></span>
+					</a>
+					<a href="#architecture" class="nav-item" data-nav-link="architecture">
+						<span class="nav-item-left">
+							<Lock size={16} stroke-width={1.5} />
+							Architecture &amp; controls
+						</span>
+						<span class="nav-meta">{SECURITY_CONTROLS.length}</span>
+					</a>
+					<a href="#network" class="nav-item" data-nav-link="network">
+						<span class="nav-item-left">
+							<Network size={16} stroke-width={1.5} />
+							Outbound network
+						</span>
+						<span class="nav-meta">{OUTBOUND_CONNECTIONS.length}</span>
+					</a>
+				</div>
+
+				<div class="nav-group">
+					<div class="nav-label">Governance</div>
+					<a href="#compliance" class="nav-item" data-nav-link="compliance">
+						<span class="nav-item-left">
+							<FileCheck2 size={16} stroke-width={1.5} />
+							Compliance
+						</span>
+					</a>
+					<a href="#subprocessors" class="nav-item" data-nav-link="subprocessors">
+						<span class="nav-item-left">
+							<Server size={16} stroke-width={1.5} />
+							Subprocessors
+						</span>
+						<span class="nav-meta">{SUBPROCESSORS.length}</span>
+					</a>
+					<a href="#territories" class="nav-item" data-nav-link="territories">
+						<span class="nav-item-left">
+							<Scale size={16} stroke-width={1.5} />
+							Legal &amp; territories
+						</span>
+					</a>
+				</div>
+
+				<div class="nav-group">
+					<div class="nav-label">Resources</div>
+					<a href="#documents" class="nav-item" data-nav-link="documents">
+						<span class="nav-item-left">
+							<FileText size={16} stroke-width={1.5} />
+							Documents
+						</span>
+						<span class="nav-meta">{TRUST_DOCUMENTS.length}</span>
+					</a>
+					<a href="#faq" class="nav-item" data-nav-link="faq">
+						<span class="nav-item-left">
+							<Search size={16} stroke-width={1.5} />
+							Security FAQ
+						</span>
+						<span class="nav-meta">{SECURITY_FAQ.length}</span>
+					</a>
+					<a href="#vdp" class="nav-item" data-nav-link="vdp">
+						<span class="nav-item-left">
+							<Mail size={16} stroke-width={1.5} />
+							Vulnerability disclosure
+						</span>
+					</a>
+				</div>
+
+				<dl class="sidebar-kv">
+					<dt>Entity</dt>
+					<dd>{TRUST_META.company}</dd>
+					<dt>Verified</dt>
+					<dd>{TRUST_META.lastVerifiedDate}</dd>
+					<dt>Security</dt>
+					<dd class="mono">{TRUST_META.securityEmail}</dd>
+					<dt>License</dt>
+					<dd>BSL 1.1</dd>
+				</dl>
+			</aside>
+
+			<!-- Main content surface (--bg) -->
+			<main class="main">
+				<!-- Top notice bar (DESIGN.md §6: hairline below, no box) -->
+				<div class="notice-bar">
+					<span>
+						<strong>Source-verified posture.</strong> Every control below links directly to its
+						implementation in <a href={REPO_URL} target="_blank" rel="noopener">github.com/adi-family/mono</a>.
+						Planned certifications are marked explicitly.
+					</span>
+					<a href="/trust.json" class="mono">trust.json</a>
+				</div>
+
+				<!-- 1. Overview -->
+				<section id="overview" class="section">
+					<h1 class="page-title">ADI Trust Center</h1>
+					<p class="lead">
+						ADI runs AI agents on your own machines. Prompts, files, knowledge bases, tasks, databases,
+						and encrypted secrets stay under <code>~/.adi/mono</code>—never on ADI servers. Optional
+						relays and routers are off by default, end-to-end encrypted or zero-copy, and self-hostable.
+					</p>
+
+					<!-- One orange per screen: only this CTA uses .btn.primary -->
+					<div class="action-row">
+						<button type="button" class="btn primary" data-open-request>
+							Request security pack
+						</button>
+						<a href="/brief" class="btn">
+							<FileText size={16} stroke-width={1.5} />
+							Read printable brief
+						</a>
+						<a href="/trust.json" class="btn quiet">
+							<Download size={16} stroke-width={1.5} />
+							Download trust.json
+						</a>
+					</div>
+
+					<!-- Stats strip (DESIGN.md §6: 3 numbers, no cards) -->
+					<div class="stats-strip">
+						<div>
+							<div class="stat-value">0 bytes</div>
+							<div class="stat-label">Workspace data stored on ADI servers</div>
+							<div class="stat-detail">Local-first runtime under ~/.adi/mono with direct BYOK LLM calls</div>
+						</div>
+						<div>
+							<div class="stat-value">{implementedCount} of {SECURITY_CONTROLS.length}</div>
+							<div class="stat-label">Source-verified controls implemented</div>
+							<div class="stat-detail">95 ACL permissions across 26 domains · fail-closed route enforcement</div>
+						</div>
+						<div>
+							<div class="stat-value mono">XChaCha20-Poly1305</div>
+							<div class="stat-label">Secrets encryption at rest</div>
+							<div class="stat-detail">256-bit CSPRNG key · 192-bit nonce · scope/name AAD</div>
+						</div>
+					</div>
+				</section>
+
+				<!-- 2. Live posture & release verification -->
+				<section id="live-posture" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<Activity size={16} stroke-width={1.5} />
+								Live infrastructure &amp; release verification
+							</h2>
+							<p class="section-desc">
+								Real-time reachability checks across ADI’s public services plus the latest published
+								release manifest and SHA-256 artifact digests.
+							</p>
+						</div>
+						<button type="button" class="btn sm" id="refresh-status-btn">
+							<RefreshCw size={14} stroke-width={1.5} />
+							Refresh checks
+						</button>
+					</div>
+
+					<div class="table-wrap">
+						<table class="adi-table" id="live-services-table">
+							<thead>
+								<tr>
+									<th>Service</th>
+									<th>Host</th>
+									<th>Role</th>
+									<th>Status</th>
+									<th>Latency</th>
+								</tr>
+							</thead>
+							<tbody>
+								{
+									LIVE_ENDPOINTS.map((ep) => (
+										<tr data-service-row={ep.id}>
+											<td class="cell-primary">{ep.name}</td>
+											<td class="cell-mono">{ep.host}</td>
+											<td>{ep.role}</td>
+											<td data-service-status>
+												<span class="status-inline">
+													<span class="dot"></span>
+													Checking…
+												</span>
+											</td>
+											<td class="cell-mono cell-dim" data-service-latency>—</td>
+										</tr>
+									))
+								}
+							</tbody>
+						</table>
+					</div>
+					<p class="help-text" id="live-status-meta">
+						Querying edge checks via <code>/api/status</code>…
+					</p>
+
+					<!-- Release manifest checksums -->
+					<h3 class="sub-heading" id="release-manifest-heading">
+						Published release artifacts &amp; SHA-256 digests
+					</h3>
+					<div class="table-wrap">
+						<table class="adi-table">
+							<thead>
+								<tr>
+									<th>Platform</th>
+									<th>Version</th>
+									<th>SHA-256 digest</th>
+									<th>Size</th>
+								</tr>
+							</thead>
+							<tbody id="release-artifacts-body">
+								<tr>
+									<td colspan="4" class="cell-dim">
+										Loading latest release manifest from{' '}
+										<span class="mono">{RELEASE_MANIFEST_URL}</span>…
+									</td>
+								</tr>
+							</tbody>
+						</table>
+					</div>
+
+					<!-- Client-side zero-upload SHA-256 file verifier -->
+					<div class="verifier-panel">
+						<div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+							<div>
+								<div style="font-size: 14px; font-weight: 500; color: var(--ink);">
+									Verify a downloaded ADI installer locally (in-browser SHA-256)
+								</div>
+								<div class="help-text" style="margin-top: 2px;">
+									Runs entirely in your browser via Web Crypto API—zero bytes leave your machine.
+								</div>
+							</div>
+							<span class="pill" id="verifier-manifest-pill">Manifest loading…</span>
+						</div>
+
+						<div class="verifier-drop" id="verifier-dropzone">
+							<div style="font-size: 13.5px; color: var(--ink-2);">
+								Drop an ADI <code>.dmg</code>, <code>.tar.gz</code>, or <code>.zip</code> file here to
+								compute and compare its SHA-256 digest.
+							</div>
+							<label class="btn sm" style="cursor: pointer;">
+								<Upload size={14} stroke-width={1.5} />
+								Choose file
+								<input type="file" id="verifier-file-input" hidden />
+							</label>
+						</div>
+
+						<div class="verifier-result" id="verifier-result" hidden></div>
+					</div>
+
+					<div class="code-block">
+						<div class="code-block-header">
+							<span>Command-line verification (macOS Gatekeeper &amp; SHA-256)</span>
+							<button
+								type="button"
+								class="btn quiet sm"
+								data-copy-target="cli-verify-code"
+								aria-label="Copy verification commands"
+							>
+								<Copy size={14} stroke-width={1.5} />
+								<span>Copy</span>
+							</button>
+						</div>
+						<pre id="cli-verify-code"># 1. Compare downloaded installer digest against manifest.json
+shasum -a 256 ADI.dmg
+curl -fsSL {RELEASE_MANIFEST_URL} | jq '.version, .artifacts'
+
+# 2. Verify macOS Developer ID signature and Apple notarization
+codesign --verify --deep --strict --verbose=2 /Applications/ADI.app
+spctl --assess --type execute --verbose=4 /Applications/ADI.app</pre>
+					</div>
+				</section>
+
+				<!-- 3. Security architecture & filterable controls -->
+				<section id="architecture" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<Lock size={16} stroke-width={1.5} />
+								Security architecture &amp; controls
+							</h2>
+							<p class="section-desc">
+								ADI separates local execution from optional outbound connectivity. Every control below is
+								backed by inspectable source code in the repository.
+							</p>
+						</div>
+					</div>
+
+					<ArchitectureDiagram />
+
+					<div class="toolbar" style="margin-top: var(--s6);">
+						<div class="seg-control" role="group" aria-label="Filter controls by domain">
+							{
+								CONTROL_DOMAINS.map((d, idx) => (
+									<button
+										type="button"
+										class="seg-btn"
+										data-control-domain={d.id}
+										aria-pressed={idx === 0 ? 'true' : 'false'}
+									>
+										{d.label}
+									</button>
+								))
+							}
+						</div>
+
+						<div class="search-wrap">
+							<Search size={14} stroke-width={1.5} />
+							<input
+								type="search"
+								id="control-search"
+								class="input"
+								placeholder="Filter controls, ciphers, crates…"
+								aria-label="Filter security controls"
+							/>
+						</div>
+					</div>
+
+					<div class="table-wrap">
+						<table class="adi-table" id="controls-table">
+							<thead>
+								<tr>
+									<th>ID</th>
+									<th>Control</th>
+									<th>Mechanism</th>
+									<th>Status</th>
+									<th>Evidence</th>
+								</tr>
+							</thead>
+							<tbody>
+								{
+									SECURITY_CONTROLS.map((c) => (
+										<tr
+											data-control-row
+											data-domain={c.domain}
+											data-search={`${c.id} ${c.domainLabel} ${c.title} ${c.summary} ${c.mechanism} ${c.sourcePath}`.toLowerCase()}
+										>
+											<td class="cell-mono">{c.id}</td>
+											<td class="cell-primary">
+												{c.title}
+												<span class="cell-sub">{c.summary}</span>
+											</td>
+											<td class="cell-mono">{c.mechanism}</td>
+											<td>
+												<span
+													class={`pill ${c.status === 'implemented' ? 'ok' : c.status === 'planned' ? 'warn' : ''}`}
+												>
+													<span
+														class={`dot ${c.status === 'implemented' ? 'ok' : c.status === 'planned' ? 'warn' : ''}`}
+													></span>
+													{c.status}
+												</span>
+											</td>
+											<td class="cell-mono">
+												<a
+													href={`${REPO_URL}/blob/main/${c.sourcePath}`}
+													target="_blank"
+													rel="noopener"
+													style="display: inline-flex; align-items: center; gap: 4px;"
+												>
+													{c.sourcePath}
+													<ArrowUpRight size={14} stroke-width={1.5} />
+												</a>
+											</td>
+										</tr>
+									))
+								}
+							</tbody>
+						</table>
+					</div>
+					<p class="empty-state" id="controls-empty" hidden>
+						No controls match your filter. Clear the search query or switch back to “All controls”.
+					</p>
+				</section>
+
+				<!-- 4. Outbound network & opt-out switches -->
+				<section id="network" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<Network size={16} stroke-width={1.5} />
+								Outbound network &amp; opt-out switches
+							</h2>
+							<p class="section-desc">
+								Complete inventory of every host an ADI installation can contact, whether it is on by
+								default, what crosses the wire, and how to turn it off.
+							</p>
+						</div>
+						<a href={`${DOCS_URL}/network/`} target="_blank" rel="noopener" class="btn sm">
+							Full network docs
+							<ArrowUpRight size={14} stroke-width={1.5} />
+						</a>
+					</div>
+
+					<div class="table-wrap">
+						<table class="adi-table">
+							<thead>
+								<tr>
+									<th>Connection</th>
+									<th>Default</th>
+									<th>Destination host</th>
+									<th>Off switch</th>
+								</tr>
+							</thead>
+							<tbody>
+								{
+									OUTBOUND_CONNECTIONS.map((conn) => (
+										<tr>
+											<td class="cell-primary">
+												{conn.service}
+												<span class="cell-sub">{conn.dataSent}</span>
+											</td>
+											<td>
+												<span
+													class={`pill ${conn.defaultOn === 'No (opt-in)' ? 'ok' : conn.defaultOn === 'Enterprise only' ? '' : ''}`}
+												>
+													{conn.defaultOn}
+												</span>
+											</td>
+											<td class="cell-mono">{conn.host}</td>
+											<td class="cell-mono">{conn.offSwitch}</td>
+										</tr>
+									))
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+
+				<!-- 5. Compliance posture -->
+				<section id="compliance" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<FileCheck2 size={16} stroke-width={1.5} />
+								Compliance &amp; privacy posture
+							</h2>
+							<p class="section-desc">
+								We distinguish clearly between guarantees enforced by ADI’s local-first architecture today
+								and formal third-party attestations scheduled for hosted enterprise infrastructure.
+							</p>
+						</div>
+					</div>
+
+					<div class="table-wrap">
+						<table class="adi-table">
+							<thead>
+								<tr>
+									<th>Framework / program</th>
+									<th>Status</th>
+									<th>Scope &amp; factual basis</th>
+								</tr>
+							</thead>
+							<tbody>
+								{
+									COMPLIANCE_ITEMS.map((item) => (
+										<tr>
+											<td class="cell-primary">{item.framework}</td>
+											<td>
+												<span
+													class={`pill ${item.status === 'active' ? 'ok' : item.status === 'aligned' ? 'ok' : 'warn'}`}
+												>
+													<span
+														class={`dot ${item.status === 'planned' ? 'warn' : 'ok'}`}
+													></span>
+													{item.statusLabel}
+												</span>
+											</td>
+											<td>
+												<span style="color: var(--ink);">{item.scope}</span>
+												<span class="cell-sub">{item.notes}</span>
+											</td>
+										</tr>
+									))
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+
+				<!-- 6. Subprocessors -->
+				<section id="subprocessors" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<Server size={16} stroke-width={1.5} />
+								Infrastructure subprocessors
+							</h2>
+							<p class="section-desc">
+								Third-party infrastructure used to operate ADI’s optional hosted edge routers, fallback
+								relays, documentation, and signed release distribution.
+							</p>
+						</div>
+					</div>
+
+					<div class="table-wrap">
+						<table class="adi-table">
+							<thead>
+								<tr>
+									<th>Provider</th>
+									<th>Role &amp; endpoints</th>
+									<th>Regions</th>
+									<th>Local-only installs</th>
+								</tr>
+							</thead>
+							<tbody>
+								{
+									SUBPROCESSORS.map((sp) => (
+										<tr>
+											<td class="cell-primary">{sp.name}</td>
+											<td>
+												{sp.role}
+												<span class="cell-sub mono">{sp.services}</span>
+											</td>
+											<td>{sp.regions}</td>
+											<td class="cell-dim">{sp.requiredForLocal}</td>
+										</tr>
+									))
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+
+				<!-- 7. Legal & Territorial availability -->
+				<section id="territories" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<Scale size={16} stroke-width={1.5} />
+								Legal, licensing &amp; territorial availability
+							</h2>
+							<p class="section-desc">
+								ADI is licensed under Business Source License 1.1 by {TRUST_META.company}. Territorial
+								restrictions below mirror{' '}
+								<a href={`${REPO_URL}/blob/main/legal/terms-of-use.gen.md`} target="_blank" rel="noopener">
+									<code>legal/terms-of-use.gen.md</code>
+								</a>
+								.
+							</p>
+						</div>
+						<a href={TRUST_META.licenseUrl} target="_blank" rel="noopener" class="btn sm">
+							Read BSL 1.1
+							<ArrowUpRight size={14} stroke-width={1.5} />
+						</a>
+					</div>
+
+					<p class="callout-line">
+						<strong>Binding rule vs. informational summary:</strong> ADI is not available in jurisdictions
+						subject to comprehensive OFAC sanctions or where provision of the software is otherwise
+						prohibited. Person-level OFAC SDN screening applies in every jurisdiction before commercial or
+						enterprise sales. The table below is a dated informational draft generated from{' '}
+						<code>legal/src/jurisdictions.ts</code>; where the two differ, the binding authority clause
+						governs.
+					</p>
+
+					<div class="table-wrap">
+						<table class="adi-table">
+							<thead>
+								<tr>
+									<th>Jurisdiction</th>
+									<th>Classification</th>
+									<th>Status</th>
+									<th>Authority</th>
+									<th>Reviewed</th>
+								</tr>
+							</thead>
+							<tbody>
+								{
+									TERRITORY_AVAILABILITY.map((t) => (
+										<tr>
+											<td class="cell-primary">{t.jurisdiction}</td>
+											<td>{t.tier}</td>
+											<td>
+												<span class={`pill ${t.status === 'settled' ? '' : 'warn'}`}>{t.status}</span>
+											</td>
+											<td class="cell-mono">{t.authority}</td>
+											<td class="cell-dim">{t.reviewed}</td>
+										</tr>
+									))
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+
+				<!-- 8. Documents & Security Pack -->
+				<section id="documents" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<FileText size={16} stroke-width={1.5} />
+								Documents &amp; security pack
+							</h2>
+							<p class="section-desc">
+								{publicDocsCount} documents are openly downloadable now; {gatedDocsCount} enterprise
+								artifacts are shared directly via access request.
+							</p>
+						</div>
+						<button type="button" class="btn sm" data-open-request>
+							Request all enterprise docs
+						</button>
+					</div>
+
+					<div class="table-wrap">
+						<table class="adi-table">
+							<thead>
+								<tr>
+									<th>Document</th>
+									<th>Category</th>
+									<th>Format</th>
+									<th>Access</th>
+									<th style="text-align: right;">Action</th>
+								</tr>
+							</thead>
+							<tbody>
+								{
+									TRUST_DOCUMENTS.map((doc) => (
+										<tr>
+											<td class="cell-primary">
+												{doc.title}
+												<span class="cell-sub">{doc.description}</span>
+											</td>
+											<td class="cell-dim">{doc.category}</td>
+											<td class="cell-mono">{doc.format}</td>
+											<td>
+												<span class={`pill ${doc.access === 'public' ? 'ok' : ''}`}>
+													{doc.access === 'public' ? 'Public' : 'Request access'}
+												</span>
+											</td>
+											<td class="cell-actions">
+												{doc.access === 'public' && doc.href ? (
+													<a
+														href={doc.href}
+														target={doc.href.startsWith('http') ? '_blank' : undefined}
+														rel={doc.href.startsWith('http') ? 'noopener' : undefined}
+														class="btn sm"
+													>
+														Open
+														{doc.href.startsWith('http') && (
+															<ArrowUpRight size={14} stroke-width={1.5} />
+														)}
+													</a>
+												) : (
+													<button
+														type="button"
+														class="btn sm"
+														data-open-request
+														data-request-doc={doc.id}
+													>
+														Request
+													</button>
+												)}
+											</td>
+										</tr>
+									))
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+
+				<!-- 9. Enterprise Security FAQ -->
+				<section id="faq" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<Search size={16} stroke-width={1.5} />
+								Security questionnaire FAQ
+							</h2>
+							<p class="section-desc">
+								Direct answers to the most common questions from enterprise security, legal, and
+								procurement reviews.
+							</p>
+						</div>
+						<div class="search-wrap">
+							<Search size={14} stroke-width={1.5} />
+							<input
+								type="search"
+								id="faq-search"
+								class="input"
+								placeholder="Search security FAQ…"
+								aria-label="Search security FAQ"
+							/>
+						</div>
+					</div>
+
+					<div class="faq-list" id="faq-list">
+						{
+							SECURITY_FAQ.map((item, idx) => (
+								<details
+									class="faq-item"
+									open={idx === 0}
+									data-faq-item
+									data-search={`${item.category} ${item.question} ${item.answer}`.toLowerCase()}
+								>
+									<summary>
+										<span>
+											{item.question}
+											<span class="pill" style="margin-left: 8px; font-weight: 400;">
+												{item.category}
+											</span>
+										</span>
+										<ChevronRight size={16} stroke-width={1.5} class="faq-chevron" />
+									</summary>
+									<div class="faq-body">{item.answer}</div>
+								</details>
+							))
+						}
+					</div>
+					<p class="empty-state" id="faq-empty" hidden>
+						No FAQ entries match that query. Email <a href={`mailto:${TRUST_META.securityEmail}`}>{TRUST_META.securityEmail}</a> for specific questions.
+					</p>
+				</section>
+
+				<!-- 10. Vulnerability Disclosure Program (VDP) & security.txt -->
+				<section id="vdp" class="section">
+					<div class="section-header">
+						<div>
+							<h2 class="section-title">
+								<Mail size={16} stroke-width={1.5} />
+								Vulnerability disclosure &amp; security.txt
+							</h2>
+							<p class="section-desc">
+								Report suspected security issues privately to{' '}
+								<a href={`mailto:${VDP_POLICY.contactEmail}`} class="mono">
+									{VDP_POLICY.contactEmail}
+								</a>
+								.
+							</p>
+						</div>
+						<div style="display: flex; gap: 8px; flex-wrap: wrap;">
+							<a href="/.well-known/security.txt" class="btn sm">
+								View security.txt
+							</a>
+							<a
+								href={`mailto:${VDP_POLICY.contactEmail}?subject=${encodeURIComponent('Security Vulnerability Report — ADI')}`}
+								class="btn strong sm"
+							>
+								Report a vulnerability
+							</a>
+						</div>
+					</div>
+
+					<div class="stats-strip" style="margin-top: 0; padding-top: 0; border-top: none; margin-bottom: var(--s6);">
+						<div>
+							<div class="stat-value">{VDP_POLICY.acknowledgmentSla}</div>
+							<div class="stat-label">Initial acknowledgment target</div>
+							<div class="stat-detail">Receipt confirmation from {TRUST_META.securityEmail}</div>
+						</div>
+						<div>
+							<div class="stat-value">{VDP_POLICY.triageSla}</div>
+							<div class="stat-label">Severity triage target</div>
+							<div class="stat-detail">Reproducibility check and remediation timeline</div>
+						</div>
+						<div>
+							<div class="stat-value">Safe harbor</div>
+							<div class="stat-label">Coordinated VDP (no cash bounty)</div>
+							<div class="stat-detail">Good-faith research authorized · optional public credit</div>
+						</div>
+					</div>
+
+					<p class="callout-line">
+						<strong>Safe harbor:</strong> {VDP_POLICY.safeHarbor}
+					</p>
+					<p class="help-text" style="margin-bottom: var(--s6); max-width: 72ch;">
+						<strong>Program terms:</strong> {VDP_POLICY.rewardPolicy}
+					</p>
+
+					<div class="split-2">
+						<div>
+							<h3 class="sub-heading" style="margin-top: 0;">In scope</h3>
+							<ul class="plain-list">
+								{VDP_POLICY.inScope.map((line) => <li>{line}</li>)}
+							</ul>
+						</div>
+						<div>
+							<h3 class="sub-heading" style="margin-top: 0;">Out of scope</h3>
+							<ul class="plain-list">
+								{VDP_POLICY.outOfScope.map((line) => <li>{line}</li>)}
+							</ul>
+						</div>
+					</div>
+
+					<div class="code-block" style="margin-top: var(--s6);">
+						<div class="code-block-header">
+							<span>RFC 9116 — /.well-known/security.txt</span>
+							<button
+								type="button"
+								class="btn quiet sm"
+								data-copy-target="security-txt-code"
+								aria-label="Copy security.txt"
+							>
+								<Copy size={14} stroke-width={1.5} />
+								<span>Copy</span>
+							</button>
+						</div>
+						<pre id="security-txt-code">{securityTxtPreview}</pre>
+					</div>
+				</section>
+			</main>
+		</div>
+
+		<!-- Bottom status bar (28px, --bg-side) -->
+		<footer class="statusbar">
+			<div class="statusbar-group">
+				<span class="status-inline" style="font-size: 12px; color: var(--ink-3);">
+					<span class="dot ok" id="footer-status-dot"></span>
+					<span id="footer-status-text">Trust Center active · verified {TRUST_META.lastVerifiedDate}</span>
+				</span>
+			</div>
+			<div class="statusbar-group">
+				<a href="/.well-known/security.txt" class="mono" style="font-size: 12px;">security.txt</a>
+				<a href="/trust.json" class="mono" style="font-size: 12px;">trust.json</a>
+				<a href="/llms.txt" class="mono" style="font-size: 12px;">llms.txt</a>
+				<a href={`mailto:${TRUST_META.securityEmail}`} class="mono" style="font-size: 12px;">
+					{TRUST_META.securityEmail}
+				</a>
+			</div>
+		</footer>
+	</div>
+
+	<AccessRequestDialog />
+
+	<script
+		is:inline
+		define:vars={{
+			manifestUrl: RELEASE_MANIFEST_URL,
+			securityEmail: TRUST_META.securityEmail,
+		}}
+	>
+		(() => {
+			// ---- Mobile sidebar drawer ----
+			const menuBtn = document.getElementById('mobile-menu-btn');
+			const sidebar = document.getElementById('trust-sidebar');
+			const navLinks = Array.from(document.querySelectorAll('[data-nav-link]'));
+
+			menuBtn?.addEventListener('click', () => {
+				const open = sidebar?.classList.toggle('is-open');
+				menuBtn.setAttribute('aria-expanded', String(Boolean(open)));
+			});
+
+			navLinks.forEach((link) => {
+				link.addEventListener('click', () => {
+					sidebar?.classList.remove('is-open');
+					menuBtn?.setAttribute('aria-expanded', 'false');
+				});
+			});
+
+			// ---- Scroll spy for sidebar active item ----
+			const sections = navLinks
+				.map((link) => document.getElementById(link.getAttribute('data-nav-link') || ''))
+				.filter(Boolean);
+
+			if ('IntersectionObserver' in window && sections.length > 0) {
+				const observer = new IntersectionObserver(
+					(entries) => {
+						const visible = entries
+							.filter((e) => e.isIntersecting)
+							.sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+						if (!visible) return;
+						const id = visible.target.id;
+						navLinks.forEach((l) => {
+							const active = l.getAttribute('data-nav-link') === id;
+							l.classList.toggle('is-active', active);
+							if (active) l.setAttribute('aria-current', 'location');
+							else l.removeAttribute('aria-current');
+						});
+					},
+					{ rootMargin: '-15% 0px -70% 0px', threshold: 0 }
+				);
+				sections.forEach((sec) => observer.observe(sec));
+			}
+
+			// ---- Controls domain + search filter ----
+			let activeDomain = 'all';
+			const domainBtns = Array.from(document.querySelectorAll('[data-control-domain]'));
+			const controlSearch = document.getElementById('control-search');
+			const controlRows = Array.from(document.querySelectorAll('[data-control-row]'));
+			const controlsEmpty = document.getElementById('controls-empty');
+
+			function applyControlFilter() {
+				const q = (controlSearch?.value || '').trim().toLowerCase();
+				let shown = 0;
+				controlRows.forEach((row) => {
+					const domainMatch = activeDomain === 'all' || row.getAttribute('data-domain') === activeDomain;
+					const textMatch = !q || (row.getAttribute('data-search') || '').includes(q);
+					const visible = domainMatch && textMatch;
+					row.hidden = !visible;
+					if (visible) shown += 1;
+				});
+				if (controlsEmpty) controlsEmpty.hidden = shown > 0;
+			}
+
+			domainBtns.forEach((btn) => {
+				btn.addEventListener('click', () => {
+					activeDomain = btn.getAttribute('data-control-domain') || 'all';
+					domainBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+					applyControlFilter();
+				});
+			});
+			controlSearch?.addEventListener('input', applyControlFilter);
+
+			// ---- FAQ search ----
+			const faqSearch = document.getElementById('faq-search');
+			const faqItems = Array.from(document.querySelectorAll('[data-faq-item]'));
+			const faqEmpty = document.getElementById('faq-empty');
+
+			faqSearch?.addEventListener('input', () => {
+				const q = (faqSearch.value || '').trim().toLowerCase();
+				let shown = 0;
+				faqItems.forEach((item) => {
+					const match = !q || (item.getAttribute('data-search') || '').includes(q);
+					item.hidden = !match;
+					if (match) {
+						shown += 1;
+						if (q) item.open = true;
+					}
+				});
+				if (faqEmpty) faqEmpty.hidden = shown > 0;
+			});
+
+			// ---- Copy buttons ----
+			document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+				btn.addEventListener('click', async () => {
+					const targetId = btn.getAttribute('data-copy-target');
+					const text = document.getElementById(targetId || '')?.textContent || '';
+					if (!text) return;
+					try {
+						await navigator.clipboard.writeText(text);
+						const label = btn.querySelector('span');
+						if (label) {
+							const prev = label.textContent;
+							label.textContent = 'Copied';
+							setTimeout(() => {
+								label.textContent = prev;
+							}, 1400);
+						}
+					} catch {
+						// Clipboard API unavailable in non-secure contexts
+					}
+				});
+			});
+
+			// ---- Live posture & release manifest loader ----
+			let latestRelease = null;
+			const statusMeta = document.getElementById('live-status-meta');
+			const artifactsBody = document.getElementById('release-artifacts-body');
+			const manifestPill = document.getElementById('verifier-manifest-pill');
+			const footerDot = document.getElementById('footer-status-dot');
+			const footerText = document.getElementById('footer-status-text');
+			const navLiveDot = document.getElementById('nav-live-dot');
+
+			function formatBytes(bytes) {
+				if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return '—';
+				const mb = bytes / (1024 * 1024);
+				return `${mb.toFixed(1)} MB`;
+			}
+
+			function escapeHtml(str) {
+				return String(str)
+					.replace(/&/g, '&amp;')
+					.replace(/</g, '&lt;')
+					.replace(/>/g, '&gt;')
+					.replace(/"/g, '&quot;');
+			}
+
+			function renderReleaseArtifacts(release) {
+				if (!artifactsBody) return;
+				if (!release || !release.version) {
+					artifactsBody.innerHTML =
+						'<tr><td colspan="4" class="cell-dim">Release manifest unavailable right now. Fetch directly from <a href="' +
+						escapeHtml(manifestUrl) +
+						'" target="_blank" rel="noopener">GitHub Releases</a>.</td></tr>';
+					if (manifestPill) {
+						manifestPill.textContent = 'Manifest unavailable';
+						manifestPill.className = 'pill warn';
+					}
+					return;
+				}
+
+				latestRelease = release;
+				const entries = Object.entries(release.artifacts || {});
+				if (release.dmg && !release.artifacts?.macos) {
+					entries.unshift(['macos', release.dmg]);
+				}
+
+				artifactsBody.innerHTML = entries
+					.map(([platform, art]) => {
+						return `<tr>
+							<td class="cell-mono">${escapeHtml(platform)}</td>
+							<td class="cell-mono">v${escapeHtml(release.version)}</td>
+							<td class="cell-mono" style="word-break: break-all;">${escapeHtml(art.sha256 || '—')}</td>
+							<td class="cell-dim">${escapeHtml(formatBytes(art.size))}</td>
+						</tr>`;
+					})
+					.join('');
+
+				if (manifestPill) {
+					manifestPill.textContent = `v${release.version} loaded (${entries.length} platforms)`;
+					manifestPill.className = 'pill ok';
+				}
+			}
+
+			function renderServiceRow(id, ok, statusCode, latencyMs) {
+				const row = document.querySelector(`[data-service-row="${id}"]`);
+				if (!row) return;
+				const statusCell = row.querySelector('[data-service-status]');
+				const latCell = row.querySelector('[data-service-latency]');
+				if (statusCell) {
+					const dotClass = ok ? 'ok' : 'warn';
+					const label = ok ? `Operational (${statusCode})` : statusCode ? `HTTP ${statusCode}` : 'Unreachable';
+					statusCell.innerHTML = `<span class="status-inline"><span class="dot ${dotClass}"></span>${escapeHtml(label)}</span>`;
+				}
+				if (latCell) {
+					latCell.textContent = typeof latencyMs === 'number' ? `${latencyMs} ms` : '—';
+				}
+			}
+
+			async function loadLiveStatus() {
+				const refreshBtn = document.getElementById('refresh-status-btn');
+				if (refreshBtn) refreshBtn.disabled = true;
+				try {
+					const res = await fetch('/api/status', { headers: { accept: 'application/json' } });
+					if (!res.ok) throw new Error(`HTTP ${res.status}`);
+					const data = await res.json();
+
+					const services = Array.isArray(data.services) ? data.services : [];
+					let operational = 0;
+					services.forEach((s) => {
+						if (s.ok) operational += 1;
+						renderServiceRow(s.id, s.ok, s.status, s.latencyMs);
+					});
+
+					renderReleaseArtifacts(data.release);
+
+					const checkedAt = data.checkedAt ? new Date(data.checkedAt).toLocaleTimeString() : 'just now';
+					if (statusMeta) {
+						statusMeta.textContent = `Checked ${operational}/${services.length} public endpoints at ${checkedAt} via Cloudflare Pages edge.`;
+					}
+					const allOk = services.length > 0 && operational === services.length;
+					if (footerDot) footerDot.className = `dot ${allOk ? 'ok' : 'warn'}`;
+					if (navLiveDot) navLiveDot.className = `dot ${allOk ? 'ok' : 'warn'}`;
+					if (footerText) {
+						footerText.textContent = allOk
+							? `All ${services.length} public endpoints operational · release v${data.release?.version || '—'}`
+							: `${operational}/${services.length} public endpoints reachable · checked ${checkedAt}`;
+					}
+				} catch {
+					// Graceful fallback during pure static `astro dev` (without Wrangler Pages Functions)
+					document.querySelectorAll('[data-service-row]').forEach((row) => {
+						const cell = row.querySelector('[data-service-status]');
+						if (cell) {
+							cell.innerHTML =
+								'<span class="status-inline"><span class="dot"></span>Edge check via Cloudflare Pages</span>';
+						}
+					});
+					if (statusMeta) {
+						statusMeta.textContent =
+							'Live edge probes run on Cloudflare Pages (/api/status). Local static preview falls back to direct release manifest fetch.';
+					}
+					try {
+						const direct = await fetch(manifestUrl);
+						if (direct.ok) {
+							renderReleaseArtifacts(await direct.json());
+						} else {
+							renderReleaseArtifacts(null);
+						}
+					} catch {
+						renderReleaseArtifacts(null);
+					}
+				} finally {
+					if (refreshBtn) refreshBtn.disabled = false;
+				}
+			}
+
+			document.getElementById('refresh-status-btn')?.addEventListener('click', loadLiveStatus);
+			loadLiveStatus();
+
+			// ---- In-browser SHA-256 local file verifier ----
+			const dropzone = document.getElementById('verifier-dropzone');
+			const fileInput = document.getElementById('verifier-file-input');
+			const verifierResult = document.getElementById('verifier-result');
+
+			async function verifyFile(file) {
+				if (!file || !verifierResult) return;
+				verifierResult.hidden = false;
+				verifierResult.innerHTML = `Computing SHA-256 locally for <span class="mono">${escapeHtml(file.name)}</span> (${escapeHtml(formatBytes(file.size))})…`;
+				try {
+					const buf = await file.arrayBuffer();
+					const digestBuf = await crypto.subtle.digest('SHA-256', buf);
+					const hex = Array.from(new Uint8Array(digestBuf))
+						.map((b) => b.toString(16).padStart(2, '0'))
+						.join('');
+
+					let matchPlatform = null;
+					if (latestRelease) {
+						const entries = Object.entries(latestRelease.artifacts || {});
+						if (latestRelease.dmg) entries.push(['macos', latestRelease.dmg]);
+						for (const [plat, art] of entries) {
+							if (art && typeof art.sha256 === 'string' && art.sha256.toLowerCase() === hex) {
+								matchPlatform = plat;
+								break;
+							}
+						}
+					}
+
+					if (matchPlatform) {
+						verifierResult.innerHTML =
+							`<div class="status-inline" style="color: var(--ink); font-weight: 500;"><span class="dot ok"></span>Verified match: ADI v${escapeHtml(latestRelease.version)} (${escapeHtml(matchPlatform)})</div>` +
+							`<div class="mono" style="margin-top: 6px; word-break: break-all;">sha256: ${hex}</div>`;
+					} else if (latestRelease) {
+						verifierResult.innerHTML =
+							`<div class="status-inline" style="color: var(--ink); font-weight: 500;"><span class="dot warn"></span>No match against latest manifest (v${escapeHtml(latestRelease.version)})</div>` +
+							`<div class="mono" style="margin-top: 6px; word-break: break-all;">sha256: ${hex}</div>` +
+							`<div class="help-text">If you downloaded an older release, compare this digest against that release tag’s manifest.json on GitHub.</div>`;
+					} else {
+						verifierResult.innerHTML =
+							`<div class="status-inline" style="color: var(--ink); font-weight: 500;"><span class="dot"></span>Computed local digest (manifest not loaded)</div>` +
+							`<div class="mono" style="margin-top: 6px; word-break: break-all;">sha256: ${hex}</div>`;
+					}
+				} catch (err) {
+					verifierResult.innerHTML = `<span class="status-inline"><span class="dot err"></span>Unable to hash file in this browser context.</span>`;
+				}
+			}
+
+			fileInput?.addEventListener('change', (e) => {
+				const target = e.target;
+				const file = target?.files?.[0];
+				if (file) verifyFile(file);
+			});
+
+			dropzone?.addEventListener('dragover', (e) => {
+				e.preventDefault();
+				dropzone.classList.add('is-dragover');
+			});
+			dropzone?.addEventListener('dragleave', () => {
+				dropzone.classList.remove('is-dragover');
+			});
+			dropzone?.addEventListener('drop', (e) => {
+				e.preventDefault();
+				dropzone.classList.remove('is-dragover');
+				const file = e.dataTransfer?.files?.[0];
+				if (file) verifyFile(file);
+			});
+
+			// ---- Access Request modal ----
+			const dialog = document.getElementById('access-request-dialog');
+			const form = document.getElementById('access-request-form');
+			const feedback = document.getElementById('ar-feedback');
+			const submitBtn = document.getElementById('ar-submit');
+
+			document.querySelectorAll('[data-open-request]').forEach((trigger) => {
+				trigger.addEventListener('click', () => {
+					const specificDoc = trigger.getAttribute('data-request-doc');
+					const checkboxes = Array.from(form?.querySelectorAll('input[name="documents"]') || []);
+					checkboxes.forEach((cb) => {
+						cb.checked = specificDoc ? cb.value === specificDoc : true;
+					});
+					if (feedback) {
+						feedback.hidden = true;
+						feedback.className = 'form-feedback';
+						feedback.textContent = '';
+					}
+					dialog?.showModal();
+				});
+			});
+
+			document.querySelectorAll('[data-close-dialog]').forEach((btn) => {
+				btn.addEventListener('click', () => dialog?.close());
+			});
+
+			dialog?.addEventListener('click', (e) => {
+				if (e.target === dialog) dialog.close();
+			});
+
+			form?.addEventListener('submit', async (e) => {
+				e.preventDefault();
+				if (!feedback || !submitBtn) return;
+
+				const fd = new FormData(form);
+				const docs = fd.getAll('documents').map(String);
+				const payload = {
+					name: String(fd.get('name') || '').trim(),
+					email: String(fd.get('email') || '').trim(),
+					company: String(fd.get('company') || '').trim(),
+					role: String(fd.get('role') || '').trim(),
+					notes: String(fd.get('notes') || '').trim(),
+					documents: docs,
+					ndaAccepted: fd.get('ndaAccepted') === 'on',
+					website: String(fd.get('website') || ''),
+				};
+
+				if (!payload.name || !payload.email || !payload.company) {
+					feedback.hidden = false;
+					feedback.className = 'form-feedback err';
+					feedback.textContent = 'Please fill in your name, work email, and organization.';
+					return;
+				}
+				if (payload.documents.length === 0) {
+					feedback.hidden = false;
+					feedback.className = 'form-feedback err';
+					feedback.textContent = 'Select at least one document to request.';
+					return;
+				}
+				if (!payload.ndaAccepted) {
+					feedback.hidden = false;
+					feedback.className = 'form-feedback err';
+					feedback.textContent = 'Please acknowledge the confidentiality notice before submitting.';
+					return;
+				}
+
+				submitBtn.disabled = true;
+				submitBtn.textContent = 'Submitting…';
+				feedback.hidden = true;
+
+				const mailtoSubject = `Security Pack Request — ${payload.company}`;
+				const mailtoBody = [
+					`Name: ${payload.name}`,
+					`Email: ${payload.email}`,
+					`Organization: ${payload.company}`,
+					payload.role ? `Role: ${payload.role}` : null,
+					`Documents: ${payload.documents.join(', ')}`,
+					payload.notes ? `Notes: ${payload.notes}` : null,
+				]
+					.filter(Boolean)
+					.join('\n');
+				const mailtoHref = `mailto:${securityEmail}?subject=${encodeURIComponent(mailtoSubject)}&body=${encodeURIComponent(mailtoBody)}`;
+
+				try {
+					const res = await fetch('/api/access-request', {
+						method: 'POST',
+						headers: { 'content-type': 'application/json' },
+						body: JSON.stringify(payload),
+					});
+					const body = await res.json().catch(() => ({}));
+					if (!res.ok) {
+						throw new Error(body.error || `Request failed (${res.status})`);
+					}
+					feedback.hidden = false;
+					feedback.className = 'form-feedback ok';
+					const ref = body.referenceId ? ` Reference: ${body.referenceId}.` : '';
+					feedback.innerHTML =
+						`Request received.${escapeHtml(ref)} ${escapeHtml(body.message || 'Our security team will follow up by email.')}` +
+						(body.delivery === 'fallback'
+							? ` <a href="${mailtoHref}">Send directly via email</a>.`
+							: '');
+					form.reset();
+				} catch (err) {
+					feedback.hidden = false;
+					feedback.className = 'form-feedback warn';
+					feedback.innerHTML =
+						`Unable to reach <code>/api/access-request</code> right now (${escapeHtml(err instanceof Error ? err.message : 'offline')}). ` +
+						`<a href="${mailtoHref}">Click here to send your pre-filled request directly to ${escapeHtml(securityEmail)}</a>.`;
+				} finally {
+					submitBtn.disabled = false;
+					submitBtn.textContent = 'Submit request';
+				}
+			});
+		})();
+	</script>
+</TrustLayout>

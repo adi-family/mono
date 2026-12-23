@@ -1,0 +1,6 @@
+Contact: mailto:security@withadi.dev
+Expires: 2027-12-31T23:59:59.000Z
+Preferred-Languages: en
+Canonical: https://trust.withadi.dev/.well-known/security.txt
+Policy: https://trust.withadi.dev/#vdp
+Hiring: https://withadi.dev

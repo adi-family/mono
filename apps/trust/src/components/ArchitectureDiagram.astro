@@ -1,0 +1,179 @@
+---
+// Clean schematic of ADI's local-first trust boundary. Uses design tokens only — no gradients,
+// no glow, no decorative shadows.
+---
+
+<div class="arch-diagram" role="img" aria-label="ADI local-first security and network trust boundary diagram">
+	<svg viewBox="0 0 880 310" fill="none" xmlns="http://www.w3.org/2000/svg">
+		<!-- Zone 1: Customer machine (local trust boundary) -->
+		<rect
+			x="12"
+			y="12"
+			width="388"
+			height="286"
+			rx="8"
+			fill="var(--bg)"
+			stroke="var(--line-strong)"
+			stroke-width="1"
+		/>
+		<text x="28" y="36" fill="var(--ink)" font-family="var(--sans)" font-size="13" font-weight="600">
+			Your machine (local trust boundary)
+		</text>
+		<text x="28" y="53" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">
+			~/.adi/mono · 127.0.0.1 loopback · zero inbound ports
+		</text>
+
+		<!-- Local boxes -->
+		<rect x="28" y="70" width="170" height="62" rx="6" fill="var(--bg-raise)" stroke="var(--line)" />
+		<text x="40" y="92" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="500">
+			adi-app &amp; adi-hive
+		</text>
+		<text x="40" y="109" fill="var(--ink-2)" font-family="var(--mono)" font-size="11">
+			app.adi · *.adi proxy
+		</text>
+		<text x="40" y="123" fill="var(--ink-3)" font-family="var(--sans)" font-size="11">
+			Fail-closed ACL (95 perms)
+		</text>
+
+		<rect x="212" y="70" width="172" height="62" rx="6" fill="var(--bg-raise)" stroke="var(--line)" />
+		<text x="224" y="92" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="500">
+			adi-secrets
+		</text>
+		<text x="224" y="109" fill="var(--ink-2)" font-family="var(--mono)" font-size="11">
+			XChaCha20-Poly1305
+		</text>
+		<text x="224" y="123" fill="var(--ink-3)" font-family="var(--sans)" font-size="11">
+			0600 key · per-agent allowlist
+		</text>
+
+		<rect x="28" y="146" width="170" height="62" rx="6" fill="var(--bg-raise)" stroke="var(--line)" />
+		<text x="40" y="168" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="500">
+			Workspace state
+		</text>
+		<text x="40" y="185" fill="var(--ink-2)" font-family="var(--mono)" font-size="11">
+			agents · tasks · knowledge
+		</text>
+		<text x="40" y="199" fill="var(--ink-3)" font-family="var(--sans)" font-size="11">
+			SQLite, code index, transcripts
+		</text>
+
+		<rect x="212" y="146" width="172" height="62" rx="6" fill="var(--bg-raise)" stroke="var(--line)" />
+		<text x="224" y="168" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="500">
+			Local audit log
+		</text>
+		<text x="224" y="185" fill="var(--ink-2)" font-family="var(--mono)" font-size="11">
+			access-YYYY-MM-DD.jsonl
+		</text>
+		<text x="224" y="199" fill="var(--ink-3)" font-family="var(--sans)" font-size="11">
+			Redacted HTTP, API &amp; CLI logs
+		</text>
+
+		<rect x="28" y="222" width="356" height="60" rx="6" fill="var(--bg-side)" stroke="var(--line)" />
+		<circle cx="44" cy="244" r="3" fill="var(--ok)" />
+		<text x="54" y="248" fill="var(--ink)" font-family="var(--sans)" font-size="12.5" font-weight="500">
+			Outbound-only connectivity · everything above stays on disk
+		</text>
+		<text x="40" y="268" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">
+			DO_NOT_TRACK=1 · adi-mono update disable · local Ollama supported
+		</text>
+
+		<!-- Connectors: Local -> Direct LLM (top right) -->
+		<line x1="400" y1="84" x2="508" y2="84" stroke="var(--line-strong)" stroke-width="1.25" />
+		<polygon points="508,84 501,80 501,88" fill="var(--ink-3)" />
+		<text x="412" y="76" fill="var(--ink-3)" font-family="var(--sans)" font-size="11">
+			Direct BYOK
+		</text>
+		<text x="412" y="99" fill="var(--ink-3)" font-family="var(--mono)" font-size="10.5">
+			never via ADI
+		</text>
+
+		<!-- Connectors: Local -> Optional ADI Edge (bottom right) -->
+		<line
+			x1="400"
+			y1="210"
+			x2="508"
+			y2="210"
+			stroke="var(--line-strong)"
+			stroke-width="1.25"
+			stroke-dasharray="4 3"
+		/>
+		<polygon points="508,210 501,206 501,214" fill="var(--ink-3)" />
+		<text x="412" y="202" fill="var(--ink-3)" font-family="var(--sans)" font-size="11">
+			Opt-in outbound
+		</text>
+		<text x="412" y="225" fill="var(--ink-3)" font-family="var(--mono)" font-size="10.5">
+			E2EE / zero-copy
+		</text>
+
+		<!-- Zone 2: Direct LLM Providers -->
+		<rect
+			x="512"
+			y="12"
+			width="356"
+			height="112"
+			rx="8"
+			fill="var(--bg)"
+			stroke="var(--line-strong)"
+			stroke-width="1"
+		/>
+		<text x="528" y="36" fill="var(--ink)" font-family="var(--sans)" font-size="13" font-weight="600">
+			Your model providers (direct TLS)
+		</text>
+		<text x="528" y="55" fill="var(--ink-2)" font-family="var(--sans)" font-size="12.5">
+			Anthropic, OpenAI, Gemini, Moonshot, z.ai, or local Ollama
+		</text>
+		<text x="528" y="78" fill="var(--ink-3)" font-family="var(--sans)" font-size="12">
+			Billed directly under your own account and provider DPA.
+		</text>
+		<text x="528" y="100" fill="var(--ink-3)" font-family="var(--mono)" font-size="11">
+			ADI never proxies or retains LLM prompts or responses
+		</text>
+
+		<!-- Zone 3: Optional ADI Edge & Relays -->
+		<rect
+			x="512"
+			y="140"
+			width="356"
+			height="158"
+			rx="8"
+			fill="var(--bg)"
+			stroke="var(--line)"
+			stroke-dasharray="4 3"
+			stroke-width="1"
+		/>
+		<text x="528" y="164" fill="var(--ink)" font-family="var(--sans)" font-size="13" font-weight="600">
+			Optional ADI edge services (off by default)
+		</text>
+		<text x="528" y="181" fill="var(--ink-3)" font-family="var(--sans)" font-size="11.5">
+			Disable each independently or self-host on your infrastructure
+		</text>
+
+		<text x="528" y="206" fill="var(--code)" font-family="var(--mono)" font-size="11.5">
+			mad/iad.mono-relay.withadi.dev
+		</text>
+		<text x="742" y="206" fill="var(--ink-3)" font-family="var(--sans)" font-size="11.5">
+			QUIC E2EE relay
+		</text>
+
+		<text x="528" y="228" fill="var(--code)" font-family="var(--mono)" font-size="11.5">
+			eu/us.webhooks.withadi.dev
+		</text>
+		<text x="742" y="228" fill="var(--ink-3)" font-family="var(--sans)" font-size="11.5">
+			X25519 sealed-box
+		</text>
+
+		<text x="528" y="250" fill="var(--code)" font-family="var(--mono)" font-size="11.5">
+			mcp.withadi.dev · hooks.withadi.dev
+		</text>
+		<text x="742" y="250" fill="var(--ink-3)" font-family="var(--sans)" font-size="11.5">
+			Zero-copy WS
+		</text>
+
+		<text x="528" y="272" fill="var(--code)" font-family="var(--mono)" font-size="11.5">
+			oauth-router.withadi.dev
+		</text>
+		<text x="742" y="272" fill="var(--ink-3)" font-family="var(--sans)" font-size="11.5">
+			Opt-in OAuth broker
+		</text>
+	</svg>
+</div>
