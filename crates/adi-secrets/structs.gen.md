@@ -4,12 +4,12 @@
 
 > Encrypted, scoped secrets for the adi platform: one AEAD-encrypted <name>.toml per secret under ~/.adi/mono/secrets, in a global or per-project scope, resolved (project overrides global) into a run's environment. Pure library.
 
-10 structs · 3 enums · 1 type alias across 4 files.
+11 structs · 3 enums · 1 type alias across 4 files.
 
 ## Index
 
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
-- [`src/lib.rs`](#srclibrs) — `Scope`, `Secrets`
+- [`src/lib.rs`](#srclibrs) — `SecretLock`, `Scope`, `Secrets`
 - [`src/secret.rs`](#srcsecretrs) — `Manifest`, `Wrap`, `OAuthMeta`, `Secret`, `WrappedSecret`, `OAuthInfo`, `OAuthToken`
 - [`src/settings.rs`](#srcsettingsrs) — `Missing`, `UserSecretsPolicy`, `UserSettings`
 
@@ -44,6 +44,17 @@ pub enum Error {
 ---
 
 ## `src/lib.rs`
+
+### struct `SecretLock`
+
+A held `Secrets::lock` — releases the advisory lock when dropped (closing the file descriptor releases an `flock`, same as every other holder of one, including a process that crashed while holding it).
+
+```rust
+#[derive(Debug)]
+pub struct SecretLock {
+    _file: std::fs::File,
+}
+```
 
 ### enum `Scope`
 
@@ -125,6 +136,8 @@ pub(crate) struct OAuthMeta {
     pub refresh_nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_ciphertext: Option<String>,
+    #[serde(default)]
+    pub via_relay: bool,
 }
 ```
 
@@ -178,6 +191,7 @@ pub struct OAuthInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     pub has_refresh: bool,
+    pub via_relay: bool,
 }
 ```
 
@@ -193,6 +207,7 @@ pub struct OAuthToken {
     pub refresh_token: Option<String>,
     pub expires_at: Option<u64>,
     pub scope: Option<String>,
+    pub via_relay: bool,
 }
 ```
 

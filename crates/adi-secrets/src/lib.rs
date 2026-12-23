@@ -48,6 +48,14 @@ pub use settings::{Missing, UserSecretsPolicy, UserSettings, effective_missing};
 
 use secret::{Manifest, OAuthMeta, validate_name, validate_project};
 
+/// A held [`Secrets::lock`] — releases the advisory lock when dropped (closing the file
+/// descriptor releases an `flock`, same as every other holder of one, including a process that
+/// crashed while holding it).
+#[derive(Debug)]
+pub struct SecretLock {
+    _file: std::fs::File,
+}
+
 /// The store module secrets live under, and the scope subdirectories within it.
 const SECRETS_MODULE: &str = "secrets";
 const GLOBAL_DIR: &str = "global";
@@ -222,6 +230,7 @@ impl Secrets {
                 scope: token.scope.clone(),
                 refresh_nonce,
                 refresh_ciphertext,
+                via_relay: token.via_relay,
             }),
             wraps: Vec::new(),
         };
@@ -364,6 +373,36 @@ impl Secrets {
             &manifest.ciphertext,
         )?;
         Ok(Some(decode_value(plaintext)?))
+    }
+
+    /// Acquire an OS-level advisory lock (`flock`) serializing a read-refresh-write cycle on one
+    /// secret **across processes**, not just threads — `adi-oauth`'s own rotating-refresh-token
+    /// race (ADI-MONO-248 follow-up): `adi-app` and `adi-mono` are separate processes, so an
+    /// in-process `Mutex` alone can't stop both from reading the same about-to-expire secret,
+    /// each refreshing it, and the second write clobbering the first's rotated refresh token.
+    ///
+    /// Blocks the calling thread until held. The lock file is a sibling of the secret's own
+    /// manifest and touches nothing else about it — `set`/`get`/`reveal` themselves never take
+    /// this lock, only a caller doing its own read-modify-write around a rotating credential
+    /// needs to.
+    ///
+    /// # Errors
+    /// [`Error::InvalidName`] for an unsafe name/id, or [`Error::Io`] on a filesystem failure.
+    pub fn lock(&self, project: Option<&str>, name: &str) -> Result<SecretLock> {
+        let path = self
+            .manifest_file(Scope::from_project(project), name)?
+            .path()
+            .with_extension("toml.lock");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        fs2::FileExt::lock_exclusive(&file).map_err(Error::Io)?;
+        Ok(SecretLock { _file: file })
     }
 
     /// Follow a project rename into this store: move every secret scoped to `from` into `to`.
@@ -759,6 +798,7 @@ fn view(project: Option<&str>, name: &str, manifest: &Manifest) -> Secret {
             expires_at: m.expires_at,
             scope: m.scope.clone(),
             has_refresh: m.refresh_ciphertext.is_some(),
+            via_relay: m.via_relay,
         }),
     }
 }
@@ -993,6 +1033,7 @@ mod tests {
             refresh_token: Some("1//refresh".to_string()),
             expires_at: Some(1_800_000_000),
             scope: Some("email".to_string()),
+            via_relay: false,
         };
         store
             .set_oauth(Some("old"), "GOOGLE_TOKEN", &token, None)
@@ -1081,6 +1122,7 @@ mod tests {
             refresh_token: Some("1//refresh".to_string()),
             expires_at: Some(1_800_000_000),
             scope: Some("email profile".to_string()),
+            via_relay: false,
         };
         let meta = store
             .set_oauth(None, "GOOGLE_TOKEN", &token, Some("login"))
@@ -1133,6 +1175,7 @@ mod tests {
             refresh_token: None,
             expires_at: None,
             scope: None,
+            via_relay: false,
         };
         let meta = store
             .set_oauth(None, "GH", &token, None)
@@ -1150,6 +1193,7 @@ mod tests {
             refresh_token: Some("rt".to_string()),
             expires_at: Some(1),
             scope: None,
+            via_relay: false,
         };
         store.set_oauth(None, "K", &token, None).expect("oauth");
         assert!(
@@ -1513,5 +1557,41 @@ mod tests {
         store
             .forget_user("u-never-stored-anything000")
             .expect("forgetting an empty scope is not an error");
+    }
+
+    #[test]
+    fn lock_is_released_on_drop_so_a_second_acquire_does_not_block() {
+        let store = scratch("lock-drop");
+        store.set(None, "K", "v", None).expect("set");
+        {
+            let _held = store.lock(None, "K").expect("first acquire");
+        }
+        let _again = store.lock(None, "K").expect("re-acquire after drop");
+    }
+
+    #[test]
+    fn lock_is_exclusive_across_two_open_handles_to_the_same_store() {
+        let store = scratch("lock-exclusive");
+        store.set(None, "K", "v", None).expect("set");
+        let held = store.lock(None, "K").expect("first acquire");
+
+        // A second, independently-opened `Secrets` over the same store models the real
+        // cross-process case (`adi-app` and `adi-mono` each open their own) — the contended
+        // thread blocks on the OS-level `flock`, so proving it is blocked (rather than merely
+        // slow) means racing it against a timeout on another thread.
+        let other = Secrets::with_config(store.config().clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _second = other.lock(None, "K").expect("second acquire, once released");
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+            "the second lock must not be grantable while the first is still held"
+        );
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("released promptly once the first lock dropped");
+        waiter.join().unwrap();
     }
 }
