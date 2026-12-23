@@ -10,6 +10,7 @@ dependencies = [
  "adi-events",
  "adi-knowledge",
  "adi-mcp",
+ "adi-oauth",
  "adi-osext",
  "adi-pty",
  "adi-secrets",
@@ -644,6 +645,7 @@ dependencies = [
  "adi-config",
  "base64 0.22.1",
  "chacha20poly1305",
+ "fs2",
  "serde",
  "serde_json",
  "tracing",
@@ -695,6 +697,7 @@ version = "0.1.0"
 dependencies = [
  "adi-config",
  "adi-events",
+ "adi-oauth",
  "adi-osext",
  "adi-secrets",
  "serde",

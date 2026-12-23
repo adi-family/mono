@@ -4331,6 +4331,15 @@ fn attached_secret_env(config: &Config, attachments: &[SecretAttachment]) -> Vec
         return Vec::new();
     }
     let secrets = adi_secrets::Secrets::with_config(config.clone());
+    // Whichever of these is a due callback-relay OAuth secret (ADI-MONO-248) refreshes here,
+    // before the reveal loop below reads it — so the env a run launches with is never a token
+    // already dead at the moment of injection. Best-effort, like the reveal loop itself; a long
+    // run can still outlive the token it started with. A plain secret or an oauth-router one is
+    // untouched.
+    adi_oauth::token::refresh_relay_secrets_sync(
+        &secrets,
+        attachments.iter().map(|a| (a.project.clone(), a.name.clone())),
+    );
     // Stable sort by scope: globals (`false`) before project-scoped (`true`), so the latter win
     // on a name collision when inserted into the map below.
     let mut ordered: Vec<&SecretAttachment> = attachments.iter().collect();
@@ -5483,6 +5492,59 @@ mod tests {
         assert_eq!(env.get("SHARED").map(String::as_str), Some("project"));
         assert!(!env.contains_key("MISSING"));
         assert!(!env.contains_key("NOT_ATTACHED"));
+    }
+
+    /// `attached_secret_env`'s pre-launch refresh pass (ADI-MONO-248 follow-up) only ever
+    /// touches a *due* callback-relay OAuth secret: a fresh relay secret and an
+    /// oauth-router-sourced one (`via_relay: false`), expired or not, both come back exactly as
+    /// stored, with no network attempt possible — proof is that this test has no fake provider
+    /// server to answer one and still passes.
+    #[test]
+    fn attached_secret_env_leaves_non_due_and_non_relay_oauth_secrets_untouched() {
+        let store = scratch("attached-oauth-untouched");
+        let secrets = adi_secrets::Secrets::with_config(store.config().clone());
+        secrets
+            .set_oauth(
+                None,
+                "FRESH_RELAY",
+                &adi_secrets::OAuthToken {
+                    provider: "x".into(),
+                    access_token: "at-fresh".into(),
+                    refresh_token: Some("rt-fresh".into()),
+                    expires_at: Some(adi_config::now_unix() + 3600),
+                    scope: None,
+                    via_relay: true,
+                },
+                None,
+            )
+            .expect("set fresh relay secret");
+        secrets
+            .set_oauth(
+                None,
+                "EXPIRED_ROUTER",
+                &adi_secrets::OAuthToken {
+                    provider: "google".into(),
+                    access_token: "at-stale-router".into(),
+                    refresh_token: Some("rt-router".into()),
+                    expires_at: Some(adi_config::now_unix().saturating_sub(10)),
+                    scope: None,
+                    via_relay: false,
+                },
+                None,
+            )
+            .expect("set expired router secret");
+
+        let attachments = vec![
+            SecretAttachment { project: None, name: "FRESH_RELAY".into() },
+            SecretAttachment { project: None, name: "EXPIRED_ROUTER".into() },
+        ];
+        let env: std::collections::BTreeMap<String, String> =
+            attached_secret_env(store.config(), &attachments)
+                .into_iter()
+                .collect();
+
+        assert_eq!(env.get("FRESH_RELAY").map(String::as_str), Some("at-fresh"));
+        assert_eq!(env.get("EXPIRED_ROUTER").map(String::as_str), Some("at-stale-router"));
     }
 
     /// [`Agents::secret_names_of`] — the data half of ADI-MONO-175's `inherited_strip`, tested
