@@ -20,6 +20,10 @@ extraction script cares about.
 
 ## Unreleased
 
+### Added
+
+- **OAuth via the callback relay**: a secret can now be obtained without any inbound connection to this machine — this node registers its own stable callback URL on `callback.withadi.dev`, sends the browser to the provider (X first, plus Google, GitHub and Slack), and pulls the authorization code back itself, exchanging it with a client id/secret that stays in this node's own `adi-secrets` and never a shared worker. Reachable as a third "Callback relay" value source on the Secrets page's create form (provider picker, **Connect**, and **Show callback URL** for registering with a provider's portal before a client id even exists) and from the CLI (`adi-mono secrets oauth start`/`callback-url`). A due callback-relay secret refreshes itself wherever a value is read — `/api/secrets/reveal`, `adi-mono secrets get --reveal`/`read`, and agent/trigger run injection all go through the same refresh-or-reveal path.
+
 ## 1.67.0 — 2026-12-22
 
 ### Added
