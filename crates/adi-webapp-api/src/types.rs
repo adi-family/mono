@@ -3621,11 +3621,16 @@ pub struct AgentRunInfo {
     /// conversation's first turn, so a reader that wants it opens the chat.
     #[serde(default)]
     pub message: String,
-    /// A reader's own name for this conversation (`POST /api/agents/run/rename`), when one has been
-    /// set — a listing shows this in place of the title `message` derives. Absent for the
-    /// overwhelming majority, which are still known by what they were opened with.
+    /// The display name for this conversation: the user's custom name (`POST /api/agents/run/rename`)
+    /// when one has been set, otherwise the agent's own [`agent_title`](Self::agent_title). Absent
+    /// when neither is set, so listings fall back to the opening `message`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The agent's own name for this conversation (set via `adi-mono sessions self rename` or
+    /// auto-title), kept independent from any user-set custom name so clearing the user's custom
+    /// name reveals this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_title: Option<String>,
     pub running: bool,
     /// The richer lifecycle `running` alone cannot express — see [`RunState`]. `None` from a
     /// server too old to know about it.

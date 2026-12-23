@@ -3527,6 +3527,7 @@ pub struct RunInfo {
     pub last_activity: u64,
     pub message: String,
     pub title: Option<String>,
+    pub agent_title: Option<String>,
     pub running: bool,
     pub state: RunLifecycle,
     pub hidden: bool,
@@ -4219,6 +4220,8 @@ pub struct SessionRecord {
     pub hidden: bool,
     pub starred: bool,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_title: Option<String>,
     pub launched_by: String,
     pub overrides: Option<crate::RunOverrides>,
     pub chain: Option<crate::llm::PinnedChain>,

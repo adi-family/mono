@@ -1967,10 +1967,7 @@ fn classify_trigger(turn_idx: usize, markers: &[Marker], launched_by: &str) -> S
 
 fn conversation_title(record: &SessionRecord) -> String {
     let raw = record
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .effective_title()
         .unwrap_or_else(|| record.message.trim());
     if raw.is_empty() {
         return "Untitled".to_string();

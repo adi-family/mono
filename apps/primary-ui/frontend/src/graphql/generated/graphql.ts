@@ -564,6 +564,7 @@ export type ConversationsQuery = {
       items: Array<{
         id: string;
         title: string | null;
+        agentTitle: string | null;
         message: string;
         startedAt: number;
         lastActivity: number;
@@ -600,6 +601,7 @@ export type ActiveThreadsQuery = {
     lastActivity: number;
     message: string;
     title: string | null;
+    agentTitle: string | null;
     running: boolean;
     state: string | null;
     hidden: boolean;
@@ -2278,6 +2280,7 @@ export const ConversationsDocument = new TypedDocumentString(`
       items {
         id
         title
+        agentTitle
         message
         startedAt
         lastActivity
@@ -2333,6 +2336,7 @@ export const ActiveThreadsDocument = new TypedDocumentString(`
     lastActivity
     message
     title
+    agentTitle
     running
     state
     hidden

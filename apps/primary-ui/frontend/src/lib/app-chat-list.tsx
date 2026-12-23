@@ -486,8 +486,9 @@ function useListState() {
   }
 
   async function renameChat(ref: ConversationRef, title: string) {
+    const existing = remembered.get(conversationKey(ref));
     const defaultTitle =
-      previewText(remembered.get(conversationKey(ref))?.message) || "Untitled chat";
+      existing?.agentTitle?.trim() || previewText(existing?.message) || "Untitled chat";
     await editChat({
       ref,
       field: "title",

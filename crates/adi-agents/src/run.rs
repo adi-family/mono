@@ -178,6 +178,9 @@ pub struct RunInfo {
     /// A reader's own name for this conversation, replacing the title derived from `message` in
     /// any listing. `None` for the overwhelming majority.
     pub title: Option<String>,
+    /// The agent's own name for this conversation (`adi-mono sessions self rename` or auto-title),
+    /// kept independent of any user-set [`title`](Self::title).
+    pub agent_title: Option<String>,
     pub running: bool,
     /// The richer lifecycle `running` alone cannot express — see [`RunLifecycle`]. Set by the
     /// listing that builds this row ([`crate::Agents::runs`]), which is the one place that has
@@ -204,6 +207,24 @@ pub struct RunInfo {
     /// What became of it, once it has stopped. `None` while it runs, and for runs that ended
     /// before the store began keeping this.
     pub outcome: Option<RunOutcome>,
+}
+
+impl RunInfo {
+    /// The display title for this run: the user's custom [`title`](Self::title) first, then the
+    /// agent's own [`agent_title`](Self::agent_title), or `None` when neither is set.
+    #[must_use]
+    pub fn effective_title(&self) -> Option<&str> {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                self.agent_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+            })
+    }
 }
 
 /// Whether this agent could run at all: something here runs its backend, and that runner accepts

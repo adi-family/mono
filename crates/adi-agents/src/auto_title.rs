@@ -182,11 +182,14 @@ pub(crate) fn spawn(config: adi_config::Config, agent: String, run_id: String, m
             return;
         };
         let store = SessionStore::new(config.module(crate::SESSIONS_MODULE).dir());
+        // Write into `agent_title`, not the user's custom `title`: an auto-guess must never block
+        // the agent from later renaming its own chat, and must not clobber a title that a person or
+        // the agent already set before the guess landed.
         if store
             .get(&agent, &run_id)
-            .is_some_and(|r| r.title.is_none())
+            .is_some_and(|r| r.title.is_none() && r.agent_title.is_none())
         {
-            let _ = store.set_title(&agent, &run_id, Some(&title));
+            let _ = store.set_agent_title(&agent, &run_id, Some(&title));
         }
     });
 }
@@ -299,7 +302,7 @@ mod tests {
         let title = (0..100)
             .find_map(|_| {
                 std::thread::sleep(Duration::from_millis(200));
-                store.sessions().get("solver", &run_id)?.title
+                store.sessions().get("solver", &run_id)?.agent_title
             })
             .expect("the guess lands within 20s");
         assert!(!title.is_empty());

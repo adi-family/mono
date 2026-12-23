@@ -1248,10 +1248,13 @@ impl Agents {
                 linked.entry(task_id).or_default().insert((agent, run_id));
             }
         }
-        for (agent, run_id, title, message, _, _) in store.all_session_headers() {
+        for (agent, run_id, title, agent_title, message, _, _) in store.all_session_headers() {
             let mut matched = HashSet::new();
             if let Some(title) = title.as_deref() {
                 collect_task_id_mentions(title, &known, &mut matched);
+            }
+            if let Some(agent_title) = agent_title.as_deref() {
+                collect_task_id_mentions(agent_title, &known, &mut matched);
             }
             collect_task_id_mentions(&message, &known, &mut matched);
             for task_id in matched {
@@ -1289,7 +1292,7 @@ impl Agents {
 
         let mut seen = HashSet::new();
         let mut results = Vec::new();
-        for (agent, run_id, title, message, started_at, last_activity) in
+        for (agent, run_id, title, agent_title, message, started_at, last_activity) in
             store.all_session_headers()
         {
             let key = (agent.clone(), run_id.clone());
@@ -1297,6 +1300,11 @@ impl Agents {
             if !matched {
                 let mut found = HashSet::new();
                 if let Some(t) = title.as_deref() {
+                    collect_task_id_mentions(t, &known, &mut found);
+                }
+                if found.is_empty()
+                    && let Some(t) = agent_title.as_deref()
+                {
                     collect_task_id_mentions(t, &known, &mut found);
                 }
                 if found.is_empty() {
@@ -1315,6 +1323,12 @@ impl Agents {
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    agent_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                })
                 .map(ToString::to_string)
                 .unwrap_or_else(|| {
                     let truncated: String = clean_message.chars().take(120).collect();
@@ -4058,6 +4072,7 @@ impl Agents {
                     last_activity: record.last_activity,
                     message: record.message,
                     title: record.title,
+                    agent_title: record.agent_title,
                     hidden: record.hidden,
                     starred: record.starred,
                     launched_by: record.launched_by,
@@ -4627,6 +4642,34 @@ impl Agents {
             return Ok(false);
         }
         self.sessions().set_title(name, run_id, title)
+    }
+
+    /// Set (or with `None`/blank, clear) the agent's own name for a conversation without touching
+    /// any user-set [`store::SessionRecord::title`].
+    ///
+    /// Returns whether there was a session there to update. Unlike [`Self::set_run_title`], this
+    /// works even if the agent's manifest was deleted after the session was opened, as long as the
+    /// session row still exists.
+    ///
+    /// # Errors
+    /// Returns name validation or store errors.
+    pub fn set_run_agent_title(
+        &self,
+        name: &str,
+        run_id: &str,
+        title: Option<&str>,
+    ) -> Result<bool> {
+        validate_name(name)?;
+        self.sessions().set_agent_title(name, run_id, title)
+    }
+
+    /// Look up one stored session record by agent name and session id.
+    ///
+    /// # Errors
+    /// Returns name validation errors.
+    pub fn session_record(&self, name: &str, run_id: &str) -> Result<Option<store::SessionRecord>> {
+        validate_name(name)?;
+        Ok(self.sessions().get(name, run_id))
     }
 
     /// Stops a run, returning whether one was found.

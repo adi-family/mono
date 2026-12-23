@@ -84,6 +84,7 @@ type ChatSummary {
 	lastActivity: Int!
 	message: String!
 	title: String
+	agentTitle: String
 	running: Boolean!
 	state: String
 	hidden: Boolean!
@@ -111,6 +112,7 @@ type Conversation {
 	lastActivity: Int!
 	message: String!
 	title: String
+	agentTitle: String
 	hidden: Boolean!
 	starred: Boolean!
 	launchedBy: String!

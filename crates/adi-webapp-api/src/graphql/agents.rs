@@ -473,6 +473,7 @@ pub struct ChatSummaryGql {
     pub last_activity: u64,
     pub message: String,
     pub title: Option<String>,
+    pub agent_title: Option<String>,
     pub running: bool,
     pub state: Option<String>,
     pub hidden: bool,
@@ -522,6 +523,7 @@ impl ChatSummaryGql {
             last_activity: r.last_activity,
             message: r.message,
             title: r.title,
+            agent_title: r.agent_title,
             running: r.running,
             state,
             hidden: r.hidden,
@@ -586,6 +588,7 @@ pub struct ConversationGql {
     pub last_activity: u64,
     pub message: String,
     pub title: Option<String>,
+    pub agent_title: Option<String>,
     pub hidden: bool,
     pub starred: bool,
     pub launched_by: String,
@@ -658,6 +661,10 @@ impl ConversationGql {
 
     async fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    async fn agent_title(&self) -> Option<&str> {
+        self.agent_title.as_deref()
     }
 
     async fn hidden(&self) -> bool {
@@ -749,6 +756,7 @@ impl ConversationGql {
             last_activity: r.last_activity,
             message: r.message,
             title: r.title,
+            agent_title: r.agent_title,
             hidden: r.hidden,
             starred: r.starred,
             launched_by: r.launched_by,
@@ -776,6 +784,7 @@ impl ConversationGql {
             last_activity: 0,
             message: String::new(),
             title: None,
+            agent_title: None,
             hidden: false,
             starred: false,
             launched_by: String::new(),

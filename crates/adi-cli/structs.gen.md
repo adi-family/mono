@@ -4,7 +4,7 @@
 
 > The adi platform CLI — a thin argv adapter over adi-core's command surface.
 
-8 structs · 35 enums across 26 files.
+9 structs · 37 enums across 27 files.
 
 ## Index
 
@@ -29,6 +29,7 @@
 - [`src/projects.rs`](#srcprojectsrs) — `ProjectsCommand`, `WorkspaceCommand`, `HookCommand`, `WorkspaceRow`, `HookRow`
 - [`src/qr.rs`](#srcqrrs) — `Rendered`
 - [`src/secrets.rs`](#srcsecretsrs) — `SecretsCommand`, `OauthCommand`
+- [`src/sessions.rs`](#srcsessionsrs) — `SessionsCommand`, `SelfSessionCommand`, `SessionTitleReport`
 - [`src/tasks.rs`](#srctasksrs) — `TasksCommand`
 - [`src/tools.rs`](#srctoolsrs) — `ToolsCommand`
 - [`src/triggers.rs`](#srctriggersrs) — `TriggersCommand`
@@ -1284,6 +1285,10 @@ enum Command {
         #[command(subcommand)]
         command: GoalsCommand,
     },
+    Sessions {
+        #[command(subcommand)]
+        command: SessionsCommand,
+    },
     Triggers {
         #[command(subcommand)]
         command: TriggersCommand,
@@ -2049,6 +2054,65 @@ pub(crate) enum OauthCommand {
         #[arg(long)]
         json: bool,
     },
+}
+```
+
+---
+
+## `src/sessions.rs`
+
+### enum `SessionsCommand`
+
+```rust
+#[derive(Debug, Subcommand)]
+pub(crate) enum SessionsCommand {
+    #[command(name = "self")]
+    SelfSession {
+        #[command(subcommand)]
+        command: SelfSessionCommand,
+    },
+    Llm(crate::llm_help::LlmHelp),
+}
+```
+
+### enum `SelfSessionCommand`
+
+```rust
+#[derive(Debug, Subcommand)]
+pub(crate) enum SelfSessionCommand {
+    Rename {
+        #[arg(conflicts_with = "clear")]
+        name: Option<String>,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+```
+
+### struct `SessionTitleReport`
+
+```rust
+#[derive(Debug, Serialize)]
+struct SessionTitleReport {
+    agent: String,
+    session: String,
+    agent_title: Option<String>,
+    custom_title: Option<String>,
+    effective_title: Option<String>,
 }
 ```
 

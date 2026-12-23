@@ -132,6 +132,7 @@ pub struct ChatSummaryGql {
     pub last_activity: u64,
     pub message: String,
     pub title: Option<String>,
+    pub agent_title: Option<String>,
     pub running: bool,
     pub state: Option<String>,
     pub hidden: bool,
@@ -185,6 +186,7 @@ pub struct ConversationGql {
     pub last_activity: u64,
     pub message: String,
     pub title: Option<String>,
+    pub agent_title: Option<String>,
     pub hidden: bool,
     pub starred: bool,
     pub launched_by: String,
@@ -4326,6 +4328,8 @@ pub struct AgentRunInfo {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_title: Option<String>,
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<RunState>,

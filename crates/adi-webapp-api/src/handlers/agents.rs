@@ -2085,22 +2085,26 @@ fn runs_response_with(
         runs: store
             .runs(agent)
             .into_iter()
-            .map(|r| AgentRunInfo {
-                caps: Some(wire_caps(r.capabilities)),
-                pending_question: waiting.get(&agent.name, &r.run_id),
-                awaits: awaiting.get(&agent.name, &r.run_id),
-                run_id: r.run_id,
-                started_at: r.started_at,
-                last_activity: r.last_activity,
-                message: title_of(&r.message),
-                title: r.title,
-                running: r.running,
-                state: Some(wire_run_state(r.state)),
-                hidden: r.hidden,
-                starred: r.starred,
-                launched_by: r.launched_by,
-                overrides: r.overrides,
-                outcome: r.outcome.map(agent_run_outcome),
+            .map(|r| {
+                let title = r.effective_title().map(ToString::to_string);
+                AgentRunInfo {
+                    caps: Some(wire_caps(r.capabilities)),
+                    pending_question: waiting.get(&agent.name, &r.run_id),
+                    awaits: awaiting.get(&agent.name, &r.run_id),
+                    run_id: r.run_id,
+                    started_at: r.started_at,
+                    last_activity: r.last_activity,
+                    message: title_of(&r.message),
+                    title,
+                    agent_title: r.agent_title,
+                    running: r.running,
+                    state: Some(wire_run_state(r.state)),
+                    hidden: r.hidden,
+                    starred: r.starred,
+                    launched_by: r.launched_by,
+                    overrides: r.overrides,
+                    outcome: r.outcome.map(agent_run_outcome),
+                }
             })
             .collect(),
     }
@@ -5300,6 +5304,42 @@ mod tests {
         );
         assert_eq!(rename_run(&store, b"{}").status, 400);
 
+        // Agent self-rename sets `agent_title` without clobbering a user's custom name; clearing
+        // the user's custom name falls back to `agent_title`.
+        assert!(
+            store
+                .set_run_agent_title("solver", &run, Some("Agent draft"))
+                .expect("set agent title")
+        );
+        let listed = || {
+            let resp = agent_runs(&store, br#"{"name":"solver"}"#);
+            assert_eq!(resp.status, 200);
+            let runs: AgentRuns = serde_json::from_str(&resp.body).expect("json");
+            runs.runs
+                .into_iter()
+                .find(|r| r.run_id == run)
+                .expect("run")
+        };
+        let row = listed();
+        assert_eq!(row.title.as_deref(), Some("Agent draft"));
+        assert_eq!(row.agent_title.as_deref(), Some("Agent draft"));
+
+        assert_eq!(renamed("User pinned"), Some("User pinned".to_string()));
+        assert!(
+            store
+                .set_run_agent_title("solver", &run, Some("Agent updated"))
+                .expect("update agent title")
+        );
+        let row = listed();
+        assert_eq!(row.title.as_deref(), Some("User pinned"));
+        assert_eq!(row.agent_title.as_deref(), Some("Agent updated"));
+
+        assert_eq!(
+            renamed(""),
+            Some("Agent updated".to_string()),
+            "clearing the user custom title reveals the agent title"
+        );
+
         let _ = std::fs::remove_dir_all(store.config().root());
     }
 
@@ -5588,6 +5628,7 @@ mod tests {
                     last_activity: at,
                     message: String::new(),
                     title: None,
+                    agent_title: None,
                     running: false,
                     state: Some(RunState::Finished),
                     hidden: false,

@@ -121,6 +121,11 @@ pub(crate) const GROUPS: &[Group] = &[
         text: Text::Intro(INTRO_GOALS),
     },
     Group {
+        name: "sessions",
+        prog: "adi-mono sessions",
+        text: Text::Intro(INTRO_SESSIONS),
+    },
+    Group {
         name: "triggers",
         prog: "adi-triggers",
         text: Text::Intro(INTRO_TRIGGERS),
@@ -301,6 +306,16 @@ const INTRO_GOALS: &str = r#"adi-mono goals — what a conversation is for, and 
   each time it falls quiet.
   Close it with `met <ID> --evidence "…"` — the test that passed, the file that exists —
   or with `knowingly-give-up <ID> --why "…"`. Nothing else closes a goal.
+"#;
+
+const INTRO_SESSIONS: &str = r#"adi-mono sessions — inspect and name the current conversation.
+
+  Inside a run, every `self` verb finds its conversation from `$ADI_AGENT` and `$ADI_RUN_ID`,
+  so pass only the title. From a terminal, pass `--agent` and `--session`.
+  `self rename "<short title>"` sets the agent's own title for this chat (`--clear` clears it).
+  If a user set a custom name in the UI, their name stays visible there while your title is
+  still recorded (and shown if they later clear their custom name).
+  `self show` prints the effective title, agent title, and user custom title.
 "#;
 
 const INTRO_TRIGGERS: &str = r"adi-triggers (adi-mono triggers) — code blocks the platform runs for you: on an inbound

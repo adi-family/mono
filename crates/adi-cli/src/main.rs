@@ -24,6 +24,7 @@ mod projects;
 mod qr;
 mod reader;
 mod secrets;
+mod sessions;
 mod tasks;
 mod tools;
 mod triggers;
@@ -51,6 +52,7 @@ use crate::mcp::run_mcp;
 use crate::mesh::{MeshCommand, run_mesh};
 use crate::projects::{ProjectsCommand, run_projects};
 use crate::secrets::{SecretsCommand, run_secrets};
+use crate::sessions::{SessionsCommand, run_sessions};
 use crate::tasks::{TasksCommand, run_tasks};
 use crate::tools::{ToolsCommand, run_tools};
 use crate::triggers::{TriggersCommand, run_triggers};
@@ -172,6 +174,11 @@ enum Command {
     Goals {
         #[command(subcommand)]
         command: GoalsCommand,
+    },
+    /// Session commands: let an agent inspect and name its own chat session.
+    Sessions {
+        #[command(subcommand)]
+        command: SessionsCommand,
     },
     /// Trigger commands (background code blocks fired by webhooks & co.).
     Triggers {
@@ -353,6 +360,9 @@ fn llm_help_requested(command: &Command) -> Option<&'static llm_help::Group> {
         Command::Goals {
             command: GoalsCommand::Llm(_),
         } => "goals",
+        Command::Sessions {
+            command: SessionsCommand::Llm(_),
+        } => "sessions",
         Command::Triggers {
             command: TriggersCommand::Llm(_),
         } => "triggers",
@@ -550,6 +560,7 @@ fn dispatch_command(adi: Adi, command: Command) -> i32 {
         Command::Llm { command } => finish_cli(run_llm(adi, command)),
         Command::Embeddings { command } => finish_cli(run_embeddings(adi, command)),
         Command::Goals { command } => finish_cli(run_goals(adi, command)),
+        Command::Sessions { command } => finish_cli(run_sessions(adi, command)),
         Command::Triggers { command } => finish_cli(run_triggers(adi, command)),
         Command::Workflows { command } => finish_cli(run_workflows(adi, command)),
         Command::Knowledge {
@@ -1003,5 +1014,18 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["adi-mono", "channels"]).is_err());
+    }
+
+    #[test]
+    fn the_sessions_group_is_reachable_from_the_top_level() {
+        let cli = Cli::try_parse_from(["adi-mono", "sessions", "self", "rename", "Deploy check"])
+            .expect("parses");
+        assert!(matches!(
+            cli.command,
+            Command::Sessions {
+                command: SessionsCommand::SelfSession { .. }
+            }
+        ));
+        assert!(Cli::try_parse_from(["adi-mono", "sessions"]).is_err());
     }
 }

@@ -108,14 +108,17 @@ function conversationIndexOf(data: JsonObject, source?: string): ConversationInd
         // A historical session keeps its own backend even if the agent definition changed.
         const runCaps = isObject(run.caps) ? caps(run.caps) : agentCaps;
         const message = text(run.message);
+        const agentTitle = text(run.agent_title).trim();
         return {
           agent: agentName,
           runId: requiredText(run.run_id),
           ...(source === undefined ? {} : { source }),
           title:
             text(run.title).trim() ||
+            agentTitle ||
             message.trim().replace(/\s+/g, " ").slice(0, 120) ||
             "Untitled chat",
+          ...(agentTitle ? { agentTitle } : {}),
           message,
           running: run.running === true,
           lastActivity: number(run.last_activity) || number(run.started_at),
@@ -155,6 +158,7 @@ const indexCaps = ["answerable", "interactive"];
 const indexRunFields = [
   "run_id",
   "title",
+  "agent_title",
   "running",
   "last_activity",
   "started_at",
@@ -426,8 +430,10 @@ export function activeThreadsFromGraphql(
   return data.activeThreads.map((item): Conversation => {
     const message = text(item.message);
     const runCaps = caps(item.caps);
+    const agentTitle = text(item.agentTitle).trim();
     const title =
       text(item.title).trim() ||
+      agentTitle ||
       message.trim().replace(/\s+/g, " ").slice(0, 120) ||
       "Untitled chat";
     return {
@@ -435,6 +441,7 @@ export function activeThreadsFromGraphql(
       agent: item.agent.name,
       runId: item.id,
       title,
+      ...(agentTitle ? { agentTitle } : {}),
       message,
       running: item.running === true,
       lastActivity: number(item.lastActivity) || number(item.startedAt),
@@ -473,8 +480,10 @@ function activeThreadRowFromSaved(value: unknown, source?: string): Conversation
   const runId = text(value.runId);
   if (!agent || !runId) return null;
   const message = text(value.message);
+  const agentTitle = text(value.agentTitle).trim();
   const title =
     text(value.title).trim() ||
+    agentTitle ||
     message.trim().replace(/\s+/g, " ").slice(0, 120) ||
     "Untitled chat";
   return {
@@ -482,6 +491,7 @@ function activeThreadRowFromSaved(value: unknown, source?: string): Conversation
     agent,
     runId,
     title,
+    ...(agentTitle ? { agentTitle } : {}),
     message,
     running: value.running === true,
     lastActivity: number(value.lastActivity),

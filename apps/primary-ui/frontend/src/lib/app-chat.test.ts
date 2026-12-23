@@ -673,6 +673,43 @@ test("rename targets the owning machine and allows restoring the generated title
   assert.equal((body(1) as { title: string }).title, "");
 });
 
+test("conversationIndexOf keeps agentTitle and prefers custom title over agent_title", async () => {
+  mockResponse({
+    agents: [
+      {
+        name: "solver",
+        interactive: true,
+        answerable: true,
+        runs: [
+          {
+            run_id: "r-agent-only",
+            message: "raw opening prompt",
+            agent_title: "Agent named chat",
+            running: false,
+            started_at: 100,
+            last_activity: 200,
+          },
+          {
+            run_id: "r-custom-wins",
+            message: "raw opening prompt",
+            title: "User pinned title",
+            agent_title: "Agent updated title",
+            running: false,
+            started_at: 100,
+            last_activity: 300,
+          },
+        ],
+      },
+    ],
+  });
+  const list = await getConversations();
+  const byId = new Map(list.map((c) => [c.runId, c]));
+  assert.equal(byId.get("r-agent-only")?.title, "Agent named chat");
+  assert.equal(byId.get("r-agent-only")?.agentTitle, "Agent named chat");
+  assert.equal(byId.get("r-custom-wins")?.title, "User pinned title");
+  assert.equal(byId.get("r-custom-wins")?.agentTitle, "Agent updated title");
+});
+
 test("dictation reuses local engines and sends raw audio rather than a chat reply", async () => {
   mockResponse({
     engines: [

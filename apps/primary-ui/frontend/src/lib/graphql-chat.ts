@@ -77,6 +77,7 @@ export function conversationsIndexToWire(
         last_activity: chat.lastActivity,
         message: chat.message,
         title: chat.title,
+        agent_title: chat.agentTitle,
         running: chat.running,
         state: chat.state,
         hidden: chat.hidden,

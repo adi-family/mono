@@ -85,7 +85,7 @@ const EVENT_SOURCE: &str = "agents";
 /// The columns of a record, in the order [`record::from_row`] reads them.
 const RECORD_COLUMNS: &str = "agent, id, backend, cwd, message, started_at, last_activity, \
                               hidden, runner_state, outcome, runner, starred, launched_by, \
-                              overrides, title, chain, chain_at, lease, launching";
+                              overrides, title, chain, chain_at, lease, launching, agent_title";
 
 /// The sessions under one root.
 ///
@@ -327,6 +327,7 @@ impl SessionStore {
             hidden: false,
             starred: false,
             title: None,
+            agent_title: None,
             launched_by: launched_by.to_string(),
             // Set by [`set_overrides`](Self::set_overrides) immediately after, on the rare launch
             // that has any — a session is opened by far more callers than can have an opinion here.
@@ -541,6 +542,26 @@ impl SessionStore {
                 rusqlite::params![agent, id, title],
             )
             .map_err(|e| db::sql_err("rename a session in", e))?;
+        Ok(changed > 0)
+    }
+
+    /// Set (or with `None`/blank, clear) the agent's own name for a session without touching any
+    /// user-set [`SessionRecord::title`].
+    ///
+    /// Returns whether there was a session there to update; targeting a missing session is `false`,
+    /// matching [`set_title`](Self::set_title).
+    ///
+    /// # Errors
+    /// Returns database errors.
+    pub fn set_agent_title(&self, agent: &str, id: &str, title: Option<&str>) -> Result<bool> {
+        let title = title.map(str::trim).filter(|t| !t.is_empty());
+        let changed = self
+            .conn()?
+            .execute(
+                "UPDATE sessions SET agent_title = ?3 WHERE agent = ?1 AND id = ?2",
+                rusqlite::params![agent, id, title],
+            )
+            .map_err(|e| db::sql_err("set an agent title in", e))?;
         Ok(changed > 0)
     }
 
@@ -1520,16 +1541,25 @@ impl SessionStore {
             .unwrap_or_default()
     }
 
-    /// Lightweight `(agent, id, title, message, started_at, last_activity)` header for every
-    /// stored session, newest activity first, for cross-referencing tasks to conversations.
+    /// Lightweight `(agent, id, title, agent_title, message, started_at, last_activity)` header
+    /// for every stored session, newest activity first, for cross-referencing tasks to
+    /// conversations.
     pub(crate) fn all_session_headers(
         &self,
-    ) -> Vec<(String, String, Option<String>, String, u64, u64)> {
+    ) -> Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        u64,
+        u64,
+    )> {
         let Ok(conn) = self.conn() else {
             return Vec::new();
         };
         let Ok(mut stmt) = conn.prepare_cached(
-            "SELECT agent, id, title, message, started_at, last_activity \
+            "SELECT agent, id, title, agent_title, message, started_at, last_activity \
              FROM sessions ORDER BY last_activity DESC, started_at DESC",
         ) else {
             return Vec::new();
@@ -1542,6 +1572,7 @@ impl SessionStore {
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         })
         .map(|rows| rows.flatten().collect())
@@ -3192,6 +3223,79 @@ mod tests {
                 .set_runner_state("solver", id, serde_json::json!({}))
                 .is_err(),
             "and a runner writing into it is told, not quietly given a row",
+        );
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn agent_title_and_user_title_are_independent_and_user_title_wins() {
+        let store = scratch("agent-title");
+        let created = store
+            .create("solver", Backend::HarnessAdi, "/tmp", "fix login bug")
+            .expect("create");
+        assert_eq!(created.title, None);
+        assert_eq!(created.agent_title, None);
+        assert_eq!(created.effective_title(), None);
+
+        // Agent names its own session.
+        assert!(
+            store
+                .set_agent_title("solver", &created.id, Some("  Safari login fix  "))
+                .expect("set agent title")
+        );
+        let row = store.get("solver", &created.id).expect("row");
+        assert_eq!(row.title, None);
+        assert_eq!(row.agent_title.as_deref(), Some("Safari login fix"));
+        assert_eq!(row.effective_title(), Some("Safari login fix"));
+
+        // User sets a custom name — user's custom name wins while agent_title stays intact.
+        assert!(
+            store
+                .set_title("solver", &created.id, Some("Priority P0"))
+                .expect("set user title")
+        );
+        let row = store.get("solver", &created.id).expect("row");
+        assert_eq!(row.title.as_deref(), Some("Priority P0"));
+        assert_eq!(row.agent_title.as_deref(), Some("Safari login fix"));
+        assert_eq!(row.effective_title(), Some("Priority P0"));
+
+        // Agent renames itself again — updates agent_title without touching user's custom title.
+        assert!(
+            store
+                .set_agent_title("solver", &created.id, Some("Safari login fix + tests"))
+                .expect("update agent title")
+        );
+        let row = store.get("solver", &created.id).expect("row");
+        assert_eq!(row.title.as_deref(), Some("Priority P0"));
+        assert_eq!(row.agent_title.as_deref(), Some("Safari login fix + tests"));
+        assert_eq!(row.effective_title(), Some("Priority P0"));
+
+        // User clears their custom name — effective_title falls back to the agent's latest name.
+        assert!(
+            store
+                .set_title("solver", &created.id, Some("   "))
+                .expect("clear user title")
+        );
+        let row = store.get("solver", &created.id).expect("row");
+        assert_eq!(row.title, None);
+        assert_eq!(row.agent_title.as_deref(), Some("Safari login fix + tests"));
+        assert_eq!(row.effective_title(), Some("Safari login fix + tests"));
+
+        // Clearing agent_title leaves both empty.
+        assert!(
+            store
+                .set_agent_title("solver", &created.id, None)
+                .expect("clear agent title")
+        );
+        let row = store.get("solver", &created.id).expect("row");
+        assert_eq!(row.effective_title(), None);
+
+        // Missing session returns false rather than error.
+        assert!(
+            !store
+                .set_agent_title("solver", "missing-id", Some("x"))
+                .expect("missing")
         );
 
         let _ = std::fs::remove_dir_all(store.dir());

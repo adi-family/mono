@@ -1133,6 +1133,7 @@ mod tests {
             hidden: false,
             starred: false,
             title: None,
+            agent_title: None,
             launched_by: String::new(),
             overrides: None,
             chain: None,

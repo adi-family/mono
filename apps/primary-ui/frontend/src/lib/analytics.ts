@@ -51,6 +51,7 @@ export type AgentRunInfo = {
   last_activity?: number;
   message?: string;
   title?: string | null;
+  agent_title?: string | null;
   running: boolean;
   state?: string | null;
   hidden?: boolean;

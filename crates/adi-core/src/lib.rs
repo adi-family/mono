@@ -48,7 +48,7 @@ pub use adi_agents::llm;
 /// same reason as [`llm`]: a caller that runs one step needs the plan, the result and the version
 /// constants around it.
 pub use adi_agents::migrations;
-pub use adi_agents::store::{Ask, Goal, GoalClosed, GoalState, SetBy};
+pub use adi_agents::store::{Ask, Goal, GoalClosed, GoalState, SessionRecord, SessionStore, SetBy};
 pub use adi_agents::{
     AdiReportsPolicy, Agent, AgentManifest, AgentQuestionAsked, AgentRunFinished, AgentRunIdle,
     AgentRunReported, Agents, Backend, CodeOnly, DEFAULT_MAX_CONCURRENT_RUNS, Error as AgentsError,

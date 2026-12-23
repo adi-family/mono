@@ -58,6 +58,7 @@ export interface Agent {
 
 export interface Conversation extends ConversationRef {
   title: string;
+  agentTitle?: string;
   message: string;
   running: boolean;
   lastActivity: number;

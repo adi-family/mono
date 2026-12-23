@@ -73,6 +73,7 @@ query Conversations(
       items {
         id
         title
+        agentTitle
         message
         startedAt
         lastActivity
@@ -112,6 +113,7 @@ query ActiveThreads(
     lastActivity
     message
     title
+    agentTitle
     running
     state
     hidden

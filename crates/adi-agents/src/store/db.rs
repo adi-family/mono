@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     runner        TEXT,
     owner_instructions TEXT,
     title         TEXT,
+    agent_title   TEXT,
     chain         TEXT,
     chain_at      INTEGER NOT NULL DEFAULT 0,
     idle_notified_turn INTEGER,
@@ -284,6 +285,10 @@ const MIGRATIONS: &[&str] = &[
     // `starred` has one: every session ever opened before this existed had, by the time this
     // migration could run against it, long since finished launching one way or another.
     "ALTER TABLE sessions ADD COLUMN launching INTEGER NOT NULL DEFAULT 0",
+    // The agent's own self-chosen (or auto-guessed) name for a session, kept separate from the
+    // user's custom `title` so a human rename always wins in the UI without losing what the agent
+    // named the conversation (and clearing the custom name reveals it). NULL until named.
+    "ALTER TABLE sessions ADD COLUMN agent_title TEXT",
 ];
 
 // One connection per thread per database.

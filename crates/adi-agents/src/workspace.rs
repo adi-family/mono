@@ -165,7 +165,9 @@ pub(crate) fn block(config: &Config, agent: &StoredAgent, workdir: &Path) -> Str
          buys nothing.\n\n\
          It is also `${WORKDIR_ENV}` in your environment, your own name is `${AGENT_ENV}`, and this \
          conversation is `${CONV_ENV}` — so a script you write can find all three without being \
-         told. Every project on this machine sits under `${PROJECTS_DIR_ENV}` — start from that \
+         told. You can name or rename this chat with `adi-mono sessions self rename \"<short title>\"` \
+         (if the user set a custom name in the UI, their name stays visible while yours is still \
+         saved). Every project on this machine sits under `${PROJECTS_DIR_ENV}` — start from that \
          when you need one of them, rather than writing a long path to it out again on command \
          after command.",
         workdir.display(),
@@ -368,6 +370,7 @@ mod tests {
         assert!(block.contains("move there **once**"), "{block}");
         assert!(block.contains(WORKDIR_ENV), "{block}");
         assert!(block.contains(PROJECTS_DIR_ENV), "{block}");
+        assert!(block.contains("adi-mono sessions self rename"), "{block}");
         assert!(block.contains("/files?path="), "{block}");
         assert!(block.contains("[[adi:kind:target|Label]]"), "{block}");
         assert!(block.contains("![[adi:kind:target|Label]]"), "{block}");

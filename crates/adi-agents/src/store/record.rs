@@ -70,6 +70,14 @@ pub struct SessionRecord {
     /// Deliberately not the same field as `message`: that is quoted verbatim in a review's "Opened
     /// with:" line, and a rename must not rewrite what a conversation was actually asked to do.
     pub title: Option<String>,
+    /// The agent's own name for this session (set via `adi-mono sessions self rename`, or guessed
+    /// by [`auto_title`](crate::auto_title)), kept independent from [`title`](Self::title).
+    ///
+    /// A user's custom [`title`](Self::title) always takes precedence in UI listings; updating this
+    /// field never overwrites or hides a user's custom name, and clearing the user's custom name
+    /// reveals this one instead of falling all the way back to [`message`](Self::message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_title: Option<String>,
     /// Who asked for this run — see [`launcher`](crate::launcher) for the vocabulary
     /// (`human`, `agent:<name>`, `automation`).
     ///
@@ -130,6 +138,24 @@ pub struct SessionRecord {
     /// exercising something else, is simply never in this window.
     #[serde(default)]
     pub launching: bool,
+}
+
+impl SessionRecord {
+    /// The display title for this session: the user's custom [`title`](Self::title) first, then
+    /// the agent's own [`agent_title`](Self::agent_title), or `None` when neither is set.
+    #[must_use]
+    pub fn effective_title(&self) -> Option<&str> {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                self.agent_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+            })
+    }
 }
 
 /// What became of a run: the engine's own verdict, its telemetry, and the head of what it said.
@@ -263,6 +289,9 @@ pub(super) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecor
         launched_by: row.get(12)?,
         title: row
             .get::<_, Option<String>>(14)?
+            .filter(|t| !t.trim().is_empty()),
+        agent_title: row
+            .get::<_, Option<String>>(19)?
             .filter(|t| !t.trim().is_empty()),
         // As with the two slots below: overrides written by a newer build must not make an older
         // one unable to list the session. Unreadable reads as "none", i.e. the agent as defined.
