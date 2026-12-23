@@ -136,7 +136,7 @@ function useComposerState() {
     }
   }
 
-  async function sendMessage(message: string, mode: "regular" | "asap" = "regular") {
+  async function sendMessage(message: string, mode: "regular" | "asap" = "asap") {
     const key = selectionKey;
     const images = imageDraftsRef.current[key] ?? [];
     const attachments = images.flatMap((image) =>
@@ -277,7 +277,7 @@ function useComposerState() {
    */
   async function sendProgrammaticMessage(
     message: string,
-    mode: "regular" | "asap" = "regular",
+    mode: "regular" | "asap" = "asap",
   ): Promise<void> {
     const key = selectionKey;
     if (invalidSource) throw new Error(invalidSourceMessage);

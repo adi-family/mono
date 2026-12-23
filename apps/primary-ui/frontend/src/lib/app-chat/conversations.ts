@@ -732,7 +732,7 @@ export async function startConversation(
 export async function replyToConversation(
   ref: ConversationRef,
   message: string,
-  { signal, attachments = [], mode = "regular" }: ReplyOptions = {},
+  { signal, attachments = [], mode = "asap" }: ReplyOptions = {},
 ): Promise<AgentPeek> {
   if (IS_PRIMARY_APP) {
     try {

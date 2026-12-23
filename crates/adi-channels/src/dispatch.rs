@@ -94,7 +94,7 @@ pub fn handle(
             &message.text,
             &[],
             std::slice::from_ref(&from),
-            QueueMode::Regular,
+            QueueMode::Asap,
         ) {
             Ok(_sent) => Some(run_id),
             // The conversation this thread pointed at is gone (deleted, or this is a fresh store) —

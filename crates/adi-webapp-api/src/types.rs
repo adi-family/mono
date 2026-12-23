@@ -2527,9 +2527,10 @@ pub struct ReplyToRun {
     /// [`RunAgent::attachments`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
-    /// When this should be heard, if it queues at all — see [`QueueMode`]. Defaulted so a client
-    /// that has never heard of this field still gets the behaviour it always had: regular.
-    #[serde(default)]
+    /// When this should be heard, if it queues at all — see [`QueueMode`]. Defaults to `asap` so
+    /// replies reach a running turn on its next step unless the caller explicitly asks for
+    /// `regular` (wait for the turn in flight to end).
+    #[serde(default = "default_reply_mode")]
     pub mode: QueueMode,
     /// Which page of the conversation to answer with. The reply's answer is a fresh snapshot, and a
     /// sender that reads its chat twenty turns at a time does not want the other four hundred back
@@ -2538,16 +2539,20 @@ pub struct ReplyToRun {
     pub view: TranscriptView,
 }
 
+/// Default [`ReplyToRun::mode`] when a client omits it: deliver on the next step (`Asap`).
+fn default_reply_mode() -> QueueMode {
+    QueueMode::Asap
+}
+
 /// When a queued message wants to be heard — the wire twin of `adi_agents::store::QueueMode`.
 ///
-/// `Regular` (the default) waits for the turn in flight to end, exactly like every message ever
-/// queued before this existed. `Asap` asks to overtake the queue and reach the model at the
+/// `Asap` (the default for [`ReplyToRun`]) asks to overtake the queue and reach the model at the
 /// earliest point a *running* turn can hear anything at all — which only `harness:adi` has a door
-/// for (the top of its next tool-calling round). Every other backend — `harness:claude-sdk`'s
-/// vendor CLI, and `process:*`, which hands a message to a spawned child once and never speaks to
-/// it again — has no such door, so an `Asap` message queued behind one of those is simply heard
-/// when the run ends, same as `Regular` would be. This asks to overtake the queue; it is not a
-/// promise every engine can keep.
+/// for (the top of its next tool-calling round). `Regular` waits for the turn in flight to end.
+/// Every other backend — `harness:claude-sdk`'s vendor CLI, and `process:*`, which hands a message
+/// to a spawned child once and never speaks to it again — has no such door, so an `Asap` message
+/// queued behind one of those is simply heard when the run ends, same as `Regular` would be. This
+/// asks to overtake the queue; it is not a promise every engine can keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QueueMode {
@@ -8698,5 +8703,23 @@ mod tests {
         assert!(
             matches!(visible_tools.as_slice(), [AgentStep::Tool { name, .. }] if name == "Bash")
         );
+    }
+
+    #[test]
+    fn reply_to_run_defaults_mode_to_asap_and_honors_explicit_regular() {
+        let omitted: ReplyToRun =
+            serde_json::from_str(r#"{"name":"agent","run_id":"r1","message":"hi"}"#).unwrap();
+        assert_eq!(omitted.mode, QueueMode::Asap);
+
+        let regular: ReplyToRun = serde_json::from_str(
+            r#"{"name":"agent","run_id":"r1","message":"hi","mode":"regular"}"#,
+        )
+        .unwrap();
+        assert_eq!(regular.mode, QueueMode::Regular);
+
+        let asap: ReplyToRun =
+            serde_json::from_str(r#"{"name":"agent","run_id":"r1","message":"hi","mode":"asap"}"#)
+                .unwrap();
+        assert_eq!(asap.mode, QueueMode::Asap);
     }
 }

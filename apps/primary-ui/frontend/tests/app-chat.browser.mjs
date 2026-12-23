@@ -1386,7 +1386,7 @@ try {
     await type(composer, "Queued fixture follow-up");
     await key("Enter");
     await until(async () => mutations("run/reply").length === before + 1 && await draft() === "", "queued reply is accepted");
-    assert.equal(mutations("run/reply").at(-1).body.mode, "regular");
+    assert.equal(mutations("run/reply").at(-1).body.mode, "asap");
     await until(() => evaluate(`${q(chat)}.querySelector('[data-queued="true"]') !== null`), "queued turn renders");
     assert.equal(await evaluate(`${q('[data-slot="chat-queued-message"]')}.open`), false);
     const queueCaption = `document.querySelector('[data-slot="chat-queue"] [data-slot="chat-queue-caption"]')`;
@@ -1400,7 +1400,7 @@ try {
     assert.equal(await evaluate(`${q('[data-slot="chat-thread"]')}?.querySelector('[data-queued="true"]') ?? null`), null, "queued message is outside the transcript");
     await click('[data-slot="chat-queued-message"] summary');
     assert.equal(await evaluate(`${q('[data-slot="chat-queued-message"]')}.open`), true);
-    assert.equal(await evaluate(`!!${q(chat)}.querySelector('[aria-label="Send ASAP"]')`), false, "composer only offers regular queue submission");
+    assert.equal(await evaluate(`!!${q(chat)}.querySelector('[aria-label="Send ASAP"]')`), false, "composer sends asap by default without a separate button");
     assert.equal(mutations("run/reply").length, before + 1);
     await type(composer, "Second queued follow-up");
     await key("Enter");

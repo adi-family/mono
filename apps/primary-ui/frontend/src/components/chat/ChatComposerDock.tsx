@@ -189,7 +189,7 @@ export function ChatComposerDock({
             agent: active?.agent ?? selected?.displayName ?? selected?.name,
             context: () => renderTurnsContext(snapshot?.turns),
             onCommit: (text) => {
-              void onSend(text, "regular");
+              void onSend(text);
             },
           }}
           disabledReason={disabledReason}

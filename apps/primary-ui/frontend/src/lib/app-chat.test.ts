@@ -539,8 +539,11 @@ test("new conversation sends human provenance once and returns the server's run 
   });
 });
 
-test("reply preserves text and can queue normally while generation is running", async () => {
-  mockResponse({ running: true, turns: [{ role: "user", text: "Keep\nspacing", queued: true }] });
+test("reply preserves text and queues asap by default while honoring explicit regular mode", async () => {
+  mockResponse({
+    running: true,
+    turns: [{ role: "user", text: "Keep\nspacing", queued: true, mode: "asap" }],
+  });
   const peek = await replyToConversation(ref, "Keep\nspacing");
   assert.equal(calls[0].url, "/api/app/agents/run/reply");
   assert.deepEqual(body(), {
@@ -548,11 +551,24 @@ test("reply preserves text and can queue normally while generation is running", 
     run_id: ref.runId,
     message: "Keep\nspacing",
     attachments: [],
-    mode: "regular",
+    mode: "asap",
     limit: 20,
     fold: true,
   });
   assert.equal(peek.turns[0].queued, true);
+  assert.equal(peek.turns[0].mode, "asap");
+
+  mockResponse({ running: true, turns: [{ role: "user", text: "After turn", queued: true }] });
+  await replyToConversation(ref, "After turn", { mode: "regular" });
+  assert.deepEqual(body(1), {
+    name: ref.agent,
+    run_id: ref.runId,
+    message: "After turn",
+    attachments: [],
+    mode: "regular",
+    limit: 20,
+    fold: true,
+  });
 });
 
 test("answer pins the pending question id and stop targets only the selected run", async () => {

@@ -48,12 +48,12 @@ use super::db::sql_err;
 
 /// When a queued message should be heard.
 ///
-/// `Regular` is the default and, until this existed, the only story: a message typed while a turn
-/// is running waits for it to end, and starts the next one — exactly what `Agents::advance_queue`
-/// already does between turns. `Asap` asks to overtake that line: heard at the earliest point the
-/// turn *in progress* can hear anything at all, which for `harness:adi` is the top of its next
-/// round (`crate::backends::harness::adi_loop::take_queued`) — a model call and the tool calls it
-/// asked for, not a whole answer.
+/// `Asap` is the default for user replies: heard at the earliest point the turn *in progress* can
+/// hear anything at all, which for `harness:adi` is the top of its next round
+/// (`crate::backends::harness::adi_loop::take_queued`) — a model call and the tool calls it asked
+/// for, not a whole answer. `Regular` waits for the turn in flight to end and starts the next one
+/// (`Agents::advance_queue`), which is what platform deliveries (awaits, goals, question defaults)
+/// and legacy `NULL` queue rows use.
 ///
 /// **Not every backend has a door that early.** `harness:claude-sdk` is a vendor CLI running its
 /// own loop, and `process:*` hands a message to a spawned child once and never speaks to it

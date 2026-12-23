@@ -2392,7 +2392,7 @@ impl Agents {
         message: &str,
         image_ids: &[String],
     ) -> Result<Sent> {
-        self.reply_inner(name, conv_id, message, image_ids, &[], QueueMode::Regular)
+        self.reply_inner(name, conv_id, message, image_ids, &[], QueueMode::Asap)
     }
 
     /// What both reply verbs are: settle a pending question if this answers one, then deliver.

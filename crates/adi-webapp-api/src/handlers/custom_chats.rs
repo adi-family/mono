@@ -1213,7 +1213,7 @@ pub fn dispatch_local_custom_chat_agent_scoped(
             &prompt,
             &[],
             markers,
-            adi_agents::store::QueueMode::Regular,
+            adi_agents::store::QueueMode::Asap,
         ) {
             Ok(_) => {
                 room.agent_links[idx].last_prompted_msg_idx = room.messages.len();

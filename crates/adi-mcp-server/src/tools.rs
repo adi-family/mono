@@ -1633,7 +1633,7 @@ fn handle_agent_send(
             message,
             &[],
             std::slice::from_ref(&from),
-            QueueMode::Regular,
+            QueueMode::Asap,
         )?;
         existing.to_string()
     } else {

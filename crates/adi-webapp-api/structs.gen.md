@@ -3722,7 +3722,7 @@ pub struct ReplyToRun {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_reply_mode")]
     pub mode: QueueMode,
     #[serde(default, flatten)]
     pub view: TranscriptView,
