@@ -277,9 +277,9 @@ impl Service for Updater {
     }
 
     /// Periodic install: `StartInterval` from the updater settings instead of `KeepAlive`.
-    fn enable(&self) {
+    fn enable(&self) -> Result<(), String> {
         let interval = Engine::open().settings().check_interval_secs();
-        launchd::enable_periodic(
+        let scheduled = launchd::enable_periodic(
             &self.label(),
             &self.program(),
             &self.log_path().to_string_lossy(),
@@ -287,6 +287,7 @@ impl Service for Updater {
             interval,
         );
         self.on_enable();
+        scheduled
     }
 
     /// A one-shot job has no long-lived PID; scheduled == running.

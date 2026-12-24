@@ -211,10 +211,14 @@ impl Adi {
     /// Refuses outright when this build is running somewhere a service must not point at — a
     /// mounted disk image, or Gatekeeper's randomised copy. See [`crate::install`]: the paths
     /// written into the services would be gone by the next boot, and installing them anyway
-    /// produces a stack that looks installed and never starts.
-    pub fn enable(self) {
+    /// produces a stack that looks installed and never starts. That refusal is printed, not
+    /// returned.
+    ///
+    /// # Errors
+    /// Why each service that is not loaded now is not, a line for each. The others are up.
+    pub fn enable(self) -> Result<(), String> {
         if !install::allow_install() {
-            return;
+            return Ok(());
         }
         // Before the services, because one of them is the dashboards supervisor and `bun` is what
         // it exists to run. Never fatal and never checked: see [`crate::bun`].
@@ -225,15 +229,16 @@ impl Adi {
         if let Err(error) = crate::mcp_bridge::ensure() {
             eprintln!("adi: could not provision mcp-bridge: {error}");
         }
-        for svc in self.services() {
-            svc.enable();
-        }
+        enable_all(&self.services())
     }
 
     /// Bring every service up **without restarting any that are already running**
     /// (`adi.up()`) — the launch-time bootstrap. On a fresh machine this installs and
     /// starts everything (one admin prompt for the privileged DNS route/front door); on a
     /// machine where the stack is already up it's a no-op that never interrupts the DNS.
+    ///
+    /// A service that does not come up is printed, not returned: `up` is one step of an install,
+    /// and the steps after it, such as pairing a node, do not need every service.
     pub fn ensure_enabled(self) {
         // The app runs this on every launch, which makes it the path someone actually hits
         // after double-clicking the app inside the mounted disk image.
@@ -250,7 +255,9 @@ impl Adi {
             eprintln!("adi: could not provision mcp-bridge: {error}");
         }
         for svc in self.services() {
-            svc.ensure_enabled();
+            if let Err(error) = svc.ensure_enabled() {
+                eprintln!("adi: {error}");
+            }
         }
     }
 
@@ -300,8 +307,8 @@ impl Adi {
     /// the request, never from directly inside this method.
     ///
     /// # Errors
-    /// An unknown shape, the `app` service, an unknown service, or a verb that service's
-    /// [`Service::run`] does not recognise.
+    /// An unknown shape, the `app` service, an unknown service, or what that service's
+    /// [`Service::run`] failed with.
     pub fn run_action(self, args: &[String]) -> Result<(), String> {
         let [id, verb] = args else {
             return Err(format!("expected [service, verb], got {args:?}"));
@@ -356,9 +363,97 @@ impl Adi {
     }
 }
 
+/// Enable every one of `services`, in order. One that fails does not keep the next from its turn.
+fn enable_all(services: &[Box<dyn Service>]) -> Result<(), String> {
+    let failures: Vec<String> = services
+        .iter()
+        .filter_map(|svc| svc.enable().err())
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
     use super::*;
+
+    /// A service whose `enable` only notes that it was asked, and fails if `broken`.
+    struct Fake {
+        id: &'static str,
+        broken: bool,
+        asked: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Service for Fake {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn name(&self) -> &'static str {
+            self.id
+        }
+        fn label(&self) -> String {
+            format!("test.{}", self.id)
+        }
+        fn status_path(&self) -> PathBuf {
+            PathBuf::new()
+        }
+        fn log_path(&self) -> PathBuf {
+            PathBuf::new()
+        }
+        fn program(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn enable(&self) -> Result<(), String> {
+            self.asked.borrow_mut().push(self.id);
+            if self.broken {
+                Err(format!("{} is not loaded", self.label()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn enabling_goes_on_past_a_failure_and_returns_all_of_them() {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let services = [("dns", true), ("app", false), ("dashboards", true)].map(
+            |(id, broken)| -> Box<dyn Service> {
+                Box::new(Fake {
+                    id,
+                    broken,
+                    asked: Rc::clone(&asked),
+                })
+            },
+        );
+
+        assert_eq!(
+            enable_all(&services),
+            Err("test.dns is not loaded\ntest.dashboards is not loaded".to_string())
+        );
+        assert_eq!(*asked.borrow(), ["dns", "app", "dashboards"]);
+        assert_eq!(enable_all(&services[1..2]), Ok(()));
+    }
+
+    /// What `POST /api/system/action` answers with, through [`Adi::run_action`].
+    #[test]
+    fn an_enable_action_fails_when_the_service_is_not_loaded() {
+        let svc = Fake {
+            id: "dashboards",
+            broken: true,
+            asked: Rc::default(),
+        };
+        assert_eq!(
+            svc.run("enable"),
+            Err("test.dashboards is not loaded".to_string())
+        );
+    }
 
     // Every case below returns before touching a real service — `run_action` refuses `app` and
     // an unknown id before calling `Service::run`, so none of these can restart, install or

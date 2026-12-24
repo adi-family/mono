@@ -352,6 +352,8 @@ pub struct ProjectRenamed {
     pub tools: usize,
     pub agents: usize,
     pub triggers: usize,
+    pub tasks: usize,
+    pub mcp_servers: usize,
     pub secrets: usize,
     pub knowledge: usize,
     pub database: bool,

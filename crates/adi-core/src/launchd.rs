@@ -59,7 +59,7 @@ fn uid() -> u32 {
 mod macos {
     use std::path::PathBuf;
 
-    use super::uid;
+    use super::{job, uid};
     use super::{plist_xml, plist_xml_periodic};
     use crate::paths;
     use crate::proc;
@@ -80,47 +80,47 @@ mod macos {
         paths::launch_agents_dir().join(format!("{label}.plist"))
     }
 
-    /// Install and start the `LaunchAgent`: write the plist, boot out any stale instance (so `bootstrap` can't dupe-fail), bootstrap, then enable.
-    pub fn enable(label: &str, program: &[String], log: &str, env: &[(String, String)]) {
-        install(label, &plist_xml(label, program, log, env));
+    /// Install and start the `LaunchAgent`: write the plist, and have launchd run it in place of an
+    /// instance that is already loaded. Takes as long as that instance needs to stop.
+    ///
+    /// # Errors
+    /// The plist could not be written, or the job is not loaded.
+    pub fn enable(
+        label: &str,
+        program: &[String],
+        log: &str,
+        env: &[(String, String)],
+    ) -> Result<(), String> {
+        install(label, &plist_xml(label, program, log, env))
     }
 
     /// Like [`enable`] but for a periodic one-shot job: runs at load and then every
     /// `interval_secs`, with no `KeepAlive` (the job exits between runs).
+    ///
+    /// # Errors
+    /// As for [`enable`].
     pub fn enable_periodic(
         label: &str,
         program: &[String],
         log: &str,
         env: &[(String, String)],
         interval_secs: u32,
-    ) {
+    ) -> Result<(), String> {
         install(
             label,
             &plist_xml_periodic(label, program, log, env, interval_secs),
-        );
+        )
     }
 
-    fn install(label: &str, plist: &str) {
-        let dir = paths::launch_agents_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let path = plist_path(label);
-        let _ = std::fs::write(&path, plist);
-
-        let target = target(label);
-        let _ = proc::run(&["/bin/launchctl", "bootout", &target]);
-        let boot = proc::run(&[
-            "/bin/launchctl",
-            "bootstrap",
+    fn install(label: &str, plist: &str) -> Result<(), String> {
+        job::install(
+            label,
             &gui_domain(),
-            &path.to_string_lossy(),
-        ]);
-        if !boot.ok() {
-            eprintln!(
-                "adi: launchctl bootstrap {label} failed ({}): {}",
-                boot.status, boot.text
-            );
-        }
-        let _ = proc::run(&["/bin/launchctl", "enable", &target]);
+            &plist_path(label),
+            plist,
+            |args| proc::run(&[&["/bin/launchctl"], args].concat()),
+            std::thread::sleep,
+        )
     }
 
     /// Stop and uninstall the `LaunchAgent`.
@@ -139,6 +139,114 @@ mod macos {
     /// (`kickstart -k` — no bootout/bootstrap race). A no-op if the service isn't loaded.
     pub fn kickstart(label: &str) {
         let _ = proc::run(&["/bin/launchctl", "kickstart", "-k", &target(label)]);
+    }
+}
+
+// ── launchd: installing a job (whoever calls it says how to run launchctl and how to pause) ─────
+//
+// Compiled for tests on every host, like the renderers below. All there is to get wrong here is the
+// order of the calls, and no test may try that out on the jobs of the machine it runs on.
+#[cfg(any(target_os = "macos", test))]
+mod job {
+    use std::fs::{self, File};
+    use std::path::Path;
+    use std::time::Duration;
+
+    use crate::proc::Output;
+
+    /// How long a job that was booted out may take to go away.
+    ///
+    /// launchd lets its process stop in its own time and kills it only after the job's
+    /// `ExitTimeOut`, 5 s unless the plist sets one. This has to stay above the longest that a
+    /// plist of ours sets, or a service that is merely slow to stop is given up on and left off.
+    pub const UNLOAD_LIMIT: Duration = Duration::from_secs(35);
+    const UNLOAD_POLL: Duration = Duration::from_millis(100);
+
+    const BOOTSTRAP_TRIES: u32 = 10;
+    const BOOTSTRAP_PAUSE: Duration = Duration::from_millis(200);
+
+    /// Write `xml` to the file `plist` and have launchd run that job instead of whatever it has
+    /// under `label`.
+    ///
+    /// # Errors
+    /// The file could not be written, and nothing was stopped; or the job could not be loaded, and
+    /// the service is off even if it was running before.
+    pub fn install(
+        label: &str,
+        domain: &str,
+        plist: &Path,
+        xml: &str,
+        launchctl: impl Fn(&[&str]) -> Output,
+        pause: impl Fn(Duration),
+    ) -> Result<(), String> {
+        let dir = plist.parent().unwrap_or(plist);
+        let _ = fs::create_dir_all(dir);
+
+        // Held until this returns, so that two `up`s take turns: the job that one has just loaded
+        // would be, to the other, an old one that never goes. The directory and not the plist,
+        // which `disable` deletes. Without the lock the job is still worth loading.
+        let turn = File::open(dir);
+        if let Ok(turn) = &turn {
+            let _ = turn.lock();
+        }
+
+        fs::write(plist, xml).map_err(|e| format!("could not write {}: {e}", plist.display()))?;
+        replace(label, domain, &plist.to_string_lossy(), launchctl, pause)
+    }
+
+    /// Load the job in the file `plist`, once launchd has let go of the one it has under `label`.
+    ///
+    /// `bootout` returns while the old process is still stopping. Until that process has exited
+    /// launchd keeps the job, and refuses to `bootstrap` another one under its label ("5:
+    /// Input/output error", or 37). A service that loses this race stays off, because `KeepAlive`
+    /// does nothing for a job that is not loaded. The old job is gone when `print` no longer finds
+    /// it.
+    fn replace(
+        label: &str,
+        domain: &str,
+        plist: &str,
+        launchctl: impl Fn(&[&str]) -> Output,
+        pause: impl Fn(Duration),
+    ) -> Result<(), String> {
+        let target = format!("{domain}/{label}");
+        let print = || launchctl(&["print", &target]);
+
+        // Not last: launchd refuses to load a label for as long as it is disabled.
+        let _ = launchctl(&["enable", &target]);
+        let _ = launchctl(&["bootout", &target]);
+
+        let mut waited = Duration::ZERO;
+        // Not `!ok()`: a `launchctl` that could not be run (-1) has not said that the job is gone.
+        while print().status <= 0 {
+            if waited >= UNLOAD_LIMIT {
+                return Err(format!(
+                    "{label} was not started: its old instance is still there {}s after \
+                     launchctl bootout",
+                    UNLOAD_LIMIT.as_secs()
+                ));
+            }
+            pause(UNLOAD_POLL);
+            waited += UNLOAD_POLL;
+        }
+
+        let mut tries = 0;
+        loop {
+            let boot = launchctl(&["bootstrap", domain, plist]);
+            // Refused, but the label is taken again: an older ADI, which does not wait for its
+            // turn, or somebody at a terminal has loaded it.
+            if boot.ok() || print().ok() {
+                return Ok(());
+            }
+            tries += 1;
+            if tries == BOOTSTRAP_TRIES {
+                return Err(format!(
+                    "launchctl bootstrap {label} failed ({}): {}",
+                    boot.status,
+                    boot.text.trim()
+                ));
+            }
+            pause(BOOTSTRAP_PAUSE);
+        }
     }
 }
 
@@ -566,7 +674,15 @@ mod linux {
 
     /// Install and start a supervised daemon: write the unit, reload, enable it for boot, and
     /// (re)start it now.
-    pub fn enable(label: &str, program: &[String], log: &str, env: &[(String, String)]) {
+    ///
+    /// # Errors
+    /// What `systemctl` said when it would not enable or start the unit.
+    pub fn enable(
+        label: &str,
+        program: &[String],
+        log: &str,
+        env: &[(String, String)],
+    ) -> Result<(), String> {
         ensure_linger();
         install(
             &unit_path(label),
@@ -580,20 +696,21 @@ mod linux {
             let _ = std::fs::remove_file(timer_path(label));
         }
         daemon_reload();
-        let name = unit::service_name(label);
-        report(label, &["enable", &name]);
-        report(label, &["restart", &name]);
+        enable_and_restart(label, &unit::service_name(label))
     }
 
     /// Like [`enable`] but for a periodic one-shot job: a `.timer` beside the `.service`, since
     /// systemd has no `StartInterval`.
+    ///
+    /// # Errors
+    /// As for [`enable`], about the timer.
     pub fn enable_periodic(
         label: &str,
         program: &[String],
         log: &str,
         env: &[(String, String)],
         interval_secs: u32,
-    ) {
+    ) -> Result<(), String> {
         ensure_linger();
         install(
             &unit_path(label),
@@ -602,13 +719,12 @@ mod linux {
         );
         let _ = std::fs::write(timer_path(label), unit::timer_unit(label, interval_secs));
         daemon_reload();
-        let timer = unit::timer_name(label);
-        report(label, &["enable", &timer]);
-        report(label, &["restart", &timer]);
+        let scheduled = enable_and_restart(label, &unit::timer_name(label));
         // launchd's `RunAtLoad` fires a periodic job the moment its plist loads; a timer only
         // starts counting. Run it once now for parity — `--no-block` because a one-shot job here
         // downloads an update, and `systemctl start` would otherwise wait for it.
         let _ = systemctl(&["start", "--no-block", &unit::service_name(label)]);
+        scheduled
     }
 
     /// Write a unit file, creating both the unit directory and the log's directory —
@@ -689,18 +805,26 @@ mod linux {
         }
     }
 
-    /// [`systemctl`], reporting a failure the way the launchd back-end reports a failed
-    /// `bootstrap`: loudly on stderr, but never fatally — a supervisor that cannot be reached
-    /// must not take the CLI down with it.
-    fn report(label: &str, args: &[&str]) {
-        let out = systemctl(args);
-        if !out.ok() {
-            eprintln!(
-                "adi: systemctl --user {} failed for {label} ({}): {}",
-                args.join(" "),
-                out.status,
-                out.text.trim()
-            );
+    /// Enable the unit `name` for boot and (re)start it now — the second even if systemd refused
+    /// the first, because a service that lasts until the next boot is better than none.
+    fn enable_and_restart(label: &str, name: &str) -> Result<(), String> {
+        let failures: Vec<String> = ["enable", "restart"]
+            .into_iter()
+            .filter_map(|verb| {
+                let out = systemctl(&[verb, name]);
+                (!out.ok()).then(|| {
+                    format!(
+                        "systemctl --user {verb} {name} failed for {label} ({}): {}",
+                        out.status,
+                        out.text.trim()
+                    )
+                })
+            })
+            .collect();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("\n"))
         }
     }
 
@@ -760,26 +884,37 @@ mod windows {
     }
 
     /// Install and start a long-running, auto-restarting task (the `KeepAlive` analog).
-    pub fn enable(label: &str, program: &[String], log: &str, env: &[(String, String)]) {
+    ///
+    /// # Errors
+    /// What `schtasks` said when it would not register the task.
+    pub fn enable(
+        label: &str,
+        program: &[String],
+        log: &str,
+        env: &[(String, String)],
+    ) -> Result<(), String> {
         ensure_log_dir(log);
-        install(label, &task_xml(label, program, log, env, None));
+        install(label, &task_xml(label, program, log, env, None))
     }
 
     /// Install a periodic task: fires at logon, then repeats every `interval_secs`; the process
     /// exits between runs, so there is no restart-on-failure supervision (matches launchd's
     /// `StartInterval` job with no `KeepAlive`).
+    ///
+    /// # Errors
+    /// As for [`enable`].
     pub fn enable_periodic(
         label: &str,
         program: &[String],
         log: &str,
         env: &[(String, String)],
         interval_secs: u32,
-    ) {
+    ) -> Result<(), String> {
         ensure_log_dir(log);
         install(
             label,
             &task_xml(label, program, log, env, Some(interval_secs)),
-        );
+        )
     }
 
     /// The task action is `cmd /C ... > <log>`, and cmd's redirection fails outright when the
@@ -791,7 +926,7 @@ mod windows {
         }
     }
 
-    fn install(label: &str, xml: &str) {
+    fn install(label: &str, xml: &str) -> Result<(), String> {
         let dir = paths::launch_agents_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = task_xml_path(label);
@@ -810,13 +945,16 @@ mod windows {
             &path.to_string_lossy(),
             "/F",
         ]);
-        if !create.ok() {
-            eprintln!(
-                "adi: schtasks /Create {label} failed ({}): {}",
-                create.status, create.text
-            );
-        }
         let _ = proc::run(&["schtasks", "/Run", "/TN", label]);
+        if create.ok() {
+            Ok(())
+        } else {
+            Err(format!(
+                "schtasks /Create {label} failed ({}): {}",
+                create.status,
+                create.text.trim()
+            ))
+        }
     }
 
     /// Stop and unregister the task.
@@ -1234,7 +1372,13 @@ mod windows {
 //    execute the back-end they cover ───────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
-    use super::{plist, unit};
+    use std::cell::{Cell, RefCell};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use super::{job, plist, unit};
+    use crate::proc::Output;
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -1336,6 +1480,269 @@ mod tests {
             plist::xml_escape("a & b < c > d"),
             "a &amp; b &lt; c &gt; d"
         );
+    }
+
+    // MARK: installing a launchd job — scripted, never on the machine this runs on
+
+    /// What [`job::install`] did to a launchd that a test made up.
+    struct Installed {
+        result: Result<(), String>,
+        /// The calls in order, the plist without its directory.
+        calls: Vec<String>,
+        /// How often it tried to `bootstrap`, and whether launchd took any of them.
+        tries: u32,
+        loaded: bool,
+        /// How long it paused in all. No test waits for real.
+        paused: Duration,
+    }
+
+    /// An empty directory of its own for each caller.
+    fn agents_dir() -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "adi-launchd-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        dir
+    }
+
+    /// Runs [`job::install`] against a launchd that answers each subcommand with the exit status
+    /// `launchd` gives it.
+    fn install(launchd: impl FnMut(&str) -> i32) -> Installed {
+        let dir = agents_dir();
+        let plist = dir.join("dashboards.plist");
+        let launchd = RefCell::new(launchd);
+        let calls = RefCell::new(Vec::new());
+        let (tries, loaded) = (Cell::new(0), Cell::new(false));
+        let paused = Cell::new(Duration::ZERO);
+        let result = job::install(
+            "family.adi.app.dashboards",
+            "gui/501",
+            &plist,
+            "<plist/>",
+            |args| {
+                let call = args.join(" ");
+                calls
+                    .borrow_mut()
+                    .push(call.replace(&*plist.to_string_lossy(), "dashboards.plist"));
+                let status = (launchd.borrow_mut())(args[0]);
+                if args[0] == "bootstrap" {
+                    tries.set(tries.get() + 1);
+                    loaded.set(loaded.get() || status == 0);
+                }
+                Output {
+                    status,
+                    text: format!("{} failed: Input/output error\n", args[0]),
+                }
+            },
+            |time| paused.set(paused.get() + time),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Installed {
+            result,
+            calls: calls.into_inner(),
+            tries: tries.get(),
+            loaded: loaded.get(),
+            paused: paused.get(),
+        }
+    }
+
+    /// A service switched back on while its old process is stopping. A `bootstrap` in that time is
+    /// refused, and `KeepAlive` never brings back a job that is not loaded.
+    #[test]
+    fn a_job_is_loaded_again_only_once_the_old_one_is_gone() {
+        let mut looks_left = 3;
+        let run = install(|subcommand| match subcommand {
+            "print" if looks_left > 0 => {
+                looks_left -= 1;
+                0
+            }
+            "print" => 113,
+            "bootstrap" if looks_left > 0 => 5,
+            _ => 0,
+        });
+
+        assert_eq!(run.result, Ok(()));
+        assert!(run.loaded, "nothing is loaded after {:?}", run.calls);
+        assert_eq!(
+            run.calls,
+            [
+                "enable gui/501/family.adi.app.dashboards",
+                "bootout gui/501/family.adi.app.dashboards",
+                "print gui/501/family.adi.app.dashboards",
+                "print gui/501/family.adi.app.dashboards",
+                "print gui/501/family.adi.app.dashboards",
+                "print gui/501/family.adi.app.dashboards",
+                "bootstrap gui/501 dashboards.plist",
+            ]
+        );
+    }
+
+    /// Tried all the same, the `bootstrap` would be refused with the old job still answering
+    /// `print`, which is what a job that somebody else loaded looks like.
+    #[test]
+    fn an_old_job_that_never_goes_is_an_error_that_names_the_service() {
+        let run = install(|subcommand| match subcommand {
+            "bootstrap" => 5,
+            _ => 0,
+        });
+
+        let error = run.result.expect_err("nothing new was loaded");
+        assert!(error.contains("family.adi.app.dashboards"), "{error}");
+        assert_eq!(run.tries, 0);
+        assert_eq!(run.paused, job::UNLOAD_LIMIT);
+    }
+
+    #[test]
+    fn a_launchctl_that_did_not_run_does_not_say_that_the_old_job_is_gone() {
+        let mut looks = [0, -1, 0].into_iter();
+        let run = install(|subcommand| match subcommand {
+            "print" => looks.next().unwrap_or(113),
+            "bootstrap" if looks.len() > 0 => 5,
+            _ => 0,
+        });
+
+        assert_eq!(run.result, Ok(()));
+        assert!(
+            run.loaded,
+            "took the old job for a new one: {:?}",
+            run.calls
+        );
+    }
+
+    #[test]
+    fn a_job_that_was_not_loaded_is_loaded_without_a_pause() {
+        let run = install(|subcommand| match subcommand {
+            "bootout" => 3,
+            "print" => 113,
+            _ => 0,
+        });
+
+        assert_eq!(run.result, Ok(()));
+        assert!(run.loaded, "{:?}", run.calls);
+        assert_eq!(run.paused, Duration::ZERO);
+    }
+
+    /// `launchctl disable` outlasts the job it was used on: launchd refuses to load the label until
+    /// it is enabled again.
+    #[test]
+    fn a_label_that_was_disabled_is_loaded_at_the_first_try() {
+        let mut enabled = false;
+        let run = install(|subcommand| match subcommand {
+            "enable" => {
+                enabled = true;
+                0
+            }
+            "print" => 113,
+            "bootstrap" if !enabled => 5,
+            _ => 0,
+        });
+
+        assert_eq!(run.result, Ok(()));
+        assert!(run.loaded, "{:?}", run.calls);
+        assert_eq!(run.tries, 1);
+    }
+
+    #[test]
+    fn a_bootstrap_that_is_refused_for_a_moment_is_tried_again() {
+        let mut refusals = 2;
+        let run = install(|subcommand| match subcommand {
+            "print" => 113,
+            "bootstrap" if refusals > 0 => {
+                refusals -= 1;
+                5
+            }
+            _ => 0,
+        });
+
+        assert_eq!(run.result, Ok(()));
+        assert!(run.loaded, "{:?}", run.calls);
+    }
+
+    #[test]
+    fn a_bootstrap_that_is_always_refused_is_an_error_with_the_reason() {
+        let run = install(|subcommand| match subcommand {
+            "print" => 113,
+            "bootstrap" => 5,
+            _ => 0,
+        });
+
+        assert_eq!(
+            run.result.expect_err("nothing was loaded"),
+            "launchctl bootstrap family.adi.app.dashboards failed (5): \
+             bootstrap failed: Input/output error"
+        );
+        assert_eq!(run.tries, 10);
+    }
+
+    #[test]
+    fn a_job_that_somebody_else_loaded_meanwhile_counts_as_loaded() {
+        let mut taken = false;
+        let run = install(|subcommand| match subcommand {
+            "print" if !taken => 113,
+            "bootstrap" => {
+                taken = true;
+                5
+            }
+            _ => 0,
+        });
+
+        assert_eq!(run.result, Ok(()));
+        assert_eq!(run.tries, 1);
+    }
+
+    /// Two `up`s at once. Side by side, the second would sit out the limit in front of the job that
+    /// the first has just loaded, and then call it a failure.
+    #[cfg(unix)] // Windows does not open a directory as a file, and has no launchd.
+    #[test]
+    fn only_one_install_at_a_time_talks_to_launchd() {
+        let dir = agents_dir();
+        let calls = RefCell::new(Vec::new());
+        let result = job::install(
+            "family.adi.app.dashboards",
+            "gui/501",
+            &dir.join("dashboards.plist"),
+            "<plist/>",
+            |args| {
+                let another = std::fs::File::open(&dir).expect("open the directory");
+                let kept_out = matches!(another.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+                calls.borrow_mut().push((args[0].to_string(), kept_out));
+                Output {
+                    status: if args[0] == "print" { 113 } else { 0 },
+                    text: String::new(),
+                }
+            },
+            |_| {},
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls.into_inner(),
+            ["enable", "bootout", "print", "bootstrap"].map(|call| (call.to_string(), true))
+        );
+    }
+
+    #[test]
+    fn a_service_whose_plist_cannot_be_written_is_not_stopped() {
+        let dir = agents_dir();
+        let in_the_way = dir.join("LaunchAgents");
+        std::fs::write(&in_the_way, "").expect("put a file where the directory belongs");
+
+        let result = job::install(
+            "family.adi.app.dashboards",
+            "gui/501",
+            &in_the_way.join("dashboards.plist"),
+            "<plist/>",
+            |args| panic!("launchctl {args:?}"),
+            |_| {},
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let error = result.expect_err("there is no file to load");
+        assert!(error.contains("dashboards.plist"), "{error}");
     }
 
     // MARK: systemd units (Linux)

@@ -93,13 +93,10 @@ pub trait Service {
     /// falling through to this default for `enable`/`disable`.
     ///
     /// # Errors
-    /// A verb this service does not recognise.
+    /// A verb this service does not recognise, or what [`Self::enable`] failed with.
     fn run(&self, verb: &str) -> Result<(), String> {
         match verb {
-            "enable" => {
-                self.enable();
-                Ok(())
-            }
+            "enable" => self.enable(),
             "disable" => {
                 self.disable();
                 Ok(())
@@ -110,15 +107,21 @@ pub trait Service {
 
     // MARK: lifecycle — uniform across services; only the data above differs.
 
-    fn enable(&self) {
+    /// Install the service and (re)start it.
+    ///
+    /// # Errors
+    /// Why the OS supervisor does not have it loaded now, even if it had before.
+    /// [`on_enable`](Self::on_enable) runs in that case too.
+    fn enable(&self) -> Result<(), String> {
         let program = self.program();
-        launchd::enable(
+        let loaded = launchd::enable(
             &self.label(),
             &program,
             &self.log_path().to_string_lossy(),
             &self.env(),
         );
         self.on_enable();
+        loaded
     }
 
     /// Enable the service **only if it isn't already loaded**, so a launch-time bootstrap
@@ -126,11 +129,15 @@ pub trait Service {
     /// interrupted). When already loaded, just re-run the idempotent [`on_enable`](Self::on_enable)
     /// so any one-time side effects (e.g. the DNS route/front-door install) are in place —
     /// those are themselves guarded, so this stays a no-op on a fully-provisioned machine.
-    fn ensure_enabled(&self) {
+    ///
+    /// # Errors
+    /// As for [`enable`](Self::enable).
+    fn ensure_enabled(&self) -> Result<(), String> {
         if launchd::is_loaded(&self.label()) {
             self.on_enable();
+            Ok(())
         } else {
-            self.enable();
+            self.enable()
         }
     }
 

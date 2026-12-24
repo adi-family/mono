@@ -521,10 +521,7 @@ fn dispatch_command(adi: Adi, command: Command) -> i32 {
             adi.ensure_enabled();
             0
         }
-        Command::Enable => {
-            adi.enable();
-            0
-        }
+        Command::Enable => finish_cli(adi.enable()),
         Command::Disable => {
             adi.disable();
             0
@@ -540,7 +537,7 @@ fn dispatch_command(adi: Adi, command: Command) -> i32 {
         Command::Bun { json } => i32::from(!print_bun(&adi_core::bun::ensure(), json)),
         Command::Dns { command } => {
             match command {
-                DnsCommand::Enable => adi.dns().enable(),
+                DnsCommand::Enable => return finish_cli(adi.dns().enable()),
                 DnsCommand::Disable => adi.dns().disable(),
                 DnsCommand::Status { json } => print_service(&adi.dns().report(), json),
                 DnsCommand::InstallRoute => adi.dns().install_route(),

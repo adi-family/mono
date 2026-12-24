@@ -141,7 +141,12 @@ pub(crate) fn run_update(adi: Adi, command: UpdateCommand) {
                 }
             }
         }
-        UpdateCommand::Enable => Updater::new().enable(),
+        UpdateCommand::Enable => {
+            if let Err(e) = Updater::new().enable() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         UpdateCommand::Disable => Updater::new().disable(),
     }
 }

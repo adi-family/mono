@@ -1051,7 +1051,7 @@ fn install_frontdoor_task() {
     // Self-watch so an auto-update that swaps the binary makes the task restart into it.
     let env = frontdoor_env(true);
     let log = frontdoor_user_log();
-    launchd::enable(
+    if let Err(error) = launchd::enable(
         &frontdoor_label(),
         &[
             hive_binary_path(),
@@ -1059,7 +1059,9 @@ fn install_frontdoor_task() {
         ],
         &log.to_string_lossy(),
         &env,
-    );
+    ) {
+        eprintln!("adi: {error}");
+    }
 }
 
 // MARK: Linux — the privileged steps, rendered as data (pure)
@@ -1281,7 +1283,7 @@ fn install_frontdoor_unit() {
     // capability, rather than a race that does not.
     let env = frontdoor_env(false);
     let log = frontdoor_user_log();
-    launchd::enable(
+    if let Err(error) = launchd::enable(
         &frontdoor_label(),
         &[
             hive_binary_path(),
@@ -1289,7 +1291,9 @@ fn install_frontdoor_unit() {
         ],
         &log.to_string_lossy(),
         &env,
-    );
+    ) {
+        eprintln!("adi: {error}");
+    }
 }
 
 /// Whether an `adi-hive` started right now could take `127.0.0.53:80`.
@@ -2198,10 +2202,7 @@ impl Service for Dns {
                 self.install_front_door();
                 Ok(())
             }
-            "enable" => {
-                self.enable();
-                Ok(())
-            }
+            "enable" => self.enable(),
             "disable" => {
                 self.disable();
                 Ok(())
