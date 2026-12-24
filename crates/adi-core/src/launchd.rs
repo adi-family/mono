@@ -146,6 +146,14 @@ mod macos {
 #[cfg(any(unix, test))]
 mod plist {
     /// Identical XML for a per-user `LaunchAgent` and a root `LaunchDaemon`; only the install location differs.
+    ///
+    /// `ProcessType` is `Interactive` because launchd applies the class to the job *and to every
+    /// process it spawns*, and these are the jobs somebody is waiting on: the panel answers a
+    /// browser and launches the agent runs, the hives proxy each request and run the dev servers.
+    /// `Background` clamps that whole tree to priority 4 with throttled I/O, behind every build
+    /// and app the machine is also running. Leaving the key out is not enough — launchd.plist(5)
+    /// still puts "light resource limits" on an unspecified job — and `Adaptive` follows XPC
+    /// activity, which services that speak HTTP and DNS never have.
     #[must_use]
     pub fn plist_xml(
         label: &str,
@@ -159,10 +167,14 @@ mod plist {
             log,
             env,
             "    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>",
+            "Interactive",
         )
     }
 
     /// Plist for a periodic one-shot job: fires at load and every `interval_secs`; no `KeepAlive`.
+    ///
+    /// `Background`, unlike [`plist_xml`]: nobody is waiting on a scheduled run, so it should
+    /// yield to whatever the user is doing.
     #[must_use]
     pub fn plist_xml_periodic(
         label: &str,
@@ -174,7 +186,7 @@ mod plist {
         let lifecycle = format!(
             "    <key>RunAtLoad</key>\n    <true/>\n    <key>StartInterval</key>\n    <integer>{interval_secs}</integer>"
         );
-        render_plist(label, program, log, env, &lifecycle)
+        render_plist(label, program, log, env, &lifecycle, "Background")
     }
 
     fn render_plist(
@@ -183,6 +195,7 @@ mod plist {
         log: &str,
         env: &[(String, String)],
         lifecycle: &str,
+        process_type: &str,
     ) -> String {
         let args_xml = program
             .iter()
@@ -218,7 +231,7 @@ mod plist {
     </array>
 {env_xml}{lifecycle}
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>{process_type}</string>
     <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>
@@ -1229,6 +1242,51 @@ mod tests {
         assert!(xml.contains("<integer>21600</integer>"));
         assert!(xml.contains("<key>RunAtLoad</key>"));
         assert!(!xml.contains("KeepAlive"));
+    }
+
+    /// The value launchd reads for `ProcessType`: the `<string>` straight after the key, with the
+    /// key present once. A bare `contains("Interactive")` would also pass on a label or a path.
+    fn process_type(xml: &str) -> &str {
+        let Some((_, rest)) = xml.split_once("<key>ProcessType</key>") else {
+            panic!("no ProcessType key: {xml}");
+        };
+        assert!(
+            !rest.contains("<key>ProcessType</key>"),
+            "ProcessType set twice: {xml}"
+        );
+        let Some((value, _)) = rest
+            .trim_start()
+            .strip_prefix("<string>")
+            .and_then(|value| value.split_once("</string>"))
+        else {
+            panic!("ProcessType is not followed by a string: {xml}");
+        };
+        value
+    }
+
+    /// Nothing else notices this value: a job in the wrong class still loads and runs, only
+    /// slower, and so does every dev server and agent run it spawns.
+    #[test]
+    fn a_keepalive_service_runs_unthrottled() {
+        let xml = plist::plist_xml(
+            "family.adi.app.control-panel",
+            &argv(&["/opt/adi-app", "8000"]),
+            "/tmp/log",
+            &[],
+        );
+        assert_eq!(process_type(&xml), "Interactive");
+    }
+
+    #[test]
+    fn a_periodic_job_stays_background_work() {
+        let xml = plist::plist_xml_periodic(
+            "family.adi.app.updater",
+            &argv(&["/opt/adi-mono", "update"]),
+            "/tmp/log",
+            &[],
+            21600,
+        );
+        assert_eq!(process_type(&xml), "Background");
     }
 
     #[test]

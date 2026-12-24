@@ -4,13 +4,13 @@
 
 > The adi platform's reliable event log: publishers `emit(name, payload)` a named event (e.g. `adi.tasks.created`) as one row in an append-only SQLite log under ~/.adi/mono/events/log.db, under a monotonic seq. A consumer picks a stable subscriber name and `catch_up`/`ack`s its own cursor, so it replays exactly what it missed after downtime, at-least-once. The `outbox` module is the other half: a producer with its own database writes an event in the same transaction as the state change it describes, then relays it into the log. Event names are dotted topics matched with segment-aware glob patterns (`*` = one segment, `**` = the tail).
 
-15 structs · 2 enums · 1 type alias across 5 files.
+17 structs · 2 enums · 1 type alias across 5 files.
 
 ## Index
 
 - [`src/access_log.rs`](#srcaccess_logrs) — `AccessEntry`, `HttpRecord`, `AccessLog`
 - [`src/catalog.rs`](#srccatalogrs) — `EventType`
-- [`src/diagnostics.rs`](#srcdiagnosticsrs) — `Level`, `Diagnostic`, `Record`, `Query`, `DiagnosticLayer`, `Fields`
+- [`src/diagnostics.rs`](#srcdiagnosticsrs) — `Level`, `Diagnostic`, `Record`, `Query`, `Window`, `RepeatLimiter`, `DiagnosticLayer`, `Fields`
 - [`src/lib.rs`](#srclibrs) — `Result`, `Error`, `EventRecord`, `LoggedEvent`, `Lag`, `Events`
 - [`src/supervise.rs`](#srcsupervisers) — `Incident`, `Caught`
 
@@ -157,6 +157,30 @@ pub struct Query {
 }
 ```
 
+### struct `Window`
+
+One message's record of being stored and dropped, from the first occurrence it covers.
+
+```rust
+#[derive(Debug)]
+struct Window {
+    started: Instant,
+    stored: u32,
+    suppressed: u64,
+}
+```
+
+### struct `RepeatLimiter`
+
+Decides which occurrences of a message are stored. Keyed by `repeat_key` rather than by the message, so a flood of long messages costs it eight bytes each.
+
+```rust
+#[derive(Debug, Default)]
+struct RepeatLimiter {
+    windows: HashMap<u64, Window>,
+}
+```
+
 ### struct `DiagnosticLayer`
 
 Add to a tracing registry to persist warnings and errors from a service and its libraries. Formatting still goes to the normal process log. Store failures go to stderr, never back through tracing (which would recurse) and never through `eprintln!` (see `complain`). No tracing output is ever written to MCP stdout.
@@ -166,6 +190,7 @@ Add to a tracing registry to persist warnings and errors from a service and its 
 pub struct DiagnosticLayer {
     store: Events,
     source: String,
+    repeats: Mutex<RepeatLimiter>,
 }
 ```
 
