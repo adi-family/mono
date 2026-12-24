@@ -1358,15 +1358,19 @@ function AppContextWorkspace({
     matchedApp?.key ?? "",
   );
 
+  /** Whether one of the chats that the page shows goes on, as of the last render. */
+  const linkedChatRunning = useRef(false);
   const conversationsQuery = useQuery({
     queryKey: appConversationsKey(source),
-    queryFn: ({ signal }) => getConversationIndex(signal, source, { limit: 200 }),
+    // The page looks for the app in all chats, as one that mentions it may be of any age.
+    queryFn: ({ signal }) => getConversationIndex(signal, source, { limit: 5_000 }),
     enabled: Boolean(matchedApp),
     staleTime: 10_000,
-    refetchInterval: 10_000,
+    refetchInterval: () => (linkedChatRunning.current ? 10_000 : 30_000),
     retry: false,
     initialData: () => savedConversationIndex(source, {})?.data,
-    initialDataUpdatedAt: () => savedConversationIndex(source, {})?.savedAt,
+    // The saved list has only the newest chats, so however recent it is, it is not the answer.
+    initialDataUpdatedAt: 0,
   });
 
   const knowledgeQuery = useQuery({
@@ -1425,6 +1429,7 @@ function AppContextWorkspace({
     }
     return [...map.values()].sort((a, b) => b.last_activity - a.last_activity);
   }, [ctx, optimisticConvs]);
+  linkedChatRunning.current = runningSummaries.length > 0;
 
   const recentSummaries = useMemo(() => {
     if (!ctx) return [];

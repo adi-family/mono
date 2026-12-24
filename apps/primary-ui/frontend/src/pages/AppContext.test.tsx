@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
 import { environmentManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act } from "react";
+import { act, type FC, type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { saveFleetMachines, saveLocalApps, type HomeApp } from "../lib/home-apps";
-import { useAllCatalogApps } from "./AppContext";
+import { AppContext, useAllCatalogApps } from "./AppContext";
 
 /** Where Home, the command palette and the app pickers look for this machine's apps. */
 const homeAppsKey = ["home-apps", "local"];
@@ -17,12 +18,14 @@ const catalog = (...ids: string[]) => ({ dashboards: ids.map((id) => ({ id })) }
 /**
  * Mounts the hook the /apps pages get their apps from, on a fake server and a clock that only
  * `advance` moves. `prepare` leaves behind what earlier pages did. `window` and the container hold
- * the few fields that the saved catalogs and React read to run a component that draws nothing.
+ * the few fields that the saved catalogs and React read to run a component that draws nothing, as
+ * `alongside` must be.
  */
 async function openApps(
   context: TestContext,
   source: string | undefined,
   prepare: (cache: QueryClient, storage: Storage) => unknown,
+  alongside?: ReactElement,
 ) {
   interface Interval {
     run: () => void;
@@ -44,6 +47,9 @@ async function openApps(
     installed: ["editor", "pulse"],
     /** How often it was asked for them. */
     listings: 0,
+    /** Whether the chat about the app `editor` goes on, and the seconds at which chats were read. */
+    chatting: false,
+    chatReads: [] as number[],
     /** What the page had to show, render by render. */
     frames: [] as { apps: string[]; isLoading: boolean }[],
     homeOpensWith: () => cache.getQueryData<HomeApp[]>(homeAppsKey)?.map((app) => app.id),
@@ -77,8 +83,14 @@ async function openApps(
 
   const globals: Record<string, unknown> = {
     IS_REACT_ACT_ENVIRONMENT: true,
+    document: {},
     window: { localStorage: storage, HTMLIFrameElement: class {} },
     fetch: async (url: string) => {
+      if (url.includes("/agents/runs/all")) {
+        page.chatReads.push(now / 1000);
+        const runs = [{ run_id: "r-1", message: "[[adi:app:editor]]", running: page.chatting }];
+        return Response.json({ agents: [{ name: "writer", runs }] });
+      }
       if (url.endsWith("/fleet/dashboards")) return Response.json({ nodes: [] });
       if (url.includes("/node/studio/")) return Response.json(catalog("crm"));
       page.listings += 1;
@@ -127,6 +139,7 @@ async function openApps(
     root.render(
       <QueryClientProvider client={cache}>
         <Page />
+        {alongside}
       </QueryClientProvider>,
     ),
   );
@@ -167,4 +180,30 @@ test("an /apps page is loading until its own list answers, even if Home's has fa
   );
   assert.deepEqual(page.frames[0], { apps: [], isLoading: true });
   assert.deepEqual(page.frames.at(-1), { apps: ["editor", "pulse"], isLoading: false });
+});
+
+/** Does all that the page of an app does, except draw it. */
+const AppPage = () => <Undrawn page={AppContext()} />;
+function Undrawn({ page }: { page: ReactElement }) {
+  (page.type as FC)(page.props as object);
+  return null;
+}
+
+test("the page of an app reads the chats often only while one about it goes on", async (context) => {
+  const page = await openApps(
+    context,
+    undefined,
+    () => {},
+    <MemoryRouter initialEntries={["/apps/editor"]}>
+      <Routes>
+        <Route path="/apps/:appId" element={<AppPage />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  await page.advance(60_000);
+  page.chatting = true;
+  await page.advance(50_000);
+  page.chatting = false;
+  await page.advance(50_000);
+  assert.deepEqual(page.chatReads, [0, 30, 60, 90, 100, 110, 120, 150]);
 });

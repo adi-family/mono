@@ -66,6 +66,13 @@ export const agentLoadMoreSize = 10;
 const chatRoot = ["app-chat"] as const;
 const threadKey = (ref: ConversationRef) =>
   [...chatRoot, "conversation", sourceKey(ref.source), ref.agent, ref.runId] as const;
+/** One view of a machine's list, however far it is loaded. */
+const indexViewKey = (
+  source: string | undefined,
+  filter: ChatFilter,
+  includeHidden: boolean,
+  group: ChatGroup,
+) => [...chatRoot, "conversations", sourceKey(source), filter, includeHidden, group] as const;
 
 export const chatQueryKeys = {
   all: chatRoot,
@@ -101,6 +108,7 @@ export const chatQueryKeys = {
     ] as const,
   activeThreads: (source: string | undefined, filter: ChatFilter, includeHidden: boolean) =>
     [...chatRoot, "active-threads", sourceKey(source), filter, includeHidden] as const,
+  indexView: indexViewKey,
   index: (
     source: string | undefined,
     filter: ChatFilter,
@@ -108,17 +116,7 @@ export const chatQueryKeys = {
     group: ChatGroup,
     limit: number,
     projectMore: Record<string, number>,
-  ) =>
-    [
-      ...chatRoot,
-      "conversations",
-      sourceKey(source),
-      filter,
-      includeHidden,
-      group,
-      limit,
-      projectMore,
-    ] as const,
+  ) => [...indexViewKey(source, filter, includeHidden, group), limit, projectMore] as const,
   allThreads: [...chatRoot, "conversation"] as const,
   thread: threadKey,
   snapshot: (ref: ConversationRef, limit: number) => [...threadKey(ref), limit] as const,
@@ -129,7 +127,7 @@ export const chatQueryKeys = {
  * lists that show them. All conversations, not just the open one, because a send may have started
  * one that the render it was made from does not know. The rest of the chat keeps its own schedule:
  * read here, it would give the reply three more requests per machine to compete with. That goes for
- * the agent catalog too, because the lists bring the running state of the agents in them.
+ * the agent catalog too: only the list by agent shows which agents are running, and brings it.
  *
  * No action changes the user config. It is here because it has no poll, and a folder edit or a
  * reorder is saved from this tab's copy: the older that copy, the more of what another tab has

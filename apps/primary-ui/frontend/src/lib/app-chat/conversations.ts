@@ -218,11 +218,16 @@ function isFirstPage(options: ConversationIndexOptions): boolean {
   );
 }
 
-export async function getConversationIndex(
-  signal?: AbortSignal,
-  source?: string,
-  options: ConversationIndexOptions = {},
-): Promise<ConversationIndex> {
+/**
+ * Whether the main app reads this list over GraphQL. That gives each agent `limit` chats of its
+ * own, so a list that names no agents would be the whole history of the machine. The REST route
+ * gives that many for all agents together.
+ */
+export const isReadPerAgent = (options: ConversationIndexOptions): boolean =>
+  options.agents !== undefined || options.group === "agent";
+
+/** The address of the list on the REST route, which knows nothing of `options.agents`. */
+export function conversationIndexPath(options: ConversationIndexOptions): string {
   // Without the parameter the machine answers with hidden and listed conversations alike.
   const params = new URLSearchParams(
     includesHidden(options) ? {} : { hidden: String(options.hidden ?? false) },
@@ -241,9 +246,18 @@ export async function getConversationIndex(
       .join(",");
     if (more) params.set("group_more", more);
   }
+  return `/agents/runs/all?${params}`;
+}
+
+export async function getConversationIndex(
+  signal?: AbortSignal,
+  source?: string,
+  options: ConversationIndexOptions = {},
+): Promise<ConversationIndex> {
+  const path = conversationIndexPath(options);
   let data: JsonObject;
   let agentsInfo: Agent[] | undefined;
-  if (IS_PRIMARY_APP) {
+  if (IS_PRIMARY_APP && isReadPerAgent(options)) {
     const extraPerGroup = Object.values(options.groupMore ?? {}).reduce(
       (max, n) => (Number.isSafeInteger(n) && n > max ? n : max),
       0,
@@ -270,18 +284,17 @@ export async function getConversationIndex(
       agentsInfo = agentsOf({ agents: gql.agentsInfo }, source);
     } catch (cause) {
       if (isRemoteGraphqlUnavailable(source, cause)) {
-        data = await request(`/agents/runs/all?${params}`, signal, undefined, source);
+        data = await request(path, signal, undefined, source);
       } else {
         throw cause;
       }
     }
   } else {
-    data = await request(`/agents/runs/all?${params}`, signal, undefined, source);
+    data = await request(path, signal, undefined, source);
   }
   const index: ConversationIndex = {
-    ...conversationIndexOf(data, source),
+    ...conversationIndexFromWire(data, source, includesHidden(options)),
     ...(agentsInfo && agentsInfo.length > 0 ? { agentsInfo } : {}),
-    ...(includesHidden(options) ? { includesHidden: true } : {}),
   };
   if (isFirstPage(options))
     writeSavedIn(savedIndexes, savedIndexId(source, options), keptIndex(data));
@@ -570,6 +583,18 @@ export async function getActiveThreads(
     signal,
   );
   return activeThreadsFromGraphql({ activeThreads }, source);
+}
+
+/** An answer of the REST route, whichever way it came. */
+export function conversationIndexFromWire(
+  data: unknown,
+  source?: string,
+  includeHidden = false,
+): ConversationIndex {
+  return {
+    ...conversationIndexOf(object(data), source),
+    ...(includeHidden ? { includesHidden: true } : {}),
+  };
 }
 
 export function conversationIndexFromGraphql(

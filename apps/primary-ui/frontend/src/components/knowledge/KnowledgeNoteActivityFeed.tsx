@@ -61,7 +61,8 @@ export function KnowledgeNoteActivityFeed({
 
   const conversationsQuery = useQuery({
     queryKey: knowledgeConversationsKey(source),
-    queryFn: ({ signal }) => getConversationIndex(signal, source, { limit: 200 }),
+    // The feed looks for the note in all chats, as one that mentions it may be of any age.
+    queryFn: ({ signal }) => getConversationIndex(signal, source, { limit: 5_000 }),
     staleTime: 10_000,
     refetchInterval: (query) => {
       if (hasOptimisticRunning) return 3_000;
@@ -76,7 +77,8 @@ export function KnowledgeNoteActivityFeed({
     },
     retry: false,
     initialData: () => savedConversationIndex(source, {})?.data,
-    initialDataUpdatedAt: () => savedConversationIndex(source, {})?.savedAt,
+    // The saved list has only the newest chats, so however recent it is, it is not the answer.
+    initialDataUpdatedAt: 0,
   });
 
   // Drop optimistic entries once the server index has caught up with them.

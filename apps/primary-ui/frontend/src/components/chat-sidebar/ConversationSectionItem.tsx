@@ -201,7 +201,7 @@ export const ConversationSectionItem = memo(function ConversationSectionItem({
               className="text-muted-foreground focus-visible:ring-ring hover:text-foreground mt-1 rounded px-2 py-1.5 text-left text-[11px] outline-none focus-visible:ring-2"
               data-slot="app-conversation-group-more"
               onClick={() => {
-                if (localLimit !== undefined && hiddenCount > 0)
+                if (localLimit !== undefined)
                   setVisibleCountMap((current) => ({
                     ...current,
                     [sectionKey]: localLimit + 5,

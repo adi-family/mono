@@ -10,14 +10,18 @@ import {
 import { useQueries, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 
 import { ActiveThreadsDocument, ConversationsDocument } from "../graphql/generated/graphql";
+import { appApiBase } from "./app-api";
 import {
   activeThreadsFromGraphql,
   activeThreadsStore,
   activeThreadsViewId,
   conversationIndexFromGraphql,
+  conversationIndexFromWire,
+  conversationIndexPath,
   getActiveThreads,
   getConversationIndex,
   hideConversation,
+  isReadPerAgent,
   renameConversation,
   savedConversationIndex,
   starConversation,
@@ -28,7 +32,7 @@ import {
   type ConversationRef,
 } from "./app-chat";
 import { ACTIVE_THREAD_RECENT_MS, matchesConversationFilter } from "./app-chat-sidebar";
-import { useLiveGraphqlMany } from "./live-ws";
+import { useLiveEndpoints, useLiveGraphqlMany } from "./live-ws";
 import { persistedEndpointOptions, useStableList } from "./local-model-store";
 import { errorText } from "./app-chat-errors";
 import {
@@ -144,6 +148,7 @@ function useListState() {
         : group === "agent"
           ? agentPageSize + extraPerGroup
           : limit;
+    const indexView = chatQueryKeys.indexView(source, serverFilter, includeHidden, group);
     const indexKey = chatQueryKeys.index(
       source,
       serverFilter,
@@ -182,9 +187,11 @@ function useListState() {
     const activeThreadsView = activeThreadsViewId(source, activeSavedOptions);
     return {
       source,
+      indexView,
       indexKey,
       indexVars,
       indexOptions,
+      perAgent: isReadPerAgent(indexOptions),
       activeSavedOptions,
       activeThreadsKey,
       activeThreadsVars,
@@ -192,15 +199,26 @@ function useListState() {
     };
   });
 
-  const liveIndexes = useLiveGraphqlMany(
+  const liveAgentIndexes = useLiveGraphqlMany(
     ConversationsDocument,
     sourceSpecs.map((spec) => ({
-      enabled,
+      enabled: enabled && spec.perAgent,
       source: spec.source,
       variables: spec.indexVars,
       queryKey: spec.indexKey,
       transform: (data) => conversationIndexFromGraphql(data, spec.source, includeHidden, group),
     })),
+  );
+  const liveWholeIndexes = useLiveEndpoints(
+    sourceSpecs.map((spec) => ({
+      enabled: enabled && !spec.perAgent,
+      path: `${appApiBase(spec.source)}${conversationIndexPath(spec.indexOptions)}`,
+      queryKey: spec.indexKey,
+      transform: (data) => conversationIndexFromWire(data, spec.source, includeHidden),
+    })),
+  );
+  const liveIndexes = sourceSpecs.map(
+    (_, position) => liveAgentIndexes[position] || liveWholeIndexes[position],
   );
 
   const liveActiveThreads = useLiveGraphqlMany(
@@ -248,6 +266,13 @@ function useListState() {
       // The list opens with the rows this browser last saw for this machine and view.
       initialData: () => savedConversationIndex(spec.source, spec.indexOptions)?.data,
       initialDataUpdatedAt: () => savedConversationIndex(spec.source, spec.indexOptions)?.savedAt,
+      // "Load more" reads a longer page under a key of its own. Until it answers, the rows of the
+      // page before it stay, or their section would be taken down and come back folded up.
+      placeholderData: () =>
+        client
+          .getQueriesData<ConversationIndex>({ queryKey: spec.indexView })
+          .reverse()
+          .find(([, index]) => index)?.[1],
     })),
     combine: indexOutcomes,
   });
@@ -276,11 +301,13 @@ function useListState() {
   const sourceStates = sourceList.map((source, position) => {
     const result = indexResults[position];
     const error = result.error ?? agentResults[position]?.error;
+    const agents = agentsBySource[position] ?? [];
+    const noneStarred = filter === "starred" && !agents.some((agent) => agent.starred);
     return {
       ...buildSourceRows({
         source,
         index: result.data,
-        agents: agentsBySource[position] ?? [],
+        agents,
         overlays,
         filter,
         includeHidden,
@@ -289,6 +316,9 @@ function useListState() {
         snapshot,
         remembered,
       }),
+      // The stars are the user's own, so the machine counts the chats of all its agents. If none of
+      // them is starred, "Load more" would only bring chats that this filter leaves out.
+      ...(noneStarred && group !== "agent" ? { total: 0, groups: [] } : {}),
       isLoading: result.isPending,
       /** Still the rows saved on an earlier visit; this machine has not answered on this one. */
       saved: result.data?.saved === true,

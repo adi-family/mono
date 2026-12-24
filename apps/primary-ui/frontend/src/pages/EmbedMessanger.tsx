@@ -152,9 +152,20 @@ export function EmbedMessanger() {
     refetchInterval: 15_000,
   });
 
+  /** The agents whose chats were opened here. Once left, only the list tells how a run goes on. */
+  const openedAgentsRef = useRef(new Set<string>());
+  if (active) openedAgentsRef.current.add(active.agent);
+
   const indexQuery = useQuery({
-    queryKey: ["embed-conversations"],
-    queryFn: ({ signal }) => getConversationIndex(signal, undefined, { filter: "all", limit: 80 }),
+    queryKey: ["embed-conversations", agentFilter],
+    queryFn: ({ signal }) =>
+      getConversationIndex(signal, undefined, {
+        ...(agentFilter.length > 0
+          ? { agents: [...new Set([...agentFilter, ...openedAgentsRef.current])] }
+          : {}),
+        filter: "all",
+        limit: 80,
+      }),
     refetchInterval: 3_000,
   });
 

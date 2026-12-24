@@ -272,14 +272,22 @@ function LiveResourceBlock({
     retry: false,
   });
 
+  // A link may lead to a chat of any age. One that names no agent takes the list of all of them.
+  const chatAgent = adiRef.kind === "chat" ? adiRef.agent : undefined;
+  const chatsLimit = chatAgent ? 150 : 5_000;
   const chatsQuery = useQuery({
-    queryKey: ["resource-block-conversations", effectiveSource ?? ""],
-    queryFn: ({ signal }) => getConversationIndex(signal, effectiveSource, { limit: 150 }),
+    queryKey: ["resource-block-conversations", effectiveSource ?? "", chatAgent ?? "", chatsLimit],
+    queryFn: ({ signal }) =>
+      getConversationIndex(signal, effectiveSource, {
+        ...(chatAgent ? { agents: [chatAgent] } : {}),
+        limit: chatsLimit,
+      }),
     enabled: visible && adiRef.kind === "chat",
     staleTime: 30_000,
     retry: false,
     initialData: () => savedConversationIndex(effectiveSource, {})?.data,
-    initialDataUpdatedAt: () => savedConversationIndex(effectiveSource, {})?.savedAt,
+    // The saved list has only the newest chats, so however recent it is, it is not the answer.
+    initialDataUpdatedAt: 0,
   });
 
   const customChatsQuery = useQuery({
