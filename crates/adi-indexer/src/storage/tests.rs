@@ -240,6 +240,74 @@ mod tests {
     }
 
     #[test]
+    fn a_search_takes_paths_and_qualified_names_as_they_are_written() {
+        const LIB: &str = "src/lib.rs";
+        const GRAPH: &str = "crates/adi-indexer/src/graph.rs";
+
+        let (storage, _dir) = create_test_storage();
+        let [file_id, _] = [LIB, GRAPH].map(|path| {
+            let file = File {
+                path: path.into(),
+                ..create_test_file()
+            };
+            storage.insert_file(&file).unwrap()
+        });
+        for (query, expected) in [
+            ("src/lib.rs", &[LIB][..]),
+            ("lib.rs", &[LIB]),
+            ("adi-indexer", &[GRAPH]),
+            ("ind*", &[GRAPH]),
+            ("src/gr*", &[GRAPH]),
+            // Every word has to be there, and the operators of FTS5 are words too.
+            ("graph.rs adi-indexer", &[GRAPH]),
+            ("graph.rs lib.rs", &[]),
+            ("lib NOT graph", &[]),
+            ("\"lib.rs", &[LIB]),
+            ("lib.rs :: -", &[LIB]),
+            // Nothing to look for.
+            ("", &[]),
+            (" ", &[]),
+            ("*", &[]),
+            ("::", &[]),
+            ("\"", &[]),
+        ] {
+            let found = storage.search_files_fts(query, 10).unwrap();
+            let found: Vec<_> = found.iter().map(|f| f.path.to_str().unwrap()).collect();
+            assert_eq!(found, expected, "{query:?}");
+        }
+
+        let mut symbol = create_test_symbol(file_id, "reopen", SymbolKind::Function);
+        symbol.doc_comment = Some("Calls `Store::open` once more.".to_string());
+        storage.insert_symbol(&symbol).unwrap();
+        for (query, expected) in [("Store::open", 1), ("Store::close", 0), ("", 0)] {
+            let found = storage.search_symbols_fts(query, 10).unwrap();
+            assert_eq!(found.len(), expected, "{query:?}");
+        }
+    }
+
+    /// A listing that ends where the database is damaged looks like a whole one.
+    #[test]
+    fn a_listing_skips_a_row_it_cannot_decode_but_fails_with_its_query() {
+        let (storage, dir) = create_test_storage();
+        let connection = rusqlite::Connection::open(dir.path().join("test.sqlite")).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE files;
+                 CREATE TABLE source (id INTEGER, path TEXT);
+                 CREATE VIEW files AS SELECT abs(id) AS id, path FROM source;
+                 INSERT INTO source VALUES (1, 'a.rs'), (2, NULL), (3, 'c.rs');",
+            )
+            .unwrap();
+        assert_eq!(storage.indexed_files().unwrap().len(), 2);
+
+        // The smallest integer has no absolute value: SQLite fails when it comes to that row.
+        connection
+            .execute("INSERT INTO source VALUES (?1, 'd.rs')", [i64::MIN])
+            .unwrap();
+        assert!(storage.indexed_files().is_err());
+    }
+
+    #[test]
     fn test_get_tree() {
         let (storage, _dir) = create_test_storage();
 

@@ -130,7 +130,11 @@ pub trait Storage: std::fmt::Debug + Send + Sync {
     fn get_symbol_usage(&self, id: SymbolId) -> Result<SymbolUsage>;
 
     // Search operations
+    /// Symbols with every word of `query` in their name, description or doc comment, best first.
+    ///
+    /// The words are plain text and not FTS5 syntax, but a `*` at the end of one asks for a prefix.
     fn search_symbols_fts(&self, query: &str, limit: usize) -> Result<Vec<Symbol>>;
+    /// Files with every word of `query` in their path or description, read the same way.
     fn search_files_fts(&self, query: &str, limit: usize) -> Result<Vec<File>>;
 
     /// Every fingerprinted symbol of at least `min_nodes` named nodes.

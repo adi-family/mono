@@ -59,7 +59,7 @@ fn row_to_structure(row: &rusqlite::Row, first: usize) -> rusqlite::Result<Optio
 ///
 /// `map` reads its row positionally, so the indices it uses are the ones `sql` selects, in that
 /// order. A row `map` rejects is skipped: one undecodable row costs the caller that row, not the
-/// whole result.
+/// whole result. A failure of SQLite's own ends the query, and what came before it is no answer.
 ///
 /// The connection comes in already locked, because [`SqliteStorage::lock`] cannot be taken twice
 /// — a caller that needs two queries under one guard passes the same one to both.
@@ -70,13 +70,38 @@ fn rows<T>(
     map: impl FnMut(&rusqlite::Row) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>> {
     let mut stmt = conn.prepare(sql)?;
+    let mut rows = Vec::new();
 
-    let rows = stmt
-        .query_map(params, map)?
-        .filter_map(std::result::Result::ok)
-        .collect();
+    for row in stmt.query_map(params, map)? {
+        match row {
+            Ok(row) => rows.push(row),
+            Err(error @ rusqlite::Error::SqliteFailure(..)) => return Err(error.into()),
+            Err(_) => {}
+        }
+    }
 
     Ok(rows)
+}
+
+/// The FTS5 expression for every word of `query`, or `None` if it has none: FTS5 takes an empty
+/// expression for a syntax error.
+///
+/// Each word is quoted, because what people look for here is full of FTS5's own syntax:
+/// `src/lib.rs`, `adi-indexer`, `Store::open`. A quoted word is a phrase, so its parts have to
+/// stand side by side. A `*` at its end stays outside the quotes and asks for a prefix.
+fn fts_query(query: &str) -> Option<String> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|word| {
+            let (word, star) = match word.strip_suffix('*') {
+                Some(prefix) => (prefix, "*"),
+                None => (word, ""),
+            };
+            format!("\"{}\"{star}", word.replace('"', "\"\""))
+        })
+        .collect();
+
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 #[derive(Debug)]
@@ -672,6 +697,9 @@ impl Storage for SqliteStorage {
     }
 
     fn search_symbols_fts(&self, query: &str, limit: usize) -> Result<Vec<Symbol>> {
+        let Some(query) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
         let conn = self.lock()?;
 
         rows(
@@ -694,6 +722,9 @@ impl Storage for SqliteStorage {
     }
 
     fn search_files_fts(&self, query: &str, limit: usize) -> Result<Vec<File>> {
+        let Some(query) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
         let conn = self.lock()?;
 
         rows(
