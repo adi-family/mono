@@ -399,6 +399,10 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return Err("odd-length hex string".into());
     }
+    // The pairs below are cut by byte, and a cut inside a longer character panics.
+    if !s.is_ascii() {
+        return Err("invalid hex: not ASCII".into());
+    }
     (0..s.len())
         .step_by(2)
         .map(|i| {
@@ -418,6 +422,17 @@ mod tests {
         assert_eq!(from_hex(&to_hex(&bytes)).expect("decode"), bytes);
         assert!(from_hex("abc").is_err(), "odd length is refused");
         assert!(from_hex("zz").is_err(), "non-hex is refused");
+        assert!(from_hex("aé1").is_err(), "a split character is refused");
+    }
+
+    #[test]
+    fn an_invite_whose_ticket_has_a_multi_byte_character_names_no_endpoint() {
+        // Four bytes, so the length is even, and the first pair ends inside the `é`. The confirm
+        // for a deep link asks for this name before the reader has agreed to anything.
+        let json = r#"{"v":1,"endpoint":"adimesh:aé1","nonce":"aa","expires":9}"#;
+        let token = format!("{INVITE_PREFIX}{}", to_hex(json.as_bytes()));
+        let invite = decode_invite(&token).expect("the invite around it decodes");
+        assert!(endpoint_short(&invite).is_err());
     }
 
     #[test]
@@ -520,6 +535,7 @@ mod tests {
             secret.public()
         );
         assert!(secret_from_hex("nope").is_err());
+        assert!(secret_from_hex("aé1").is_err());
     }
 
     #[test]

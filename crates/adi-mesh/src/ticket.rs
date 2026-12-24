@@ -128,6 +128,8 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
 pub(crate) fn from_hex(s: &str) -> anyhow::Result<Vec<u8>> {
     let s = s.trim();
     anyhow::ensure!(s.len().is_multiple_of(2), "odd-length hex string");
+    // The pairs below are cut by byte, and a cut inside a longer character panics.
+    anyhow::ensure!(s.is_ascii(), "invalid hex byte");
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).context("invalid hex byte"))
@@ -149,6 +151,13 @@ mod tests {
         assert_eq!(from_hex(&to_hex(&bytes)).unwrap(), bytes);
         assert!(from_hex("abc").is_err(), "odd length rejected");
         assert!(from_hex("zz").is_err(), "non-hex rejected");
+        assert!(from_hex("aé1").is_err(), "a split character rejected");
+    }
+
+    #[test]
+    fn a_ticket_with_a_multi_byte_character_is_refused() {
+        // Four bytes, so the length is even, and the first pair ends inside the `é`.
+        assert!(target_id("adimesh:aé1").is_err());
     }
 
     #[test]
