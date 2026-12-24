@@ -110,32 +110,31 @@ impl Settings {
 /// Persist the usage-events on/off switch while preserving the rest of [`Settings`].
 ///
 /// # Errors
-/// [`crate::Error::Io`] on a write failure.
+/// The ones of [`ConfigFile::edit`](crate::ConfigFile::edit).
 pub fn set_enabled(module: &Module, enabled: bool) -> Result<()> {
-    let mut settings = Settings::load(module);
-    settings.enabled = enabled;
-    settings.save(module)
+    edit(module, |settings| settings.enabled = enabled)
 }
 
 /// Persist the platform-wide agent-reports override (`None` = follow telemetry, `Some(true)` = on,
 /// `Some(false)` = off).
 ///
 /// # Errors
-/// [`crate::Error::Io`] on a write failure.
+/// The ones of [`ConfigFile::edit`](crate::ConfigFile::edit).
 pub fn set_agent_reports(module: &Module, agent_reports: Option<bool>) -> Result<()> {
-    let mut settings = Settings::load(module);
-    settings.agent_reports = agent_reports;
-    settings.save(module)
+    edit(module, |settings| settings.agent_reports = agent_reports)
 }
 
 /// Persist whether agent reports require user confirmation before sending.
 ///
 /// # Errors
-/// [`crate::Error::Io`] on a write failure.
+/// The ones of [`ConfigFile::edit`](crate::ConfigFile::edit).
 pub fn set_agent_reports_confirm(module: &Module, confirm: bool) -> Result<()> {
-    let mut settings = Settings::load(module);
-    settings.agent_reports_confirm = confirm;
-    settings.save(module)
+    edit(module, |settings| settings.agent_reports_confirm = confirm)
+}
+
+fn edit(module: &Module, change: impl FnOnce(&mut Settings)) -> Result<()> {
+    module.file(SETTINGS_FILE).edit(change)?;
+    Ok(())
 }
 
 /// Which env var is overriding the stored telemetry setting right now, and to what.
@@ -331,6 +330,28 @@ mod tests {
                 assert!(agent_reports_effective(&m));
             },
         );
+    }
+
+    #[test]
+    fn a_change_to_a_file_that_does_not_parse_is_refused_and_leaves_the_file_alone() {
+        let m = scratch("broken");
+        let broken = "enabled = false\nagent_reports = no\n";
+        m.write_raw(SETTINGS_FILE, broken.as_bytes())
+            .expect("write");
+
+        let setters: [(&str, fn(&Module) -> Result<()>); 3] = [
+            ("enabled", |m| set_enabled(m, true)),
+            ("agent_reports", |m| set_agent_reports(m, Some(true))),
+            ("confirm", |m| set_agent_reports_confirm(m, true)),
+        ];
+        for (setting, set) in setters {
+            let result = set(&m);
+            let left = std::fs::read_to_string(m.raw_path(SETTINGS_FILE)).expect("read");
+            assert_eq!(left, broken, "setting {setting} reset the others");
+            let error = result.expect_err(setting).to_string();
+            assert!(error.contains(SETTINGS_FILE), "{setting}: {error}");
+        }
+        let _ = std::fs::remove_dir_all(m.dir().parent().expect("root"));
     }
 
     #[test]

@@ -118,6 +118,19 @@ impl UserSecretsPolicy {
         Ok(())
     }
 
+    /// Change some of the policy, keep the rest, and return what was saved.
+    ///
+    /// Not the same as [`load`](Self::load), a change and [`save`](Self::save): `load` answers for
+    /// a file it cannot read with the defaults, and those saved would drop every name the operator
+    /// has listed. This refuses such a file and leaves it as it is.
+    ///
+    /// # Errors
+    /// [`Error::Config`](crate::Error::Config) if the file cannot be read or written.
+    pub fn edit(config: &Config, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let file = config.module(SECRETS_MODULE).file(POLICY_FILE);
+        Ok(file.edit(change)?)
+    }
+
     /// [`max_lease`](Self::max_lease) parsed to seconds, or `None` when it is absent or not a
     /// duration this platform's spelling recognizes — the same "unreadable means no cap" choice
     /// [`adi_config::parse_duration`]'s callers already make elsewhere.
@@ -273,6 +286,26 @@ mod tests {
         let policy = UserSecretsPolicy::load(&config);
         assert_eq!(policy, UserSecretsPolicy::default());
         assert!(!policy.enabled, "an unreadable policy fails closed");
+    }
+
+    #[test]
+    fn an_edit_keeps_the_rest_of_the_policy_and_refuses_a_corrupt_one() {
+        let config = scratch("policy-edit");
+        let named = |policy: &mut UserSecretsPolicy| {
+            policy.overridable = vec!["ANTHROPIC_API_KEY".to_string()];
+        };
+        UserSecretsPolicy::edit(&config, named).expect("no file yet");
+        let policy = UserSecretsPolicy::edit(&config, |p| p.enabled = true).expect("edit");
+        assert_eq!(policy.overridable, ["ANTHROPIC_API_KEY"]);
+        assert_eq!(UserSecretsPolicy::load(&config), policy);
+
+        let path = config.module(SECRETS_MODULE).raw_path(POLICY_FILE);
+        let corrupt = "overridable = [\"ANTHROPIC_API_KEY\"]\nenabled = yes\n";
+        std::fs::write(&path, corrupt).expect("write");
+        let error = UserSecretsPolicy::edit(&config, |p| p.enabled = false).expect_err("refused");
+        assert!(error.to_string().contains(POLICY_FILE), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), corrupt);
+        let _ = std::fs::remove_dir_all(config.root());
     }
 
     // -- the per-user settings file ----------------------------------------------------------

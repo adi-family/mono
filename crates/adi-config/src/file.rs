@@ -135,6 +135,32 @@ impl<T: Serialize + DeserializeOwned + Default> ConfigFile<T> {
         self.save(&value)?;
         Ok(value)
     }
+
+    /// Change some of what the file holds and keep the rest: load it, or start from `T::default()`
+    /// when there is none, apply `change`, save the result and return it.
+    ///
+    /// A file that is there but cannot be read is an error and is left as it is. A reader may go
+    /// on with the default then, but to save that would reset everything `change` does not touch.
+    ///
+    /// This takes no lock: of two edits at the same time, only the one saved last is kept.
+    ///
+    /// # Errors
+    /// [`Error::Io`], which names the file, if it cannot be read, [`Error::Parse`] on invalid TOML,
+    /// and whatever [`save`](Self::save) returns.
+    pub fn edit(&self, change: impl FnOnce(&mut T)) -> Result<T> {
+        let mut value = self.load_or_default().map_err(|error| match error {
+            // On its own it does not say which file it is about, and nobody can change the
+            // setting until that file is mended.
+            Error::Io(e) => Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", self.path.display()),
+            )),
+            names_the_file => names_the_file,
+        })?;
+        change(&mut value);
+        self.save(&value)?;
+        Ok(value)
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +233,37 @@ mod tests {
         assert!(file.exists(), "load_or_create must persist the default");
 
         assert_eq!(file.load_or_create().expect("reload"), Settings::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_keeps_what_it_does_not_change_and_creates_a_missing_file() {
+        let dir = scratch("edit");
+        let _ = std::fs::remove_dir_all(&dir);
+        let file: ConfigFile<Settings> = ConfigFile::new(dir.join("settings.toml"));
+
+        let saved = file.edit(|s| s.port = 8009).expect("no file yet");
+        assert_eq!(saved.name, Settings::default().name);
+        let saved = file.edit(|s| s.name = "hive".to_string()).expect("edit");
+        assert_eq!(saved.port, 8009);
+        assert_eq!(file.load().expect("load"), saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_of_a_file_that_cannot_be_read_names_the_file_and_leaves_it_alone() {
+        let dir = scratch("edit-unreadable");
+        let file: ConfigFile<Settings> = ConfigFile::new(dir.join("settings.toml"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (unreadable, bytes) in [
+            ("not TOML", &b"name = \"hive\"\nport = "[..]),
+            ("not text", &b"name = \"hive\xff\"\nport = 8009\n"[..]),
+        ] {
+            std::fs::write(file.path(), bytes).unwrap();
+            let error = file.edit(|s| s.port = 1).expect_err(unreadable).to_string();
+            assert!(error.contains("settings.toml"), "{unreadable}: {error}");
+            assert_eq!(std::fs::read(file.path()).unwrap(), bytes, "{unreadable}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
