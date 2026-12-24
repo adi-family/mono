@@ -1099,14 +1099,36 @@ mod tests {
             assert_eq!(next.output, "1\n", "{breaking}");
             assert!(!next.replaced, "{breaking}");
         }
+    }
 
-        // The usual way to change an encoding, and it works in the cell that does it.
-        let wrapped = conv.run(
-            "print('before')\n\
-             sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')\n\
-             print('after')",
+    /// `io.TextIOWrapper(sys.stdout.buffer, …)` is the usual way to change an encoding. It works in
+    /// the cell that does it, even twice, and in the next cell to do it as well. What a cell puts in
+    /// a stream's place on purpose, such as a tee, is still there for the one after it.
+    #[test]
+    fn one_cell_after_another_can_wrap_its_streams_again() {
+        let conv = Conversation::new("wrapped-streams");
+        conv.run("import io, sys");
+        for n in 1..=4 {
+            let wrapped = conv.run(&format!(
+                "print('before')\n\
+                 for _ in range(2):\n    \
+                 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')\n    \
+                 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')\n\
+                 print('after')\n\
+                 print('cell', {n}, file=sys.stderr)"
+            ));
+            assert_eq!(wrapped.output, format!("before\nafter\ncell {n}\n"));
+        }
+
+        conv.run(
+            "class Tee:\n    \
+             def __init__(self, to): self.to, self.seen = to, ''\n    \
+             def write(self, text): self.seen += text; return self.to.write(text)\n    \
+             def flush(self): self.to.flush()\n\
+             sys.stdout = Tee(sys.stdout)",
         );
-        assert_eq!(wrapped.output, "before\nafter\n");
+        let teed = conv.run("print('one')\nprint(repr(sys.stdout.seen))");
+        assert_eq!(teed.output, "one\n'one\\n'\n");
     }
 
     /// Output that cannot be written is the interpreter's own error, and is told as one, with

@@ -552,16 +552,25 @@ def _emptied(stream):
     return True
 
 
-class _Stream(io.TextIOWrapper):
+class _StaysOpen:
     """Closing it only empties it. `sys.stdout = io.TextIOWrapper(sys.stdout.buffer, …)`, the usual
     way to change an encoding, drops the wrapper it replaces, and a wrapper nobody holds closes
-    the file beneath it — the one the new wrapper is there to write to."""
+    the file beneath it — the one the new wrapper is there to write to. It has to be the file that
+    knows better and not our wrapper: a second cell to do this drops the one the first had made."""
 
     def close(self):
         self.flush()
 
 
-class _Stderr(_Stream):
+class _Buffer(_StaysOpen, io.BufferedWriter):
+    pass
+
+
+class _File(_StaysOpen, io.FileIO):
+    pass
+
+
+class _Stderr(io.TextIOWrapper):
     """Unbuffered, and it empties stdout first — so a traceback lands after the prints that led
     to it even though stdout is buffered."""
 
@@ -571,15 +580,15 @@ class _Stderr(_Stream):
 
 
 def _open_stdout():
-    sys.stdout = _Stream(
-        io.BufferedWriter(io.FileIO(1, "w", closefd=False), 1 << 16),
+    sys.stdout = io.TextIOWrapper(
+        _Buffer(io.FileIO(1, "w", closefd=False), 1 << 16),
         encoding="utf-8", errors="backslashreplace",
     )
 
 
 def _open_stderr():
     sys.stderr = _Stderr(
-        io.FileIO(2, "w", closefd=False),
+        _File(2, "w", closefd=False),
         encoding="utf-8", errors="backslashreplace", write_through=True,
     )
 
