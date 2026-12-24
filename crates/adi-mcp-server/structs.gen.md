@@ -4,11 +4,11 @@
 
 > Remote MCP Streamable HTTP server, tool surface, Skybridge widgets, grant policy store, hybrid agent waiter, and mcp-router WebSocket bridge for exposing ADI to ChatGPT and other MCP clients.
 
-28 structs · 7 enums · 1 type alias across 10 files.
+29 structs · 7 enums · 1 type alias across 10 files.
 
 ## Index
 
-- [`src/bridge.rs`](#srcbridgers) — `PairResponse`, `AuthorizeSessionInfo`, `InviteResponse`, `JoinResponse`, `GrantNodeInfo`, `BridgeClient`, `LiveBridge`, `RunningBridge`
+- [`src/bridge.rs`](#srcbridgers) — `PairResponse`, `AuthorizeSessionInfo`, `InviteResponse`, `JoinResponse`, `GrantNodeInfo`, `BridgeClient`, `UpSince`, `LiveBridge`, `RunningBridge`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/grant.rs`](#srcgrantrs) — `Capability`, `ScopeList`, `GrantManifest`, `Grant`, `Grants`
 - [`src/knowledge.rs`](#srcknowledgers) — `AppKnowledgeClient`
@@ -116,6 +116,18 @@ pub struct BridgeClient {
     pub server: McpServer,
     pub grants: Grants,
     pub connected: Arc<AtomicBool>,
+}
+```
+
+### struct `UpSince`
+
+When a connection came up, by two clocks. The monotonic one stands still while the machine sleeps (macOS, Linux), and a laptop can sleep through nearly all of a connection's life. The wall clock counts that time, but it can be set back.
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct UpSince {
+    monotonic: tokio::time::Instant,
+    wall: SystemTime,
 }
 ```
 

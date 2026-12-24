@@ -699,10 +699,22 @@ async fn answer(app: &Arc<App>, req: http::Request) -> Arc<Response> {
     }
 }
 
+/// Refuse a GraphQL mutation sent as a GET to another machine. That machine refuses it as well
+/// once it is updated, but an older one runs it with the password stored here.
+fn node_get_refusal(req: &http::Request, node_path: &str) -> Option<Response> {
+    if req.method != "GET" || node_path.split('?').next() != Some("/api/graphql") {
+        return None;
+    }
+    adi_webapp_api::graphql::refuse_over_get(&req.query_param("query")?)
+}
+
 /// Handle async routes, or return `None` for dispatch on the blocking pool.
 async fn async_route(app: &Arc<App>, req: &http::Request) -> Option<Response> {
     // Preserve the query string for the remote router.
     if let Some((node, path)) = viewer::split_node_path(&req.path) {
+        if let Some(refusal) = node_get_refusal(req, path) {
+            return Some(refusal);
+        }
         return Some(
             viewer::proxy(
                 &app.secrets,
@@ -2959,6 +2971,29 @@ mod tests {
         }
         assert!(!nudges_hub("GET", "/api/agents", b""));
         assert!(!nudges_hub("GET", "/api/node/laptop-b/api/agents", b""));
+    }
+
+    #[test]
+    fn a_mutation_sent_as_a_get_is_not_proxied_to_a_node() {
+        let refusal = |method: &str, path: &str| {
+            let req = request(method, path, "");
+            let (_, inner) = viewer::split_node_path(&req.path).expect("a node path");
+            node_get_refusal(&req, inner).map(|response| response.status)
+        };
+        let graphql = "/api/node/laptop-b/api/graphql?query=";
+        assert_eq!(
+            refusal(
+                "GET",
+                &format!("{graphql}mutation%7BdeleteTask(id:%22t1%22)%7Bid%7D%7D"),
+            ),
+            Some(405)
+        );
+        assert_eq!(
+            refusal("GET", &format!("{graphql}%7Bhealth%7Bok%7D%7D")),
+            None
+        );
+        assert_eq!(refusal("POST", "/api/node/laptop-b/api/graphql"), None);
+        assert_eq!(refusal("GET", "/api/node/laptop-b/api/agents"), None);
     }
 
     #[test]

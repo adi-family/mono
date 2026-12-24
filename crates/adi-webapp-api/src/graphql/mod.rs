@@ -259,6 +259,27 @@ pub async fn execute_http(
     ok_json(&response)
 }
 
+/// Refuse a GraphQL document that a GET may not carry: anything but queries.
+///
+/// A browser sends a GET without asking the server first, and one opened from a link in another
+/// app tells [`crate::origin::check`] nothing about where it came from, so a mutation would run on
+/// a single click. `operationName` does not matter: a document that holds a mutation is refused
+/// whole. One that does not parse is let through, because the executor explains what is wrong
+/// with it and runs nothing.
+#[must_use]
+pub fn refuse_over_get(query: &str) -> Option<Response> {
+    let doc = parse_query(query).ok()?;
+    doc.operations
+        .iter()
+        .any(|(_, op)| op.node.ty != ast::OperationType::Query)
+        .then(|| {
+            error(
+                405,
+                "GET /api/graphql only runs queries — send a mutation as POST /api/graphql",
+            )
+        })
+}
+
 /// Execute a `GET /api/graphql?query=...` request against `schema`.
 pub async fn execute_get_query(
     schema: &AppSchema,
@@ -267,6 +288,9 @@ pub async fn execute_get_query(
     operation_name: Option<&str>,
     caller: Option<GraphqlCaller>,
 ) -> Response {
+    if let Some(refusal) = refuse_over_get(query) {
+        return refusal;
+    }
     let mut request = GqlRequest::new(query);
     if let Some(raw_vars) = variables
         && !raw_vars.trim().is_empty()
@@ -1222,5 +1246,26 @@ mod tests {
         assert_eq!(get_resp.status, 200);
         let json: serde_json::Value = serde_json::from_str(&get_resp.body).expect("json");
         assert_eq!(json["data"]["health"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn a_get_never_runs_a_mutation() {
+        let (_dir, schema) = test_schema();
+        let create = r#"mutation Make { createProject(input: { name: "Alpha" }) { id } }"#;
+        let both = format!("query Look {{ projects {{ id }} }} {create}");
+        for (query, operation) in [
+            (create, None),
+            (create, Some("Make")),
+            (both.as_str(), Some("Make")),
+            (both.as_str(), Some("Look")),
+        ] {
+            let refused = execute_get_query(&schema, query, None, operation, None).await;
+            assert_eq!(refused.status, 405, "{operation:?}: {}", refused.body);
+        }
+
+        let projects = execute_get_query(&schema, "{ projects { id } }", None, None, None).await;
+        assert_eq!(projects.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&projects.body).expect("json");
+        assert_eq!(json["data"]["projects"], serde_json::json!([]));
     }
 }
