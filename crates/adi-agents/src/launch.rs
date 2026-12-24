@@ -23,7 +23,7 @@ pub(crate) fn run_path(bin_dir: Option<&Path>, declared: &[String]) -> String {
     }
     dirs.extend(declared.iter().filter_map(|dir| expand_home(dir)));
     #[cfg(test)]
-    dirs.push(stand_in_engines());
+    dirs.push(stand_ins());
     #[cfg(unix)]
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
@@ -45,29 +45,37 @@ pub(crate) fn run_path(bin_dir: Option<&Path>, declared: &[String]) -> String {
         .unwrap_or_default()
 }
 
-/// The programs this crate's tests launch in place of the agent engines.
+/// The programs this crate's tests launch in place of the agent engines and of `adi-mono`.
 ///
 /// [`run_path`] names the developer's own tool dirs, so without these a test that starts a run finds
 /// the real, signed-in engine there: a paid agent with a shell, handed "Work task t1: ship it", which
-/// went looking for a `t1` in the developer's own stores. A stand-in does nothing, and lives as long
-/// as the test process, because tests about a busy slot need a run that is still running.
+/// went looking for a `t1` in the developer's own stores. An engine's stand-in does nothing, and lives
+/// as long as the test process, because tests about a busy slot need a run that is still running.
+///
+/// The installed `adi-mono` reads the developer's own store too, whatever store the test uses: the
+/// `tasks show` that dispatch runs ahead of each run put the developer's task into the test's message
+/// and a line into their access log. Its stand-in ends at once, because the launch waits for it.
 #[cfg(test)]
-fn stand_in_engines() -> PathBuf {
+fn stand_ins() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("adi-agents-stand-in-engines-{pid}"));
-        std::fs::create_dir_all(&dir).expect("stand-in engine dir");
-        for backend in ENGINE_BACKENDS {
-            let (_, engine) = crate::backends::software_category(&backend).expect("a CLI engine");
+        let dir = std::env::temp_dir().join(format!("adi-agents-stand-ins-{pid}"));
+        std::fs::create_dir_all(&dir).expect("stand-in dir");
+        let engine = format!("#!/bin/sh\nwhile kill -0 {pid} 2>/dev/null; do sleep 1; done\n");
+        let mut programs: Vec<(&str, &str)> = ENGINE_BACKENDS
+            .iter()
+            .map(|backend| {
+                let (_, name) = crate::backends::software_category(backend).expect("a CLI engine");
+                (name, engine.as_str())
+            })
+            .collect();
+        programs.push(("adi-mono", "#!/bin/sh\necho \"stand-in for adi-mono $*\"\n"));
+        for (name, script) in programs {
             // On Windows this is no program at all, so a launch fails there as it does on a machine
             // without the engine.
-            let file = dir.join(format!("{engine}{}", std::env::consts::EXE_SUFFIX));
-            std::fs::write(
-                &file,
-                format!("#!/bin/sh\nwhile kill -0 {pid} 2>/dev/null; do sleep 1; done\n"),
-            )
-            .expect("write a stand-in engine");
+            let file = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(&file, script).expect("write a stand-in");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -174,11 +182,18 @@ mod tests {
         );
     }
 
+    /// The program that a run launched by a test gets for this name.
+    #[cfg(unix)]
+    fn found(name: &str) -> Option<PathBuf> {
+        std::env::split_paths(&run_path(None, &[]))
+            .map(|dir| dir.join(name))
+            .find(|file| file.is_file())
+    }
+
     /// Whatever engines the machine running the tests has, a run launched here gets a stand-in.
     #[test]
     #[cfg(unix)]
     fn no_test_can_launch_a_real_engine() {
-        let path = run_path(None, &[]);
         for backend in [
             crate::Backend::HarnessClaudeSdk,
             crate::Backend::ProcessClaude,
@@ -189,11 +204,15 @@ mod tests {
             crate::Backend::PtyAntigravity,
         ] {
             let (_, engine) = crate::backends::software_category(&backend).expect("a CLI engine");
-            let found = std::env::split_paths(&path)
-                .map(|dir| dir.join(engine))
-                .find(|file| file.is_file());
-            assert_eq!(found, Some(stand_in_engines().join(engine)), "{backend}");
+            assert_eq!(found(engine), Some(stand_ins().join(engine)), "{backend}");
         }
+    }
+
+    /// The installed `adi-mono` works on the store of whoever runs the tests.
+    #[test]
+    #[cfg(unix)]
+    fn no_test_can_run_the_installed_adi_mono() {
+        assert_eq!(found("adi-mono"), Some(stand_ins().join("adi-mono")));
     }
 
     /// Under launchd the inherited `PATH` is `/usr/bin:/bin` and nothing else — the standard dirs
