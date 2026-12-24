@@ -4,13 +4,13 @@
 
 > The adi platform's reliable event log: publishers `emit(name, payload)` a named event (e.g. `adi.tasks.created`) as one row in an append-only SQLite log under ~/.adi/mono/events/log.db, under a monotonic seq. A consumer picks a stable subscriber name and `catch_up`/`ack`s its own cursor, so it replays exactly what it missed after downtime, at-least-once. The `outbox` module is the other half: a producer with its own database writes an event in the same transaction as the state change it describes, then relays it into the log. Event names are dotted topics matched with segment-aware glob patterns (`*` = one segment, `**` = the tail).
 
-19 structs · 2 enums · 1 type alias across 6 files.
+21 structs · 3 enums · 3 type aliases across 6 files.
 
 ## Index
 
 - [`src/access_log.rs`](#srcaccess_logrs) — `AccessEntry`, `HttpRecord`, `AccessLog`
 - [`src/catalog.rs`](#srccatalogrs) — `EventType`
-- [`src/connection.rs`](#srcconnectionrs) — `Shared`, `Guard`
+- [`src/connection.rs`](#srcconnectionrs) — `Role`, `Slot`, `Open`, `Shared`, `Files`, `FileId`, `Guard`
 - [`src/diagnostics.rs`](#srcdiagnosticsrs) — `Level`, `Diagnostic`, `Record`, `Query`, `Window`, `RepeatLimiter`, `DiagnosticLayer`, `Fields`
 - [`src/lib.rs`](#srclibrs) — `Result`, `Error`, `EventRecord`, `LoggedEvent`, `Lag`, `Events`
 - [`src/supervise.rs`](#srcsupervisers) — `Incident`, `Caught`
@@ -103,24 +103,78 @@ pub struct EventType {
 
 ## `src/connection.rs`
 
+### enum `Role`
+
+What a connection is for.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Writer,
+    Poller,
+    Searcher,
+    Reporter,
+}
+```
+
+### type `Slot`
+
+`None` until a call needs it, and again after an open that failed.
+
+```rust
+type Slot = Mutex<Option<Open>>;
+```
+
+### struct `Open`
+
+```rust
+#[derive(Debug)]
+struct Open {
+    conn: Connection,
+    files: Files,
+}
+```
+
 ### struct `Shared`
 
-A store's connection, and where to open it.
+A store's connections, and where to open them.
 
 ```rust
 #[derive(Debug)]
 pub(crate) struct Shared {
     module: Module,
-    conn: Mutex<Option<Connection>>,
+    slots: [Slot; ROLES],
+    files: Mutex<Option<Files>>,
+    limit: Duration,
 }
+```
+
+### struct `Files`
+
+The files a connection has open: `log.db`, `log.db-wal` and `log.db-shm`.
+
+```rust
+#[derive(Debug, Clone)]
+struct Files {
+    paths: [PathBuf; 3],
+    ids: [Option<FileId>; 3],
+}
+```
+
+### type `FileId`
+
+Device and inode, which tell a file from another one that has taken its path.
+
+```rust
+type FileId = (u64, u64);
 ```
 
 ### struct `Guard`
 
-The connection while a caller holds it. The module's header says what must not happen then.
+A connection while a caller holds it. The module's header says what must not happen then.
 
 ```rust
-pub(crate) struct Guard<'a>(MutexGuard<'a, Option<Connection>>);
+pub(crate) struct Guard<'a>(MutexGuard<'a, Option<Open>>);
 ```
 
 ---

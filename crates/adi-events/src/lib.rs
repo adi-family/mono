@@ -141,13 +141,21 @@ const DB_FILE: &str = "log.db";
 /// its own and would otherwise fail outright against a store another process is mid-write on (see
 /// `adi-db` and `adi-tasks`, which document the same trap).
 ///
+/// `synchronous = FULL` has an event on the disk before anybody can see it. A producer deletes its
+/// outbox row as soon as the event is appended ([`outbox::relay`]), so an append that a power cut
+/// takes back would leave the event in neither database. The cut would also hand out its `seq`
+/// again, and a consumer that keeps its position elsewhere, as an `adi-workflows` run does, would
+/// take the next events for some it has seen. Diagnostics have no such reader, and the connection
+/// they are written on goes back to `NORMAL`. As with `tasks.db`, a sync on macOS stops at the
+/// drive's own cache.
+///
 /// `journal_size_limit` is what brings `log.db-wal` back down after a backlog. SQLite deletes that
 /// file when the last connection closes and never shortens it before then, and a service keeps its
-/// connection open for as long as it runs (see [`connection`]). 16 MiB is what `tasks.db` allows
+/// connections open for as long as it runs (see [`connection`]). 16 MiB is what `tasks.db` allows
 /// itself, and four times what a checkpoint lets this log reach in ordinary use.
 const PRAGMAS: &str = "\
     pragma journal_mode = WAL;\n\
-    pragma synchronous = NORMAL;\n\
+    pragma synchronous = FULL;\n\
     pragma journal_size_limit = 16777216;\n";
 
 /// The log's schema. `IF NOT EXISTS` throughout, so any process may be the one that creates it.
@@ -246,8 +254,8 @@ impl Lag {
 /// The event log: appends and reads rows of the shared `events`/`log.db` database.
 ///
 /// Cheap to clone, and to make again for the same store: a process's handles on one store share
-/// one connection to it, opened by the first call that needs it and closed with the last handle.
-/// Everything else is on disk.
+/// its connections, each opened by the first call that needs it and all closed with the last
+/// handle. Everything else is on disk.
 #[derive(Debug, Clone)]
 pub struct Events {
     config: Config,
@@ -285,12 +293,6 @@ impl Events {
     #[must_use]
     pub fn dir(&self) -> PathBuf {
         self.config.module(MODULE).dir().to_path_buf()
-    }
-
-    /// This store's connection, for one call at a time. Until it is dropped, nothing may log
-    /// through `tracing` or call another method that takes it: see [`connection`].
-    fn lock(&self) -> Result<connection::Guard<'_>> {
-        self.log.lock()
     }
 
     /// Publish `payload` as JSON, discarding both the encoding failure and the append failure.
@@ -343,7 +345,7 @@ impl Events {
     /// other than the expected unique-constraint hit.
     pub(crate) fn append_record(&self, idempotency_key: &str, record: &EventRecord) -> Result<u64> {
         validate_name(&record.name)?;
-        let conn = self.lock()?;
+        let conn = self.log.writer()?;
         match conn.execute(
             "INSERT INTO events (idempotency_key, name, payload, emitted_at) VALUES (?1,?2,?3,?4)",
             params![
@@ -373,7 +375,7 @@ impl Events {
     /// # Errors
     /// [`Error::Sqlite`] on a read failure.
     pub fn catch_up(&self, subscriber: &str, limit: usize) -> Result<Vec<LoggedEvent>> {
-        let conn = self.lock()?;
+        let conn = self.log.poller()?;
         let after = cursor_on(&conn, subscriber)?;
         let mut stmt = conn.prepare(
             "SELECT seq, name, payload, emitted_at FROM events \
@@ -401,7 +403,7 @@ impl Events {
     /// # Errors
     /// [`Error::Sqlite`] on a write failure.
     pub fn ack(&self, subscriber: &str, seq: u64) -> Result<()> {
-        let conn = self.lock()?;
+        let conn = self.log.writer()?;
         conn.execute(
             "INSERT INTO event_cursors (subscriber, seq, updated_at) VALUES (?1,?2,?3) \
              ON CONFLICT(subscriber) DO UPDATE SET \
@@ -416,7 +418,7 @@ impl Events {
     /// # Errors
     /// [`Error::Sqlite`] on a read failure.
     pub fn cursor(&self, subscriber: &str) -> Result<u64> {
-        let conn = self.lock()?;
+        let conn = self.log.poller()?;
         cursor_on(&conn, subscriber)
     }
 
@@ -430,7 +432,7 @@ impl Events {
     /// # Errors
     /// [`Error::Sqlite`] on a read failure.
     pub fn lag(&self, subscriber: &str) -> Result<Lag> {
-        let conn = self.lock()?;
+        let conn = self.log.poller()?;
         let cursor = cursor_on(&conn, subscriber)?;
         let (behind, oldest): (i64, Option<i64>) = conn.query_row(
             "SELECT COUNT(*), MIN(emitted_at) FROM events WHERE seq > ?1",
@@ -455,7 +457,7 @@ impl Events {
     /// # Errors
     /// [`Error::Sqlite`] on a read failure.
     pub fn after(&self, seq: u64, limit: usize) -> Result<Vec<LoggedEvent>> {
-        let conn = self.lock()?;
+        let conn = self.log.poller()?;
         let mut stmt = conn.prepare(
             "SELECT seq, name, payload, emitted_at FROM events \
              WHERE seq > ?1 ORDER BY seq LIMIT ?2",
@@ -482,7 +484,7 @@ impl Events {
     /// # Errors
     /// [`Error::Sqlite`] on a read failure.
     pub fn head(&self) -> Result<u64> {
-        let conn = self.lock()?;
+        let conn = self.log.poller()?;
         let seq: Option<i64> =
             conn.query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))?;
         Ok(seq.map_or(0, seq_of))
@@ -500,7 +502,7 @@ impl Events {
         payload_contains: &str,
         limit: usize,
     ) -> Result<Vec<LoggedEvent>> {
-        let conn = self.lock()?;
+        let conn = self.log.searcher()?;
         let mut stmt = conn.prepare(
             "SELECT seq, name, payload, emitted_at FROM events \
              WHERE substr(name, 1, length(?1)) = ?1 \
@@ -536,7 +538,7 @@ impl Events {
     /// # Errors
     /// [`Error::Sqlite`] on a read or write failure.
     pub fn retain(&self, max_age: Duration) -> Result<usize> {
-        let conn = self.lock()?;
+        let conn = self.log.writer()?;
         let min_cursor: Option<i64> =
             conn.query_row("SELECT MIN(seq) FROM event_cursors", [], |row| row.get(0))?;
         let Some(min_cursor) = min_cursor else {

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing_subscriber::{Layer, layer::Context};
 
-use crate::connection::is_busy;
+use crate::connection::{BUSY_TIMEOUT, is_busy};
 use crate::{Events, Result};
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS diagnostics (
@@ -84,7 +84,7 @@ impl Events {
     /// Append a diagnostic. The same event key can safely be submitted more than once.
     pub fn report(&self, diagnostic: &Diagnostic) -> Result<()> {
         Self::check(diagnostic)?;
-        let conn = self.lock()?;
+        let conn = self.log.reporter(BUSY_TIMEOUT)?;
         Self::insert(&conn, diagnostic)
     }
 
@@ -141,7 +141,7 @@ impl Events {
 
     /// Newest first, with a stable id cursor. Search is literal, never SQL or a wildcard expression.
     pub fn diagnostics(&self, query: &Query) -> Result<Vec<Record>> {
-        let conn = self.lock()?;
+        let conn = self.log.searcher()?;
         let mut stmt = conn.prepare("SELECT id,recorded_at,level,source,area,message,context,event_key
             FROM diagnostics WHERE (?1 IS NULL OR id < ?1)
             AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR level = ?3)
@@ -403,7 +403,7 @@ impl DiagnosticLayer {
     /// Stores `diagnostic` and, with it, how many were dropped before it. Returns that number.
     fn append(&self, mut diagnostic: Diagnostic) -> Result<u64> {
         Events::check(&diagnostic)?;
-        let conn = self.store.log.lock_within(self.wait)?;
+        let conn = self.store.log.reporter(self.wait)?;
         // In one transaction, because each statement by itself would wait for the lock again, and
         // one that got no lock after the insert would have a stored record counted as dropped.
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
@@ -755,7 +755,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
         let elsewhere = store.in_another_process();
-        let writer = elsewhere.lock().unwrap();
+        let writer = elsewhere.log.writer().unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let logging = tracing::Dispatch::new(
             tracing_subscriber::registry()
@@ -861,7 +861,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
         let elsewhere = store.in_another_process();
-        let writer = elsewhere.lock().unwrap();
+        let writer = elsewhere.log.writer().unwrap();
         let said = std::sync::Arc::new(Mutex::new(Vec::new()));
         let subscriber =
             tracing_subscriber::registry().with(Overheard(impatient(&store), said.clone()));
@@ -896,7 +896,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
         let elsewhere = store.in_another_process();
-        let writer = elsewhere.lock().unwrap();
+        let writer = elsewhere.log.writer().unwrap();
         let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
         let subscriber = tracing_subscriber::registry().with(At(impatient(&store), clock.clone()));
         let socket_closed = || tracing::warn!("socket closed");
@@ -966,7 +966,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
         store
-            .lock()
+            .log
+            .writer()
             .unwrap()
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
@@ -981,7 +982,8 @@ mod tests {
     /// How many records the store holds, then the oldest and the newest id among them.
     fn extent(store: &Events) -> (i64, i64, i64) {
         store
-            .lock()
+            .log
+            .writer()
             .unwrap()
             .query_row(
                 "SELECT count(*), min(id), max(id) FROM diagnostics",
@@ -1052,7 +1054,8 @@ mod tests {
             .report(&failure("reported over and over", Some("once")))
             .unwrap();
         store
-            .lock()
+            .log
+            .writer()
             .unwrap()
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100300)
@@ -1100,7 +1103,8 @@ mod tests {
         }
         assert_eq!(store.diagnostics(&Query::default()).unwrap().len(), 40);
         store
-            .lock()
+            .log
+            .writer()
             .unwrap()
             .execute("UPDATE diagnostics SET recorded_at = 1", [])
             .unwrap();
