@@ -1,17 +1,5 @@
-import {
-  AlignmentType,
-  BorderStyle,
-  Document,
-  HeadingLevel,
-  Packer,
-  Paragraph,
-  Table,
-  TableCell,
-  TableRow,
-  TextRun,
-  WidthType,
-  type FileChild,
-} from "docx";
+import { Document, Packer, Paragraph } from "docx";
+import { htmlToContent } from "docx/html";
 import mammoth from "mammoth/mammoth.browser";
 
 /** Convert a standard base64 string to an ArrayBuffer. */
@@ -32,237 +20,55 @@ export async function decodeDocxBase64ToHtml(base64: string): Promise<string> {
   return result.value || "<p></p>";
 }
 
-interface InlineStyle {
-  bold?: boolean;
-  italics?: boolean;
-  underline?: boolean;
-  strike?: boolean;
-  code?: boolean;
-}
-
-function collectRuns(node: Node, style: InlineStyle = {}): TextRun[] {
-  if (node.nodeType === Node.TEXT_NODE) {
-    const text = node.textContent ?? "";
-    if (!text) return [];
-    return [
-      new TextRun({
-        text,
-        bold: style.bold,
-        italics: style.italics,
-        underline: style.underline ? {} : undefined,
-        strike: style.strike,
-        font: style.code ? "Courier New" : undefined,
-      }),
-    ];
+/**
+ * What a saved file looks like where the HTML alone would come out wrong on paper.
+ *
+ * Text pasted from this app or another page brings its colours, fonts and pixel sizes along in `style`
+ * attributes. The light text of a dark page cannot be read on white paper, so none of these go into
+ * the file. `pre-wrap` keeps the tabs and repeated spaces that a Word file has. A list item with
+ * blocks in it goes without, or the white space between those would become empty paragraphs.
+ * Mammoth does not tell how large a picture was, so pictures get their own size, as far as the page
+ * and their column have room for it.
+ */
+const STYLES = `
+  * {
+    background: none !important;
+    color: inherit !important;
+    font-family: inherit !important;
+    font-size: inherit !important;
+    letter-spacing: normal !important;
+    line-height: normal !important;
   }
-  if (node.nodeType !== Node.ELEMENT_NODE) return [];
-  const el = node as HTMLElement;
-  const tag = el.tagName.toLowerCase();
-  if (tag === "br") {
-    return [new TextRun({ break: 1 })];
+  code, pre { font-family: "Courier New" !important; }
+  p, h1, h2, h3, h4, h5, h6, li:not(:has(> p, > div, > ul, > ol, > table)) { white-space: pre-wrap; }
+  blockquote {
+    margin: 0 0 0 24pt;
+    border-left: 1.5pt solid #888888;
+    padding-left: 8pt;
+    font-style: italic;
   }
-  const nextStyle: InlineStyle = {
-    bold: style.bold || tag === "strong" || tag === "b",
-    italics: style.italics || tag === "em" || tag === "i",
-    underline: style.underline || tag === "u",
-    strike: style.strike || tag === "s" || tag === "del" || tag === "strike",
-    code: style.code || tag === "code",
-  };
-  const runs: TextRun[] = [];
-  for (const child of Array.from(el.childNodes)) {
-    runs.push(...collectRuns(child, nextStyle));
-  }
-  return runs;
-}
-
-function headingForTag(tag: string) {
-  switch (tag) {
-    case "h1":
-      return HeadingLevel.HEADING_1;
-    case "h2":
-      return HeadingLevel.HEADING_2;
-    case "h3":
-      return HeadingLevel.HEADING_3;
-    case "h4":
-      return HeadingLevel.HEADING_4;
-    case "h5":
-      return HeadingLevel.HEADING_5;
-    case "h6":
-      return HeadingLevel.HEADING_6;
-    default:
-      return undefined;
-  }
-}
-
-function tableFromElement(tableEl: HTMLElement): Table | null {
-  const trs = Array.from(tableEl.querySelectorAll("tr"));
-  if (trs.length === 0) return null;
-  const rows = trs.map((tr) => {
-    const cells = Array.from(tr.children).filter((c) => {
-      const t = c.tagName.toLowerCase();
-      return t === "td" || t === "th";
-    });
-    const tableCells = (cells.length > 0 ? cells : [tr]).map((cell) => {
-      const isHeader = cell.tagName.toLowerCase() === "th";
-      const runs = collectRuns(cell, isHeader ? { bold: true } : {});
-      return new TableCell({
-        children: [
-          new Paragraph({
-            children: runs.length > 0 ? runs : [new TextRun("")],
-          }),
-        ],
-      });
-    });
-    return new TableRow({ children: tableCells });
-  });
-  return new Table({
-    width: { size: 100, type: WidthType.PERCENTAGE },
-    rows,
-  });
-}
-
-function blocksFromContainer(container: Node): FileChild[] {
-  const children: FileChild[] = [];
-  for (const node of Array.from(container.childNodes)) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      const text = (node.textContent ?? "").trim();
-      if (text) {
-        children.push(new Paragraph({ children: [new TextRun(text)] }));
-      }
-      continue;
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) continue;
-    const el = node as HTMLElement;
-    const tag = el.tagName.toLowerCase();
-
-    const heading = headingForTag(tag);
-    if (heading) {
-      const runs = collectRuns(el);
-      children.push(
-        new Paragraph({ heading, children: runs.length > 0 ? runs : [new TextRun("")] }),
-      );
-      continue;
-    }
-
-    if (tag === "ul" || tag === "ol") {
-      const items = Array.from(el.children).filter((c) => c.tagName.toLowerCase() === "li");
-      items.forEach((li, index) => {
-        const runs = collectRuns(li);
-        if (tag === "ul") {
-          children.push(
-            new Paragraph({
-              bullet: { level: 0 },
-              children: runs.length > 0 ? runs : [new TextRun("")],
-            }),
-          );
-        } else {
-          children.push(
-            new Paragraph({
-              indent: { left: 360 },
-              children: [new TextRun({ text: `${index + 1}. ` }), ...runs],
-            }),
-          );
-        }
-      });
-      continue;
-    }
-
-    if (tag === "blockquote") {
-      const runs = collectRuns(el, { italics: true });
-      children.push(
-        new Paragraph({
-          indent: { left: 480 },
-          border: {
-            left: {
-              color: "888888",
-              space: 8,
-              style: BorderStyle.SINGLE,
-              size: 12,
-            },
-          },
-          children: runs.length > 0 ? runs : [new TextRun("")],
-        }),
-      );
-      continue;
-    }
-
-    if (tag === "table") {
-      const tbl = tableFromElement(el);
-      if (tbl) children.push(tbl);
-      continue;
-    }
-
-    if (tag === "pre") {
-      const lines = (el.textContent ?? "").split("\n");
-      for (const line of lines) {
-        children.push(
-          new Paragraph({
-            indent: { left: 240 },
-            children: [new TextRun({ text: line, font: "Courier New" })],
-          }),
-        );
-      }
-      continue;
-    }
-
-    if (tag === "hr") {
-      children.push(
-        new Paragraph({
-          border: {
-            bottom: {
-              color: "CCCCCC",
-              space: 1,
-              style: BorderStyle.SINGLE,
-              size: 6,
-            },
-          },
-          children: [new TextRun("")],
-        }),
-      );
-      continue;
-    }
-
-    if (tag === "div" || tag === "section" || tag === "article") {
-      const nested = blocksFromContainer(el);
-      if (nested.length > 0) {
-        children.push(...nested);
-      } else {
-        const runs = collectRuns(el);
-        if (runs.length > 0) children.push(new Paragraph({ children: runs }));
-      }
-      continue;
-    }
-
-    // Default: paragraph (`p`, or any inline/unknown element).
-    const runs = collectRuns(el);
-    const alignAttr = el.style?.textAlign;
-    const alignment =
-      alignAttr === "center"
-        ? AlignmentType.CENTER
-        : alignAttr === "right"
-          ? AlignmentType.RIGHT
-          : undefined;
-    children.push(
-      new Paragraph({
-        alignment,
-        children: runs.length > 0 ? runs : [new TextRun("")],
-      }),
-    );
-  }
-  return children;
-}
+  pre { margin-left: 12pt; }
+  hr { border-top: 0.75pt solid #cccccc; }
+  table { width: 100%; }
+  th { text-align: left; }
+  img { max-height: 9in; }
+  tr:has(> :nth-child(2)) img { max-width: 50%; }
+  tr:has(> :nth-child(3)) img { max-width: 33%; }
+  tr:has(> :nth-child(4)) img { max-width: 25%; }
+`;
 
 /** Convert edited HTML into a spec-compliant base64-encoded `.docx` file. */
 export async function encodeHtmlToDocxBase64(html: string): Promise<string> {
-  const parser = new DOMParser();
-  const parsed = parser.parseFromString(html || "<p></p>", "text/html");
-  const children = blocksFromContainer(parsed.body);
+  const source = html
+    // With `pre-wrap`, a line break in the HTML's source would be one in the document as well.
+    .replace(/<pre\b[^]*?<\/pre>|[ \t\r\n]+/gi, (match) =>
+      match.trim() || !/[\r\n]/.test(match) ? match : " ",
+    )
+    // Mammoth tells endnotes from footnotes by their ids only, and `docx` goes by Word's own mark.
+    .replace(/<li id="endnote-/g, '<li style="mso-element: endnote" id="endnote-');
+  const children = htmlToContent(source, { stylesheet: STYLES });
   const doc = new Document({
-    sections: [
-      {
-        children: children.length > 0 ? children : [new Paragraph({ children: [new TextRun("")] })],
-      },
-    ],
+    sections: [{ children: children.length > 0 ? children : [new Paragraph("")] }],
   });
   return Packer.toBase64String(doc);
 }
