@@ -4,12 +4,12 @@
 
 > The adi LLM gateway: one loopback endpoint every model client is pointed at, which forwards each request verbatim to the provider and journals it to the shared store.
 
-15 structs · 4 enums across 5 files.
+15 structs · 5 enums across 5 files.
 
 ## Index
 
 - [`src/config.rs`](#srcconfigrs) — `Settings`, `Placeholders`, `Base`, `BaseVisitor`, `Route`
-- [`src/http.rs`](#srchttprs) — `Request`, `Reader`
+- [`src/http.rs`](#srchttprs) — `Request`, `Reader`, `Framing`
 - [`src/journal.rs`](#srcjournalrs) — `Retention`, `Entry`, `Message`, `Journal`, `Writer`
 - [`src/placeholders.rs`](#srcplaceholdersrs) — `Mode`, `Shape`, `Dict`, `Rewriter`, `Expander`, `Frames`
 - [`src/proxy.rs`](#srcproxyrs) — `Gateway`
@@ -101,6 +101,17 @@ A socket being read one request at a time, holding whatever it read past the las
 pub struct Reader<'a> {
     stream: &'a mut TcpStream,
     buf: Vec<u8>,
+}
+```
+
+### enum `Framing`
+
+How a request says where its body ends.
+
+```rust
+enum Framing {
+    Length(usize),
+    Chunked,
 }
 ```
 
