@@ -470,6 +470,14 @@ impl Runner for DetachedRunner {
 
     fn send(&self, spec: &RunSpec, session: &dyn Session, message: &str) -> Result<()> {
         let mut state = State::read(session);
+        // Before the spawn, which archives the log this reads: nobody files a turn that outlived
+        // the process that started it.
+        if matches!(self.backend, Backend::ProcessCodex)
+            && !state.reopen
+            && state.codex_turn_at.is_some()
+        {
+            absorb_codex_turn(&mut state, session.log_path());
+        }
         let codex_identity =
             matches!(self.backend, Backend::ProcessCodex).then(|| CodexIdentity::of(spec));
         let session_id =
@@ -536,8 +544,6 @@ impl Runner for DetachedRunner {
             Backend::ProcessCodex => {
                 if state.reopen {
                     state.codex_turns.clear();
-                } else {
-                    absorb_codex_turn(&mut state, session.log_path());
                 }
                 let identity = codex_identity.expect("the Codex runner computes its identity");
                 state.codex_credential = Some(identity.credential);
@@ -695,6 +701,9 @@ impl Runner for DetachedRunner {
             Backend::ProcessCodex => {
                 let mut state = State::read(session);
                 absorb_codex_turn(&mut state, session.log_path());
+                // Down to the anchors' whole seconds: compared in milliseconds, every anchor would
+                // lie before the message and nothing would be cut.
+                let from = from / 1000;
                 let target_index = state.codex_turns.iter().position(|t| t.at >= from);
                 match target_index {
                     Some(0) => {
@@ -834,7 +843,8 @@ impl Runner for DetachedRunner {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CodexTurnAnchor {
-    /// Unix seconds when this Codex turn was launched (`>= user_turn.at`).
+    /// Unix **seconds** when this Codex turn was launched, which is never before the message it
+    /// answers was written down ([`Turn::at`](crate::store::Turn::at), in milliseconds).
     at: u64,
     /// Codex `turn/start` id emitted in `turn.started`.
     turn_id: String,
@@ -877,6 +887,8 @@ struct State {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     codex_turns: Vec<CodexTurnAnchor>,
     /// Launch timestamp (unix seconds) of the latest Codex turn while waiting for its `turn_id`.
+    /// A rewind clears it, which is what says that the turn the log still names was cut and is not
+    /// to be filed again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_turn_at: Option<u64>,
     /// Set by a mid-thread Codex rewind, spent by the next turn's `thread/revert`.
@@ -5500,7 +5512,7 @@ mod tests {
                     { "at": 300, "turn_id": "turn-3" }
                 ]
             }));
-        runner.rewind(&mid, 200).expect("mid-thread rewind");
+        runner.rewind(&mid, 200_000).expect("mid-thread rewind");
         let mid_state = State::read(&mid);
         assert_eq!(mid_state.codex_thread_id.as_deref(), Some("thread-1"));
         assert_eq!(mid_state.codex_revert_before.as_deref(), Some("turn-2"));
@@ -5512,7 +5524,7 @@ mod tests {
         assert_eq!(opts["revertBeforeTurnId"], "turn-2");
 
         // Rewinding the first turn clears the thread and reopens cleanly on the next turn.
-        runner.rewind(&mid, 100).expect("first-turn rewind");
+        runner.rewind(&mid, 100_000).expect("first-turn rewind");
         let fresh_state = State::read(&mid);
         assert_eq!(fresh_state.codex_thread_id, None);
         assert!(fresh_state.codex_turns.is_empty());
@@ -5531,9 +5543,102 @@ mod tests {
                 "codex_auth_context": auth_context,
             }));
         assert!(matches!(
-            runner.rewind(&legacy, 100),
+            runner.rewind(&legacy, 100_000),
             Err(Error::Unsupported(msg)) if msg.contains("no recorded turn ids")
         ));
+    }
+
+    /// The process that started a turn may be gone before the turn ends (a CLI call, a restarted
+    /// app), and then nobody files its id. The next `send` has to, from the log it is about to
+    /// replace: without that anchor, editing the turn's message reverts to a turn after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_turn_nobody_recorded_is_filed_before_its_log_is_replaced() {
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        let (session, run) = codex_chat_of_three("codex-orphan-turn");
+
+        runner.send(&run, &session, "message four").expect("send");
+        let sent = State::read(&session);
+        assert_eq!(
+            sent.codex_turns.last(),
+            Some(&CodexTurnAnchor {
+                at: 300,
+                turn_id: "turn-3".into()
+            }),
+            "filed under its own launch, not under the one that found it"
+        );
+        assert_eq!(turn_ids(&sent), ["turn-1", "turn-2", "turn-3"]);
+        assert!(sent.codex_turn_at.is_some_and(|at| at > 300));
+
+        runner
+            .rewind(&session, 299_500)
+            .expect("edit message three");
+        let cut = State::read(&session);
+        assert_eq!(cut.codex_revert_before.as_deref(), Some("turn-3"));
+        assert_eq!(turn_ids(&cut), ["turn-1", "turn-2"]);
+    }
+
+    /// A rewind leaves the log as it is, so the log still names a turn that was cut. Filing it again
+    /// would have a later edit ask Codex to revert before a turn its thread no longer has.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_turn_a_rewind_has_cut_is_not_filed_again() {
+        let runner = DetachedRunner::new(Backend::ProcessCodex);
+        for (tag, edited_at, kept) in [
+            ("codex-cut-last", 299_500, vec!["turn-1", "turn-2"]),
+            ("codex-cut-all", 99_500, vec![]),
+        ] {
+            let (session, run) = codex_chat_of_three(tag);
+            runner.rewind(&session, edited_at).expect("rewind");
+            runner.send(&run, &session, "reworded").expect("send");
+
+            let state = State::read(&session);
+            assert_eq!(turn_ids(&state), kept, "{tag}");
+            assert_eq!(state.codex_revert_before, None, "{tag}: spent by this turn");
+            assert_eq!(state.codex_thread_id.is_some(), !kept.is_empty(), "{tag}");
+        }
+    }
+
+    /// Three turns into a Codex thread, the last of them unrecorded: launched at 300 and named only
+    /// by the log. The run's `python3`, which every Codex turn is started through, does nothing, so
+    /// a [`send`](Runner::send) is real up to the engine.
+    #[cfg(unix)]
+    fn codex_chat_of_three(tag: &str) -> (FakeSession, RunSpec) {
+        let session = FakeSession::new(tag).started();
+        session.write_log(
+            "=== turn started: unix 300 ===\n\
+             {\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}\n\
+             {\"type\":\"turn.started\",\"turn_id\":\"turn-3\"}\n",
+        );
+        let bin = session.log.with_file_name("bin");
+        std::fs::create_dir_all(&bin).expect("stand-in directory");
+        std::os::unix::fs::symlink("/usr/bin/true", bin.join("python3")).expect("stand-in");
+
+        let mut run = spec(json!({}));
+        run.path = format!("{}:{}", bin.display(), run.path);
+        run.env
+            .push(("CODEX_API_KEY".into(), "stable-test-login".into()));
+        let auth_context = codex_auth_context(&run).expect("explicit key context");
+        let session = session.with_state(json!({
+            "codex_thread_id": "thread-1",
+            "codex_credential": "runtime:process:codex",
+            "codex_auth_context": auth_context,
+            "codex_turns": [
+                { "at": 100, "turn_id": "turn-1" },
+                { "at": 200, "turn_id": "turn-2" }
+            ],
+            "codex_turn_at": 300
+        }));
+        (session, run)
+    }
+
+    #[cfg(unix)]
+    fn turn_ids(state: &State) -> Vec<&str> {
+        state
+            .codex_turns
+            .iter()
+            .map(|turn| turn.turn_id.as_str())
+            .collect()
     }
 
     #[test]

@@ -12512,6 +12512,65 @@ mod tests {
         );
     }
 
+    /// The transcript dates a message in milliseconds and Codex's anchors date a launch in whole
+    /// seconds, so only a cut made through both shows that an edit finds the turn it asked for.
+    #[test]
+    fn editing_a_message_in_a_codex_chat_cuts_the_thread_at_the_turn_that_answered_it() {
+        let agents = scratch("rewind-codex");
+        agents.save("chat", spec("process:codex")).expect("save");
+        let sessions = agents.sessions();
+        let id = sessions
+            .create("chat", Backend::ProcessCodex, "/tmp", "one")
+            .expect("create")
+            .id;
+        for (asked, text) in [(100_900, "one"), (200_900, "two"), (300_900, "three")] {
+            let question = store::Turn {
+                at: asked,
+                ..store::user_turn(text)
+            };
+            let answer = store::Turn {
+                at: asked + 5_000,
+                ..store::assistant_turn(&TurnContent {
+                    text: format!("answer to {text}"),
+                    ..TurnContent::default()
+                })
+            };
+            for turn in [question, answer] {
+                sessions.append_turn("chat", &id, turn).expect("append");
+            }
+        }
+        let session = sessions.session("chat", &id);
+        session
+            .set_state(serde_json::json!({
+                "codex_thread_id": "thread-1",
+                "codex_turns": [
+                    { "at": 100, "turn_id": "turn-1" },
+                    { "at": 201, "turn_id": "turn-2" },
+                    { "at": 300, "turn_id": "turn-3" }
+                ]
+            }))
+            .expect("state");
+
+        for (seq, text, cut_at, anchors) in [(4, "three", "turn-3", 2), (2, "two", "turn-2", 1)] {
+            let edited = agents.rewind("chat", &id, seq).expect("rewind");
+            assert_eq!(edited.text, text);
+            let state = session.state().expect("state");
+            assert_eq!(state["codex_revert_before"], cut_at, "{state}");
+            assert_eq!(
+                state["codex_turns"].as_array().map(Vec::len),
+                Some(anchors),
+                "{state}"
+            );
+            assert_eq!(state["codex_thread_id"], "thread-1", "{state}");
+        }
+
+        agents.rewind("chat", &id, 0).expect("the first message");
+        let state = session.state().expect("state");
+        assert_eq!(state["reopen"], true, "a new thread is opened: {state}");
+        assert!(state.get("codex_thread_id").is_none(), "{state}");
+        let _ = std::fs::remove_dir_all(agents.config.root());
+    }
+
     /// An event pushed while the parent's turn has run one tool settles pinned after that tool,
     /// before the next one; an event pushed once the turn has settled is appended to it.
     #[test]
