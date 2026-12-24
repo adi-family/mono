@@ -7,6 +7,10 @@ export type TaskUiStatus = "open" | "blocked" | "done" | "archived";
 export interface TaskRow {
   id: string;
   title: string;
+  /**
+   * Null when the task has none. Undefined, like `input` and `result`, on a row whose list left them
+   * out: what the task holds is not known then, so it must be shown and edited from a `WholeTaskRow`.
+   */
   details?: string | null;
   status: string;
   effective: string;
@@ -25,6 +29,14 @@ export interface TaskRow {
   give_up_reason?: string | null;
   workflow_run?: string | null;
 }
+
+/** A task with everything it holds, as a node without GraphQL lists it and `loadTask` reads one. */
+export interface WholeTaskRow extends TaskRow {
+  details: string | null;
+}
+
+/** Each task's details by its id, `""` for one without: a list to search through, not to show. */
+export type TaskBodies = Record<string, string>;
 
 export interface TasksState {
   tasks: TaskRow[];

@@ -18,6 +18,7 @@ import { TaskStatusIcon } from "./TaskStatusIcon";
 export function TasksTableView({
   machine,
   hasAnyTasks,
+  searchPending,
   filters,
   activeFocusId,
   crumbs,
@@ -40,6 +41,7 @@ export function TasksTableView({
 }: {
   machine: string;
   hasAnyTasks: boolean;
+  searchPending: boolean;
   filters: TaskFilterState;
   activeFocusId: string | null;
   crumbs: TaskRow[];
@@ -230,6 +232,7 @@ export function TasksTableView({
         <TasksEmptyState
           machine={machine}
           hasAnyTasks={hasAnyTasks}
+          searchPending={searchPending}
           filters={filters}
           onResetFilters={onResetFilters}
           onShowAllStatuses={onShowAllStatuses}

@@ -1,7 +1,12 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { buildSchema, parse, type SelectionSetNode } from "graphql";
+
+import * as generated from "../graphql/generated/graphql";
+import { markRemoteGraphqlUnavailable, resetRemoteGraphqlCache } from "./graphql-client";
 import {
   boardColumnsFor,
   buildTaskIndex,
@@ -16,12 +21,15 @@ import {
   groupTasksByStatus,
   hasActiveExtraFilters,
   isDefaultStatusFilter,
+  loadTask,
+  loadTaskBodies,
   loadTasksWorkspace,
   NO_PROJECT_VALUE,
   toggleStatusFilter,
   toggleTaskSort,
   uiStatusOf,
   UNASSIGNED_VALUE,
+  type TaskBodies,
   type TaskRow,
 } from "./tasks";
 
@@ -443,4 +451,98 @@ test("loadTasksWorkspace fetches tasks, conversation counts, and projects in one
   assert.equal(state.tasks[0]?.id, "T-1");
   assert.deepEqual(state.counts, { "T-1": 2 });
   assert.equal(state.projects[0]?.id, "adi");
+});
+
+test("a document that answers with a list of tasks leaves out what each of them holds", () => {
+  const schema = buildSchema(
+    readFileSync(new URL("../../schema.graphql", import.meta.url), "utf8"),
+  );
+  const asked: Record<string, string[]> = {};
+  for (const document of Object.values(generated)) {
+    if (!(document instanceof generated.TypedDocumentString)) continue;
+    const { definitions } = parse(document.toString());
+    const fieldsOf = ({ selections }: SelectionSetNode): string[] =>
+      selections.flatMap((selection) => {
+        if (selection.kind === "Field") return [selection.name.value];
+        if (selection.kind === "InlineFragment") return fieldsOf(selection.selectionSet);
+        const spread = selection.name.value;
+        return definitions.flatMap((definition) =>
+          definition.kind === "FragmentDefinition" && definition.name.value === spread
+            ? fieldsOf(definition.selectionSet)
+            : [],
+        );
+      });
+    for (const definition of definitions) {
+      if (definition.kind !== "OperationDefinition") continue;
+      const root = schema.getRootType(definition.operation)!.getFields();
+      for (const field of definition.selectionSet.selections) {
+        if (field.kind !== "Field" || String(root[field.name.value].type) !== "[Task!]!") continue;
+        asked[definition.name!.value] = fieldsOf(field.selectionSet!).filter((name) =>
+          ["details", "input", "result"].includes(name),
+        );
+      }
+    }
+  }
+  assert.deepEqual(asked, {
+    Tasks: [],
+    TasksWorkspace: [],
+    TaskBodies: ["details"],
+    CreateTask: [],
+    UpdateTask: [],
+    CompleteTask: [],
+    ReopenTask: [],
+    ArchiveTask: [],
+    DeleteTask: [],
+    GiveUpTask: [],
+  });
+});
+
+test("a search looks through the details a list left out, once they are read", () => {
+  const index = buildTaskIndex(
+    [
+      makeTask({ id: "T-1", title: "Rotate the relay key" }),
+      makeTask({ id: "T-2", title: "Write the release notes", details: "Mention the harbour" }),
+      makeTask({ id: "T-3", title: "Count the containers", details: null }),
+    ],
+    {},
+  );
+  const find = (search: string, bodies?: TaskBodies) =>
+    filterTasks(
+      index,
+      null,
+      { ...defaultTaskFilters, search },
+      undefined,
+      defaultTaskSort,
+      [],
+      bodies,
+    ).tasks.map((task) => task.row.id);
+
+  assert.deepEqual(find("lighthouse"), []);
+  // What a row holds itself is as new as the row, and the bodies can be older.
+  const bodies = { "T-1": "Ask at the Lighthouse", "T-2": "the lighthouse", "T-3": "a lighthouse" };
+  assert.deepEqual(find("lighthouse", bodies), ["T-1"]);
+  assert.deepEqual(find("harbour", bodies), ["T-2"]);
+});
+
+test("a node without GraphQL gives one task, and the details of all, over REST", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    resetRemoteGraphqlCache();
+  });
+  markRemoteGraphqlUnavailable("old-box");
+  const noted = makeTask({ id: "T-1", title: "Rotate the relay key", details: "Ask first" });
+  const done = makeTask({ id: "T-2", title: "Count", details: null, result: { counted: 417 } });
+  const requested: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    requested.push(String(input));
+    return Response.json({ tasks: [noted, done] });
+  }) as typeof fetch;
+
+  const { signal } = new AbortController();
+  assert.deepEqual(await loadTask("old-box", "T-2")({ signal }), done);
+  assert.equal(await loadTask("old-box", "T-9")({ signal }), null);
+  assert.deepEqual(await loadTaskBodies("old-box")({ signal }), { "T-1": "Ask first", "T-2": "" });
+  assert.equal(requested.length, 3);
+  for (const url of requested) assert.match(url, /\/node\/old-box\/api\/tasks$/);
 });

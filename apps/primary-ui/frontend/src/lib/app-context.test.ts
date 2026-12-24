@@ -5,7 +5,7 @@ import type { Agent, Conversation } from "./app-chat";
 import { appContextHref, computeAppProgressContext } from "./app-context";
 import type { KnowledgeBaseDto } from "./knowledge";
 import type { SettingsProject } from "./settings-api";
-import type { TaskRow } from "./tasks";
+import type { TaskBodies, TaskRow } from "./tasks";
 
 function makeTask(id: string, overrides: Partial<TaskRow> = {}): TaskRow {
   return {
@@ -143,5 +143,20 @@ describe("app-context progress aggregation", () => {
     assert.equal(ctx.knowledgeBases.length, 1);
     assert.equal(ctx.totalNotes, 7);
     assert.equal(ctx.preferredAgent, "nosh-dev");
+  });
+
+  it("finds a task that refers to the app only in details its list left out", () => {
+    const found = (taskBodies?: TaskBodies) =>
+      computeAppProgressContext({
+        app: { id: "nosh", name: "Nosh" },
+        projects: [],
+        tasks: [makeTask("N-1"), makeTask("N-2")],
+        taskBodies,
+        conversations: [],
+        agents: [],
+        knowledgeBases: [],
+      }).tasks.total;
+    assert.equal(found(), 0);
+    assert.equal(found({ "N-1": "Speed up [[adi:app:nosh|Nosh]]", "N-2": "" }), 1);
   });
 });

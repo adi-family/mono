@@ -391,6 +391,8 @@ export type TimelineDayFeedProps = {
   source?: string;
   selectedTaskId: string | null;
   hasActiveFilters: boolean;
+  /** The task details are still being read, so a task can yet turn up. */
+  searchPending: boolean;
   onSelectTask: (taskId: string) => void;
   onResetFilters: () => void;
 };
@@ -400,6 +402,7 @@ export const TimelineDayFeed = memo(function TimelineDayFeed({
   source,
   selectedTaskId,
   hasActiveFilters,
+  searchPending,
   onSelectTask,
   onResetFilters,
 }: TimelineDayFeedProps) {
@@ -408,7 +411,9 @@ export const TimelineDayFeed = memo(function TimelineDayFeed({
   if (!hasAnyContent) {
     return (
       <Card data-slot="timeline-empty" className="p-8 text-center">
-        <p className="text-sm font-medium">No activity found for this period.</p>
+        <p className="text-sm font-medium">
+          {searchPending ? "Searching the task details…" : "No activity found for this period."}
+        </p>
         <p className="text-muted-foreground mt-1 text-xs">
           {hasActiveFilters
             ? "Try adjusting or clearing your filters to see tasks and sessions."

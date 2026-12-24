@@ -5,6 +5,7 @@ import {
   List,
   ListFilter,
   ListTree,
+  LoaderCircle,
   MessageSquare,
   Plus,
   Search,
@@ -44,6 +45,7 @@ export function TasksToolbar({
   visibleOptionalFilters,
   autoOpenFilter,
   hasFiltersToClear,
+  searchPending,
   onProjectChange,
   onToggleStatus,
   onClearStatuses,
@@ -64,6 +66,7 @@ export function TasksToolbar({
   visibleOptionalFilters: OptionalTaskFilterKey[];
   autoOpenFilter: OptionalTaskFilterKey | null;
   hasFiltersToClear: boolean;
+  searchPending: boolean;
   onProjectChange: (project: string) => void;
   onToggleStatus: (status: TaskUiStatus) => void;
   onClearStatuses: () => void;
@@ -360,7 +363,16 @@ export function TasksToolbar({
         </div>
 
         <label className="border-input bg-card/60 text-muted-foreground focus-within:border-foreground/30 focus-within:ring-ring flex h-8 min-w-44 items-center gap-2 rounded-lg border px-2.5 transition-colors focus-within:ring-2 sm:min-w-52">
-          <Search aria-hidden="true" strokeWidth={1.5} className="size-3.5 shrink-0" />
+          {searchPending ? (
+            <LoaderCircle
+              role="status"
+              aria-label="Searching the task details"
+              strokeWidth={1.5}
+              className="size-3.5 shrink-0 motion-safe:animate-spin"
+            />
+          ) : (
+            <Search aria-hidden="true" strokeWidth={1.5} className="size-3.5 shrink-0" />
+          )}
           <input
             aria-label="Search tasks"
             placeholder="Search tasks"

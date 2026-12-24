@@ -1,6 +1,6 @@
 import { cn } from "@design-system/ui";
 
-import type { EnrichedTask, TaskDetailState, TaskViewMode } from "../../lib/tasks";
+import type { EnrichedTask, TaskDetailState, TaskViewMode, WholeTaskRow } from "../../lib/tasks";
 import { TaskDetailPane } from "./TaskDetailPane";
 
 export function TasksDetailColumn({
@@ -43,7 +43,7 @@ export function TasksDetailColumn({
   onSelectParent: (parentId: string) => void;
   onOpenSubtask: (subtaskId: string) => void;
   onAddSubtask: () => void;
-  onEdit: () => void;
+  onEdit: (task: WholeTaskRow) => void;
   onComplete: (id: string, result?: unknown) => Promise<boolean>;
   onReopen: (id: string) => Promise<boolean>;
   onArchive: (id: string, cascade?: boolean) => Promise<boolean>;

@@ -5,8 +5,10 @@ import {
   UNASSIGNED_VALUE,
   type EnrichedTask,
   type FilteredTasksResult,
+  type TaskBodies,
   type TaskFilterState,
   type TaskIndex,
+  type TaskRow,
   type TaskSort,
   type TaskSortColumn,
   type TaskUiStatus,
@@ -93,6 +95,14 @@ export function hasActiveExtraFilters(filters: TaskFilterState): boolean {
   );
 }
 
+/**
+ * A task's details as far as they are loaded, to look for something in. `bodies` are read once and
+ * can be older than the task, so they stay apart from the rows, which are shown and edited.
+ */
+export function searchableDetails(row: TaskRow, bodies?: TaskBodies): string {
+  return (row.details === undefined ? bodies?.[row.id] : row.details) ?? "";
+}
+
 export function filterTasks(
   index: TaskIndex,
   focusId: string | null,
@@ -100,6 +110,7 @@ export function filterTasks(
   nowSec = Math.floor(Date.now() / 1000),
   sort: TaskSort = defaultTaskSort,
   projects: readonly SettingsProject[] = [],
+  bodies?: TaskBodies,
 ): FilteredTasksResult {
   const search = filters.search.trim().toLowerCase();
   // When searching at the top level, search across all tasks so deep subtasks are reachable by ID/title.
@@ -160,7 +171,7 @@ export function filterTasks(
 
     if (search) {
       const haystack =
-        `${row.id} ${row.title} ${row.project ?? ""} ${row.tag ?? ""} ${row.assignee ?? ""} ${row.details ?? ""}`.toLowerCase();
+        `${row.id} ${row.title} ${row.project ?? ""} ${row.tag ?? ""} ${row.assignee ?? ""} ${searchableDetails(row, bodies)}`.toLowerCase();
       if (!haystack.includes(search)) continue;
     }
 

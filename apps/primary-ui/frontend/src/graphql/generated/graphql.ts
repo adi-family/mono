@@ -1447,10 +1447,9 @@ export type RemoveProjectMutation = {
   }>;
 };
 
-export type TaskFieldsFragment = {
+export type TaskListFieldsFragment = {
   id: string;
   title: string;
-  details: string | null;
   status: string;
   effective: string;
   project: string | null;
@@ -1462,9 +1461,29 @@ export type TaskFieldsFragment = {
   childrenOpen: number;
   createdAt: number;
   updatedAt: number;
-  input: unknown;
   outputSchema: unknown;
+  giveUpReason: string | null;
+  workflowRun: string | null;
+};
+
+export type TaskFieldsFragment = {
+  details: string | null;
+  input: unknown;
   result: unknown;
+  id: string;
+  title: string;
+  status: string;
+  effective: string;
+  project: string | null;
+  cwd: string | null;
+  parent: string | null;
+  tag: string | null;
+  assignee: string | null;
+  childrenTotal: number;
+  childrenOpen: number;
+  createdAt: number;
+  updatedAt: number;
+  outputSchema: unknown;
   giveUpReason: string | null;
   workflowRun: string | null;
 };
@@ -1475,7 +1494,6 @@ export type TasksQuery = {
   tasks: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1487,9 +1505,7 @@ export type TasksQuery = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -1501,7 +1517,6 @@ export type TasksWorkspaceQuery = {
   tasks: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1513,9 +1528,7 @@ export type TasksWorkspaceQuery = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -1529,6 +1542,38 @@ export type TasksWorkspaceQuery = {
     archivedAt: number | null;
   }>;
 };
+
+export type TaskByIdQueryVariables = Exact<{
+  id: string;
+}>;
+
+export type TaskByIdQuery = {
+  task: {
+    details: string | null;
+    input: unknown;
+    result: unknown;
+    id: string;
+    title: string;
+    status: string;
+    effective: string;
+    project: string | null;
+    cwd: string | null;
+    parent: string | null;
+    tag: string | null;
+    assignee: string | null;
+    childrenTotal: number;
+    childrenOpen: number;
+    createdAt: number;
+    updatedAt: number;
+    outputSchema: unknown;
+    giveUpReason: string | null;
+    workflowRun: string | null;
+  } | null;
+};
+
+export type TaskBodiesQueryVariables = Exact<{ [key: string]: never }>;
+
+export type TaskBodiesQuery = { tasks: Array<{ id: string; details: string | null }> };
 
 export type TaskConversationsQueryVariables = Exact<{ [key: string]: never }>;
 
@@ -1592,7 +1637,6 @@ export type CreateTaskMutation = {
   createTask: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1604,9 +1648,7 @@ export type CreateTaskMutation = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -1620,7 +1662,6 @@ export type UpdateTaskMutation = {
   updateTask: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1632,9 +1673,7 @@ export type UpdateTaskMutation = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -1649,7 +1688,6 @@ export type CompleteTaskMutation = {
   completeTask: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1661,9 +1699,7 @@ export type CompleteTaskMutation = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -1677,7 +1713,6 @@ export type ReopenTaskMutation = {
   reopenTask: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1689,9 +1724,7 @@ export type ReopenTaskMutation = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -1706,7 +1739,6 @@ export type ArchiveTaskMutation = {
   archiveTask: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1718,9 +1750,7 @@ export type ArchiveTaskMutation = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -1735,7 +1765,6 @@ export type GiveUpTaskMutation = {
   giveUpTask: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1747,9 +1776,7 @@ export type GiveUpTaskMutation = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -1763,7 +1790,6 @@ export type DeleteTaskMutation = {
   deleteTask: Array<{
     id: string;
     title: string;
-    details: string | null;
     status: string;
     effective: string;
     project: string | null;
@@ -1775,9 +1801,7 @@ export type DeleteTaskMutation = {
     childrenOpen: number;
     createdAt: number;
     updatedAt: number;
-    input: unknown;
     outputSchema: unknown;
-    result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
   }>;
@@ -2017,12 +2041,11 @@ export const ProjectFieldsFragmentDoc = new TypedDocumentString(
     `,
   { fragmentName: "ProjectFields" },
 ) as unknown as TypedDocumentString<ProjectFieldsFragment, unknown>;
-export const TaskFieldsFragmentDoc = new TypedDocumentString(
+export const TaskListFieldsFragmentDoc = new TypedDocumentString(
   `
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -2034,13 +2057,39 @@ export const TaskFieldsFragmentDoc = new TypedDocumentString(
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }
     `,
+  { fragmentName: "TaskListFields" },
+) as unknown as TypedDocumentString<TaskListFieldsFragment, unknown>;
+export const TaskFieldsFragmentDoc = new TypedDocumentString(
+  `
+    fragment TaskFields on Task {
+  ...TaskListFields
+  details
+  input
+  result
+}
+    fragment TaskListFields on Task {
+  id
+  title
+  status
+  effective
+  project
+  cwd
+  parent
+  tag
+  assignee
+  childrenTotal
+  childrenOpen
+  createdAt
+  updatedAt
+  outputSchema
+  giveUpReason
+  workflowRun
+}`,
   { fragmentName: "TaskFields" },
 ) as unknown as TypedDocumentString<TaskFieldsFragment, unknown>;
 export const AgentsDocument = new TypedDocumentString(`
@@ -3263,13 +3312,12 @@ export const RemoveProjectDocument = new TypedDocumentString(`
 export const TasksDocument = new TypedDocumentString(`
     query Tasks {
   tasks {
-    ...TaskFields
+    ...TaskListFields
   }
 }
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3281,16 +3329,14 @@ export const TasksDocument = new TypedDocumentString(`
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<TasksQuery, TasksQueryVariables>;
 export const TasksWorkspaceDocument = new TypedDocumentString(`
     query TasksWorkspace {
   tasks {
-    ...TaskFields
+    ...TaskListFields
   }
   taskConversations {
     taskId
@@ -3308,10 +3354,9 @@ export const TasksWorkspaceDocument = new TypedDocumentString(`
   createdAt
   archivedAt
 }
-fragment TaskFields on Task {
+fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3323,12 +3368,48 @@ fragment TaskFields on Task {
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<TasksWorkspaceQuery, TasksWorkspaceQueryVariables>;
+export const TaskByIdDocument = new TypedDocumentString(`
+    query TaskById($id: String!) {
+  task(id: $id) {
+    ...TaskFields
+  }
+}
+    fragment TaskListFields on Task {
+  id
+  title
+  status
+  effective
+  project
+  cwd
+  parent
+  tag
+  assignee
+  childrenTotal
+  childrenOpen
+  createdAt
+  updatedAt
+  outputSchema
+  giveUpReason
+  workflowRun
+}
+fragment TaskFields on Task {
+  ...TaskListFields
+  details
+  input
+  result
+}`) as unknown as TypedDocumentString<TaskByIdQuery, TaskByIdQueryVariables>;
+export const TaskBodiesDocument = new TypedDocumentString(`
+    query TaskBodies {
+  tasks {
+    id
+    details
+  }
+}
+    `) as unknown as TypedDocumentString<TaskBodiesQuery, TaskBodiesQueryVariables>;
 export const TaskConversationsDocument = new TypedDocumentString(`
     query TaskConversations {
   taskConversations {
@@ -3382,13 +3463,12 @@ export const TaskCommentsDocument = new TypedDocumentString(`
 export const CreateTaskDocument = new TypedDocumentString(`
     mutation CreateTask($input: CreateTaskInput!) {
   createTask(input: $input) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3400,22 +3480,19 @@ export const CreateTaskDocument = new TypedDocumentString(`
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<CreateTaskMutation, CreateTaskMutationVariables>;
 export const UpdateTaskDocument = new TypedDocumentString(`
     mutation UpdateTask($input: UpdateTaskInput!) {
   updateTask(input: $input) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3427,22 +3504,19 @@ export const UpdateTaskDocument = new TypedDocumentString(`
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<UpdateTaskMutation, UpdateTaskMutationVariables>;
 export const CompleteTaskDocument = new TypedDocumentString(`
     mutation CompleteTask($id: String!, $result: JSON) {
   completeTask(id: $id, result: $result) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3454,22 +3528,19 @@ export const CompleteTaskDocument = new TypedDocumentString(`
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<CompleteTaskMutation, CompleteTaskMutationVariables>;
 export const ReopenTaskDocument = new TypedDocumentString(`
     mutation ReopenTask($id: String!) {
   reopenTask(id: $id) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3481,22 +3552,19 @@ export const ReopenTaskDocument = new TypedDocumentString(`
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<ReopenTaskMutation, ReopenTaskMutationVariables>;
 export const ArchiveTaskDocument = new TypedDocumentString(`
     mutation ArchiveTask($id: String!, $cascade: Boolean) {
   archiveTask(id: $id, cascade: $cascade) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3508,22 +3576,19 @@ export const ArchiveTaskDocument = new TypedDocumentString(`
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<ArchiveTaskMutation, ArchiveTaskMutationVariables>;
 export const GiveUpTaskDocument = new TypedDocumentString(`
     mutation GiveUpTask($id: String!, $reason: String!) {
   giveUpTask(id: $id, reason: $reason) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3535,22 +3600,19 @@ export const GiveUpTaskDocument = new TypedDocumentString(`
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<GiveUpTaskMutation, GiveUpTaskMutationVariables>;
 export const DeleteTaskDocument = new TypedDocumentString(`
     mutation DeleteTask($id: String!) {
   deleteTask(id: $id) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
-    fragment TaskFields on Task {
+    fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -3562,9 +3624,7 @@ export const DeleteTaskDocument = new TypedDocumentString(`
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<DeleteTaskMutation, DeleteTaskMutationVariables>;

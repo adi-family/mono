@@ -3,7 +3,7 @@ import type { Agent, Conversation } from "./app-chat";
 import type { HomeApp } from "./home-apps";
 import type { KnowledgeBaseDto } from "./knowledge";
 import type { SettingsProject } from "./settings-api";
-import { uiStatusOf, type TaskRow } from "./tasks";
+import { searchableDetails, uiStatusOf, type TaskBodies, type TaskRow } from "./tasks";
 
 export interface AppTaskProgress {
   total: number;
@@ -139,11 +139,13 @@ export function computeAppProgressContext(input: {
   app: Pick<HomeApp, "id" | "name" | "project" | "host">;
   projects: readonly SettingsProject[];
   tasks: readonly TaskRow[];
+  /** The details in which a task can refer to the app and which `tasks` do not hold. */
+  taskBodies?: TaskBodies;
   conversations: readonly Conversation[];
   agents: readonly Agent[];
   knowledgeBases: readonly KnowledgeBaseDto[];
 }): AppProgressContext {
-  const { app, projects, tasks, conversations, agents, knowledgeBases } = input;
+  const { app, projects, tasks, taskBodies, conversations, agents, knowledgeBases } = input;
   const appSlug = normalizeSlug(app.id);
 
   // 1. Resolve primary project + descendant sub-projects.
@@ -169,8 +171,8 @@ export function computeAppProgressContext(input: {
   const matchedTasks = tasks.filter((t) => {
     if (t.project && projectIds.has(t.project)) return true;
     if (t.tag && normalizeSlug(t.tag) === appSlug) return true;
-    if (textReferencesApp(t.title, app) || textReferencesApp(t.details ?? "", app)) return true;
-    return false;
+    if (textReferencesApp(t.title, app)) return true;
+    return textReferencesApp(searchableDetails(t, taskBodies), app);
   });
 
   let done = 0;

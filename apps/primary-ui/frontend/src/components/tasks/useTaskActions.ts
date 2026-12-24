@@ -8,12 +8,15 @@ import {
   deleteTask,
   giveUpTask,
   reopenTask,
+  taskBodiesKey,
   tasksWorkspaceKey,
   updateTask,
+  wholeTaskKey,
   type NewTaskInput,
   type TasksState,
   type TasksWorkspaceState,
   type UpdateTaskInput,
+  type WholeTaskRow,
 } from "../../lib/tasks";
 
 export function useTaskActions(source?: string) {
@@ -48,12 +51,32 @@ export function useTaskActions(source?: string) {
     }
   }
 
+  async function create(input: NewTaskInput) {
+    const next = await runAction(() => createTask(source, input));
+    if (next && input.details) void cache.invalidateQueries({ queryKey: taskBodiesKey(source) });
+    return next;
+  }
+
+  async function update(input: UpdateTaskInput) {
+    const { id, details } = input;
+    const next = await runAction(() => updateTask(source, input));
+    if (next && details !== undefined) {
+      // The list in the answer lacks them, so the pane would show the old ones until its next read.
+      cache.setQueryData<WholeTaskRow | null>(
+        wholeTaskKey(source, id),
+        (read) => read && { ...read, details },
+      );
+      void cache.invalidateQueries({ queryKey: taskBodiesKey(source) });
+    }
+    return next;
+  }
+
   return {
     busy,
     error,
     clearError: () => setError(null),
-    create: (input: NewTaskInput) => runAction(() => createTask(source, input)),
-    update: (input: UpdateTaskInput) => runAction(() => updateTask(source, input)),
+    create,
+    update,
     complete: (id: string, result?: unknown) => runAction(() => completeTask(source, id, result)),
     reopen: (id: string) => runAction(() => reopenTask(source, id)),
     archive: (id: string, cascade = false) => runAction(() => archiveTask(source, id, cascade)),

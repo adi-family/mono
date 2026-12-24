@@ -8,14 +8,17 @@ import {
   GiveUpTaskDocument,
   ProjectsDocument,
   ReopenTaskDocument,
+  TaskBodiesDocument,
+  TaskByIdDocument,
   TaskConversationsDocument,
   TaskDetailDocument,
   TasksDocument,
   TasksWorkspaceDocument,
   UpdateTaskDocument,
   type ProjectFieldsFragment,
+  type TaskByIdQuery,
   type TaskDetailQuery,
-  type TaskFieldsFragment,
+  type TaskListFieldsFragment,
   type TasksWorkspaceQuery,
 } from "../../graphql/generated/graphql";
 import { appApiBase } from "../app-api";
@@ -23,6 +26,7 @@ import { graphqlRequest, isRemoteGraphqlUnavailable } from "../graphql-client";
 import { loadSettingsProjects, type SettingsProject } from "../settings-api";
 import type {
   NewTaskInput,
+  TaskBodies,
   TaskComment,
   TaskCommentsState,
   TaskConversationsState,
@@ -31,6 +35,7 @@ import type {
   TasksState,
   TasksWorkspaceState,
   UpdateTaskInput,
+  WholeTaskRow,
 } from "./types";
 
 export class TasksApiError extends Error {
@@ -78,13 +83,17 @@ export const taskConversationsKey = (source?: string) =>
   ["tasks-conversations", source ?? ""] as const;
 export const taskDetailKey = (source: string | undefined, id: string | null) =>
   ["tasks-detail", source ?? "", id ?? ""] as const;
+/** A `WholeTaskRow`. An action refreshes it with the other `tasks-detail` reads. */
+export const wholeTaskKey = (source: string | undefined, id: string | null) =>
+  ["tasks-detail", source ?? "", "whole", id ?? ""] as const;
+export const taskBodiesKey = (source?: string) => ["tasks-bodies", source ?? ""] as const;
 export const taskProjectsKey = (source?: string) => ["tasks-projects", source ?? ""] as const;
 
-function mapTaskFragment(task: TaskFieldsFragment): TaskRow {
+/** Leaves the keys of what a list does not ask for out, so that they read as not loaded. */
+function mapTaskFragment(task: TaskListFieldsFragment): TaskRow {
   return {
     id: task.id,
     title: task.title,
-    details: task.details,
     status: task.status,
     effective: task.effective,
     project: task.project,
@@ -96,9 +105,7 @@ function mapTaskFragment(task: TaskFieldsFragment): TaskRow {
     children_open: task.childrenOpen,
     created_at: task.createdAt,
     updated_at: task.updatedAt,
-    input: task.input,
     output_schema: task.outputSchema,
-    result: task.result,
     give_up_reason: task.giveUpReason,
     workflow_run: task.workflowRun,
   };
@@ -123,6 +130,17 @@ export function mapTasksWorkspace(data: TasksWorkspaceQuery): TasksWorkspaceStat
     tasks: data.tasks.map(mapTaskFragment),
     counts,
     projects: data.projects.map(mapProjectFragment),
+  };
+}
+
+/** Map a `TaskById` GraphQL response into the task, or null if the node has no such task. */
+export function mapWholeTask({ task }: TaskByIdQuery): WholeTaskRow | null {
+  if (!task) return null;
+  return {
+    ...mapTaskFragment(task),
+    details: task.details,
+    input: task.input,
+    result: task.result,
   };
 }
 
@@ -192,6 +210,38 @@ export const loadTasks =
       // Older paired machines may not expose /api/graphql yet.
       if (isRemoteGraphqlUnavailable(source, cause)) {
         return tasksRequest<TasksState>(source, "/tasks", undefined, signal);
+      }
+      throw cause;
+    }
+  };
+
+/** Reads one task with its details, input and result, or null if the node has no such task. */
+export const loadTask =
+  (source: string | undefined, id: string) =>
+  async ({ signal }: { signal: AbortSignal }): Promise<WholeTaskRow | null> => {
+    try {
+      return mapWholeTask(await graphqlRequest(source, TaskByIdDocument, { id }, signal));
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        const { tasks } = await tasksRequest<TasksState>(source, "/tasks", undefined, signal);
+        const task = tasks.find((candidate) => candidate.id === id);
+        return task ? { ...task, details: task.details ?? null } : null;
+      }
+      throw cause;
+    }
+  };
+
+/** Reads the details of every task, several times the size of the list, to search through. */
+export const loadTaskBodies =
+  (source?: string) =>
+  async ({ signal }: { signal: AbortSignal }): Promise<TaskBodies> => {
+    const byId = (tasks: readonly Pick<TaskRow, "id" | "details">[]): TaskBodies =>
+      Object.fromEntries(tasks.map((task) => [task.id, task.details ?? ""]));
+    try {
+      return byId((await graphqlRequest(source, TaskBodiesDocument, undefined, signal)).tasks);
+    } catch (cause) {
+      if (isRemoteGraphqlUnavailable(source, cause)) {
+        return byId((await tasksRequest<TasksState>(source, "/tasks", undefined, signal)).tasks);
       }
       throw cause;
     }

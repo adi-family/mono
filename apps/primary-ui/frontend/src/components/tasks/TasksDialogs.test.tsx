@@ -7,11 +7,11 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 
-import type { TaskRow } from "../../lib/tasks";
+import type { WholeTaskRow } from "../../lib/tasks";
 import { readTasksSource, setTasksSource } from "../../lib/tasks-source";
 import { TasksDialogs, type TaskFormDialogState } from "./TasksDialogs";
 
-const task: TaskRow = {
+const task: WholeTaskRow = {
   id: "T-1",
   title: "Fix teh typo",
   details: "First notes",

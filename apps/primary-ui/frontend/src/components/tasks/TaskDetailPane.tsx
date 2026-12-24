@@ -36,9 +36,12 @@ import {
   type EnrichedTask,
   type TaskActivity,
   type TaskDetailState,
+  type WholeTaskRow,
 } from "../../lib/tasks";
 import { TaskActivityFeed } from "./TaskActivityFeed";
+import { TaskBodyState } from "./TasksStateViews";
 import { TaskStatusIcon } from "./TaskStatusIcon";
+import { useWholeTask } from "./useTaskBody";
 
 function ResultCompletionForm({
   taskId,
@@ -160,14 +163,15 @@ export function TaskDetailPane({
   onSelectParent: (parentId: string) => void;
   onOpenSubtask: (subtaskId: string) => void;
   onAddSubtask: () => void;
-  onEdit: () => void;
+  onEdit: (task: WholeTaskRow) => void;
   onComplete: (id: string, result?: unknown) => Promise<boolean>;
   onReopen: (id: string) => Promise<boolean>;
   onArchive: (id: string, cascade: boolean) => Promise<boolean>;
   onGiveUp: () => void;
   onDelete: () => void;
 }) {
-  const { row } = task;
+  const { body, editable, ...reading } = useWholeTask(source, task.row);
+  const row = { ...task.row, ...body };
   const [menuOpen, setMenuOpen] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
@@ -343,10 +347,11 @@ export function TaskDetailPane({
                 <button
                   type="button"
                   role="menuitem"
-                  disabled={busy}
+                  disabled={busy || !editable}
+                  title={editable ? undefined : "Available once the details are loaded"}
                   onClick={() => {
                     setMenuOpen(false);
-                    onEdit();
+                    if (editable) onEdit(editable);
                   }}
                   className="hover:bg-accent focus:bg-accent flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs outline-none disabled:opacity-50"
                 >
@@ -562,6 +567,7 @@ export function TaskDetailPane({
             )}
           </div>
         )}
+        <TaskBodyState {...reading} />
 
         {row.status === "open" && row.output_schema != null && (
           <div className="mt-1">

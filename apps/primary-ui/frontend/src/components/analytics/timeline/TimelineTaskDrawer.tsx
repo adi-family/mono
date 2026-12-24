@@ -32,7 +32,9 @@ import {
 } from "../../../lib/tasks";
 import { setTasksSource } from "../../../lib/tasks-source";
 import { ChatMarkdown } from "../../ChatMarkdown";
+import { TaskBodyState } from "../../tasks/TasksStateViews";
 import { TaskStatusIcon } from "../../tasks/TaskStatusIcon";
+import { useWholeTask } from "../../tasks/useTaskBody";
 
 export type TimelineTaskDrawerProps = {
   taskId: string | null;
@@ -54,6 +56,7 @@ export function TimelineTaskDrawer({
   onClose,
 }: TimelineTaskDrawerProps) {
   const selected = taskId ? enrichedById.get(taskId) : undefined;
+  const { body, loading, error, onRetry } = useWholeTask(source, selected?.row);
 
   useEffect(() => {
     if (!taskId) return;
@@ -84,7 +87,7 @@ export function TimelineTaskDrawer({
 
   if (!taskId || !selected) return null;
 
-  const { row } = selected;
+  const row = { ...selected.row, ...body };
   const projectLabel = row.project ? (projectPathById.get(row.project) ?? row.project) : null;
   const parentTask = row.parent ? enrichedById.get(row.parent) : undefined;
   const subtasks = (childrenByParent.get(row.id) ?? [])
@@ -230,6 +233,7 @@ export function TimelineTaskDrawer({
               </div>
             </section>
           )}
+          <TaskBodyState loading={loading} error={error} onRetry={onRetry} />
 
           {/* Result payload if completed with structured result */}
           {row.result != null && (

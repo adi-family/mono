@@ -38,7 +38,9 @@ import {
   type EntityConversationSummary,
 } from "../components/EntityActivityFeed";
 import { AppTileIcon } from "../components/home/AppTile";
+import { TaskBodyState } from "../components/tasks/TasksStateViews";
 import { TaskStatusIcon } from "../components/tasks/TaskStatusIcon";
+import { useTaskBodies } from "../components/tasks/useTaskBody";
 import { copyAdiRef, formatAdiRef, type AppAdiRef } from "../lib/adi-refs";
 import { getConversationIndex, savedConversationIndex, type Conversation } from "../lib/app-chat";
 import { newChatHref } from "../lib/app-chat-model";
@@ -79,6 +81,7 @@ import {
   formatRelativeAge,
   formatTimelineStamp,
   loadTasksWorkspace,
+  taskBodiesKey,
   tasksWorkspaceKey,
   uiStatusOf,
 } from "../lib/tasks";
@@ -1349,6 +1352,11 @@ function AppContextWorkspace({
     refetchInterval: 20_000,
     retry: false,
   });
+  const taskBodiesQuery = useTaskBodies(
+    source,
+    tasksQuery.data?.tasks ?? [],
+    matchedApp?.key ?? "",
+  );
 
   const conversationsQuery = useQuery({
     queryKey: appConversationsKey(source),
@@ -1376,6 +1384,7 @@ function AppContextWorkspace({
             app: matchedApp,
             projects: tasksQuery.data?.projects ?? [],
             tasks: tasksQuery.data?.tasks ?? [],
+            taskBodies: taskBodiesQuery.data,
             conversations: conversationsQuery.data?.conversations ?? [],
             agents,
             knowledgeBases: knowledgeQuery.data?.bases ?? [],
@@ -1385,6 +1394,7 @@ function AppContextWorkspace({
       matchedApp,
       tasksQuery.data?.projects,
       tasksQuery.data?.tasks,
+      taskBodiesQuery.data,
       conversationsQuery.data?.conversations,
       agents,
       knowledgeQuery.data?.bases,
@@ -1493,7 +1503,11 @@ function AppContextWorkspace({
     `${formatAdiRef(resolvedRef)} `,
   );
 
-  const refreshing = isFetching || tasksQuery.isFetching || conversationsQuery.isFetching;
+  const refreshing =
+    isFetching ||
+    tasksQuery.isFetching ||
+    taskBodiesQuery.isFetching ||
+    conversationsQuery.isFetching;
 
   function invalidateAll() {
     void queryClient.invalidateQueries({ queryKey: ["home-apps", "local"] });
@@ -1509,6 +1523,7 @@ function AppContextWorkspace({
 
   function handleRefresh() {
     invalidateAll();
+    void queryClient.invalidateQueries({ queryKey: taskBodiesKey(source) });
   }
 
   async function runLifecycle(label: string, fn: () => Promise<void>, notice: string) {
@@ -2185,10 +2200,19 @@ function AppContextWorkspace({
                 </div>
               ) : (
                 <p className="text-muted-foreground py-2 text-xs">
-                  {taskFilter === "open"
-                    ? "No open tasks for this app."
-                    : "No tasks linked to this app yet."}
+                  {tasksQuery.isLoading || taskBodiesQuery.isFetching
+                    ? "Loading tasks…"
+                    : taskFilter === "open"
+                      ? "No open tasks for this app."
+                      : "No tasks linked to this app yet."}
                 </p>
+              )}
+              {/* The list then lacks the tasks that refer to the app only in their details. */}
+              {taskBodiesQuery.isError && (
+                <TaskBodyState
+                  error={taskBodiesQuery.error}
+                  onRetry={() => void taskBodiesQuery.refetch()}
+                />
               )}
             </section>
 

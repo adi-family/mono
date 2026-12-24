@@ -1,4 +1,13 @@
-import { Calendar, CalendarRange, ChevronLeft, ChevronRight, Search, User, X } from "lucide-react";
+import {
+  Calendar,
+  CalendarRange,
+  ChevronLeft,
+  ChevronRight,
+  LoaderCircle,
+  Search,
+  User,
+  X,
+} from "lucide-react";
 
 import { Button, Input, cn } from "@design-system/ui";
 
@@ -36,6 +45,7 @@ export type TimelinePeriodBarProps = {
   selectedDayLabel: string | null;
   selectedBucketLabel: string | null;
   hasActiveFilters: boolean;
+  searchPending: boolean;
   onPresetChange: (preset: TimelinePeriodPreset) => void;
   onStepPeriod: (delta: -1 | 1) => void;
   onJumpToCurrent: () => void;
@@ -59,6 +69,7 @@ export function TimelinePeriodBar({
   selectedDayLabel,
   selectedBucketLabel,
   hasActiveFilters,
+  searchPending,
   onPresetChange,
   onStepPeriod,
   onJumpToCurrent,
@@ -278,7 +289,16 @@ export function TimelinePeriodBar({
         )}
 
         <label className="border-input text-muted-foreground focus-within:ring-ring ml-auto flex h-8 min-w-48 items-center gap-2 rounded-lg border bg-background px-2.5 focus-within:ring-2 sm:min-w-60">
-          <Search aria-hidden="true" strokeWidth={2} className="size-3.5 shrink-0" />
+          {searchPending ? (
+            <LoaderCircle
+              role="status"
+              aria-label="Searching the task details"
+              strokeWidth={2}
+              className="size-3.5 shrink-0 motion-safe:animate-spin"
+            />
+          ) : (
+            <Search aria-hidden="true" strokeWidth={2} className="size-3.5 shrink-0" />
+          )}
           <input
             aria-label="Filter timeline tasks and sessions"
             placeholder="Search tasks, sessions, agents…"

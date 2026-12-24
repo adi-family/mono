@@ -1,11 +1,17 @@
 import { ConfirmDialog } from "../settings/ConfirmDialog";
-import type { NewTaskInput, ProjectOption, TaskRow, UpdateTaskInput } from "../../lib/tasks";
+import type {
+  NewTaskInput,
+  ProjectOption,
+  TaskRow,
+  UpdateTaskInput,
+  WholeTaskRow,
+} from "../../lib/tasks";
 import { GiveUpDialog, TaskFormDialog } from "./TaskFormDialog";
 
 export type TaskFormDialogState =
   | { mode: "create"; defaultParent?: string | null; defaultProject?: string | null }
   // The row and not its id: the task can be deleted while it is edited.
-  | { mode: "edit"; task: TaskRow }
+  | { mode: "edit"; task: WholeTaskRow }
   | null;
 
 export function TasksDialogs({

@@ -15,9 +15,11 @@ import {
   collectProjectOptions,
   NO_PROJECT_VALUE,
   projectSubtreeIds,
+  searchableDetails,
   uiStatusOf,
   type EnrichedTask,
   type ProjectOption,
+  type TaskBodies,
   type TaskRow,
   type TaskUiStatus,
 } from "./tasks";
@@ -302,7 +304,6 @@ function parseStoredTaskRows(payload: unknown): TaskRow[] {
     rows.push({
       id: row.id,
       title: row.title,
-      details: typeof row.details === "string" ? row.details : null,
       status: row.status,
       effective: row.effective,
       project: typeof row.project === "string" ? row.project : null,
@@ -314,11 +315,15 @@ function parseStoredTaskRows(payload: unknown): TaskRow[] {
       children_open: typeof row.children_open === "number" ? row.children_open : 0,
       created_at: typeof row.created_at === "number" ? row.created_at : 0,
       updated_at: typeof row.updated_at === "number" ? row.updated_at : 0,
-      input: row.input,
       output_schema: row.output_schema,
-      result: row.result,
       give_up_reason: typeof row.give_up_reason === "string" ? row.give_up_reason : null,
       workflow_run: typeof row.workflow_run === "string" ? row.workflow_run : null,
+      // Without details the row is one that never had them loaded, and not a task that has none.
+      ...(row.details !== undefined && {
+        details: typeof row.details === "string" ? row.details : null,
+        input: row.input,
+        result: row.result,
+      }),
     });
   }
   return rows;
@@ -772,6 +777,8 @@ function runDurationMs(run: AgentRunInfo, startedAtMs: number, lastActivityMs: n
 
 export function computeWeekTimeline(params: {
   tasks: readonly TaskRow[] | undefined;
+  /** The details that `filters.search` looks through and `tasks` do not hold. */
+  taskBodies?: TaskBodies;
   taskChatCounts: Record<string, number> | undefined;
   projects: SettingsProject[] | undefined;
   agentsState: AgentsState | undefined;
@@ -846,7 +853,7 @@ export function computeWeekTimeline(params: {
     if (searchNeedle) {
       const pName = resolveProjectName(row.project);
       const haystack =
-        `${row.id} ${row.title} ${row.details ?? ""} ${row.tag ?? ""} ${row.assignee ?? ""} ${pName}`.toLowerCase();
+        `${row.id} ${row.title} ${searchableDetails(row, params.taskBodies)} ${row.tag ?? ""} ${row.assignee ?? ""} ${pName}`.toLowerCase();
       if (!haystack.includes(searchNeedle)) continue;
     }
     scopedTasks.push(item);

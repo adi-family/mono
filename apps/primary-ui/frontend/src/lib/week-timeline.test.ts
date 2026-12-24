@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { AgentsState, AllAgentRuns, SettingsProject } from "./analytics";
-import type { TaskRow } from "./tasks";
+import type { TaskBodies, TaskRow } from "./tasks";
 import {
   analyticsTabCodec,
   buildTimelineChartBuckets,
@@ -17,6 +17,7 @@ import {
   timelineActivityCodec,
   timelineDivisionCodec,
   timelinePresetCodec,
+  timelineTasksStore,
   toUnixMs,
   type TimelineFilters,
 } from "./week-timeline";
@@ -541,4 +542,71 @@ test("hourly buckets never invert endMs < startMs across DST transitions", () =>
       );
     }
   }
+});
+
+test("the timeline's search looks through the details its tasks were listed without", () => {
+  const task: TaskRow = {
+    id: "t-relay",
+    title: "Rotate the relay key",
+    status: "open",
+    effective: "ready",
+    children_total: 0,
+    children_open: 0,
+    created_at: localSec(2026, 11, 16, 9, 0),
+    updated_at: localSec(2026, 11, 16, 10, 0),
+  };
+  const found = (taskBodies?: TaskBodies) =>
+    computeWeekTimeline({
+      tasks: [task],
+      taskBodies,
+      taskChatCounts: {},
+      projects: [],
+      agentsState: undefined,
+      runsState: undefined,
+      period: defaultTimelinePeriod(NOW),
+      filters: { ...DEFAULT_FILTERS, search: "lighthouse" },
+      nowMs: NOW,
+    }).tasksCreated;
+  assert.equal(found(), 0);
+  assert.equal(found({ "t-relay": "Ask at the Lighthouse" }), 1);
+});
+
+test("stored tasks keep details that were not loaded apart from none", (context) => {
+  const listed = {
+    id: "T-1",
+    title: "Rotate the relay key",
+    status: "open",
+    effective: "ready",
+    project: null,
+    cwd: null,
+    parent: null,
+    tag: null,
+    assignee: null,
+    children_total: 0,
+    children_open: 0,
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_000,
+    output_schema: null,
+    give_up_reason: null,
+    workflow_run: null,
+  };
+  const rows: TaskRow[] = [
+    listed,
+    { ...listed, id: "T-2", details: null, input: null, result: null },
+    { ...listed, id: "T-3", details: "The blue ones", input: null, result: { counted: 417 } },
+  ];
+  const stored = JSON.stringify({ savedAt: NOW, payload: rows });
+  const localStorage = {
+    getItem: (key: string) => (key.endsWith(":stored") ? stored : null),
+    setItem() {},
+  };
+  (globalThis as { window?: unknown }).window = { localStorage };
+  context.after(() => {
+    delete (globalThis as { window?: unknown }).window;
+  });
+
+  const read = timelineTasksStore.read("stored")!.data;
+  assert.deepEqual(read, rows);
+  // A list that says the same must not draw the timeline again.
+  assert.equal(timelineTasksStore.replace("stored", structuredClone(rows)), read);
 });

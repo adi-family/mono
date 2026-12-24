@@ -5,10 +5,15 @@ import { useNavigate, useParams } from "react-router-dom";
 import { TasksBoardPane } from "../components/tasks/TasksBoardPane";
 import { TasksDetailColumn } from "../components/tasks/TasksDetailColumn";
 import { TasksDialogs, type TaskFormDialogState } from "../components/tasks/TasksDialogs";
-import { TasksErrorState, TasksLoadingState } from "../components/tasks/TasksStateViews";
+import {
+  TasksErrorState,
+  TasksLoadingState,
+  TasksSearchErrorBar,
+} from "../components/tasks/TasksStateViews";
 import { TasksTableView } from "../components/tasks/TasksTableView";
 import { TasksToolbar } from "../components/tasks/TasksToolbar";
 import { useTaskActions } from "../components/tasks/useTaskActions";
+import { useTaskBodies } from "../components/tasks/useTaskBody";
 import { TaskDetailDocument, TasksWorkspaceDocument } from "../graphql/generated/graphql";
 import { sourceName } from "../lib/app-chat-sources";
 import { useLinkedMachine } from "../lib/linked-machine";
@@ -140,9 +145,13 @@ function TasksWorkspace({ source }: { source?: string }) {
     [activeFocusId, index.byId],
   );
 
+  const searching = filters.search.trim().length > 0;
+  const bodiesQuery = useTaskBodies(source, rawTasks, filters.search);
+  const searchPending = searching && bodiesQuery.isFetching;
+
   const filtered = useMemo(
-    () => filterTasks(index, activeFocusId, filters, undefined, sort, projects),
-    [index, activeFocusId, filters, sort, projects],
+    () => filterTasks(index, activeFocusId, filters, undefined, sort, projects, bodiesQuery.data),
+    [index, activeFocusId, filters, sort, projects, bodiesQuery.data],
   );
 
   // Reset pagination slice when the list scope, filters, or sort order change.
@@ -326,6 +335,7 @@ function TasksWorkspace({ source }: { source?: string }) {
         visibleOptionalFilters={visibleOptionalFilters}
         autoOpenFilter={autoOpenFilter}
         hasFiltersToClear={hasFiltersToClear}
+        searchPending={searchPending}
         onProjectChange={(project) => {
           setFilters((current) => ({ ...current, project }));
           setFocusId(null);
@@ -347,6 +357,10 @@ function TasksWorkspace({ source }: { source?: string }) {
         onSwitchViewMode={switchViewMode}
         onNewTask={openNewTaskDialog}
       />
+
+      {searching && bodiesQuery.isError && (
+        <TasksSearchErrorBar error={bodiesQuery.error} onRetry={() => void bodiesQuery.refetch()} />
+      )}
 
       {tasksQuery.isPending && !tasksQuery.data ? (
         <TasksLoadingState machine={machine} />
@@ -382,6 +396,7 @@ function TasksWorkspace({ source }: { source?: string }) {
             <TasksTableView
               machine={machine}
               hasAnyTasks={rawTasks.length > 0}
+              searchPending={searchPending}
               filters={filters}
               activeFocusId={activeFocusId}
               crumbs={crumbs}
@@ -442,10 +457,9 @@ function TasksWorkspace({ source }: { source?: string }) {
                   defaultProject: selected.row.project ?? null,
                 });
               }}
-              onEdit={() => {
-                if (!selected) return;
+              onEdit={(task) => {
                 actions.clearError();
-                setFormDialog({ mode: "edit", task: selected.row });
+                setFormDialog({ mode: "edit", task });
               }}
               onComplete={async (id, result) => Boolean(await actions.complete(id, result))}
               onReopen={async (id) => Boolean(await actions.reopen(id))}

@@ -1,7 +1,8 @@
-fragment TaskFields on Task {
+# What a list shows of a task. A task's text is many times this size, so lists and the answers to
+# actions, which are lists too, leave out `details`, `input` and `result`.
+fragment TaskListFields on Task {
   id
   title
-  details
   status
   effective
   project
@@ -13,22 +14,27 @@ fragment TaskFields on Task {
   childrenOpen
   createdAt
   updatedAt
-  input
   outputSchema
-  result
   giveUpReason
   workflowRun
 }
 
+fragment TaskFields on Task {
+  ...TaskListFields
+  details
+  input
+  result
+}
+
 query Tasks {
   tasks {
-    ...TaskFields
+    ...TaskListFields
   }
 }
 
 query TasksWorkspace {
   tasks {
-    ...TaskFields
+    ...TaskListFields
   }
   taskConversations {
     taskId
@@ -36,6 +42,20 @@ query TasksWorkspace {
   }
   projects {
     ...ProjectFields
+  }
+}
+
+query TaskById($id: String!) {
+  task(id: $id) {
+    ...TaskFields
+  }
+}
+
+# Every task's text, to search through: megabytes on a busy node, so never polled or watched.
+query TaskBodies {
+  tasks {
+    id
+    details
   }
 }
 
@@ -88,43 +108,43 @@ query TaskComments($id: String!) {
 
 mutation CreateTask($input: CreateTaskInput!) {
   createTask(input: $input) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
 
 mutation UpdateTask($input: UpdateTaskInput!) {
   updateTask(input: $input) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
 
 mutation CompleteTask($id: String!, $result: JSON) {
   completeTask(id: $id, result: $result) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
 
 mutation ReopenTask($id: String!) {
   reopenTask(id: $id) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
 
 mutation ArchiveTask($id: String!, $cascade: Boolean) {
   archiveTask(id: $id, cascade: $cascade) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
 
 mutation GiveUpTask($id: String!, $reason: String!) {
   giveUpTask(id: $id, reason: $reason) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
 
 mutation DeleteTask($id: String!) {
   deleteTask(id: $id) {
-    ...TaskFields
+    ...TaskListFields
   }
 }
 

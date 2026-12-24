@@ -34,6 +34,7 @@ import {
   type TimelinePeriod,
   type TimelinePeriodPreset,
 } from "../../../lib/week-timeline";
+import { useTaskBodies } from "../../tasks/useTaskBody";
 import { TimelineBreakdownsGrid } from "./TimelineBreakdownsGrid";
 import { TimelineDailyChartCard } from "./TimelineDailyChartCard";
 import { TimelineDayFeed } from "./TimelineDayFeed";
@@ -138,6 +139,10 @@ export function WeekTimelineView({
     initialDataUpdatedAt: () => timelineTasksStore.read(viewId)?.savedAt,
   });
 
+  const searching = search.trim().length > 0;
+  const bodiesQuery = useTaskBodies(source, tasksQuery.data?.tasks ?? [], search);
+  const searchPending = searching && bodiesQuery.isFetching;
+
   const period = useMemo<TimelinePeriod>(
     () => ({
       preset,
@@ -169,6 +174,7 @@ export function WeekTimelineView({
     () =>
       computeWeekTimeline({
         tasks: tasksQuery.data?.tasks,
+        taskBodies: bodiesQuery.data,
         taskChatCounts: tasksQuery.data?.counts,
         projects: effectiveProjects,
         agentsState,
@@ -179,6 +185,7 @@ export function WeekTimelineView({
       }),
     [
       tasksQuery.data?.tasks,
+      bodiesQuery.data,
       tasksQuery.data?.counts,
       effectiveProjects,
       agentsState,
@@ -199,7 +206,7 @@ export function WeekTimelineView({
     projectFilter !== "all" ||
     agentFilter !== "all" ||
     activityFilter !== "all" ||
-    search.trim().length > 0 ||
+    searching ||
     selectedDayKey !== null ||
     selectedBucket !== null;
 
@@ -272,7 +279,8 @@ export function WeekTimelineView({
     (tasksQuery.isError && !tasksQuery.data) ||
     (Boolean(runsError) && !runsState) ||
     (Boolean(agentsError) && !agentsState && !runsState);
-  const partialError = tasksQuery.error ?? runsError ?? agentsError;
+  const partialError =
+    tasksQuery.error ?? runsError ?? agentsError ?? (searching ? bodiesQuery.error : null);
 
   if (initialLoading) {
     return (
@@ -326,6 +334,7 @@ export function WeekTimelineView({
             className="h-7 shrink-0 px-2.5 text-xs"
             onClick={() => {
               void tasksQuery.refetch();
+              if (searching) void bodiesQuery.refetch();
               onRetryRuns();
             }}
           >
@@ -343,6 +352,7 @@ export function WeekTimelineView({
         selectedDayLabel={selectedDayLabel}
         selectedBucketLabel={selectedBucket?.label ?? null}
         hasActiveFilters={hasActiveFilters}
+        searchPending={searchPending}
         onPresetChange={handlePresetChange}
         onStepPeriod={handleStepPeriod}
         onJumpToCurrent={handleJumpToCurrent}
@@ -385,6 +395,7 @@ export function WeekTimelineView({
         source={source}
         selectedTaskId={selectedTaskId}
         hasActiveFilters={hasActiveFilters}
+        searchPending={searchPending}
         onSelectTask={handleSelectTask}
         onResetFilters={handleResetFilters}
       />

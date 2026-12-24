@@ -31,6 +31,7 @@ import {
   type ProjectOption,
   type TaskRow,
   type UpdateTaskInput,
+  type WholeTaskRow,
 } from "../../lib/tasks";
 import { ChatMarkdown } from "../ChatMarkdown";
 import { AssigneeMultiSelect } from "./AssigneeMultiSelect";
@@ -121,8 +122,11 @@ export function TaskFormDialog({
 }: {
   source?: string;
   mode: "create" | "edit";
-  /** The task to edit, as it was when the dialog opened: what a save is compared with. */
-  task?: TaskRow;
+  /**
+   * The task to edit, as it was when the dialog opened: what a save is compared with. A row of a
+   * list lacks the details; the form would show none, and what is typed there replaces the text.
+   */
+  task?: WholeTaskRow;
   defaultParent?: string | null;
   defaultProject?: string | null;
   projects: readonly ProjectOption[];

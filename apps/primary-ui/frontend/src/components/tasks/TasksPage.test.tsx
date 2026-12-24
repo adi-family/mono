@@ -1,0 +1,410 @@
+/// <reference types="node" />
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test, type TestContext } from "node:test";
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { buildSchema, graphql } from "graphql";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+
+import { Tasks } from "../../pages/Tasks";
+
+const schema = buildSchema(
+  readFileSync(new URL("../../../schema.graphql", import.meta.url), "utf8"),
+);
+
+interface StoredTask {
+  id: string;
+  title: string;
+  details?: string;
+  result?: unknown;
+  status?: "open" | "done";
+  updatedAt?: number;
+}
+
+/** A node's task store behind `/api/graphql`, which answers with the fields it is asked for. */
+class FakeServer {
+  readonly answers: { operation: string; body: string }[] = [];
+  private asked = 0;
+  private readonly held = new Map<string, Promise<string | undefined>>();
+  private readonly tasks: { id: string; updatedAt: number }[];
+
+  constructor(tasks: StoredTask[]) {
+    this.tasks = tasks.map((task) => ({
+      status: "open",
+      effective: task.status === "done" ? "done" : "ready",
+      childrenTotal: 0,
+      childrenOpen: 0,
+      createdAt: 1_700_000_000,
+      updatedAt: 1_700_000_000,
+      ...task,
+    }));
+  }
+
+  /** Keeps the answers to `operation` back until the returned function is called. */
+  hold(operation: string): (failure?: string) => Promise<void> {
+    let release!: (failure?: string) => void;
+    this.held.set(operation, new Promise((resolve) => (release = resolve)));
+    return (failure) => {
+      this.held.delete(operation);
+      release(failure);
+      return this.settle();
+    };
+  }
+
+  /** Changes a task a minute after its last change, and answers with the list as an action does. */
+  change(id: string, changes: object) {
+    const task = this.find(id)!;
+    Object.assign(task, changes, { updatedAt: task.updatedAt + 60 });
+    return this.tasks;
+  }
+
+  private find(id: string) {
+    return this.tasks.find((task) => task.id === id);
+  }
+
+  private readonly root = {
+    agents: () => [],
+    projects: () => [],
+    taskConversations: () => [],
+    taskDetail: ({ id }: { id: string }) => ({
+      id,
+      conversations: [],
+      activity: [],
+      comments: [],
+    }),
+    tasks: () => this.tasks,
+    task: ({ id }: { id: string }) => this.find(id),
+    completeTask: ({ id, result }: { id: string; result?: unknown }) =>
+      this.change(id, { status: "done", effective: "done", result }),
+    updateTask: ({ input: { id, ...changes } }: { input: StoredTask }) => this.change(id, changes),
+  };
+
+  readonly fetch = async (url: string, init?: RequestInit) => {
+    this.asked += 1;
+    if (!url.endsWith("/graphql")) return Response.json({ error: "not here" }, { status: 404 });
+    const { query, variables } = JSON.parse(String(init?.body));
+    const operation = /\b(?:query|mutation) (\w+)/.exec(query)![1];
+    const answer = await graphql({
+      schema,
+      source: query,
+      rootValue: this.root,
+      variableValues: variables,
+    });
+    const failure = await this.held.get(operation);
+    const body = JSON.stringify(failure ? { errors: [{ message: failure }] } : answer);
+    this.answers.push({ operation, body });
+    return new Response(body, { headers: { "Content-Type": "application/json" } });
+  };
+
+  /** Lets go of the event loop until the page has nothing more to ask or to draw. */
+  async settle() {
+    for (let quiet = 0, asked = this.asked; quiet < 4; quiet += 1) {
+      await act(async () => new Promise((resolve) => setTimeout(resolve)));
+      if (asked !== this.asked) quiet = 0;
+      asked = this.asked;
+    }
+  }
+
+  asksFor(operation: string) {
+    return this.answers.filter((answer) => answer.operation === operation).length;
+  }
+}
+
+/** As much of a DOM node as React and the composer draw the page with and a test reads back. */
+class FakeNode {
+  namespaceURI = "http://www.w3.org/1999/xhtml";
+  style = {};
+  dataset = {};
+  value = "";
+  attributes: Record<string, string> = {};
+  parentNode?: FakeNode;
+  childNodes: FakeNode[] = [];
+  listeners: { type: string; listener: (event: object) => void }[] = [];
+  constructor(
+    readonly ownerDocument: object,
+    readonly tagName: string,
+    readonly nodeType = 1,
+    public nodeValue = "",
+  ) {}
+  addEventListener(type: string, listener: (event: object) => void) {
+    this.listeners.push({ type, listener });
+  }
+  setAttribute(name: string, value: string | boolean) {
+    this.attributes[name] = String(value);
+  }
+  removeAttribute(name: string) {
+    delete this.attributes[name];
+  }
+  focus() {}
+  showModal() {}
+  close() {}
+  appendChild(child: FakeNode) {
+    this.insertBefore(child);
+  }
+  insertBefore(child: FakeNode, next?: FakeNode) {
+    child.parentNode?.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(next ? this.childNodes.indexOf(next) : this.childNodes.length, 0, child);
+  }
+  removeChild(child: FakeNode) {
+    this.childNodes.splice(this.childNodes.indexOf(child), 1);
+    child.parentNode = undefined;
+  }
+  replaceChildren() {}
+  get textContent(): string {
+    return this.nodeValue + this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(text: string) {
+    this.childNodes = [];
+    this.nodeValue = text;
+  }
+  findAll(matches: (node: FakeNode) => boolean): FakeNode[] {
+    return this.childNodes.flatMap((child) => [
+      ...(matches(child) ? [child] : []),
+      ...child.findAll(matches),
+    ]);
+  }
+  /** The props React drew the node with: it hears typing only from a real DOM. */
+  get props(): Record<string, (event: object) => void> {
+    return Object.entries(this).find(([key]) => key.startsWith("__reactProps$"))![1];
+  }
+}
+
+/** Opens the Tasks page of this machine on `server`. */
+async function openTasks(context: TestContext, server: FakeServer, address = "/tasks") {
+  const document = {
+    nodeType: 9,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: (tag: string) => new FakeNode(document, tag),
+    createElementNS: (_namespace: string, tag: string) => new FakeNode(document, tag),
+    createTextNode: (text: string) => new FakeNode(document, "", 3, text),
+    createDocumentFragment: () => new FakeNode(document, "", 11),
+  };
+  const globals: Record<string, unknown> = {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    document,
+    window: { HTMLIFrameElement: class {}, clearTimeout },
+    HTMLElement: class {},
+    // The page then reads over HTTP, as it does while `/api/ws` is down.
+    WebSocket: undefined,
+    fetch: server.fetch,
+  };
+  const originals = Object.keys(globals).map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  );
+  Object.assign(globalThis, globals);
+
+  const cache = new QueryClient();
+  const page = new FakeNode(document, "div");
+  const root = createRoot(page as unknown as Element);
+  context.after(async () => {
+    await act(async () => root.unmount());
+    cache.clear();
+    for (const [name, original] of originals) {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  });
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={cache}>
+        <MemoryRouter initialEntries={[address]}>
+          <Routes>
+            <Route path="/tasks/:taskId?" element={<Tasks />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  );
+  await server.settle();
+
+  const get = (what: string, matches: (node: FakeNode) => boolean) => {
+    const [node] = page.findAll(matches);
+    assert.ok(node, `the page has ${what}`);
+    return node;
+  };
+  const button = (label: string) =>
+    get(
+      `a button ${label}`,
+      (node) =>
+        node.tagName === "button" &&
+        (node.attributes["aria-label"] === label || node.textContent === label),
+    );
+  return {
+    /** The ids of the listed tasks. */
+    listed: () =>
+      page
+        .findAll((node) => node.attributes["data-slot"] === "task-row")
+        .map((node) => node.attributes["data-task-id"]),
+    /** What the pane of the selected task says. */
+    detail: () =>
+      get("a pane", (node) => node.attributes["data-region"] === "task-detail").textContent,
+    text: () => page.textContent,
+    offers: (label: string) => !("disabled" in button(label).attributes),
+    async click(label: string) {
+      const node = button(label);
+      await act(async () => {
+        for (let at: FakeNode | undefined = node; at; at = at.parentNode)
+          for (const on of at.listeners)
+            if (on.type === "click")
+              on.listener({ type: "click", target: node, button: 0, preventDefault() {} });
+      });
+      await server.settle();
+    },
+    async select(id: string) {
+      const row = get(`a row ${id}`, (node) => node.attributes["data-task-id"] === id);
+      await act(async () => row.props.onClick({}));
+      await server.settle();
+    },
+    async search(text: string) {
+      const input = get("a search", (node) => node.attributes["aria-label"] === "Search tasks");
+      await act(async () => input.props.onChange({ target: { value: text } }));
+      await server.settle();
+    },
+    /** What the open form holds as the task's details. */
+    details: () => get("a field for details", (node) => node.attributes.name === "details").value,
+    async saveDetails(value: string) {
+      const field = get("a field for details", (node) => node.attributes.name === "details");
+      const dialog = get("a dialog", (node) => node.tagName === "dialog");
+      const [form] = dialog.findAll((node) => node.tagName === "form");
+      await act(async () => field.props.onChange({ target: { name: "details", value } }));
+      await act(async () => form.props.onSubmit({ preventDefault() {} }));
+      await server.settle();
+    },
+  };
+}
+
+const store = (): StoredTask[] => [
+  { id: "T-1", title: "Rotate the relay key", details: "Ask the harbour office first" },
+  { id: "T-2", title: "Write the release notes", details: "Mention the lighthouse" },
+  {
+    id: "T-3",
+    title: "Count the containers",
+    details: "Only the blue ones",
+    status: "done",
+    result: { counted: 417 },
+  },
+];
+
+test("the page loads the text of the open task and of no other", async (context) => {
+  const server = new FakeServer(store());
+  const page = await openTasks(context, server, "/tasks/T-3");
+  assert.match(page.detail(), /Only the blue ones/);
+  assert.match(page.detail(), /Completed result.*"counted": 417/s);
+
+  await page.select("T-1");
+  assert.match(page.detail(), /Ask the harbour office first/);
+  await page.click("More actions");
+  await page.click("Mark done");
+  assert.equal(server.asksFor("CompleteTask"), 1);
+
+  const sent = server.answers.map((answer) => answer.body).join("\n");
+  assert.match(sent, /Write the release notes/);
+  assert.doesNotMatch(sent, /lighthouse/);
+});
+
+test("a search looks through the details too, which it reads once", async (context) => {
+  const server = new FakeServer(store());
+  const page = await openTasks(context, server);
+  const answer = server.hold("TaskBodies");
+  await page.search("harbour");
+  assert.deepEqual(page.listed(), []);
+  assert.match(page.text(), /Searching the task details…/);
+  await answer();
+  assert.deepEqual(page.listed(), ["T-1"]);
+
+  await page.search("lighthouse");
+  assert.deepEqual(page.listed(), ["T-2"]);
+  await page.click("More actions");
+  await page.click("Mark done");
+  await page.search("");
+  await page.search("nowhere");
+  assert.match(page.text(), /No tasks match these filters/);
+  assert.equal(server.asksFor("TaskBodies"), 1);
+});
+
+test("a search that cannot read the details says so and can try again", async (context) => {
+  const server = new FakeServer(store());
+  const page = await openTasks(context, server);
+  const answer = server.hold("TaskBodies");
+  await page.search("harbour");
+  await answer("the store is locked");
+  assert.match(page.text(), /Couldn’t load the task details to search: the store is locked/);
+  await page.click("Try again");
+  assert.deepEqual(page.listed(), ["T-1"]);
+  assert.doesNotMatch(page.text(), /Couldn’t load/);
+});
+
+test("a search typed over one from a while ago reads the details again", async (context) => {
+  const server = new FakeServer(store());
+  const page = await openTasks(context, server);
+  await page.search("harbour");
+  server.change("T-2", { details: "Mention the pilot station" });
+  const { now } = Date;
+  context.after(() => {
+    Date.now = now;
+  });
+  Date.now = () => now() + 120_000;
+
+  const answer = server.hold("TaskBodies");
+  await page.search("pil");
+  await page.search("pilot");
+  assert.match(page.text(), /Searching the task details…/);
+  await answer();
+  assert.deepEqual(page.listed(), ["T-2"]);
+  assert.equal(server.asksFor("TaskBodies"), 2);
+});
+
+test("a task cannot be edited before its details are read", async (context) => {
+  const server = new FakeServer(store());
+  const answer = server.hold("TaskById");
+  const page = await openTasks(context, server, "/tasks/T-1");
+  assert.match(page.detail(), /Loading details…/);
+  await page.click("More actions");
+  assert.equal(page.offers("Edit task…"), false);
+
+  await answer("the store is locked");
+  assert.match(page.detail(), /Couldn’t load the task details: the store is locked/);
+  assert.equal(page.offers("Edit task…"), false);
+
+  await page.click("Try again");
+  assert.equal(page.offers("Edit task…"), true);
+  await page.click("Edit task…");
+  assert.equal(page.details(), "Ask the harbour office first");
+});
+
+test("a task opened again is not edited from the details it had last time", async (context) => {
+  const server = new FakeServer(store());
+  const page = await openTasks(context, server, "/tasks/T-1");
+  await page.select("T-2");
+  server.change("T-1", { details: "Ask the pilot station" });
+  // The list in the answer tells the page that T-1 has changed.
+  await page.click("More actions");
+  await page.click("Mark done");
+
+  const answer = server.hold("TaskById");
+  await page.select("T-1");
+  await page.click("More actions");
+  assert.equal(page.offers("Edit task…"), false);
+  await answer();
+  await page.click("Edit task…");
+  assert.equal(page.details(), "Ask the pilot station");
+});
+
+test("saved details are shown and found at once", async (context) => {
+  const server = new FakeServer(store());
+  const page = await openTasks(context, server, "/tasks/T-1");
+  await page.search("harbour");
+  await page.click("More actions");
+  await page.click("Edit task…");
+  const answer = server.hold("TaskById");
+  await page.saveDetails("Ask the pilot station");
+  assert.match(page.detail(), /Ask the pilot station/);
+  assert.deepEqual(page.listed(), []);
+  await answer();
+  assert.match(page.detail(), /Ask the pilot station/);
+});
