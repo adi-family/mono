@@ -35,6 +35,8 @@ export interface ChatComposerDockProps {
   onRemoveImage: (id: string) => void;
   imageError: string;
   onSend: (message: string, mode?: "regular" | "asap") => Promise<void>;
+  /** Sends a reply from a live voice call, which is not what is in the composer. */
+  onVoiceCommit: (text: string) => Promise<void>;
   onOpenConversation: (conversation: ConversationRef) => void;
   onCancelWaiting: (id: string) => void;
   cancellingWaits: string[];
@@ -59,6 +61,7 @@ export function ChatComposerDock({
   onRemoveImage,
   imageError,
   onSend,
+  onVoiceCommit,
   onOpenConversation,
   onCancelWaiting,
   cancellingWaits,
@@ -188,9 +191,7 @@ export function ChatComposerDock({
           chat={{
             agent: active?.agent ?? selected?.displayName ?? selected?.name,
             context: () => renderTurnsContext(snapshot?.turns),
-            onCommit: (text) => {
-              void onSend(text);
-            },
+            onCommit: onVoiceCommit,
           }}
           disabledReason={disabledReason}
           onBusyChange={setVoiceBusy}

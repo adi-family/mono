@@ -1,4 +1,12 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  startTransition,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 
@@ -108,10 +116,26 @@ function useComposerState() {
     setImageDrafts(next);
   }
 
-  function settleImage(key: string, id: string, upload: ImageUpload) {
+  function settleImage(id: string, upload: ImageUpload) {
+    // It may wait in another chat than the one it was added to, or have been removed.
+    const key = Object.keys(imageDraftsRef.current).find((each) =>
+      imageDraftsRef.current[each].some((image) => image.id === id),
+    );
+    if (key === undefined) return;
     updateImages(key, (images) =>
       images.map((image) => (image.id === id ? { id, name: image.name, ...upload } : image)),
     );
+  }
+
+  /** Moves what waits in one composer, files included, into another. */
+  function moveDraft(from: string, to: string) {
+    setDrafts(({ [from]: draft, ...current }) => ({
+      ...current,
+      [to]: [current[to], draft].filter(Boolean).join("\n\n"),
+    }));
+    const images = imageDraftsRef.current[from] ?? [];
+    updateImages(from, () => []);
+    updateImages(to, (current) => [...current, ...images]);
   }
 
   function addImages(files: File[]) {
@@ -125,13 +149,13 @@ function useComposerState() {
       updateImages(key, (images) => [...images, { id, name: file.name, status: "uploading" }]);
       void uploadImage(file, source).then(
         (image) =>
-          settleImage(key, id, {
+          settleImage(id, {
             status: "ready",
             attachmentId: image.id,
             mediaType: image.media_type,
             url: attachmentUrl(image.id, source),
           }),
-        (error: unknown) => settleImage(key, id, { status: "failed", error: errorText(error) }),
+        (error: unknown) => settleImage(id, { status: "failed", error: errorText(error) }),
       );
     }
   }
@@ -260,8 +284,8 @@ function useComposerState() {
           return next;
         });
         // `message` can hold more than the draft, as the page moves the contexts of MCP apps into
-        // it. It can also have nothing to do with the draft: a live voice call sends what was said,
-        // and the draft that was cleared for it has to come back too.
+        // it. It can also have nothing to do with the draft, which was cleared for it all the same
+        // and has to come back too.
         const unsentDraft = message.includes(submittedDraft.trim()) ? "" : submittedDraft;
         setDrafts((current) => ({
           ...current,
@@ -280,9 +304,10 @@ function useComposerState() {
   }
 
   /**
-   * Send a programmatic message (e.g. from an MCP App or interactive snippet `ui/message`) without
-   * clearing the user's active composer draft or stealing staged composer attachments, and awaiting
-   * the actual HTTP delivery so failures reject instead of producing false "Sent" receipts.
+   * Send a programmatic message (e.g. from an MCP App, an interactive snippet `ui/message` or a
+   * live voice call) without clearing the user's active composer draft or stealing staged composer
+   * attachments, and awaiting the actual HTTP delivery so failures reject instead of producing
+   * false "Sent" receipts.
    */
   async function sendProgrammaticMessage(
     message: string,
@@ -366,14 +391,14 @@ function useComposerState() {
           awaits: [],
         };
         queryClient.setQueryData(chatQueryKeys.snapshot(created, snapshotPageSize), optimisticPeek);
-        const createdKey = selectionKeyOf(created, created.agent, created.source);
-        // Carry the user's untouched composer draft onto the newly opened thread.
-        setDrafts((current) => {
-          const existingDraft = current[key];
-          if (!existingDraft) return current;
-          return { ...current, [createdKey]: current[createdKey] || existingDraft };
-        });
-        if (isCurrentSelection(key)) openConversation(created);
+        // The page turns into the new thread, and what waits in its composer goes along. The router
+        // changes the page in a transition, so the composer has to be emptied in the same one: an
+        // unaddressed chat page that is drawn with an empty composer opens the newest conversation.
+        if (isCurrentSelection(key))
+          startTransition(() => {
+            moveDraft(key, selectionKeyOf(created, created.agent, created.source));
+            openConversation(created);
+          });
       }
       setPendingSends((current) => {
         if (!(key in current)) return current;

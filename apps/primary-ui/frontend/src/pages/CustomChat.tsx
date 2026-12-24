@@ -158,6 +158,8 @@ export function CustomChat() {
   const [knownViewerId, setKnownViewerId] = useState<string | null>(null);
   const [flashedMessageId, setFlashedMessageId] = useState<string | null>(null);
 
+  const openRoomRef = useRef(roomId);
+  openRoomRef.current = roomId;
   const composerRef = useRef<HTMLDivElement>(null);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -542,7 +544,9 @@ export function CustomChat() {
   function appendDraftText(text: string) {
     setDraft((current) => {
       const next = [current.trimEnd(), text.trim()].filter(Boolean).join(" ");
-      setCaretOffset(next.length);
+      // The draft stays that of this room, but the caret is that of the room on the page: a spoken
+      // reply can be refused after another one was opened.
+      if (openRoomRef.current === roomId) setCaretOffset(next.length);
       return next;
     });
   }
@@ -1953,9 +1957,7 @@ export function CustomChat() {
             chat={{
               agent: room.title,
               context: () => renderRoomMessagesContext(room.messages),
-              onCommit: (text) => {
-                void handleSnippetSend(text);
-              },
+              onCommit: handleSnippetSend,
             }}
             disabledReason={sending ? "Sending message." : ""}
             onBusyChange={setVoiceBusy}

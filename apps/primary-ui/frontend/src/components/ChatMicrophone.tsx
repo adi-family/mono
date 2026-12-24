@@ -51,7 +51,8 @@ interface Clip {
 export interface ChatMicrophoneLiveChat {
   agent?: string;
   context?: () => string;
-  onCommit: (text: string) => void;
+  /** Sends what was said. If it rejects, the text goes to `onText` instead. */
+  onCommit: (text: string) => void | Promise<void>;
 }
 
 /**
@@ -193,9 +194,7 @@ export function ChatMicrophone({
           if (!session.cancelled) setState("live");
         },
         onCommit: (text) => {
-          if (!session.cancelled && text.trim()) {
-            currentChat.current?.onCommit(text);
-          }
+          if (!session.cancelled && text.trim()) void commit(text);
         },
         onError: (message) => {
           if (!session.cancelled) {
@@ -297,6 +296,21 @@ export function ChatMicrophone({
         );
         setState("idle");
       }
+    }
+  }
+
+  /**
+   * Sends the reply of a live call. The call is over then, and its agent has been told that the
+   * reply was sent, so if the chat refuses it, this is the only copy of what was said.
+   */
+  async function commit(text: string) {
+    // Of the chat that was spoken to: another one can be open by the time a refusal arrives.
+    const addText = currentOnText.current;
+    try {
+      await currentChat.current?.onCommit(text);
+    } catch {
+      addText(text);
+      setError("Your spoken reply was not sent. It is in the composer.");
     }
   }
 

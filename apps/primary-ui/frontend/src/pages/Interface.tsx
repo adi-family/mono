@@ -130,22 +130,30 @@ export function Interface() {
 
   const activeAppContexts = Object.entries(appContexts);
 
+  function withAppContexts(text: string): string {
+    const blocks = activeAppContexts.map(([, ctx]) => {
+      const parts: string[] = [];
+      if (ctx.text.trim()) parts.push(ctx.text.trim());
+      if (ctx.structuredContent) {
+        parts.push(`\`\`\`json\n${JSON.stringify(ctx.structuredContent, null, 2)}\n\`\`\``);
+      }
+      return `[Context from MCP App ${ctx.toolName} (${ctx.serverId})]\n${parts.join("\n")}`;
+    });
+    return [...blocks, text].join("\n\n");
+  }
+
   async function handleComposerSend(text: string, mode?: Parameters<typeof sendMessage>[1]) {
-    if (activeAppContexts.length > 0 && text.trim()) {
-      const blocks = activeAppContexts.map(([, ctx]) => {
-        const parts: string[] = [];
-        if (ctx.text.trim()) parts.push(ctx.text.trim());
-        if (ctx.structuredContent) {
-          parts.push(`\`\`\`json\n${JSON.stringify(ctx.structuredContent, null, 2)}\n\`\`\``);
-        }
-        return `[Context from MCP App ${ctx.toolName} (${ctx.serverId})]\n${parts.join("\n")}`;
-      });
-      setAppContexts({});
-      await sendMessage(`${blocks.join("\n\n")}\n\n${text}`, mode);
-      return;
-    }
     setAppContexts({});
-    await sendMessage(text, mode);
+    await sendMessage(text.trim() ? withAppContexts(text) : text, mode);
+  }
+
+  async function handleVoiceCommit(text: string) {
+    await sendProgrammaticMessage(withAppContexts(text));
+    // Only now, as a refused reply returns to the composer without them. An app may have attached
+    // a newer one since, which has not been sent.
+    setAppContexts((current) =>
+      Object.fromEntries(Object.entries(current).filter(([key, ctx]) => appContexts[key] !== ctx)),
+    );
   }
   const conversation = active && conversations.find((item) => sameConversation(item, active));
   const title = (() => {
@@ -364,6 +372,7 @@ export function Interface() {
         onRemoveImage={removeImage}
         imageError={imageError}
         onSend={handleComposerSend}
+        onVoiceCommit={handleVoiceCommit}
         onOpenConversation={openConversation}
         onCancelWaiting={(id) => {
           void cancelWaiting(id);
