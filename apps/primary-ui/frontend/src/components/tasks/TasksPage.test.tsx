@@ -151,6 +151,10 @@ class FakeNode {
   get target() {
     return this.attributes.target ?? "";
   }
+  /** React names an input this way, and a textarea with the attribute. */
+  set name(name: string) {
+    this.attributes.name = name;
+  }
   focus() {}
   showModal() {}
   close() {}
@@ -267,6 +271,11 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
     detail: () =>
       get("a pane", (node) => node.attributes["data-region"] === "task-detail").textContent,
     text: () => page.textContent,
+    /** Reads what the page shows again, as its polls do. */
+    async refresh() {
+      await act(async () => void cache.invalidateQueries());
+      await server.settle();
+    },
     offers: (label: string) => !("disabled" in button(label).attributes),
     async click(label: string) {
       await button(label).click();
@@ -304,12 +313,12 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
     },
     /** What the open form holds as the task's details. */
     details: () => get("a field for details", (node) => node.attributes.name === "details").value,
-    async typeDetails(value: string) {
-      const field = get("a field for details", (node) => node.attributes.name === "details");
-      await act(async () => field.props.onChange({ target: { name: "details", value } }));
+    async fill(name: string, value: string) {
+      const field = get(`a field ${name}`, (node) => node.attributes.name === name);
+      await act(async () => field.props.onChange({ target: { name, value } }));
     },
-    async saveDetails(value: string) {
-      await this.typeDetails(value);
+    /** Submits the open form. */
+    async save() {
       const dialog = get("a dialog", (node) => node.tagName === "dialog");
       const [form] = dialog.findAll((node) => node.tagName === "form");
       await act(async () => form.props.onSubmit({ preventDefault() {} }));
@@ -451,11 +460,25 @@ test("saved details are shown and found at once", async (context) => {
   await page.click("More actions");
   await page.click("Edit task…");
   const answer = server.hold("TaskById");
-  await page.saveDetails("Ask the pilot station");
+  await page.fill("details", "Ask the pilot station");
+  await page.save();
   assert.match(page.detail(), /Ask the pilot station/);
   assert.deepEqual(page.listed(), []);
   await answer();
   assert.match(page.detail(), /Ask the pilot station/);
+});
+
+test("an edit leaves alone what an agent changed while its form was open", async (context) => {
+  const server = new FakeServer(store());
+  const page = await openTasks(context, server, "/tasks/T-1");
+  await page.click("More actions");
+  await page.click("Edit task…");
+  server.change("T-1", { details: "Ask the pilot station", assignee: "solver" });
+  await page.refresh();
+  assert.match(page.detail(), /Rotate the relay key.*solver.*Ask the pilot station/s);
+  await page.fill("title", "Rotate both relay keys");
+  await page.save();
+  assert.match(page.detail(), /Rotate both relay keys.*solver.*Ask the pilot station/s);
 });
 
 for (const { how, click } of [
@@ -467,7 +490,7 @@ for (const { how, click } of [
     await page.click("More actions");
     await page.click("Edit task…");
     const typed = "Ask the pilot station, see [[adi:task:T-9@studio]]";
-    await page.typeDetails(typed);
+    await page.fill("details", typed);
     await page.click("Preview");
     await page.clickReference(click);
     await page.click("Write");
