@@ -39,6 +39,11 @@ const NODE_TOKEN_TTL_SECS = 365 * 24 * 60 * 60;
  * any of those connects should cost a D1 write.
  */
 const NODE_SEEN_RENEW_SECS = 30 * 24 * 60 * 60;
+/**
+ * How many expired rows a request deletes from each table at most. More than the one it adds, so that
+ * a backlog shrinks, and few enough that the requests after it do not have to wait for D1.
+ */
+const EXPIRED_ROWS_PER_REQUEST = 20;
 
 const READ_ONLY_CAP_SCOPES = [
   "status:read",
@@ -217,6 +222,43 @@ function isValidRedirectUri(uri: string): boolean {
     );
   } catch {
     return false;
+  }
+}
+
+/**
+ * Delete some of the rows that have expired. The worker has no cron trigger, so this runs in the
+ * background of the requests that can add rows over and over: opening the sign-in page, pairing or
+ * inviting a node, refreshing a token. A sign-in's codes and first token follow from those.
+ *
+ * A used refresh token stays until it expires, although it is refused long before that.
+ * `handleRevoke` still finds the grant by it, and a client whose token somebody else was first to use
+ * has no newer one to end the connection with. After that it goes even when its grant is in use,
+ * because that may go on for years and add a token every hour.
+ *
+ * Clients stay for good. One that registered long ago may come back to sign in, and with the rows of
+ * its last sign-in deleted, nothing tells it from one that never has.
+ */
+async function deleteExpired(env: Env, now: number): Promise<void> {
+  const expired = (table: string, condition = "") =>
+    env.MCP_STATE.prepare(
+      `DELETE FROM ${table} WHERE rowid IN
+         (SELECT rowid FROM ${table} WHERE expires_at < ? ${condition} LIMIT ?)`,
+    ).bind(now, EXPIRED_ROWS_PER_REQUEST);
+  try {
+    await env.MCP_STATE.batch([
+      expired("authorize_sessions"),
+      expired("auth_codes"),
+      // For a node older than the `nodes` table, its pairing code can be all that `isNodeRegistered`
+      // finds. Without it, anybody could claim the node's id.
+      expired(
+        "pairing_codes",
+        "AND EXISTS (SELECT 1 FROM nodes WHERE nodes.node_id = pairing_codes.node_id)",
+      ),
+      expired("node_join_codes"),
+      expired("refresh_tokens"),
+    ]);
+  } catch (error) {
+    console.error("cannot delete expired rows:", error);
   }
 }
 
@@ -416,6 +458,7 @@ async function handleAuthorizeGet(request: Request, env: Env, now: number): Prom
       now + PAIRING_TTL_SECS,
     )
     .run();
+  waitUntil(deleteExpired(env, now));
 
   const html = renderConsentPage(client.clientName, data, {
     sessionId,
@@ -984,6 +1027,7 @@ async function handleToken(request: Request, env: Env, now: number): Promise<Res
       ).bind(now, hash),
       pair.insert,
     ]);
+    waitUntil(deleteExpired(env, now));
     return pair.response;
   }
 
@@ -1240,6 +1284,7 @@ async function handleNodePair(request: Request, env: Env, now: number): Promise<
   )
     .bind(grantId, nodeId, nodeName, now)
     .run();
+  waitUntil(deleteExpired(env, now));
 
   const nodeToken = await signJwt<NodeTokenClaims>(
     { typ: "node", node_id: nodeId, iat: now, exp: now + NODE_TOKEN_TTL_SECS },
@@ -1343,6 +1388,7 @@ async function handleGrantInvite(request: Request, env: Env, now: number): Promi
   )
     .bind(joinCode, grantId, auth.nodeId, now + JOIN_CODE_TTL_SECS)
     .run();
+  waitUntil(deleteExpired(env, now));
 
   return Response.json({
     join_code: joinCode,

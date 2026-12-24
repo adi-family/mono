@@ -1,5 +1,5 @@
 import { applyD1Migrations, env, evictDurableObject } from "cloudflare:test";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Base64url, signJwt } from "../src/crypto";
 import { handleRequest } from "../src/router";
 import { shardNameForNode, type Env } from "../src/types";
@@ -40,7 +40,11 @@ function post(
 }
 
 /** Take a new client through pairing and consent. Returns the first tokens it gets. */
-async function connectClient(name: string, now: number): Promise<TokenPair> {
+async function connectClient(
+  name: string,
+  now: number,
+  bindings: Env = testEnv,
+): Promise<TokenPair> {
   const redirectUri = "https://chatgpt.com/callback";
   const verifier = "v".repeat(64);
   const registered = await post("/oauth/register", { redirect_uris: [redirectUri] }, now);
@@ -49,6 +53,8 @@ async function connectClient(name: string, now: number): Promise<TokenPair> {
     "/node/pair",
     { node_id: `node-${name}`, grant_id: `grant-${name}` },
     now,
+    undefined,
+    bindings,
   );
   const { pairing_code } = (await paired.json()) as { pairing_code: string };
   const consent = await post(
@@ -62,6 +68,8 @@ async function connectClient(name: string, now: number): Promise<TokenPair> {
       pairing_code,
     }),
     now,
+    undefined,
+    bindings,
   );
   const code = new URL(consent.headers.get("location")!).searchParams.get("code")!;
   const exchanged = await post(
@@ -73,16 +81,20 @@ async function connectClient(name: string, now: number): Promise<TokenPair> {
       redirect_uri: redirectUri,
     }),
     now,
+    undefined,
+    bindings,
   );
   expect(exchanged.status).toBe(200);
   return (await exchanged.json()) as TokenPair;
 }
 
-function refresh(refreshToken: string, now: number): Promise<Response> {
+function refresh(refreshToken: string, now: number, bindings: Env = testEnv): Promise<Response> {
   return post(
     "/oauth/token",
     new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }),
     now,
+    undefined,
+    bindings,
   );
 }
 
@@ -1785,3 +1797,189 @@ describe.each(["pairing code", "one click", "demo password"])(
     });
   },
 );
+
+describe("expired rows", () => {
+  const DAY = 24 * 60 * 60;
+  const TABLES = [
+    "authorize_sessions",
+    "auth_codes",
+    "pairing_codes",
+    "node_join_codes",
+    "refresh_tokens",
+  ];
+  const REQUESTS = [
+    "GET /oauth/authorize",
+    "POST /node/pair",
+    "POST /grant/invite",
+    "POST /oauth/token",
+  ] as const;
+  const db = testEnv.MCP_STATE;
+
+  // The router deletes after it has answered, so the tests keep the promise of every batch.
+  const batches: Promise<unknown>[] = [];
+  const watched: Env = {
+    ...testEnv,
+    MCP_STATE: {
+      prepare: (sql: string) => db.prepare(sql),
+      batch: (statements: D1PreparedStatement[]) => {
+        const batch = db.batch(statements);
+        batches.push(batch);
+        return batch;
+      },
+    } as unknown as D1Database,
+  };
+  const batchesDone = () => Promise.all(batches.splice(0));
+
+  // Each test is later than the one before it, whose last delete may still be under way.
+  let now = 1_840_000_000;
+  beforeEach(async () => {
+    now += 100 * DAY;
+    await db.batch(TABLES.map((table) => db.prepare(`DELETE FROM ${table}`)));
+  });
+
+  /** How many rows of each table have expired. */
+  async function expired(): Promise<Record<string, number>> {
+    const counts = await db.batch<{ n: number }>(
+      TABLES.map((table) =>
+        db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE expires_at < ?`).bind(now),
+      ),
+    );
+    return Object.fromEntries(TABLES.map((table, i) => [table, counts[i].results[0].n]));
+  }
+  const none = Object.fromEntries(TABLES.map((table) => [table, 0]));
+
+  /** Bring in a node and a client. Returns the requests they can add rows with, ready to send. */
+  async function newcomers(at: number, bindings = watched) {
+    const redirect_uri = "https://chatgpt.com/callback";
+    const registered = await post("/oauth/register", { redirect_uris: [redirect_uri] }, at);
+    const { client_id } = (await registered.json()) as { client_id: string };
+    const consent = new URLSearchParams({
+      response_type: "code",
+      client_id,
+      redirect_uri,
+      code_challenge: "c".repeat(43),
+      code_challenge_method: "S256",
+    });
+    const page = `https://mcp.withadi.dev/oauth/authorize?${consent}`;
+    const grant = { node_id: `node-${at}`, grant_id: `grant-${at}` };
+    const paired = await post("/node/pair", grant, at, undefined, watched);
+    const { node_token } = (await paired.json()) as { node_token: string };
+    const { refresh_token } = await connectClient(`client-${at}`, at, watched);
+    await batchesDone();
+    return {
+      "GET /oauth/authorize": () => handleRequest(new Request(page), bindings, at),
+      "POST /node/pair": () => post("/node/pair", grant, at, node_token, bindings),
+      "POST /grant/invite": () => post("/grant/invite", grant, at, node_token, bindings),
+      "POST /oauth/token": () => refresh(refresh_token, at, bindings),
+    };
+  }
+
+  it.each(REQUESTS)("are deleted after the next %s", async (request) => {
+    const today = await newcomers(now);
+    const past = await newcomers(now - 61 * DAY);
+    for (const send of Object.values(past)) await send();
+    await batchesDone();
+    expect(Object.values(await expired())).not.toContain(0);
+
+    expect((await today[request]()).status).toBe(200);
+    await batchesDone();
+    expect(await expired()).toEqual(none);
+  });
+
+  it("are deleted a few at a time", async () => {
+    const { "POST /node/pair": pair } = await newcomers(now);
+    await db
+      .prepare(
+        `INSERT INTO node_join_codes (code, grant_id, created_by_node_id, expires_at)
+         WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 50)
+         SELECT 'old-' || n, 'grant-old', 'node-old', ? FROM i`,
+      )
+      .bind(now - 1)
+      .run();
+    const left: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      await pair();
+      await batchesDone();
+      left.push((await expired()).node_join_codes);
+    }
+    expect(left).toEqual([30, 10, 0]);
+  });
+
+  it("can neither hold up a request nor fail it", async () => {
+    let failD1!: (reason: Error) => void;
+    const answer = new Promise<never>((_, reject) => {
+      failD1 = reject;
+    });
+    const stuck = {
+      prepare: (sql: string) =>
+        sql.startsWith("DELETE") ? { bind: () => "a delete" } : db.prepare(sql),
+      batch: (statements: unknown[]) =>
+        statements.includes("a delete") ? answer : db.batch(statements as D1PreparedStatement[]),
+    } as unknown as D1Database;
+    const requests = await newcomers(now, { ...testEnv, MCP_STATE: stuck });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const request of REQUESTS) {
+        expect((await requests[request]()).status, request).toBe(200);
+      }
+      failD1(new Error("D1 is down"));
+      const everyFailure = () => expect(logged).toHaveBeenCalledTimes(REQUESTS.length);
+      await vi.waitFor(everyFailure, { timeout: 4000 });
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it("do not include one in its last second, which still works", async () => {
+    const page = await (await newcomers(now - 10 * 60))["GET /oauth/authorize"]();
+    const session = page.headers.get("set-cookie")!.split(/[=;]/)[1];
+    expect(await expired()).toMatchObject({ auth_codes: 1 });
+
+    await newcomers(now);
+    expect(await expired()).toEqual(none);
+    const info = new Request(`https://mcp.withadi.dev/oauth/session/${session}`);
+    expect((await handleRequest(info, testEnv, now)).status).toBe(200);
+  });
+
+  it("do not include a used refresh token with time left, because it can still end the grant", async () => {
+    const issued = now - 60 * DAY;
+    const { refresh_token: used } = await connectClient(`client-${now}`, issued, watched);
+    const answer = await refresh(used, issued, watched);
+    const { refresh_token: current } = (await answer.json()) as TokenPair;
+    expect(await expired()).toMatchObject({ auth_codes: 1 });
+
+    expect((await refresh(current, now, watched)).status).toBe(200);
+    await batchesDone();
+    expect(await expired()).toEqual(none);
+    await post("/oauth/revoke", new URLSearchParams({ token: used }), now);
+    expect((await refresh(current, now)).status).toBe(400);
+  });
+
+  it("include the used refresh tokens of a connection that is still in use", async () => {
+    let token = (await connectClient(`client-${now}`, now - 90 * DAY, watched)).refresh_token;
+    for (const daysAgo of [60, 30, 0]) {
+      const answer = await refresh(token, now - daysAgo * DAY, watched);
+      token = ((await answer.json()) as TokenPair).refresh_token;
+    }
+    await batchesDone();
+    expect(await expired()).toEqual(none);
+    expect((await refresh(token, now)).status).toBe(200);
+  });
+
+  it("do not include a pairing code that is all the router has on a node", async () => {
+    const node_id = `node-old-${now}`;
+    await newcomers(now - DAY);
+    await db
+      .prepare(
+        `INSERT INTO pairing_codes (code, node_id, grant_id, label, scopes, expires_at)
+         VALUES ('OLD', ?, 'grant-old', '', '', ?)`,
+      )
+      .bind(node_id, now - DAY)
+      .run();
+
+    await newcomers(now);
+    expect(await expired()).toEqual({ ...none, pairing_codes: 1 });
+    // Were it gone, this would get somebody else a token for the node.
+    expect((await post("/node/pair", { node_id }, now)).status).toBe(401);
+  });
+});
