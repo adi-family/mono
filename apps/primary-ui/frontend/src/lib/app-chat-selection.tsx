@@ -22,16 +22,16 @@ import {
   getAgents,
   getFleetNodes,
   getUserConfig,
-  saveUserConfig,
   savedAgents,
   savedConversationIndex,
   savedFleetNodes,
   savedUserConfig,
+  updateUserConfig,
   type Agent,
   type ChatFolder,
   type ConversationIndex,
   type ConversationRef,
-  type UserConfig,
+  type UserConfigChange,
 } from "./app-chat";
 import { useLiveEndpoint, useLiveEndpoints, useRemoteGraphqlStates } from "./live-ws";
 import { errorText } from "./app-chat-errors";
@@ -77,6 +77,11 @@ import { reportEvent } from "./event-log";
 import { applyOverrides, entityOverrideKey, usePersonalOverrides } from "./personal-overrides";
 
 const noAgents: Agent[] = [];
+
+function withMember(list: string[], id: string, member: boolean): string[] {
+  if (list.includes(id) === member) return list;
+  return member ? [...list, id] : list.filter((entry) => entry !== id);
+}
 
 function useSelectionState() {
   const { pathname, search, state: locationState } = useLocation();
@@ -156,22 +161,23 @@ function useSelectionState() {
     initialData: () => savedUserConfig()?.data,
     initialDataUpdatedAt: () => savedUserConfig()?.savedAt,
   });
-  const featuredAgents = useMemo(
-    () => userConfigQuery.data?.featured_agents ?? [],
-    [userConfigQuery.data],
+  // The query holds only what the server answered. Edits it has not answered yet are replayed
+  // over that copy for the page, oldest first: a refresh that lands meanwhile cannot hide them,
+  // and one that fails leaves nothing in the cache that was never saved.
+  const [unsavedConfigChanges, setUnsavedConfigChanges] = useState<UserConfigChange[]>([]);
+  const userConfig = useMemo(
+    () =>
+      userConfigQuery.data &&
+      unsavedConfigChanges.reduce((config, change) => change(config), userConfigQuery.data),
+    [userConfigQuery.data, unsavedConfigChanges],
   );
-  const featuredUsers = useMemo(
-    () => userConfigQuery.data?.featured_users ?? [],
-    [userConfigQuery.data],
-  );
-  const chatFolders = useMemo(
-    () => userConfigQuery.data?.chat_folders ?? [],
-    [userConfigQuery.data],
-  );
-  const seenFindAgent = userConfigQuery.data?.seen_find_agent === true;
+  const featuredAgents = useMemo(() => userConfig?.featured_agents ?? [], [userConfig]);
+  const featuredUsers = useMemo(() => userConfig?.featured_users ?? [], [userConfig]);
+  const chatFolders = useMemo(() => userConfig?.chat_folders ?? [], [userConfig]);
+  const seenFindAgent = userConfig?.seen_find_agent === true;
   const featuredSet = useMemo(() => new Set(featuredAgents), [featuredAgents]);
   const featuredUserSet = useMemo(() => new Set(featuredUsers), [featuredUsers]);
-  const hasUserConfig = userConfigQuery.data !== undefined;
+  const hasUserConfig = userConfig !== undefined;
   const { states: remoteGraphqlStates } = useRemoteGraphqlStates(sourceList);
   const liveLegacyAgents = useLiveEndpoints(
     sourceList.map((source, position) => {
@@ -343,75 +349,87 @@ function useSelectionState() {
     setLastLaunchedAgent(launched);
   }
 
-  function saveNextUserConfig(optimistic: UserConfig) {
-    queryClient.setQueryData(chatQueryKeys.userConfig, optimistic);
-    void saveUserConfig(optimistic)
-      .then((saved) => {
+  function changeUserConfig(change: UserConfigChange) {
+    setUnsavedConfigChanges((unsaved) => [...unsaved, change]);
+    void (async () => {
+      try {
+        const saved = await updateUserConfig(change);
+        // A read that left before this write reached the server would put the older copy back.
+        await queryClient.cancelQueries({ queryKey: chatQueryKeys.userConfig });
         queryClient.setQueryData(chatQueryKeys.userConfig, saved);
-      })
-      .catch(() => {});
+      } catch (error) {
+        reportEvent({
+          level: "error",
+          area: "Chats",
+          message: `Could not save your starred agents, users and chat folders. ${errorText(error)}`,
+        });
+        // The write may have reached the server even though its answer did not come back.
+        void queryClient.invalidateQueries({ queryKey: chatQueryKeys.userConfig });
+      } finally {
+        setUnsavedConfigChanges((unsaved) => unsaved.filter((entry) => entry !== change));
+      }
+    })();
   }
 
-  function currentUserConfig(): UserConfig {
-    const cached = queryClient.getQueryData<UserConfig>(chatQueryKeys.userConfig);
-    return {
-      featured_agents: cached?.featured_agents ?? featuredAgents,
-      featured_users: cached?.featured_users ?? featuredUsers,
-      seen_find_agent: cached?.seen_find_agent ?? seenFindAgent,
-      chat_folders: cached?.chat_folders ?? chatFolders,
-    };
-  }
-
+  // A reorder has no smaller form than the whole list, so this, `updateFeaturedAgents` and
+  // `updateFeaturedUsers` replace their field with this tab's list. An entry another tab added
+  // since this tab last read is dropped: for that one field the last writer wins.
   function updateChatFolders(next: ChatFolder[]) {
-    const current = currentUserConfig();
-    saveNextUserConfig({ ...current, chat_folders: next });
+    changeUserConfig((config) => ({ ...config, chat_folders: next }));
   }
 
   function saveChatFolder(folder: ChatFolder) {
-    const current = currentUserConfig().chat_folders ?? [];
-    const exists = current.some((entry) => entry.id === folder.id);
-    const next = exists
-      ? current.map((entry) => (entry.id === folder.id ? folder : entry))
-      : [...current, folder];
-    updateChatFolders(next);
+    changeUserConfig((config) => {
+      const folders = config.chat_folders ?? [];
+      return {
+        ...config,
+        chat_folders: folders.some((entry) => entry.id === folder.id)
+          ? folders.map((entry) => (entry.id === folder.id ? folder : entry))
+          : [...folders, folder],
+      };
+    });
   }
 
   function deleteChatFolder(folderId: string) {
-    const current = currentUserConfig().chat_folders ?? [];
-    const next = current.filter((entry) => entry.id !== folderId);
-    if (next.length !== current.length) updateChatFolders(next);
+    changeUserConfig((config) => ({
+      ...config,
+      chat_folders: (config.chat_folders ?? []).filter((entry) => entry.id !== folderId),
+    }));
   }
 
   function updateFeaturedAgents(next: string[]) {
-    const deduped = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
-    const current = currentUserConfig();
-    saveNextUserConfig({ ...current, featured_agents: deduped });
+    const featured_agents = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
+    changeUserConfig((config) => ({ ...config, featured_agents }));
   }
 
+  // A star is sent as the state the click asked for, read off what the page showed. Flipping
+  // whatever the server holds would undo a star that another tab had already set.
   function toggleFeaturedAgent(item: Pick<Agent, "name" | "source">) {
     const id = agentFeatureId(item.name, item.source);
-    const current = currentUserConfig().featured_agents;
-    const next = current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id];
-    updateFeaturedAgents(next);
+    const starred = !featuredSet.has(id);
+    changeUserConfig((config) => ({
+      ...config,
+      featured_agents: withMember(config.featured_agents, id, starred),
+    }));
   }
 
   function updateFeaturedUsers(next: string[]) {
-    const deduped = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
-    const current = currentUserConfig();
-    saveNextUserConfig({ ...current, featured_users: deduped });
+    const featured_users = [...new Set(next.map((id) => id.trim()).filter(Boolean))];
+    changeUserConfig((config) => ({ ...config, featured_users }));
   }
 
   function toggleFeaturedUser(petname: string, source?: string) {
     const id = userFeatureId(petname, source);
-    const current = currentUserConfig().featured_users;
-    const next = current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id];
-    updateFeaturedUsers(next);
+    const starred = !featuredUserSet.has(id);
+    changeUserConfig((config) => ({
+      ...config,
+      featured_users: withMember(config.featured_users, id, starred),
+    }));
   }
 
   function markFindAgentSeen() {
-    const current = currentUserConfig();
-    if (current.seen_find_agent) return;
-    saveNextUserConfig({ ...current, seen_find_agent: true });
+    if (seenFindAgent) return;
+    changeUserConfig((config) => ({ ...config, seen_find_agent: true }));
   }
 
   return {

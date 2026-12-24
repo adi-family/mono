@@ -11,6 +11,7 @@ import {
   getConversations,
   getFleetNodes,
   getSteps,
+  getUserConfig,
   replyToConversation,
   startConversation,
   stopConversation,
@@ -28,12 +29,15 @@ import {
   queuedTurns,
   rewindConversation,
   sentWithPrevious,
+  updateUserConfig,
   type AgentPeek,
   type AgentTurn,
+  type UserConfig,
   savedAgents,
   savedConversation,
   savedConversationIndex,
   savedFleetNodes,
+  savedUserConfig,
   savedVoice,
 } from "./app-chat";
 import { groupErrorCount } from "./app-chat-activity";
@@ -1386,4 +1390,131 @@ test("getAgentConversationsPage paginates and filters a single agent's runs via 
     mineOnly.conversations.map((c) => c.runId),
     ["r4", "r3", "r2", "r1"],
   );
+});
+
+const workFolder = {
+  id: "work",
+  name: "Work",
+  include_types: ["agents"],
+  include_sources: [],
+  include_projects: [],
+  include_items: ["agent:designer"],
+  exclude_items: [],
+  order: [],
+};
+
+/**
+ * Keeps one user's config the way the endpoint does: a GET answers the stored copy and a POST
+ * replaces all of it. The request numbered `failing`, counted from one, is refused and stores
+ * nothing.
+ */
+function configServer(stored: Record<string, unknown>, failing?: number) {
+  const server = { stored };
+  let requests = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    if (++requests === failing) {
+      return Response.json({ ok: false, error: "The machine is restarting." }, { status: 503 });
+    }
+    if (init?.method === "POST") server.stored = JSON.parse(String(init.body));
+    return Response.json(server.stored);
+  }) as typeof fetch;
+  return server;
+}
+const requestMethods = () => calls.map((call) => call.init?.method);
+const starring = (id: string) => (config: UserConfig) => ({
+  ...config,
+  featured_agents: [...config.featured_agents, id],
+});
+
+test("a config change is made to the server's copy, so what this tab never read survives it", async () => {
+  const storage = browserStore();
+  const server = configServer({
+    featured_agents: ["designer"],
+    featured_users: ["alice"],
+    seen_find_agent: true,
+    chat_folders: [workFolder],
+  });
+  const expected = {
+    featured_agents: ["designer", "reviewer"],
+    featured_users: ["alice"],
+    seen_find_agent: true,
+    chat_folders: [workFolder],
+  };
+  assert.deepEqual(await updateUserConfig(starring("reviewer")), expected);
+  assert.deepEqual(
+    calls.map((call) => [call.init?.method, call.url]),
+    [
+      ["GET", "/api/app/user/me/config"],
+      ["POST", "/api/app/user/me/config"],
+    ],
+  );
+  assert.deepEqual(body(1), expected);
+  assert.deepEqual(server.stored, expected);
+  assert.deepEqual(savedUserConfig(storage)?.data, expected);
+});
+
+test("a config change sends nothing when the server's copy cannot be read, and a refused save is not kept as saved", async () => {
+  const storage = browserStore();
+  const stored = {
+    featured_agents: ["designer"],
+    featured_users: [],
+    seen_find_agent: false,
+    chat_folders: [workFolder],
+  };
+  configServer(stored);
+  await getUserConfig();
+
+  calls.length = 0;
+  configServer(stored, 1);
+  await assert.rejects(updateUserConfig(starring("reviewer")), /restarting/);
+  assert.deepEqual(requestMethods(), ["GET"]);
+
+  calls.length = 0;
+  configServer(stored, 2);
+  await assert.rejects(updateUserConfig(starring("reviewer")), /restarting/);
+  assert.deepEqual(requestMethods(), ["GET", "POST"]);
+  assert.deepEqual(savedUserConfig(storage)?.data, stored);
+});
+
+test("config changes made together are saved one at a time, each to what the one before stored", async () => {
+  const server = configServer({
+    featured_agents: [],
+    featured_users: [],
+    seen_find_agent: false,
+    chat_folders: [workFolder],
+  });
+  const first = updateUserConfig(starring("designer"));
+  const second = updateUserConfig(starring("reviewer"));
+  assert.deepEqual((await first).featured_agents, ["designer"]);
+  assert.deepEqual((await second).featured_agents, ["designer", "reviewer"]);
+  assert.deepEqual(requestMethods(), ["GET", "POST", "GET", "POST"]);
+  assert.deepEqual(server.stored.featured_agents, ["designer", "reviewer"]);
+  assert.deepEqual(server.stored.chat_folders, [workFolder]);
+});
+
+test("a config change that fails does not hold up or undo the one queued behind it", async () => {
+  const server = configServer(
+    { featured_agents: [], featured_users: [], seen_find_agent: false, chat_folders: [] },
+    1,
+  );
+  const first = updateUserConfig(starring("designer"));
+  const second = updateUserConfig(starring("reviewer"));
+  await assert.rejects(first, /restarting/);
+  assert.deepEqual((await second).featured_agents, ["reviewer"]);
+  assert.deepEqual(requestMethods(), ["GET", "GET", "POST"]);
+  assert.deepEqual(server.stored.featured_agents, ["reviewer"]);
+});
+
+test("a config change the server's copy already holds is not written again", async () => {
+  const stored = {
+    featured_agents: ["designer"],
+    featured_users: [],
+    seen_find_agent: true,
+    chat_folders: [workFolder],
+  };
+  configServer(stored);
+  const saved = await updateUserConfig((config) => ({ ...config, seen_find_agent: true }));
+  assert.deepEqual(saved, stored);
+  assert.deepEqual(requestMethods(), ["GET"]);
 });

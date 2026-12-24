@@ -139,12 +139,39 @@ export async function getUserConfig(signal?: AbortSignal): Promise<UserConfig> {
   return config;
 }
 
-export async function saveUserConfig(config: UserConfig): Promise<UserConfig> {
-  const payload = userConfigPayload(config);
-  writeSaved(savedUserConfigKey, payload);
-  const saved = userConfigOf(await request("/user/me/config", undefined, payload));
-  writeSaved(savedUserConfigKey, userConfigPayload(saved));
-  return saved;
+/**
+ * One edit to the config, as a function of the copy it is made to. While it is being saved it is
+ * also replayed over whatever copy this tab holds, which may be one that already has it, so
+ * applying it to its own result must change nothing.
+ */
+export type UserConfigChange = (config: UserConfig) => UserConfig;
+
+let userConfigUpdates: Promise<unknown> = Promise.resolve();
+
+/**
+ * Makes `change` to the copy the server holds now and answers what the server stored.
+ *
+ * The endpoint can only replace the whole config. A copy this tab read earlier lacks what another
+ * tab or device has saved since, and a tab that has read nothing holds only empty lists, so
+ * sending either one back deletes whatever it lacks. Reading first leaves another tab's save
+ * exposed only between this read and this write; closing that takes a conditional write, which
+ * the endpoint does not offer.
+ *
+ * This tab's updates run one at a time: a second one that read before the first had written
+ * would put back the copy without it.
+ */
+export function updateUserConfig(change: UserConfigChange): Promise<UserConfig> {
+  const update = userConfigUpdates.then(async () => {
+    const current = await getUserConfig();
+    const payload = userConfigPayload(change(current));
+    // Even a write that changes nothing replaces what another tab saved after the read above.
+    if (JSON.stringify(payload) === JSON.stringify(userConfigPayload(current))) return current;
+    const saved = userConfigOf(await request("/user/me/config", undefined, payload));
+    writeSaved(savedUserConfigKey, userConfigPayload(saved));
+    return saved;
+  });
+  userConfigUpdates = update.catch(() => undefined);
+  return update;
 }
 
 export function savedUserConfig(storage?: Storage): Saved<UserConfig> | undefined {
