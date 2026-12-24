@@ -1,11 +1,13 @@
 //! Local, durable diagnostics shared by processes. Separate from the event bus: reading an error
-//! never acknowledges a workflow event. Records expire after 30 days; at most 100,000 are kept.
+//! never acknowledges a workflow event. Records expire after 30 days, and only the newest 100,000
+//! are kept. That limit is applied once in every 256 ids rather than on each write, so up to 255
+//! records more than that can be in the table.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing_subscriber::{Layer, layer::Context};
@@ -18,6 +20,12 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS diagnostics (
  context TEXT NOT NULL, event_key TEXT UNIQUE);
  CREATE INDEX IF NOT EXISTS diagnostics_source ON diagnostics(source, id);
  CREATE INDEX IF NOT EXISTS diagnostics_time ON diagnostics(recorded_at);";
+
+/// How many ids apart the count limit is applied, and so one more than how far the table can run
+/// over it. The limit's cutoff is found by walking every row the table keeps, under the write lock
+/// of a database every process shares: applied on each write, that walk is about 4 ms of the 5 it
+/// takes to store a diagnostic once the table is full.
+const TRIM_EVERY: i64 = 256;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -98,16 +106,26 @@ impl Events {
             .as_millis()
             .min(i64::MAX as u128) as u64;
         let context = serde_json::to_string(&diagnostic.context).map_err(crate::Error::Encode)?;
-        conn.execute("INSERT OR IGNORE INTO diagnostics
+        let stored = conn.execute("INSERT OR IGNORE INTO diagnostics
             (recorded_at, level, source, area, message, context, event_key) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![now, diagnostic.level.as_str(), diagnostic.source, diagnostic.area,
                 diagnostic.message, context, diagnostic.event_key])?;
-        // Retention runs on writes as well as on daemon sweeps, so standalone producers stay bounded.
+        // Nothing else prunes this table, so retention runs on writes: a store that only
+        // standalone producers write to stays bounded as well.
         conn.execute(
-            "DELETE FROM diagnostics WHERE recorded_at < ?1 OR id <=
-            (SELECT id FROM diagnostics ORDER BY id DESC LIMIT 1 OFFSET 100000)",
+            "DELETE FROM diagnostics WHERE recorded_at < ?1",
             [now.saturating_sub(30 * 24 * 60 * 60 * 1000)],
         )?;
+        if stored == 1 && opens_block(&conn, conn.last_insert_rowid())? {
+            // The cutoff counts rows. The newest id less 100,000 would need no walk, but an
+            // ignored replay still uses up an id, so ids run ahead of the row count: a key
+            // replayed 100,000 times would have the next write drop every record there is.
+            conn.execute(
+                "DELETE FROM diagnostics WHERE id <=
+                (SELECT id FROM diagnostics ORDER BY id DESC LIMIT 1 OFFSET 100000)",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -152,6 +170,18 @@ impl Events {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
+}
+
+/// Whether the record just stored under `id` is the first in its block of [`TRIM_EVERY`] ids,
+/// which makes its write the one that applies the count limit. `id % TRIM_EVERY == 0` would be
+/// the same test if every id became a record, but a replayed `event_key` is ignored only after it
+/// has used up an id: the id a block starts on may belong to no record, and the limit would then
+/// pass that block by.
+fn opens_block(conn: &Connection, id: i64) -> Result<bool> {
+    let earlier_in_block = conn
+        .prepare("SELECT 1 FROM diagnostics WHERE id >= ?1 AND id < ?2")?
+        .exists([id - id % TRIM_EVERY, id])?;
+    Ok(!earlier_in_block)
 }
 
 /// Say something on stderr without ever panicking over it.
@@ -648,6 +678,115 @@ mod tests {
     #[test]
     fn complaining_never_panics() {
         complain("diagnostic storage failed: disk I/O error");
+    }
+
+    /// A scratch store that already holds `rows` records, written now under ids `1..=rows`. One
+    /// statement puts them there: through `report` 100,000 of them would be 100,000 commits.
+    fn seeded(tag: &str, rows: i64) -> (Events, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let conn = store.connect().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+            INSERT INTO diagnostics (recorded_at, level, source, area, message, context)
+            SELECT strftime('%s', 'now') * 1000, 'info', 'seed', 'test', 'seeded', 'null' FROM n",
+            [rows],
+        )
+        .unwrap();
+        (store, dir)
+    }
+
+    /// How many records the store holds, then the oldest and the newest id among them.
+    fn extent(store: &Events) -> (i64, i64, i64) {
+        store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT count(*), min(id), max(id) FROM diagnostics",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    fn failure(message: &str, event_key: Option<&str>) -> Diagnostic {
+        Diagnostic {
+            level: Level::Error,
+            source: "test".into(),
+            area: "test".into(),
+            message: message.into(),
+            context: Value::Null,
+            event_key: event_key.map(Into::into),
+        }
+    }
+
+    /// Finding the count limit's cutoff walks every row the table keeps, and every write did it.
+    #[test]
+    fn the_count_limit_is_applied_once_per_block_of_ids_not_on_every_write() {
+        let (store, dir) = seeded("count-limit", 100_010);
+        let report = |message: &str| store.report(&failure(message, None)).unwrap();
+
+        let opener = 100_010 - 100_010 % TRIM_EVERY + TRIM_EVERY;
+        for _ in 100_011..opener {
+            report("inside the block the seed ended in");
+        }
+        assert_eq!(
+            extent(&store),
+            (opener - 1, 1, opener - 1),
+            "a write inside a block drops nothing"
+        );
+
+        report("first of the next block");
+        assert_eq!(extent(&store), (100_000, opener - 99_999, opener));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An ignored replay still uses up an id, so the id a block starts on may belong to no record
+    /// at all. A limit that waited for that id would skip the block, and would never come for a
+    /// producer that reports every key twice and so stores only odd ids.
+    #[test]
+    fn replays_that_use_up_ids_do_not_postpone_the_count_limit() {
+        let (store, dir) = seeded("count-limit-replays", 100_010);
+        let replayed = failure("reported over and over", Some("once"));
+        for _ in 0..=TRIM_EVERY {
+            store.report(&replayed).unwrap();
+        }
+        assert_eq!(extent(&store), (100_011, 1, 100_011));
+
+        store.report(&failure("first of its block", None)).unwrap();
+        let newest = 100_012 + TRIM_EVERY;
+        assert_ne!(newest % TRIM_EVERY, 0, "a replay took the block's first id");
+        assert_eq!(extent(&store), (100_000, 13, newest));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Why the cutoff counts rows and is not the newest id less 100,000, which needs no walk: ids
+    /// run ahead of the row count by one for every ignored replay. A client that had replayed one
+    /// key 100,000 times would make the next write drop every record in the store.
+    #[test]
+    fn ids_used_up_by_replays_do_not_count_towards_the_limit() {
+        let (store, dir) = seeded("replayed-ids", 10);
+        store
+            .report(&failure("reported over and over", Some("once")))
+            .unwrap();
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100300)
+                INSERT OR IGNORE INTO diagnostics
+                (recorded_at, level, source, area, message, context, event_key)
+                SELECT 0, 'error', 'test', 'test', 'reported over and over', 'null', 'once' FROM n",
+                [],
+            )
+            .unwrap();
+
+        store.report(&failure("after the replays", None)).unwrap();
+        assert_eq!(extent(&store), (12, 1, 100_312));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
