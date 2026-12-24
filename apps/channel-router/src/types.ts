@@ -109,6 +109,12 @@ export interface OutboundReply {
   text: string;
 }
 
+/** A chat that its service has given another routing key. The old one is dead from then on. */
+export interface ChatMove {
+  from: string;
+  to: string;
+}
+
 /** What a chat sends to be linked. */
 export interface LinkAttempt {
   /** Empty if none was given. */
@@ -139,7 +145,18 @@ export interface ChannelAdapter {
   verify(req: Request, env: Env, now: number): Promise<boolean>;
   routingKey(payload: unknown): string | null;
   normalize(payload: unknown, connection: string): Promise<ChannelMessage[]>;
-  send(reply: OutboundReply, credential: unknown): Promise<void>;
+  /** `follow` is asked when the service refuses the reply because the chat has another routing key
+   * now. The rest of the reply goes there if it returns `true`, and nowhere if not: somebody else may
+   * have linked the chat under that key. */
+  send(
+    reply: OutboundReply,
+    credential: unknown,
+    follow?: (routingKey: string) => Promise<boolean>,
+  ): Promise<void>;
+  /** Returns the two keys if `payload` is the service's own word that a chat has moved, else `null`.
+   * The router moves the chat's link on the strength of it, so it must not be read from anything a
+   * person can write. Absent for a provider whose routing keys never change (Slack). */
+  chatMove?(payload: unknown): ChatMove | null;
   /** Returns the link code if `payload` is a link attempt (e.g. Telegram's `/start <code>`),
    * else `null`. Absent entirely for a provider whose link flow is a real redirect (Slack). */
   extractLinkCode?(payload: unknown): LinkAttempt | null;

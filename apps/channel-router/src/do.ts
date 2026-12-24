@@ -19,7 +19,7 @@ import {
   verifyNodeToken,
 } from "./state";
 import type { NodeTokenPayload } from "./state";
-import type { Allowlist, ChannelMessage, Connection, Env, Target } from "./types";
+import type { Allowlist, ChannelMessage, ChatMove, Connection, Env, Target } from "./types";
 
 /** Same shape of cap `adi-events`' spool uses: oldest dropped past it, since a node offline
  * long enough to overflow this has bigger problems than one dropped event. */
@@ -92,6 +92,8 @@ export class NodeConnection implements DurableObject {
         return this.refreshToken(request);
       case "/internal/connection/link":
         return this.link(request);
+      case "/internal/connection/move":
+        return this.move(request);
       case "/internal/connection/lookup":
         return this.lookupByRoutingKey(request);
       case "/internal/connection/get":
@@ -296,6 +298,31 @@ export class NodeConnection implements DurableObject {
     });
 
     return Response.json({ ok: true, connection: record });
+  }
+
+  // -- /internal/connection/move --------------------------------------------------------------
+
+  /** Take the connection linked under `from` along to `to`, unless one is linked there already.
+   * Answers which connection has `to` afterwards, `null` for none.
+   *
+   * The node is not told, and goes on listing the old key. The one frame it has for this is `linked`,
+   * and on that it forgets the owner of the chat and takes whoever writes next for the new one. */
+  private async move(request: Request): Promise<Response> {
+    const { from, to } = (await request.json()) as ChatMove;
+    const { storage } = this.ctx;
+    const taken = await storage.get<string>(`route:${to}`);
+    if (taken) return Response.json({ connection: taken });
+
+    const id = await storage.get<string>(`route:${from}`);
+    const record = id && (await storage.get<Connection>(`conn:${id}`));
+    if (!record) return Response.json({ connection: null });
+
+    // Writes with no `await` between them are stored together or not at all.
+    await Promise.all([
+      storage.put({ [`conn:${id}`]: { ...record, routing_key: to }, [`route:${to}`]: id }),
+      storage.delete(`route:${from}`),
+    ]);
+    return Response.json({ connection: id });
   }
 
   // -- /internal/connection/lookup -------------------------------------------------------------

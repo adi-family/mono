@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
 
+import type { NodeConnection } from "../src/do";
 import { PROVIDERS } from "../src/providers";
 import type { RegisterLimiter } from "../src/rate_limiter";
 import { handle } from "../src/router";
@@ -384,6 +385,254 @@ describe("routing", () => {
     for (const text of ["is the bild green?", "and the tests?"]) {
       expect((await nextFrame(ws)).message).toMatchObject({ text });
     }
+  });
+});
+
+/** The supergroup has an id of its own. Telegram names both ids twice: in the last message of the old
+ * group and in the first of the new one. */
+describe("a Telegram group that becomes a supergroup", () => {
+  type Side = "old" | "new";
+
+  let groups = 50_000;
+  /** A group that no other test has, and the id it gets as a supergroup. */
+  function newGroup(): { group: number; supergroup: number } {
+    const id = ++groups;
+    return { group: -id, supergroup: -1_000_000_000_000 - id };
+  }
+
+  function upgraded(ids: { group: number; supergroup: number }, side: Side): Promise<Response> {
+    const { group, supergroup } = ids;
+    const content =
+      side === "old"
+        ? { chat: { id: group }, migrate_to_chat_id: supergroup }
+        : { chat: { id: supergroup }, migrate_from_chat_id: group };
+    return webhook({ update_id: 10, message: { message_id: 10, from: { id: 1 }, ...content } });
+  }
+
+  async function linkedTo(chatId: number, node = `node-supergroup-${Math.random()}`) {
+    const registered = await register(node);
+    await startUpdate(chatId, registered.link_code);
+    fetchMock.mockClear();
+    return { node, ...registered };
+  }
+
+  async function ownerOf(chatId: number): Promise<string | null> {
+    const row = await env.ROUTING_KEYS.prepare(
+      "SELECT node_id FROM routing_keys WHERE provider = ? AND routing_key = ?",
+    )
+      .bind("telegram", String(chatId))
+      .first<{ node_id: string }>();
+    return row?.node_id ?? null;
+  }
+
+  async function post(path: string, token: string, body: unknown): Promise<Response> {
+    const request = new Request(`https://router.example${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    const res = await handle(request, env, NOW);
+    await res.clone().text();
+    return res;
+  }
+
+  /** Telegram, where the group is a supergroup already. */
+  function upgradedAtTelegram({ group, supergroup }: { group: number; supergroup: number }): void {
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const { chat_id } = JSON.parse(init?.body as string);
+      if (chat_id !== String(group)) return Response.json({ ok: true });
+      return Response.json(
+        {
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: group chat was upgraded to a supergroup chat",
+          parameters: { migrate_to_chat_id: supergroup },
+        },
+        { status: 400 },
+      );
+    });
+  }
+
+  function sent(): Array<{ chat_id: string; text: string }> {
+    return fetchMock.mock.calls.map(([, init]) => JSON.parse((init as RequestInit).body as string));
+  }
+
+  /** The texts of the messages that wait for the node. */
+  async function queuedFor(token: string, count: number): Promise<unknown[]> {
+    const ws = await subscribe(token);
+    expect((await nextFrame(ws)).type).toBe("linked");
+    const messages: unknown[] = [];
+    while (messages.length < count) {
+      const { type, message } = await nextFrame(ws);
+      expect(type).toBe("event");
+      messages.push(message);
+    }
+    return messages;
+  }
+
+  it.each<[string, Side[]]>([
+    ["in both, the old one first", ["old", "new"]],
+    ["in both, the new one first", ["new", "old"]],
+    ["twice in both", ["new", "old", "old", "new"]],
+    ["in the old one alone", ["old"]],
+    ["in the new one alone", ["new"]],
+  ])("stays connected when Telegram says so %s", async (_, sides) => {
+    const ids = newGroup();
+    const { group, supergroup } = ids;
+    const { node, token, connection } = await linkedTo(group);
+    await messageUpdate(group, "before", 2);
+    for (const side of sides) expect((await upgraded(ids, side)).status).toBe(200);
+    await messageUpdate(supergroup, "after", 12);
+
+    expect([await ownerOf(group), await ownerOf(supergroup)]).toEqual([null, node]);
+    // Not a second "linked" frame between the two: that one has a node forget the chat's owner.
+    expect(await queuedFor(token, 2)).toMatchObject([
+      { connection, thread: String(group), text: "before" },
+      { connection, thread: String(supergroup), text: "after" },
+    ]);
+
+    // Both are answered in the supergroup: the old one is closed.
+    for (const thread of [group, supergroup]) {
+      const answer = { connection, thread: String(thread), text: "hi" };
+      expect((await post("/send", token, answer)).status).toBe(200);
+    }
+    const inSupergroup = { chat_id: String(supergroup), text: "hi" };
+    expect(sent()).toEqual([inSupergroup, inSupergroup]);
+
+    expect((await post("/disconnect", token, { connection })).status).toBe(200);
+    expect(await ownerOf(supergroup)).toBeNull();
+  });
+
+  it("stays connected when both messages come at the same moment", async () => {
+    const ids = newGroup();
+    const { node, token } = await linkedTo(ids.group);
+    await Promise.all([upgraded(ids, "old"), upgraded(ids, "new")]);
+    expect([await ownerOf(ids.group), await ownerOf(ids.supergroup)]).toEqual([null, node]);
+    await messageUpdate(ids.supergroup, "after", 12);
+    expect(await queuedFor(token, 1)).toMatchObject([{ text: "after" }]);
+  });
+
+  it("delivers an answer that Telegram refuses under the old id, and the next question", async () => {
+    const ids = newGroup();
+    const { token, connection } = await linkedTo(ids.group);
+    upgradedAtTelegram(ids);
+
+    const answer = { connection, thread: String(ids.group), text: "hi" };
+    expect((await post("/send", token, answer)).status).toBe(200);
+    expect(sent().map(({ chat_id }) => chat_id)).toEqual(
+      [ids.group, ids.supergroup].map((id) => String(id)),
+    );
+
+    // Neither of Telegram's two messages about it has come.
+    await messageUpdate(ids.supergroup, "after", 12);
+    expect(await queuedFor(token, 1)).toMatchObject([{ text: "after" }]);
+  });
+
+  it("does not take a supergroup that somebody else has linked already", async () => {
+    const ids = newGroup();
+    const first = await linkedTo(ids.group);
+    const second = await linkedTo(ids.supergroup);
+    for (const side of ["old", "new"] as const) await upgraded(ids, side);
+    await messageUpdate(ids.supergroup, "for the second", 12);
+
+    const owners = [await ownerOf(ids.group), await ownerOf(ids.supergroup)];
+    expect(owners).toEqual([first.node, second.node]);
+    expect(await queuedFor(second.token, 1)).toMatchObject([{ connection: second.connection }]);
+
+    // Nor does an answer of the first get there.
+    upgradedAtTelegram(ids);
+    const { token, connection } = first;
+    const refused = await post("/send", token, { connection, text: "hi" });
+    expect(refused.status).toBe(502);
+    expect(await refused.text()).toContain("another ADI");
+    expect(sent().map(({ chat_id }) => chat_id)).toEqual([String(ids.group)]);
+  });
+
+  it("answers in a supergroup that the same node has linked anew", async () => {
+    const ids = newGroup();
+    const first = await linkedTo(ids.group);
+    const second = await linkedTo(ids.supergroup, first.node);
+    await upgraded(ids, "new");
+    upgradedAtTelegram(ids);
+
+    const { token, connection } = first;
+    expect((await post("/send", token, { connection, text: "hi" })).status).toBe(200);
+    expect(sent().at(-1)).toEqual({ chat_id: String(ids.supergroup), text: "hi" });
+
+    await messageUpdate(ids.supergroup, "after", 12);
+    const ws = await subscribe(token);
+    for (const id of [first.connection, second.connection]) {
+      expect(await nextFrame(ws)).toMatchObject({ type: "linked", connection: id });
+    }
+    expect((await nextFrame(ws)).message).toMatchObject({ connection: second.connection });
+  });
+
+  it("links nothing for a group that nobody has linked", async () => {
+    const ids = newGroup();
+    for (const side of ["old", "new"] as const) {
+      expect((await upgraded(ids, side)).status).toBe(200);
+    }
+    expect([await ownerOf(ids.group), await ownerOf(ids.supergroup)]).toEqual([null, null]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("finishes the move when the message is delivered again after a failure half-way", async () => {
+    const ids = newGroup();
+    const { node, token } = await linkedTo(ids.group);
+    const stub = env.NODE_CONNECTION.get(doId(env.NODE_CONNECTION, node, "telegram"));
+    await runInDurableObject(stub, (object: NodeConnection) => {
+      object.fetch = async () => {
+        Reflect.deleteProperty(object, "fetch"); // the next call gets through
+        return new Response("not found", { status: 404 });
+      };
+    });
+
+    // Telegram repeats whatever is not answered with a 200.
+    await expect(upgraded(ids, "old")).rejects.toThrow();
+    expect((await upgraded(ids, "old")).status).toBe(200);
+    await messageUpdate(ids.supergroup, "after", 12);
+    expect(await queuedFor(token, 1)).toMatchObject([{ text: "after" }]);
+  });
+
+  it("leaves the supergroup to others when the group is disconnected at that moment", async () => {
+    const ids = newGroup();
+    const { node, connection } = await linkedTo(ids.group);
+    // The first half of a /disconnect: the row in D1 is only deleted once this has answered.
+    const stub = env.NODE_CONNECTION.get(doId(env.NODE_CONNECTION, node, "telegram"));
+    const half = await stub.fetch("https://do/internal/disconnect", {
+      method: "POST",
+      body: JSON.stringify({ connection }),
+    });
+    expect(await half.json()).toMatchObject({ routing_key: String(ids.group) });
+
+    await upgraded(ids, "old");
+    const other = await linkedTo(ids.supergroup);
+    expect(await ownerOf(ids.supergroup)).toBe(other.node);
+  });
+
+  it("does not move for what somebody writes or quotes", async () => {
+    const { group } = newGroup();
+    const { node } = await linkedTo(group);
+    // Nobody has linked this one, so nothing but where the ids are read from protects the group.
+    const chat = { id: newGroup().supergroup };
+    for (const claim of [
+      { chat, migrate_from_chat_id: group },
+      { chat: { id: group }, migrate_to_chat_id: chat.id },
+    ]) {
+      const quoted = { message_id: 1, ...claim };
+      for (const content of [
+        { text: JSON.stringify(claim) },
+        { text: "hi", reply_to_message: quoted },
+        { text: "hi", external_reply: quoted },
+        { pinned_message: quoted },
+        { rich_message: { blocks: [{ type: "paragraph", text: "hi", ...claim }], ...claim } },
+        { caption: "hi", document: { file_id: "f", ...claim } },
+      ]) {
+        const message = { message_id: 2, chat, from: { id: 2 }, ...content };
+        expect((await webhook({ update_id: 13, message })).status).toBe(200);
+      }
+    }
+    expect([await ownerOf(group), await ownerOf(chat.id)]).toEqual([node, null]);
   });
 });
 

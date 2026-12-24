@@ -16,6 +16,9 @@
  *   (the regex below already strips the optional `@<bot>` mention), whether a human typed it or
  *   Telegram sent it automatically after a `?startgroup=<code>` link added the bot (ADI-MONO-125).
  *   An edit is read here, unlike in `normalize`: a code that was mistyped can be corrected.
+ * - `chatMove`: a group that becomes a supergroup (a topic, a public name or many members make it
+ *   one) gets a new id. A service message says so in the old chat and another in the new one, and
+ *   `sendMessage` to the old id is refused with the new one in the answer.
  * - `send`: `POST .../sendMessage` with the one bot token this deployment holds, to the topic the
  *   reply's thread names or, once Telegram refuses that, to the chat without one. A reply too long
  *   for one Telegram message goes out as several, in order; a refusal part-way throws like any
@@ -107,6 +110,10 @@ interface TelegramMessage extends Media {
   /** What Telegram's rich text editor sends, in place of `text`. */
   rich_message?: { blocks: RichBlock[] };
   reply_to_message?: { message_id: number };
+  /** In the last message of a group: the id of the supergroup it has become. */
+  migrate_to_chat_id?: number;
+  /** In the first message of that supergroup: the id of the group. */
+  migrate_from_chat_id?: number;
 }
 
 interface TelegramUpdate {
@@ -219,6 +226,19 @@ async function callBotApi(botToken: string, method: string, body: unknown): Prom
   }
 }
 
+/** The id of the supergroup, if Telegram refused a message because the group has become one. Reads
+ * the answer to its end either way, which frees its connection. */
+async function supergroupIn(refusal: Response): Promise<string | null> {
+  try {
+    const { parameters } = (await refusal.json()) as {
+      parameters?: { migrate_to_chat_id?: number };
+    };
+    return parameters?.migrate_to_chat_id ? String(parameters.migrate_to_chat_id) : null;
+  } catch {
+    return null; // not Telegram's JSON, but a proxy's error page
+  }
+}
+
 /** Telegram refuses a longer `text` outright (400, "message is too long"). Compared against
  * `length`, which counts UTF-16 units and so is never less than Telegram's count of characters. */
 const MAX_MESSAGE_LENGTH = 4096;
@@ -284,6 +304,18 @@ export const telegramAdapter: ChannelAdapter = {
     return code === null ? null : { code, thread: threadKey(found.message) };
   },
 
+  chatMove(payload) {
+    // Of the message itself only: one that quotes such a message holds the same two fields.
+    const { message } = payload as TelegramUpdate;
+    if (message?.migrate_to_chat_id) {
+      return { from: String(message.chat.id), to: String(message.migrate_to_chat_id) };
+    }
+    if (message?.migrate_from_chat_id) {
+      return { from: String(message.migrate_from_chat_id), to: String(message.chat.id) };
+    }
+    return null;
+  },
+
   async normalize(payload, connection) {
     const update = payload as TelegramUpdate;
     const found = messageOf(update);
@@ -328,14 +360,11 @@ export const telegramAdapter: ChannelAdapter = {
     ];
   },
 
-  async send(reply: OutboundReply, credential: unknown) {
+  async send(reply: OutboundReply, credential: unknown, follow) {
     const { botToken } = credential as TelegramCredential;
+    let chat = reply.routingKey;
     const post = (text: string, topic?: number) =>
-      callBotApi(botToken, "sendMessage", {
-        chat_id: reply.routingKey,
-        message_thread_id: topic,
-        text,
-      });
+      callBotApi(botToken, "sendMessage", { chat_id: chat, message_thread_id: topic, text });
     // The thread is whatever the node sent, and a topic of another chat means nothing in this one.
     const [chatId, messageThreadId] = (reply.thread ?? "").split(":");
     let topic = chatId === reply.routingKey ? Number(messageThreadId) || undefined : undefined;
@@ -343,13 +372,21 @@ export const telegramAdapter: ChannelAdapter = {
     const messages = splitReply(reply.text);
     for (const [index, text] of messages.entries()) {
       let res = await post(text, topic);
-      if (res.status === 400 && topic !== undefined) {
-        // Telegram refuses a topic that was closed or deleted since the question, and a chain of
-        // replies in a group without topics, which has a `message_thread_id` as well. It says so in
-        // words alone, so any 400 gets one try without the topic. Any other cause fails again.
-        topic = undefined;
-        await res.body?.cancel();
-        res = await post(text);
+      if (res.status === 400) {
+        const supergroup = await supergroupIn(res);
+        if (supergroup && !(await follow?.(supergroup))) {
+          throw new Error(
+            "telegram sendMessage failed: the group is a supergroup now, linked to another ADI or to none",
+          );
+        }
+        if (supergroup || topic !== undefined) {
+          // Telegram refuses a topic that was closed or deleted since the question, and a chain of
+          // replies in a group without topics, which has a `message_thread_id` as well. It says so in
+          // words alone, so any 400 gets one try without the topic. Any other cause fails again.
+          topic = undefined;
+          chat = supergroup ?? chat;
+          res = await post(text);
+        }
       }
       if (!res.ok) {
         throw new Error(

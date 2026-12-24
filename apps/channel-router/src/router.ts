@@ -6,7 +6,8 @@
  * - `POST /webhook/<provider>` -- verify the service's signature, resolve the routing key
  *   (chat id / team id) to a node via the `routing_keys` D1 table, forward to that node's DO.
  *   A `/start <code>` is a link attempt, not an ordinary message (§4's `extractLinkCode`), and
- *   is handled before `normalize` ever sees it.
+ *   is handled before `normalize` ever sees it. So is the news that a chat has another routing key
+ *   (`chatMove`), which moves its link there.
  * - `GET /link/<provider>` -- a real redirect-based install flow (Slack's "Add to Slack").
  *   Nobody needs it yet: Telegram links through its webhook instead.
  * - `POST /register` -- open to any node (ADI-MONO-125: a friend's install can't hold
@@ -46,6 +47,7 @@ import { doId } from "./types";
 import type {
   ChannelAdapter,
   ChannelMessage,
+  ChatMove,
   Connection,
   Env,
   LinkAttempt,
@@ -244,6 +246,43 @@ async function claimRoutingKey(
   return owner === node;
 }
 
+/** Take a chat's link along to the routing key the service has given it, unless that has one of its
+ * own. Returns the node that is linked under the new key afterwards, whoever that is.
+ *
+ * It can be called any number of times for one move, and at once. Each call goes all the way, so it
+ * also finishes one that failed between the two stores. D1 comes first because it alone sees every
+ * node, and can say whether the new key is free. */
+async function moveChat(
+  env: Env,
+  provider: string,
+  { from, to }: ChatMove,
+): Promise<string | null> {
+  await env.ROUTING_KEYS.prepare(
+    "UPDATE OR IGNORE routing_keys SET routing_key = ? WHERE provider = ? AND routing_key = ?",
+  )
+    .bind(to, provider, from)
+    .run();
+  const node = await routingKeyOwner(env, provider, to);
+  if (!node) return null;
+
+  const stub = env.NODE_CONNECTION.get(doId(env.NODE_CONNECTION, node, provider));
+  const res = await stub.fetch("https://do/internal/connection/move", {
+    method: "POST",
+    body: JSON.stringify({ from, to }),
+  });
+  const { connection } = (await res.json()) as { connection: string | null };
+  if (connection !== null) return node;
+
+  // A `/disconnect` came in between, and will delete the row of the old key. This one would keep
+  // everybody else from linking the chat, with no connection left to disconnect.
+  await env.ROUTING_KEYS.prepare(
+    "DELETE FROM routing_keys WHERE provider = ? AND routing_key = ? AND node_id = ?",
+  )
+    .bind(provider, to, node)
+    .run();
+  return null;
+}
+
 /** Park a signed link code in D1 under a short random handle and return the handle -- see
  * migrations/0002_link_codes.sql for why Telegram can't carry the signed code itself. Expired
  * rows are swept here rather than on a schedule: every register is a natural moment to. */
@@ -319,6 +358,12 @@ async function handleWebhook(
   const challenge = adapter.challengeResponse?.(payload) ?? null;
   if (challenge !== null) {
     return json({ challenge });
+  }
+
+  const move = adapter.chatMove?.(payload) ?? null;
+  if (move) {
+    await moveChat(env, providerId, move);
+    return json({ ok: true });
   }
 
   const routingKey = adapter.routingKey(payload);
@@ -635,15 +680,19 @@ async function handleSend(request: Request, env: Env, now: number): Promise<Resp
   }
 
   const thread = typeof body.thread === "string" ? body.thread : undefined;
+  const routingKey = connection.routing_key;
   try {
     if (status !== null) {
       // Absent for a provider with no such concept -- a no-op, not a failure, the same tolerance
       // the rest of this design gives an unrecognized optional thing.
-      const routingKey = connection.routing_key;
       if (thread) await adapter.setThinking?.({ routingKey, thread }, credential, status);
     } else {
-      const reply: OutboundReply = { routingKey: connection.routing_key, text: text!, thread };
-      await adapter.send(reply, credential);
+      const { node, provider } = payload;
+      await adapter.send(
+        { routingKey, text: text!, thread },
+        credential,
+        async (to) => (await moveChat(env, provider, { from: routingKey, to })) === node,
+      );
     }
   } catch (e) {
     return problem(502, `send failed: ${String(e)}`);

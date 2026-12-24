@@ -68,6 +68,22 @@ describe("telegram routingKey", () => {
   });
 });
 
+describe("telegram chatMove", () => {
+  it.each([
+    ["the last message of the group", { chat: { id: -555 }, migrate_to_chat_id: -1001234567890 }],
+    ["the first of the supergroup", { chat: { id: -1001234567890 }, migrate_from_chat_id: -555 }],
+  ])("reads both ids from %s", (_, message) => {
+    const move = telegramAdapter.chatMove!(update({ message_id: 1, ...message }));
+    expect(move).toEqual({ from: "-555", to: "-1001234567890" });
+  });
+
+  it("is null for any other update", () => {
+    const message = { message_id: 1, chat: { id: -555 }, text: "hi" };
+    expect(telegramAdapter.chatMove!(update(message))).toBeNull();
+    expect(telegramAdapter.chatMove!({ update_id: 1 })).toBeNull();
+  });
+});
+
 describe("telegram extractLinkCode", () => {
   it("extracts the code from /start <code>", () => {
     const payload = update({ message_id: 1, chat: { id: 555 }, text: "/start abc123" });
@@ -603,6 +619,80 @@ describe("telegram send -- topics", () => {
     const { sent } = stubTelegram(() => status);
     await expect(send(TOPIC, "hi there")).rejects.toThrow(`http ${status}`);
     expect(places(sent)).toEqual([[7, 8]]);
+  });
+});
+
+describe("telegram send -- a group that became a supergroup", () => {
+  const GROUP = "-555";
+  const SUPERGROUP = "-1001234567890";
+  const LONG = Array.from({ length: 1500 }, (_, i) => `${10_000 + i} `).join(""); // three messages
+
+  /** Telegram, where the group becomes a supergroup once it has taken `before` messages. Returns
+   * what each chat has taken, what was refused, and all responses. */
+  function stubTelegram(before: number) {
+    const taken: Array<{ chat_id: string; message_thread_id?: number; text: string }> = [];
+    const refused: string[] = [];
+    const responses: Response[] = [];
+    const answer = (body: unknown, status: number) => {
+      responses.push(Response.json(body, { status }));
+      return responses.at(-1)!;
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const message = JSON.parse(init?.body as string);
+        if (message.chat_id === GROUP && taken.length >= before) {
+          refused.push(message.chat_id);
+          return answer({ ok: false, parameters: { migrate_to_chat_id: Number(SUPERGROUP) } }, 400);
+        }
+        taken.push(message);
+        return answer({ ok: true }, 200);
+      }),
+    );
+    return { taken, refused, responses };
+  }
+
+  function send(text: string, follow?: (routingKey: string) => Promise<boolean>): Promise<void> {
+    const reply = { routingKey: GROUP, thread: `${GROUP}:7`, text };
+    return telegramAdapter.send(reply, { botToken: "bot-token" }, follow);
+  }
+
+  it("goes on there with a long reply, and says nothing twice", async () => {
+    const { taken, refused, responses } = stubTelegram(1);
+    const follow = vi.fn(async () => true);
+    await send(LONG, follow);
+    expect(taken.map(({ chat_id, message_thread_id }) => [chat_id, message_thread_id])).toEqual([
+      [GROUP, 7],
+      [SUPERGROUP, undefined],
+      [SUPERGROUP, undefined],
+    ]);
+    expect(taken.map(({ text }) => text).join("")).toBe(LONG);
+    expect(refused).toEqual([GROUP]);
+    expect(follow.mock.calls).toEqual([[SUPERGROUP]]);
+    expect(responses.map((res) => res.bodyUsed)).toEqual([true, true, true, true]);
+  });
+
+  it.each([
+    ["the router says no", async () => false],
+    ["there is nobody to ask", undefined],
+  ])("sends nothing there when %s", async (_, follow) => {
+    const { taken } = stubTelegram(0);
+    await expect(send("hi", follow)).rejects.toThrow("is a supergroup now");
+    expect(taken).toEqual([]);
+  });
+
+  it.each([
+    ["another reason", '{"ok":false,"parameters":{"retry_after":5}}'],
+    ["no reason", "{}"],
+    ["a page that is not Telegram's", "<html>Bad Request</html>"],
+  ])("does not ask to move over a refusal with %s", async (_, body) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { status: 400 })),
+    );
+    const follow = vi.fn(async () => true);
+    await expect(send("hi", follow)).rejects.toThrow("http 400");
+    expect(follow).not.toHaveBeenCalled();
   });
 });
 

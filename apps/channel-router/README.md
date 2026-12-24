@@ -34,7 +34,7 @@ happen before a node is even known.
 | Route | Method | Who calls it | What it does |
 | --- | --- | --- | --- |
 | `GET /` · `GET /health` | GET | anyone | JSON: service name, enabled providers. |
-| `POST /webhook/<provider>` | POST | the service | Verify the service's signature, resolve the routing key to a node via the `routing_keys` D1 table, forward the event to that node's `NodeConnection` Durable Object. A `/start <code>` (Telegram) is a link attempt, not an ordinary message -- consumed here, never reaches `normalize`. Always `200`s once the signature checks out: delivery to the node isn't on this request's critical path. |
+| `POST /webhook/<provider>` | POST | the service | Verify the service's signature, resolve the routing key to a node via the `routing_keys` D1 table, forward the event to that node's `NodeConnection` Durable Object. A `/start <code>` (Telegram) is a link attempt, not an ordinary message -- consumed here, never reaches `normalize`. Nor does the news that a chat has a new id, which moves its link there. Always `200`s once the signature checks out: delivery to the node isn't on this request's critical path. |
 | `GET /link/<provider>` | GET | the service's own install flow | A real redirect-based link hop. Telegram links through its webhook instead, so this 404s for it; Slack's "Add to Slack" OAuth callback is the one real user -- it verifies the signed `state`, exchanges `code` for that workspace's bot token, and binds the routing key. The link is spent once Slack has granted a workspace: if Slack refuses or cannot be reached, the page says so, and the same link can be opened again. Rate-limited per IP, since every such try is a call to Slack. |
 | `POST /subscribe` | POST | a node | Upgrade to WebSocket. `Authorization: Bearer <node-token>` (or `?token=`) identifies the `(node, provider)` Durable Object this socket belongs to. |
 | `POST /send` | POST | a node | `{ connection, thread, text }` or `{ connection, thread, status }`. Resolves the connection's chat/team id from its Durable Object and posts through the provider's own adapter with this deployment's credential (Telegram: a Worker secret; Slack: the connection's own encrypted bot token) -- the only path a reply takes; a bot token never reaches a node. `thread` is the one the message being answered came with: the Slack channel or thread, or the Telegram topic, to answer in. Slack needs it; without it a Telegram answer goes to the chat itself. `status` instead of `text` is an ephemeral provider-side indicator (Slack's `assistant.threads.setStatus`, "thinking…") rather than a message; a no-op for a provider with no such concept. |
@@ -63,6 +63,12 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   it. A service message (somebody joined, a message was pinned) is not forwarded at all, nor is an
   edit: a node cannot change a message it already has, and its agent would answer the edit as one
   more question. Only a link code is read from an edit, so that a mistyped one can be corrected.
+  A group that becomes a supergroup (a topic, a public name or many members make it one) gets a new
+  id, and its link moves there: when Telegram's service message about it comes, from the old chat or
+  from the new one, or when Telegram refuses an answer under the old id, which then goes to the new
+  one. The agent starts a new conversation there, because a node keeps one per chat
+  id, and the node goes on listing the old id. A group that was upgraded before the router did this
+  moves with the next answer sent to it. If there is none, it has to be linked again.
 - **`slack`** -- `SLACK_CLIENT_ID` + `SLACK_CLIENT_SECRET` + `SLACK_SIGNING_SECRET` enable it
   (ADI-MONO-123, [`src/adapters/slack.ts`](src/adapters/slack.ts)). Unlike Telegram, the bot
   token itself isn't one of these: Slack hands back a different token per workspace at "Add to
@@ -176,6 +182,10 @@ What the first live test found, none of it reachable by the local suite:
 - **First install wins** (ADI-MONO-125) -- a link for a chat/team id another node already owns is
   refused, with an explanation, before the owning Durable Object is ever touched. The same node
   relinking a routing key one of its own earlier connections already held still works.
+- **A link moves to another chat id on Telegram's word alone** -- the fields of its own service
+  message, or of its answer to `sendMessage`. The same fields in anything a message quotes or holds
+  are not read. A link never moves to a chat that has one already, and an answer from the old one is
+  not sent there if that belongs to another node.
 - **Signature checks run before anything else touches a webhook body.** An unverified Telegram
   webhook is refused with a generic `400`, never reaching the Durable Object.
 - **Bot credentials never leave the router.** `POST /send` is the only path a reply takes; a
