@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Activity, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -443,6 +443,7 @@ function TriggerDetail({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const trigger =
     name === null ? undefined : query.data?.triggers.find((item) => item.name === name);
+  const showLog = !!trigger && view === "log";
   const back = (
     <Link
       to={triggerHref()}
@@ -596,36 +597,36 @@ function TriggerDetail({
         )}
         <NotificationPopover
           notice={actions.notice}
-          error={!confirmDelete && view === "log" ? actions.error : null}
+          error={!confirmDelete && showLog ? actions.error : null}
           noticeSlot="trigger-notice"
           errorSlot="trigger-error"
           onDismissNotice={actions.clear}
           onDismissError={actions.clear}
         />
-        {trigger && view === "log" ? (
-          <TriggerLogPane source={source} name={trigger.name} />
-        ) : (
+        {showLog && <TriggerLogPane source={source} name={trigger.name} />}
+        {/* What is typed lives in the form alone, so the log hides it instead of taking its place. */}
+        <Activity mode={showLog ? "hidden" : "visible"}>
           <TriggerEditor
-            // A different trigger is a different form; a saved one keeps what was typed.
+            // A different trigger is a different form.
             key={trigger?.name ?? "new"}
             source={source}
             state={query.data}
             trigger={trigger}
             initialPreset={initialPreset}
             busy={actions.busy?.startsWith("save:") ?? false}
-            error={confirmDelete ? null : actions.error}
+            error={confirmDelete || showLog ? null : actions.error}
             onSave={async (body) => {
               const saved = await actions.save(body);
-              if (!saved) return false;
+              if (!saved) return undefined;
               actions.announce(
                 trigger ? `Saved “${body.name}”.` : `Created “${body.name}”.`,
                 !trigger,
               );
               if (!trigger) navigate(triggerHref(body.name), { replace: true });
-              return true;
+              return saved.triggers.find((item) => item.name === body.name);
             }}
           />
-        )}
+        </Activity>
       </SettingsSection>
       {confirmDelete && trigger && (
         <ConfirmDialog

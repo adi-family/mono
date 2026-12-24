@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Copy, Eye, EyeOff, LoaderCircle, Plus } from "lucide-react";
 import {
@@ -282,8 +282,9 @@ function RelayGroup({
 }
 
 /**
- * The definition form for a new or existing trigger. The draft is taken once, when the form
- * opens, so the list refreshing in the background never rewrites what is being typed.
+ * The definition form for a new or existing trigger. It follows the definition the machine has
+ * only while it holds no edits, so the list refreshing in the background never rewrites what is
+ * being typed.
  */
 export function TriggerEditor({
   source,
@@ -301,13 +302,15 @@ export function TriggerEditor({
   initialPreset?: string | null;
   busy: boolean;
   error: string | null;
-  onSave: (body: SaveTrigger) => Promise<boolean>;
+  /** Resolves to the trigger as the machine stored it, or to nothing when the save failed. */
+  onSave: (body: SaveTrigger) => Promise<Trigger | undefined>;
 }) {
   const presets = state.presets ?? [];
-  const [defaultValues] = useState<TriggerDraft>(() => {
-    if (trigger) return draftOf(trigger);
+  // The draft as it was when it last agreed with the machine, and the version it agreed with.
+  const [base, setBase] = useState<{ draft: TriggerDraft; updatedAt?: number }>(() => {
+    if (trigger) return { draft: draftOf(trigger), updatedAt: trigger.updated_at };
     const preset = presets.find((item) => item.id === initialPreset);
-    return preset ? applyPreset(emptyDraft, preset) : emptyDraft;
+    return { draft: preset ? applyPreset(emptyDraft, preset) : emptyDraft };
   });
   const {
     control,
@@ -320,7 +323,7 @@ export function TriggerEditor({
     clearErrors,
     formState: { errors },
   } = useForm<TriggerDraft>({
-    defaultValues,
+    defaultValues: base.draft,
     mode: "onSubmit",
     reValidateMode: "onSubmit",
     resolver: (values): ResolverResult<TriggerDraft> => {
@@ -386,8 +389,30 @@ export function TriggerEditor({
   const fields = settingFields(draft, presets);
   const body = saveBody(draft, presets);
   const changed =
-    !trigger || JSON.stringify(body) !== JSON.stringify(saveBody(draftOf(trigger), presets));
+    !trigger || JSON.stringify(body) !== JSON.stringify(saveBody(base.draft, presets));
   const eventTypes = state.event_types ?? [];
+
+  // A form without edits shows what is stored now: saving from it must not put an older definition
+  // back.
+  useLayoutEffect(() => {
+    if (!trigger || changed || trigger.updated_at === base.updatedAt) return;
+    const stored = draftOf(trigger);
+    reset(stored);
+    setBase({ draft: stored, updatedAt: trigger.updated_at });
+  }, [trigger?.updated_at]);
+
+  async function save(values: TriggerDraft) {
+    const stored = await onSave(saveBody(values, presets));
+    if (!stored) return;
+    // The answer does not fill the form in again: it lacks a webhook's secret, and more may have
+    // been typed by now. But the endpoint a relay gave the trigger comes from nowhere else.
+    const relay_endpoint = stored.extra?.relay_endpoint ?? "";
+    setBase({
+      draft: { ...values, extra: { ...values.extra, relay_endpoint } },
+      updatedAt: stored.updated_at,
+    });
+    setValue("extra", { ...getValues("extra"), relay_endpoint });
+  }
 
   function addSetting() {
     const key = newKey.trim().toLowerCase();
@@ -412,9 +437,7 @@ export function TriggerEditor({
       // The form reports its own problems, in one place and in words that name the fix.
       noValidate
       className="space-y-8"
-      onSubmit={handleSubmit(async (values) => {
-        await onSave(saveBody(values, presets));
-      })}
+      onSubmit={handleSubmit(save)}
     >
       {presets.length > 0 && (
         <Group
