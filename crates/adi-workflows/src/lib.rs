@@ -413,12 +413,26 @@ impl Engine {
     }
 
     /// One attempt, with its readiness cache entry refreshed (or cleared, once the run is
-    /// terminal) immediately after — see [`readiness::Readiness::record_attempt`].
+    /// terminal) immediately after — see [`readiness::Readiness::record_attempt`]. An attempt that
+    /// a store failed under has the run held back instead.
     fn attempt_and_record(&self, run: &RunRow) -> RanAttempt {
-        let outcome = self.attempt().run(run);
-        let finished = !matches!(outcome, AttemptOutcome::Suspended);
-        self.readiness
-            .record_attempt(&self.tasks, &self.runs, &self.events, run, finished);
+        let outcome = match self.attempt().run(run) {
+            Ok(outcome) => {
+                let finished = !matches!(outcome, AttemptOutcome::Suspended);
+                self.readiness
+                    .record_attempt(&self.tasks, &self.runs, &self.events, run, finished);
+                outcome
+            }
+            Err(attempt::StoreFailure(reason)) => {
+                let wait = self.readiness.hold(&run.run_key);
+                tracing::warn!(
+                    run_key = %run.run_key, workflow = %run.workflow, %reason,
+                    retry_in_secs = wait.as_secs(),
+                    "a store failed under a workflow attempt; the run stays open and is attempted again"
+                );
+                AttemptOutcome::Suspended
+            }
+        };
         RanAttempt {
             run_key: run.run_key.clone(),
             workflow: run.workflow.clone(),

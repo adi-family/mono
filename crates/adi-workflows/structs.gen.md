@@ -4,11 +4,11 @@
 
 > The WORKFLOWS engine (ADI-MONO-141 §E): discovers the TypeScript workflow files under `workflows/` and `projects/<id>/workflows/`, starts a run when their `on: schedule(cron, tz) | event(pattern, where?) | manual()` fires, pours its row + root task + `adi.workflows.run.started` event, and drives it — a fresh `bun` process per attempt, relaying each `ctx` checkpoint (step/task/run/waitFor/sleep/ask) over a line-delimited JSON pipe, journaling every resolution so replay is instant and an unresolved checkpoint just suspends the attempt cleanly — through to `adi.workflows.run.completed/failed`. See the crate docs.
 
-21 structs · 7 enums · 1 type alias across 13 files.
+21 structs · 9 enums · 1 type alias across 13 files.
 
 ## Index
 
-- [`src/attempt.rs`](#srcattemptrs) — `Outcome`, `Attempt`
+- [`src/attempt.rs`](#srcattemptrs) — `Outcome`, `StoreFailure`, `NoReply`, `Attempt`
 - [`src/describe.rs`](#srcdescribers) — `TriggerDef`, `WorkflowShape`, `CacheEntry`
 - [`src/discover.rs`](#srcdiscoverrs) — `WorkflowFile`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
@@ -38,6 +38,27 @@ pub enum Outcome {
     GaveUp(String),
     Suspended,
     Crashed(String),
+}
+```
+
+### struct `StoreFailure`
+
+A store could not be read or written under an attempt, and why: another process kept it locked, the disk was full, no file descriptor was left. That is the machine's trouble and it can pass, so it ends the attempt and never the run.
+
+```rust
+#[derive(Debug)]
+pub struct StoreFailure(pub String);
+```
+
+### enum `NoReply`
+
+Why `Attempt::dispatch` has no reply to a checkpoint.
+
+```rust
+#[derive(Debug)]
+enum NoReply {
+    Refused(String),
+    Store(StoreFailure),
 }
 ```
 
@@ -292,15 +313,21 @@ pub struct WorkflowRunPourer {
 
 ## `src/readiness.rs`
 
-### struct `Entry`
+### enum `Entry`
 
 What's remembered about one run's last attempt — see the module doc for why this is purely a performance cache.
 
 ```rust
 #[derive(Debug)]
-struct Entry {
-    fingerprint: u64,
-    last_attempt: Instant,
+enum Entry {
+    Attempted {
+        fingerprint: u64,
+        last_attempt: Instant,
+    },
+    Held {
+        failures: usize,
+        until: Instant,
+    },
 }
 ```
 

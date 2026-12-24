@@ -40,6 +40,15 @@
 //! anything else that might also be true. Reading `next_attempt_at` straight off the run row
 //! (rather than anything cached in memory) is also what makes the backoff survive a restart:
 //! there is no "never seen this `run_key`" special case for it to fall through.
+//!
+//! # The hold
+//!
+//! A run whose attempt ended in a [`StoreFailure`](crate::attempt::StoreFailure) is held back in
+//! the same way, but that deadline is kept here ([`Readiness::hold`]), because the store it would
+//! be written to may be the one that failed. It comes ahead even of the backoff gate: a
+//! `next_attempt_at` that has passed stays on the row and makes the run due on every sweep, and
+//! every attempt runs the step again whose value could not be saved. With too little room left on
+//! the disk for that value, it would repeat the step's side effect once a second.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -48,6 +57,7 @@ use std::time::{Duration, Instant};
 use adi_events::Events;
 use adi_tasks::Tasks;
 
+use crate::attempt::CRASH_BACKOFF;
 use crate::store::{RunRow, WorkflowStore};
 
 /// How long a run that looks unchanged still goes before being re-attempted anyway — the spec's
@@ -57,9 +67,14 @@ pub(crate) const SAFETY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// What's remembered about one run's last attempt — see the module doc for why this is purely a
 /// performance cache.
 #[derive(Debug)]
-struct Entry {
-    fingerprint: u64,
-    last_attempt: Instant,
+enum Entry {
+    /// The attempt went as far as the run could go, and these are the signals it left behind.
+    Attempted {
+        fingerprint: u64,
+        last_attempt: Instant,
+    },
+    /// A store failed under it, for the `failures`th time in a row.
+    Held { failures: usize, until: Instant },
 }
 
 /// The per-run attempt-worthiness cache — one per [`crate::Engine`], shared (behind an `Arc`, on
@@ -101,20 +116,26 @@ impl Readiness {
         let entries = self.lock();
         runs.iter()
             .filter(|run| {
+                let entry = entries.get(&run.run_key);
+                if let Some(Entry::Held { until, .. }) = entry {
+                    return now >= *until;
+                }
                 if let Some(at) = run.next_attempt_at {
                     return now_ms >= at;
                 }
-                match entries.get(&run.run_key) {
-                    None => true,
-                    Some(entry) => {
-                        let signal = Signal::of(tasks, store, events, run);
-                        signal.fingerprint != entry.fingerprint
-                            || signal
-                                .deadline_ms
-                                .is_some_and(|deadline| now_ms >= deadline)
-                            || now.duration_since(entry.last_attempt) >= self.safety_interval
-                    }
-                }
+                let Some(Entry::Attempted {
+                    fingerprint,
+                    last_attempt,
+                }) = entry
+                else {
+                    return true;
+                };
+                let signal = Signal::of(tasks, store, events, run);
+                signal.fingerprint != *fingerprint
+                    || signal
+                        .deadline_ms
+                        .is_some_and(|deadline| now_ms >= deadline)
+                    || now.duration_since(*last_attempt) >= self.safety_interval
             })
             .cloned()
             .collect()
@@ -124,7 +145,8 @@ impl Readiness {
     /// memory to match the state the attempt actually left behind (never the state from before
     /// it), or drops the entry entirely once the run has reached a terminal state, since a
     /// finished run is never checked again (and, were it later rewound, ought to look exactly like
-    /// a run `due` has never seen).
+    /// a run `due` has never seen). An attempt with no outcome, because a store failed under it,
+    /// goes to [`hold`](Self::hold) instead.
     pub(crate) fn record_attempt(
         &self,
         tasks: &Tasks,
@@ -141,11 +163,31 @@ impl Readiness {
         let signal = Signal::of(tasks, store, events, run);
         entries.insert(
             run.run_key.clone(),
-            Entry {
+            Entry::Attempted {
                 fingerprint: signal.fingerprint,
                 last_attempt: Instant::now(),
             },
         );
+    }
+
+    /// Call instead of [`record_attempt`](Self::record_attempt) when a store failed under the
+    /// attempt. Keeps `run_key` from being due for a while, and answers how long: the waits of
+    /// [`CRASH_BACKOFF`] in turn, and then its last one for as long as the store keeps failing.
+    pub(crate) fn hold(&self, run_key: &str) -> Duration {
+        let mut entries = self.lock();
+        let before = match entries.get(run_key) {
+            Some(Entry::Held { failures, .. }) => *failures,
+            _ => 0,
+        };
+        let wait = CRASH_BACKOFF[before.min(CRASH_BACKOFF.len() - 1)];
+        entries.insert(
+            run_key.to_string(),
+            Entry::Held {
+                failures: before + 1,
+                until: Instant::now() + wait,
+            },
+        );
+        wait
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
@@ -282,5 +324,49 @@ mod tests {
             1,
             "due the moment the backoff deadline has passed"
         );
+    }
+
+    #[test]
+    fn a_held_run_is_not_due_until_the_hold_is_over() {
+        let config = scratch("hold");
+        let store = WorkflowStore::with_config(config.clone());
+        let tasks = Tasks::with_config(config.clone());
+        let events = Events::with_config(config.clone());
+        store
+            .create_run("r@1", "r", "/r.ts", "h", &json!({}), &json!({}), None)
+            .expect("create run");
+        // What an earlier crash leaves behind, and what makes a run due on every sweep.
+        store
+            .set_next_attempt_at("r@1", crate::now_ms().saturating_sub(1_000))
+            .expect("set an elapsed backoff");
+        let run = store.get_run("r@1").unwrap().unwrap();
+        let readiness = Readiness::new();
+        let is_due = || {
+            !readiness
+                .due(&tasks, &store, &events, std::slice::from_ref(&run))
+                .is_empty()
+        };
+        assert!(is_due());
+
+        let waits: Vec<u64> = (0..4).map(|_| readiness.hold("r@1").as_secs()).collect();
+        assert_eq!(waits, [30, 120, 600, 600]);
+        assert!(!is_due(), "held, whatever else would make it due");
+
+        readiness.lock().insert(
+            "r@1".to_string(),
+            Entry::Held {
+                failures: 4,
+                until: Instant::now(),
+            },
+        );
+        assert!(is_due(), "due the moment the hold is over");
+
+        readiness.record_attempt(&tasks, &store, &events, &run, false);
+        assert_eq!(
+            readiness.hold("r@1").as_secs(),
+            30,
+            "an attempt that ended in any other way ends the row of failures"
+        );
+        std::fs::remove_dir_all(config.root()).ok();
     }
 }

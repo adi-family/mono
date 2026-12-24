@@ -35,10 +35,11 @@ use crate::store::{RunRow, StepKind, StepOutcome, StepRecord, WorkflowStore};
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Escalating backoff before retrying a transient `bun` crash — Igor's own numbers (ADI-MONO-151).
-/// Indexed by `streak - 1`; only `[0]`/`[1]` are ever read, since a run that reaches
+/// Indexed by `streak - 1`; a crash only ever reads `[0]`/`[1]`, since a run that reaches
 /// [`MAX_CRASH_STREAK`] fails outright rather than waiting out the third tier for an attempt it
-/// would also deny — kept at the spec's own length anyway, for anyone checking this against it.
-const CRASH_BACKOFF: [Duration; 3] = [
+/// would also deny. [`Readiness::hold`](crate::readiness::Readiness::hold) reads all of it: it
+/// spaces the attempts of a run whose store fails, and those have no limit.
+pub(crate) const CRASH_BACKOFF: [Duration; 3] = [
     Duration::from_secs(30),
     Duration::from_secs(120),
     Duration::from_secs(600),
@@ -74,6 +75,8 @@ pub enum Outcome {
     /// uncaught.
     GaveUp(String),
     /// A checkpoint has nothing resolved yet — nothing wrong; try again next tick.
+    /// [`Engine::run_tick`](crate::Engine::run_tick) also answers this, after logging why, for an
+    /// attempt that a store failed under: the run is just as open.
     Suspended,
     /// The `bun` process ended without ever sending a terminal message — an OOM, a segfault, a
     /// bare `kill -9` of `bun` alone while `adi-app` stays up, or this crate's own
@@ -82,6 +85,20 @@ pub enum Outcome {
     /// [`Attempt::finalize`] retries this with backoff rather than failing the run outright,
     /// up to [`MAX_CRASH_STREAK`] consecutive times.
     Crashed(String),
+}
+
+/// A store could not be read or written under an attempt, and why: another process kept it
+/// locked, the disk was full, no file descriptor was left. That is the machine's trouble and it
+/// can pass, so it ends the attempt and never the run.
+#[derive(Debug)]
+pub struct StoreFailure(pub String);
+
+/// Why [`Attempt::dispatch`] has no reply to a checkpoint.
+#[derive(Debug)]
+enum NoReply {
+    /// Because of what was asked. Every later attempt would ask it again and hear the same.
+    Refused(String),
+    Store(StoreFailure),
 }
 
 /// Drives one run's attempts: spawns the harness, answers its checkpoints, finalizes the root
@@ -119,7 +136,12 @@ impl Attempt {
     /// [`Outcome::GaveUp`] (and emit `adi.workflows.run.completed`/`failed` either way), or leave
     /// everything exactly as it was on [`Outcome::Suspended`] — there is nothing to finalize, and
     /// no event to emit, for "nothing happened this attempt".
-    pub fn run(&self, run: &RunRow) -> Outcome {
+    ///
+    /// # Errors
+    /// [`StoreFailure`] when a store failed under the attempt. Everything is left exactly as it
+    /// was then too, and it is not counted as a crash. When to try again is the caller's to
+    /// remember, since a store that fails may not be able to.
+    pub fn run(&self, run: &RunRow) -> Result<Outcome, StoreFailure> {
         // Count journal rows before and after: real forward progress resets any crash streak
         // this run was carrying — checked here, ahead of `finalize`, so a crash streak bump for
         // *this same* attempt (one that made progress and *then* crashed before its terminal
@@ -138,8 +160,9 @@ impl Attempt {
         if steps_after > steps_before {
             let _ = self.store.clear_crash_streak(&run.run_key);
         }
+        let outcome = outcome?;
         self.finalize(run, &outcome);
-        outcome
+        Ok(outcome)
     }
 
     /// [`attempt_once`](Self::attempt_once), but never blocks its caller longer than `deadline` —
@@ -153,7 +176,11 @@ impl Attempt {
     /// child it spawned, a task it created) is safe to leave in place: every `ctx` checkpoint is
     /// idempotent by its own `stepId`, so a retried attempt that reaches the same checkpoint later
     /// finds it already resolved rather than redoing it.
-    fn attempt_once_bounded(&self, run: &RunRow, deadline: Duration) -> Outcome {
+    fn attempt_once_bounded(
+        &self,
+        run: &RunRow,
+        deadline: Duration,
+    ) -> Result<Outcome, StoreFailure> {
         let config = self.config.clone();
         let store = self.store.clone();
         let tasks = self.tasks.clone();
@@ -163,28 +190,32 @@ impl Attempt {
             Attempt::new(config, store, tasks, events).attempt_once(&run)
         })
         .unwrap_or_else(|| {
-            Outcome::Crashed(format!(
+            Ok(Outcome::Crashed(format!(
                 "the attempt didn't return within its host-side deadline ({}) — a dispatch call \
                  may be stuck; treated as a transient crash and retried with backoff",
                 format_duration_ms(u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX))
-            ))
+            )))
         })
     }
 
     /// The pure mechanics of one attempt — spawn, relay, read the terminal message — with no
     /// side effect on the run's root task (that's [`finalize`](Self::finalize)'s job, so a test
     /// can inspect the raw [`Outcome`] without needing a real task tree underneath it).
-    fn attempt_once(&self, run: &RunRow) -> Outcome {
+    fn attempt_once(&self, run: &RunRow) -> Result<Outcome, StoreFailure> {
         let pinned = match crate::pin::require_pinned(&self.config, &run.file_hash) {
             Ok(path) => path,
             Err(e) => {
-                return Outcome::Failed(format!("couldn't find the pinned workflow source: {e}"));
+                return Ok(Outcome::Failed(format!(
+                    "couldn't find the pinned workflow source: {e}"
+                )));
             }
         };
         let run_dir = match self.ensure_run_dir(&run.run_key) {
             Ok(dir) => dir,
             Err(e) => {
-                return Outcome::Failed(format!("couldn't create the run's own directory: {e}"));
+                return Ok(Outcome::Failed(format!(
+                    "couldn't create the run's own directory: {e}"
+                )));
             }
         };
         let slot = run
@@ -212,7 +243,11 @@ impl Attempt {
             .spawn()
         {
             Ok(child) => child,
-            Err(e) => return Outcome::Failed(format!("couldn't spawn the run harness: {e}")),
+            Err(e) => {
+                return Ok(Outcome::Failed(format!(
+                    "couldn't spawn the run harness: {e}"
+                )));
+            }
         };
 
         let mut stdin = child.stdin.take().expect("piped stdin");
@@ -232,54 +267,57 @@ impl Attempt {
                 .kill();
         });
 
-        let outcome = loop {
-            let mut line = String::new();
-            match stdout.read_line(&mut line) {
-                Ok(0) => break Outcome::Crashed(stderr_tail(&mut stderr)),
+        let mut ended = loop {
+            // Bytes, not a `String`: a body can put anything on this pipe, and a line that is not
+            // even UTF-8 has to fail the parse below like any other stray one.
+            let mut line = Vec::new();
+            match stdout.read_until(b'\n', &mut line) {
+                Ok(0) => break Ok(Outcome::Crashed(String::new())),
                 Ok(_) => {}
                 Err(e) => {
                     tracing::debug!(
                         run_key = %run.run_key, error = %e,
                         "couldn't read the run harness — treating as a transient crash"
                     );
-                    break Outcome::Crashed(stderr_tail(&mut stderr));
+                    break Ok(Outcome::Crashed(String::new()));
                 }
             }
-            let request: Request = match serde_json::from_str(line.trim()) {
+            let request: Request = match serde_json::from_slice(line.trim_ascii()) {
                 Ok(r) => r,
                 Err(e) => {
-                    break Outcome::Failed(format!(
+                    break Ok(Outcome::Failed(format!(
                         "couldn't parse a line from the run harness: {e} (line: {})",
-                        line.trim()
-                    ));
+                        String::from_utf8_lossy(&line).trim()
+                    )));
                 }
             };
             if request.is_terminal() {
-                break match request {
+                break Ok(match request {
                     Request::Result { value } => Outcome::Completed(value),
                     Request::Error { message } => Outcome::Failed(message),
                     Request::GaveUp { reason } => Outcome::GaveUp(reason),
                     Request::Suspend {} => Outcome::Suspended,
                     _ => unreachable!("is_terminal() only admits these four variants"),
-                };
+                });
             }
             let reply = match self.dispatch(run, &request) {
                 Ok(reply) => reply,
-                Err(reason) => break Outcome::Failed(reason),
+                Err(NoReply::Refused(reason)) => break Ok(Outcome::Failed(reason)),
+                Err(NoReply::Store(failure)) => break Err(failure),
             };
             if let Err(e) = writeln!(stdin, "{reply}") {
                 tracing::debug!(
                     run_key = %run.run_key, error = %e,
                     "couldn't write a reply to the run harness — treating as a transient crash"
                 );
-                break Outcome::Crashed(stderr_tail(&mut stderr));
+                break Ok(Outcome::Crashed(String::new()));
             }
             if stdin.flush().is_err() {
-                break Outcome::Crashed(stderr_tail(&mut stderr));
+                break Ok(Outcome::Crashed(String::new()));
             }
         };
 
-        // The outcome is settled and nothing more is read from the harness, so it is killed
+        // The outcome is settled and nothing more is asked of the harness, so it is killed
         // rather than waited out. A `dispatch` error or an unparsable line ends the loop with no
         // reply, and the harness then blocks at a checkpoint for good: `Child::wait` cannot
         // release it by closing stdin, which was taken out of the `Child` above, and waiting on
@@ -289,17 +327,24 @@ impl Attempt {
         // reply, which `ctx.step`'s retry loop answers by running the step's `fn()` again. It
         // still closes ahead of the wait, so that a kill that failed leaves the harness an
         // end-of-input to exit on.
-        let mut child = child
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = child.kill();
-        drop(stdin);
-        let _ = child.wait();
-        outcome
+        {
+            let mut child = child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = child.kill();
+            drop(stdin);
+            let _ = child.wait();
+        }
+        // Not before the kill: this reads to the end of the pipe, and a harness that is still
+        // alive holds that open.
+        if let Ok(Outcome::Crashed(tail)) = &mut ended {
+            *tail = stderr_tail(&mut stderr);
+        }
+        ended
     }
 
     /// Compute the host's reply to one checkpoint request — the whole dispatch table.
-    fn dispatch(&self, run: &RunRow, request: &Request) -> Result<Value, String> {
+    fn dispatch(&self, run: &RunRow, request: &Request) -> Result<Value, NoReply> {
         match request {
             Request::Step { key } => self.on_step(run, key),
             Request::StepSave { key, value } => self.on_step_save(run, key, value),
@@ -367,7 +412,7 @@ impl Attempt {
         }
     }
 
-    fn on_step(&self, run: &RunRow, key: &str) -> Result<Value, String> {
+    fn on_step(&self, run: &RunRow, key: &str) -> Result<Value, NoReply> {
         match self
             .store
             .get_step(&run.run_key, key)
@@ -375,15 +420,15 @@ impl Attempt {
         {
             Some(record) => match record.outcome {
                 StepOutcome::Ok(value) => Ok(json!({"cached": true, "value": value})),
-                StepOutcome::GaveUp(_) | StepOutcome::TimedOut => {
-                    Err(format!("step {key:?} was journaled with no plain value"))
-                }
+                StepOutcome::GaveUp(_) | StepOutcome::TimedOut => Err(NoReply::Refused(format!(
+                    "step {key:?} was journaled with no plain value"
+                ))),
             },
             None => Ok(json!({"cached": false})),
         }
     }
 
-    fn on_step_save(&self, run: &RunRow, key: &str, value: &Value) -> Result<Value, String> {
+    fn on_step_save(&self, run: &RunRow, key: &str, value: &Value) -> Result<Value, NoReply> {
         let record = StepRecord::new(key, StepKind::Step, StepOutcome::Ok(value.clone()));
         self.store
             .put_step(&run.run_key, &record)
@@ -401,7 +446,7 @@ impl Attempt {
         kind: StepKind,
         new_task: NewTask,
         timeout_ms: Option<u64>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, NoReply> {
         if let Some(record) = self
             .store
             .get_step(&run.run_key, key)
@@ -412,14 +457,14 @@ impl Attempt {
         let existing = self
             .tasks
             .find_step(&run.run_key, key)
-            .map_err(|e| format!("couldn't look up a step's task: {e}"))?;
+            .map_err(|e| tasks_err("couldn't look up a step's task", &e))?;
         let task = if let Some(task) = existing {
             task
         } else {
             let created = self
                 .tasks
                 .create_full(new_task)
-                .map_err(|e| format!("couldn't create a step's task: {e}"))?;
+                .map_err(|e| tasks_err("couldn't create a step's task", &e))?;
             // `Task::created_at` is second-granularity — too coarse for a millisecond
             // `timeout` on anything shorter than a couple of seconds. Stamp the real
             // creation moment at millisecond precision in the same pending-marker table
@@ -445,7 +490,7 @@ impl Attempt {
         key: &str,
         workflow: &str,
         input: Option<Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, NoReply> {
         if let Some(record) = self
             .store
             .get_step(&run.run_key, key)
@@ -471,9 +516,7 @@ impl Attempt {
             self.store
                 .get_run(&child_run_key)
                 .map_err(|e| store_err(&e))?
-                .ok_or_else(|| {
-                    format!("couldn't start child workflow {workflow:?} — does it exist?")
-                })?
+                .ok_or_else(|| self.not_poured(workflow))?
         };
         let Some(task_id) = child.root_task.clone() else {
             return Ok(json!({"state": "pending"}));
@@ -481,7 +524,7 @@ impl Attempt {
         let task = self
             .tasks
             .get(&task_id)
-            .map_err(|e| format!("couldn't read a child run's root task: {e}"))?;
+            .map_err(|e| tasks_err("couldn't read a child run's root task", &e))?;
         let reply = self.resolve_task_step(run, key, StepKind::Run, &task, None)?;
         if let Value::Object(_) = &reply
             && reply.get("state").and_then(Value::as_str) != Some("pending")
@@ -504,6 +547,20 @@ impl Attempt {
         Ok(reply)
     }
 
+    /// Why pouring a child run of `workflow` left no row. A pour says so only in the log, but the
+    /// author's part in it is the name: with a file of that name there, what failed is the host.
+    fn not_poured(&self, workflow: &str) -> NoReply {
+        let reason = format!("couldn't start child workflow {workflow:?}");
+        if crate::discover::workflow_files(&self.config)
+            .iter()
+            .any(|file| file.id == workflow)
+        {
+            NoReply::Store(StoreFailure(reason))
+        } else {
+            NoReply::Refused(format!("{reason} — does it exist?"))
+        }
+    }
+
     /// Shared tail of `on_task_like`/`on_run`: given a task already in hand, answer from its
     /// current state, journaling a terminal resolution the moment there is one.
     fn resolve_task_step(
@@ -513,8 +570,16 @@ impl Attempt {
         kind: StepKind,
         task: &adi_tasks::TaskView,
         timeout_ms: Option<u64>,
-    ) -> Result<Value, String> {
-        if let Some(reason) = &task.task.give_up_reason {
+    ) -> Result<Value, NoReply> {
+        // By the timeout below, in an earlier attempt that could then not journal it: the store
+        // failed, or the process died, between the two writes. That is a timeout to the workflow
+        // all the same, not a task somebody gave up on.
+        let closed_by_timeout = timeout_ms.is_some_and(|ms| {
+            task.task.give_up_reason.as_deref() == Some(&timeout_reason(&run.run_key, ms))
+        });
+        if let Some(reason) = &task.task.give_up_reason
+            && !closed_by_timeout
+        {
             let record = StepRecord::new(key, kind, StepOutcome::GaveUp(reason.clone()))
                 .with_task(task.task.id.clone());
             self.store
@@ -546,16 +611,13 @@ impl Attempt {
                 // any more" (a race: a person resolved it in the instant between the read above
                 // and this write) is surfaced, since silently losing this would leave the task
                 // behind exactly as before this fix.
-                if let Err(e) = self.tasks.give_up(
-                    &task.task.id,
-                    &format!(
-                        "timed out after {} (workflow run {})",
-                        format_duration_ms(timeout_ms),
-                        run.run_key
-                    ),
-                ) && !matches!(e, adi_tasks::Error::NotOpen(_))
+                if !closed_by_timeout
+                    && let Err(e) = self
+                        .tasks
+                        .give_up(&task.task.id, &timeout_reason(&run.run_key, timeout_ms))
+                    && !matches!(e, adi_tasks::Error::NotOpen(_))
                 {
-                    return Err(format!("couldn't close a timed-out step's task: {e}"));
+                    return Err(tasks_err("couldn't close a timed-out step's task", &e));
                 }
                 let record = StepRecord::new(key, kind, StepOutcome::TimedOut)
                     .with_task(task.task.id.clone());
@@ -575,7 +637,7 @@ impl Attempt {
         event: &str,
         where_clause: Option<&serde_json::Map<String, Value>>,
         timeout_ms: Option<u64>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, NoReply> {
         if let Some(record) = self
             .store
             .get_step(&run.run_key, key)
@@ -597,10 +659,7 @@ impl Attempt {
                     .unwrap_or(now),
             )
         } else {
-            let head = self
-                .events
-                .head()
-                .map_err(|e| format!("couldn't read the event log: {e}"))?;
+            let head = self.events.head().map_err(|e| events_err(&e))?;
             // `timeout_ms` rides along here too, same reason as `on_task_like`'s own pending
             // write — `crate::readiness` reads it back without spawning `bun`.
             self.store
@@ -615,7 +674,7 @@ impl Attempt {
         let batch = self
             .events
             .after(since_seq, 1000)
-            .map_err(|e| format!("couldn't read the event log: {e}"))?;
+            .map_err(|e| events_err(&e))?;
         let matched = batch.into_iter().find(|logged| {
             adi_events::matches(event, &logged.record.name) && {
                 let payload: Value =
@@ -645,7 +704,7 @@ impl Attempt {
         Ok(json!({"state": "pending"}))
     }
 
-    fn on_sleep(&self, run: &RunRow, key: &str, until_ms: i64) -> Result<Value, String> {
+    fn on_sleep(&self, run: &RunRow, key: &str, until_ms: i64) -> Result<Value, NoReply> {
         if self
             .store
             .get_step(&run.run_key, key)
@@ -674,7 +733,7 @@ impl Attempt {
     /// that legitimately rewrites a journal row rather than inserting a fresh one: adding
     /// `ref_key` to a `ctx.run` step just after [`resolve_task_step`](Self::resolve_task_step)
     /// journaled it without one.
-    fn restamp_step(&self, run_key: &str, record: &StepRecord) -> Result<(), String> {
+    fn restamp_step(&self, run_key: &str, record: &StepRecord) -> Result<(), NoReply> {
         self.store
             .restamp_step(run_key, record)
             .map_err(|e| store_err(&e))
@@ -812,8 +871,25 @@ fn outcome_to_reply(outcome: &StepOutcome) -> Value {
     }
 }
 
-fn store_err(e: &crate::error::Error) -> String {
-    format!("couldn't read or write the step journal: {e}")
+fn store_err(e: &crate::error::Error) -> NoReply {
+    let reason = format!("couldn't read or write the step journal: {e}");
+    match e {
+        crate::error::Error::Store(_) => NoReply::Store(StoreFailure(reason)),
+        _ => NoReply::Refused(reason),
+    }
+}
+
+fn tasks_err(what: &str, e: &adi_tasks::Error) -> NoReply {
+    let reason = format!("{what}: {e}");
+    match e {
+        adi_tasks::Error::Store(_) => NoReply::Store(StoreFailure(reason)),
+        _ => NoReply::Refused(reason),
+    }
+}
+
+/// For the two reads an attempt makes of the log, which refuse nothing: any error is the store's.
+fn events_err(e: &adi_events::Error) -> NoReply {
+    NoReply::Store(StoreFailure(format!("couldn't read the event log: {e}")))
 }
 
 /// Run `f` to completion on its own thread, but never wait longer than `deadline` for it —
@@ -833,12 +909,21 @@ fn run_bounded<T: Send + 'static>(
 
 /// Drain whatever's left in `stderr`, trimmed — the only diagnostic a crashed `bun` process
 /// (killed by the OS, or by [`ATTEMPT_TIMEOUT`]'s own watchdog) leaves behind, since it never got
-/// the chance to write a terminal message of its own.
+/// the chance to write a terminal message of its own. Does not return while anything has the other
+/// end open.
 fn stderr_tail(stderr: &mut std::process::ChildStderr) -> String {
     use std::io::Read as _;
     let mut text = String::new();
     let _ = stderr.read_to_string(&mut text);
     text.trim().to_string()
+}
+
+/// The give-up reason a task is closed with when its step's `timeout` elapses.
+fn timeout_reason(run_key: &str, timeout_ms: u64) -> String {
+    format!(
+        "timed out after {} (workflow run {run_key})",
+        format_duration_ms(timeout_ms)
+    )
 }
 
 /// A short, human label for a millisecond duration — `"30s"`, `"2m"`, `"48h"` — for the give-up
@@ -1579,7 +1664,9 @@ mod tests {
 
         // A real attempt now succeeds outright — `Attempt::run` (not `finalize` alone) is what
         // detects the journal's own growth and resets the streak ahead of `finalize`.
-        let outcome = attempt.run(&store.get_run(&started.run_key).unwrap().unwrap());
+        let outcome = attempt
+            .run(&store.get_run(&started.run_key).unwrap().unwrap())
+            .expect("no store failed");
         assert_eq!(outcome, Outcome::Completed(json!({"a": 1})));
 
         let after = store.get_run(&started.run_key).unwrap().unwrap();
@@ -1859,7 +1946,7 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(
-            matches!(outcome, Outcome::Crashed(ref reason) if reason.contains("host-side deadline")),
+            matches!(outcome, Ok(Outcome::Crashed(ref reason)) if reason.contains("host-side deadline")),
             "expected a bounded-timeout Crashed outcome, got {outcome:?}"
         );
         assert!(
@@ -1883,8 +1970,11 @@ mod tests {
         let run = store.get_run(&started.run_key).unwrap().unwrap();
         let tasks = Tasks::with_config(config.clone());
         let events = Events::with_config(config.clone());
-        Attempt::new(config, store, tasks, events)
+        let outcome = Attempt::new(config.clone(), store, tasks, events)
             .attempt_once_bounded(&run, Duration::from_secs(30))
+            .expect("no store failed");
+        std::fs::remove_dir_all(config.root()).ok();
+        outcome
     }
 
     /// A value the journal refuses is a host-side `dispatch` error: the relay loop ends with the
@@ -1920,25 +2010,245 @@ mod tests {
     /// only killing it does.
     #[test]
     fn a_stray_stdout_line_fails_the_attempt_instead_of_hanging_it() {
+        for (tag, stray, quoted) in [
+            ("stray-text", r#""not the protocol\n""#, "not the protocol"),
+            // Latin-1: no text to a reader that expects UTF-8.
+            (
+                "stray-bytes",
+                "new Uint8Array([0xe9, 0x74, 0xe9, 0x0a])",
+                "\u{fffd}t\u{fffd}",
+            ),
+        ] {
+            let outcome = outcome_of_one_attempt(
+                tag,
+                &format!(
+                    "import {{ manual, workflow }} from \"@adi/workflows\";\n\
+                     export const on = manual();\n\
+                     export default workflow(async (ctx, input) => {{\n\
+                     \x20 process.stdout.write({stray});\n\
+                     \x20 await ctx.step({{ key: \"after\", fn: () => 1 }}).catch(() => {{}});\n\
+                     \x20 await Bun.sleep(60_000);\n\
+                     \x20 return {{}};\n\
+                     }});\n"
+                ),
+            );
+            match outcome {
+                Outcome::Failed(reason) => assert!(
+                    reason.contains("couldn't parse a line from the run harness")
+                        && reason.contains(quoted),
+                    "{tag}: unexpected reason: {reason}"
+                ),
+                other => panic!("{tag}: expected Failed quoting the stray line, got {other:?}"),
+            }
+        }
+    }
+
+    /// The reply cannot be written once the harness has closed its stdin, yet the harness lives on
+    /// and holds stderr open: reading that to its end has to wait for the kill. Bun closes the
+    /// descriptor itself in no other way than through `close(2)`.
+    #[test]
+    fn a_harness_that_stops_listening_ends_the_attempt_at_once_with_its_stderr() {
         let outcome = outcome_of_one_attempt(
-            "stray-stdout",
+            "deaf-harness",
             "import { manual, workflow } from \"@adi/workflows\";\n\
+             import { dlopen } from \"bun:ffi\";\n\
              export const on = manual();\n\
              export default workflow(async (ctx, input) => {\n\
-             \x20 process.stdout.write(\"not the protocol\\n\");\n\
-             \x20 await ctx.step({ key: \"after\", fn: () => 1 }).catch(() => {});\n\
-             \x20 await Bun.sleep(60_000);\n\
+             \x20 const libc = process.platform === \"darwin\" ? \"libSystem.B.dylib\" : \"libc.so.6\";\n\
+             \x20 console.error(\"last words\");\n\
+             \x20 dlopen(libc, { close: { args: [\"i32\"], returns: \"i32\" } }).symbols.close(0);\n\
+             \x20 await ctx.step({ key: \"a\", fn: () => 1 });\n\
              \x20 return {};\n\
              });\n",
         );
-        match outcome {
-            Outcome::Failed(reason) => assert!(
-                reason.contains("couldn't parse a line from the run harness")
-                    && reason.contains("not the protocol"),
-                "unexpected reason: {reason}"
-            ),
-            other => panic!("expected Failed quoting the stray line, got {other:?}"),
+        assert_eq!(outcome, Outcome::Crashed("last words".to_string()));
+    }
+
+    /// The store is gone when the step's value has to be saved, and back for the next attempt: what
+    /// a lock held too long or a full disk looks like from here. The body breaks it itself, since
+    /// only that is sure to fall between the two requests of one step.
+    #[test]
+    fn a_store_error_under_a_step_leaves_the_run_open_to_finish_later() {
+        let config = scratch("store-outage");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(
+            &config,
+            "outage.ts",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             import { existsSync, renameSync, writeFileSync } from \"node:fs\";\n\
+             import { resolve } from \"node:path\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {\n\
+             \x20 const store = resolve(ctx.dir, \"../..\");\n\
+             \x20 const a = await ctx.step({ key: \"a\", fn: () => {\n\
+             \x20   if (!existsSync(`${store}.broken-once`)) {\n\
+             \x20     writeFileSync(`${store}.broken-once`, \"\");\n\
+             \x20     renameSync(store, `${store}.aside`);\n\
+             \x20     writeFileSync(store, \"\");\n\
+             \x20   }\n\
+             \x20   return 1;\n\
+             \x20 } });\n\
+             \x20 return { a };\n\
+             });\n",
+        );
+        let started = engine
+            .start_manual("outage", &json!({}), "req-1")
+            .expect("start");
+        let root = engine
+            .runs()
+            .get_run(&started.run_key)
+            .expect("read")
+            .expect("exists")
+            .root_task
+            .expect("root task");
+        let tasks = Tasks::with_config(config.clone());
+        // What an earlier crash leaves behind. By itself it has the run due on every sweep.
+        engine
+            .runs()
+            .set_next_attempt_at(&started.run_key, 1)
+            .expect("an elapsed backoff");
+
+        let first = engine.run_tick();
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            tasks.get(&root).expect("root").task.give_up_reason,
+            None,
+            "a store error is nothing the workflow did; the attempt was {:?}",
+            first[0].outcome
+        );
+        assert_eq!(first[0].outcome, Outcome::Suspended);
+
+        let store_dir = engine.runs().dir();
+        std::fs::remove_file(&store_dir).expect("the file in the store's place");
+        std::fs::rename(store_dir.with_extension("aside"), &store_dir).expect("the store itself");
+        assert!(
+            engine.run_tick().is_empty(),
+            "the run is held for a while, not attempted on every sweep"
+        );
+
+        // What a restart finds, and what this engine would find once the hold is over.
+        let second = Engine::with_config(config.clone()).run_tick();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].outcome, Outcome::Completed(json!({"a": 1})));
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// A `ctx.run` whose child was never poured is the workflow's mistake only when nothing goes by
+    /// that name. The body takes the place where versions are pinned, so that a pour of the file
+    /// that does exist cannot finish.
+    #[test]
+    fn a_child_run_that_could_not_be_poured_ends_the_run_only_if_there_is_no_such_workflow() {
+        for (tag, child, ends_the_run) in [
+            ("child-unpoured", "kid", false),
+            ("child-missing", "ghost", true),
+        ] {
+            let config = scratch(tag);
+            let engine = Engine::with_config(config.clone());
+            engine.bootstrap().expect("bootstrap");
+            write_workflow(&config, "kid.ts", "export const on = [];\n");
+            write_workflow(
+                &config,
+                "parent.ts",
+                &format!(
+                    "import {{ manual, workflow }} from \"@adi/workflows\";\n\
+                     import {{ renameSync, writeFileSync }} from \"node:fs\";\n\
+                     import {{ resolve }} from \"node:path\";\n\
+                     export const on = manual();\n\
+                     export default workflow(async (ctx, input) => {{\n\
+                     \x20 const versions = resolve(ctx.dir, \"../../../workflows-versions\");\n\
+                     \x20 renameSync(versions, `${{versions}}.aside`);\n\
+                     \x20 writeFileSync(versions, \"\");\n\
+                     \x20 return await ctx.run({{ key: \"child\", workflow: \"{child}\" }});\n\
+                     }});\n"
+                ),
+            );
+            let started = engine
+                .start_manual("parent", &json!({}), "req-1")
+                .expect("start");
+
+            let ran = engine.run_tick();
+            assert_eq!(ran.len(), 1, "{tag}");
+            let run = engine.runs().get_run(&started.run_key).unwrap().unwrap();
+            assert_eq!(
+                run.finished_at.is_some(),
+                ends_the_run,
+                "{tag}: {:?}",
+                ran[0].outcome
+            );
+            match &ran[0].outcome {
+                Outcome::Suspended if !ends_the_run => {}
+                Outcome::Failed(reason) if ends_the_run => assert!(
+                    reason.contains("\"ghost\" — does it exist?"),
+                    "{tag}: unexpected reason: {reason}"
+                ),
+                other => panic!("{tag}: unexpected outcome {other:?}"),
+            }
+            std::fs::remove_dir_all(config.root()).ok();
         }
+    }
+
+    /// A run and what answers its checkpoints, for a test that asks them itself.
+    fn attempt_with_no_harness(config: &Config) -> (Attempt, RunRow) {
+        let store = WorkflowStore::with_config(config.clone());
+        let run = store
+            .create_run("r@1", "r", "/r.ts", "h", &json!({}), &json!({}), None)
+            .expect("create run");
+        let tasks = Tasks::with_config(config.clone());
+        let events = Events::with_config(config.clone());
+        (Attempt::new(config.clone(), store, tasks, events), run)
+    }
+
+    /// The task store and the event log can fail under an attempt just as the journal can. What
+    /// must still end the run is a request that they turn down.
+    #[test]
+    fn a_checkpoint_is_refused_only_for_what_it_asks() {
+        let task = json!({"type": "task", "key": "k", "title": "review", "person": "igor"});
+        let mut unusable_schema = task.clone();
+        unusable_schema["outputSchema"] = json!({"type": 5});
+        let wait = json!({"type": "waitFor", "key": "k", "event": "a.b"});
+        for (tag, broken_store, request) in [
+            ("no-tasks", Some("tasks"), task),
+            ("no-events", Some("events"), wait),
+            ("bad-schema", None, unusable_schema),
+        ] {
+            let config = scratch(tag);
+            let (attempt, run) = attempt_with_no_harness(&config);
+            if let Some(module) = broken_store {
+                std::fs::write(config.module(module).dir(), "").expect("a file in its place");
+            }
+            let request = serde_json::from_value(request).expect("a request");
+            match attempt.dispatch(&run, &request) {
+                Err(NoReply::Store(_)) if broken_store.is_some() => {}
+                Err(NoReply::Refused(_)) if broken_store.is_none() => {}
+                other => panic!("{tag}: unexpected answer {other:?}"),
+            }
+            std::fs::remove_dir_all(config.root()).ok();
+        }
+    }
+
+    /// Closing a timed-out task and journaling the timeout are writes to two stores, so the second
+    /// can fail alone. The checkpoint is then asked again with the task already given up on, by the
+    /// engine itself, and the workflow must still hear that it timed out.
+    #[test]
+    fn a_timeout_whose_journal_entry_was_lost_is_still_a_timeout_when_asked_again() {
+        let config = scratch("timeout-again");
+        let (attempt, run) = attempt_with_no_harness(&config);
+        let ask = || {
+            let request = serde_json::from_value(json!({
+                "type": "task", "key": "gate", "title": "review", "person": "igor", "timeoutMs": 0,
+            }))
+            .expect("a task request");
+            attempt.dispatch(&run, &request).expect("a reply")
+        };
+
+        assert_eq!(ask(), json!({"state": "timed_out"}));
+        attempt
+            .store
+            .truncate_steps(&run.run_key, 0)
+            .expect("lose the entry");
+        assert_eq!(ask(), json!({"state": "timed_out"}));
+        std::fs::remove_dir_all(config.root()).ok();
     }
 
     /// `attempt_once`'s own `ensure_run_dir` is private; the test needs the exact same path to
