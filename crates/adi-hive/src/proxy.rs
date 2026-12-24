@@ -706,9 +706,10 @@ fn record_proxy_access(
 /// An interim `1xx` head (the `100 Continue` an `Expect:` request draws out) is forwarded untouched
 /// and the search continues: it precedes the real response and says nothing about the connection.
 ///
-/// A head that never terminates — a truncated upstream, or one past [`MAX_HEAD`] — is forwarded as
-/// it came. The connection then behaves as it did before this rewrite existed, which is the right
-/// failure: degraded, not broken.
+/// A head the upstream closes without finishing is forwarded as it came. The connection then behaves
+/// as it did before this rewrite existed, which is the right failure: degraded, not broken. A long
+/// head is no such case, and [`MAX_HEAD`] does not apply: passed on without the rewrite, it would
+/// invite the client's next request down this socket.
 ///
 /// Public for the same reason [`Router`] is: the mesh gateway splices a carved host too, from the
 /// other side of the machine, and a second implementation of this rewrite would be a second set of
@@ -729,23 +730,29 @@ async fn forward_closing_response_head_status<S: AsyncRead + Unpin, C: AsyncWrit
     server: &mut S,
     client: &mut C,
 ) -> anyhow::Result<(Option<u16>, u64)> {
-    let mut pending = Vec::new();
+    use anyhow::Context as _;
+    let mut pending = Vec::with_capacity(1024);
     let mut written: u64 = 0;
     loop {
         let Some(end) = head_end(&pending) else {
+            // Not with [`read_head`], which looks for the blank line only in what it reads itself:
+            // the first half of this one may have come with the interim head before it.
+            //
             // No limit, on purpose: `READ_TIMEOUT` is for a client that says nothing. An upstream
             // answers once it has read the body and done the work, so a limit here turns a long
             // upload or a slow service into an empty reply, while the upstream finishes the request
             // for nobody. The splice of a host one service owns sets none either.
-            let more = read_head_within(server, None, "response").await?;
-            if more.is_empty() {
+            let read = server
+                .read_buf(&mut pending)
+                .await
+                .context("reading response head")?;
+            if read == 0 {
                 // Upstream closed without a complete head; hand on what there is.
                 let status = extract_status_code(&pending);
                 client.write_all(&pending).await?;
                 written += pending.len() as u64;
                 return Ok((status, written));
             }
-            pending.extend_from_slice(&more);
             continue;
         };
         if is_informational(&pending) {
@@ -788,36 +795,22 @@ fn is_informational(head: &[u8]) -> bool {
         .is_some_and(|code| code.starts_with('1') && code.len() == 3)
 }
 
-/// Read a client's request head, giving up on a client that stays silent for [`READ_TIMEOUT`].
+/// Read a client's request head: until the blank line ending it, a size cap, or the end of the
+/// stream. A client that stays silent for [`READ_TIMEOUT`] is given up on. The returned buffer is
+/// forwarded verbatim (may include first body bytes).
 ///
 /// Empty when the client closed without sending a byte. That is no request, so a caller neither
 /// answers nor records it. A bare connect is how `adi-mono status` checks that a hive is up, every
 /// two seconds while the menu-bar app runs, and all there is to a preconnect a browser never used.
 async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
-    read_head_within(stream, Some(READ_TIMEOUT), "request").await
-}
-
-/// Read until the blank line ending the head, a size cap, or the end of the stream; the returned
-/// buffer is forwarded verbatim (may include first body bytes).
-///
-/// `silence` is how long any one read may wait before the peer is given up on; `None` waits for as
-/// long as the peer takes. `kind` names the head in the error: `request` or `response`.
-async fn read_head_within<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    silence: Option<Duration>,
-    kind: &str,
-) -> anyhow::Result<Vec<u8>> {
     use anyhow::Context as _;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
-        let n = match silence {
-            Some(limit) => tokio::time::timeout(limit, stream.read(&mut chunk))
-                .await
-                .with_context(|| format!("timed out reading {kind} head"))?,
-            None => stream.read(&mut chunk).await,
-        }
-        .with_context(|| format!("reading {kind} head"))?;
+        let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk))
+            .await
+            .context("timed out reading request head")?
+            .context("reading request head")?;
         if n == 0 {
             break;
         }
@@ -1663,6 +1656,58 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
         );
         assert_eq!(written, answered.len() as u64);
+    }
+
+    /// What the client is sent of an answer that arrives in two reads. `None` when it is still
+    /// waited for after that: the upstream leaves its socket open, as Bun does whatever it is told.
+    async fn passed_on(first: &str, second: &str) -> Option<String> {
+        let (mut upstream, mut from_upstream) = tokio::io::duplex(2 * MAX_HEAD);
+        let (mut to_client, mut client) = tokio::io::duplex(2 * MAX_HEAD);
+        let answering = async {
+            upstream.write_all(first.as_bytes()).await.unwrap();
+            // The paused clock moves on once this has been read.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            upstream.write_all(second.as_bytes()).await.unwrap();
+        };
+        let forwarding = tokio::time::timeout(
+            READ_TIMEOUT,
+            forward_closing_response_head(&mut from_upstream, &mut to_client),
+        );
+        let (forwarded, ()) = tokio::join!(forwarding, answering);
+        forwarded.ok()?.expect("forwarded");
+
+        drop(to_client);
+        let mut answered = String::new();
+        client.read_to_string(&mut answered).await.unwrap();
+        Some(answered)
+    }
+
+    /// Where one read ends and the next begins is chance. When an interim head comes first, the blank
+    /// line that ends the real one can be cut in two, and a search that starts over with the second
+    /// read never finds it.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_passed_on_wherever_its_head_is_split() {
+        const ANSWER: &str = "HTTP/1.1 100 Continue\r\n\r\n\
+                              HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        const PASSED_ON: &str = "HTTP/1.1 100 Continue\r\n\r\n\
+                                 HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                                 Connection: close\r\n\r\nok";
+        for at in 1..ANSWER.len() - "ok".len() {
+            let (first, second) = ANSWER.split_at(at);
+            let answered = passed_on(first, second).await;
+            assert_eq!(answered.as_deref(), Some(PASSED_ON), "split at {at}");
+        }
+    }
+
+    /// [`MAX_HEAD`] is no limit here. A client that is not told to close sends its next request down
+    /// this socket, whichever service that one is for.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_head_longer_than_a_request_head_may_be_is_marked_too() {
+        // The blank line begins under the cap and ends over it.
+        let under = MAX_HEAD - 2;
+        let long = format!("{:x<under$}", "HTTP/1.1 200 OK\r\nX-Long: ");
+        let answered = passed_on(&format!("{long}\r\n"), "\r\n").await;
+        assert!(answered == Some(format!("{long}\r\nConnection: close\r\n\r\n")));
     }
 
     /// What [`READ_TIMEOUT`] is for: a client that opens a socket and never sends a request head
