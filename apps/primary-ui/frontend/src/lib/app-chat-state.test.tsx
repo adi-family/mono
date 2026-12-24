@@ -7,18 +7,24 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 
+import { updateUserConfig } from "./app-chat";
 import { useChatComposer } from "./app-chat-composer";
 import { chatQueryKeys } from "./app-chat-queries";
+import { useChatSelection } from "./app-chat-selection";
 import { AppChatProvider } from "./app-chat-state";
 import { useChatThread } from "./app-chat-thread";
 
 /**
  * Opens one conversation in the real chat providers, on a server that refuses to cancel a wait and
- * gives every other request the same answer. `window` and the container hold the few fields that
- * the providers and React read to run components that draw nothing.
+ * gives every other request that `answer` leaves to it the same answer. `window` and the container
+ * hold the few fields that the providers and React read to run components that draw nothing.
  */
-async function openConversation(context: TestContext) {
+async function openConversation(
+  context: TestContext,
+  answer?: (url: string, init?: RequestInit) => Response | undefined,
+) {
   const page = {} as {
+    selection: ReturnType<typeof useChatSelection>;
     thread: ReturnType<typeof useChatThread>;
     composer: ReturnType<typeof useChatComposer>;
   };
@@ -39,10 +45,11 @@ async function openConversation(context: TestContext) {
     },
     // A poll that came due during an action would be taken for one of the action's own reads.
     setInterval: () => 0,
-    fetch: async (url: string) =>
-      url.endsWith("/agents/await/ignore")
+    fetch: async (url: string, init?: RequestInit) =>
+      answer?.(url, init) ??
+      (url.endsWith("/agents/await/ignore")
         ? Response.json({ ok: false, error: "no such await" }, { status: 400 })
-        : Response.json({ name: "designer", run_id: "run-1", nodes: [], agents: [] }),
+        : Response.json({ name: "designer", run_id: "run-1", nodes: [], agents: [] })),
   };
   const originals = Object.keys(globals).map(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
@@ -50,6 +57,7 @@ async function openConversation(context: TestContext) {
   Object.assign(globalThis, globals);
 
   function Page() {
+    page.selection = useChatSelection();
     page.thread = useChatThread();
     page.composer = useChatComposer();
     // What the sidebar, the new-chat page and the microphone read. Mounting those takes a DOM.
@@ -78,12 +86,14 @@ async function openConversation(context: TestContext) {
     }
   });
 
+  const nextTask = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
   /** Which chat queries `step` makes the page read, once everything it started has settled. */
   async function readBy(step: () => unknown) {
     read.clear();
     await act(async () => void (await step()));
-    while (page.composer.pendingSend || cache.isFetching())
-      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    while (page.composer.pendingSend || cache.isFetching()) await nextTask();
+    // React Query gives the page an answer one task after the query has it.
+    await nextTask();
     return [...read].sort();
   }
   const opening = await readBy(() =>
@@ -127,4 +137,41 @@ test("an action re-reads conversations, their lists and the user config, and Ret
   // Any of the queries may be the one that is failing.
   assert.deepEqual(await readBy(() => page.thread.refresh()), opening);
   assert.equal(page.thread.actionError, null);
+});
+
+test("a star click does what its label said, also when no user config has been read", async (context) => {
+  let featured = ["planner"];
+  let reads = 0;
+  const { page, readBy } = await openConversation(context, (url, init) => {
+    if (url.endsWith("/agents")) {
+      const agents = [
+        { name: "designer", starred: true },
+        { name: "writer", starred: false },
+      ];
+      return Response.json({ agents });
+    }
+    if (!url.endsWith("/user/me/config")) return undefined;
+    if (init?.method === "POST") featured = JSON.parse(String(init.body)).featured_agents;
+    else if (++reads === 1)
+      return Response.json({ ok: false, error: "restarting" }, { status: 503 });
+    return Response.json({ featured_agents: featured });
+  });
+  const click = (agents: typeof page.selection.agents) =>
+    readBy(async () => {
+      for (const agent of agents) page.selection.toggleFeaturedAgent(agent);
+      // Updates run one at a time, so this one settles after those of the clicks.
+      await updateUserConfig((config) => config);
+    });
+  const stars = () => page.selection.agents.map((agent) => agent.starred);
+
+  const asOpened = page.selection.agents;
+  assert.equal(page.selection.hasUserConfig, false);
+  assert.deepEqual(stars(), [true, false]);
+  await click(asOpened);
+  assert.deepEqual(featured, ["planner", "writer"]);
+  assert.deepEqual(stars(), [false, true]);
+
+  // A menu that has been open since then still offers to unstar the designer.
+  await click(asOpened.slice(0, 1));
+  assert.deepEqual(featured, ["planner", "writer"]);
 });

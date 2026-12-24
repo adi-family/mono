@@ -402,11 +402,12 @@ function useSelectionState() {
     changeUserConfig((config) => ({ ...config, featured_agents }));
   }
 
-  // A star is sent as the state the click asked for, read off what the page showed. Flipping
-  // whatever the server holds would undo a star that another tab had already set.
-  function toggleFeaturedAgent(item: Pick<Agent, "name" | "source">) {
+  // A star is sent as the state the click asked for, read off the `item` that the page showed.
+  // Flipping whatever the server holds would undo a star that another tab had already set, and
+  // `featuredSet` is empty until a config is read, while the page shows the agents' own stars.
+  function toggleFeaturedAgent(item: Pick<Agent, "name" | "source" | "starred">) {
     const id = agentFeatureId(item.name, item.source);
-    const starred = !featuredSet.has(id);
+    const starred = !item.starred;
     changeUserConfig((config) => ({
       ...config,
       featured_agents: withMember(config.featured_agents, id, starred),
