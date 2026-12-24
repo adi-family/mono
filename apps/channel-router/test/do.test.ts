@@ -917,40 +917,47 @@ describe("credentials stay in the router", () => {
   it.each(Object.keys(PROVIDERS))("%s: none in a message, an answer or a log", async (provider) => {
     const chat = CHATS[provider];
     expect(chat, `${provider} has no entry in CHATS`).toBeDefined();
+    expect(chat.updates, `${provider} has no updates in CHATS`).not.toEqual([]);
 
-    /** All that the node is sent, and all that the Worker logs. */
+    /** All that the router answers or sends to the node, and all that the Worker logs. */
     const seen: string[] = [];
     for (const level of ["debug", "log", "info", "warn", "error"] as const) {
       vi.spyOn(console, level).mockImplementation((...args) => {
         seen.push(...args.map((arg) => `${arg} ${JSON.stringify(arg)}`));
       });
     }
-
-    const node = `node-credentials-${Math.random()}`;
-    const registered = await register(node, undefined, NOW, provider);
-    seen.push(JSON.stringify(registered));
-    const { token, connection, link_code } = registered;
-    const post = async (path: string, body: unknown): Promise<number> => {
-      const res = await handle(
-        new Request(`https://router.example${path}`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${token}` },
-          body: JSON.stringify(body),
-        }),
-        env,
-        NOW,
-      );
-      seen.push(await res.text());
+    /** An answer is always read whole: one checked for its status alone could hold anything. */
+    const read = async (answer: Promise<Response>): Promise<number> => {
+      const res = await answer;
+      seen.push(await res.text(), ...res.headers.values());
       return res.status;
     };
 
+    const node = `node-credentials-${Math.random()}`;
+    /** A code is good for one attempt, so each link takes a connection of its own. */
+    const link = async (): Promise<RegisterResult> => {
+      const registered = await register(node, undefined, NOW, provider);
+      seen.push(JSON.stringify(registered));
+      await read(chat.link(registered.link_code));
+      return registered;
+    };
+
     fetchMock.mockImplementation(answers);
-    await chat.link(link_code);
+    const { token, connection } = await link();
+    const post = (path: string, body: unknown): Promise<number> => {
+      const request = new Request(`https://router.example${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      return read(handle(request, env, NOW));
+    };
+
     const sent: number[] = [];
     // Answering comes last: once a sender's name is known it is cached, and not asked for again.
     for (const service of [refuses, fails, answers]) {
       fetchMock.mockImplementation(service);
-      for (const deliver of chat.updates) expect((await deliver()).status).toBe(200);
+      for (const deliver of chat.updates) expect(await read(deliver())).toBe(200);
       const { thread } = chat;
       sent.push(await post("/send", { connection, thread, text: "hi" }));
       sent.push(await post("/send", { connection, thread, status: "thinking…" }));
@@ -969,6 +976,10 @@ describe("credentials stay in the router", () => {
 
     expect(await post("/token/refresh", {})).toBe(200);
     expect(await post("/disconnect", { connection })).toBe(200);
+
+    // The page for a link that Slack refuses quotes Slack's answer.
+    fetchMock.mockImplementation(refuses);
+    await link();
 
     // A credential the router never used could not have leaked either.
     expect(JSON.stringify(fetchMock.mock.calls)).toContain(chat.credential);
