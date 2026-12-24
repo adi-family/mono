@@ -11,9 +11,9 @@
  *   setup time, which has to be echoed back verbatim rather than routed anywhere.
  * - `normalize`: `assistant_thread_started`, `message.im` (delivered as a plain `message` event
  *   with `channel_type: "im"` -- Slack's event *subscription* names are finer-grained than its
- *   event *payload* types), and `app_mention`, each into zero-or-one `ChannelMessage`. `id` is
- *   Slack's own `event_id` verbatim -- the dedup key its own retry policy (up to 3 redeliveries
- *   of the same `event_id`) makes load-bearing, not hypothetical.
+ *   event *payload* types), and `app_mention`, each into zero-or-one `ChannelMessage`, and none for
+ *   an edit. `id` is Slack's own `event_id` verbatim -- the dedup key its own retry policy (up to 3
+ *   redeliveries of the same `event_id`) makes load-bearing, not hypothetical.
  * - `send`: `chat.postMessage` with the workspace's own bot token (§4 -- one app, many
  *   workspaces, each handing back its own token at OAuth time, unlike Telegram's one shared
  *   secret). `setThinking`: `assistant.threads.setStatus`, the Agents & AI Apps "thinking…"
@@ -94,6 +94,10 @@ interface SlackEventBase {
   /** Absent on a plain message. The ones in {@link USER_SUBTYPES} are a person's message as well;
    * anything else (`message_changed`, `message_deleted`, `channel_join`, …) is skipped. */
   subtype?: string;
+  /** Present once the message has been edited. Slack then sends its `app_mention` again, with no
+   * `subtype` and an `event_id` of its own, so nothing else in the event tells it from a new
+   * question. Nor does it say whether the bot was mentioned before the edit. */
+  edited?: unknown;
   files?: Array<{ url_private?: string; name?: string; mimetype?: string }>;
 }
 
@@ -138,9 +142,11 @@ function threadKey(channel: string, threadTs?: string): string {
 }
 
 /** Whether `event` is something worth forwarding -- what a person has just written, and not this
- * bot's own echo. */
+ * bot's own echo. Nor an edit: a node cannot change a message it already has, so its agent would
+ * answer the edit as one more question. */
 function isOrdinaryUserEvent(event: SlackEventBase): boolean {
-  return !event.bot_id && (!event.subtype || USER_SUBTYPES.includes(event.subtype));
+  if (event.bot_id || event.edited) return false;
+  return !event.subtype || USER_SUBTYPES.includes(event.subtype);
 }
 
 /** What was written, and after it the names of the files sent along. A node hands its agent the

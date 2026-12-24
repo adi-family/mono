@@ -222,7 +222,17 @@ describe("slack normalize", () => {
   });
 
   it.each([
-    ["an edit", { subtype: "message_changed" }],
+    ["an edited direct message", { subtype: "message_changed" }],
+    [
+      "an edited mention",
+      {
+        type: "app_mention",
+        channel_type: undefined,
+        channel: "C222",
+        ts: "1700000000.000100",
+        edited: { user: "U111", ts: "1700000003.000000" },
+      },
+    ],
     ["a deletion", { subtype: "message_deleted" }],
     ["a join", { subtype: "channel_join" }],
     ["a file from a bot", { subtype: "file_share", bot_id: "B999", files: [png] }],

@@ -80,7 +80,10 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   names at most -- `users:read` is the scope it needs, now in both the bot scope list and the
   manifest. Files sent with a message are named at the end of its text, with a note that they are
   not passed on: a node hands its agent nothing but the text, and has no token to open the address
-  Slack gives for a file.
+  Slack gives for a file. An edit is not forwarded, for the same reason as with Telegram. Slack
+  sends a mention again when its message is edited, and does not say whether the bot was mentioned
+  before the edit. So adding the mention to a message that is already posted does not reach the
+  agent either: that takes a new message.
 
 ## Configuration
 

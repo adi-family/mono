@@ -386,6 +386,36 @@ describe("routing", () => {
       expect((await nextFrame(ws)).message).toMatchObject({ text });
     }
   });
+
+  it("gives the node a Slack mention once, and not again when it is edited", async () => {
+    const team = `T-EDIT-${Math.random()}`;
+    const node = `node-slack-edit-${Math.random()}`;
+    const { token, link_code } = await register(node, undefined, NOW, "slack");
+    fetchMock.mockImplementation(async () =>
+      Response.json({ ok: true, access_token: "xoxb-edit", team: { id: team } }),
+    );
+    const link = `https://router.example/link/slack?code=c&state=${link_code}`;
+    expect((await handle(new Request(link), env, NOW)).status).toBe(200);
+
+    // The edit has the `ts` of the message it changes, but an `event_id` of its own.
+    const first = { type: "app_mention", user: "U1", channel: "C1", ts: "1700000000.000100" };
+    const edited = { user: "U1", ts: "1700000003.000000" };
+    const events = [
+      { ...first, text: "<@B1> is the bild green?" },
+      { ...first, text: "<@B1> is the build green?", edited },
+      { ...first, text: "<@B1> and the tests?", ts: "1700000009.000200" },
+    ];
+    for (const [i, event] of events.entries()) {
+      const callback = { type: "event_callback", event_id: `Ev-edit-${i}`, team_id: team, event };
+      expect((await slackWebhook(callback)).status).toBe(200);
+    }
+
+    const ws = await subscribe(token);
+    expect((await nextFrame(ws)).type).toBe("linked");
+    for (const text of ["<@B1> is the bild green?", "<@B1> and the tests?"]) {
+      expect((await nextFrame(ws)).message).toMatchObject({ text });
+    }
+  });
 });
 
 /** The supergroup has an id of its own. Telegram names both ids twice: in the last message of the old
