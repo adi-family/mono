@@ -13,6 +13,8 @@ use adi_events::Events;
 use adi_tasks::{NewTask, Tasks};
 
 use crate::discover::{self, WorkflowFile};
+use crate::error::{Error, Result};
+use crate::store::RunRow;
 
 /// The reserved `step_key` a run's own root task is filed under — `ctx.task` (once the execution
 /// engine exists) must refuse a workflow author trying to use this key for a step of their own,
@@ -66,14 +68,12 @@ impl WorkflowRunPourer {
         self.pour_run(run_key, &file, input, cause, caused_by_run);
     }
 
-    /// The actual pour, once the workflow file is in hand: claim the run key, hash the file
-    /// (pinning this run to its current content, into a content-addressed copy so a later edit of
-    /// the live file can never change what an attempt reads — see [`crate::pin`]), create the root
-    /// task (its `output_schema` is the workflow's own `output` zod shape, converted to JSON
-    /// Schema by [`describe::describe`] — `None` for a workflow that declares no `output`), record
-    /// it on the run row, and emit `adi.workflows.run.started`. Every failure is logged and
-    /// returns — never panics, and never retried by this call (the next tick will simply see the
-    /// run as never-started and try again, same as any other best-effort pour).
+    /// The actual pour, once the workflow file is in hand: hash the file (pinning this run to its
+    /// current content, into a content-addressed copy so a later edit of the live file can never
+    /// change what an attempt reads — see [`crate::pin`]), claim the run key, and
+    /// [finish](Self::finish_pour) from there. Every failure is logged and returns — never panics,
+    /// and is never retried by this call. One that comes after the run key is claimed leaves a row
+    /// that [`Engine::run_tick`](crate::Engine::run_tick) finishes; an earlier one leaves nothing.
     pub(crate) fn pour_run(
         &self,
         run_key: &str,
@@ -100,14 +100,8 @@ impl WorkflowRunPourer {
             tracing::warn!(%run_key, error = %e, "couldn't pin a workflow file's version");
             return;
         }
-        let output_schema = match crate::describe::describe(&self.config, &file.path) {
-            Ok(shape) => shape.output_schema,
-            Err(e) => {
-                tracing::warn!(%run_key, error = %e, "couldn't describe a workflow's output shape; pouring without one");
-                None
-            }
-        };
-        if let Err(e) = self.store.create_run(
+        let output_schema = self.output_schema(run_key, &file.path);
+        let run = match self.store.create_run(
             run_key,
             &file.id,
             &file.path.display().to_string(),
@@ -116,37 +110,96 @@ impl WorkflowRunPourer {
             cause,
             caused_by_run,
         ) {
-            tracing::warn!(%run_key, error = %e, "couldn't claim the run row");
-            return;
-        }
-
-        let new_task = NewTask {
-            title: format!("workflow run: {}", file.id),
-            project: file.project.clone(),
-            workflow_run: Some(run_key.to_string()),
-            step_key: Some(ROOT_STEP_KEY.to_string()),
-            input: Some(input.clone()),
-            output_schema,
-            ..NewTask::default()
-        };
-        let task = match self.tasks.create_full(new_task) {
-            Ok(view) => view,
+            Ok(run) => run,
             Err(e) => {
-                tracing::warn!(%run_key, error = %e, "couldn't create the run's root task");
+                tracing::warn!(%run_key, error = %e, "couldn't claim the run row");
                 return;
             }
         };
-        if let Err(e) = self.store.set_root_task(run_key, &task.task.id) {
-            tracing::warn!(%run_key, task = %task.task.id, error = %e, "couldn't record the root task on the run row");
+        if let Err(e) = self.finish_pour(&run, output_schema) {
+            tracing::warn!(%run_key, error = %e, "couldn't give a run its root task; the next sweep tries again");
         }
+    }
 
-        let _ = self.events.emit_event(&crate::event::WorkflowRunStarted {
-            run_key: run_key.to_string(),
-            workflow: file.id.clone(),
-            root_task: task.task.id.clone(),
-            cause: cause.clone(),
-            caused_by_run: caused_by_run.map(String::from),
-        });
+    /// Finish a pour that stopped once `run`'s row was there, from what that row says and the
+    /// version of the file that it is pinned to.
+    ///
+    /// # Errors
+    /// Those of [`finish_pour`](Self::finish_pour).
+    pub(crate) fn resume_pour(&self, run: &RunRow) -> Result<()> {
+        let pinned = crate::pin::pinned_path(&self.config, &run.file_hash);
+        self.finish_pour(run, self.output_schema(&run.run_key, &pinned))
+    }
+
+    /// Everything a pour does once `run`'s row is there: create its root task, record it on the
+    /// row, and emit `adi.workflows.run.started`. Safe to repeat, and for two callers at once: a
+    /// run key has one root task, and only the call that records it emits the event. That comes
+    /// last, so a crash can lose the event but not the run.
+    ///
+    /// # Errors
+    /// [`Error::Store`] if the task or the row can't be written.
+    fn finish_pour(&self, run: &RunRow, output_schema: Option<serde_json::Value>) -> Result<()> {
+        let root_task = self.root_task_of(run, output_schema)?;
+        if self.store.set_root_task(&run.run_key, &root_task)? {
+            let _ = self.events.emit_event(&crate::event::WorkflowRunStarted {
+                run_key: run.run_key.clone(),
+                workflow: run.workflow.clone(),
+                root_task,
+                cause: run.cause.clone(),
+                caused_by_run: run.caused_by_run.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The id of `run`'s root task: a new one, unless an earlier try has got that far.
+    fn root_task_of(
+        &self,
+        run: &RunRow,
+        output_schema: Option<serde_json::Value>,
+    ) -> Result<String> {
+        let create = |output_schema| {
+            self.tasks.create_full(NewTask {
+                title: format!("workflow run: {}", run.workflow),
+                project: run
+                    .workflow
+                    .rsplit_once('/')
+                    .map(|(project, _)| project.to_string()),
+                workflow_run: Some(run.run_key.clone()),
+                step_key: Some(ROOT_STEP_KEY.to_string()),
+                input: Some(run.input.clone()),
+                output_schema,
+                ..NewTask::default()
+            })
+        };
+        let mut created = create(output_schema);
+        // It would be refused every time, and the run would never start.
+        if let Err(adi_tasks::Error::InvalidOutputSchema(why)) = &created {
+            tracing::warn!(run_key = %run.run_key, %why, "a workflow's output shape is no valid schema; pouring without one");
+            created = create(None);
+        }
+        let task = match created {
+            Err(adi_tasks::Error::DuplicateStepId(step)) => self
+                .tasks
+                .find_step(&run.run_key, ROOT_STEP_KEY)
+                .and_then(|found| found.ok_or(adi_tasks::Error::DuplicateStepId(step))),
+            created => created,
+        };
+        task.map(|view| view.task.id)
+            .map_err(|e| Error::Store(e.into()))
+    }
+
+    /// The JSON Schema of the workflow's own `output` zod shape, as [`crate::describe::describe`]
+    /// converts it — `None` for a file that declares no `output`, and for one that can't be
+    /// described, which must not keep its run from starting.
+    fn output_schema(&self, run_key: &str, file: &Path) -> Option<serde_json::Value> {
+        match crate::describe::describe(&self.config, file) {
+            Ok(shape) => shape.output_schema,
+            Err(e) => {
+                tracing::warn!(%run_key, error = %e, "couldn't describe a workflow's output shape; pouring without one");
+                None
+            }
+        }
     }
 }
 
@@ -327,6 +380,49 @@ mod tests {
             .expect("run.started");
         let payload: serde_json::Value = serde_json::from_str(&started.record.payload).unwrap();
         assert_eq!(payload["caused_by_run"], "parent@1");
+    }
+
+    fn claimed(pourer: &WorkflowRunPourer) -> RunRow {
+        let empty = serde_json::json!({});
+        pourer
+            .store
+            .create_run("wf@1", "wf", "/wf.ts", "hash", &empty, &empty, None)
+            .expect("a run row")
+    }
+
+    /// As when a run tick sees the row of a pour that is still under way.
+    #[test]
+    fn a_pour_finished_by_two_callers_has_one_root_task_and_is_announced_once() {
+        let config = scratch("two-callers");
+        let pourer = pourer(&config);
+        let run = claimed(&pourer);
+        pourer.finish_pour(&run, None).expect("finish");
+        pourer.finish_pour(&run, None).expect("finish again");
+
+        let tasks = pourer.tasks.list(None, None, None, None).expect("list");
+        assert_eq!(tasks.len(), 1);
+        let log = pourer.events.catch_up("test", 10).expect("read the log");
+        let started = log
+            .iter()
+            .filter(|e| e.record.name == "adi.workflows.run.started");
+        assert_eq!(started.count(), 1);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    #[test]
+    fn an_output_schema_that_is_not_valid_does_not_keep_the_run_from_starting() {
+        let config = scratch("no-schema");
+        let pourer = pourer(&config);
+        let run = claimed(&pourer);
+        pourer
+            .finish_pour(&run, Some(serde_json::json!({ "type": 5 })))
+            .expect("finish");
+
+        let run = pourer.store.get_run("wf@1").expect("read").expect("a run");
+        let root = run.root_task.expect("a root task");
+        let root = pourer.tasks.get(&root).expect("the task").task;
+        assert_eq!(root.output_schema, None);
+        std::fs::remove_dir_all(config.root()).ok();
     }
 
     /// `output_schema` on the root task comes from the workflow's own declared `output` zod

@@ -18,7 +18,8 @@
 //!   `wf@manual:<requestId>` run (the CLI/panel command that calls it is WF-6's job, not this
 //!   crate's);
 //! * **pours** that run — [`pour::WorkflowRunPourer`] creates the run row, its root task, and
-//!   emits `adi.workflows.run.started`, exactly once per run key, whichever starter asked;
+//!   emits `adi.workflows.run.started`, exactly once per run key, whichever starter asked. A pour
+//!   that got no further than the row is finished by [`Engine::run_tick`];
 //! * **drives** it: [`Engine::run_tick`] attempts every unfinished run that's actually *due*
 //!   ([`readiness::Readiness`] — a run with nothing new to look at since its last attempt costs a
 //!   few cheap reads, never a `bun` spawn), spawning a fresh `bun` process ([`attempt::Attempt`])
@@ -75,11 +76,16 @@ pub use status::WaitingOn;
 pub use store::{RunRow, StepKind, StepOutcome, StepRecord, WorkflowStore};
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use adi_config::Config;
 use adi_events::Events;
 use adi_schedules::{Due, ScheduleStore};
 use adi_tasks::Tasks;
+
+/// Up to what age a run that has no root task is still given one. The first build that looks for
+/// such runs would otherwise start every one there has ever been, weeks after its time.
+const HALF_POURED_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Now, as epoch milliseconds — shared by [`attempt`] (a `ctx.task`/`ctx.waitFor`'s own pending
 /// marker needs sub-second precision; [`adi_config::now_unix`] is too coarse) and [`readiness`]
@@ -366,6 +372,9 @@ impl Engine {
     /// first order; [`run_tick_bounded`](Self::run_tick_bounded) is the same sweep with several
     /// attempts in flight at once, for a caller (a dedicated worker thread, never the shared
     /// 1-second tick loop dispatch/goals/awaits also run on) that wants that.
+    ///
+    /// A run whose pour got no further than its row has nothing to attempt yet. If it is less than
+    /// a day old, that pour is finished first.
     #[must_use]
     pub fn run_tick(&self) -> Vec<RanAttempt> {
         self.run_tick_bounded(1)
@@ -379,6 +388,7 @@ impl Engine {
     /// always-attempt sweep for whichever runs genuinely are due.
     #[must_use]
     pub fn run_tick_bounded(&self, max_concurrency: usize) -> Vec<RanAttempt> {
+        self.resume_half_poured();
         let unfinished = match self.runs.list_unfinished() {
             Ok(runs) => runs,
             Err(e) => {
@@ -420,6 +430,39 @@ impl Engine {
         results
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Finish the pours that a crash, or a store that failed, has stopped between the run row and
+    /// its root task. Nobody else can: the run key is taken, so a second pour is refused, and an
+    /// attempt needs the root task. A pour that is still under way looks the same, and finishing it
+    /// from here does it no harm.
+    fn resume_half_poured(&self) {
+        let since = adi_config::now_unix().saturating_sub(HALF_POURED_MAX_AGE.as_secs());
+        let half_poured = match self.runs.list_half_poured(since) {
+            Ok(runs) => runs,
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't list half-poured workflow runs");
+                return;
+            }
+        };
+        let due = self
+            .readiness
+            .due(&self.tasks, &self.runs, &self.events, &half_poured);
+        for run in due {
+            if let Err(e) = self.pourer().resume_pour(&run) {
+                let wait = self.readiness.hold(&run.run_key);
+                tracing::warn!(
+                    run_key = %run.run_key, workflow = %run.workflow, error = %e,
+                    retry_in_secs = wait.as_secs(),
+                    "couldn't give a run the root task it lacks"
+                );
+            } else {
+                tracing::info!(
+                    run_key = %run.run_key, workflow = %run.workflow,
+                    "a run that had no root task has one now and can start"
+                );
+            }
+        }
     }
 
     /// One attempt, with its readiness cache entry refreshed (or cleared, once the run is
@@ -646,5 +689,148 @@ mod tests {
         let started = engine.event_tick();
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].workflow, "on-task");
+    }
+
+    const SMALL: &str = "import { manual, workflow } from \"@adi/workflows\";\n\
+                         import { z } from \"zod\";\n\
+                         export const on = manual();\n\
+                         export const output = z.object({ ok: z.boolean() });\n\
+                         export default workflow(async () => ({ ok: true }));\n";
+
+    /// A run as a crash leaves it that comes right after its row is written: the version it runs
+    /// is pinned, and it has no root task.
+    fn half_poured(
+        engine: &Engine,
+        run_key: &str,
+        workflow: &str,
+        caused_by_run: Option<&str>,
+    ) -> RunRow {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(SMALL));
+        pin::ensure_pinned(&engine.config, &hash, SMALL.as_bytes()).expect("pin");
+        let empty = serde_json::json!({});
+        engine
+            .runs
+            .create_run(
+                run_key,
+                workflow,
+                "/gone.ts",
+                &hash,
+                &empty,
+                &empty,
+                caused_by_run,
+            )
+            .expect("a run row")
+    }
+
+    fn root_task_of(engine: &Engine, run_key: &str) -> adi_tasks::Task {
+        let run = engine.runs.get_run(run_key).expect("read").expect("a run");
+        let root = run.root_task.expect("a root task");
+        engine.tasks.get(&root).expect("the task").task
+    }
+
+    /// How often the log says that `run_key` has started.
+    fn announced(engine: &Engine, run_key: &str) -> usize {
+        let log = engine.events.catch_up("test", 100).expect("read the log");
+        log.iter()
+            .filter(|event| event.record.name == "adi.workflows.run.started")
+            .filter_map(|event| serde_json::from_str(&event.record.payload).ok())
+            .filter(|payload: &serde_json::Value| payload["run_key"] == run_key)
+            .count()
+    }
+
+    #[test]
+    fn a_run_that_stopped_before_its_root_task_starts_and_its_parent_goes_on() {
+        let config = scratch("half-poured");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(
+            &config,
+            "parent.ts",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx) =>\n\
+             \x20 ctx.run({ key: \"step\", workflow: \"acme/child\" }));\n",
+        );
+        let parent = engine
+            .start_manual("parent", &serde_json::json!({}), "r1")
+            .expect("start")
+            .run_key;
+        let child = format!("acme/child@{parent}/step");
+        half_poured(&engine, &child, "acme/child", Some(&parent));
+
+        for _ in 0..3 {
+            let _ = engine.run_tick();
+        }
+        let root = root_task_of(&engine, &child);
+        assert_eq!(root.result, Some(serde_json::json!({ "ok": true })));
+        assert_eq!(root.project.as_deref(), Some("acme"));
+        assert!(root.output_schema.is_some());
+        assert_eq!(announced(&engine, &child), 1);
+        assert_eq!(root_task_of(&engine, &parent).result, root.result);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// The crash came one write later: the task is there, and the row does not say so.
+    #[test]
+    fn a_root_task_that_its_run_does_not_name_is_adopted() {
+        let config = scratch("adopted");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        half_poured(&engine, "small@1", "small", None);
+        let root = engine
+            .tasks
+            .create_full(adi_tasks::NewTask {
+                title: "workflow run: small".into(),
+                workflow_run: Some("small@1".into()),
+                step_key: Some(ROOT_STEP_KEY.into()),
+                ..adi_tasks::NewTask::default()
+            })
+            .expect("a root task")
+            .task
+            .id;
+
+        for _ in 0..3 {
+            let _ = engine.run_tick();
+        }
+        let adopted = root_task_of(&engine, "small@1");
+        assert_eq!(adopted.id, root);
+        assert_eq!(adopted.result, Some(serde_json::json!({ "ok": true })));
+        let tasks = engine.tasks.list(None, None, None, None).expect("list");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(announced(&engine, "small@1"), 1);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    #[test]
+    fn a_run_that_has_had_no_root_task_for_two_days_is_left_alone() {
+        let config = scratch("two-days");
+        let engine = Engine::with_config(config.clone());
+        half_poured(&engine, "small@1", "small", None);
+        rusqlite::Connection::open(engine.runs.dir().join("workflows.db"))
+            .and_then(|db| db.execute("UPDATE runs SET created_at = created_at - 2 * 86400", []))
+            .expect("two days pass");
+
+        assert!(engine.run_tick().is_empty());
+        let run = engine.runs.get_run("small@1").expect("read");
+        assert_eq!(run.expect("a run").root_task, None);
+        assert_eq!(announced(&engine, "small@1"), 0);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// Every try may wait out somebody else's lock, on the thread that attempts all the other runs.
+    #[test]
+    fn a_root_task_that_cannot_be_created_is_not_tried_again_on_every_sweep() {
+        let config = scratch("no-task-store");
+        let engine = Engine::with_config(config.clone());
+        let run = half_poured(&engine, "small@1", "small", None);
+        std::fs::create_dir_all(engine.tasks.dir().join("tasks.db")).expect("not a database");
+
+        assert!(engine.run_tick().is_empty());
+        let due = engine
+            .readiness
+            .due(&engine.tasks, &engine.runs, &engine.events, &[run]);
+        assert!(due.is_empty(), "{due:?}");
+        std::fs::remove_dir_all(config.root()).ok();
     }
 }

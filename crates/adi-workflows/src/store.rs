@@ -373,18 +373,20 @@ impl WorkflowStore {
 
     /// Record the root task a run's `pour` created — a second write because the task itself must
     /// name the run (`workflow_run = run_key`) before it can exist, so the two can't be one
-    /// insert.
+    /// insert. Answers whether this call recorded it: a run keeps the first one it is given, and
+    /// of several callers finishing one pour, only one hears `true`.
     ///
     /// # Errors
     /// [`Error::Store`] on a write failure.
-    pub fn set_root_task(&self, run_key: &str, task_id: &str) -> Result<()> {
+    pub fn set_root_task(&self, run_key: &str, task_id: &str) -> Result<bool> {
         let conn = self.db.lock()?;
-        conn.execute(
-            "UPDATE runs SET root_task = ?1 WHERE run_key = ?2",
-            params![task_id, run_key],
-        )
-        .map_err(|e| Error::Store(anyhow::anyhow!("couldn't record the root task: {e}")))?;
-        Ok(())
+        let recorded = conn
+            .execute(
+                "UPDATE runs SET root_task = ?1 WHERE run_key = ?2 AND root_task IS NULL",
+                params![task_id, run_key],
+            )
+            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't record the root task: {e}")))?;
+        Ok(recorded == 1)
     }
 
     /// Mark `run_key` terminal (completed or failed) — what removes it from
@@ -436,6 +438,27 @@ impl WorkflowStore {
         let rows = stmt
             .query_map([], row_to_run)
             .map_err(|e| Error::Store(anyhow::anyhow!("couldn't read unfinished runs: {e}")))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't read a run row: {e}")))
+    }
+
+    /// Every run created at `since` (Unix seconds) or later that is still without its root task,
+    /// oldest first — what a pour leaves that stopped between its writes, and for a moment every
+    /// pour that is under way.
+    ///
+    /// # Errors
+    /// [`Error::Store`] on a read failure.
+    pub fn list_half_poured(&self, since: u64) -> Result<Vec<RunRow>> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM runs \
+                 WHERE finished_at IS NULL AND root_task IS NULL AND created_at >= ?1 ORDER BY id"
+            ))
+            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't read half-poured runs: {e}")))?;
+        let rows = stmt
+            .query_map([seq_i64(since)], row_to_run)
+            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't read half-poured runs: {e}")))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| Error::Store(anyhow::anyhow!("couldn't read a run row: {e}")))
     }
@@ -1151,7 +1174,8 @@ mod tests {
                 None,
             )
             .expect("create");
-        store.set_root_task("wf@slot", "t1").expect("set root");
+        assert!(store.set_root_task("wf@slot", "t1").expect("set root"));
+        assert!(!store.set_root_task("wf@slot", "t2").expect("too late"));
         let found = store.get_run("wf@slot").unwrap().unwrap();
         assert_eq!(found.root_task, Some("t1".to_string()));
     }
