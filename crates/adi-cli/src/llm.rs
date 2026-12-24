@@ -9,11 +9,11 @@
 //! the supervised prober service runs, and `holds` is what somebody reads when an agent has moved
 //! down its chain and they want to know why.
 
-use adi_core::Adi;
 use adi_core::llm::{
     BackendKind, Hold, HoldKey, Holds, LimitRule, LlmBackend, LlmBackendManifest, LlmBackends,
     LlmSettings, Probe, Prober, Verdict, holds::clock, migrate, test_backend,
 };
+use adi_core::{Adi, Agents, AgentsError, StoredAgent};
 use clap::Subcommand;
 
 use crate::format::{clean, parse_arguments, print_json};
@@ -94,7 +94,8 @@ pub(crate) enum LlmCommand {
         #[arg(long = "probe-prompt")]
         probe_prompt: Option<String>,
         /// Rename: move this definition off the given id and re-point every agent row that named
-        /// it. Without this, a rename would silently un-configure every agent using it.
+        /// it. Without this, a rename would silently un-configure every agent using it. Refused
+        /// when the new id is another backend's.
         #[arg(long = "rename-from")]
         rename_from: Option<String>,
     },
@@ -244,10 +245,8 @@ pub(crate) fn run_llm(adi: Adi, command: LlmCommand) -> Result<(), String> {
             probe_prompt,
             rename_from,
         } => {
-            let from = clean(rename_from).filter(|from| *from != id.trim());
-            if let Some(from) = &from {
-                require(&registry, from)?;
-            }
+            let id = id.trim();
+            let from = clean(rename_from).filter(|from| from != id);
             let manifest = LlmBackendManifest {
                 label: clean(label).unwrap_or_default(),
                 kind: parse_kind(&kind)?,
@@ -271,22 +270,11 @@ pub(crate) fn run_llm(adi: Adi, command: LlmCommand) -> Result<(), String> {
                 created_at: 0,
                 updated_at: 0,
             };
-            let saved = registry
-                .save(id.trim(), manifest)
-                .map_err(|e| e.to_string())?;
-            if let Some(from) = from {
-                let moved = repoint_rows(adi, &from, &saved.id)?;
-                let moved_groups = registry
-                    .rename_members(&from, &saved.id)
-                    .map_err(|e| e.to_string())?;
-                registry.delete(&from).map_err(|e| e.to_string())?;
-                println!(
-                    "Renamed {from} to {}, re-pointed {moved} agent row{} and {moved_groups} group{}.",
-                    saved.id,
-                    if moved == 1 { "" } else { "s" },
-                    if moved_groups == 1 { "" } else { "s" },
-                );
+            let saved = match from {
+                Some(from) => rename(adi, &registry, &from, id, manifest),
+                None => registry.save(id, manifest),
             }
+            .map_err(refusal)?;
             if saved.manifest.is_group() {
                 println!(
                     "Saved group {} — tries {}, in order.",
@@ -662,12 +650,57 @@ fn users_of(adi: Adi, id: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Re-point every agent row naming `from` at `to`, through the ordinary save so the rows are
-/// validated and `adi.agents.saved` fires — a rename is an edit of those agents.
-fn repoint_rows(adi: Adi, from: &str, to: &str) -> Result<usize, String> {
+/// A registry error in this group's words. The registry shares its error type with the agents, and
+/// the type speaks of those.
+fn refusal(e: AgentsError) -> String {
+    match e {
+        AgentsError::NotFound(id) => format!("no backend named {id}"),
+        AgentsError::Exists(id) => format!("a backend named {id} already exists"),
+        e => e.to_string(),
+    }
+}
+
+/// Rename a backend, and everything that names it along with it, and say how much that was.
+fn rename(
+    adi: Adi,
+    registry: &LlmBackends,
+    from: &str,
+    to: &str,
+    manifest: LlmBackendManifest,
+) -> Result<LlmBackend, AgentsError> {
     let store = adi.agents();
-    let mut moved = 0;
-    for agent in store.list().map_err(|e| e.to_string())? {
+    // Before the rename, because that can take `from` away: a listing that failed after it would
+    // leave every agent on an id that is gone.
+    let agents = store.list()?;
+    let renamed = registry.rename(from, to, manifest)?;
+    let moved = repoint_rows(&store, agents, from, to);
+    // The groups follow even when an agent could not be saved, for the same reason.
+    let moved_groups = registry.rename_members(from, to)?;
+    let moved = moved?;
+    if registry.has(from)? {
+        registry.delete(from)?;
+    }
+    println!(
+        "Renamed {from} to {to}, re-pointed {moved} agent row{} and {moved_groups} group{}.",
+        if moved == 1 { "" } else { "s" },
+        if moved_groups == 1 { "" } else { "s" },
+    );
+    Ok(renamed)
+}
+
+/// Re-point every row of `agents` naming `from` at `to`, through the ordinary save so the rows are
+/// validated and `adi.agents.saved` fires — a rename is an edit of those agents.
+///
+/// An agent that cannot be saved does not keep the others on an id that may be gone: they are
+/// re-pointed all the same, and the first error is returned after that.
+fn repoint_rows(
+    store: &Agents,
+    agents: Vec<StoredAgent>,
+    from: &str,
+    to: &str,
+) -> Result<usize, AgentsError> {
+    let mut moved = Ok(0);
+    for agent in agents {
         if !agent
             .manifest
             .backends
@@ -682,12 +715,10 @@ fn repoint_rows(adi: Adi, from: &str, to: &str) -> Result<usize, String> {
                 row.backend = to.to_string();
             }
         }
-        store
-            .save(&agent.name, manifest)
-            .map_err(|e| e.to_string())?;
-        moved += 1;
+        let saved = store.save(&agent.name, manifest);
+        moved = moved.and_then(|moved| saved.map(|_| moved + 1));
     }
-    Ok(moved)
+    moved
 }
 
 /// Read `--kind` as the enum it names — `single` or `group`, either case, trimmed.
@@ -752,6 +783,7 @@ fn blank<'a>(value: &'a str, instead: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::tests::in_a_home_of_its_own;
     use clap::Parser;
 
     /// A parser for this group alone, so a test states argv the way a user types it without
@@ -784,6 +816,45 @@ mod tests {
         };
         assert_eq!(id, "anthropic");
         assert!(json);
+    }
+
+    /// The two renames that used to lose a backend: onto the id of another one, and to the same id
+    /// in another case, which on most disks is the same file.
+    #[test]
+    fn a_rename_loses_no_backend() {
+        if !in_a_home_of_its_own("llm::tests::a_rename_loses_no_backend") {
+            return;
+        }
+        let save = |id: &str, model: &str, flags: &[&str]| {
+            let args = ["save", id, "--runtime", "harness:adi", "--model", model];
+            run_llm(Adi, parse(&[&args[..], flags].concat()))
+        };
+        save("glm", "glm-4.6", &[]).expect("a backend");
+        save("zai", "glm-5", &[]).expect("another one");
+        let store = Adi.agents();
+        let solver = adi_core::StoredAgentManifest {
+            backends: vec![adi_core::llm::AgentBackendEntry::new("glm")],
+            ..Default::default()
+        };
+        store.save("solver", solver).expect("an agent that uses it");
+        let registry = LlmBackends::with_config(store.config().clone());
+        let backends = || -> Vec<(String, String)> {
+            let listed = registry.list().expect("the backends").into_iter();
+            listed.map(|b| (b.id, b.manifest.model)).collect()
+        };
+        let pair = |id: &str, model: &str| (id.to_string(), model.to_string());
+
+        let refused = save("zai", "glm-4.6", &["--rename-from", "glm"]).expect_err("taken");
+        assert_eq!(refused, "a backend named zai already exists");
+        assert_eq!(backends(), [pair("glm", "glm-4.6"), pair("zai", "glm-5")]);
+
+        save("GLM", "glm-4.7", &["--rename-from", "glm"]).expect("renamed");
+        assert_eq!(backends(), [pair("GLM", "glm-4.7"), pair("zai", "glm-5")]);
+        let solver = store.get("solver").expect("get").expect("present");
+        assert_eq!(solver.manifest.backends[0].backend, "GLM");
+
+        let refused = save("spare", "glm-5", &["--rename-from", "glm"]).expect_err("renamed away");
+        assert_eq!(refused, "no backend named glm");
     }
 
     #[test]

@@ -2046,7 +2046,7 @@ fn await_run(store: &Agents, name: &str, run_id: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use clap::Parser as _;
 
     use super::*;
@@ -2259,7 +2259,7 @@ mod tests {
     /// A command opens the store under `$HOME`, which belongs to the whole process, and a test must
     /// not reach the developer's. So the test is started again, alone and with a new home, and the
     /// answer is `true` there. Here it is `false`, once that run has passed.
-    fn in_a_home_of_its_own(name: &str) -> bool {
+    pub(crate) fn in_a_home_of_its_own(name: &str) -> bool {
         const ALONE: &str = "ADI_CLI_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
             return true;

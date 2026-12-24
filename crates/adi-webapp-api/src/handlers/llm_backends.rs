@@ -18,7 +18,7 @@ use adi_agents::llm::{
     Holds, LimitRule, LlmBackendManifest, LlmBackends, LlmSettings, Probe, ResolvedChain, catalog,
     missing_members,
 };
-use adi_agents::{Agents, Backend, Error as AgentStoreError};
+use adi_agents::{Agents, Backend, Error as AgentStoreError, StoredAgent};
 
 use crate::types::{
     BackendModelOptionDto, BackendModelsDto, ContextWarningDto, DanglingRowDto, HoldDto,
@@ -127,6 +127,9 @@ pub fn llm_backends(store: &Agents) -> Response {
 /// old id is re-pointed at the new one**. Leaving those behind would turn a rename into a silent
 /// un-configuring of every agent that used it — a chain skips a row it cannot resolve, so nothing
 /// would fail until a run quietly answered on the wrong model.
+///
+/// An id that is another backend's is a `409`, for a rename and, where the disk ignores letter
+/// case, for a new `GLM` beside `glm`.
 #[must_use]
 pub fn save_llm_backend(store: &Agents, body: &[u8]) -> Response {
     let req = require!(body, SaveLlmBackend);
@@ -139,30 +142,43 @@ pub fn save_llm_backend(store: &Agents, body: &[u8]) -> Response {
         .map(str::trim)
         .filter(|from| !from.is_empty() && *from != id)
         .map(ToString::to_string);
-    if let Some(from) = &from {
-        match registry.get(from) {
-            Ok(Some(_)) => {}
-            Ok(None) => return error(404, &format!("no backend named {from}")),
-            Err(e) => return Response::from(&e),
-        }
-    }
 
     let manifest = manifest_from(req);
-    if let Err(e) = registry.save(&id, manifest) {
-        return Response::from(&e);
+    let saved = match from {
+        Some(from) => rename(store, &registry, &from, &id, manifest),
+        None => registry.save(&id, manifest).map(drop),
+    };
+    match saved {
+        Ok(()) => llm_backends(store),
+        // The registry shares its error type with the agents, and the type speaks of those.
+        Err(AgentStoreError::NotFound(id)) => error(404, &format!("no backend named {id}")),
+        Err(AgentStoreError::Exists(id)) => {
+            error(409, &format!("a backend named {id} already exists"))
+        }
+        Err(e) => Response::from(&e),
     }
-    if let Some(from) = from {
-        if let Err(e) = repoint_rows(store, &from, &id) {
-            return Response::from(&e);
-        }
-        if let Err(e) = registry.rename_members(&from, &id) {
-            return Response::from(&e);
-        }
-        if let Err(e) = registry.delete(&from) {
-            return Response::from(&e);
-        }
+}
+
+/// Rename a backend, and everything that names it along with it.
+fn rename(
+    store: &Agents,
+    registry: &LlmBackends,
+    from: &str,
+    to: &str,
+    manifest: LlmBackendManifest,
+) -> Result<(), AgentStoreError> {
+    // Before the rename, because that can take `from` away: a listing that failed after it would
+    // leave every agent on an id that is gone.
+    let agents = store.list()?;
+    registry.rename(from, to, manifest)?;
+    let repointed = repoint_rows(store, agents, from, to);
+    // The groups follow even when an agent could not be saved, for the same reason.
+    registry.rename_members(from, to)?;
+    repointed?;
+    if registry.has(from)? {
+        registry.delete(from)?;
     }
-    llm_backends(store)
+    Ok(())
 }
 
 /// `POST /api/llm/backends/delete` — remove a backend definition, then report the fresh registry.
@@ -380,10 +396,19 @@ fn test_result_dto(result: &adi_agents::llm::TestResult) -> TestResultDto {
     }
 }
 
-/// Re-point every agent row naming `from` at `to`. Written back through the ordinary save, so the
-/// rows are validated and `adi.agents.saved` fires — a rename is an edit of those agents.
-fn repoint_rows(store: &Agents, from: &str, to: &str) -> Result<(), AgentStoreError> {
-    for agent in store.list()? {
+/// Re-point every row of `agents` naming `from` at `to`. Written back through the ordinary save, so
+/// the rows are validated and `adi.agents.saved` fires — a rename is an edit of those agents.
+///
+/// An agent that cannot be saved does not keep the others on an id that may be gone: they are
+/// re-pointed all the same, and the first error is returned after that.
+fn repoint_rows(
+    store: &Agents,
+    agents: Vec<StoredAgent>,
+    from: &str,
+    to: &str,
+) -> Result<(), AgentStoreError> {
+    let mut repointed = Ok(());
+    for agent in agents {
         if !agent
             .manifest
             .backends
@@ -398,9 +423,9 @@ fn repoint_rows(store: &Agents, from: &str, to: &str) -> Result<(), AgentStoreEr
                 row.backend = to.to_string();
             }
         }
-        store.save(&agent.name, manifest)?;
+        repointed = repointed.and(store.save(&agent.name, manifest).map(drop));
     }
-    Ok(())
+    repointed
 }
 
 /// One stored backend as its wire shape, with the live state the page reads.
@@ -689,6 +714,112 @@ mod tests {
             store.get("reviewer").unwrap().unwrap().manifest.backends[0].backend,
             "zai"
         );
+    }
+
+    fn save_renamed(store: &Agents, from: &str, to: &str) -> Response {
+        save_llm_backend(
+            store,
+            json!({"id": to, "runtime": "harness:adi", "model": "glm-4.6",
+                   "settings": "~/.claude/glm.json", "rename_from": from})
+            .to_string()
+            .as_bytes(),
+        )
+    }
+
+    /// On a disk that ignores letter case both ids are one file, so the delete that ends a rename
+    /// can take the renamed backend with it.
+    #[test]
+    fn a_rename_that_changes_only_the_letter_case_keeps_the_backend() {
+        let store = scratch();
+        save(&store, "glm", "glm-4.5", "~/.claude/glm.json");
+        save_group(&store, "team", &["glm"]);
+        agent_with_rows(&store, "reviewer", &["glm"]);
+
+        let Response { status, body } = save_renamed(&store, "glm", "GLM");
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let ids: Vec<&Value> = v["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| &b["id"])
+            .collect();
+        assert_eq!(ids, ["GLM", "team"], "{body}");
+        assert_eq!(v["backends"][0]["model"], "glm-4.6");
+        assert_eq!(v["backends"][0]["used_by"], json!(["reviewer"]));
+        assert_eq!(v["backends"][0]["member_of"], json!(["team"]));
+        assert_eq!(v["dangling"], json!([]), "{body}");
+
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    #[test]
+    fn a_rename_onto_another_backend_is_refused() {
+        let store = scratch();
+        save(&store, "glm", "glm-4.6", "~/.claude/glm.json");
+        save(&store, "zai", "glm-5", "~/.claude/zai.json");
+        agent_with_rows(&store, "reviewer", &["glm"]);
+        let before = llm_backends(&store).body;
+
+        let Response { status, body } = save_renamed(&store, "glm", "zai");
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body.contains("a backend named zai already exists"),
+            "{body}"
+        );
+        assert_eq!(llm_backends(&store).body, before);
+
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// Once a rename has begun, the old id can be gone, and an agent that still names it runs on
+    /// the wrong model. So agents that cannot be read have to stop it before that.
+    #[test]
+    fn a_backend_is_not_renamed_while_the_agents_cannot_be_listed() {
+        let store = scratch();
+        save(&store, "glm", "glm-4.6", "~/.claude/glm.json");
+        agent_with_rows(&store, "reviewer", &["glm"]);
+        let before = llm_backends(&store).body;
+        let broken = store.dir().join("scout.toml");
+        std::fs::write(&broken, "tags = [\n").unwrap();
+
+        for to in ["GLM", "zai"] {
+            let Response { status, body } = save_renamed(&store, "glm", to);
+            assert_eq!(status, 500, "{body}");
+            assert!(body.contains("scout.toml"), "{body}");
+        }
+        std::fs::remove_file(&broken).unwrap();
+        assert_eq!(llm_backends(&store).body, before);
+
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// A definition with an argument that no runtime has can be listed but not saved. Such an agent
+    /// must not leave the ones after it on an id that is gone.
+    #[test]
+    fn one_agent_that_cannot_be_saved_does_not_stop_a_rename_for_the_others() {
+        let store = scratch();
+        save(&store, "glm", "glm-4.6", "~/.claude/glm.json");
+        save_group(&store, "team", &["glm"]);
+        agent_with_rows(&store, "archivist", &["glm"]);
+        agent_with_rows(&store, "reviewer", &["glm"]);
+        let stale = store.dir().join("archivist.toml");
+        let definition = std::fs::read_to_string(&stale).unwrap();
+        std::fs::write(
+            &stale,
+            definition.replace("[arguments]", "[arguments]\nretired = true"),
+        )
+        .unwrap();
+
+        let Response { status, body } = save_renamed(&store, "glm", "GLM");
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("`retired`"), "{body}");
+        let v: Value = serde_json::from_str(&llm_backends(&store).body).unwrap();
+        assert_eq!(v["backends"][0]["id"], "GLM");
+        assert_eq!(v["backends"][0]["used_by"], json!(["reviewer"]), "{v}");
+        assert_eq!(v["backends"][0]["member_of"], json!(["team"]), "{v}");
+
+        let _ = std::fs::remove_dir_all(store.config().root());
     }
 
     #[test]

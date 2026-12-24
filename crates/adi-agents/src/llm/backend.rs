@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use adi_config::{Config, Module};
+use adi_config::{Config, ConfigFile, Module};
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
@@ -432,26 +432,64 @@ impl LlmBackends {
     /// # Errors
     /// [`Error::Io`] on a directory read failure, or [`Error::Config`] on an unreadable definition.
     pub fn list(&self) -> Result<Vec<LlmBackend>> {
-        let entries = match std::fs::read_dir(self.dir()) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(Error::Io(e)),
-        };
         let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some(adi_config::MANIFEST_EXT) {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if let Some(backend) = self.get(id)? {
+        for id in self.ids()? {
+            if let Some(backend) = self.get(&id)? {
                 out.push(backend);
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
+    }
+
+    /// The id of every definition, spelled the way its file is, in no particular order.
+    fn ids(&self) -> Result<Vec<String>> {
+        let entries = match std::fs::read_dir(self.dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut ids = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some(adi_config::MANIFEST_EXT) {
+                continue;
+            }
+            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                ids.push(id.to_string());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Whether a backend goes by exactly this id, which is what an agent's row and a group's
+    /// member have to match.
+    ///
+    /// [`get`](Self::get) and [`delete`](Self::delete) go by the file instead, and the disks of
+    /// macOS and Windows ignore letter case: to those two, `glm` is `GLM` there.
+    ///
+    /// # Errors
+    /// [`Error::Io`] on a directory read failure.
+    pub fn has(&self, id: &str) -> Result<bool> {
+        Ok(self.ids()?.iter().any(|known| known == id))
+    }
+
+    /// Whose definition a save as `id` would replace, if anyone's. That can be a backend with
+    /// another id than `id`, for the reason [`has`](Self::has) gives.
+    fn holder(&self, id: &str) -> Result<Option<String>> {
+        if !self.file(id).exists() {
+            return Ok(None);
+        }
+        let ids = self.ids()?;
+        Ok(ids
+            .iter()
+            .find(|known| *known == id)
+            .or_else(|| ids.iter().find(|known| known.eq_ignore_ascii_case(id)))
+            .cloned())
+    }
+
+    fn file(&self, id: &str) -> ConfigFile<LlmBackendManifest> {
+        self.module().manifest_file(id)
     }
 
     /// One backend by id, or `None` when there is no such definition.
@@ -460,7 +498,7 @@ impl LlmBackends {
     /// [`Error::Config`] when the definition exists but cannot be read.
     pub fn get(&self, id: &str) -> Result<Option<LlmBackend>> {
         crate::agent::validate_name(id)?;
-        let file = self.module().manifest_file::<LlmBackendManifest>(id);
+        let file = self.file(id);
         if !file.exists() {
             return Ok(None);
         }
@@ -473,11 +511,59 @@ impl LlmBackends {
     /// Create or replace a backend definition, stamping the timestamps.
     ///
     /// # Errors
-    /// [`Error::InvalidName`] for an id that cannot be a filename, [`Error::Arguments`] when the
-    /// definition is self-contradictory — including a group whose members are missing or cyclic —
-    /// or [`Error::Config`] when it cannot be written.
-    pub fn save(&self, id: &str, mut manifest: LlmBackendManifest) -> Result<LlmBackend> {
+    /// [`Error::InvalidName`] for an id that cannot be a filename, [`Error::Exists`] when the file
+    /// it would be saved in is another backend's (see [`has`](Self::has)), [`Error::Arguments`]
+    /// when the definition is self-contradictory — including a group whose members are missing or
+    /// cyclic — or [`Error::Config`] when it cannot be written.
+    pub fn save(&self, id: &str, manifest: LlmBackendManifest) -> Result<LlmBackend> {
         crate::agent::validate_name(id)?;
+        match self.holder(id)? {
+            Some(other) if other != id => Err(Error::Exists(other)),
+            _ => self.write(id, manifest),
+        }
+    }
+
+    /// Give the backend `from` the id `to`, and `manifest` as its definition.
+    ///
+    /// The caller carries the rest over: it re-points the agents that name `from`, calls
+    /// [`rename_members`](Self::rename_members) for the groups, and then deletes `from` if there
+    /// still [is one](Self::has). `from` stays that long so that nothing names an id that is gone.
+    /// It cannot stay when only the letter case changes on a disk that ignores it: both ids are
+    /// one file there, which has its new name when this returns.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] when no backend is called `from`, [`Error::Exists`] when another one is
+    /// in the way of `to`, whatever [`list`](Self::list) returns, and whatever
+    /// [`save`](Self::save) does. The definitions are as they were then, except after an
+    /// [`Error::Io`] from giving the file its new name: `from` has `manifest` by that time.
+    pub fn rename(&self, from: &str, to: &str, manifest: LlmBackendManifest) -> Result<LlmBackend> {
+        crate::agent::validate_name(from)?;
+        crate::agent::validate_name(to)?;
+        // All of them are read, not just their names: the steps that follow need that, and one that
+        // does not parse has to stop the rename before `from` is gone.
+        if !self.list()?.iter().any(|backend| backend.id == from) {
+            return Err(Error::NotFound(from.to_string()));
+        }
+        match self.holder(to)? {
+            Some(other) if other != from => return Err(Error::Exists(other)),
+            _ => {}
+        }
+        let renamed = self.write(to, manifest)?;
+        if !self.has(to)? {
+            std::fs::rename(self.file(from).path(), self.file(to).path())?;
+            // POSIX has a rename between two names of one file succeed and do nothing. The caller
+            // would find `from` still there and delete the only definition.
+            if !self.has(to)? {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "this disk does not let `{from}` be spelled `{to}`"
+                ))));
+            }
+        }
+        Ok(renamed)
+    }
+
+    /// Validate a definition, stamp it and write it to the file of `id`, whoever has that now.
+    fn write(&self, id: &str, mut manifest: LlmBackendManifest) -> Result<LlmBackend> {
         self.validate(id, &manifest)?;
         let now = adi_config::now_unix();
         let existing = self.get(id)?;
@@ -485,7 +571,7 @@ impl LlmBackends {
             .as_ref()
             .map_or(now, |backend| backend.manifest.created_at);
         manifest.updated_at = now;
-        self.module().manifest_file(id).save(&manifest)?;
+        self.file(id).save(&manifest)?;
         Ok(LlmBackend {
             id: id.to_string(),
             manifest,
@@ -1078,6 +1164,102 @@ mod tests {
         assert_eq!(team.manifest.members, vec!["anthropic-opus".to_string()]);
         let solo = store.get("solo").expect("get").expect("present");
         assert_eq!(solo.manifest.members, vec!["anthropic-opus".to_string()]);
+    }
+
+    fn on_model(model: &str) -> LlmBackendManifest {
+        LlmBackendManifest {
+            model: model.into(),
+            ..anthropic()
+        }
+    }
+
+    fn ids(store: &LlmBackends) -> Vec<String> {
+        store
+            .list()
+            .expect("list")
+            .into_iter()
+            .map(|backend| backend.id)
+            .collect()
+    }
+
+    /// Whether the disk takes two ids that differ only in letter case for one file. macOS and
+    /// Windows do unless told otherwise, Linux does not. Asked with `glm` saved and `GLM` not.
+    fn is_one_file(store: &LlmBackends) -> bool {
+        store.dir().join("GLM.toml").exists()
+    }
+
+    /// Where the disk ignores letter case, the last step of a rename used to delete the file that
+    /// the first one had written.
+    #[test]
+    fn a_rename_that_changes_only_the_letter_case_keeps_the_definition() {
+        let store = scratch("rename-case");
+        store.save("glm", on_model("glm-4.6")).expect("save");
+        store.save("team", group(&["glm"])).expect("save a group");
+        let one_file = is_one_file(&store);
+
+        let renamed = store.rename("glm", "GLM", on_model("glm-5"));
+        assert_eq!(renamed.expect("rename").id, "GLM");
+        assert!(store.has("GLM").expect("look"));
+        assert_eq!(store.has("glm").expect("look"), !one_file);
+
+        let moved = store.rename_members("glm", "GLM").expect("re-point");
+        assert_eq!(moved, 1);
+        if store.has("glm").expect("look") {
+            store.delete("glm").expect("delete");
+        }
+        assert_eq!(ids(&store), ["GLM", "team"]);
+        let glm = store.get("GLM").expect("get").expect("present");
+        assert_eq!(glm.manifest.model, "glm-5");
+        let team = store.get("team").expect("get").expect("present");
+        assert_eq!(team.manifest.members, ["GLM"]);
+
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Every way a rename can be refused, and that none of them changes a definition.
+    #[test]
+    fn a_rename_that_is_refused_changes_nothing() {
+        let store = scratch("rename-refused");
+        store.save("a", on_model("one")).expect("save a");
+        store.save("b", on_model("two")).expect("save b");
+        let before = store.list().expect("list");
+
+        let onto_another = store.rename("a", "b", on_model("three"));
+        assert!(matches!(onto_another, Err(Error::Exists(id)) if id == "b"));
+        // Only its name in another case is there, and the agents do not go by that.
+        let of_no_backend = store.rename("A", "c", on_model("three"));
+        assert!(matches!(of_no_backend, Err(Error::NotFound(id)) if id == "A"));
+        let to_nonsense = store.rename("a", "A", LlmBackendManifest::default());
+        assert!(matches!(to_nonsense, Err(Error::Arguments(_))));
+        assert_eq!(store.list().expect("list"), before);
+
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// On a disk that ignores letter case a new `GLM` would be written over `glm`, which goes on
+    /// being called that.
+    #[test]
+    fn an_id_is_taken_when_its_file_is() {
+        let store = scratch("case-taken");
+        store.save("glm", on_model("glm-4.6")).expect("save glm");
+        store.save("zai", on_model("glm-5")).expect("save zai");
+        let before = store.list().expect("list");
+        let one_file = is_one_file(&store);
+
+        let renamed = store.rename("zai", "GLM", on_model("glm-5"));
+        if one_file {
+            let created = store.save("GLM", on_model("glm-5"));
+            for refused in [renamed, created] {
+                assert!(matches!(refused, Err(Error::Exists(id)) if id == "glm"));
+            }
+            assert_eq!(store.list().expect("list"), before);
+        } else {
+            renamed.expect("there is no such file yet");
+            store.save("GLM", on_model("glm-5")).expect("its own file");
+            assert_eq!(ids(&store), ["GLM", "glm", "zai"]);
+        }
+
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// A group has no login of its own, so its credential is blank rather than the misleading
