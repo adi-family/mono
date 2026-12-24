@@ -12,6 +12,7 @@
 
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -45,16 +46,31 @@ pub(crate) fn load_or_create_key(secrets_dir: &Path) -> Result<[u8; KEY_LEN]> {
 
 /// [`load_or_create_key`] for the key file at `path`, once [`key_path`] has chosen it.
 fn load_or_create_key_at(path: &Path) -> Result<[u8; KEY_LEN]> {
-    let encoded = match std::fs::read_to_string(path) {
+    let encoded = match read_key_file(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             create_key_file(path, &generate_key())?;
             // Not the key generated above: another first user may have created the file since the
             // read, and then the store's key is theirs.
-            std::fs::read_to_string(path)?
+            read_key_file(path)?
         }
         read => read?,
     };
     decode_key(encoded.trim())
+}
+
+/// What the key file at `path` holds. An empty one is read again for about a second, because its
+/// creator may still be about to write it: see [`publish_new`] for where the file has its name
+/// before its key. That write waits for whatever else the volume is syncing, and with eight first
+/// users at once on exFAT it was seen to take 260 ms.
+fn read_key_file(path: &Path) -> std::io::Result<String> {
+    for _ in 0..100 {
+        let encoded = std::fs::read_to_string(path)?;
+        if !encoded.is_empty() {
+            return Ok(encoded);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::read_to_string(path)
 }
 
 /// Encrypt `plaintext` for the secret at `aad` (its `"<scope>/<name>"`), returning
@@ -176,8 +192,8 @@ fn publish_new(
     match linked {
         // No hard links here, as on exFAT and many network shares. Systems differ in how they say
         // so and std has no `ErrorKind` for most of it, so every other error counts; a real one
-        // comes back from this create. It is as exclusive as the link, but a caller that reads
-        // the file before the write lands gets an error (never another key), and has to retry.
+        // comes back from this create. It is as exclusive as the link, but others can read the
+        // file before the write lands: `read_key_file` allows for that.
         Err(e) if e.kind() != ErrorKind::AlreadyExists => {
             write_new(path, |file| file.write_all(contents))
         }
@@ -343,6 +359,36 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Where a first user stands on a filesystem without hard links when another has created the
+    /// key file but not written it yet. If that write then fails, the file is gone again.
+    #[test]
+    fn a_first_user_waits_for_a_key_file_that_another_is_still_writing() {
+        let dir = scratch("being-written");
+        for (name, theirs) in [("written", Some([1; KEY_LEN])), ("given-up", None)] {
+            let path = dir.join(name);
+            let created = std::sync::Barrier::new(2);
+            let ours = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    write_new(&path, |file| {
+                        created.wait();
+                        std::thread::sleep(Duration::from_millis(50));
+                        match theirs {
+                            Some(key) => file.write_all(B64.encode(key).as_bytes()),
+                            None => Err(ErrorKind::StorageFull.into()),
+                        }
+                    })
+                });
+                created.wait();
+                load_or_create_key_at(&path).expect("a key")
+            });
+            assert!(
+                ours == key_on_disk(&path) && theirs.is_none_or(|theirs| theirs == ours),
+                "{name}: this first user holds a key the store does not"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
