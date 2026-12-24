@@ -672,7 +672,8 @@ class Cells:
             raise KeyboardInterrupt
 
     def interrupt(self, why):
-        """Stop the running cell, from another thread. `why` is `"timeout"` or `"abandoned"`.
+        """Stop the running cell, from another thread, and say whether it is running all the same.
+        `why` is `"timeout"` or `"abandoned"`.
 
         A real signal rather than `_thread.interrupt_main()`: only a signal interrupts a blocking
         call (a sleep, a wait on a child, a socket read). Sent again while the cell is still
@@ -680,18 +681,19 @@ class Cells:
         time to finish killing the command it was waiting on before the next arrives.
         """
         if not self.in_cell:
-            return
+            return False
         self.stopped_by = self.stopped_by or why
         main_thread = threading.main_thread().ident
         for _ in range(4):
             if not self.in_cell:
-                return
+                return False
             try:
                 signal.pthread_kill(main_thread, signal.SIGINT)
             except (OSError, ValueError):
-                return
+                return False
             if self.ended.wait(3.0):
-                return
+                return False
+        return self.in_cell
 
     def run(self, code, timeout=None):
         """Run `code`. Returns `"ok"`, `"error"` or `"interrupted"`; what it printed, and any
@@ -1124,6 +1126,9 @@ class Kernel:
         conn.settimeout(None)
         if request.get("op") == "ping":
             reply = {"pid": os.getpid()}
+        elif self._hung_up(conn):
+            # A turn cancelled while this call waited its turn: nobody is left to want it run.
+            return
         else:
             limit = int(request.get("max_output") or 32000)
             reply = {"stopped_by": None, "output": ""}
@@ -1138,10 +1143,23 @@ class Kernel:
                 reply["output"] += _own_error(error, limit, self.cells.count > before)
         conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
 
+    @staticmethod
+    def _hung_up(conn):
+        """Whether the caller of a request already read is gone. It sends nothing after its one
+        line, so all there is left to read from it is its end."""
+        try:
+            return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+
     def _watch(self, conn, wake):
         """Stop the cell if whoever asked for it hangs up. A cancelled turn takes its tool
         server with it, and a cell nobody will read the result of should not go on holding the
-        interpreter — the next call would only queue behind it."""
+        interpreter — the next call would only queue behind it. One that no interrupt stops costs
+        the interpreter, as it does at a deadline; there the caller ends it, and here there is no
+        caller left to."""
         import select
 
         while True:
@@ -1151,14 +1169,15 @@ class Kernel:
                 return
             if wake in ready:
                 return
-            try:
-                gone = conn.recv(1, socket.MSG_PEEK) == b""
-            except OSError:
-                gone = True
-            if gone:
-                self.cells.interrupt("abandoned")
-                return
+            if self._hung_up(conn):
+                break
             time.sleep(0.05)
+        # Until the cell is over rather than once: a caller can be gone before its cell has begun,
+        # when there is nothing yet to interrupt.
+        while not self.cells.interrupt("abandoned"):
+            if select.select([wake], [], [], 0.05)[0]:
+                return
+        self.leave("stuck")
 
     def run(self, request, conn, limit, reply):
         """Run one cell, and put what comes of it in `reply` as it becomes known — so that what
