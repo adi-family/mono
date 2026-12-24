@@ -89,3 +89,14 @@ test("formatHumanBytes and formatSqlSummary render readable metrics", () => {
   );
   assert.equal(formatSqlSummary(false, null, { changes: 0, last_insert_rowid: 0 }), "0 changed");
 });
+
+test("the count of rows says when the server left out the rest", () => {
+  const thousand = {
+    columns: ["id"],
+    rows: Array.from({ length: 1000 }, (_, id) => [id]),
+  };
+  const rows = `${(1000).toLocaleString()} rows`;
+  assert.equal(formatSqlSummary(false, { ...thousand, truncated: true }, null), `first ${rows}`);
+  assert.equal(formatSqlSummary(false, { ...thousand, truncated: false }, null), rows);
+  assert.equal(formatSqlSummary(false, thousand, null), rows, "an older machine never cuts");
+});

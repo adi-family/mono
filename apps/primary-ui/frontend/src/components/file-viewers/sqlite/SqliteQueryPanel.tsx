@@ -2,6 +2,7 @@ import { Code2, LoaderCircle, Play } from "lucide-react";
 
 import { Button, cn } from "@design-system/ui";
 
+import { formatRowCount } from "../../../lib/database";
 import type { DbExecResult, DbQueryResult } from "../../../lib/files";
 import { formatCell } from "./sqlite-utils";
 
@@ -80,6 +81,11 @@ export function SqliteQueryPanel({
         {sqlError && (
           <p role="alert" className="text-destructive text-xs">
             {sqlError}
+          </p>
+        )}
+        {sqlQueryResult && (
+          <p role="status" className="text-muted-foreground text-xs tabular-nums">
+            {formatRowCount(sqlQueryResult)}
           </p>
         )}
         {sqlExecResult && (

@@ -74,6 +74,10 @@ class FakeStore {
   longest = 0;
   /** What reading a single cell is refused with. */
   refusal?: string;
+  /** The most rows of an answer. Without it the machine is an older one, which never cuts. */
+  mostRows?: number;
+  /** How many rows the list of tables says that each has, if that is not true any more. */
+  listedRows?: number;
   private held?: Promise<void>;
 
   constructor(...statements: string[]) {
@@ -110,7 +114,7 @@ class FakeStore {
     return names.map(([name]: string[]) => ({
       name,
       kind: "table",
-      rows: this.db.query(`SELECT count(*) FROM "${name}"`).values()[0][0],
+      rows: this.listedRows ?? this.db.query(`SELECT count(*) FROM "${name}"`).values()[0][0],
       columns: this.db
         .query(`SELECT name, type, "notnull", pk FROM pragma_table_info(?1)`)
         .values(name)
@@ -136,7 +140,11 @@ class FakeStore {
       } else if (url.endsWith("/query")) {
         const statement = this.db.query(sql);
         const rows = statement.values(...params);
-        answer = { columns: statement.columnNames, rows };
+        answer = {
+          columns: statement.columnNames,
+          rows: rows.slice(0, this.mostRows),
+          truncated: this.mostRows === undefined ? undefined : rows.length > this.mostRows,
+        };
       } else {
         const { changes, lastInsertRowid } = this.db.run(sql, params);
         answer = { changes, last_insert_rowid: lastInsertRowid };
@@ -218,15 +226,23 @@ async function openViewer(context: TestContext, store: FakeStore) {
     text: () => page.textContent,
     cell,
     click: (row: number, column: string) => step(() => cell(row, column).props.onClick({})),
+    /** The ids of the rows on the page. */
+    ids: () => byTag("tr", byTag("tbody")[0]).map((_, row) => Number(cell(row, "id").textContent)),
     /** Clicks the button of this name, on the page or in one of the rows. */
     press: (label: string, row?: number) => {
       const within = row === undefined ? page : byTag("tr", byTag("tbody")[0])[row];
       const button = byTag("button", within).find(
-        ({ attributes }) => attributes["aria-label"] === label,
+        ({ attributes, textContent }) => (attributes["aria-label"] ?? textContent) === label,
       );
       assert.ok(button, `there is a button ${label}`);
       return step(() => button.props.onClick({ stopPropagation() {} }));
     },
+    /** What stands between the buttons that turn the page. */
+    pager: () => {
+      const texts = byTag("span").map(({ textContent }) => textContent);
+      return texts.find((text) => /^[^/]*\d+ \/ \d+$/.test(text));
+    },
+    status: () => page.findAll(({ attributes }) => attributes.role === "status")[0]?.textContent,
     /** The row and the text of the open field, if there is one. */
     field: () => {
       const rows = byTag("tr", byTag("tbody")[0]);
@@ -352,12 +368,16 @@ test("the field opens in the row that was clicked, wherever that is by then", as
   assert.deepEqual(bodies(store), [long("two"), "new"]);
 });
 
-test("a cut cell opens no field on another page", async (context) => {
-  const store = new FakeStore(
+/** A table with a long text in each of its rows, which have the ids 1 to 150. */
+const manyNotes = () =>
+  new FakeStore(
     "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
     `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150)
      INSERT INTO notes SELECT i, '${long("")}' || i FROM n`,
   );
+
+test("a cut cell opens no field on another page", async (context) => {
+  const store = manyNotes();
   const viewer = await openViewer(context, store);
   const answer = store.hold();
   await viewer.click(4, "body");
@@ -494,3 +514,57 @@ for (const [found, options] of Object.entries({ rowid: "", key: "WITHOUT ROWID" 
     assert.deepEqual(store.literals("notes"), [saved[1], saved[3]]);
   });
 }
+
+test("the page after a cut one starts with the first row that was left out", async (context) => {
+  const store = manyNotes();
+  store.mostRows = 40;
+  const viewer = await openViewer(context, store);
+
+  const pages = [
+    { from: 1, to: 40, pager: "first 40 rows of page 1 / 3" },
+    { from: 41, to: 80, pager: "first 40 rows of page 2 / 3" },
+    { from: 81, to: 120, pager: "first 40 rows of page 3 / 4" },
+    { from: 121, to: 150, pager: "4 / 4" },
+  ];
+  const shows = ({ from, to, pager }: (typeof pages)[number]) => {
+    const ids = Array.from({ length: to - from + 1 }, (_, row) => from + row);
+    assert.deepEqual(viewer.ids(), ids, pager);
+    assert.equal(viewer.pager(), pager);
+  };
+  shows(pages[0]);
+  for (const page of pages.slice(1)) {
+    await viewer.press("Next page");
+    shows(page);
+  }
+  for (const page of pages.slice(0, -1).reverse()) {
+    await viewer.press("Previous page");
+    shows(page);
+  }
+});
+
+test("a cut page has a next one, however few rows the table is said to have", async (context) => {
+  const store = manyNotes();
+  store.mostRows = 40;
+  store.listedRows = 12;
+  const viewer = await openViewer(context, store);
+  assert.equal(viewer.pager(), "first 40 rows of page 1 / 2");
+
+  await viewer.press("Next page");
+  assert.equal(viewer.ids()[0], 41);
+});
+
+test("the SQL tab says how many rows it got, and when there were more", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  await viewer.press("SQL");
+
+  for (const [mostRows, count] of [
+    [undefined, "3 rows"],
+    [3, "3 rows"],
+    [2, "first 2 rows"],
+  ] as const) {
+    store.mostRows = mostRows;
+    await viewer.press("Run Query (Read-only)");
+    assert.equal(viewer.status(), count);
+  }
+});

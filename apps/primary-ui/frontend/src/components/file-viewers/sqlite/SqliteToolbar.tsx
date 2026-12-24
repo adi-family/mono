@@ -24,6 +24,8 @@ export interface SqliteToolbarProps {
   onSearchChange: (value: string) => void;
   page: number;
   totalPages: number;
+  /** How many rows the page has, if the server left out the rest of it. */
+  cutNote: string | null;
   onPrevPage: () => void;
   onNextPage: () => void;
 }
@@ -38,6 +40,7 @@ export function SqliteToolbar({
   onSearchChange,
   page,
   totalPages,
+  cutNote,
   onPrevPage,
   onNextPage,
 }: SqliteToolbarProps) {
@@ -134,6 +137,7 @@ export function SqliteToolbar({
               <ChevronLeft className="size-3.5" />
             </Button>
             <span className="text-muted-foreground text-[11px]">
+              {cutNote && `${cutNote} of page `}
               {page + 1} / {totalPages}
             </span>
             <Button

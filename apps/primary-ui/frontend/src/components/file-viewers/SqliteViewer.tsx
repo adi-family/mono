@@ -4,6 +4,7 @@ import { LoaderCircle, X } from "lucide-react";
 
 import { Button, CodeEditor, cn } from "@design-system/ui";
 
+import { formatRowCount } from "../../lib/database";
 import {
   fsSqliteSchemaKey,
   fsSqliteTablesKey,
@@ -51,7 +52,10 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
   const queryClient = useQueryClient();
   const [selectedTable, setSelectedTable] = useState<string>("");
   const [activeTab, setActiveTab] = useState<SqliteTab>("data");
-  const [page, setPage] = useState(0);
+  // The first row of every page up to this one. A page that the server cut ends early, and the next
+  // one goes on from there.
+  const [pageStarts, setPageStarts] = useState([0]);
+  const pageStart = pageStarts[pageStarts.length - 1];
   const [search, setSearch] = useState("");
 
   // Inline cell edit state
@@ -96,13 +100,13 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     if (tables.length > 0 && !tables.some((t) => t.name === selectedTable)) {
       const first = tables[0].name;
       setSelectedTable(first);
-      setPage(0);
+      setPageStarts([0]);
       setSqlText(`SELECT * FROM ${quoteIdent(first)} LIMIT 50;`);
     }
   }, [tables, selectedTable]);
 
   useEffect(() => {
-    setPage(0);
+    setPageStarts([0]);
     setEditingCell(null);
     setShowInsert(false);
     setMutationError(null);
@@ -111,7 +115,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
   const canUseRowid = activeTableInfo?.kind === "table";
 
   const rowsQuery = useQuery({
-    queryKey: ["files", "sqlite-rows", source ?? "", path, activeTableInfo?.name ?? "", page],
+    queryKey: ["files", "sqlite-rows", source ?? "", path, activeTableInfo?.name ?? "", pageStart],
     enabled: Boolean(activeTableInfo) && mode !== "raw" && activeTab === "data",
     retry: false,
     queryFn: async ({ signal }): Promise<SqlitePage> => {
@@ -128,7 +132,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
       );
       const readPage = async (hasRowid: boolean) => {
         const sql = pageSql(name, columns, { hasRowid, keyColumns });
-        const res = await sqliteQuery(source, path, sql, [PAGE_SIZE, page * PAGE_SIZE], signal);
+        const res = await sqliteQuery(source, path, sql, [PAGE_SIZE, pageStart], signal);
         return { ...res, rows: res.rows.map((row) => row.map(readCell)), hasRowid, keyColumns };
       };
       if (canUseRowid) {
@@ -411,8 +415,11 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
       return cells.some((c) => cellText(c).toLowerCase().includes(searchLower));
     });
 
-  const totalRows = activeTableInfo?.rows ?? 0;
-  const totalPages = Math.max(1, Math.ceil(totalRows / PAGE_SIZE));
+  const cutPage = rowsQuery.data?.truncated ? rowsQuery.data : null;
+  const nextPageStart = pageStart + (cutPage ? cutPage.rows.length : PAGE_SIZE);
+  // The count is from when the tables were listed, and a cut page has rows after it in any case.
+  const rowsAfter = Math.max((activeTableInfo?.rows ?? 0) - nextPageStart, cutPage ? 1 : 0);
+  const totalPages = pageStarts.length + Math.ceil(rowsAfter / PAGE_SIZE);
 
   return (
     <div data-slot="sqlite-viewer" className="flex min-h-0 flex-1 overflow-hidden">
@@ -436,10 +443,13 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
           onStartInsertRow={startInsertRow}
           search={search}
           onSearchChange={setSearch}
-          page={page}
+          page={pageStarts.length - 1}
           totalPages={totalPages}
-          onPrevPage={() => setPage((p) => Math.max(0, p - 1))}
-          onNextPage={() => setPage((p) => p + 1)}
+          cutNote={cutPage && formatRowCount(cutPage)}
+          onPrevPage={() =>
+            setPageStarts((starts) => (starts.length > 1 ? starts.slice(0, -1) : starts))
+          }
+          onNextPage={() => setPageStarts((starts) => [...starts, nextPageStart])}
         />
 
         {/* Status / error banner */}

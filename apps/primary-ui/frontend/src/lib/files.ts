@@ -86,6 +86,8 @@ export interface FsSqliteSchema {
 export interface DbQueryResult {
   columns: string[];
   rows: unknown[][];
+  /** Whether the server left out the rows after these. An older one never does, and has no such field. */
+  truncated?: boolean;
 }
 
 export interface DbExecResult {

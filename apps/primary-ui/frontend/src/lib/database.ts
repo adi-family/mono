@@ -57,6 +57,8 @@ export type DbQuery = {
 export type DbQueryResult = {
   columns: string[];
   rows: unknown[][];
+  /** Whether the server left out the rows after these. An older one never does, and has no such field. */
+  truncated?: boolean;
 };
 
 export type DbExecResult = {
@@ -172,6 +174,12 @@ export function formatHumanBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
+/** How many rows an answer has, and whether they are only the first ones. */
+export function formatRowCount({ rows, truncated }: DbQueryResult): string {
+  const count = `${rows.length.toLocaleString()} ${rows.length === 1 ? "row" : "rows"}`;
+  return truncated ? `first ${count}` : count;
+}
+
 /** Summary status line beside SQL console buttons. */
 export function formatSqlSummary(
   busy: boolean,
@@ -179,10 +187,7 @@ export function formatSqlSummary(
   execResult: DbExecResult | null,
 ): string {
   if (busy) return "Running…";
-  if (queryResult) {
-    const n = queryResult.rows.length;
-    return n === 1 ? "1 row" : `${n} rows`;
-  }
+  if (queryResult) return formatRowCount(queryResult);
   if (execResult) {
     if (execResult.changes > 0 && execResult.last_insert_rowid > 0) {
       return `${execResult.changes} changed, rowid ${execResult.last_insert_rowid}`;
