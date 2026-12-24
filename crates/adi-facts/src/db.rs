@@ -327,6 +327,15 @@ impl Db {
             .optional()?)
     }
 
+    /// Refuse a transaction that is already closed, without waiting for the write lock.
+    ///
+    /// An early answer only: [`resolve`](Self::resolve), [`commit`](Self::commit) and
+    /// [`abort`](Self::abort) ask again once they hold that lock.
+    pub(crate) fn require_open(&self, tx_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        require_open(&conn, tx_id)
+    }
+
     /// The staged facts still due to land, in order.
     pub(crate) fn staged(&self, tx_id: &str) -> Result<Vec<String>> {
         let conn = self.conn()?;
@@ -395,6 +404,7 @@ impl Db {
     ) -> Result<usize> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
+        require_open(&tx, tx_id)?;
         let confirmer_id = actor(&tx, confirmer)?;
         tx.execute(
             "update pending set verdict = ?1, keep = ?2, confirmer = ?3, resolved_at = ?4
@@ -462,6 +472,7 @@ impl Db {
     pub(crate) fn commit(&self, tx_id: &str) -> Result<Committed> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
+        require_open(&tx, tx_id)?;
 
         let open: Vec<i64> = {
             let mut stmt = tx.prepare(
@@ -701,11 +712,14 @@ impl Db {
     }
 
     pub(crate) fn abort(&self, tx_id: &str) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        require_open(&tx, tx_id)?;
+        tx.execute(
             "update transactions set state = 'aborted' where id = ?1",
             params![tx_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -777,6 +791,27 @@ pub(crate) fn cap<T>(
     candidates.truncate(max);
     let below = candidates.last().map_or(0.0, &strength);
     (candidates, Some(Truncation { dropped, below }))
+}
+
+/// Refuse to work on a transaction that has already landed or been thrown away.
+///
+/// Anything that closes one or rules on it asks this inside its own write transaction, whatever
+/// it was told before: waiting for the write lock means waiting for another writer, and that
+/// writer may be closing this same transaction. The staged rows outlive that, so nothing else
+/// would stop the batch landing a second time.
+fn require_open(conn: &Connection, tx_id: &str) -> Result<()> {
+    let state: String = conn
+        .prepare("select state from transactions where id = ?1")?
+        .query_row(params![tx_id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::NoSuchTransaction(tx_id.to_string()))?;
+    if state == "committed" || state == "aborted" {
+        return Err(Error::TransactionClosed {
+            tx: tx_id.to_string(),
+            state,
+        });
+    }
+    Ok(())
 }
 
 /// Intern an identity. Everything that writes a name goes through here, so `actors` is the only
@@ -960,29 +995,41 @@ pub(crate) fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
-    /// `facts add` on a base that another process is in the middle of writing. The handler
-    /// stands in for `busy_timeout`, which SQLite consults at the same point, and ends the other
-    /// write the first time it is asked — so this passes only if `stage` asks for the write lock
-    /// while SQLite will still wait for it, which is before the transaction has read anything.
+    /// Hold the write lock on another connection until `db` next asks for it, then let go and run
+    /// `meanwhile` before `db` gets its turn.
+    ///
+    /// The handler stands in for `busy_timeout`, which SQLite consults at the same point: only on
+    /// behalf of a transaction that has not read anything yet. It fixes the order of events
+    /// without a thread or a sleep.
+    fn behind_another_writer(
+        db: &Db,
+        path: &Path,
+        meanwhile: impl FnOnce() -> Result<()> + Send + 'static,
+    ) {
+        let holder = Connection::open(path).expect("second connection");
+        holder
+            .execute_batch("begin immediate")
+            .expect("hold the write lock");
+        let mut other = Some((holder, meanwhile));
+        db.conn()
+            .expect("conn")
+            .busy_handler(Some(move |_| {
+                other.take().is_some_and(|(holder, meanwhile)| {
+                    holder.execute_batch("commit").is_ok() && meanwhile().is_ok()
+                })
+            }))
+            .expect("busy handler");
+    }
+
+    /// `facts add` on a base that another process is in the middle of writing. This passes only
+    /// if `stage` asks for the write lock while SQLite will still wait for it, which is before
+    /// the transaction has read anything.
     #[test]
     fn staging_waits_for_another_writer_instead_of_failing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(DB_FILE);
         let db = Db::open(&path).expect("open");
-
-        let other = Connection::open(&path).expect("second connection");
-        other
-            .execute_batch("begin immediate")
-            .expect("hold the write lock");
-        let mut other = Some(other);
-        db.conn()
-            .expect("conn")
-            .busy_handler(Some(move |_| {
-                other
-                    .take()
-                    .is_some_and(|held| held.execute_batch("commit").is_ok())
-            }))
-            .expect("busy handler");
+        behind_another_writer(&db, &path, || Ok(()));
 
         let fact = "The office is in Lisbon.".to_string();
         db.stage(
@@ -996,5 +1043,62 @@ mod tests {
         )
         .expect("the write should have waited for the lock");
         assert_eq!(db.staged("tx_1").expect("staged"), vec![fact]);
+    }
+
+    /// Rule on the one pair in `tx_1`.
+    fn resolve(db: &Db) -> Result<()> {
+        let pair = db.pair("tx_1", 0)?.expect("the pair");
+        db.resolve("tx_1", &pair, Verdict::Coexist, None, None, "igor")
+            .map(drop)
+    }
+
+    /// A base with `tx_1` staged in it: two facts and the pair they make, ruled on, so that all
+    /// it needs is a commit.
+    fn ready_to_land(path: &Path) -> Db {
+        let db = Db::open(path).expect("open");
+        let facts = ["The office is in Lisbon.", "The office is in Porto."].map(String::from);
+        db.stage("tx_1", "igor", "agent:chat@1", None, &facts, &[], "fact")
+            .expect("stage");
+        let pair = Candidate {
+            new_seq: 0,
+            base_id: None,
+            base_seq: Some(1),
+            strength: 0.9,
+            kind: "controversy".to_string(),
+            why: String::new(),
+        };
+        db.record_pending("tx_1", &[pair]).expect("pending");
+        resolve(&db).expect("rule on the pair");
+        db
+    }
+
+    /// Two callers at one transaction. The second found it open and asked for the write lock, and
+    /// the first closed it during that wait. Whatever the second came to do, it is too late: a
+    /// batch that landed must not land again or be reopened, and one thrown away must stay out.
+    #[test]
+    fn a_transaction_closed_during_the_wait_for_the_lock_is_refused() {
+        type Call = fn(&Db) -> Result<()>;
+        let commit: Call = |db| db.commit("tx_1").map(drop);
+        let abort: Call = |db| db.abort("tx_1");
+
+        for (close, closed, landed) in [(commit, "committed", 2), (abort, "aborted", 0)] {
+            for (name, late) in [("commit", commit), ("resolve", resolve), ("abort", abort)] {
+                let case = format!("{name} of a transaction just {closed}");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join(DB_FILE);
+                let db = ready_to_land(&path);
+                let other = Db::open(&path).expect("the other caller");
+                behind_another_writer(&db, &path, move || close(&other));
+
+                let told = late(&db).expect_err(&case);
+                assert!(
+                    matches!(&told, Error::TransactionClosed { state, .. } if state == closed),
+                    "{case}: {told:?}"
+                );
+                let state = db.state("tx_1").expect("state");
+                assert_eq!(state.as_deref(), Some(closed), "{case}");
+                assert_eq!(db.nodes().expect("nodes").len(), landed, "{case}");
+            }
+        }
     }
 }

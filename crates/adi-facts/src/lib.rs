@@ -754,6 +754,7 @@ impl FactStore {
     /// Rule on one pair, and apply what that verdict does to the staged batch.
     ///
     /// # Errors
+    /// [`Error::TransactionClosed`], as for [`commit`](Self::commit);
     /// [`Error::NoSuchPair`]; [`Error::MergeNeedsFact`] when `merge` arrives without a sentence;
     /// [`Error::SupersedeNeedsKeep`] and [`Error::KeepIsNotASide`] — the second of which is the
     /// fix for a typo in `--keep` being read as "the base side won" and discarding the incoming
@@ -775,7 +776,7 @@ impl FactStore {
     ) -> Result<Staging> {
         self.reader.require_write(base)?;
         let db = self.read_db(base)?;
-        require_open(&db, tx)?;
+        db.require_open(tx)?;
         let row = db.pair(tx, pair)?.ok_or_else(|| Error::NoSuchPair {
             tx: tx.to_string(),
             pair,
@@ -813,23 +814,26 @@ impl FactStore {
     /// Land a transaction.
     ///
     /// # Errors
-    /// [`Error::StillOpen`] while any pair is undecided, naming them; [`Error::Denied`];
+    /// [`Error::StillOpen`] while any pair is undecided, naming them;
+    /// [`Error::TransactionClosed`] when it has already landed or been aborted, even if another
+    /// caller did that while this one waited to write; [`Error::Denied`];
     /// [`Error::NoSuchTransaction`].
     pub fn commit(&self, base: &BaseId, tx: &str) -> Result<Committed> {
         self.reader.require_write(base)?;
         let db = self.read_db(base)?;
-        require_open(&db, tx)?;
+        db.require_open(tx)?;
         db.commit(tx)
     }
 
     /// Discard a whole transaction.
     ///
     /// # Errors
+    /// [`Error::TransactionClosed`], as for [`commit`](Self::commit);
     /// [`Error::NoSuchTransaction`], [`Error::Denied`], or a backend error.
     pub fn abort(&self, base: &BaseId, tx: &str) -> Result<()> {
         self.reader.require_write(base)?;
         let db = self.read_db(base)?;
-        require_open(&db, tx)?;
+        db.require_open(tx)?;
         db.abort(tx)
     }
 
@@ -1029,20 +1033,6 @@ fn staging_of(db: &Db, tx: &str) -> Result<Staging> {
         truncated: None,
         judge_error: None,
     })
-}
-
-/// Refuse to work on a transaction that has already landed or been thrown away.
-fn require_open(db: &Db, tx: &str) -> Result<()> {
-    let state = db
-        .state(tx)?
-        .ok_or_else(|| Error::NoSuchTransaction(tx.to_string()))?;
-    if state == "committed" || state == "aborted" {
-        return Err(Error::TransactionClosed {
-            tx: tx.to_string(),
-            state,
-        });
-    }
-    Ok(())
 }
 
 /// A node's vector: the cached one when this model made it, else a fresh one, cached as it goes.
