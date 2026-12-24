@@ -24,7 +24,9 @@ use adi_tasks::{NewTask, TaskStatus, Tasks};
 
 use crate::pour::WorkflowRunPourer;
 use crate::rpc::Request;
-use crate::store::{RunRow, StepKind, StepOutcome, StepRecord, WorkflowStore};
+use crate::store::{
+    MAX_STEP_VALUE_BYTES, RunRow, StepKind, StepOutcome, StepRecord, WorkflowStore,
+};
 
 /// How long one attempt (one `bun` process, start to its terminal message) may run before this
 /// crate kills it — generous, since a `ctx.step`'s own `fn()` may do real work (an API call), but
@@ -67,13 +69,18 @@ const HOST_ATTEMPT_DEADLINE: Duration = Duration::from_secs(330);
 /// event log waits while it does, so a long stretch of it is read in parts.
 const WAIT_BATCH: usize = 1000;
 
+/// How much is kept of the reason a run failed for, which goes on its root task and into the event
+/// log. What a reason quotes has no limit of its own: an error's message is up to the body, and a
+/// shape that does not match lists every wrong item.
+const MAX_REASON_BYTES: usize = 4 * 1024;
+
 /// How this attempt ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     /// The workflow body returned, and its output (if it declared one) validated.
     Completed(Value),
     /// An uncaught error — a bad `input`, a reused step key, a plain exception, a `ctx.task`
-    /// output that failed its own zod check, a step value too large for the journal, …
+    /// output that failed its own zod check, a step value or a result too large to keep, …
     Failed(String),
     /// A `ctx.task`/`ctx.run`/`ctx.ask` step's `TaskGaveUp` reached the top of the workflow body
     /// uncaught.
@@ -292,15 +299,15 @@ impl Attempt {
                 Err(e) => {
                     break Ok(Outcome::Failed(format!(
                         "couldn't parse a line from the run harness: {e} (line: {})",
-                        String::from_utf8_lossy(&line).trim()
+                        shortened(String::from_utf8_lossy(&line).trim())
                     )));
                 }
             };
             if request.is_terminal() {
                 break Ok(match request {
-                    Request::Result { value } => Outcome::Completed(value),
-                    Request::Error { message } => Outcome::Failed(message),
-                    Request::GaveUp { reason } => Outcome::GaveUp(reason),
+                    Request::Result { value } => completed(value),
+                    Request::Error { message } => Outcome::Failed(shortened(&message)),
+                    Request::GaveUp { reason } => Outcome::GaveUp(shortened(&reason)),
                     Request::Suspend {} => Outcome::Suspended,
                     _ => unreachable!("is_terminal() only admits these four variants"),
                 });
@@ -792,7 +799,9 @@ impl Attempt {
                     self.fail(
                         run,
                         &root_task,
-                        &format!("the workflow's result didn't fit its own output shape: {e}"),
+                        &shortened(&format!(
+                            "the workflow's result didn't fit its own output shape: {e}"
+                        )),
                     );
                     return;
                 }
@@ -881,6 +890,30 @@ impl Attempt {
             }
         }
     }
+}
+
+/// [`Outcome::Completed`], unless `value` is larger than a step may be. The root task and the event
+/// log each keep a copy of it, and a run that waits for this one journals it as a step's value.
+fn completed(value: Value) -> Outcome {
+    let length = value.to_string().len();
+    if length <= MAX_STEP_VALUE_BYTES {
+        return Outcome::Completed(value);
+    }
+    Outcome::Failed(format!(
+        "the workflow returned {} KB, and a run keeps {} KB at most: write it to a file in \
+         `ctx.dir`, and return the file's path instead",
+        length.div_ceil(1024),
+        MAX_STEP_VALUE_BYTES / 1024
+    ))
+}
+
+/// The start of `reason`, as much of it as [`MAX_REASON_BYTES`] allows.
+fn shortened(reason: &str) -> String {
+    if reason.len() <= MAX_REASON_BYTES {
+        return reason.to_string();
+    }
+    let kept = &reason[..reason.floor_char_boundary(MAX_REASON_BYTES)];
+    format!("{kept}… ({} KB in all)", reason.len().div_ceil(1024))
 }
 
 /// The journaled resolution of a `ctx.task`/`ctx.run`/`ctx.ask`/`ctx.waitFor` step, replayed as
@@ -2024,13 +2057,15 @@ mod tests {
     /// healthy attempt and far below [`HOST_ATTEMPT_DEADLINE`], so an attempt left waiting on its
     /// own child comes back as the deadline's `Crashed` rather than hanging the suite.
     fn outcome_of_one_attempt(tag: &str, body: &str) -> Outcome {
+        outcome_of_one_attempt_with(tag, body, &json!({}))
+    }
+
+    fn outcome_of_one_attempt_with(tag: &str, body: &str, input: &Value) -> Outcome {
         let config = scratch(tag);
         let engine = Engine::with_config(config.clone());
         engine.bootstrap().expect("bootstrap");
         write_workflow(&config, "wf.ts", body);
-        let started = engine
-            .start_manual("wf", &json!({}), "req-1")
-            .expect("start");
+        let started = engine.start_manual("wf", input, "req-1").expect("start");
         let store = WorkflowStore::with_config(config.clone());
         let run = store.get_run(&started.run_key).unwrap().unwrap();
         let tasks = Tasks::with_config(config.clone());
@@ -2066,6 +2101,110 @@ mod tests {
             ),
             other => panic!("expected Failed naming the journal limit, got {other:?}"),
         }
+    }
+
+    /// A result longer than the 64 KB a pipe takes at once, and then one longer than a run keeps.
+    #[test]
+    fn a_large_result_arrives_whole_unless_it_is_too_large_to_keep() {
+        let returning = |length: usize| {
+            outcome_of_one_attempt(
+                "large-result",
+                &format!(
+                    "import {{ manual, workflow }} from \"@adi/workflows\";\n\
+                     export const on = manual();\n\
+                     export default workflow(async () => \"y\".repeat({length}));\n"
+                ),
+            )
+        };
+        assert!(
+            returning(100_000) == Outcome::Completed(json!("y".repeat(100_000))),
+            "all of it, and nothing else"
+        );
+        match returning(300_000) {
+            Outcome::Failed(reason) => assert!(
+                reason.contains("293 KB") && reason.contains("ctx.dir"),
+                "unexpected reason: {reason}"
+            ),
+            _ => panic!("300 KB must be refused"),
+        }
+    }
+
+    /// The message about 1,500 wrong items is longer than a pipe takes at once, so it is still on
+    /// its way out when the harness goes on. The body must not begin in that time.
+    #[test]
+    fn a_refused_input_is_reported_at_a_readable_length_and_the_body_does_not_run() {
+        let seen = tempfile::tempdir().expect("a directory");
+        let marker = seen.path().join("the-body-ran");
+        let outcome = outcome_of_one_attempt_with(
+            "refused-input",
+            &format!(
+                "import {{ writeFileSync }} from \"node:fs\";\n\
+                 import {{ z }} from \"zod\";\n\
+                 import {{ manual, workflow }} from \"@adi/workflows\";\n\
+                 export const on = manual();\n\
+                 export const input = z.object({{ items: z.array(z.string()) }});\n\
+                 export default workflow(async () => writeFileSync({marker:?}, \"\"));\n"
+            ),
+            &json!({"items": vec![0; 1500]}),
+        );
+        match outcome {
+            Outcome::Failed(reason) => {
+                assert!(
+                    reason.starts_with("input did not match the workflow's declared shape"),
+                    "unexpected reason: {}",
+                    &reason[..reason.floor_char_boundary(200)]
+                );
+                assert!(reason.len() < 5_000, "it is {} bytes long", reason.len());
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(
+            !marker.exists(),
+            "the body ran on an input that was refused"
+        );
+    }
+
+    /// A result that the root task refuses is quoted whole by the message that says so.
+    #[test]
+    fn a_long_reason_is_cut_between_two_characters_wherever_it_comes_from() {
+        assert_eq!(shortened("no token"), "no token");
+        let cut = shortened(&"€".repeat(MAX_REASON_BYTES));
+        assert!(
+            cut.starts_with("€€€") && cut.ends_with("€… (12 KB in all)"),
+            "{cut}"
+        );
+
+        let config = scratch("long-mismatch");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(
+            &config,
+            "wf.ts",
+            "import { z } from \"zod\";\n\
+             import { manual, workflow } from \"@adi/workflows\";\n\
+             export const on = manual();\n\
+             export const output = z.number();\n\
+             export default workflow(async () => 1);\n",
+        );
+        let started = engine
+            .start_manual("wf", &json!({}), "req-1")
+            .expect("start");
+        let store = WorkflowStore::with_config(config.clone());
+        let run = store.get_run(&started.run_key).unwrap().unwrap();
+        let tasks = Tasks::with_config(config.clone());
+        let events = Events::with_config(config.clone());
+        Attempt::new(config.clone(), store, tasks.clone(), events)
+            .finalize(&run, &Outcome::Completed(json!("y".repeat(200_000))));
+        let root = tasks.get(run.root_task.as_deref().unwrap()).unwrap();
+        let reason = root.task.give_up_reason.expect("given up");
+        assert!(
+            reason.starts_with("the workflow's result didn't fit its own output shape")
+                && reason.len() < 5_000,
+            "{} bytes: {}",
+            reason.len(),
+            &reason[..reason.floor_char_boundary(200)]
+        );
+        std::fs::remove_dir_all(config.root()).ok();
     }
 
     /// The other way the relay loop ends without a reply: a request the host cannot read. The

@@ -56,6 +56,9 @@ A step's return value is saved as JSON, and a replay gets back what was saved, s
 (a `Date` comes back as a string). A step that returns nothing answers `null`, never `undefined`,
 on its first attempt too.
 
+Neither what a step returns nor what the workflow itself returns may be longer than 256 KB of JSON:
+that fails the run. Write anything bigger to a file in `ctx.dir`, and return the file's path.
+
 `ctx.task`/`ctx.run`/`ctx.ask` resolve to your validated `output` shape, or `{timed_out: true}`
 if a `timeout` elapses first (never validated against `output` — it isn't that shape). The
 underlying task is closed as a fact right then (`give_up`, reason "timed out after..."), so it

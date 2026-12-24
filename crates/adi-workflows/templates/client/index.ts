@@ -136,8 +136,8 @@ export interface Ctx {
    * `null`). Also raises a notification Ask — WF-6's job to wire up, not this engine's.
    */
   ask(opts: { key: string; person: string; text: string }): Promise<unknown>;
-  /** This run's own working directory — where a step too big for the journal (>256 KB JSON) goes
-   * on disk, with just its path saved instead. */
+  /** This run's own working directory — where a step's value, or the workflow's own result, goes on
+   * disk when it is too big to keep (>256 KB JSON), with just its path returned instead. */
   readonly dir: string;
   readonly runId: string;
   /** The schedule slot this run fired for (`ScheduleTrigger`'s own ISO timestamp), or `""` for a

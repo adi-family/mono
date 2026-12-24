@@ -8,8 +8,8 @@
  * workflow file (never the live path: see `crate::pin`), `inputJson` the run's input, or empty
  * for none. Env: `ADI_RUN_ID`, `ADI_RUN_DIR`, `ADI_SLOT` (schedule runs only, else empty).
  *
- * Exactly one of three terminal lines ends this process, always followed immediately by
- * `process.exit(0)`: `{"type":"result","value":…}` (the workflow returned, validated against its
+ * Exactly one of three terminal lines ends this process, always followed by `process.exit(0)` as
+ * soon as it is out: `{"type":"result","value":…}` (the workflow returned, validated against its
  * own `output` shape), `{"type":"gave_up","reason":…}` (a `ctx.task`/`ctx.run`/`ctx.ask` step's
  * `TaskGaveUp` reached the top uncaught), or `{"type":"error","message":…}` (anything else
  * thrown — a bad `input`, a reused step key, a plain exception). A *fourth* possible line,
@@ -29,13 +29,17 @@ const { Suspend, TaskGaveUp, createCtx } = client;
 // `process.stdout`, which then has to stay what it is.
 const stdout = client.claimStdout?.() ?? process.stdout;
 
-function done(message: Record<string, unknown>): never {
-  stdout.write(`${JSON.stringify(message)}\n`);
-  process.exit(0);
+/** A pipe takes 64 KB at once, and `process.exit` drops what it has not taken yet, so this waits for
+ * the whole line to be out. It never resolves, and whoever calls it has to await it: the body would
+ * otherwise start on an input that was just refused. (`throw await` is for the compiler, where it
+ * has to see that nothing follows.) */
+function done(message: Record<string, unknown>): Promise<never> {
+  const line = `${JSON.stringify(message)}\n`;
+  return new Promise(() => stdout.write(line, () => process.exit(0)));
 }
 
-function fail(message: string): never {
-  done({ type: "error", message });
+function fail(message: string): Promise<never> {
+  return done({ type: "error", message });
 }
 
 const [modulePath, inputJson] = process.argv.slice(2);
@@ -44,14 +48,16 @@ const dir = process.env.ADI_RUN_DIR ?? "";
 const slot = process.env.ADI_SLOT ?? "";
 
 if (!modulePath || !runId) {
-  fail("usage: bun run run.ts <pinned-module-path> [input-json] (env ADI_RUN_ID, ADI_RUN_DIR)");
+  await fail(
+    "usage: bun run run.ts <pinned-module-path> [input-json] (env ADI_RUN_ID, ADI_RUN_DIR)",
+  );
 }
 
 let mod: Record<string, unknown>;
 try {
   mod = await import(modulePath);
 } catch (err) {
-  fail(
+  throw await fail(
     `couldn't import the workflow module: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
   );
 }
@@ -60,7 +66,9 @@ let input: unknown;
 try {
   input = inputJson ? JSON.parse(inputJson) : undefined;
 } catch (err) {
-  fail(`couldn't parse the run's input JSON: ${err instanceof Error ? err.message : String(err)}`);
+  await fail(
+    `couldn't parse the run's input JSON: ${err instanceof Error ? err.message : String(err)}`,
+  );
 }
 
 const inputShape = mod.input as
@@ -68,7 +76,7 @@ const inputShape = mod.input as
 if (inputShape?.safeParse) {
   const parsed = inputShape.safeParse(input);
   if (!parsed.success) {
-    fail(`input did not match the workflow's declared shape: ${parsed.error}`);
+    await fail(`input did not match the workflow's declared shape: ${parsed.error}`);
   }
   input = parsed.data;
 }
@@ -76,7 +84,7 @@ if (inputShape?.safeParse) {
 const body = mod.default as
   { run?: (ctx: unknown, input: unknown) => Promise<unknown> } | undefined;
 if (!body || typeof body.run !== "function") {
-  fail("the workflow file has no default workflow(...) export");
+  throw await fail("the workflow file has no default workflow(...) export");
 }
 
 const ctx = createCtx({ runId, dir, slot });
@@ -89,17 +97,17 @@ try {
   if (outputShape?.safeParse) {
     const parsed = outputShape.safeParse(output);
     if (!parsed.success) {
-      fail(`output did not match the workflow's declared shape: ${parsed.error}`);
+      await fail(`output did not match the workflow's declared shape: ${parsed.error}`);
     }
     output = parsed.data;
   }
-  done({ type: "result", value: output ?? null });
+  await done({ type: "result", value: output ?? null });
 } catch (err) {
   if (err instanceof Suspend) {
-    done({ type: "suspend" });
+    await done({ type: "suspend" });
   } else if (err instanceof TaskGaveUp) {
-    done({ type: "gave_up", reason: err.reason });
+    await done({ type: "gave_up", reason: err.reason });
   } else {
-    fail(err instanceof Error ? (err.stack ?? err.message) : String(err));
+    await fail(err instanceof Error ? (err.stack ?? err.message) : String(err));
   }
 }
