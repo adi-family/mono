@@ -69,6 +69,8 @@ export function EmbedMessanger() {
   const [draft, setDraft] = useState(initialDraft);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  /** Whether the host page has opened a new chat since the last message was sent. */
+  const hostOpenedChatRef = useRef(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [appContexts, setAppContexts] = useState<Record<string, McpAppModelContext>>({});
   const [mobileView, setMobileView] = useState<"list" | "thread">(
@@ -119,6 +121,7 @@ export function EmbedMessanger() {
       if (!event.data || typeof event.data !== "object") return;
       if (event.data.type === "adi:embed:prefill" && typeof event.data.draft === "string") {
         if (event.data.newChat !== false) {
+          hostOpenedChatRef.current = true;
           setActive(null);
           setMobileView("thread");
         }
@@ -267,8 +270,8 @@ export function EmbedMessanger() {
       return;
     }
     // ChatComposer empties its box before `onSend` and restores it only if `onSend` rejects. Ours
-    // never does, or the composer would add an error line of its own to this page's. A draft that
-    // the host page prefilled meanwhile stays.
+    // never does, or the composer would add an error line of its own to this page's. A draft that is
+    // in the box when the answer comes is one that the host page prefilled meanwhile, and it stays.
     const restoreDraft = () => {
       if (!isProgrammatic) setDraft((current) => current || draft);
     };
@@ -290,25 +293,21 @@ export function EmbedMessanger() {
     }
     setSendError(null);
     sendingRef.current = true;
+    hostOpenedChatRef.current = false;
     setSending(true);
     try {
       if (active) {
         const updated = await replyToConversation(active, text);
-        if (!isProgrammatic) {
-          setDraft("");
-          setAppContexts({});
-        }
+        if (!isProgrammatic) setAppContexts({});
         qc.setQueryData(["embed-thread", active.agent, active.runId], updated);
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
       } else {
         const agentName = selectedNewAgent || availableAgents[0]?.name || agentFilter[0];
         if (!agentName) throw new Error("No agent selected.");
         const created = await startConversation(agentName, text);
-        if (!isProgrammatic) {
-          setDraft("");
-          setAppContexts({});
-        }
-        openConversation(created);
+        if (!isProgrammatic) setAppContexts({});
+        // If the host page has opened a new chat meanwhile, its draft would become a reply here.
+        if (!hostOpenedChatRef.current) openConversation(created);
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
       }
     } catch (err) {
