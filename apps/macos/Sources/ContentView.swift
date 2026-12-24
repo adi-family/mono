@@ -39,6 +39,8 @@ struct ContentView: View {
         .padding([.horizontal, .bottom], 24)
         .frame(width: 340)
         .background(ADI.bgSide.ignoresSafeArea())
+        // How often the model asks for the status depends on whether this window can be seen.
+        .background(WindowReader { model.window = $0 }.allowsHitTesting(false))
         .preferredColorScheme(.dark)
         // The model asks for the panel — after starting the services, if they were not up — and
         // this is the view that can open it. `openWindow` on an already-open window brings it
@@ -335,4 +337,28 @@ private struct BackgroundApprovalSheet: View {
         .background(ADI.bgSide)
         .preferredColorScheme(.dark)
     }
+}
+
+/// Hands over the `NSWindow` a view is in, which SwiftUI has no name for.
+private struct WindowReader: NSViewRepresentable {
+    let found: (NSWindow) -> Void
+
+    final class Probe: NSView {
+        var found: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // Only a window, never the loss of one: a view being taken down late would otherwise
+            // take away the window that has replaced its own.
+            if let window { found?(window) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.found = found
+        return probe
+    }
+
+    func updateNSView(_ probe: Probe, context: Context) {}
 }

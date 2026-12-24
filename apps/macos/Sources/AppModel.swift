@@ -30,17 +30,35 @@ enum PanelMode: String, CaseIterable, Identifiable {
 /// Generous: a cold start binds ports, reads the store and, on a node, waits for the mesh.
 private let serviceStartTimeout: TimeInterval = 30
 
+/// The one clock every status call is stamped with. Uptime, so setting the time reorders nothing.
+private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+/// What one status call said, and when it was made.
+private struct StatusReading {
+    /// Taken before the call starts, so what it says is never older than this.
+    let asked: TimeInterval
+    let report: Report?
+    /// Nil when the trust settings were not read.
+    let trusted: Bool?
+
+    /// Blocking, so never on the main thread.
+    static func take(asked: TimeInterval = uptime, trust: Bool) -> StatusReading {
+        StatusReading(asked: asked, report: Core.report(),
+                      trusted: trust ? HelperClient.isFrontDoorCATrusted() : nil)
+    }
+}
+
 /// Poll `adi-mono status` until something is running or the timeout passes.
 ///
 /// Free function rather than a static on `AppModel`: the class is `@MainActor`, so anything
 /// declared inside it is actor-isolated and cannot be touched from the detached task doing the
 /// waiting — which is the whole point of doing it off the main thread.
-private func waitForServices() async -> Report? {
+private func waitForServices() async -> StatusReading {
     let deadline = Date().addingTimeInterval(serviceStartTimeout)
-    var latest = Core.report()
-    while !(latest?.anyRunning ?? false), Date() < deadline {
+    var latest = StatusReading.take(trust: false)
+    while !(latest.report?.anyRunning ?? false), Date() < deadline {
         try? await Task.sleep(nanoseconds: 400_000_000)
-        latest = Core.report()
+        latest = StatusReading.take(trust: false)
     }
     return latest
 }
@@ -51,9 +69,16 @@ private func waitForServices() async -> Report? {
 final class AppModel: ObservableObject {
     @Published private(set) var report: Report = .empty
     /// True while a command is running, so the UI can show a spinner and disable input.
-    @Published private(set) var busy = false
+    @Published private(set) var busy = false { didSet { look() } }
 
+    private var poll = StatusPoll()
+    /// Set for the next look at the poll. One shot: each look decides when the next one is.
     private var timer: Timer?
+    private var cues: AnyCancellable?
+
+    /// The window all this is shown in, handed over by `ContentView`. Nobody else reads the status:
+    /// the control panel's windows and the menus have their own state.
+    weak var window: NSWindow? { didSet { look() } }
 
     /// Something the person needs to be told, shown as an alert. One channel rather than a
     /// flag per failure, so a new one does not mean a new modifier on the view.
@@ -73,13 +98,12 @@ final class AppModel: ObservableObject {
     }
 
     /// Set once the stack has been auto-started, so it happens once per launch and not on
-    /// every two-second poll that happens to arrive after the last permission is granted.
+    /// every poll that happens to arrive after the last permission is granted.
     private var didAutoStart = false
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.panelModeKey)
         panelMode = saved.flatMap(PanelMode.init(rawValue:)) ?? .appWrapper
-        refresh()
         // Bring the whole stack up on launch (`adi-mono up`): idempotent and it never
         // restarts a running service, so on a machine that's already up it's a no-op, while
         // on a fresh one it installs + starts everything (one admin prompt for the DNS
@@ -91,15 +115,13 @@ final class AppModel: ObservableObject {
         // instead, and `autoStartIfReady` runs this the moment the last piece lands.
         autoStartIfReady()
         seedUpdateState()
-        // Unwrap *before* the Task, so it captures an immutable binding rather than the
-        // outer closure's mutable optional. Reading a captured `var` from concurrently
-        // executing code is rejected outright by Swift 5.10 ("reference to captured var
-        // 'self'"); newer compilers accept it, which is how this survived every local build
-        // and only surfaced on a CI runner with an older toolchain.
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in self.refresh() }
-        }
+        // Becoming active is a cue as well, so that a missed notice about the window costs a click
+        // and not a minute.
+        let center = NotificationCenter.default
+        cues = center.publisher(for: NSWindow.didChangeOcclusionStateNotification)
+            .merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification))
+            .sink { [weak self] _ in self?.look() }
+        look()
     }
 
     /// True while the bundle is being copied, so the button can say so.
@@ -152,7 +174,7 @@ final class AppModel: ObservableObject {
     var hasNetwork: Bool { report.setup.frontDoor }
 
     /// True while the explicit DNS + front-door + SSL CA setup is running.
-    @Published private(set) var settingUpDNS = false
+    @Published private(set) var settingUpDNS = false { didSet { look() } }
     /// True when the active front-door CA is trusted in macOS Keychain.
     @Published private(set) var sslTrusted = false
     /// Shows the visual Background App Activity guide sheet before opening System Settings.
@@ -176,11 +198,10 @@ final class AppModel: ObservableObject {
         settingUpDNS = true
         Task {
             let outcome = await HelperClient.setupDNSAndSecurity()
-            let (latest, trusted) = await Task.detached(priority: .userInitiated) {
-                (Core.report(), HelperClient.isFrontDoorCATrusted())
+            let reading = await Task.detached(priority: .userInitiated) {
+                StatusReading.take(trust: true)
             }.value
-            if let latest { self.report = latest }
-            self.sslTrusted = trusted
+            self.publish(reading)
             self.settingUpDNS = false
             switch outcome {
             case .succeeded, .cancelled:
@@ -197,7 +218,7 @@ final class AppModel: ObservableObject {
     }
 
     /// True while services are being started on the way to the dashboard.
-    @Published private(set) var launching = false
+    @Published private(set) var launching = false { didSet { look() } }
 
     /// Open the dashboard, starting ADI first if it is not up.
     ///
@@ -220,12 +241,12 @@ final class AppModel: ObservableObject {
             _ = Core.run(["enable"])
             // `settled` is a `let`: the polling loop's mutable var stays inside the free
             // function. Reading a captured `var` from concurrently-executing code is an error
-            // in Swift 6 and, as the timer above records, the kind of thing that compiles here
-            // and fails on a CI runner with a different toolchain.
+            // in Swift 6 and, as the timer in `look` records, the kind of thing that compiles
+            // here and fails on a CI runner with a different toolchain.
             let settled = await waitForServices()
-            let cameUp = settled?.anyRunning ?? false
+            let cameUp = settled.report?.anyRunning ?? false
             await MainActor.run {
-                if let settled { self.report = settled }
+                self.publish(settled)
                 self.launching = false
                 if cameUp {
                     self.presentPanel()
@@ -253,7 +274,7 @@ final class AppModel: ObservableObject {
     ///
     /// The window is a SwiftUI scene and `openWindow` is an environment value only a *view* can
     /// read, so a model that opened it would have to be handed the action and keep it — across a
-    /// detached task, which is where the two-second poll and the start-up wait already live. A
+    /// detached task, which is where the status poll and the start-up wait already live. A
     /// signal the view subscribes to keeps that boundary where it was: the model decides *when*
     /// the panel should appear, the scene decides how.
     let showPanel = PassthroughSubject<Void, Never>()
@@ -581,19 +602,51 @@ final class AppModel: ObservableObject {
         #endif
     }
 
-    /// Poll `adi-mono status --json` off the main thread; publish on the main actor.
-    func refresh() {
+    // MARK: the status poll
+
+    /// Ask for the status if it is time to, and set the timer for the next look.
+    ///
+    /// Runs on the timer, and at once when anything the pace depends on changes: the window comes
+    /// into view or leaves it, a command starts or ends.
+    private func look() {
+        let now = uptime
+        // `isVisible` would be true for a window that is entirely covered; this is not, nor for
+        // one that is closed, minimised or on another Space.
+        let visible = window?.occlusionState.contains(.visible) ?? false
+        let step = poll.look(at: now, visible: visible, working: busy || launching || settingUpDNS,
+                             setUp: dnsAndSSLReady)
+        if step.ask { refresh(asked: now, trust: step.trust) }
+
+        timer?.invalidate()
+        // Unwrap *before* the Task, so it captures an immutable binding rather than the
+        // outer closure's mutable optional. Reading a captured `var` from concurrently
+        // executing code is rejected outright by Swift 5.10 ("reference to captured var
+        // 'self'"); newer compilers accept it, which is how this survived every local build
+        // and only surfaced on a CI runner with an older toolchain.
+        let next = Timer.scheduledTimer(withTimeInterval: step.next, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in self.look() }
+        }
+        next.tolerance = step.next / 10
+        timer = next
+    }
+
+    /// Call `adi-mono status --json` off the main thread; publish on the main actor.
+    private func refresh(asked: TimeInterval, trust: Bool) {
         Task.detached(priority: .utility) {
-            let latest = Core.report()
-            let trusted = HelperClient.isFrontDoorCATrusted()
+            let reading = StatusReading.take(asked: asked, trust: trust)
             await MainActor.run {
-                if let latest {
-                    self.report = latest
-                    self.autoStartIfReady()
-                }
-                self.sslTrusted = trusted
+                self.publish(reading)
+                self.autoStartIfReady()
             }
         }
+    }
+
+    /// The only way a status gets on screen, because calls overlap and may end out of order.
+    private func publish(_ reading: StatusReading) {
+        guard poll.answered(reading.asked) else { return }
+        if let report = reading.report { self.report = report }
+        if let trusted = reading.trusted { sslTrusted = trusted }
     }
 
     /// Trigger `adi-mono <args>` off the main thread — some actions prompt for an admin
@@ -602,9 +655,9 @@ final class AppModel: ObservableObject {
         busy = true
         Task.detached(priority: .userInitiated) {
             _ = Core.run(args)
-            let latest = Core.report()
+            let reading = StatusReading.take(trust: false)
             await MainActor.run {
-                if let latest { self.report = latest }
+                self.publish(reading)
                 self.busy = false
                 self.autoStartIfReady()
             }
