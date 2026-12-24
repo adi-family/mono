@@ -26,6 +26,7 @@ import {
   secretsKey,
   sortSecrets,
   takeOAuth,
+  type PendingOAuth,
   type Secret,
 } from "./secrets";
 
@@ -52,6 +53,10 @@ function memoryStorage(initial: Record<string, string> = {}) {
   const data = new Map(Object.entries(initial));
   return {
     data,
+    get length() {
+      return data.size;
+    },
+    key: (index: number) => [...data.keys()][index] ?? null,
     getItem: (key: string) => data.get(key) ?? null,
     setItem: (key: string, value: string) => void data.set(key, value),
     removeItem: (key: string) => void data.delete(key),
@@ -173,38 +178,49 @@ test("the sign-in address carries the return address and the requested access", 
     "https://router.test/login/google?redirect=http%3A%2F%2Fapp.adi%2Fsettings%2Fsecrets&scope=email+https%3A%2F%2Fmail.google.com%2F",
   );
   assert.equal(
-    oauthLoginUrl("github", "http://app.adi/settings/secrets", " ", "https://router.test"),
-    "https://router.test/login/github?redirect=http%3A%2F%2Fapp.adi%2Fsettings%2Fsecrets",
+    oauthLoginUrl(
+      "github",
+      "http://app.adi/settings/secrets?signin=ab12",
+      " ",
+      "https://router.test",
+    ),
+    "https://router.test/login/github?redirect=http%3A%2F%2Fapp.adi%2Fsettings%2Fsecrets%3Fsignin%3Dab12",
   );
 });
 
+const gmail: PendingOAuth = {
+  name: "GMAIL_TOKEN",
+  project: "p-one",
+  description: "Inbox",
+  provider: "google",
+  source: "studio",
+};
+/** Parks a sign-in and reads its id off the address it has to return to. */
+function park(pending: PendingOAuth, storage: ReturnType<typeof memoryStorage>, now?: number) {
+  const returnTo = parkOAuth(pending, storage, now);
+  const id = /^\/settings\/secrets\?signin=([0-9a-f]{32})$/.exec(returnTo)?.[1];
+  assert.ok(id, returnTo);
+  return id;
+}
+
 test("a parked sign-in is read once, and only if it is well formed", () => {
   const storage = memoryStorage();
-  parkOAuth(
-    {
-      name: "GMAIL_TOKEN",
-      project: "p-one",
-      description: "Inbox",
-      provider: "google",
-      source: "studio",
-    },
-    storage,
-  );
-  assert.deepEqual(takeOAuth(storage), {
-    name: "GMAIL_TOKEN",
-    project: "p-one",
-    description: "Inbox",
-    provider: "google",
-    source: "studio",
+  const id = park(gmail, storage);
+  assert.deepEqual(takeOAuth({ id, provider: "google" }, storage), gmail);
+  assert.equal(takeOAuth({ id, provider: "google" }, storage), null, "consumed by the first read");
+
+  // A page loaded before there were ids parks its sign-in under the key alone, for a return without one.
+  const old = { id: null, provider: null };
+  const single = memoryStorage({
+    [pendingOAuthKey]: JSON.stringify({ name: "T", provider: "github" }),
   });
-  assert.equal(takeOAuth(storage), null, "consumed by the first read");
-  // The old panel parks the same shape without a machine.
-  assert.deepEqual(
-    takeOAuth(
-      memoryStorage({ [pendingOAuthKey]: JSON.stringify({ name: "T", provider: "github" }) }),
-    ),
-    { name: "T", project: null, description: null, provider: "github" },
-  );
+  assert.deepEqual(takeOAuth(old, single), {
+    name: "T",
+    project: null,
+    description: null,
+    provider: "github",
+  });
+  assert.equal(takeOAuth(old, single), null, "consumed by the first read");
   for (const bad of [
     "not json",
     "null",
@@ -213,7 +229,7 @@ test("a parked sign-in is read once, and only if it is well formed", () => {
     JSON.stringify({ name: "T", provider: "google", source: "Not/A/Node" }),
   ]) {
     const store = memoryStorage({ [pendingOAuthKey]: bad });
-    const taken = takeOAuth(store);
+    const taken = takeOAuth(old, store);
     assert.equal(store.data.has(pendingOAuthKey), false, "a malformed intent is still removed");
     if (bad.includes("Not/A/Node"))
       assert.deepEqual(
@@ -225,30 +241,75 @@ test("a parked sign-in is read once, and only if it is well formed", () => {
   }
 });
 
+test("a sign-in gets no other sign-in's intent, and leaves it for its own", () => {
+  const storage = memoryStorage({
+    [pendingOAuthKey]: JSON.stringify({ name: "OLD_PAGE_TOKEN", provider: "google" }),
+  });
+  const id = park(gmail, storage);
+  for (const [other, why] of [
+    [{ id, provider: "github" }, "another provider"],
+    [{ id: null, provider: "github" }, "another provider, on a page without ids"],
+    [{ id: "0".repeat(32), provider: "google" }, "an id nothing is parked under"],
+  ] as const)
+    assert.equal(takeOAuth(other, storage), null, why);
+  assert.equal(takeOAuth({ id, provider: "google" }, storage)?.name, "GMAIL_TOKEN");
+  assert.equal(takeOAuth({ id: null, provider: "google" }, storage)?.name, "OLD_PAGE_TOKEN");
+  assert.equal(storage.data.size, 0);
+});
+
+test("a sign-in that has not returned within the hour is forgotten", () => {
+  const start = 1_800_000_000_000;
+  const at = (minutes: number) => start + minutes * 60_000;
+  const storage = memoryStorage({
+    [pendingOAuthKey]: JSON.stringify({ name: "OLD_PAGE_TOKEN", provider: "google" }),
+    "adi.other": "kept",
+  });
+  const take = (id: string, now: number) => takeOAuth({ id, provider: "google" }, storage, now);
+  assert.deepEqual(take(park(gmail, storage, start), at(59)), gmail);
+  assert.equal(take(park(gmail, storage, start), at(60)), null);
+
+  // Nobody returns for one that was given up, so the next sign-in clears it away.
+  park(gmail, storage, start);
+  const open = [park(gmail, storage, at(30)), park(gmail, storage, at(61))];
+  assert.deepEqual(
+    [...storage.data.keys()],
+    [pendingOAuthKey, "adi.other", ...open.map((id) => `${pendingOAuthKey}.${id}`)],
+  );
+});
+
 test("a returning sign-in is a token, a provider error, or nothing to do with OAuth", () => {
-  assert.deepEqual(parseOAuthReturn(""), { kind: "none" });
-  assert.deepEqual(parseOAuthReturn("#trigger-form"), { kind: "none" });
-  assert.deepEqual(parseOAuthReturn("#error=access_denied&error_description=The+user+said+no"), {
+  const returned = (hash: string, search = "") => parseOAuthReturn({ search, hash });
+  assert.deepEqual(returned(""), { kind: "none" });
+  assert.deepEqual(returned("#trigger-form", "?signin=ab12"), { kind: "none" });
+  assert.deepEqual(
+    returned(
+      "#error=access_denied&error_description=The+user+said+no&provider=github",
+      "?signin=ab12",
+    ),
+    { kind: "error", id: "ab12", message: "The user said no", provider: "github" },
+  );
+  assert.deepEqual(returned("#error=access_denied"), {
     kind: "error",
-    message: "The user said no",
-  });
-  assert.deepEqual(parseOAuthReturn("#error=access_denied"), {
-    kind: "error",
+    id: null,
     message: "access_denied",
+    provider: null,
   });
-  const token = parseOAuthReturn(
+  const token = returned(
     "#access_token=at-1&refresh_token=rt-1&expires_in=3599&scope=email+openid&provider=google",
+    "?signin=ab12",
   );
   assert.deepEqual(token, {
     kind: "token",
+    id: "ab12",
     accessToken: "at-1",
     refreshToken: "rt-1",
     expiresIn: 3599,
     scope: "email openid",
     provider: "google",
   });
-  assert.deepEqual(parseOAuthReturn("#access_token=at-2&expires_in=soon"), {
+  assert.deepEqual(returned("#access_token=at-2&expires_in=soon"), {
     kind: "token",
+    id: null,
     accessToken: "at-2",
     refreshToken: null,
     expiresIn: null,

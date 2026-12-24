@@ -20,7 +20,9 @@ const gmail: PendingOAuth = {
   description: null,
   provider: "google",
 };
+const github: PendingOAuth = { ...gmail, name: "GITHUB_TOKEN", provider: "github" };
 const granted = "access_token=at-1&refresh_token=rt-1&expires_in=3599&scope=email&provider=google";
+const grantedByGithub = "access_token=at-2&scope=repo&provider=github";
 
 /** As much of a DOM node as React draws the page with and a test reads back. */
 class FakeNode {
@@ -75,6 +77,10 @@ class FakeNode {
 function startBrowser(context: TestContext, picked?: string) {
   const items = new Map<string, string>();
   const localStorage = {
+    get length() {
+      return items.size;
+    },
+    key: (index) => [...items.keys()][index] ?? null,
     getItem: (key) => items.get(key) ?? null,
     setItem: (key, value) => void items.set(key, value),
     removeItem: (key) => void items.delete(key),
@@ -206,9 +212,9 @@ for (const { startedOn, opensOn, notice } of [
 ])
   test(`a sign-in started on ${startedOn ?? here} is stored there once when it returns to a tab on ${opensOn ?? here}`, async (context) => {
     const browser = startBrowser(context, opensOn);
-    parkOAuth({ ...gmail, ...(startedOn ? { source: startedOn } : {}) });
+    const returnTo = parkOAuth({ ...gmail, ...(startedOn ? { source: startedOn } : {}) });
     // As in main.tsx. In development, React then runs every effect twice.
-    const tab = await browser.open(`/settings/secrets#${granted}`, { Mode: StrictMode });
+    const tab = await browser.open(`${returnTo}#${granted}`, { Mode: StrictMode });
 
     assert.deepEqual(browser.writes, [
       { machine: startedOn ?? here, path: "/secrets/set-oauth", name: "GMAIL_TOKEN" },
@@ -238,14 +244,47 @@ for (const { refusedBy, fragment, refusal, message } of [
   test(`a sign-in refused by ${refusedBy} says so on the machine it was started on`, async (context) => {
     const browser = startBrowser(context, "studio");
     browser.refusal = refusal;
-    parkOAuth(gmail);
-    const tab = await browser.open(`/settings/secrets#${fragment}`);
+    const tab = await browser.open(`${parkOAuth(gmail)}#${fragment}`);
 
     assert.deepEqual(tab.texts("secret-error"), [message]);
     assert.deepEqual(tab.texts("secret-notice"), []);
     assert.equal(readSettingsSource(), undefined);
     assert.equal(browser.address(), "/settings/secrets");
   });
+
+for (const first of ["GitHub", "Google"])
+  test(`with two sign-ins open, each is stored under its own name when ${first}'s returns first`, async (context) => {
+    const browser = startBrowser(context);
+    const returns = [
+      { address: `${parkOAuth(github)}#${grantedByGithub}`, stored: "GITHUB_TOKEN from GitHub" },
+      { address: `${parkOAuth(gmail)}#${granted}`, stored: "GMAIL_TOKEN from Google" },
+    ];
+    if (first === "Google") returns.reverse();
+    for (const { address, stored } of returns) {
+      const tab = await browser.open(address);
+      assert.deepEqual(tab.texts("secret-notice"), [`Stored ${stored}.`]);
+      assert.deepEqual(tab.texts("secret-error"), []);
+      assert.equal(browser.address(), "/settings/secrets");
+    }
+    assert.equal(browser.writes.length, 2);
+  });
+
+test("a sign-in another one replaced in the old single slot is refused, and the other one is stored", async (context) => {
+  const browser = startBrowser(context);
+  // What a page loaded before every sign-in had a record of its own leaves for two of them.
+  localStorage.setItem("adi.oauth.pending", JSON.stringify(github));
+  localStorage.setItem("adi.oauth.pending", JSON.stringify(gmail));
+
+  let tab = await browser.open(`/settings/secrets#${grantedByGithub}`);
+  assert.deepEqual(browser.writes, []);
+  assert.deepEqual(tab.texts("secret-notice"), []);
+  assert.deepEqual(tab.texts("secret-error"), [
+    "A sign-in with GitHub returned here, but this browser has no record of which secret it was for. Nothing was stored. Start it again from New secret.",
+  ]);
+
+  tab = await browser.open(`/settings/secrets#${granted}`);
+  assert.deepEqual(tab.texts("secret-notice"), ["Stored GMAIL_TOKEN from Google."]);
+});
 
 test("a secret is saved, refreshed and removed on the page's machine, and a sign-in on its own", async (context) => {
   const browser = startBrowser(context);

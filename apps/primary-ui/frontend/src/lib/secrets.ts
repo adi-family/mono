@@ -217,27 +217,64 @@ export type PendingOAuth = SecretRef & {
 
 /**
  * Parked in localStorage, not sessionStorage: the sign-in runs in a new tab, a separate browsing
- * context, and has to find the intent there. The old panel parks its own under the same key.
+ * context, and has to find the intent there. Several can be open at once and return in any order,
+ * so each is parked under this key and an id of its own, which its return address carries.
+ *
+ * The key without an id is where a page loaded before there were ids parks its latest sign-in,
+ * which then returns without one.
  */
 export const pendingOAuthKey = "adi.oauth.pending";
-type Storage = Pick<globalThis.Storage, "getItem" | "setItem" | "removeItem">;
+type Storage = Pick<globalThis.Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 
-export function parkOAuth(pending: PendingOAuth, storage: Storage = localStorage) {
-  storage.setItem(pendingOAuthKey, JSON.stringify(pending));
+/** How long a sign-in stays parked. The router itself gives up on one after ten minutes. */
+const parkedForMs = 60 * 60_000;
+
+/** Park a sign-in. Answers the path it has to return to, by which it finds this intent again. */
+export function parkOAuth(
+  pending: PendingOAuth,
+  storage: Storage = localStorage,
+  now = Date.now(),
+): string {
+  for (const key of Array.from({ length: storage.length }, (_, index) => storage.key(index)))
+    if (key?.startsWith(`${pendingOAuthKey}.`) && !readParked(key, storage, now))
+      storage.removeItem(key);
+  // Not randomUUID: a browser offers it only in a secure context, and http://app.adi is not one.
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  storage.setItem(`${pendingOAuthKey}.${id}`, JSON.stringify({ ...pending, parkedAt: now }));
+  return `/settings/secrets?${new URLSearchParams({ signin: id })}`;
 }
 
-/** Read and remove the parked intent — one shot, so a reload of the return address cannot store twice. */
-export function takeOAuth(storage: Storage = localStorage): PendingOAuth | null {
+/**
+ * Read and remove the intent a returned sign-in was parked with: one shot, so a reload of the
+ * return address cannot store twice. One parked for another provider is not this sign-in's, and
+ * stays for its own.
+ */
+export function takeOAuth(
+  { id, provider }: { id: string | null; provider: string | null },
+  storage: Storage = localStorage,
+  now = Date.now(),
+): PendingOAuth | null {
+  const key = id === null ? pendingOAuthKey : `${pendingOAuthKey}.${id}`;
+  const pending = readParked(key, storage, now);
+  if (pending && provider && pending.provider !== provider) return null;
+  storage.removeItem(key);
+  return pending;
+}
+
+/** The intent parked under `key`, unless it is malformed or too old to return. */
+function readParked(key: string, storage: Storage, now: number): PendingOAuth | null {
   try {
-    const raw = storage.getItem(pendingOAuthKey);
-    storage.removeItem(pendingOAuthKey);
-    const value = JSON.parse(raw ?? "null");
+    const value = JSON.parse(storage.getItem(key) ?? "null");
     if (
       !value ||
       typeof value.name !== "string" ||
       !secretNamePattern.test(value.name) ||
       typeof value.provider !== "string" ||
-      !value.provider
+      !value.provider ||
+      // Only an intent parked without an id has no time.
+      (key !== pendingOAuthKey && !(now - value.parkedAt < parkedForMs))
     )
       return null;
     const source =
@@ -262,9 +299,10 @@ export function takeOAuth(storage: Storage = localStorage): PendingOAuth | null 
 
 export type OAuthReturn =
   | { kind: "none" }
-  | { kind: "error"; message: string }
+  | { kind: "error"; id: string | null; message: string; provider: string | null }
   | {
       kind: "token";
+      id: string | null;
       accessToken: string;
       refreshToken: string | null;
       expiresIn: number | null;
@@ -272,23 +310,30 @@ export type OAuthReturn =
       provider: string | null;
     };
 
-/** What a location fragment says about a returning sign-in. Anything else on the page is `none`. */
-export function parseOAuthReturn(hash: string): OAuthReturn {
+/**
+ * What an address says about a returning sign-in: which one it is in the query, how it ended in the
+ * fragment. Anything else on the page is `none`.
+ */
+export function parseOAuthReturn({ search, hash }: Pick<Location, "search" | "hash">): OAuthReturn {
   const fragment = hash.replace(/^#/, "");
   if (!fragment) return { kind: "none" };
+  const id = new URLSearchParams(search).get("signin");
   const params = new URLSearchParams(fragment);
+  const provider = params.get("provider") || null;
   const error = params.get("error");
-  if (error) return { kind: "error", message: params.get("error_description") || error };
+  if (error)
+    return { kind: "error", id, message: params.get("error_description") || error, provider };
   const accessToken = params.get("access_token");
   if (!accessToken) return { kind: "none" };
   const expiresIn = Number(params.get("expires_in"));
   return {
     kind: "token",
+    id,
     accessToken,
     refreshToken: params.get("refresh_token") || null,
     expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? Math.floor(expiresIn) : null,
     scope: params.get("scope") || null,
-    provider: params.get("provider") || null,
+    provider,
   };
 }
 

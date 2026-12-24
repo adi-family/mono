@@ -78,8 +78,9 @@ function SecretsSection({
       return;
     }
     if (!pending) {
+      const provider = result.provider ? ` with ${providerLabel(result.provider)}` : "";
       actions.fail(
-        "A sign-in returned here, but this browser has no record of which secret it was for. Start it again from New secret.",
+        `A sign-in${provider} returned here, but this browser has no record of which secret it was for. Nothing was stored. Start it again from New secret.`,
       );
       return;
     }
@@ -92,13 +93,9 @@ function SecretsSection({
   }, []);
 
   function authorize(pending: PendingOAuth, scope: string | null) {
-    parkOAuth(pending);
+    const returnTo = `${window.location.origin}${parkOAuth(pending)}`;
     // Opened in the click itself, so it counts as the user's own; a new tab keeps this page where it is.
-    window.open(
-      oauthLoginUrl(pending.provider, `${window.location.origin}${secretHref()}`, scope),
-      "_blank",
-      "noopener",
-    );
+    window.open(oauthLoginUrl(pending.provider, returnTo, scope), "_blank", "noopener");
   }
 
   const known = projects.data ?? [];
@@ -123,23 +120,20 @@ export function SecretsSettings() {
   const [source, choose] = useSettingsSource();
   const signIn = useRef<ReturnedSignIn | null>(null);
   const [returning, setReturning] = useState(
-    () => parseOAuthReturn(window.location.hash).kind !== "none",
+    () => parseOAuthReturn(window.location).kind !== "none",
   );
 
-  // A sign-in returning from the provider: the token is in this address's fragment. It is taken
-  // out of the address before anything else, stored against the intent that was parked when the
-  // sign-in started, and never kept in this page. That intent also names the machine, while this
-  // tab has opened on the one picked last in any tab.
+  // A sign-in returning from the provider: the token is in this address's fragment, and the query
+  // says which sign-in it is. Both are taken out of the address before anything else. The token is
+  // stored against the intent that was parked when the sign-in started, and never kept in this
+  // page. That intent also names the machine, while this tab has opened on the one picked last in
+  // any tab.
   useEffect(() => {
-    const result = parseOAuthReturn(window.location.hash);
+    const result = parseOAuthReturn(window.location);
     if (result.kind !== "none") {
-      const pending = takeOAuth();
-      window.history.replaceState(
-        window.history.state,
-        "",
-        `${window.location.pathname}${window.location.search}`,
-      );
+      window.history.replaceState(window.history.state, "", secretHref());
       navigate(secretHref(), { replace: true });
+      const pending = takeOAuth(result);
       const switched = pending !== null && pending.source !== source;
       signIn.current = { result, pending, switched };
       if (switched) choose(pending.source);
