@@ -157,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
     // addresses are still fixed at startup, so adding a new front-door bind (rare) needs a restart.
     let mut reload = tokio::time::interval(RELOAD_INTERVAL);
     reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failing = None;
     // Pinned outside the loop so a signal arriving between ticks is never missed.
     let shutdown = adi_osext::shutdown_signal();
     let replaced = binary_replaced();
@@ -172,7 +173,9 @@ async fn main() -> anyhow::Result<()> {
                 break;
             }
             _ = reload.tick() => {
-                if let Some((specs, table)) = reload_config(&path, &ports_manager, &base_dir) {
+                if let Some((specs, table)) =
+                    reload_config(&path, &ports_manager, &base_dir, &mut failing)
+                {
                     let (started, stopped) = supervisor.reconcile(specs);
                     if started > 0 || stopped > 0 {
                         info!(started, stopped, total = supervisor.len(), "reloaded runners");
@@ -408,21 +411,30 @@ const RELOAD_INTERVAL: Duration = Duration::from_secs(3);
 /// `None` is for the top-level file alone. An import or a port lease that cannot be read stands as
 /// it was last read, in the load itself, so that one broken project neither loses its services nor
 /// holds up a change to any other.
+///
+/// `failing` carries the error from one tick to the next, so that it is logged when it changes and
+/// not every time: each warning is also a write to the diagnostics store, and a hive started on an
+/// empty file would log one every three seconds for as long as it runs.
 fn reload_config(
     path: &Path,
     ports_manager: &adi_ports_manager::Ports,
     base_dir: &Path,
+    failing: &mut Option<String>,
 ) -> Option<(Vec<config::RunnerSpec>, Router)> {
     if !path.exists() {
         return None;
     }
-    let mut hive = match Hive::load(path) {
-        Ok(hive) => hive,
-        Err(e) => {
-            warn!(error = %format_args!("{e:#}"), "could not reload config; keeping the running services and routes");
-            return None;
+    let read = Hive::reload(path).map_err(|e| format!("{e:#}"));
+    let error = read.as_ref().err();
+    if error != failing.as_ref() {
+        if let Some(error) = error {
+            warn!(%error, "could not reload config; keeping the running services and routes");
+        } else {
+            info!("config readable again");
         }
-    };
+        *failing = error.cloned();
+    }
+    let mut hive = read.ok()?;
     // A service added since startup has no port yet; leases are idempotent, so re-running this
     // over unchanged services is a no-op that returns their existing ports. Ports must be allocated
     // before resolving, or a fresh service would resolve to no upstream.
@@ -522,18 +534,32 @@ fn ensure_loopback_alias(ip: IpAddr) {
 mod tests {
     use super::*;
 
+    /// A scratch directory of the calling test's own.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-hive-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ports_at(registry: &Path) -> adi_ports_manager::Ports {
+        adi_ports_manager::Ports::with_config(adi_ports_manager::Config {
+            registry_path: registry.to_path_buf(),
+            ..adi_ports_manager::Config::default()
+        })
+    }
+
     /// What a tick hands `reconcile` and the route swap must not move because a read failed. An
     /// import that will not parse looks like a project removed and a lease that cannot be read like
     /// a service changed: healthy runners are stopped, the changed one is restarted without `PORT`,
     /// and all of it is undone a tick later.
     #[test]
     fn a_reload_that_cannot_read_an_import_or_a_lease_changes_nothing() {
-        let base = std::env::temp_dir().join(format!(
-            "adi-hive-reload-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = scratch("reload");
         let project = base.join("projects/proj/.adi");
         std::fs::create_dir_all(&project).unwrap();
         let import = project.join("hive.yaml");
@@ -553,11 +579,9 @@ mod tests {
         )
         .unwrap();
         let registry = base.join("ports/registry.json");
-        let ports = adi_ports_manager::Ports::with_config(adi_ports_manager::Config {
-            registry_path: registry.clone(),
-            ..adi_ports_manager::Config::default()
-        });
-        let reload = || reload_config(&path, &ports, &base).expect("the top-level file reads");
+        let ports = ports_at(&registry);
+        let reload =
+            || reload_config(&path, &ports, &base, &mut None).expect("the top-level file reads");
 
         let before = reload();
         assert_eq!(before.1.len(), 2, "both services are routed: {before:?}");
@@ -568,6 +592,60 @@ mod tests {
             reload(),
             before,
             "a failed read must reach the supervisor and the proxy as no change at all"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The config file itself, emptied by a save that has yet to write, or that could not. It parses,
+    /// as a config that declares nothing: applied, it would stop every runner and drop every route.
+    #[test]
+    fn a_reload_that_finds_the_config_empty_keeps_what_is_running() {
+        let base = scratch("emptied");
+        let path = base.join("hive.yaml");
+        let ports = ports_at(&base.join("ports/registry.json"));
+        let declared = "services:\n  web:\n    proxy: { host: web.adi }\n    rollout: { recreate: { ports: { http: 9162 } } }\n    runner: { type: script, script: { run: \"echo hi\" } }\n";
+        let mut failing = None;
+        let mut reload = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            reload_config(&path, &ports, &base, &mut failing)
+        };
+
+        let log = base.join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let before = reload(declared);
+            let (runners, routes) = before.as_ref().expect("the config reads");
+            assert_eq!((runners.len(), routes.len()), (1, 1));
+            for _ in 0..2 {
+                for _ in 0..3 {
+                    assert_eq!(
+                        reload(""),
+                        None,
+                        "nothing to apply, rather than nothing to run"
+                    );
+                }
+                assert_eq!(reload(declared), before);
+            }
+
+            let (runners, routes) = reload("services: {}\n").expect("the config reads");
+            assert_eq!(
+                (runners.len(), routes.len()),
+                (0, 0),
+                "a file that says there are no services is an edit"
+            );
+        });
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            said.matches("WARN").count(),
+            2,
+            "said each time it starts, not on every tick: {said}"
+        );
+        assert_eq!(
+            said.matches("readable again").count(),
+            2,
+            "and each time it is over: {said}"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

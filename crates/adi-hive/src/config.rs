@@ -1242,9 +1242,10 @@ fn import_namespace(file: &Path) -> String {
 static IMPORTED: LastReads<PathBuf, Hive> = Mutex::new(BTreeMap::new());
 
 /// What the import at `file` declares or, while it cannot be read, what it last declared. `None`
-/// when it has never been read here, and when it is gone: deleting an import is an edit.
+/// when it has never been read here, and when it is gone: deleting an import is an edit, and
+/// emptying one is not (see [`Hive::parse_nonempty`]).
 fn import_or_last(file: &Path) -> Option<Hive> {
-    let read = Hive::parse_file(file).map_err(|e| format!("{e:#}"));
+    let read = Hive::parse_nonempty(file).map_err(|e| format!("{e:#}"));
     if read.is_err() && is_gone(file) {
         return None;
     }
@@ -1405,12 +1406,26 @@ impl Hive {
     /// front-door an entire machine.
     ///
     /// # Errors
-    /// Fails only on *this* file: unreadable, or not valid hive YAML. An import that is either is
-    /// logged, and stands as it was last read by this process, or is skipped if it never was — one
-    /// broken project must not take the whole front door down with it, and one failed read must not
-    /// take the project down.
+    /// Fails only on *this* file: unreadable, or not valid hive YAML. An import that is either, or
+    /// empty, is logged, and stands as it was last read by this process, or is skipped if it never
+    /// was — one broken project must not take the whole front door down with it, and one failed
+    /// read must not take the project down.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let mut hive = Self::parse_file(path)?;
+        hive.apply_imports(path);
+        Ok(hive)
+    }
+
+    /// [`Self::load`], for a hive that already runs on what the file said before.
+    ///
+    /// The difference is an empty file. A hive may be started on one, and then serves nothing. Once
+    /// it runs, an empty file is a save caught halfway or one that failed, and going by it would
+    /// stop everything.
+    ///
+    /// # Errors
+    /// Where [`Self::load`] fails, and while the file is empty. The caller keeps what it has.
+    pub fn reload(path: &Path) -> anyhow::Result<Self> {
+        let mut hive = Self::parse_nonempty(path)?;
         hive.apply_imports(path);
         Ok(hive)
     }
@@ -1429,13 +1444,37 @@ impl Hive {
         Self::parse_file(path)
     }
 
-    /// Parse a single hive.yaml with no import expansion: rewrite ``bash`…` `` port commands into
-    /// valid YAML placeholders, then parse with the command table installed so port fields run
-    /// their commands on read.
+    /// Parse a single hive.yaml with no import expansion.
     fn parse_file(path: &Path) -> anyhow::Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config file {}", path.display()))?;
-        let (yaml, commands) = adi_ports_manager::preprocess(&raw);
+        Self::parse(path, &Self::read_file(path)?)
+    }
+
+    /// [`Self::parse_file`], for a file whose services may be running: an empty one is an error.
+    ///
+    /// A save that writes in place empties the file before it writes, so a read can find nothing
+    /// there, and a save that fails on a full disk can leave it that way. That still parses, as a
+    /// map with no keys, and so passes for an edit that removes every service. An edit that does
+    /// mean that has `services: {}` to say it with.
+    fn parse_nonempty(path: &Path) -> anyhow::Result<Self> {
+        let raw = Self::read_file(path)?;
+        anyhow::ensure!(
+            !raw.trim().is_empty(),
+            "config file {} is empty; to declare no services, write `services: {{}}`",
+            path.display()
+        );
+        Self::parse(path, &raw)
+    }
+
+    fn read_file(path: &Path) -> anyhow::Result<String> {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("reading config file {}", path.display()))
+    }
+
+    /// Parse the text of the hive.yaml at `path`: rewrite ``bash`…` `` port commands into valid
+    /// YAML placeholders, then parse with the command table installed so port fields run their
+    /// commands on read.
+    fn parse(path: &Path, raw: &str) -> anyhow::Result<Self> {
+        let (yaml, commands) = adi_ports_manager::preprocess(raw);
         let hive: Self =
             adi_ports_manager::with_commands(commands, || serde_yaml_ng::from_str(&yaml))
                 .with_context(|| format!("parsing config file {}", path.display()))?;
@@ -2319,6 +2358,52 @@ services:
             1,
             "a skipped import is said once, not on every reload: {warnings:?}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The failed read that raises no error: a file emptied by a save that has yet to write, or that
+    /// could not, parses as a hive with no services.
+    #[test]
+    fn an_import_found_empty_keeps_the_services_it_last_declared() {
+        let base = scratch("emptied");
+        let declared = project_yaml("proj.adi", "9147");
+        let file = write_project(&base, "proj", &declared);
+        let parent = write_importer(&base);
+        let before = handed_over(&parent);
+        assert_eq!(before.0.len(), 1, "the project is supervised");
+
+        let warnings = warnings_during(|| {
+            for blank in ["", "\n", "  \n\n"] {
+                std::fs::write(&file, blank).unwrap();
+                assert_eq!(
+                    handed_over(&parent),
+                    before,
+                    "{blank:?} is a save caught halfway, not a project that was removed"
+                );
+            }
+        });
+        assert_eq!(
+            warnings.len(),
+            1,
+            "said once, not on every reload: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("is empty"),
+            "and by its cause, or whoever emptied the file on purpose cannot tell why nothing \
+             happened: {warnings:?}"
+        );
+
+        // A file that was written, and declares nothing, is an edit.
+        for nothing in ["services: {}\n", "# retired\n"] {
+            std::fs::write(&file, &declared).unwrap();
+            assert_eq!(handed_over(&parent), before);
+            std::fs::write(&file, nothing).unwrap();
+            assert_eq!(
+                routed_port(&parent, "proj/app"),
+                None,
+                "{nothing:?} takes the services away"
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
