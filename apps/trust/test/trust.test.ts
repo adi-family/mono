@@ -311,13 +311,33 @@ describe("GET /api/status handler", () => {
     const services = countingServices();
     const cache = new FakeEdgeCache();
     const bodies = new Set<string>();
-    for (const suffix of ["", "?t=1", "?t=2", "/", "/?t=3"]) {
-      const request = new Request(STATUS_URL + suffix);
-      const res = await handleStatusRequest(request, {}, services.fetch, cache);
+    for (const url of [
+      STATUS_URL,
+      `${STATUS_URL}?t=1`,
+      `${STATUS_URL}?t=2`,
+      `${STATUS_URL}/`,
+      `${STATUS_URL}/?t=3`,
+      "http://trust.withadi.dev/api/status",
+      "https://trust.withadi.dev:8443/api/status",
+      "https://trust.withadi.dev:1001/api/status",
+    ]) {
+      const res = await handleStatusRequest(new Request(url), {}, services.fetch, cache);
       bodies.add(await res.text());
     }
     expect(services.probes).toBe(LIVE_ENDPOINTS.length);
     expect(bodies.size).toBe(1);
+  });
+
+  test("a preview deployment does not get the production site's answer", async () => {
+    const services = countingServices();
+    const cache = new FakeEdgeCache();
+    const visit = async (host: string) => {
+      const request = new Request(`https://${host}/api/status`);
+      return (await handleStatusRequest(request, {}, services.fetch, cache)).text();
+    };
+    const production = await visit("trust.withadi.dev");
+    expect(await visit("some-branch.adi-trust.pages.dev")).not.toBe(production);
+    expect(services.probes).toBe(2 * LIVE_ENDPOINTS.length);
   });
 
   test("an outage is probed once a minute as well, not by every visit", async () => {

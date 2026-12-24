@@ -173,8 +173,10 @@ export async function handleStatusRequest(
   fetchFn: FetchLike = fetch,
   cache: StatusCache | undefined = edgeCache(),
 ): Promise<Response> {
-  // `request.url` would give every query string, and a trailing slash, an entry of its own.
-  const key = new URL("/api/status", request.url).href;
+  // Only the host name comes from the request, so that a preview deployment has answers of its own.
+  // The rest of the URL is the client's to vary, even the port, which it writes into the Host header,
+  // and every variant would cost a round of probes.
+  const key = `https://${new URL(request.url).hostname}/api/status`;
   try {
     const cached = await cache?.match(key);
     // Its body only: the zone may put a browser lifetime of four hours into the `cache-control` of
