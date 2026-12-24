@@ -42,7 +42,10 @@ use crate::config::{ResolvedRoute, host_key, is_mesh_host, path_prefix};
 use crate::demand::{Demand, Wanted};
 
 /// Caps per-connection memory against a client that never sends the blank line.
-const MAX_HEAD: usize = 16 * 1024;
+///
+/// Not to be less than the control panel's (`adi-webapp-api/src/http.rs`) or the mesh gateway's
+/// (`adi-mesh/src/gateway.rs`): this would then refuse, on a carved host, what they are there to take.
+const MAX_HEAD: usize = 32 * 1024;
 
 /// So a silent client can't tie up a task forever.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -326,6 +329,9 @@ async fn handle_redirect_https<S: ClientStream>(
         return Ok(());
     }
     let Some(host) = extract_host(&head) else {
+        if cut_off(&head) {
+            return respond_head_too_large(&mut client).await;
+        }
         return respond_error(&mut client, 400, "Bad Request", "Missing Host header.").await;
     };
     let bare_host = host_key(&host);
@@ -412,7 +418,21 @@ async fn handle<S: ClientStream>(
     let target = extract_target(&head);
     let target_str = target.as_deref().unwrap_or("/");
 
-    let Some(host) = extract_host(&head) else {
+    let host = extract_host(&head);
+    // A host one service owns does not need the rest of such a head: all of it goes to that service
+    // whatever it says. On a carved host the rest may hold the `Connection` that has to be replaced
+    // below, or the `Upgrade` that says not to.
+    if cut_off(&head)
+        && host
+            .as_deref()
+            .is_none_or(|host| router.host_is_carved(host) && !is_upgrade_request(&head))
+    {
+        info!(host = host.as_deref(), "request head too large");
+        let host = host.as_deref();
+        record_proxy_access(host, &method, target_str, None, 431, started, None);
+        return respond_head_too_large(&mut client).await;
+    }
+    let Some(host) = host else {
         let res = respond_error(&mut client, 400, "Bad Request", "Missing Host header.").await;
         record_proxy_access(None, &method, target_str, None, 400, started, None);
         return res;
@@ -795,9 +815,9 @@ fn is_informational(head: &[u8]) -> bool {
         .is_some_and(|code| code.starts_with('1') && code.len() == 3)
 }
 
-/// Read a client's request head: until the blank line ending it, a size cap, or the end of the
-/// stream. A client that stays silent for [`READ_TIMEOUT`] is given up on. The returned buffer is
-/// forwarded verbatim (may include first body bytes).
+/// Read a client's request head: until the blank line ending it, a size cap (see [`cut_off`]), or
+/// the end of the stream. A client that stays silent for [`READ_TIMEOUT`] is given up on. The
+/// returned buffer is forwarded verbatim (may include first body bytes).
 ///
 /// Empty when the client closed without sending a byte. That is no request, so a caller neither
 /// answers nor records it. A bare connect is how `adi-mono status` checks that a hive is up, every
@@ -824,6 +844,11 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<Vec<u
 
 fn head_complete(buf: &[u8]) -> bool {
     head_end(buf).is_some()
+}
+
+/// Whether [`read_head`] stopped at [`MAX_HEAD`], with the end of this head still to come.
+fn cut_off(head: &[u8]) -> bool {
+    head.len() >= MAX_HEAD && !head_complete(head)
 }
 
 /// Index just past the `\r\n\r\n` ending the head, or `None` while the head is still incomplete.
@@ -890,9 +915,9 @@ pub fn is_upgrade_request(head: &[u8]) -> bool {
 /// Serves both directions — the first line is copied through whether it is a request line or a
 /// status line, and only the headers below it are touched. Every other header and any body bytes
 /// that arrived early are copied byte for byte: this is a rewrite of one hop-by-hop header, not a
-/// normalisation pass. A head whose end never arrived (a peer that stopped mid-headers, or one that
-/// ran past [`MAX_HEAD`]) is returned untouched — it cannot be edited safely, and forwarding it
-/// verbatim is what used to happen anyway.
+/// normalisation pass. A head whose end never arrived is returned untouched — it cannot be edited
+/// safely. That is harmless after a peer that stopped mid-headers, which can send no second request
+/// either. After one that ran past the caller's cap it is not, so a caller refuses that first.
 ///
 /// Public for the mesh gateway — see [`forward_closing_response_head`].
 #[must_use]
@@ -931,10 +956,12 @@ pub fn force_connection_close(head: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Pull the `Host` header value out of a raw request head (case-insensitive field name).
+/// Pull the `Host` header value out of a raw request head (case-insensitive field name). Only from
+/// a whole line: half a value may be the name of another host.
 fn extract_host(head: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(head);
-    for line in text.split("\r\n") {
+    for line in text.split_inclusive("\r\n") {
+        let line = line.strip_suffix("\r\n")?;
         if line.is_empty() {
             break;
         }
@@ -1061,7 +1088,7 @@ async fn respond_mesh_unavailable<S: ClientStream>(
 }
 
 /// Write a self-contained HTML error page — the shared front-door shell — and close (used for
-/// `502` upstream-down or `400` malformed).
+/// `502` upstream-down, `400` malformed or `431` too large).
 async fn respond_error<S: ClientStream>(
     stream: &mut S,
     code: u16,
@@ -1085,6 +1112,23 @@ async fn respond_error<S: ClientStream>(
     Ok(())
 }
 
+/// Refuse a request whose head was [cut off](cut_off).
+///
+/// The client is still sending it, and maybe a body after that. So the rest is read and dropped:
+/// closing a socket with bytes unread resets the connection, and the client would get that in place
+/// of the answer (RFC 9112 §9.6).
+async fn respond_head_too_large<S: ClientStream>(stream: &mut S) -> anyhow::Result<()> {
+    let message = format!(
+        "Its address and headers are longer than {} KiB. Clearing the cookies of this site usually \
+         helps.",
+        MAX_HEAD / 1024
+    );
+    respond_error(stream, 431, "Request Header Fields Too Large", &message).await?;
+    let mut sink = tokio::io::sink();
+    let _ = tokio::time::timeout(READ_TIMEOUT, tokio::io::copy(stream, &mut sink)).await;
+    Ok(())
+}
+
 fn error_page(code: u16, reason: &str, message: &str) -> String {
     let body = format!("<p>{}</p>", crate::notfound::escape(message));
     crate::notfound::shell(
@@ -1092,7 +1136,7 @@ fn error_page(code: u16, reason: &str, message: &str) -> String {
         &format!("{code} \u{b7} {}", reason.to_ascii_lowercase()),
         match code {
             502 => "The service is not answering",
-            400 => "That request could not be read",
+            400 | 431 => "That request could not be read",
             _ => "The front door could not serve this",
         },
         &body,
@@ -1728,7 +1772,8 @@ mod tests {
         );
     }
 
-    /// What a client reads back when `request` is all it sends before it closes its half.
+    /// What a client reads back when `request` is all it sends before it closes its half. It has to
+    /// get to send all of it, whatever the answer.
     async fn answer_to<F>(
         serve: impl FnOnce(tokio::io::DuplexStream) -> F,
         request: &[u8],
@@ -1736,12 +1781,17 @@ mod tests {
     where
         F: Future<Output = anyhow::Result<()>>,
     {
-        let (mut client, front) = tokio::io::duplex(16 * 1024);
-        client.write_all(request).await.unwrap();
-        client.shutdown().await.unwrap();
+        let (client, front) = tokio::io::duplex(16 * 1024);
+        let (mut reading, mut writing) = tokio::io::split(client);
+        let asking = async {
+            writing.write_all(request).await?;
+            writing.shutdown().await
+        };
         let mut answer = String::new();
-        let (served, read) = tokio::join!(serve(front), client.read_to_string(&mut answer));
+        let (served, asked, read) =
+            tokio::join!(serve(front), asking, reading.read_to_string(&mut answer));
         served.expect("handled");
+        asked.expect("hung up on while it was sending");
         read.unwrap();
         answer
     }
@@ -1775,6 +1825,183 @@ mod tests {
                     answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
                     "{:?} got: {}",
                     String::from_utf8_lossy(request),
+                    &answer[..answer.len().min(64)]
+                );
+            }
+        }
+    }
+
+    /// A service that answers a request with its own name and the head it read, and then waits for
+    /// the next one, unless that head tells it to close.
+    async fn keep_alive_service(name: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    loop {
+                        let Some(end) = head_end(&pending) else {
+                            if sock.read_buf(&mut pending).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            continue;
+                        };
+                        let head = String::from_utf8(pending.drain(..end).collect()).unwrap();
+                        let said = format!("{name} read {head}");
+                        let answer = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{said}",
+                            said.len()
+                        );
+                        sock.write_all(answer.as_bytes()).await.unwrap();
+                        if head.contains("\r\nConnection: close\r\n") {
+                            // Closed with bytes unread, the socket would be reset and could take the
+                            // answer with it.
+                            let _ = sock.shutdown().await;
+                            let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// `nosh.adi` as a dashboard has it, with both of its services up.
+    async fn dashboard() -> Router {
+        let page = keep_alive_service("page").await.to_string();
+        let api = keep_alive_service("api").await.to_string();
+        Router::new(
+            &[
+                route("nosh.adi", None, &page),
+                route("nosh.adi", Some("/api"), &api),
+            ],
+            None,
+        )
+    }
+
+    /// A request to `nosh.adi` whose head is `size` bytes long, most of them a cookie.
+    fn request_of(size: usize) -> String {
+        const START: &str = "GET / HTTP/1.1\r\nHost: nosh.adi\r\nCookie: c=";
+        const END: &str = "\r\nConnection: keep-alive\r\n\r\n";
+        let cookie = "x".repeat(size - START.len() - END.len());
+        format!("{START}{cookie}{END}")
+    }
+
+    /// A client may send its next request without waiting for the answer to this one. On a host two
+    /// services share it must not reach the service this one was for, however long the head of this
+    /// one is: the client is to find the connection closed, and ask again on another.
+    #[tokio::test]
+    async fn the_request_behind_a_long_head_is_not_answered_by_the_wrong_service() {
+        const NEXT: &str = "GET /api/things HTTP/1.1\r\nHost: nosh.adi\r\n\r\n";
+        let (router, demand) = (dashboard().await, Demand::default());
+        let ask = async |request: String| {
+            answer_to(|front| handle(front, &router, &demand), request.as_bytes()).await
+        };
+        for size in [1024, 16 * 1024 + 1, 20 * 1024, MAX_HEAD] {
+            let answer = ask(request_of(size) + NEXT).await;
+            assert!(answer.contains("page read GET / HTTP/1.1\r\n"), "{size}");
+            assert!(!answer.contains("read GET /api"), "{size}: {answer}");
+            let answer = ask(NEXT.to_string()).await;
+            assert!(answer.contains("api read GET /api/things"), "{answer}");
+        }
+    }
+
+    /// Past the cap there is no telling what else the head says, so on such a host the request goes
+    /// no further.
+    #[tokio::test]
+    async fn a_head_past_the_cap_is_refused_on_a_host_two_services_share() {
+        let (router, demand) = (dashboard().await, Demand::default());
+        let request = request_of(4 * MAX_HEAD);
+        let answer = answer_to(|front| handle(front, &router, &demand), request.as_bytes()).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "got: {}",
+            &answer[..answer.len().min(64)]
+        );
+    }
+
+    /// An upgrade belongs to one service for good, so neither rule is for it. Taken for any other
+    /// request, it would have its frames held back: after a `101`, the rewrite of the response head
+    /// waits for the head of the real answer.
+    #[tokio::test]
+    async fn an_upgrade_goes_through_behind_a_long_cookie_and_past_the_cap() {
+        const ANSWER: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\r\nthe first frame";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let router = Router::new(
+            &[
+                route("nosh.adi", None, &addr),
+                route("nosh.adi", Some("/api"), &addr),
+            ],
+            None,
+        );
+        let demand = Demand::default();
+        let long = "x".repeat(20 * 1024);
+        let request = format!(
+            "GET /api/ws HTTP/1.1\r\nHost: nosh.adi\r\nCookie: {long}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nX-After: {long}\r\n\r\n"
+        );
+        assert!(request.len() > MAX_HEAD);
+
+        let (mut page, front) = tokio::io::duplex(request.len());
+        page.write_all(request.as_bytes()).await.unwrap();
+        let talk = async {
+            let (mut service, _) = listener.accept().await.unwrap();
+            let mut asked = vec![0; request.len()];
+            service.read_exact(&mut asked).await.unwrap();
+            assert!(asked == request.as_bytes(), "the head arrives as it was");
+            service.write_all(ANSWER).await.unwrap();
+            let mut answered = vec![0; ANSWER.len()];
+            page.read_exact(&mut answered).await.unwrap();
+            assert_eq!(answered, ANSWER);
+        };
+        tokio::select! {
+            _ = handle(front, &router, &demand) => panic!("both ends are still open"),
+            talked = tokio::time::timeout(READ_TIMEOUT, talk) => talked.expect("held back"),
+        }
+    }
+
+    /// Where one service owns the host nothing hangs on the rest of the head. The service may well
+    /// take a longer one than the front door reads, so it is the one to say.
+    #[tokio::test]
+    async fn a_head_past_the_cap_is_passed_on_whole_on_a_host_one_service_owns() {
+        let page = keep_alive_service("page").await.to_string();
+        let router = Router::new(&[route("nosh.adi", None, &page)], None);
+        let demand = Demand::default();
+        let request = request_of(4 * MAX_HEAD);
+        let answer = answer_to(|front| handle(front, &router, &demand), request.as_bytes()).await;
+        assert!(
+            answer.ends_with(&format!("\r\n\r\npage read {request}")),
+            "got: {}",
+            &answer[..answer.len().min(64)]
+        );
+    }
+
+    /// A long address pushes `Host` past the cap, or half of it. Half a host is none, and may be the
+    /// name of another service.
+    #[tokio::test]
+    async fn a_head_past_the_cap_is_refused_when_its_host_is_behind_it() {
+        const HOST: &str = "Host: nosh.adi";
+        let page = keep_alive_service("page").await.to_string();
+        let router = Router::new(&[route("nosh.a", None, &page)], None);
+        let demand = Demand::default();
+        for read in 0..=HOST.len() {
+            let address = "x".repeat(MAX_HEAD - read - "GET / HTTP/1.1\r\n".len());
+            let request = format!("GET /{address} HTTP/1.1\r\n{HOST}\r\nAccept: */*\r\n\r\n");
+            assert!(request[MAX_HEAD - read..].starts_with(HOST));
+            for answer in [
+                answer_to(|front| handle(front, &router, &demand), request.as_bytes()).await,
+                answer_to(
+                    |front| handle_redirect_https(front, 443),
+                    request.as_bytes(),
+                )
+                .await,
+            ] {
+                assert!(
+                    answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+                    "with {read} bytes of {HOST:?} read, got: {}",
                     &answer[..answer.len().min(64)]
                 );
             }

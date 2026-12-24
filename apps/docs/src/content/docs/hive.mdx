@@ -314,6 +314,11 @@ container's own process, so its application output never reaches a hive log at a
   create-time flags, and the supervisor attaches to an existing container rather than recreating
   it. `docker rm -f <name>` — the container is gone, `docker wait` exits, and the normal
   relaunch (or the next visit, for an on-demand service) recreates it with the new shape.
+- **The front door answers `431`:** the request's URL and headers together are longer than 32 KiB.
+  That is nearly always cookies, so clear the ones that site has set. The front door refuses only
+  what it can't pass on without the whole head: a request to a host several services share, or one
+  whose URL alone is that long. On any other host the limit is the service's own (16 KiB for Bun
+  and Node).
 - **A `*.n.adi` host answers 502 "mesh unavailable":** not a hive misconfiguration — either this
   machine has no `mesh_gateway` set, or the node named in the host isn't paired. That's the fleet
   layer's business, not the front door's.

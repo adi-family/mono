@@ -56,6 +56,10 @@ services:
   config written before prefixes did anything behaves exactly as it did.
 - **Nothing is rewritten.** The backend sees `/api/things`, not `/things`. Both the path
   and the `Host` header reach the upstream as the client wrote them.
+- **A connection carries one request** on such a host, because the next one may be for the
+  other service. Both ends are told `Connection: close`; an upgrade (a WebSocket) is the
+  exception. That takes the whole request head, so one longer than 32 KiB, which is nearly
+  always cookies, is answered with a `431`. A host one service owns passes it on.
 
 The point is that the page never learns its own address: it uses relative URLs only, and
 therefore works unchanged under `nosh.adi`, under `nosh.laptop-b.n.adi` over the mesh,
@@ -180,7 +184,8 @@ parses just the `Host` header and the request target to pick an upstream, forwar
 original bytes unchanged (upstream sees the real `Host` and the real path), then splices
 bytes both ways for the life of the connection. A connection is pinned to one upstream
 (the first request's host and path), which matches how browsers open a separate
-connection per hostname. A host that matches no route gets the animated `404` page; a
+connection per hostname, and [ends with its first request](#one-host-several-services-proxypath)
+where services share a host. A host that matches no route gets the animated `404` page; a
 matched host whose upstream is unreachable gets a small self-contained `502`; a `*.n.adi`
 host this machine can't reach gets the mesh page — different failures, different pages.
 
