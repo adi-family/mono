@@ -168,7 +168,7 @@ pub(crate) fn agents_state(store: &Agents) -> Result<AgentsState, AgentStoreErro
         auto_title_enabled: store.auto_title_enabled(),
         spawn_policy: caps.limits.spawn_policy.to_string(),
         spawn_refusals: store
-            .spawn_refusals()?
+            .spawn_refusals_among(&all)
             .into_iter()
             .map(|r| SpawnRefusalDto {
                 caller: r.caller,

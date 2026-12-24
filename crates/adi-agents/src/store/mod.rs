@@ -438,6 +438,29 @@ impl SessionStore {
             .unwrap_or_default()
     }
 
+    /// Who launched what since `since` (a `started_at`, unix milliseconds): `(agent, launched_by,
+    /// started_at)` for every session in that window that records a launcher at all.
+    ///
+    /// Three columns rather than whole records. [`Self::list`] decodes each record's state,
+    /// outcome, chain, overrides and lease from JSON on the way out, and the one caller of this —
+    /// [`crate::Agents::spawn_refusals_among`], behind every agents listing the panel draws —
+    /// reads none of them: it used to pay for that decoding on every session of every agent.
+    #[must_use]
+    pub fn launches_since(&self, since: u64) -> Vec<(String, String, u64)> {
+        let Ok(conn) = self.conn() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT agent, launched_by, started_at FROM sessions
+             WHERE started_at >= ?1 AND launched_by <> ''",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([since], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
     /// Every agent that has a session filed here.
     ///
     /// What bounds the machine is the sessions that exist, not the manifests that explain them, so
@@ -1807,6 +1830,50 @@ mod tests {
                 rusqlite::params![agent, id, message, started],
             )
             .unwrap();
+    }
+
+    /// The window is inclusive at `since`, and a session nobody is on record as having launched
+    /// is not a launch made on anybody's behalf: only the attributed sessions inside the window
+    /// come back, whichever agent they belong to.
+    #[test]
+    fn launches_since_returns_only_attributed_sessions_inside_the_window() {
+        let store = scratch("launches-since");
+        seed(&store, "b", "0000000001000-0000", "before the window");
+        seed(&store, "b", "0000000002000-0000", "exactly at its edge");
+        seed(
+            &store,
+            "c",
+            "0000000003000-0000",
+            "inside it, launched by a person",
+        );
+        seed(
+            &store,
+            "c",
+            "0000000004000-0000",
+            "inside it, launched by nobody on record",
+        );
+        let conn = db::conn(&store.db_path()).unwrap();
+        for (id, launched_by) in [
+            ("0000000001000-0000", "agent:a"),
+            ("0000000002000-0000", "agent:a"),
+            ("0000000003000-0000", "human"),
+        ] {
+            conn.execute(
+                "UPDATE sessions SET launched_by = ?2 WHERE id = ?1",
+                rusqlite::params![id, launched_by],
+            )
+            .unwrap();
+        }
+
+        let mut launches = store.launches_since(2000);
+        launches.sort();
+        assert_eq!(
+            launches,
+            [
+                ("b".to_string(), "agent:a".to_string(), 2000),
+                ("c".to_string(), "human".to_string(), 3000),
+            ]
+        );
     }
 
     /// The ending is recorded by whoever notices it first, and by nobody after that. Several

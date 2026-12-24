@@ -656,41 +656,40 @@ impl Agents {
     /// # Errors
     /// Returns whatever [`Self::list`] does.
     pub fn spawn_refusals(&self) -> Result<Vec<spawn::Refusal>> {
-        let all = self.list()?;
+        Ok(self.spawn_refusals_among(&self.list()?))
+    }
+
+    /// [`Self::spawn_refusals`] for a caller that already holds [`Self::list`]'s result — a page
+    /// of agents does, and reading every definition a second time to answer this was most of
+    /// what the page cost.
+    #[must_use]
+    pub fn spawn_refusals_among(&self, all: &[StoredAgent]) -> Vec<spawn::Refusal> {
         let projects: BTreeMap<&str, Option<&str>> = all
             .iter()
             .map(|a| (a.name.as_str(), a.manifest.project.as_deref()))
             .collect();
-        let sessions = self.sessions();
         let since = now_ms().saturating_sub(SPAWN_REFUSAL_WINDOW_MS);
         // Collected before handing to `spawn::refusals` rather than streamed straight through it:
         // the pure grouping function borrows `caller`/`target` for the whole call, so the strings
         // it borrows from have to outlive it.
-        let mut launches: Vec<(String, String, Option<String>, u64)> = Vec::new();
-        for target in sessions.agents() {
-            // Newest first (`SessionStore::list`'s own order): once a record is older than the
-            // window, every one behind it is too.
-            for record in sessions.list(&target) {
-                if record.started_at < since {
-                    break;
-                }
-                let Some(caller) = record.launched_by.strip_prefix(launcher::AGENT_PREFIX) else {
-                    continue;
-                };
-                launches.push((
-                    caller.to_string(),
-                    target.clone(),
-                    projects
-                        .get(target.as_str())
-                        .copied()
-                        .flatten()
-                        .map(str::to_string),
-                    record.started_at,
-                ));
-            }
-        }
-        Ok(spawn::refusals(
-            &all,
+        let launches: Vec<(String, String, Option<String>, u64)> = self
+            .sessions()
+            .launches_since(since)
+            .into_iter()
+            .filter_map(|(target, launched_by, started_at)| {
+                let caller = launched_by
+                    .strip_prefix(launcher::AGENT_PREFIX)?
+                    .to_string();
+                let project = projects
+                    .get(target.as_str())
+                    .copied()
+                    .flatten()
+                    .map(str::to_string);
+                Some((caller, target, project, started_at))
+            })
+            .collect();
+        spawn::refusals(
+            all,
             launches
                 .iter()
                 .map(|(caller, target, project, at)| spawn::Launch {
@@ -699,7 +698,7 @@ impl Agents {
                     target_project: project.as_deref(),
                     at: *at,
                 }),
-        ))
+        )
     }
 
     /// Add or remove one rule in a named agent's `can_spawn`, leaving everything else on its
