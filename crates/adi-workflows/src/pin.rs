@@ -21,27 +21,36 @@ const VERSIONS_DIR: &str = "workflows-versions";
 /// The pinned copy's path for a given content hash — present or not.
 #[must_use]
 pub fn pinned_path(config: &Config, hash: &str) -> PathBuf {
-    config.root().join(VERSIONS_DIR).join(format!("{hash}.ts"))
+    config.module(VERSIONS_DIR).raw_path(&file_name(hash))
 }
 
-/// Write the pinned copy for `hash` if it doesn't already exist. Idempotent and cheap to call on
-/// every pour: once a hash's copy exists, every later run sharing that exact content (two
+fn file_name(hash: &str) -> String {
+    format!("{hash}.ts")
+}
+
+/// Have the pinned copy for `hash` hold `content`, which `hash` is the hash of. Cheap to call on
+/// every pour: once a hash's copy is whole, every later run sharing that exact content (two
 /// schedules firing the same unedited file, say) reuses it rather than rewriting the same bytes.
 ///
+/// That there is a copy does not make it whole. A full disk or a kill cuts it short when it is
+/// written in place, as an older build does, and this one on a filesystem without hard links. Every
+/// run of that version would then fail on what is left, until somebody edits the workflow.
+///
 /// # Errors
-/// [`Error::Store`] if the versions directory or the file can't be written.
+/// [`Error::Store`] if the copy can't be read or written.
 pub fn ensure_pinned(config: &Config, hash: &str, content: &[u8]) -> Result<PathBuf> {
-    let path = pinned_path(config, hash);
-    if path.is_file() {
-        return Ok(path);
-    }
-    let dir = path
-        .parent()
-        .expect("pinned path has the versions dir as parent");
-    std::fs::create_dir_all(dir)
-        .map_err(|e| Error::Store(anyhow::anyhow!("couldn't create {}: {e}", dir.display())))?;
-    std::fs::write(&path, content)
-        .map_err(|e| Error::Store(anyhow::anyhow!("couldn't write {}: {e}", path.display())))?;
+    let versions = config.module(VERSIONS_DIR);
+    let name = file_name(hash);
+    let path = versions.raw_path(&name);
+    versions
+        .read_raw(&name)
+        .and_then(|copy| match copy {
+            Some(copy) if copy == content => Ok(()),
+            Some(_) => versions.write_raw(&name, content),
+            // `false` is another pour of the same content that got there first.
+            None => versions.create_raw(&name, content).map(|_created| ()),
+        })
+        .map_err(|e| Error::Store(anyhow::anyhow!("couldn't pin {}: {e}", path.display())))?;
     Ok(path)
 }
 
@@ -64,6 +73,7 @@ pub fn require_pinned(config: &Config, hash: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime};
 
     fn scratch(tag: &str) -> Config {
         let root = std::env::temp_dir().join(format!(
@@ -92,16 +102,44 @@ mod tests {
         assert!(require_pinned(&config, "nope").is_err());
     }
 
-    /// Pinning is a no-op once the copy exists — proven the cheap, decisive way: writing
-    /// different bytes under an already-pinned hash never overwrites it.
     #[test]
-    fn pinning_the_same_hash_twice_never_rewrites_it() {
+    fn a_version_that_is_pinned_already_is_not_written_again() {
         let config = scratch("idempotent");
-        ensure_pinned(&config, "h", b"first").expect("first pin");
-        ensure_pinned(&config, "h", b"second").expect("second pin");
-        assert_eq!(
-            std::fs::read(pinned_path(&config, "h")).expect("read"),
-            b"first"
-        );
+        let path = ensure_pinned(&config, "h", b"same").expect("first pin");
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|copy| copy.set_modified(long_ago))
+            .expect("date it back");
+
+        ensure_pinned(&config, "h", b"same").expect("second pin");
+        let modified = std::fs::metadata(&path).and_then(|copy| copy.modified());
+        assert_eq!(modified.expect("its date"), long_ago);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// What a full disk or a kill has left of a copy that was written under its own name.
+    #[test]
+    fn a_copy_that_was_cut_short_is_replaced_at_the_next_pour() {
+        let config = scratch("cut-short");
+        let path = pinned_path(&config, "h");
+        let versions = path.parent().expect("the versions dir");
+        std::fs::create_dir_all(versions).expect("mkdir");
+        for left in ["", "export const"] {
+            std::fs::write(&path, left).expect("a copy cut short");
+            ensure_pinned(&config, "h", b"export const on = [];").expect("pin");
+            assert_eq!(
+                std::fs::read(&path).expect("read"),
+                b"export const on = [];",
+                "{left:?} was kept"
+            );
+        }
+        let names: Vec<_> = std::fs::read_dir(versions)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["h.ts"], "a temp file was left behind");
+        std::fs::remove_dir_all(config.root()).ok();
     }
 }

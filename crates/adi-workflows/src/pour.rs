@@ -82,20 +82,16 @@ impl WorkflowRunPourer {
         cause: &serde_json::Value,
         caused_by_run: Option<&str>,
     ) {
-        let hash = match hash_file(&file.path) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!(%run_key, path = %file.path.display(), error = %e, "couldn't hash a workflow file to pour its run");
-                return;
-            }
-        };
+        // Read once: with an edit between two reads, one version would be pinned under the hash of
+        // the other.
         let content = match std::fs::read(&file.path) {
-            Ok(bytes) => bytes,
+            Ok(content) => content,
             Err(e) => {
-                tracing::warn!(%run_key, path = %file.path.display(), error = %e, "couldn't read a workflow file to pin its version");
+                tracing::warn!(%run_key, path = %file.path.display(), error = %e, "couldn't read a workflow file to pour its run");
                 return;
             }
         };
+        let hash = hex::encode(Sha256::digest(&content));
         if let Err(e) = crate::pin::ensure_pinned(&self.config, &hash, &content) {
             tracing::warn!(%run_key, error = %e, "couldn't pin a workflow file's version");
             return;
@@ -217,12 +213,6 @@ impl adi_schedules::RunPourer for WorkflowRunPourer {
             None,
         );
     }
-}
-
-/// Hex SHA-256 of a workflow file's current bytes — the "version" half of version pinning.
-fn hash_file(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
 #[cfg(test)]
