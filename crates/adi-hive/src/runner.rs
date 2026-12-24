@@ -371,10 +371,12 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
                     // Read before the leftovers are stopped, which can take as long as a stable run.
                     let ran_for = started.elapsed();
                     let up_for = up_since.map_or(Duration::ZERO, |since| since.elapsed());
-                    // What is left of a crash has to be out of the way before the next request
-                    // starts another instance. What a command that ended well left running may be
-                    // all it was for, so that stays.
-                    if !cleanly {
+                    // What is left has to be out of the way before the next request starts another
+                    // instance, unless it may be the service. A command can end well because all it
+                    // had to do was to put its server in the background, and that one answers, or
+                    // is still coming up. Where the port did answer and has fallen silent, it is
+                    // the server that ended, and what is left are its helpers.
+                    if !cleanly || (up_since.is_some() && !listening(spec.http_port).await) {
                         stop_leftovers(&spec, &mut child, pid).await;
                     }
                     break Ended::Died {
@@ -525,6 +527,9 @@ async fn run_until_idle(
 /// between the two questions — and it resolves the safe way: a service that stops answering between
 /// them is treated as gone and restarted, which costs a cold start and never a wrong answer.
 ///
+/// Letting go means that the stop runs its course. The visitor waits for as long as the process
+/// takes, up to the end of the same window: whatever it is saving is worth more than a quick start.
+///
 /// The leader exiting does not end the window: it stays open, and interruptible, for as long as
 /// anything else in the group is still finishing.
 async fn drain(
@@ -538,41 +543,52 @@ async fn drain(
           "no request for the idle window; stopping the on-demand runner");
     handle.set_phase(Phase::Draining);
     request_stop(child, pid);
+    let grace = tokio::time::sleep(spec.stop_grace);
+    tokio::pin!(grace);
 
-    // The select yields *which* of the four happened and nothing else, so the work each calls for
-    // happens below with the child and the handle free again — the futures above hold them for as
-    // long as the select expression itself lasts.
-    let woke = tokio::select! {
-        () = wait_until_gone(child, pid) => Woke::Gone,
-        _ = rx.changed() => Woke::Shutdown,
-        () = handle.wait_for_activity() => Woke::Request,
-        () = tokio::time::sleep(spec.stop_grace) => Woke::GraceOver,
-    };
-    match woke {
-        Woke::Gone => {
-            info!(service = %spec.name, "on-demand runner stopped");
-            Drained::Stopped
-        }
-        Woke::Shutdown => Drained::Shutdown,
-        Woke::Request => {
-            if still_serving(child, spec.http_port).await {
-                info!(service = %spec.name,
-                      "a request arrived while stopping; keeping the service running");
-                handle.set_phase(Phase::Running);
-                return Drained::Kept;
+    // Set by a request that came too late to keep the process.
+    let mut wanted = false;
+    loop {
+        // The select yields *which* of the four happened and nothing else, so the work each calls
+        // for happens below with the child and the handle free again — the futures above hold them
+        // for as long as the select expression itself lasts.
+        let woke = tokio::select! {
+            () = wait_until_gone(child, pid) => Woke::Gone,
+            _ = rx.changed() => Woke::Shutdown,
+            () = handle.wait_for_activity(), if !wanted => Woke::Request,
+            () = &mut grace => Woke::GraceOver,
+        };
+        match woke {
+            Woke::Gone => {
+                info!(service = %spec.name, "on-demand runner stopped");
+                break;
             }
-            info!(service = %spec.name,
-                  "a request arrived after the process began exiting; starting it again");
-            stop_child(child, pid).await;
-            Drained::Restart
+            Woke::Shutdown => return Drained::Shutdown,
+            Woke::Request => {
+                if still_serving(child, spec.http_port).await {
+                    info!(service = %spec.name,
+                          "a request arrived while stopping; keeping the service running");
+                    handle.set_phase(Phase::Running);
+                    return Drained::Kept;
+                }
+                info!(service = %spec.name,
+                      "a request arrived after the process began exiting; starting it again \
+                       once it is gone");
+                wanted = true;
+            }
+            Woke::GraceOver => {
+                warn!(service = %spec.name, pid = ?pid, grace = ?spec.stop_grace,
+                      "on-demand runner did not exit on SIGTERM; sending SIGKILL");
+                force_stop(child, pid);
+                wait_until_killed(child, pid).await;
+                break;
+            }
         }
-        Woke::GraceOver => {
-            warn!(service = %spec.name, pid = ?pid, grace = ?spec.stop_grace,
-                  "on-demand runner did not exit on SIGTERM; sending SIGKILL");
-            force_stop(child, pid);
-            wait_until_killed(child, pid).await;
-            Drained::Stopped
-        }
+    }
+    if wanted {
+        Drained::Restart
+    } else {
+        Drained::Stopped
     }
 }
 
@@ -1137,23 +1153,27 @@ mod tests {
 
         use super::*;
 
-        /// A service that takes a moment to close. An instance started inside that moment shows up
-        /// in the log between its `stopping` and its `stopped`.
+        /// A service that takes a moment to close, and longer while there is a file named `busy`. An
+        /// instance started inside that time shows up in the log between its `stopping` and its
+        /// `stopped`, and so does a second signal, which would tell a real one to hurry.
         ///
-        /// It ends by itself after twenty seconds, and holds none of the test's own output open: a
-        /// run that fails must not leave it behind for good.
+        /// It waits some twenty seconds at most for either, and holds none of the test's own output
+        /// open: a run that fails must not leave it behind for good.
         const SERVER: &str = r#"
 exec >/dev/null 2>&1
-close() {
-    trap '' TERM
-    echo "stopping $VERSION" >> log
-    sleep 0.3
-    echo "stopped $VERSION" >> log
-    exit
+wait_while() {
+    i=0
+    while "$@"; do [ $((i += 1)) -le 400 ] || exit; sleep 0.05; done
 }
-trap close TERM
+serving() { [ -z "$asked" ]; }
+trap 'asked=1' TERM
 echo "started $VERSION" >> log
-sleep 20 & wait
+wait_while serving
+trap 'echo "hurried $VERSION" >> log' TERM
+echo "stopping $VERSION" >> log
+sleep 0.3
+wait_while [ -e busy ]
+echo "stopped $VERSION" >> log
 "#;
 
         /// The two places a service can have in its group: leading it, and behind a shell that dies
@@ -1205,6 +1225,12 @@ sleep 20 & wait
         fn survivor(dir: &Path) -> Option<u32> {
             let written = std::fs::read_to_string(dir.join("survivor")).ok()?;
             written.strip_suffix('\n')?.parse().ok()
+        }
+
+        fn kill(pid: u32) {
+            let _ = std::process::Command::new("/bin/kill")
+                .arg(pid.to_string())
+                .status();
         }
 
         /// Poll for something a real process has to do first. The budget only decides how long a
@@ -1342,38 +1368,95 @@ sleep 20 & wait
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// A visitor who arrives when the leader is gone and the server behind it is still closing
-        /// gets a new instance, but only after that server.
-        #[tokio::test]
-        async fn a_request_behind_a_dead_leader_waits_for_the_rest_of_the_group() {
-            let (dir, log) = server("behind");
-            let web = on_demand(
-                "web",
-                LAYOUTS[1],
-                Duration::from_millis(150),
-                Duration::from_secs(60),
-            );
-            let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
-            let logged = || std::fs::read_to_string(&log).unwrap_or_default();
-            wait_for("the first start", || {
-                demand.touch("web");
-                logged().starts_with("started 1\n").then_some(())
-            })
-            .await;
-            wait_for("the idle stop", || {
-                logged().contains("stopping 1\n").then_some(())
-            })
-            .await;
+        /// A visitor who arrives when the service is already closing gets a new instance without
+        /// asking twice, but only after the old one. That one has its own grace window to finish
+        /// in, visitor or not, and not the shorter one of a shutdown.
+        #[tokio::test(start_paused = true)]
+        async fn a_visitor_neither_meets_nor_hurries_a_service_that_is_closing() {
+            for run in LAYOUTS {
+                let (dir, log) = server("closing");
+                let (_silent, port) = closed_port();
+                let (idle, minute) = (Duration::from_millis(150), Duration::from_secs(60));
+                let web = RunnerSpec {
+                    http_port: Some(port),
+                    ..on_demand("web", run, idle, minute)
+                };
+                let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
+                let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+                wait_for("the first start", || {
+                    demand.touch("web");
+                    logged().starts_with("started 1\n").then_some(())
+                })
+                .await;
+                std::fs::write(dir.join("busy"), "").expect("something to finish");
+                wait_for("the idle stop", || {
+                    logged().contains("stopping 1\n").then_some(())
+                })
+                .await;
 
-            // Kept up from here on, so the next instance is not idle-stopped as well.
-            let log = wait_for("the next start", || {
                 demand.touch("web");
-                let log = logged();
-                (log.matches("started 1\n").count() == 2).then_some(log)
+                tokio::time::sleep(TERM_GRACE * 2).await;
+                std::fs::remove_file(dir.join("busy")).expect("something to finish");
+                wait_for("the next start", || {
+                    (demand.phase("web") == Some(Phase::Starting)).then_some(())
+                })
+                .await;
+                // Kept up from here on, so the next instance is not idle-stopped as well.
+                let log = wait_for("its first word", || {
+                    demand.touch("web");
+                    let log = logged();
+                    (log.matches("started 1\n").count() == 2).then_some(log)
+                })
+                .await;
+                assert_eq!(log, "started 1\nstopping 1\nstopped 1\nstarted 1\n");
+                tokio::time::resume();
+                sup.shutdown().await;
+                tokio::time::pause();
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// A visitor who comes too late waits for what is left of the grace window, and then the
+        /// service starts without being asked for again. A hive that exits does not sit it out.
+        #[tokio::test(start_paused = true)]
+        async fn a_visitor_waits_for_the_grace_window_and_a_shutdown_does_not() {
+            let dir = scratch("window");
+            let (_silent, port) = closed_port();
+            let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+            let web = RunnerSpec {
+                http_port: Some(port),
+                ..on_demand("web", STUBBORN, Duration::from_millis(150), minute)
+            };
+            let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
+            let is = |phase| (demand.phase("web") == Some(phase)).then_some(());
+            let visited_too_late = async |before: Option<u32>| {
+                let survivor = wait_for("the survivor", || {
+                    demand.touch("web");
+                    survivor(&dir).filter(|pid| Some(*pid) != before)
+                })
+                .await;
+                wait_for("the idle stop", || is(Phase::Draining)).await;
+                tokio::time::sleep(minute / 2).await;
+                demand.touch("web");
+                survivor
+            };
+
+            let first = visited_too_late(None).await;
+            tokio::time::sleep(second * 29).await;
+            assert!(adi_osext::pid_alive(first), "it had a second left");
+            wait_for("the next start", || is(Phase::Starting)).await;
+            assert!(!adi_osext::pid_alive(first), "its window was over");
+
+            let next = visited_too_late(Some(first)).await;
+            tokio::time::sleep(second).await;
+            let asked = tokio::time::Instant::now();
+            sup.shutdown().await;
+            let took = asked.elapsed();
+            assert!(took < minute / 3, "the shutdown took {took:?}");
+            wait_for("the last kill", || {
+                (!adi_osext::pid_alive(next)).then_some(())
             })
             .await;
-            assert_eq!(log, "started 1\nstopping 1\nstopped 1\nstarted 1\n");
-            sup.shutdown().await;
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -1412,45 +1495,81 @@ sleep 20 & wait
         }
 
         /// A command that is finished with is another matter: nothing takes its place, so what it
-        /// left running may be the whole point of it. On demand, that is one that ended well.
+        /// left running may be the whole point of it.
         #[tokio::test]
         async fn what_a_finished_command_left_running_is_left_alone() {
-            let minute = Duration::from_secs(60);
-            for (what, service) in [
+            for (what, restart, run) in [
                 (
                     "restart: no",
-                    RunnerSpec {
-                        restart: RestartPolicy::Never,
-                        ..spec("once", "sleep 30 & echo $! > survivor; exit 1")
-                    },
+                    RestartPolicy::Never,
+                    "sleep 30 & echo $! > survivor; exit 1",
                 ),
                 (
                     "restart: on-failure, after a success",
-                    RunnerSpec {
-                        restart: RestartPolicy::OnFailure,
-                        ..spec("once", "sleep 30 & echo $! > survivor")
-                    },
-                ),
-                (
-                    "on demand, after a success",
-                    on_demand("once", "sleep 30 & echo $! > survivor", minute, minute),
+                    RestartPolicy::OnFailure,
+                    "sleep 30 & echo $! > survivor",
                 ),
             ] {
                 let dir = scratch("finished");
-                let (sup, demand) = supervisor(vec![version(&dir, "1", service)]);
-                demand.touch("once");
+                let once = RunnerSpec {
+                    restart,
+                    ..spec("once", run)
+                };
+                let (sup, _) = supervisor(vec![version(&dir, "1", once)]);
                 let survivor = wait_for("the command", || survivor(&dir)).await;
                 wait_for("its end", || {
-                    let over = sup.running["once"].task.is_finished()
-                        || demand.phase("once") == Some(Phase::IdleStopped);
-                    over.then_some(())
+                    sup.running["once"].task.is_finished().then_some(())
                 })
                 .await;
 
                 assert!(adi_osext::pid_alive(survivor), "{what}: left alone");
-                let _ = std::process::Command::new("/bin/kill")
-                    .arg(survivor.to_string())
-                    .status();
+                kill(survivor);
+                sup.shutdown().await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// On demand the next request does take the command's place. So what one that ended well
+        /// left running has to go, unless it can be the service itself, put in the background: that
+        /// one answers, or is still coming up.
+        #[tokio::test]
+        async fn what_an_on_demand_command_left_running_goes_once_its_server_has_ended() {
+            let minute = Duration::from_secs(60);
+            for (what, answered, answers) in [
+                ("nothing has answered yet", false, false),
+                ("it answers", true, true),
+                ("it no longer answers", true, false),
+            ] {
+                let dir = scratch("helpers");
+                let (socket, port) = closed_port();
+                let run = format!("sleep 30 & echo $! > survivor; {UNTIL_TOLD}");
+                let web = RunnerSpec {
+                    http_port: Some(port),
+                    ..on_demand("web", &run, minute, minute)
+                };
+                let mut listener = if answered {
+                    Some(answer_on(socket))
+                } else {
+                    None
+                };
+                let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
+                let is = |phase| (demand.phase("web") == Some(phase)).then_some(());
+                demand.touch("web");
+                let survivor = wait_for("the command", || survivor(&dir)).await;
+                if answered {
+                    wait_for("an answer", || is(Phase::Running)).await;
+                }
+
+                if !answers {
+                    drop(listener.take());
+                }
+                std::fs::write(dir.join("code"), "0").expect("the exit code");
+                wait_for("its end", || is(Phase::IdleStopped)).await;
+                let left_alone = answers || !answered;
+                assert_eq!(adi_osext::pid_alive(survivor), left_alone, "{what}");
+                if left_alone {
+                    kill(survivor);
+                }
                 sup.shutdown().await;
                 let _ = std::fs::remove_dir_all(&dir);
             }
