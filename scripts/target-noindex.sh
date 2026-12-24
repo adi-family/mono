@@ -28,8 +28,10 @@ set -euo pipefail
 
 # The checkout this script belongs to — a worktree carries its own copy, and its own `target/` —
 # whatever directory it was called from.
+# Not `git rev-parse --show-toplevel`: in a linked worktree git runs the post-checkout hook with
+# GIT_DIR set, and that makes git answer with the current directory, which is scripts/.
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$(git -C "$here" rev-parse --show-toplevel 2>/dev/null || dirname "$here")"
+cd "$(dirname "$here")"
 
 real="target.noindex"
 
