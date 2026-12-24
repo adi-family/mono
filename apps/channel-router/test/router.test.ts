@@ -644,9 +644,14 @@ describe("Slack install + OAuth link", () => {
     return ((await res.json()) as { link_code: string }).link_code;
   }
 
-  function callback(params: Record<string, string>, now = NOW): Promise<Response> {
-    const query = new URLSearchParams(params);
-    return handle(new Request(`https://router.example/link/slack?${query}`), env, now);
+  /** Each from an address of its own, unless a test names one. */
+  function callback(
+    params: Record<string, string>,
+    now = NOW,
+    ip = `ip-${Math.random()}`,
+  ): Promise<Response> {
+    const url = `https://router.example/link/slack?${new URLSearchParams(params)}`;
+    return handle(new Request(url, { headers: { "cf-connecting-ip": ip } }), env, now);
   }
 
   /** Slack grants every code, for a workspace of the same name. */
@@ -697,6 +702,32 @@ describe("Slack install + OAuth link", () => {
     const res = await callback({ code: "T-EXPIRED", state }, NOW + 61 * 60 * 1000);
     expect(res.status).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("asks slack ten times a minute for one address, however often it opens a link", async () => {
+    const state = await slackLinkCode(`node-slack-limit-${Math.random()}`);
+    const ip = `ip-${Math.random()}`;
+    const refuses = vi.fn(async () => Response.json({ ok: false, error: "invalid_code" }));
+    vi.stubGlobal("fetch", refuses);
+    for (let i = 0; i < 10; i++) {
+      expect((await callback({ code: "guess", state }, NOW, ip)).status).toBe(502);
+    }
+    expect((await callback({ code: "guess", state }, NOW + 59_000, ip)).status).toBe(429);
+    expect(refuses).toHaveBeenCalledTimes(10);
+
+    // It holds up nobody else, and not that address when it registers.
+    expect((await callback({ code: "guess", state })).status).toBe(502);
+    const target = { kind: "agent", agent: "a" };
+    const register = new Request("https://router.example/register", {
+      method: "POST",
+      headers: { "cf-connecting-ip": ip },
+      body: JSON.stringify({ node: `node-${ip}`, provider: "slack", target }),
+    });
+    expect((await handle(register, env, NOW)).status).toBe(200);
+
+    vi.stubGlobal("fetch", vi.fn(grants));
+    const linked = await callback({ code: `T-LIMIT-${ip}`, state }, NOW + 60_000, ip);
+    expect(await linked.text()).toContain("Linked");
   });
 
   it("links one workspace when two callbacks bring the same link code at once", async () => {

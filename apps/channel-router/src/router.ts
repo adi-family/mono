@@ -32,7 +32,7 @@ import {
   SLACK_INSTALL_SUCCESS_HTML,
 } from "./adapters/slack";
 import { telegramGroupInstallUrl, telegramInstallUrl } from "./adapters/telegram";
-import { bearerToken, html, json, problem, timingSafeEqual } from "./http";
+import { bearerToken, clientIp, html, json, problem, timingSafeEqual } from "./http";
 import { enabledProviders } from "./providers";
 import {
   encryptCredential,
@@ -74,7 +74,7 @@ export async function handle(
   }
 
   if (request.method === "GET" && segments.length === 2 && segments[0] === "link") {
-    return handleLink(segments[1], url, env, now);
+    return handleLink(segments[1], request, env, now);
   }
 
   if (request.method === "POST" && segments.length === 1 && segments[0] === "register") {
@@ -146,8 +146,7 @@ async function handleRegister(request: Request, env: Env, now: number): Promise<
   if (!body.target) return problem(400, "missing target");
 
   if (!isAdmin) {
-    const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
-    const allowed = await checkRegisterRateLimit(env, ip, Math.floor(now / 1000));
+    const allowed = await checkRateLimit(env, clientIp(request), Math.floor(now / 1000));
     if (!allowed) return problem(429, "too many registration attempts -- try again shortly");
   }
 
@@ -193,12 +192,12 @@ async function handleRegister(request: Request, env: Env, now: number): Promise<
   });
 }
 
-/** A per-IP sliding-window throttle on open (non-admin) registrations -- a Durable Object
- * counter, not Workers' native Rate Limiting binding, because the binding can't be given the
- * test-pinned clock every other time-sensitive check in this router already takes (see
+/** Counts a request under `name`, and says whether that name is still within the limit -- a
+ * Durable Object counter, not Workers' native Rate Limiting binding, because the binding can't be
+ * given the test-pinned clock every other time-sensitive check in this router already takes (see
  * `rate_limiter.ts`). */
-async function checkRegisterRateLimit(env: Env, ip: string, nowSeconds: number): Promise<boolean> {
-  const stub = env.REGISTER_LIMITER.get(env.REGISTER_LIMITER.idFromName(ip));
+async function checkRateLimit(env: Env, name: string, nowSeconds: number): Promise<boolean> {
+  const stub = env.REGISTER_LIMITER.get(env.REGISTER_LIMITER.idFromName(name));
   const res = await stub.fetch("https://do/check", {
     method: "POST",
     body: JSON.stringify({ now: nowSeconds }),
@@ -484,11 +483,16 @@ async function sendBestEffort(
 /** `GET /link/<provider>` -- a real redirect-based install hop. Telegram links through its
  * webhook instead (`extractLinkCode`), so this 404s for it; Slack's "Add to Slack" OAuth
  * callback (§4) is the one real user of this route. */
-async function handleLink(providerId: string, url: URL, env: Env, now: number): Promise<Response> {
+async function handleLink(
+  providerId: string,
+  request: Request,
+  env: Env,
+  now: number,
+): Promise<Response> {
   const adapter = getAdapter(providerId);
   if (!adapter) return problem(404, `unknown or unsupported provider: ${providerId}`);
   if (providerId !== "slack") return problem(404, `${providerId} has no redirect-based link flow`);
-  return handleSlackOAuthCallback(url, env, now);
+  return handleSlackOAuthCallback(request, env, now);
 }
 
 /** The callback leg of "Add to Slack": verify the signed link code riding in OAuth's own
@@ -497,7 +501,12 @@ async function handleLink(providerId: string, url: URL, env: Env, now: number): 
  * encrypted in the connection's own Durable Object. There is no chat yet to send a welcome
  * message into (Slack's routing key is a workspace, not a channel), so the browser tab itself
  * carries the confirmation instead of a `send` call the way Telegram's webhook-driven link does. */
-async function handleSlackOAuthCallback(url: URL, env: Env, now: number): Promise<Response> {
+async function handleSlackOAuthCallback(
+  request: Request,
+  env: Env,
+  now: number,
+): Promise<Response> {
+  const url = new URL(request.url);
   const providerError = url.searchParams.get("error");
   if (providerError) return problem(400, `slack authorization was not granted: ${providerError}`);
 
@@ -509,6 +518,12 @@ async function handleSlackOAuthCallback(url: URL, env: Env, now: number): Promis
 
   const code = url.searchParams.get("code");
   if (!code) return problem(400, "missing code");
+
+  // An exchange that fails leaves the link good, so a link code alone would pay for any number of
+  // calls to Slack.
+  if (!(await checkRateLimit(env, `link:${clientIp(request)}`, nowSeconds))) {
+    return problem(429, "too many attempts to link -- open the same link again in a minute");
+  }
 
   const exchanged = await slackExchangeCode(env, code, slackRedirectUri(url.toString()));
   if (!exchanged.ok) {

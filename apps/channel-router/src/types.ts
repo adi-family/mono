@@ -28,8 +28,8 @@ export interface Env {
 
   /** One Durable Object per `(node id, provider)` -- see {@link doId}. */
   NODE_CONNECTION: DurableObjectNamespace;
-  /** One Durable Object per client IP -- `POST /register`'s open-registration rate limit
-   * (ADI-MONO-125, `rate_limiter.ts`). */
+  /** One Durable Object per client IP and use -- the rate limits of open registration
+   * (ADI-MONO-125) and of Slack's install callback (`rate_limiter.ts`). */
   REGISTER_LIMITER: DurableObjectNamespace;
   /** `provider, routing_key -> node_id`. The only thing queried before a node is known (§1). */
   ROUTING_KEYS: D1Database;

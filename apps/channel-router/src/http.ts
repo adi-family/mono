@@ -47,6 +47,11 @@ export function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/** The address a request came from, which Cloudflare puts in a header of its own. */
+export function clientIp(request: Request): string {
+  return request.headers.get("cf-connecting-ip") ?? "unknown";
+}
+
 /** Read a bearer token from `Authorization: Bearer <token>`, or `null`. */
 export function bearerToken(request: Request): string | null {
   const header = request.headers.get("authorization");

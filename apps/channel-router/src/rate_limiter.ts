@@ -1,7 +1,8 @@
 /**
- * `RegisterLimiter` -- a per-IP sliding-window counter for open (non-admin) `POST /register`
- * calls (ADI-MONO-125, `router.ts`'s `checkRegisterRateLimit`). One Durable Object per client
- * IP (`idFromName(ip)`), so two IPs never contend and nothing is shared across them.
+ * `RegisterLimiter` -- a per-IP counter for what anybody can make the router do (`router.ts`'s
+ * `checkRateLimit`): open (non-admin) `POST /register` calls (ADI-MONO-125), one Durable Object per
+ * client IP (`idFromName(ip)`), and Slack install callbacks, each a call to Slack, one per client
+ * IP as well (`idFromName("link:" + ip)`). Two IPs never contend, and neither do the two uses.
  *
  * A Durable Object, not Workers' native Rate Limiting binding, for the same reason every other
  * time-sensitive check in this router takes an injected clock instead of `Date.now()`: the
@@ -11,9 +12,10 @@
  * level further in.
  */
 
-/** How many open registrations one IP may make inside {@link WINDOW_SECONDS} -- generous enough
- * that a human retrying a flaky connect attempt (or a CLI script in a test loop) never notices,
- * tight enough that a flood of registrations from one address still gets throttled. */
+/** How many open registrations one IP may make inside {@link WINDOW_SECONDS}, and how many Slack
+ * links it may try -- generous enough that a human retrying a flaky connect attempt (or a CLI
+ * script in a test loop) never notices, tight enough that a flood from one address still gets
+ * throttled. */
 const MAX_ATTEMPTS = 10;
 
 /** The window {@link MAX_ATTEMPTS} is counted over, in seconds. A fixed window (reset on expiry,
