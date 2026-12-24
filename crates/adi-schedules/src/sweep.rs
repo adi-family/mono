@@ -11,6 +11,9 @@ use crate::store::{Due, ScheduleStore};
 /// Every workflow with at least one schedule trigger, as of this tick. Supplied by whatever reads
 /// the workflow files (`on: schedule(cron, tz)`, spec section E) — this crate never parses one
 /// itself.
+///
+/// A workflow is listed with all of its rules or not at all: the sweep takes one that is missing
+/// for removed, and forgets how far it had come ([`ScheduleStore::reconcile`]).
 pub trait ScheduleSource {
     fn schedules(&self) -> Vec<ScheduleRule>;
 }
@@ -30,7 +33,9 @@ pub trait RunPourer {
 ///
 /// A rule that fails to resolve (a cron expression or timezone that doesn't parse) is logged and
 /// skipped, not propagated — one bad workflow file must never stop every other schedule in the
-/// same tick.
+/// same tick. Only a store that cannot be [reconciled](ScheduleStore::reconcile) ends the tick:
+/// resolving a rule whose cursor is still an older build's would take it for a new one, and lose
+/// the slot it is owed. The next tick tries again.
 pub fn tick(
     store: &ScheduleStore,
     source: &dyn ScheduleSource,
@@ -38,7 +43,12 @@ pub fn tick(
     now: Timestamp,
 ) -> Vec<Due> {
     let mut fired = Vec::new();
-    for rule in source.schedules() {
+    let rules = source.schedules();
+    if let Err(e) = store.reconcile(&rules) {
+        tracing::warn!(error = %e, "schedule sweep skipped");
+        return fired;
+    }
+    for rule in rules {
         match store.resolve(&rule, now) {
             Ok(Some(due)) => {
                 pourer.pour(&due);
@@ -156,5 +166,153 @@ mod tests {
             "the broken rule never fires, but the working one still does"
         );
         assert_eq!(fired[0].workflow, "fine");
+    }
+
+    /// Due every day at `hour`.
+    fn daily(workflow: &str, hour: u32) -> ScheduleRule {
+        ScheduleRule::new(workflow, format!("0 0 {hour} * * *"), "UTC")
+    }
+
+    /// The run keys that one sweep of `rules` pours.
+    fn sweep(store: &ScheduleStore, rules: &[ScheduleRule], now: Timestamp) -> Vec<String> {
+        let source = FixedSchedules(rules.to_vec());
+        tick(store, &source, &RecordingPourer::default(), now)
+            .into_iter()
+            .map(|due| due.run_key)
+            .collect()
+    }
+
+    fn discard(store: &ScheduleStore) {
+        let _ = std::fs::remove_dir_all(store.dir().parent().expect("the scratch root"));
+    }
+
+    const NOTHING: [&str; 0] = [];
+
+    #[test]
+    fn an_edited_schedule_starts_from_now_and_so_does_one_that_is_put_back() {
+        let nine = daily("wf", 9);
+        for (tag, edited) in [
+            ("edited-cron", daily("wf", 11)),
+            // 10:00 UTC.
+            (
+                "edited-zone",
+                ScheduleRule::new("wf", "0 0 11 * * *", "Europe/Berlin"),
+            ),
+        ] {
+            let store = scratch(tag);
+            let nine = std::slice::from_ref(&nine);
+            sweep(&store, nine, utc(2026, 1, 1, 8, 0, 0));
+            assert_eq!(
+                sweep(&store, nine, utc(2026, 1, 1, 9, 0, 0)),
+                ["wf@2026-01-01T09:00:00Z"]
+            );
+
+            assert_eq!(
+                sweep(&store, &[edited], utc(2026, 1, 1, 12, 0, 0)),
+                NOTHING,
+                "{tag}: its slot had passed before the schedule was written"
+            );
+            assert_eq!(
+                sweep(&store, nine, utc(2026, 1, 4, 12, 0, 0)),
+                NOTHING,
+                "{tag}: these slots passed while the schedule was not there"
+            );
+            assert_eq!(
+                sweep(&store, nine, utc(2026, 1, 5, 9, 0, 0)),
+                ["wf@2026-01-05T09:00:00Z"]
+            );
+            discard(&store);
+        }
+    }
+
+    /// The later slot comes first, so that a cursor the two shared would pass the other one by.
+    #[test]
+    fn each_schedule_of_a_workflow_is_owed_its_own_missed_slot() {
+        let store = scratch("own-cursors");
+        let rules = [daily("wf", 11), daily("wf", 9)];
+        sweep(&store, &rules, utc(2026, 1, 1, 12, 0, 0));
+        assert_eq!(
+            sweep(&store, &rules, utc(2026, 1, 2, 12, 0, 0)),
+            ["wf@2026-01-02T11:00:00Z", "wf@2026-01-02T09:00:00Z"]
+        );
+        discard(&store);
+    }
+
+    /// What an older build leaves behind for `wf`: one cursor per workflow, in its own table.
+    fn older_build_stopped_at(store: &ScheduleStore, slot: &str) -> rusqlite::Connection {
+        store.poured("wf").expect("create the database");
+        let db = rusqlite::Connection::open(store.dir().join("schedules.db")).expect("open");
+        db.execute("INSERT INTO schedule_cursor VALUES ('wf', ?1, 0)", [slot])
+            .expect("a cursor of an older build");
+        db
+    }
+
+    #[test]
+    fn a_cursor_left_by_an_older_build_becomes_that_of_every_schedule_of_its_workflow() {
+        let store = scratch("older-build");
+        older_build_stopped_at(&store, "2026-01-01T17:00:00Z");
+
+        let (nine, eleven) = (daily("wf", 9), daily("wf", 11));
+        let noon = utc(2026, 1, 2, 12, 0, 0);
+        assert_eq!(
+            sweep(&store, &[eleven.clone(), nine.clone()], noon),
+            ["wf@2026-01-02T11:00:00Z", "wf@2026-01-02T09:00:00Z"]
+        );
+        assert_eq!(
+            sweep(&store, &[eleven, nine, daily("wf", 10)], noon),
+            NOTHING,
+            "a schedule added later has nothing to do with that cursor"
+        );
+        discard(&store);
+    }
+
+    /// It finds no cursor either, once this build has moved it, and starts from now every time.
+    #[test]
+    fn an_older_build_sweeping_the_same_store_does_not_carry_a_schedule_past_its_slot() {
+        let store = scratch("both-builds");
+        let nine = [daily("wf", 9)];
+        sweep(&store, &nine, utc(2026, 1, 1, 12, 0, 0));
+        older_build_stopped_at(&store, "2026-01-02T09:00:01Z");
+        assert_eq!(
+            sweep(&store, &nine, utc(2026, 1, 2, 9, 0, 2)),
+            ["wf@2026-01-02T09:00:00Z"]
+        );
+        discard(&store);
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_move_an_older_cursor_leaves_its_slot_to_the_next_one() {
+        let store = scratch("cannot-move");
+        let db = older_build_stopped_at(&store, "2026-01-01T17:00:00Z");
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON schedule_cursor
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .expect("refuse");
+        let nine = [daily("wf", 9)];
+        let noon = utc(2026, 1, 2, 12, 0, 0);
+        assert_eq!(sweep(&store, &nine, noon), NOTHING);
+
+        db.execute_batch("DROP TRIGGER refuse").expect("allow");
+        drop(db);
+        assert_eq!(sweep(&store, &nine, noon), ["wf@2026-01-02T09:00:00Z"]);
+        discard(&store);
+    }
+
+    /// Which is what happens to one whose file cannot be read for a moment.
+    #[test]
+    fn a_workflow_left_out_of_a_sweep_is_still_owed_what_it_missed() {
+        let store = scratch("left-out");
+        let both = [daily("a", 9), daily("b", 9)];
+        sweep(&store, &both, utc(2026, 1, 1, 12, 0, 0));
+        assert_eq!(
+            sweep(&store, &both[..1], utc(2026, 1, 2, 9, 0, 0)),
+            ["a@2026-01-02T09:00:00Z"]
+        );
+        assert_eq!(
+            sweep(&store, &both, utc(2026, 1, 2, 12, 0, 0)),
+            ["b@2026-01-02T09:00:00Z"]
+        );
+        discard(&store);
     }
 }

@@ -325,9 +325,19 @@ impl Engine {
     /// Set whether `workflow`'s `schedule`/`event` triggers may fire it — `adi-mono workflows
     /// enable`/`disable` (WF-6). Never gates [`start_manual`](Self::start_manual).
     ///
+    /// A workflow that comes on starts from now: the schedule slots that passed while it was off
+    /// are not owed. For one that was on already nothing changes, and what it missed in a downtime
+    /// still is.
+    ///
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn set_enabled(&self, workflow: &str, enabled: bool) -> Result<()> {
+        // In this order: a sweep between the two must not find it on with its old cursors.
+        if enabled && !self.runs.is_enabled(workflow)? {
+            self.schedules
+                .forget(workflow)
+                .map_err(|e| Error::Store(e.into()))?;
+        }
         self.runs.set_enabled(workflow, enabled)
     }
 
@@ -572,6 +582,48 @@ mod tests {
             .expect("read")
             .expect("exists");
         assert!(run.root_task.is_some());
+    }
+
+    #[test]
+    fn enabling_a_workflow_again_does_not_start_what_passed_while_it_was_off() {
+        let config = scratch("re-enabled");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(
+            &config,
+            "daily.ts",
+            "import { schedule } from \"@adi/workflows\";\n\
+             export const on = schedule(\"0 9 * * *\", \"UTC\");\n",
+        );
+        let sweep = |now: &str| -> Vec<String> {
+            let started = engine.schedule_tick(now.parse().expect("an instant"));
+            started.into_iter().map(|run| run.run_key).collect()
+        };
+        let switch = |enabled| engine.set_enabled("daily", enabled).expect("switch");
+
+        switch(true);
+        sweep("2026-01-01T08:00:00Z");
+        assert_eq!(
+            sweep("2026-01-01T09:00:00Z"),
+            ["daily@2026-01-01T09:00:00Z"]
+        );
+
+        switch(false);
+        assert!(sweep("2026-01-04T08:00:00Z").is_empty());
+        switch(true);
+        assert!(sweep("2026-01-04T14:00:00Z").is_empty());
+        assert_eq!(
+            sweep("2026-01-05T09:00:00Z"),
+            ["daily@2026-01-05T09:00:00Z"]
+        );
+
+        // Downtime with the workflow on, and somebody who makes sure that it is.
+        switch(true);
+        assert_eq!(
+            sweep("2026-01-08T14:00:00Z"),
+            ["daily@2026-01-08T09:00:00Z"]
+        );
+        std::fs::remove_dir_all(config.root()).ok();
     }
 
     /// The same end-to-end shape for the event starter.

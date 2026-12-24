@@ -12,8 +12,8 @@ pub struct Resolved {
     /// The one slot to actually pour a run for, if any. Never more than one, however many slots
     /// were missed — see the module docs on why.
     pub fire: Option<Timestamp>,
-    /// What the workflow's cursor should become after this evaluation, fire or not. `None` only
-    /// when nothing was due at all, which leaves the cursor exactly where it was.
+    /// What the rule's cursor should become after this evaluation, fire or not. `None` only when
+    /// nothing was due at all, which leaves the cursor exactly where it was.
     pub advance_to: Option<Timestamp>,
 }
 
