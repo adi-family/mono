@@ -19,9 +19,11 @@ import {
   graphqlEndpoint,
   graphqlRequest,
   isRemoteGraphqlUnavailable,
+  isRemoteGraphqlUnavailableFrame,
   resetRemoteGraphqlCache,
 } from "./graphql-client";
 import { loadKnowledgeAgents } from "./knowledge";
+import { createTask } from "./tasks/api";
 
 const originalFetch = globalThis.fetch;
 
@@ -379,6 +381,105 @@ test("treats viewer.rs 502 missing /api/graphql as remote unavailable and avoids
     (err: unknown) => isRemoteGraphqlUnavailable("hetzner-adi", err),
   );
   assert.equal(graphqlFetches, 1);
+});
+
+// What `crates/adi-app/src/node.rs` answers when a forwarded request dies between this machine and
+// the node. reqwest appends the URL it was sending to, so this text names the path just as the
+// refusal for a missing endpoint does.
+const failedInTransit =
+  "reaching hetzner-nosh: error sending request for url (http://127.0.0.1:10080/api/graphql)";
+
+test("a request that failed in transit does not say the node has no /api/graphql", () => {
+  assert.equal(
+    isRemoteGraphqlUnavailable("hetzner-nosh", new GraphqlApiError(failedInTransit, 502)),
+    false,
+  );
+});
+
+test("a live frame says a node has no /api/graphql for a refusal, not for a failure in transit", () => {
+  // `/api/ws` frames carry the HTTP status and the error body's `error` text unchanged.
+  assert.equal(isRemoteGraphqlUnavailableFrame("hetzner-nosh", 502, failedInTransit), false);
+  assert.equal(isRemoteGraphqlUnavailableFrame("hetzner-nosh", 502, undefined), false);
+
+  const refused =
+    "hetzner-adi has no /api/graphql endpoint — its adi is older than this one, so update it first";
+  assert.equal(isRemoteGraphqlUnavailableFrame("hetzner-adi", 502, refused), true);
+  assert.equal(isRemoteGraphqlUnavailableFrame(undefined, 502, refused), false);
+  assert.equal(
+    isRemoteGraphqlUnavailableFrame(
+      "hetzner-adi",
+      404,
+      'no node named "hetzner-adi" is paired with this machine',
+    ),
+    true,
+  );
+});
+
+test("graphqlRequest asks a node again after a request to it failed in transit", async () => {
+  let graphqlFetches = 0;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    if (String(input).endsWith("/health")) {
+      return new Response(
+        JSON.stringify({ ok: true, service: "adi-app", version: "2026.41.0", uptime_secs: 10 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    graphqlFetches += 1;
+    if (graphqlFetches === 1) {
+      return new Response(JSON.stringify({ ok: false, error: failedInTransit }), {
+        status: 502,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        data: { health: { ok: true, service: "adi-app", version: "2026.41.0", uptimeSecs: 11 } },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  await assert.rejects(
+    () => graphqlRequest("hetzner-nosh", HealthDocument),
+    (err: unknown) => {
+      assert.ok(err instanceof GraphqlApiError);
+      assert.equal(err.status, 502);
+      assert.equal(err.message, failedInTransit);
+      return true;
+    },
+  );
+
+  const data = await graphqlRequest("hetzner-nosh", HealthDocument);
+  assert.equal(data.health.uptimeSecs, 11);
+  assert.equal(graphqlFetches, 2);
+});
+
+test("a mutation that failed in transit is not sent a second time over REST", async () => {
+  const requested: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    requested.push(url);
+    if (url.endsWith("/health")) {
+      return new Response(
+        JSON.stringify({ ok: true, service: "adi-app", version: "2026.41.0", uptime_secs: 10 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: false, error: failedInTransit }), {
+      status: 502,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  // The node may have run the mutation before the connection dropped.
+  await assert.rejects(
+    () => createTask("hetzner-nosh", { title: "Rotate the relay key" }),
+    (err: unknown) => err instanceof GraphqlApiError && err.message === failedInTransit,
+  );
+  assert.deepEqual(requested, [
+    `${APP_API_BASE}/node/hetzner-nosh/api/health`,
+    `${APP_API_BASE}/node/hetzner-nosh/api/graphql`,
+  ]);
 });
 
 test("skips POST /api/graphql entirely when remote node version is below GRAPHQL_MIN_VERSION", async () => {

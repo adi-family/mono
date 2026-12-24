@@ -7,6 +7,7 @@ import {
   GRAPHQL_MIN_VERSION,
   graphqlEndpoint,
   isCachedRemoteGraphqlUnavailable,
+  isRemoteGraphqlUnavailableFrame,
   markRemoteGraphqlUnavailable,
 } from "./graphql-client";
 import { isCachedNodeAtLeast, nodeSupportsMinVersion } from "./node-version";
@@ -323,10 +324,11 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
       }
       if (
         source !== undefined &&
-        (frame.status === 404 ||
-          (frame.status === 502 &&
-            typeof (frame.data as { error?: unknown } | null)?.error === "string" &&
-            (frame.data as { error: string }).error.includes("/api/graphql")))
+        isRemoteGraphqlUnavailableFrame(
+          source,
+          frame.status,
+          (frame.data as { error?: unknown } | null)?.error,
+        )
       ) {
         markRemoteGraphqlUnavailable(source);
         setRemoteState("unsupported");
@@ -499,10 +501,11 @@ export function useLiveGraphqlMany<TResult, TVariables, TData>(
         }
         if (
           entry.source !== undefined &&
-          (frame.status === 404 ||
-            (frame.status === 502 &&
-              typeof (frame.data as { error?: unknown } | null)?.error === "string" &&
-              (frame.data as { error: string }).error.includes("/api/graphql")))
+          isRemoteGraphqlUnavailableFrame(
+            entry.source,
+            frame.status,
+            (frame.data as { error?: unknown } | null)?.error,
+          )
         ) {
           markUnsupported(entry.source);
         }

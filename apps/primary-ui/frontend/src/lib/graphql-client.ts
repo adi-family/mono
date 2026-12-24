@@ -54,13 +54,36 @@ const REMOTE_UNAVAILABLE_TTL_MS = NODE_VERSION_TTL_MS;
 const remoteGraphqlUnavailableUntil = new Map<string, number>();
 
 /**
- * Whether a GraphQL error from a paired remote node means that node's older `adi-app`
- * does not expose `/api/graphql` yet (`viewer.rs` wraps a remote 404 as 502 naming the path).
+ * Whether an answer for a paired node's `/api/graphql` proves there is no such endpoint to ask:
+ * a 404, the 502 that `refusal` in `crates/adi-app/src/node.rs` words for an older node's own
+ * 404, or one of the 502s `graphqlRequest` throws without sending anything. `error` is the
+ * answer's error text, which a live `/api/ws` frame carries as `data.error`.
+ *
+ * On `true` the node is marked for `REMOTE_UNAVAILABLE_TTL_MS` and callers repeat the call over
+ * REST, mutations included, so `true` must mean the node never ran the request. A 502 that only
+ * names the path does not: a request lost in transit is `reaching <node>: error sending request
+ * for url (http://127.0.0.1:10080/api/graphql)`.
  */
+export function isRemoteGraphqlUnavailableFrame(
+  source: string | undefined,
+  status: number,
+  error: unknown,
+): boolean {
+  if (source === undefined) return false;
+  if (status === 404) return true;
+  return (
+    status === 502 &&
+    typeof error === "string" &&
+    (error.includes("has no /api/graphql endpoint") || error.includes("requires ADI >="))
+  );
+}
+
+/** `isRemoteGraphqlUnavailableFrame` for an error `graphqlRequest` threw. */
 export function isRemoteGraphqlUnavailable(source: string | undefined, cause: unknown): boolean {
-  if (source === undefined || !(cause instanceof GraphqlApiError)) return false;
-  if (cause.status === 404) return true;
-  return cause.status === 502 && cause.message.includes("/api/graphql");
+  return (
+    cause instanceof GraphqlApiError &&
+    isRemoteGraphqlUnavailableFrame(source, cause.status, cause.message)
+  );
 }
 
 /** Clear cached remote GraphQL availability and node version probes (primarily for tests). */
