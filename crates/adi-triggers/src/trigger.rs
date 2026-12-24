@@ -82,7 +82,8 @@ pub struct TriggerManifest {
     /// The code block launched when the trigger fires — a shell script (`sh -c`) or a
     /// TypeScript module (`bun run`), spawned detached with `ADI_TRIGGER`/`ADI_TRIGGER_KIND`,
     /// every [extra](Self::extra) as `ADI_<KEY>`, and `ADI_PAYLOAD_FILE` when the event carries
-    /// a payload.
+    /// a payload. That file, like the one `ADI_HEADERS_FILE` names for a webhook delivery, is
+    /// removed when the block exits.
     #[serde(default)]
     pub code: String,
     /// The [preset](crate::presets) this trigger was prefilled from, if any. Pure provenance:

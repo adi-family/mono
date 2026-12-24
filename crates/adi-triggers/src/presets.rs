@@ -221,7 +221,8 @@ for (;;) {
         kind: KIND_WEBHOOK,
         runtime: RUNTIME_SH,
         fields: &[],
-        code: r#"# Log the inbound call, then do something with it.
+        code: r#"# Log the inbound call, then do something with it. The payload file is removed when this script
+# exits, so a job you leave running behind it needs a copy of its own.
 echo "$ADI_TRIGGER fired at $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 echo '--- payload ---'
 cat "$ADI_PAYLOAD_FILE"
