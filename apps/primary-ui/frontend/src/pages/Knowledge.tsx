@@ -136,10 +136,10 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   const homeSearchRef = useRef<HTMLInputElement>(null);
   const globalResultsSearchRef = useRef<HTMLInputElement>(null);
 
-  const actions = useKnowledgeActions(source);
   // Not among `actions`, whose progress and error a dialog shows as its own: one can open while a
   // re-embed runs.
   const reembeds = useKnowledgeActions(source);
+  const actions = useKnowledgeActions(source, reembeds.busy ? reembedBase?.id : undefined);
   const busy = actions.busy || reembeds.busy;
   const data = useKnowledgeData({
     source,

@@ -25,7 +25,10 @@ export function useDebouncedValue<T>(value: T, delayMs: number): T {
   return debounced;
 }
 
-export function useKnowledgeActions(source?: string) {
+const REEMBEDDING = "This knowledge base is being re-embedded. Try again when that is done.";
+
+/** `reembedding` is the base that the page is having re-embedded meanwhile, if any. */
+export function useKnowledgeActions(source?: string, reembedding?: string) {
   const cache = useQueryClient();
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -47,6 +50,15 @@ export function useKnowledgeActions(source?: string) {
     }
   }
 
+  /**
+   * Refuses to change a note under a re-embed of its base. `KnowledgeStore::reembed` does not check
+   * that a note is still the one it read: it ends at one that is gone, so the notes after that are
+   * not embedded, and gives one that was edited the vectors of its old text.
+   */
+  function refuseUnderReembed(base: string) {
+    if (base === reembedding) throw new Error(REEMBEDDING);
+  }
+
   /** Reads again everything that shows the notes of `base`, besides its counts. */
   const refreshNotes = useCallback(
     (base: string) => {
@@ -62,7 +74,8 @@ export function useKnowledgeActions(source?: string) {
 
   return {
     busy,
-    error,
+    // A refusal that is still on show is no longer true once the re-embed has ended.
+    error: error === REEMBEDDING && !reembedding ? null : error,
     clearError: () => setError(null),
     refreshNotes,
     createBase: (input: NewKnowledgeBaseInput) =>
@@ -87,6 +100,7 @@ export function useKnowledgeActions(source?: string) {
       }),
     editNote: (input: EditKnowledgeNoteInput) =>
       run(async () => {
+        refuseUnderReembed(input.base);
         const saved = await editKnowledgeNote(source, input);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         refreshNotes(input.base);
@@ -94,6 +108,7 @@ export function useKnowledgeActions(source?: string) {
       }),
     removeNote: (base: string, id: string) =>
       run(async () => {
+        refuseUnderReembed(base);
         const next = await removeKnowledgeNote(source, base, id);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         refreshNotes(base);

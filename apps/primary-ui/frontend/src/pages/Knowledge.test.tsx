@@ -234,6 +234,7 @@ async function openKnowledge(context: TestContext, address: string, version = "1
   const dialog = () => page.findAll((node) => node.tagName === "dialog")[0];
   const form = () => dialog().findAll((node) => node.tagName === "form")[0];
   const field = (name: string) => form().findAll((node) => node.name === name)[0];
+  const submit = () => act(async () => form().fire("submit"));
 
   await act(async () =>
     root.render(
@@ -260,7 +261,12 @@ async function openKnowledge(context: TestContext, address: string, version = "1
       field(name).value = value;
       await act(async () => field(name).fire("focusout"));
     },
-    save: () => start("Saving…", () => act(async () => form().fire("submit"))),
+    save: () => start("Saving…", submit),
+    /** Presses save, which need not send anything. */
+    async trySave() {
+      await submit();
+      await settle();
+    },
     reembed: (label = "Re-embed") => start(label, () => click(label)),
     finish(report: Partial<KnowledgeReembedResponse>) {
       const { failed = [], ...counts } = report;
@@ -412,6 +418,26 @@ test("a dialog opened during a re-embed does not wait for it", async (context) =
     await page.click("Cancel");
     assert.equal(page.dialog(), "", clicks.join(" > "));
   }
+});
+
+test("a note is not changed while its base is re-embedded, but can be once that has ended", async (context) => {
+  const refusal = /This knowledge base is being re-embedded/;
+  const page = await openKnowledge(context, `/knowledge?base=${team.id}`);
+  await page.reembed();
+  await page.click("More actions");
+  await page.click("Delete note");
+  await page.click("Delete note");
+  assert.match(page.dialog(), refusal);
+  await page.click("Cancel");
+
+  await page.click("Edit note");
+  await page.type("title", "Deploy on Fridays");
+  await page.trySave();
+  assert.match(page.dialog(), refusal);
+  await page.refuse(500, "embedding failed: no model on disk");
+  assert.doesNotMatch(page.dialog(), refusal);
+  assert.equal(page.typed("title"), "Deploy on Fridays");
+  await page.save();
 });
 
 test("a note that is being saved cannot be left, and a failed save keeps what was typed", async (context) => {
