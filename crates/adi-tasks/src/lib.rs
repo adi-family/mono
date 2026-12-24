@@ -44,7 +44,7 @@ mod error;
 mod events;
 mod task;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adi_config::{Config, Module, now_unix};
@@ -149,10 +149,11 @@ impl Tasks {
         db::conn(&self.db_path())
     }
 
-    /// Run `f` over the whole-table working set inside one write transaction: migrate a waiting
-    /// `tasks.json` if there is one, load the current state, let `f` mutate it, save it back, and
-    /// commit — all atomically, so no other writer's transaction can interleave. See the module
-    /// docs for why this is one transaction rather than three.
+    /// Run `f` over the whole-table working set inside one write transaction: load the current
+    /// state, let `f` mutate it, save it back, and commit — all atomically, so no other writer's
+    /// transaction can interleave. See the module docs for why this is one transaction rather than
+    /// three. A waiting `tasks.json` is dealt with first, in [`migrate`](Self::migrate)'s own
+    /// transaction.
     ///
     /// `f` also returns the [`EventRecord`](adi_events::EventRecord) describing the mutation, and
     /// that record is written into this store's local outbox table **inside the same
@@ -169,10 +170,10 @@ impl Tasks {
         f: impl FnOnce(&mut TasksDoc) -> Result<(T, adi_events::EventRecord)>,
     ) -> Result<T> {
         let conn = self.conn()?;
+        self.migrate(&conn)?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| db::sql_err("begin a transaction in", e))?;
-        self.migrate(&tx)?;
         let mut doc = db::load(&tx)?;
         let (result, record) = f(&mut doc)?;
         db::save(&tx, &doc)?;
@@ -186,19 +187,20 @@ impl Tasks {
         Ok(result)
     }
 
-    /// Run a read-only `f` over the current working set. Takes the same write-locked transaction
-    /// [`with_doc`](Self::with_doc) does (rather than a plain read) so a store nobody has written
-    /// to since the old `tasks.json` days still migrates on its very first `list`/`get` — but
-    /// saves nothing back.
+    /// Run a read-only `f` over the current working set, saving nothing back. Like
+    /// [`with_doc`](Self::with_doc) it deals with a waiting `tasks.json` first, so a store nobody
+    /// has written to since the old `tasks.json` days still shows its tasks on its very first
+    /// `list`/`get` — and like it, the transaction it then reads in is the connection's default,
+    /// write-locked one.
     ///
     /// # Errors
     /// Whatever `f` returns, plus any transaction or store I/O failure.
     fn with_doc_readonly<T>(&self, f: impl FnOnce(&TasksDoc) -> Result<T>) -> Result<T> {
         let conn = self.conn()?;
+        self.migrate(&conn)?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| db::sql_err("begin a transaction in", e))?;
-        self.migrate(&tx)?;
         let doc = db::load(&tx)?;
         let result = f(&doc)?;
         tx.commit()
@@ -206,15 +208,22 @@ impl Tasks {
         Ok(result)
     }
 
-    /// Import a legacy `tasks.json` (the current module's own, or else the pre-removal `mcp`
-    /// module's) the one time it still exists, then rename it to [`BACKUP_FILE`] so it is never
-    /// read again. Runs inside `tx`'s write lock: two processes racing this both import the same
-    /// bytes (harmless — whichever one's `tx` commits first wins the rename, and the other's
-    /// `migrate` sees no file left to import and no-ops).
+    /// Deal with a legacy `tasks.json` (the current module's own, or else the pre-removal `mcp`
+    /// module's) for as long as one exists. Into a store that has never held anything it is
+    /// imported, then renamed to [`BACKUP_FILE`]. Beside a store already in use it is never
+    /// imported — `db::save` replaces the whole table with what it is given — but moved aside to
+    /// `tasks.json.conflict-<unix time>`, with one warning naming that file.
+    ///
+    /// Runs in a transaction of its own, so call it before the caller's `BEGIN`, never inside it:
+    /// a command that then fails (an unknown id is enough) would roll the import back with the
+    /// file already renamed away, and nothing would import it again. The rename follows the commit
+    /// for the same reason. A crash, or a second process arriving, between the two is safe: the
+    /// file is by then one beside a store already in use, and is moved aside rather than imported
+    /// twice.
     ///
     /// # Errors
     /// Any I/O or parse failure other than the source file being absent.
-    fn migrate(&self, tx: &Connection) -> Result<()> {
+    fn migrate(&self, conn: &Connection) -> Result<()> {
         let module = self.module();
         let legacy = self.legacy_module();
         let (source, backup, bytes) = if let Some(bytes) = module
@@ -238,14 +247,52 @@ impl Tasks {
         } else {
             return Ok(());
         };
-        let doc: TasksDoc = serde_json::from_slice(&bytes).map_err(|e| Error::Store(e.into()))?;
-        db::save(tx, &doc)?;
-        match std::fs::rename(&source, &backup) {
-            Ok(()) => Ok(()),
-            // Another process's `tx` already won this race and moved it away.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::Store(e.into())),
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| db::sql_err("begin a transaction in", e))?;
+        if db::is_empty(&tx)? {
+            let doc: TasksDoc =
+                serde_json::from_slice(&bytes).map_err(|e| Error::Store(e.into()))?;
+            db::save(&tx, &doc)?;
+            tx.commit()
+                .map_err(|e| db::sql_err("commit a transaction in", e))?;
+            move_legacy_file(&source, &backup)?;
+            return Ok(());
         }
+        // Still under the write lock, which is what makes picking an unused name and renaming to
+        // it one step among the processes that may be refusing this same file. Released before
+        // the warning, which writes to another database.
+        let conflict = unused_conflict_path(&source);
+        let moved = move_legacy_file(&source, &conflict)?;
+        drop(tx);
+        if moved {
+            self.warn_refused(&source, &conflict);
+        }
+        Ok(())
+    }
+
+    /// Say that the legacy file `source` was not imported and where it went: on stderr for whoever
+    /// ran the command, and in the diagnostics store because a service's stderr is a log file
+    /// nobody is reading.
+    fn warn_refused(&self, source: &Path, conflict: &Path) {
+        use adi_events::diagnostics::{Diagnostic, Level, complain};
+
+        let message = format!(
+            "{} was found beside a task store that is already in use; importing it would replace \
+             every task, so it was moved to {} instead",
+            source.display(),
+            conflict.display()
+        );
+        complain(&format!("adi-tasks: {message}"));
+        // Best-effort: stderr has it already, and a warning must not fail the call it is about.
+        let _ = adi_events::Events::with_config(self.config.clone()).report(&Diagnostic {
+            level: Level::Warning,
+            source: "adi-tasks".into(),
+            area: "legacy import".into(),
+            message,
+            context: serde_json::Value::Null,
+            event_key: None,
+        });
     }
 
     /// The name [`with_doc`](Self::with_doc)'s outbox rows are relayed under — part of the
@@ -700,10 +747,10 @@ impl Tasks {
     /// [`Error::NotFound`] if there is no such task, or [`Error::Store`] on an I/O failure.
     pub fn delete(&self, id: &str) -> Result<()> {
         let conn = self.conn()?;
+        self.migrate(&conn)?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| db::sql_err("begin a transaction in", e))?;
-        self.migrate(&tx)?;
         let mut doc = db::load(&tx)?;
         let Some(idx) = doc.tasks.iter().position(|t| t.id == id) else {
             return Err(Error::NotFound(id.to_string()));
@@ -743,10 +790,10 @@ impl Tasks {
         }
         let author = clean(author);
         let conn = self.conn()?;
+        self.migrate(&conn)?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| db::sql_err("begin a transaction in", e))?;
-        self.migrate(&tx)?;
         if !db::task_exists(&tx, task_id)? {
             return Err(Error::NotFound(task_id.to_string()));
         }
@@ -766,10 +813,10 @@ impl Tasks {
     /// [`Error::NotFound`] if the task does not exist, or [`Error::Store`] on an I/O failure.
     pub fn list_comments(&self, task_id: &str) -> Result<Vec<TaskComment>> {
         let conn = self.conn()?;
+        self.migrate(&conn)?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| db::sql_err("begin a transaction in", e))?;
-        self.migrate(&tx)?;
         if !db::task_exists(&tx, task_id)? {
             return Err(Error::NotFound(task_id.to_string()));
         }
@@ -786,10 +833,10 @@ impl Tasks {
     /// does not exist on that task, or [`Error::Store`] on an I/O failure.
     pub fn delete_comment(&self, task_id: &str, comment_id: &str) -> Result<()> {
         let conn = self.conn()?;
+        self.migrate(&conn)?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| db::sql_err("begin a transaction in", e))?;
-        self.migrate(&tx)?;
         if !db::task_exists(&tx, task_id)? {
             return Err(Error::NotFound(task_id.to_string()));
         }
@@ -803,6 +850,30 @@ impl Tasks {
             .map_err(|e| db::sql_err("commit a transaction in", e))?;
         let _ = self.relay_pending_events();
         Ok(())
+    }
+}
+
+/// Rename a legacy task file, reporting whether it was still there to rename — another process
+/// dealing with the same file may have moved it first.
+fn move_legacy_file(from: &Path, to: &Path) -> Result<bool> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::Store(e.into())),
+    }
+}
+
+/// A `tasks.json.conflict-<unix time>` path beside `source` that no file has yet. Two files
+/// refused within one second would otherwise share a name, and `rename` replaces its destination
+/// silently — so the second takes the next second's.
+fn unused_conflict_path(source: &Path) -> PathBuf {
+    let mut stamp = now_unix();
+    loop {
+        let candidate = source.with_file_name(format!("{TASKS_FILE}.conflict-{stamp}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        stamp += 1;
     }
 }
 
@@ -1158,6 +1229,301 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// A pre-SQLite `tasks.json` holding one open task, `t<next_id>`, titled `title`.
+    fn legacy_doc(title: &str, next_id: u64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "next_id": next_id,
+            "tasks": [{
+                "id": format!("t{next_id}"),
+                "title": title,
+                "status": "open",
+                "created_at": 1,
+                "updated_at": 1
+            }]
+        }))
+        .expect("encode a legacy task file")
+    }
+
+    fn titles(store: &Tasks) -> Vec<String> {
+        store
+            .list(None, None, None, None)
+            .expect("list")
+            .into_iter()
+            .map(|view| view.task.title)
+            .collect()
+    }
+
+    /// The files a refused `tasks.json` was moved aside to in `module`.
+    fn conflict_files(store: &Tasks, module: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(store.config().module(module).dir())
+            .expect("read the module dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.starts_with("tasks.json.conflict-"))
+            })
+            .collect()
+    }
+
+    /// Every store call deals with a waiting `tasks.json` first, and each can then fail on its own
+    /// account. The import has to be committed by then: the file is renamed away, so an import
+    /// rolled back along with the failed command is never retried.
+    #[test]
+    fn an_import_survives_the_first_command_after_it_failing() {
+        type Failing = fn(&Tasks) -> bool;
+        let commands: [(&str, Failing); 6] = [
+            ("get", |s| {
+                matches!(s.get("ADI-99"), Err(Error::NotFound(_)))
+            }),
+            ("create", |s| {
+                let orphan = s.create("x".into(), None, None, None, Some("ADI-99".into()), None);
+                matches!(orphan, Err(Error::ParentMissing(_)))
+            }),
+            ("delete", |s| {
+                matches!(s.delete("ADI-99"), Err(Error::NotFound(_)))
+            }),
+            ("add-comment", |s| {
+                matches!(
+                    s.add_comment("ADI-99", "hi".into(), None),
+                    Err(Error::NotFound(_))
+                )
+            }),
+            ("list-comments", |s| {
+                matches!(s.list_comments("ADI-99"), Err(Error::NotFound(_)))
+            }),
+            ("delete-comment", |s| {
+                matches!(s.delete_comment("ADI-99", "c1"), Err(Error::NotFound(_)))
+            }),
+        ];
+        let mut lost = Vec::new();
+        for (name, fails) in commands {
+            let store = scratch(&format!("legacy-first-{name}"));
+            store
+                .config()
+                .module("mcp")
+                .write_raw("tasks.json", &legacy_doc("legacy task", 1))
+                .expect("write legacy task file");
+            assert!(fails(&store), "{name} of an unknown task must fail");
+            if titles(&store) != ["legacy task"] {
+                lost.push(name);
+            }
+        }
+        assert!(
+            lost.is_empty(),
+            "the import did not outlive a failed {lost:?}"
+        );
+    }
+
+    /// The import replaces the whole table, so a `tasks.json` that turns up beside a store already
+    /// in use (a restored backup, a pre-SQLite binary run once more) must never be imported.
+    #[test]
+    fn a_task_file_beside_a_store_already_in_use_is_moved_aside_not_imported() {
+        use adi_events::diagnostics::{Level, Query};
+
+        let store = scratch("legacy-conflict");
+        mk(&store, "kept", None);
+        let module = store.config().module("tasks");
+        module
+            .write_raw("tasks.json.bak", b"an earlier import's backup")
+            .expect("write backup");
+        let stray = legacy_doc("stray", 7);
+        module
+            .write_raw("tasks.json", &stray)
+            .expect("write stray task file");
+
+        assert_eq!(titles(&store), ["kept"]);
+        assert_eq!(
+            mk(&store, "next", None).task.id,
+            "t2",
+            "the id counter must stay the store's own, not become the file's"
+        );
+
+        assert!(
+            module.read_raw("tasks.json").expect("read").is_none(),
+            "left in place it would be refused again on every call"
+        );
+        assert_eq!(
+            module.read_raw("tasks.json.bak").expect("read backup"),
+            Some(b"an earlier import's backup".to_vec()),
+            "a refused file must not take the place of a real import's backup"
+        );
+        let conflicts = conflict_files(&store, "tasks");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(std::fs::read(&conflicts[0]).expect("read conflict"), stray);
+
+        let warnings = adi_events::Events::with_config(store.config().clone())
+            .diagnostics(&Query::default())
+            .expect("diagnostics");
+        assert_eq!(warnings.len(), 1, "one refusal is one warning");
+        assert_eq!(warnings[0].diagnostic.level, Level::Warning);
+        assert!(
+            warnings[0]
+                .diagnostic
+                .message
+                .contains(&conflicts[0].display().to_string()),
+            "the warning must say where the file went: {}",
+            warnings[0].diagnostic.message
+        );
+    }
+
+    /// With a file in both places the `mcp` one is still waiting once the current module's has been
+    /// imported — and is by then a file beside a store already in use, like any other.
+    #[test]
+    fn the_legacy_modules_file_does_not_replace_what_the_current_modules_imported() {
+        let store = scratch("legacy-both");
+        let current = store.config().module("tasks");
+        let legacy = store.config().module("mcp");
+        current
+            .write_raw("tasks.json", &legacy_doc("current", 1))
+            .expect("write the current module's task file");
+        legacy
+            .write_raw("tasks.json", &legacy_doc("older", 1))
+            .expect("write the legacy module's task file");
+
+        assert_eq!(titles(&store), ["current"]);
+        // The call after the import is the one that meets the `mcp` file.
+        assert_eq!(titles(&store), ["current"]);
+
+        assert!(
+            current
+                .read_raw("tasks.json.bak")
+                .expect("read backup")
+                .is_some()
+        );
+        assert!(legacy.read_raw("tasks.json").expect("read").is_none());
+        assert!(legacy.read_raw("tasks.json.bak").expect("read").is_none());
+        assert_eq!(conflict_files(&store, "mcp").len(), 1);
+    }
+
+    /// The state a crash between the import's commit and its rename leaves behind, reached here
+    /// without one: the tasks are in and the file is still waiting. The next call has to find the
+    /// tasks there, and move the file aside rather than try the same import again.
+    #[test]
+    fn an_import_whose_file_could_not_be_renamed_is_kept_and_the_file_moved_aside() {
+        let store = scratch("legacy-unrenamed");
+        let legacy = store.config().module("mcp");
+        // A directory where the backup goes makes the rename fail on every OS.
+        std::fs::create_dir_all(legacy.raw_path("tasks.json.bak")).expect("occupy the backup");
+        legacy
+            .write_raw("tasks.json", &legacy_doc("legacy task", 1))
+            .expect("write legacy task file");
+
+        assert!(matches!(
+            store.list(None, None, None, None),
+            Err(Error::Store(_))
+        ));
+
+        assert_eq!(titles(&store), ["legacy task"]);
+        assert!(legacy.read_raw("tasks.json").expect("read").is_none());
+        assert_eq!(conflict_files(&store, "mcp").len(), 1);
+    }
+
+    /// Files refused inside one second would be given the same name, and `rename` replaces its
+    /// destination without a word. Three, so that at least two of them do share a second. None is
+    /// parsed, so none has to be a task file at all.
+    #[test]
+    fn task_files_refused_within_one_second_are_each_kept() {
+        let store = scratch("legacy-conflict-repeated");
+        mk(&store, "kept", None);
+        let module = store.config().module("tasks");
+        let bodies = [&b"a"[..], b"b", b"c"];
+        for body in bodies {
+            module
+                .write_raw("tasks.json", body)
+                .expect("write stray task file");
+            assert_eq!(titles(&store), ["kept"]);
+        }
+        let mut kept: Vec<Vec<u8>> = conflict_files(&store, "tasks")
+            .iter()
+            .map(|path| std::fs::read(path).expect("read conflict"))
+            .collect();
+        kept.sort();
+        assert_eq!(kept, bodies);
+    }
+
+    /// Deleting every task does not make a store new again: the ids it handed out are spent, and an
+    /// import would wind both counters back to the file's.
+    #[test]
+    fn a_store_whose_tasks_were_all_deleted_still_refuses_a_task_file() {
+        for project in [None, Some("demo")] {
+            let store = scratch(&format!("legacy-spent-{}", project.unwrap_or("none")));
+            let create = |title: &str| {
+                store
+                    .create(
+                        title.into(),
+                        None,
+                        project.map(Into::into),
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("create")
+                    .task
+                    .id
+            };
+            let spent = create("gone");
+            store.delete(&spent).expect("delete");
+            store
+                .config()
+                .module("tasks")
+                .write_raw("tasks.json", &legacy_doc("stray", 0))
+                .expect("write stray task file");
+
+            assert!(titles(&store).is_empty());
+            assert_ne!(create("next"), spent, "a spent id was handed out again");
+        }
+    }
+
+    /// Racing callers all find the same waiting file. Whoever takes the write lock after the first
+    /// must neither import it again nor fail over a file that has since been renamed away.
+    #[test]
+    fn racing_first_calls_import_a_waiting_file_once() {
+        let store = scratch("legacy-race");
+        // Create the database first, so the threads race for the import and not for the schema.
+        assert!(titles(&store).is_empty());
+        let legacy = legacy_doc("legacy task", 1);
+        let module = store.config().module("tasks");
+        module
+            .write_raw("tasks.json", &legacy)
+            .expect("write legacy task file");
+
+        let racers = 8;
+        let start = std::sync::Barrier::new(racers);
+        let seen: Vec<Result<Vec<String>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..racers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let views = store.list(None, None, None, None)?;
+                        Ok(views.into_iter().map(|view| view.task.title).collect())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("join a racer"))
+                .collect()
+        });
+        for listed in seen {
+            assert_eq!(listed.expect("list"), ["legacy task"]);
+        }
+
+        assert!(module.read_raw("tasks.json").expect("read").is_none());
+        // Renamed by whoever imported it, or moved aside by a racer that arrived between that
+        // import's commit and its rename — once either way.
+        let mut renamed = conflict_files(&store, "tasks");
+        renamed.extend(
+            module
+                .raw_path("tasks.json.bak")
+                .exists()
+                .then(|| module.raw_path("tasks.json.bak")),
+        );
+        assert_eq!(renamed.len(), 1, "{renamed:?}");
+        assert_eq!(std::fs::read(&renamed[0]).expect("read"), legacy);
     }
 
     #[test]

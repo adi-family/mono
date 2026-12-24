@@ -196,6 +196,20 @@ pub(crate) fn load(tx: &Connection) -> Result<TasksDoc, Error> {
     })
 }
 
+/// Whether the store has never held anything: no task, and neither id counter ever advanced. The
+/// counters count as content — a table emptied by deleting its tasks has still handed out their
+/// ids, and [`save`] would wind the counters back to whatever it was given.
+pub(crate) fn is_empty(tx: &Connection) -> Result<bool, Error> {
+    tx.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM tasks) \
+            AND NOT EXISTS (SELECT 1 FROM task_seq) \
+            AND NOT EXISTS (SELECT 1 FROM task_next_id WHERE value <> 0)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| sql_err("check for existing tasks in", e))
+}
+
 /// Replace the whole stored state with `doc` inside `tx` — a full delete-then-reinsert, the same
 /// cost shape as the `tasks.json` this replaced rewriting itself whole on every mutation, now
 /// inside one transaction so a write that crosses it with another process's is serialized rather
