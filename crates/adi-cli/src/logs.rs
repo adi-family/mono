@@ -1,3 +1,6 @@
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+
 use adi_events::{
     Events,
     diagnostics::{Diagnostic, Level, Query},
@@ -108,7 +111,20 @@ pub(crate) fn run(store: Events, command: LogsCommand) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a failed command waits for its diagnostic to be stored before it exits without it.
+///
+/// Every ADI process writes to that one database, so a write can wait on any of them and on the
+/// disk, and whoever ran the command is waiting for its exit code meanwhile: a bot that looks for
+/// a secret in its project first cannot fall back to the global one until the first lookup has
+/// exited. Undisturbed, a write takes some tens of milliseconds.
+const STORE_BUDGET: Duration = Duration::from_secs(1);
+
 /// Keep command failures visible after the process exits, without writing to protocol stdout.
+///
+/// For a caller that exits straight afterwards: that is what ends a write that has outlasted
+/// [`STORE_BUDGET`]. SQLite takes it as it takes any crash, with the locks gone and whatever was
+/// not committed ignored. A write that is inside a system call the kernel does not interrupt, such
+/// as a flush, still holds the exit up until that call returns.
 pub(crate) fn report_error(message: &str) {
     eprintln!("error: {message}");
     let record = Diagnostic {
@@ -119,7 +135,71 @@ pub(crate) fn report_error(message: &str) {
         context: serde_json::json!({"pid": std::process::id()}),
         event_key: None,
     };
-    if let Err(error) = Events::open().report(&record) {
+    let stored = bounded(
+        move || Events::open().report(&record).map_err(|e| e.to_string()),
+        STORE_BUDGET,
+    );
+    if let Err(error) = stored {
         eprintln!("could not store CLI error: {error}");
+    }
+}
+
+/// What `write` returns, or an error once it has taken longer than `budget`. It runs on a thread
+/// of its own, which is then left behind still running: nothing can stop one from outside.
+fn bounded(
+    write: impl FnOnce() -> Result<(), String> + Send + 'static,
+    budget: Duration,
+) -> Result<(), String> {
+    let (answer, answered) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("cli-diagnostic".into())
+        .spawn(move || {
+            let _ = answer.send(write());
+        })
+        .map_err(|e| format!("no thread to write it on: {e}"))?;
+    match answered.recv_timeout(budget) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            Err(format!("the store did not answer within {budget:?}"))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err("the write panicked".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a `bounded` that waits when it should not runs into this.
+    const FAR_OFF: Duration = Duration::from_secs(30);
+
+    /// A locked or stalled store must not decide when a failed command exits. The write here is
+    /// let go only after `bounded` has returned.
+    #[test]
+    fn a_write_that_does_not_end_is_given_up_on() {
+        let (release, released) = mpsc::channel::<()>();
+        let stalled = move || {
+            let _ = released.recv_timeout(FAR_OFF);
+            Ok(())
+        };
+        let error = bounded(stalled, Duration::from_millis(10))
+            .expect_err("it waited for a write that had not ended");
+        drop(release);
+        assert!(error.contains("10ms"), "{error}");
+    }
+
+    #[test]
+    fn a_write_that_ends_is_answered_with_its_own_result() {
+        assert_eq!(bounded(|| Ok(()), FAR_OFF), Ok(()));
+        let failed = || Err("disk full".to_string());
+        assert_eq!(bounded(failed, FAR_OFF), failed());
+    }
+
+    /// The command has already failed with an exit code of its own, which a panic in the store
+    /// must not replace.
+    #[test]
+    fn a_write_that_panics_is_an_error() {
+        let error = bounded(|| panic!("the store is broken"), FAR_OFF).unwrap_err();
+        assert!(error.contains("panicked"), "{error}");
     }
 }
