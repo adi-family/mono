@@ -412,14 +412,27 @@ fn directories(literal: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The schemes a URL is recognised by. They differ in length, so a URL is measured from the end of
+/// the one it actually opens with.
+const SCHEMES: [&str; 2] = ["https://", "http://"];
+
 /// Every absolute path and URL in the text, as slices of it.
+///
+/// The scan moves a byte at a time, so in text that is not ASCII `i` comes to stand inside a
+/// character, where a `str` cannot be sliced — hence the comparisons on bytes. The one slice taken
+/// is a finished literal: ASCII from end to end, so both of its ends are character boundaries
+/// whatever surrounds it.
 fn candidates(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let start = i;
-        let is_url = text[i..].starts_with("http://") || text[i..].starts_with("https://");
+        let scheme_len = SCHEMES
+            .into_iter()
+            .find(|scheme| bytes[i..].starts_with(scheme.as_bytes()))
+            .map_or(0, str::len);
+        let is_url = scheme_len > 0;
         if !is_url && bytes[i] != b'/' {
             i += 1;
             continue;
@@ -430,7 +443,7 @@ fn candidates(text: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
-        let mut end = start + if is_url { 8 } else { 1 };
+        let mut end = start + if is_url { scheme_len } else { 1 };
         let mut slashes = usize::from(!is_url);
         while end < bytes.len() && is_path_byte(bytes[end]) {
             if bytes[end] == b'/' {
@@ -866,6 +879,46 @@ mod tests {
         assert_eq!(dict.len(), 1);
         assert!(dict.preamble(Mode::Full).contains(P));
         assert!(dict.estimated_saving(&body(8)) > 0);
+    }
+
+    #[test]
+    fn a_prompt_that_is_not_ascii_is_scanned_like_any_other() {
+        // Characters two, three and four bytes wide in front of the listing: the scan moves a byte
+        // at a time, so it comes to stand inside every one of them.
+        let mut json: Value = serde_json::from_slice(&body(8)).unwrap();
+        let content = format!(
+            "every one of these — don’t skip any 🙂 http://é\n{}",
+            json["messages"][0]["content"].as_str().unwrap()
+        );
+        json["messages"][0]["content"] = Value::String(content.clone());
+        let dict = Dict::build(&serde_json::to_vec(&json).unwrap());
+        assert_eq!(dict.len(), 1);
+        assert!(dict.preamble(Mode::Full).contains(P));
+        assert_eq!(dict.expand(&dict.shorten(&content)), content);
+
+        // And a literal hemmed in by such characters is still cut at its own two ends.
+        let path = format!("{P}llm.rs");
+        let quoted = format!("“{path}”");
+        assert_eq!(candidates(&quoted), [path.as_str()]);
+    }
+
+    #[test]
+    fn a_url_is_collected_from_the_end_of_its_own_scheme() {
+        // `http://` is a byte shorter than `https://`, and the byte behind it is not the scheme's
+        // to take: it can be half a character, past the end of the text, or no part of a URL.
+        assert!(candidates("http://é").is_empty());
+        assert!(candidates("the docs are at http://").is_empty());
+        let path = format!("{P}llm.rs");
+        let apart = format!("http:// {path}");
+        assert_eq!(candidates(&apart), [path.as_str()]);
+
+        for url in [
+            "http://example.com/docs/guide",
+            "https://example.com/docs/guide",
+        ] {
+            let text = format!("see {url}, then");
+            assert_eq!(candidates(&text), [url]);
+        }
     }
 
     #[test]
