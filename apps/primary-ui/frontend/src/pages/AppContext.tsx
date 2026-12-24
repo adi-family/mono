@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryFunctionContext } from "@tanstack/react-query";
 import {
   Activity,
   Archive,
@@ -93,6 +93,18 @@ const appConversationsKey = (source: string | undefined) =>
 const fullDashboardsKey = (source: string | undefined) =>
   ["apps-catalog-full", source ?? ""] as const;
 
+/**
+ * Lists a machine's apps, archived ones included. The /apps pages list this machine's only here,
+ * so that answer is also put where Home, the command palette and the app pickers look for it.
+ */
+const loadFullDashboards =
+  (source?: string) =>
+  async ({ client, signal }: QueryFunctionContext) => {
+    const full = await getAllDashboards(source, signal);
+    if (!source) client.setQueryData(["home-apps", "local"], full.active);
+    return full;
+  };
+
 function toSummary(conv: Conversation): EntityConversationSummary {
   return {
     agent: conv.agent,
@@ -108,27 +120,29 @@ function isAppArchived(app: HomeApp): boolean {
   return app.archivedAt != null && !app.neverStarted;
 }
 
-function useAllCatalogApps(remoteSource?: string) {
+export function useAllCatalogApps(remoteSource?: string) {
   const [saved] = useState(() => ({ local: savedLocalApps(), fleet: savedFleetMachines() }));
+  // Only for the saved first paint: localFull reads the same endpoint.
   const local = useQuery({
     queryKey: ["home-apps", "local"],
     queryFn: ({ signal }) => getLocalApps(signal),
-    staleTime: 15_000,
-    refetchInterval: 15_000,
+    enabled: false,
     retry: false,
     initialData: saved.local?.data,
     initialDataUpdatedAt: saved.local?.savedAt,
   });
   const localFull = useQuery({
     queryKey: fullDashboardsKey(undefined),
-    queryFn: ({ signal }) => getAllDashboards(undefined, signal),
+    queryFn: loadFullDashboards(undefined),
     staleTime: 15_000,
     refetchInterval: 15_000,
     retry: false,
   });
   const remoteFull = useQuery({
     queryKey: fullDashboardsKey(remoteSource),
-    queryFn: ({ signal }) => getAllDashboards(remoteSource, signal),
+    // Without a remoteSource this has localFull's key, and a refetch runs the queryFn set last, so
+    // the two must be the same.
+    queryFn: loadFullDashboards(remoteSource),
     enabled: Boolean(remoteSource),
     staleTime: 15_000,
     refetchInterval: 15_000,
@@ -172,7 +186,7 @@ function useAllCatalogApps(remoteSource?: string) {
   }, [fleet.data]);
 
   const isLoading =
-    (local.isPending && !local.data && localFull.isPending) ||
+    (!local.data && localFull.isPending) ||
     (fleet.isPending && !fleet.data) ||
     (Boolean(remoteSource) && remoteFull.isPending && !fleet.data);
 
