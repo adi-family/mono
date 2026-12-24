@@ -7,16 +7,18 @@
 //! this crate's claim to prove; it is the model's, and the indexer already leans on it.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use adi_config::Config;
 
 use crate::backend::{Backend, BaseContext, MEMORY, Provider, Providers, SQLITE};
 use crate::embed::{EmbedError, Embedder, HashEmbedder};
+use crate::note::{content_hash, embed_text};
 use crate::{
-    BaseId, Error, Filter, KnowledgePatch, KnowledgeStore, NewKnowledge, Reader, Scope,
-    resolve_agent_bases,
+    BaseId, EmbeddingState, Error, Filter, Knowledge, KnowledgePatch, KnowledgeStore, NewKnowledge,
+    Reader, Scope, resolve_agent_bases,
 };
 
 /// A store on a scratch directory, with a deterministic embedder and no model to load.
@@ -73,6 +75,55 @@ impl Embedder for BrokenEmbedder {
 
     fn model_name(&self) -> &str {
         "broken"
+    }
+}
+
+/// Holds every `embed` call until `writers` of them are waiting, then lets them all through.
+///
+/// That puts `writers` adds in flight at once, each with its embedding still to come and nothing
+/// written yet — the overlap two `knowledge add` processes have while the model runs — without a
+/// sleep deciding who gets there first.
+#[derive(Debug)]
+struct MeetingEmbedder {
+    writers: usize,
+    waiting: Mutex<usize>,
+    arrived: Condvar,
+}
+
+impl MeetingEmbedder {
+    fn new(writers: usize) -> Self {
+        Self {
+            writers,
+            waiting: Mutex::new(0),
+            arrived: Condvar::new(),
+        }
+    }
+}
+
+impl Embedder for MeetingEmbedder {
+    fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+        let mut waiting = self.waiting.lock().expect("meeting lock");
+        *waiting += 1;
+        self.arrived.notify_all();
+        // Bounded, so a writer that never gets this far fails the test instead of hanging it.
+        let (waiting, wait) = self
+            .arrived
+            .wait_timeout_while(waiting, Duration::from_secs(60), |n| *n < self.writers)
+            .expect("meeting lock");
+        assert!(
+            !wait.timed_out(),
+            "the other writer never reached the embedder"
+        );
+        drop(waiting);
+        HashEmbedder.embed(texts)
+    }
+
+    fn dimensions(&self) -> u32 {
+        HashEmbedder.dimensions()
+    }
+
+    fn model_name(&self) -> &str {
+        "meeting"
     }
 }
 
@@ -295,6 +346,66 @@ fn two_notes_with_the_same_title_are_two_notes() {
     assert_eq!(store.list(&id, &Filter::default()).expect("list").len(), 2);
 }
 
+/// The same promise when the two adds overlap. Every `knowledge add` is its own process, so each
+/// writer here opens the one base through a store handle of its own.
+#[test]
+fn two_writers_adding_the_same_title_at_once_both_keep_their_note() {
+    for provider in [SQLITE, MEMORY] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // One registry between the handles: the memory provider's bases live in the provider.
+        let providers = Arc::new(Providers::builtin());
+        let embedder = Arc::new(MeetingEmbedder::new(2));
+        let handle = || {
+            KnowledgeStore::with_config(Config::with_root(dir.path()))
+                .with_providers(providers.clone())
+                .with_embedder(embedder.clone())
+        };
+        let id = base("global/notes");
+        handle()
+            .create_base(&id, Some(provider), None, BTreeMap::new())
+            .expect("create");
+
+        let (one, two) = std::thread::scope(|scope| {
+            let add = |body: &'static str| {
+                let (store, id) = (handle(), &id);
+                scope.spawn(move || store.add(id, NewKnowledge::new("Deploy", body)))
+            };
+            let (one, two) = (add("one"), add("two"));
+            (
+                one.join().expect("first writer"),
+                two.join().expect("second writer"),
+            )
+        });
+        let (one, two) = (one.expect("first add"), two.expect("second add"));
+
+        let mut ids = [one.knowledge.id.as_str(), two.knowledge.id.as_str()];
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            ["deploy", "deploy-2"],
+            "{provider}: each writer must be told an id of its own"
+        );
+
+        let store = handle();
+        for saved in [&one, &two] {
+            let read = store
+                .get(&id, &saved.knowledge.id)
+                .expect("get")
+                .expect("present");
+            assert_eq!(
+                read.body, saved.knowledge.body,
+                "{provider}: {} holds the other writer's note",
+                saved.knowledge.id
+            );
+        }
+        assert_eq!(
+            store.search(&[id], "deploy", 5).expect("search").len(),
+            2,
+            "{provider}: each note is searchable under its own id"
+        );
+    }
+}
+
 /// The escape hatch an importer needs: a stated id means "this note", run after run.
 #[test]
 fn an_explicit_id_replaces_rather_than_multiplying() {
@@ -327,6 +438,54 @@ fn an_explicit_id_replaces_rather_than_multiplying() {
         second.knowledge.created_at, first.knowledge.created_at,
         "a re-import keeps the note's birthday"
     );
+}
+
+/// The birthday again, on a note old enough for it to show: two adds a moment apart share a
+/// second, where keeping `created_at` and stamping a new one read the same.
+#[test]
+fn an_explicit_id_landing_on_an_older_note_keeps_that_notes_birthday() {
+    for provider in [SQLITE, MEMORY] {
+        let (_dir, store) = store();
+        let id = base("global/notes");
+        let stored = store
+            .create_base(&id, Some(provider), None, BTreeMap::new())
+            .expect("create");
+        store
+            .open_backend(&stored)
+            .expect("backend")
+            .put(&Knowledge {
+                id: "upstream-42".into(),
+                base: None,
+                title: "Title".into(),
+                body: "first import".into(),
+                tags: Vec::new(),
+                source: None,
+                content_hash: content_hash(&embed_text("Title", &[], "first import")),
+                embedding: EmbeddingState::default(),
+                created_at: 100,
+                updated_at: 100,
+            })
+            .expect("put");
+
+        let saved = store
+            .add(
+                &id,
+                NewKnowledge {
+                    id: Some("upstream-42".into()),
+                    ..NewKnowledge::new("Title", "second import")
+                },
+            )
+            .expect("re-add");
+        assert_eq!(saved.knowledge.created_at, 100, "{provider}");
+
+        let notes = store.list(&id, &Filter::default()).expect("list");
+        assert_eq!(notes.len(), 1, "{provider}: a stated id took a suffix");
+        assert_eq!(
+            (notes[0].body.as_str(), notes[0].created_at),
+            ("second import", 100),
+            "{provider}"
+        );
+    }
 }
 
 #[test]

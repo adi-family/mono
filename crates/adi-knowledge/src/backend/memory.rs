@@ -117,6 +117,24 @@ impl Backend for MemoryBackend {
         Ok(())
     }
 
+    fn insert_with_vectors(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<bool> {
+        // One guard across the look and the write, so two writers cannot both find the id free.
+        let mut notes = self.notes()?;
+        if notes.contains_key(&note.id) {
+            return Ok(false);
+        }
+        let mut stored = note.clone();
+        stored.base = None;
+        notes.insert(
+            note.id.clone(),
+            Entry {
+                note: stored,
+                vectors: vectors.map(<[_]>::to_vec).unwrap_or_default(),
+            },
+        );
+        Ok(true)
+    }
+
     fn get(&self, id: &str) -> Result<Option<Knowledge>> {
         Ok(self.notes()?.get(id).map(|e| e.note.clone()))
     }
@@ -373,6 +391,43 @@ mod tests {
                 .expect("get")
                 .expect("present")
                 .is_embedded()
+        );
+    }
+
+    /// The same contract as the SQLite backend's: an insert refuses an id that is taken, and the
+    /// note holding it keeps its text and its vectors.
+    #[test]
+    fn an_insert_refuses_a_taken_id_and_leaves_the_note_holding_it_alone() {
+        let backend = MemoryBackend::default();
+        let embedded = |mut n: Knowledge| {
+            n.embedding = EmbeddingState {
+                model: Some("m".into()),
+                hash: Some(n.content_hash.clone()),
+                chunks: 1,
+                dimensions: 2,
+            };
+            n
+        };
+        let first = embedded(note("deploy", "Deploy", "alpha"));
+        assert!(
+            backend
+                .insert_with_vectors(&first, Some(&[vec![1.0, 0.0]]))
+                .expect("insert")
+        );
+
+        let second = embedded(note("deploy", "Deploy", "omega"));
+        assert!(
+            !backend
+                .insert_with_vectors(&second, Some(&[vec![0.0, 1.0]]))
+                .expect("insert"),
+            "an insert replaced the note that already held the id"
+        );
+
+        assert_eq!(backend.count().expect("count"), 1);
+        assert_eq!(backend.get("deploy").expect("get"), Some(first));
+        assert_eq!(
+            backend.get_vectors("deploy").expect("vectors"),
+            Some(("m".to_string(), vec![vec![1.0, 0.0]]))
         );
     }
 

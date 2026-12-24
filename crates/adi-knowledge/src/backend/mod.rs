@@ -62,6 +62,24 @@ pub trait Backend: std::fmt::Debug + Send + Sync {
         Ok(())
     }
 
+    /// Store a note together with its chunk vectors — none, for a note that could not be
+    /// embedded — **only if no note holds its id yet**. `false` means one does, and that nothing
+    /// was written.
+    ///
+    /// This is how the store places a note whose id it derives from the title. It cannot keep an
+    /// id free while the embedder runs, so it has to be told that another writer — another
+    /// thread, another process — took the id in the meantime, where an upsert would replace
+    /// that writer's note. That holds only if looking and writing are a single step for everyone
+    /// else writing the base. The default body is the two steps a backend with nothing atomic to
+    /// offer is left with; a provider that can do better should override it.
+    fn insert_with_vectors(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<bool> {
+        if self.get(&note.id)?.is_some() {
+            return Ok(false);
+        }
+        self.put_with_vectors(note, vectors)?;
+        Ok(true)
+    }
+
     /// One note by id, or `None`.
     fn get(&self, id: &str) -> Result<Option<Knowledge>>;
 

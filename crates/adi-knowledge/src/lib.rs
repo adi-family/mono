@@ -536,7 +536,8 @@ impl KnowledgeStore {
     /// The id comes from [`NewKnowledge::id`] when given — an importer that must stay idempotent
     /// across runs sets it, and a second add under the same id **replaces** the note. Otherwise
     /// it is derived from the title and made unique with a numeric suffix, so two notes called
-    /// "Deploy" are two notes.
+    /// "Deploy" are two notes — two added at the same moment included, because the id is claimed
+    /// by the write itself ([`Backend::insert_with_vectors`]) rather than picked ahead of it.
     ///
     /// # Errors
     /// [`Error::NoSuchBase`] when the base has not been created, [`Error::Denied`] without write
@@ -553,13 +554,14 @@ impl KnowledgeStore {
             return Err(Error::Empty);
         }
         let tags = normalize_tags(new.tags);
+        let stated = new.id.is_some();
         let id = match new.id {
             Some(id) => {
                 let id = id.trim().to_string();
                 scope::validate_segment(&id)?;
                 id
             }
-            None => self.unique_id(&*backend, &slug_or_body(&title, &body)?)?,
+            None => slug_or_body(&title, &body)?,
         };
 
         let now = now_unix();
@@ -572,14 +574,19 @@ impl KnowledgeStore {
             tags,
             source: clean(new.source.as_deref()),
             embedding: EmbeddingState::default(),
-            // An explicit id that lands on an existing note keeps that note's birthday.
             created_at: now,
             updated_at: now,
         };
-        if let Some(existing) = backend.get(&note.id)? {
-            note.created_at = existing.created_at;
+        if stated {
+            // An explicit id that lands on an existing note keeps that note's birthday.
+            if let Some(existing) = backend.get(&note.id)? {
+                note.created_at = existing.created_at;
+            }
+            return self.embed_and_put(&*backend, base, note);
         }
-        self.embed_and_put(&*backend, base, note)
+        self.embed_and_write(base, note, |note, vectors| {
+            Self::insert_unique(&*backend, note, vectors)
+        })
     }
 
     /// One note, or `None`.
@@ -799,19 +806,35 @@ impl KnowledgeStore {
 
     // ------------------------------------------------------------- internals
 
-    /// Compute embeddings BEFORE writing to storage, then commit note + vectors atomically in
-    /// one backend operation (ADI-50).
+    /// [`embed_and_write`](Self::embed_and_write) as an upsert: whatever holds the note's id is
+    /// replaced.
+    fn embed_and_put(
+        &self,
+        backend: &dyn Backend,
+        base: &BaseId,
+        note: Knowledge,
+    ) -> Result<Saved> {
+        self.embed_and_write(base, note, |note, vectors| {
+            backend.put_with_vectors(note, vectors)
+        })
+    }
+
+    /// Compute embeddings BEFORE writing to storage, then have `write` commit note + vectors
+    /// atomically in one backend operation (ADI-50).
     ///
     /// Ordering embed-before-write ensures that if the process is timed out, killed, or OOM'd
     /// while waiting on an embedder, nothing has been mutated in SQLite — old text and old
     /// vectors remain intact and exit status agrees with whether a write happened. If the
     /// embedder returns a clean error, the note is still stored unembedded and `embed_error` is
     /// populated so callers know to re-embed.
-    fn embed_and_put(
+    ///
+    /// `write` gets the note mutably because the write is where a derived id is settled — see
+    /// [`insert_unique`](Self::insert_unique).
+    fn embed_and_write(
         &self,
-        backend: &dyn Backend,
         base: &BaseId,
         mut note: Knowledge,
+        write: impl FnOnce(&mut Knowledge, Option<&[Vec<f32>]>) -> Result<()>,
     ) -> Result<Saved> {
         let embedded = self
             .embedder
@@ -820,12 +843,12 @@ impl KnowledgeStore {
         match embedded {
             Ok((state, vectors)) => {
                 note.embedding = state;
-                backend.put_with_vectors(&note, Some(&vectors))?;
+                write(&mut note, Some(&vectors))?;
                 Ok(self.saved(base, note))
             }
             Err(e) => {
                 note.embedding = EmbeddingState::default();
-                backend.put_with_vectors(&note, None)?;
+                write(&mut note, None)?;
                 tracing::warn!(id = %note.id, base = %base, error = %e, "stored unembedded");
                 let mut saved = self.saved(base, note);
                 saved.embed_error = Some(e.to_string());
@@ -895,15 +918,25 @@ impl KnowledgeStore {
         self.providers.get(&base.manifest.provider)?.open(&ctx)
     }
 
-    /// A free id near `stem`: `stem`, else `stem-2`, `stem-3`, …
-    fn unique_id(&self, backend: &dyn Backend, stem: &str) -> Result<String> {
-        if backend.get(stem)?.is_none() {
-            return Ok(stem.to_string());
-        }
-        for n in 2..1000 {
-            let candidate = format!("{stem}-{n}");
-            if backend.get(&candidate)?.is_none() {
-                return Ok(candidate);
+    /// Store a note that arrives under the id derived from its title — the stem — at the first
+    /// free id near it: `stem`, else `stem-2`, `stem-3`, …
+    ///
+    /// Each id is claimed by the insert itself, never by looking first: an id is free only until
+    /// somebody else writes, and every `knowledge add` is its own process. Two that looked would
+    /// both find `stem` free, and the later write would replace the earlier note while both
+    /// callers were told theirs was saved.
+    fn insert_unique(
+        backend: &dyn Backend,
+        note: &mut Knowledge,
+        vectors: Option<&[Vec<f32>]>,
+    ) -> Result<()> {
+        let stem = note.id.clone();
+        for n in 1..1000 {
+            if n > 1 {
+                note.id = format!("{stem}-{n}");
+            }
+            if backend.insert_with_vectors(note, vectors)? {
+                return Ok(());
             }
         }
         Err(Error::InvalidName(format!(

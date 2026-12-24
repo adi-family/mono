@@ -122,22 +122,41 @@ impl SqliteBackend {
             .map_err(|e| Error::Backend(format!("knowledge base lock poisoned: {e}")))
     }
 
-    /// Upsert the note, update FTS, and optionally replace its vectors in one SQLite transaction.
+    /// Write the note, update FTS, and optionally replace its vectors in one SQLite transaction.
     /// When `vectors` is `Some(vecs)`, vectors are inserted atomically alongside the note; when
     /// `vectors` is `None` and `note.embedding.hash.is_none()`, any stale vectors are deleted.
-    fn put_inner(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<()> {
+    ///
+    /// `replace` says what happens when a note already holds the id: set, that note is
+    /// overwritten; unset, no table is touched and the answer is `false`.
+    fn put_inner(
+        &self,
+        note: &Knowledge,
+        vectors: Option<&[Vec<f32>]>,
+        replace: bool,
+    ) -> Result<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "insert into notes (id, title, body, tags, source, content_hash,
-                                embed_model, embed_hash, chunks, dimensions, created_at, updated_at)
-             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             on conflict(id) do update set
+        let on_conflict = if replace {
+            "do update set
                 title = excluded.title, body = excluded.body, tags = excluded.tags,
                 source = excluded.source, content_hash = excluded.content_hash,
                 embed_model = excluded.embed_model, embed_hash = excluded.embed_hash,
                 chunks = excluded.chunks, dimensions = excluded.dimensions,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at"
+        } else {
+            "do nothing"
+        };
+        let sql = format!(
+            "insert into notes (id, title, body, tags, source, content_hash,
+                                embed_model, embed_hash, chunks, dimensions, created_at, updated_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             on conflict(id) {on_conflict}"
+        );
+        // The conflict clause, not a `select` first, is what decides whether the id is taken:
+        // as the transaction's first statement the insert takes the write lock before it looks,
+        // so no other connection can claim the id between the look and the write.
+        let written = tx.execute(
+            &sql,
             params![
                 note.id,
                 note.title,
@@ -153,6 +172,9 @@ impl SqliteBackend {
                 note.updated_at,
             ],
         )?;
+        if !replace && written == 0 {
+            return Ok(false);
+        }
         if let Some(vectors) = vectors {
             tx.execute("delete from vectors where note_id = ?1", params![note.id])?;
             let mut insert =
@@ -171,7 +193,7 @@ impl SqliteBackend {
             params![note.id, note.title, note.body, note.tags.join(" ")],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -181,11 +203,15 @@ impl Backend for SqliteBackend {
     }
 
     fn put(&self, note: &Knowledge) -> Result<()> {
-        self.put_inner(note, None)
+        self.put_inner(note, None, true).map(drop)
     }
 
     fn put_with_vectors(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<()> {
-        self.put_inner(note, vectors)
+        self.put_inner(note, vectors, true).map(drop)
+    }
+
+    fn insert_with_vectors(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<bool> {
+        self.put_inner(note, vectors, false)
     }
 
     fn get(&self, id: &str) -> Result<Option<Knowledge>> {
@@ -608,6 +634,46 @@ mod tests {
         let read = backend.get("a").expect("get").expect("present");
         assert_eq!(read.source.as_deref(), Some("docs/new.md"));
         assert!(!read.is_stale("jina"), "the text never moved");
+    }
+
+    /// What lets the store place a title-derived id without looking first. The second writer is
+    /// another connection to the same file, as another `knowledge add` process would be.
+    #[test]
+    fn an_insert_refuses_a_taken_id_and_leaves_the_note_holding_it_alone() {
+        let (dir, backend) = backend();
+        let embedded = |mut n: Knowledge| {
+            n.embedding = EmbeddingState {
+                model: Some("m".into()),
+                hash: Some(n.content_hash.clone()),
+                chunks: 1,
+                dimensions: 2,
+            };
+            n
+        };
+        let first = embedded(note("deploy", "Deploy", "alpha", &[]));
+        assert!(
+            backend
+                .insert_with_vectors(&first, Some(&[vec![1.0, 0.0]]))
+                .expect("insert")
+        );
+
+        let other = SqliteBackend::open(&dir.path().join(DB_FILE)).expect("second connection");
+        let second = embedded(note("deploy", "Deploy", "omega", &[]));
+        assert!(
+            !other
+                .insert_with_vectors(&second, Some(&[vec![0.0, 1.0]]))
+                .expect("insert"),
+            "an insert replaced the note that already held the id"
+        );
+
+        assert_eq!(backend.count().expect("count"), 1);
+        assert_eq!(backend.get("deploy").expect("get"), Some(first));
+        assert_eq!(
+            backend.get_vectors("deploy").expect("vectors"),
+            Some(("m".to_string(), vec![vec![1.0, 0.0]]))
+        );
+        assert_eq!(backend.search_text("alpha", 5).expect("search").len(), 1);
+        assert!(backend.search_text("omega", 5).expect("search").is_empty());
     }
 
     #[test]
