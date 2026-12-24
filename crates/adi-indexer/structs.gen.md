@@ -909,7 +909,7 @@ pub struct SearchOptions {
 pub struct UsearchIndex {
     index: Mutex<Index>,
     path: PathBuf,
-    dimensions: usize,
+    options: IndexOptions,
 }
 ```
 

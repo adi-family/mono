@@ -11075,7 +11075,7 @@ mod tests {
         assert!(run.running, "its process is this one");
         assert!(Agents::session_is_alive(&sessions, &whole));
 
-        let _ = std::fs::remove_dir_all(sessions.dir());
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// ADI-MONO-218: the race `launch_run` leaves open between `create_as` and a runner's first
