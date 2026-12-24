@@ -31,6 +31,8 @@ Consequences worth knowing before they surprise you:
   of duplicating ~15 GB. They rebuild on disjoint edits, so they collide only on a cold start —
   when they do, the second one prints the lock message and waits. Splitting them is one more
   line in that hive.yaml if it ever matters.
+- The pre-commit hook builds and runs `adi-structs` in `target/hooks` (about 45 MB), so a commit
+  never queues behind a build.
 - rust-analyzer already runs its `cargo check` in `target/flycheck0`, which is its own build
   directory and its own lock. To take the rest of an IDE out of the shared dir, give it
   `CARGO_TARGET_DIR` in its own environment (`"rust-analyzer.cargo.targetDir": true` for RA;

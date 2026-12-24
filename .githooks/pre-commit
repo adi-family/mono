@@ -148,7 +148,9 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 # Build quietly the first time, then it is a freshness check and a few hundred lines of parsing.
-if ! cargo run -q -p adi-structs -- "${page_crates[@]}" >/dev/null; then
+# In a build directory of its own: cargo locks the one it uses, so in a shared one the commit would
+# wait for whatever build is running there.
+if ! CARGO_TARGET_DIR="$repo_root/target/hooks" cargo run -q -p adi-structs -- "${page_crates[@]}" >/dev/null; then
     echo "pre-commit: adi-structs failed; structs.gen.md not refreshed." >&2
     exit 1
 fi
