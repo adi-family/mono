@@ -112,17 +112,42 @@ pub struct SqliteStorage {
 impl SqliteStorage {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-
-        // WAL so a reader (a search) and the writer (an indexing run) don't block each other.
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
-        )?;
-
+        Self::configure(&conn)?;
         Self::run_migrations(&conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Open a database that has the schema of this build, or `None` if it would have to be created
+    /// or migrated first.
+    ///
+    /// For a caller without the project lock: the migrations of two processes run into each other.
+    pub(crate) fn open_if_current(path: &Path) -> Result<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open(path)?;
+        if !crate::migrations::is_current(&conn, &migrations()) {
+            return Ok(None);
+        }
+        // Not before the check: a database that is still being created may not be in WAL mode yet,
+        // and switching it would get in its creator's way.
+        Self::configure(&conn)?;
+
+        Ok(Some(Self {
+            conn: Mutex::new(conn),
+        }))
+    }
+
+    fn configure(conn: &Connection) -> Result<()> {
+        // WAL so a reader (a search) and the writer (an indexing run) don't block each other.
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        )?;
+
+        Ok(())
     }
 
     /// The connection, with a mutex poisoned by a panicking holder reported as [`Error::Storage`].

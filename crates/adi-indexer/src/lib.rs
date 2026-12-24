@@ -128,6 +128,7 @@ pub struct Indexer {
     parser: Arc<dyn Parser>,
     index: Arc<dyn VectorIndex>,
     cache: Arc<GlobalCache>,
+    opened_during_run: bool,
 }
 
 impl Indexer {
@@ -147,6 +148,10 @@ impl Indexer {
     ///
     /// An index another model built opens too, whatever its width: only [`search`](Self::search)
     /// needs the two to match, and [`index`](Self::index) rebuilds it for this embedder.
+    ///
+    /// An index that somebody is updating opens too, see
+    /// [`opened_during_run`](Self::opened_during_run), unless it would have to be created or
+    /// migrated first: that is [`Error::Locked`].
     pub async fn open_with_embedder(
         project_path: &Path,
         embedder: Arc<dyn Embedder>,
@@ -230,7 +235,14 @@ impl Indexer {
         }
         // Serialize handle creation and recovery with indexing, so opening cannot replay a
         // journal against an older native vector snapshot while another run commits changes.
-        let _project_lock = indexer::lock_project(project_path)?;
+        //
+        // A run keeps the lock for minutes, though, and what it has committed can be read all that
+        // time: SQLite shows a reader the last commit, and the vector file is replaced by a rename.
+        // So an open that does not get the lock goes on without it, and repairs nothing.
+        let project_lock = match indexer::lock_project_within(project_path, indexer::OPEN_WAIT) {
+            Err(Error::Locked) => None,
+            lock => Some(lock?),
+        };
         let adi_dir = project_path.join(".adi");
         let tree_dir = paths::index_dir(project_path);
 
@@ -238,7 +250,11 @@ impl Indexer {
         std::fs::create_dir_all(&tree_dir)?;
         std::fs::create_dir_all(tree_dir.join("embeddings"))?;
 
-        let storage = SqliteStorage::open(&tree_dir.join("index.sqlite"))?;
+        let database = tree_dir.join("index.sqlite");
+        let storage = match project_lock {
+            Some(_) => SqliteStorage::open(&database)?,
+            None => SqliteStorage::open_if_current(&database)?.ok_or(Error::Locked)?,
+        };
         let parser = parser::TreeSitterParser::new();
         let index = search::usearch::UsearchIndex::open_stored(
             &tree_dir.join("embeddings"),
@@ -247,7 +263,9 @@ impl Indexer {
             config.index.hnsw_ef_construction,
             config.index.hnsw_ef_search,
         )?;
-        indexer::recover_index(&storage, &index)?;
+        if project_lock.is_some() {
+            indexer::recover_index(&storage, &index)?;
+        }
 
         Ok(Self {
             project_path: project_path.to_path_buf(),
@@ -257,6 +275,7 @@ impl Indexer {
             parser: Arc::new(parser),
             index: Arc::new(index),
             cache: Arc::new(cache),
+            opened_during_run: project_lock.is_none(),
         })
     }
 
@@ -268,6 +287,13 @@ impl Indexer {
     #[must_use]
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Whether somebody else was indexing the project when this handle was opened. Its answers may
+    /// then lack what that run had not stored yet.
+    #[must_use]
+    pub fn opened_during_run(&self) -> bool {
+        self.opened_during_run
     }
 
     /// The languages this build can parse.

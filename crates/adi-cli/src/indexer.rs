@@ -222,7 +222,9 @@ fn index(path: Option<&Path>, json: bool) -> Result<(), String> {
         let status = indexer
             .status()
             .map_err(|e| format!("status failed: {e}"))?;
-        refuse_to_drop_vectors(indexer.vector_count(), &status.embedding_model, &error)?;
+        // The other run goes on storing vectors until this one gets its turn.
+        let vectors = (!indexer.opened_during_run()).then(|| indexer.vector_count());
+        refuse_to_drop_vectors(vectors, &status.embedding_model, &error)?;
         report_text_only(&error);
     }
     let progress = block_on(indexer.index()).map_err(|e| format!("indexing failed: {e}"))?;
@@ -599,16 +601,23 @@ fn tree(path: Option<&Path>, json: bool) -> Result<(), String> {
 }
 
 /// Refuse an `index` run that would go on without its embedding backend at the cost of the
-/// `vectors` the index holds.
+/// `vectors` the index holds, or may hold: `None` while another process is indexing.
 ///
 /// To the indexer a run without an embedder is a change of model like any other, so it drops what
 /// the `model` on record made. An index that has no vectors loses nothing by it, and one that is
 /// text only already is not changing its model.
 fn refuse_to_drop_vectors(
-    vectors: usize,
+    vectors: Option<usize>,
     model: &str,
     error: &adi_embeddings::Error,
 ) -> Result<(), String> {
+    let Some(vectors) = vectors else {
+        return Err(format!(
+            "embedding backend registry: {error} — not indexing, because another process is \
+             indexing this project, and a run without a backend would drop any vectors it stores; \
+             try again when it is done"
+        ));
+    };
     if vectors == 0 || model == NoEmbedder.model_name() {
         return Ok(());
     }
@@ -625,7 +634,11 @@ fn open(path: Option<&Path>) -> Result<Indexer, String> {
     if let Some(error) = unresolved {
         report_text_only(&error);
     }
-    open_with(path, embedder)
+    let indexer = open_with(path, embedder)?;
+    if indexer.opened_during_run() {
+        eprintln!("another process is indexing this project — results may be partial");
+    }
+    Ok(indexer)
 }
 
 fn open_with(path: Option<&Path>, embedder: Arc<dyn Embedder>) -> Result<Indexer, String> {
@@ -780,16 +793,22 @@ mod tests {
     fn an_index_run_without_its_backend_is_refused_only_over_vectors_it_would_drop() {
         let error = adi_embeddings::Error::Unassigned("indexer".into());
 
-        let refusal = refuse_to_drop_vectors(3, "jina", &error)
+        let refusal = refuse_to_drop_vectors(Some(3), "jina", &error)
             .expect_err("the run would have dropped the vectors jina made");
         assert!(refusal.contains(&error.to_string()), "{refusal}");
         assert!(refusal.contains("3 vector(s)"), "{refusal}");
 
         // Never indexed, or only by a backend that did not answer: both report a model.
-        assert_eq!(refuse_to_drop_vectors(0, "jina", &error), Ok(()));
-        assert_eq!(refuse_to_drop_vectors(0, "none", &error), Ok(()));
+        assert_eq!(refuse_to_drop_vectors(Some(0), "jina", &error), Ok(()));
+        assert_eq!(refuse_to_drop_vectors(Some(0), "none", &error), Ok(()));
         // Text only already. An older build kept the vectors of files it failed to read then.
-        assert_eq!(refuse_to_drop_vectors(3, "none", &error), Ok(()));
+        assert_eq!(refuse_to_drop_vectors(Some(3), "none", &error), Ok(()));
+
+        // A run that has just begun has not put its own model on record yet.
+        let refusal = refuse_to_drop_vectors(None, "none", &error)
+            .expect_err("the other run may be storing vectors");
+        assert!(refusal.contains(&error.to_string()), "{refusal}");
+        assert!(refusal.contains("another process"), "{refusal}");
     }
 
     #[test]

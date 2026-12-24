@@ -6,7 +6,7 @@
 
 mod runner;
 
-pub use runner::{SqlMigration, run};
+pub use runner::{SqlMigration, is_current, run};
 
 /// Every migration, in order. The runner refuses a set whose versions are not 1..=n.
 pub fn migrations() -> Vec<SqlMigration> {

@@ -37,13 +37,7 @@ pub fn run(conn: &Connection, migrations: &[SqlMigration]) -> Result<usize> {
         [],
     )?;
 
-    let current: i64 = conn
-        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-            row.get::<_, Option<i64>>(0)
-        })
-        .unwrap_or(None)
-        .unwrap_or(0);
-
+    let current = current_version(conn);
     let mut pending: Vec<&SqlMigration> =
         migrations.iter().filter(|m| m.version > current).collect();
     pending.sort_by_key(|m| m.version);
@@ -58,6 +52,21 @@ pub fn run(conn: &Connection, migrations: &[SqlMigration]) -> Result<usize> {
     }
 
     Ok(pending.len())
+}
+
+/// Whether [`run`] would have nothing to apply. Only reads.
+pub fn is_current(conn: &Connection, migrations: &[SqlMigration]) -> bool {
+    let current = current_version(conn);
+    migrations.iter().all(|m| m.version <= current)
+}
+
+/// The latest version on record, 0 if there is no record.
+fn current_version(conn: &Connection) -> i64 {
+    conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+        row.get::<_, Option<i64>>(0)
+    })
+    .unwrap_or(None)
+    .unwrap_or(0)
 }
 
 fn apply(conn: &Connection, migration: &SqlMigration) -> Result<()> {

@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 /// Number of symbols stored by a file replacement (zero when unchanged).
@@ -53,7 +54,19 @@ struct FileProcessResult {
 /// override would otherwise apply to it too.
 pub const PIPELINE_VERSION: u32 = 5;
 
+/// How long an open waits for the project lock. Another open is normally done with it sooner, so
+/// whoever has it for longer is taken to be indexing. The tests of this crate hold it on purpose.
+pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 });
+
+/// How long a run waits for the project lock, which any command takes for a moment to open.
+const RUN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+
+/// How long to leave a held lock alone before it is tried again.
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+
 /// Serialize loading, replay, and saving across independently opened project handles.
+///
+/// [`Error::Locked`] if another one has the lock.
 pub(crate) fn lock_project(project_path: &Path) -> Result<std::fs::File> {
     let directory = project_path.join(".adi/tree");
     std::fs::create_dir_all(&directory)?;
@@ -63,17 +76,35 @@ pub(crate) fn lock_project(project_path: &Path) -> Result<std::fs::File> {
         .create(true)
         .truncate(false)
         .open(directory.join("write.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
-        Error::Index(format!(
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(file),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Err(Error::Locked)
+        }
+        Err(error) => Err(Error::Index(format!(
             "Could not acquire project index writer lock: {error}"
-        ))
-    })?;
-    Ok(file)
+        ))),
+    }
 }
 
-/// Recover derived stores before use. The caller must hold the project writer lock.
+/// [`lock_project`] that waits for up to `limit` while another handle has the lock.
+pub(crate) fn lock_project_within(project_path: &Path, limit: Duration) -> Result<std::fs::File> {
+    while_locked(limit, || lock_project(project_path))
+}
+
+fn while_locked<T>(limit: Duration, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    loop {
+        match attempt() {
+            Err(Error::Locked) if start.elapsed() < limit => std::thread::sleep(LOCK_RETRY),
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Recover derived stores before use. The caller must hold the project writer lock, and have
+/// loaded `index` since it got it.
 pub(crate) fn recover_index(storage: &dyn Storage, index: &dyn VectorIndex) -> Result<()> {
-    index.reload()?;
     if storage.references_dirty()? {
         rebuild_references(storage)?;
     }
@@ -215,7 +246,8 @@ pub async fn index_project(
     info!("Starting project indexing: {}", project_path.display());
 
     config.validate_runtime()?;
-    let _project_lock = lock_project(project_path)?;
+    let _project_lock = lock_project_within(project_path, RUN_WAIT)?;
+    index.reload()?;
     recover_index(storage.as_ref(), index.as_ref())?;
 
     // The walk comes first: a bad ignore rule has to fail the run before `start_over` has emptied
@@ -374,7 +406,8 @@ pub async fn reindex_paths(
     info!("Re-indexing {} paths", paths.len());
 
     config.validate_runtime()?;
-    let project_lock = lock_project(project_path)?;
+    let project_lock = lock_project_within(project_path, RUN_WAIT)?;
+    index.reload()?;
     recover_index(storage.as_ref(), index.as_ref())?;
     let mut requested = Vec::new();
     for path in paths {

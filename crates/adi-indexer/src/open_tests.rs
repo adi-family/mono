@@ -245,9 +245,18 @@ impl Reopened {
     }
 
     fn open(&self, embedder: impl Embedder + 'static) -> Indexer {
+        self.try_open(embedder)
+            .expect("no change of model may lock the project")
+    }
+
+    fn try_open(&self, embedder: impl Embedder + 'static) -> Result<Indexer> {
         let cache = GlobalCache::open_at(self.cache.path()).unwrap();
         Indexer::open_with_cache(self.dir.path(), Arc::new(embedder), cache)
-            .expect("no change of model may lock the project")
+    }
+
+    /// What an indexing run holds from its start to its end.
+    fn lock(&self) -> std::fs::File {
+        indexer::lock_project(self.dir.path()).unwrap()
     }
 
     fn index(&self, indexer: &Indexer) {
@@ -426,4 +435,102 @@ fn vectors_a_first_run_left_in_the_journal_do_not_lock_out_another_width() {
     project.index(&indexer);
     assert_eq!(project.search(&indexer).unwrap(), ["example"]);
     assert_eq!(indexer.index.count(), 1);
+}
+
+#[test]
+fn a_project_can_be_read_but_not_indexed_while_it_is_being_indexed() {
+    let project = Reopened::new();
+    let first = project.open(SmallEmbedder);
+    assert!(!first.opened_during_run());
+    project.index(&first);
+
+    let run = project.lock();
+    let reader = project
+        .try_open(SmallEmbedder)
+        .expect("what the run has committed can be read");
+    assert!(reader.opened_during_run());
+    let symbols = project
+        .runtime
+        .block_on(reader.search_symbols("example", 5))
+        .unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(project.search(&reader).unwrap(), ["example"]);
+
+    std::fs::write(project.dir.path().join("lib.rs"), "pub fn changed() {}\n").unwrap();
+    assert!(matches!(
+        project.runtime.block_on(reader.index()),
+        Err(Error::Locked)
+    ));
+    assert_eq!(project.search(&reader).unwrap(), ["example"]);
+
+    drop(run);
+    project.index(&reader);
+    assert_eq!(project.search(&reader).unwrap(), ["changed"]);
+    assert!(!project.open(SmallEmbedder).opened_during_run());
+}
+
+#[test]
+fn an_open_during_a_run_leaves_the_repairs_to_the_run() {
+    let project = Reopened::new();
+    let indexer = project.open(SmallEmbedder);
+    project.index(&indexer);
+    let symbol = indexer.find_symbols_by_name("example").unwrap().remove(0);
+
+    // As a run has it between two checkpoints.
+    let storage = indexer.storage();
+    storage.set_references_dirty(true).unwrap();
+    storage
+        .queue_vector_update(symbol.id, Some(&[1.0; 4]))
+        .unwrap();
+
+    let run = project.lock();
+    project.open(SmallEmbedder);
+    assert!(storage.references_dirty().unwrap());
+    assert_eq!(storage.pending_vector_updates().unwrap().len(), 1);
+
+    drop(run);
+    project.open(SmallEmbedder);
+    assert!(!storage.references_dirty().unwrap());
+    assert!(storage.pending_vector_updates().unwrap().is_empty());
+}
+
+#[test]
+fn an_open_during_a_run_neither_creates_nor_migrates_the_database() {
+    let project = Reopened::new();
+    let database = paths::index_dir(project.dir.path()).join("index.sqlite");
+    let run = project.lock();
+    assert!(matches!(
+        project.try_open(SmallEmbedder),
+        Err(Error::Locked)
+    ));
+    assert!(!database.exists());
+    drop(run);
+    project.index(&project.open(SmallEmbedder));
+
+    // As a build older than the vector journal leaves it.
+    project
+        .database()
+        .execute_batch(
+            "DROP TABLE vector_updates; DELETE FROM schema_migrations WHERE version >= 5;",
+        )
+        .unwrap();
+    let version = || {
+        project
+            .database()
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let run = project.lock();
+    assert!(matches!(
+        project.try_open(SmallEmbedder),
+        Err(Error::Locked)
+    ));
+    assert_eq!(version(), 4);
+
+    drop(run);
+    let indexer = project.open(SmallEmbedder);
+    assert!(version() >= 5);
+    assert_eq!(project.search(&indexer).unwrap(), ["example"]);
 }

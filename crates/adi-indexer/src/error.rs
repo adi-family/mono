@@ -30,6 +30,12 @@ pub enum Error {
     #[error("Index error: {0}")]
     Index(String),
 
+    /// Another handle has the project's writer lock.
+    #[error(
+        "Index error: Could not acquire project index writer lock: another process is indexing"
+    )]
+    Locked,
+
     #[error("Storage error: {0}")]
     Storage(String),
 

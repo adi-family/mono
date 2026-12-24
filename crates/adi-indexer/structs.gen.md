@@ -462,6 +462,8 @@ pub enum Error {
     Embedding(String),
     #[error("Index error: {0}")]
     Index(String),
+    #[error( "Index error: Could not acquire project index writer lock: another process is indexing" )]
+    Locked,
     #[error("Storage error: {0}")]
     Storage(String),
     #[error("Not found: {0}")]
@@ -816,6 +818,7 @@ pub struct Indexer {
     parser: Arc<dyn Parser>,
     index: Arc<dyn VectorIndex>,
     cache: Arc<GlobalCache>,
+    opened_during_run: bool,
 }
 ```
 

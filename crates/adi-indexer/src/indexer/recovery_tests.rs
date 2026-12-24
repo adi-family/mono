@@ -1,11 +1,13 @@
-use super::{index_project, reindex_paths};
+use super::{index_project, lock_project, reindex_paths, while_locked};
 use crate::cache::GlobalCache;
 use crate::config::Config;
 use crate::embed::{EmbedError, Embedder};
+use crate::error::Error;
 use crate::parser::{Parser, TreeSitterParser};
 use crate::search::{VectorIndex, usearch::UsearchIndex};
 use crate::storage::{Storage, sqlite::SqliteStorage};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug)]
 struct RecoveryEmbedder;
@@ -179,4 +181,33 @@ fn reopening_repairs_dirty_references_without_an_indexing_run() {
             assert_eq!(native.count(), 2);
         }
     }
+}
+
+#[test]
+fn a_held_lock_is_tried_again_until_it_is_free_or_the_time_is_up() {
+    let project = tempfile::tempdir().unwrap();
+    let mut held = Some(lock_project(project.path()).unwrap());
+
+    let mut attempts = 0;
+    let lock = while_locked(Duration::from_secs(60), || {
+        attempts += 1;
+        let lock = lock_project(project.path());
+        drop(held.take());
+        lock
+    })
+    .expect("nobody has the lock at the second attempt");
+    assert_eq!(attempts, 2);
+
+    let attempt = while_locked(Duration::ZERO, || lock_project(project.path()));
+    assert!(matches!(attempt, Err(Error::Locked)));
+    drop(lock);
+
+    // Waiting would not make any other failure go away.
+    let mut attempts = 0;
+    let attempt = while_locked(Duration::from_secs(60), || {
+        attempts += 1;
+        Err::<(), _>(Error::Storage("disk I/O error".into()))
+    });
+    assert!(matches!(attempt, Err(Error::Storage(_))));
+    assert_eq!(attempts, 1);
 }
