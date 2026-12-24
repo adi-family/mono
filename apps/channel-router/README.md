@@ -51,9 +51,10 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   `TELEGRAM_BOT_USERNAME` (public) builds `t.me/<bot>?start=<code>` install links. One bot token,
   a Worker secret, shared by every workspace -- sorry, every chat. `setThinking` is
   `sendChatAction` with `action: "typing"` -- there's no cancel call, so clearing (`status: ""`)
-  is a no-op. In a group with topics a reply goes to the topic the question was asked in, or to the
-  group itself if Telegram refuses that, as it does once the topic is closed or deleted. Telegram
-  refuses a message over 4096 characters, so a longer reply goes out as several, each ending at a
+  is a no-op. In a group with topics a reply goes to the topic the question was asked in, and the
+  router's own answer to a link code to the one the code was sent in, or to the group itself if
+  Telegram refuses that, as it does once the topic is closed or deleted. Telegram refuses a message
+  over 4096 characters, so a longer reply goes out as several, each ending at a
   blank line, a newline or a space where there is one; ten at most, and a reply that needs more ends
   with a note that the rest was cut. Only text is forwarded (the only address Telegram has for a
   file contains the bot's token): for a photo, a document, a voice message, a sticker, a location

@@ -48,6 +48,7 @@ import type {
   ChannelMessage,
   Connection,
   Env,
+  LinkAttempt,
   OutboundReply,
   Target,
 } from "./types";
@@ -328,9 +329,9 @@ async function handleWebhook(
     return json({ ok: true });
   }
 
-  const linkCode = adapter.extractLinkCode?.(payload) ?? null;
-  if (linkCode !== null) {
-    return handleLinkAttempt(adapter, providerId, linkCode, routingKey, env, now);
+  const attempt = adapter.extractLinkCode?.(payload) ?? null;
+  if (attempt) {
+    return handleLinkAttempt(adapter, providerId, attempt, routingKey, env, now);
   }
 
   const row = await env.ROUTING_KEYS.prepare(
@@ -410,18 +411,21 @@ async function resolveSenderNames(
 async function handleLinkAttempt(
   adapter: ChannelAdapter,
   providerId: string,
-  code: string,
+  { code, thread }: LinkAttempt,
   routingKey: string,
   env: Env,
   now: number,
 ): Promise<Response> {
   if (!code) return json({ ok: true }); // a bare /start with no code -- nothing to link yet
 
+  const answer = (text: string) =>
+    sendBestEffort(adapter, providerId, { routingKey, thread, text }, env);
+
   const payload = await consumeLinkCode(env, code, Math.floor(now / 1000));
   if (!payload || payload.provider !== providerId) {
     // Still ack the webhook so the service doesn't retry it -- but say so in the chat: silence
     // here reads as "the bot is broken", and the human's only fix is a fresh `connect`.
-    await sendBestEffort(adapter, providerId, routingKey, env, deadLinkText(providerId));
+    await answer(deadLinkText(providerId));
     return json({ ok: true });
   }
 
@@ -431,11 +435,7 @@ async function handleLinkAttempt(
   // check below only has teeth against a *different* node.
   const existingOwner = await routingKeyOwner(env, providerId, routingKey);
   if (existingOwner && existingOwner !== payload.node) {
-    await sendBestEffort(
-      adapter,
-      providerId,
-      routingKey,
-      env,
+    await answer(
       "This chat is already connected to another ADI. Its owner has to disconnect it first.",
     );
     return json({ ok: true });
@@ -455,11 +455,7 @@ async function handleLinkAttempt(
   // replaces a row it already owns, so the rare loser here gets told the truth instead of
   // silently taking over a chat the other node's DO now also believes is linked to it.
   const claimed = await claimRoutingKey(env, providerId, routingKey, payload.node);
-  await sendBestEffort(
-    adapter,
-    providerId,
-    routingKey,
-    env,
+  await answer(
     claimed
       ? "Linked. You can talk to the agent here now."
       : "This chat is already connected to another ADI. Its owner has to disconnect it first.",
@@ -473,14 +469,13 @@ async function handleLinkAttempt(
 async function sendBestEffort(
   adapter: ChannelAdapter,
   providerId: string,
-  routingKey: string,
+  reply: OutboundReply,
   env: Env,
-  text: string,
 ): Promise<void> {
   const credential = await resolveCredential(providerId, env, null);
   if (!credential) return;
   try {
-    await adapter.send({ routingKey, text }, credential);
+    await adapter.send(reply, credential);
   } catch {
     // Best-effort by contract, see above.
   }

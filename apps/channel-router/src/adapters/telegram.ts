@@ -120,6 +120,11 @@ function messageOf(update: TelegramUpdate): { message: TelegramMessage; rawKind:
   return null;
 }
 
+/** The thread key: the chat, or `chat:topic`, which `send` and `setThinking` take apart again. */
+function threadKey({ chat, message_thread_id }: TelegramMessage): string {
+  return message_thread_id != null ? `${chat.id}:${message_thread_id}` : String(chat.id);
+}
+
 function startCommandArg(text: string): string | null {
   const match = /^\/start(?:@\w+)?(?:\s+(\S+))?/.exec(text.trim());
   if (!match) return null;
@@ -262,7 +267,8 @@ export const telegramAdapter: ChannelAdapter = {
   extractLinkCode(payload) {
     const found = messageOf(payload as TelegramUpdate);
     if (!found) return null;
-    return startCommandArg(writtenIn(found.message));
+    const code = startCommandArg(writtenIn(found.message));
+    return code === null ? null : { code, thread: threadKey(found.message) };
   },
 
   async normalize(payload, connection) {
@@ -287,18 +293,13 @@ export const telegramAdapter: ChannelAdapter = {
     // as an edit what nobody typed, too: every step of a live location, every new score in a game.
     if (!written && rawKind === "edited_message") return [];
 
-    const thread =
-      message.message_thread_id != null
-        ? `${message.chat.id}:${message.message_thread_id}`
-        : String(message.chat.id);
-
     return [
       {
         v: 1,
         id: `telegram:${update.update_id}`,
         provider: "telegram",
         connection,
-        thread,
+        thread: threadKey(message),
         sender: {
           id: String(message.from?.id ?? message.chat.id),
           name: message.from?.username ?? message.from?.first_name ?? "unknown",

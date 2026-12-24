@@ -71,12 +71,18 @@ describe("telegram routingKey", () => {
 describe("telegram extractLinkCode", () => {
   it("extracts the code from /start <code>", () => {
     const payload = update({ message_id: 1, chat: { id: 555 }, text: "/start abc123" });
-    expect(telegramAdapter.extractLinkCode!(payload)).toBe("abc123");
+    expect(telegramAdapter.extractLinkCode!(payload)).toEqual({ code: "abc123", thread: "555" });
   });
 
-  it("returns an empty string for a bare /start", () => {
+  it("says which topic the code was sent in", () => {
+    const chat = { id: 555 };
+    const payload = update({ message_id: 1, chat, message_thread_id: 7, text: "/start abc123" });
+    expect(telegramAdapter.extractLinkCode!(payload)).toEqual({ code: "abc123", thread: "555:7" });
+  });
+
+  it("returns an empty code for a bare /start", () => {
     const payload = update({ message_id: 1, chat: { id: 555 }, text: "/start" });
-    expect(telegramAdapter.extractLinkCode!(payload)).toBe("");
+    expect(telegramAdapter.extractLinkCode!(payload)).toEqual({ code: "", thread: "555" });
   });
 
   it("returns null for an ordinary message", () => {
@@ -89,7 +95,7 @@ describe("telegram extractLinkCode", () => {
     const command = { type: "bot_command", text: "/start@AdiBot", bot_command: "/start@AdiBot" };
     const blocks = [{ type: "paragraph", text: [command, " abc123"] }];
     const payload = update({ message_id: 1, chat: { id: 555 }, rich_message: { blocks } });
-    expect(telegramAdapter.extractLinkCode!(payload)).toBe("abc123");
+    expect(telegramAdapter.extractLinkCode!(payload)).toEqual({ code: "abc123", thread: "555" });
     expect(await telegramAdapter.normalize(payload, "conn-1")).toEqual([]);
   });
 });

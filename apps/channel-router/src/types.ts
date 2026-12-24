@@ -107,6 +107,14 @@ export interface OutboundReply {
   text: string;
 }
 
+/** What a chat sends to be linked. */
+export interface LinkAttempt {
+  /** Empty if none was given. */
+  code: string;
+  /** Where to answer, as in {@link OutboundReply}. */
+  thread: string;
+}
+
 /**
  * One file per service. `verify`/`routingKey` run before anything else
  * touches a webhook body.
@@ -132,7 +140,7 @@ export interface ChannelAdapter {
   send(reply: OutboundReply, credential: unknown): Promise<void>;
   /** Returns the link code if `payload` is a link attempt (e.g. Telegram's `/start <code>`),
    * else `null`. Absent entirely for a provider whose link flow is a real redirect (Slack). */
-  extractLinkCode?(payload: unknown): string | null;
+  extractLinkCode?(payload: unknown): LinkAttempt | null;
   /** Returns Slack's `url_verification` challenge if `payload` is one, else `null` -- the
    * webhook handler must echo it back verbatim instead of routing the payload anywhere. Absent
    * for a provider with no such handshake (Telegram). */

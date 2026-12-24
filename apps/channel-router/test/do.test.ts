@@ -287,6 +287,36 @@ describe("Telegram 'Add to a group' (ADI-MONO-125)", () => {
       .first<{ node_id: string }>();
     expect(row?.node_id).toBe(node);
   });
+
+  it("answers a code in the topic it was sent in, whatever comes of it", async () => {
+    const id = -1_023_001;
+    const start = (code: string, updateId: number) =>
+      webhook({
+        update_id: updateId,
+        message: {
+          message_id: updateId,
+          message_thread_id: 7,
+          chat: { id, is_forum: true },
+          text: `/start@TestAdiBot ${code}`,
+        },
+      });
+    const first = await register(`node-topic-link-${Math.random()}`);
+    const second = await register(`node-topic-steal-${Math.random()}`);
+
+    await start(first.link_code, 1);
+    await start(first.link_code, 2);
+    await start(second.link_code, 3);
+
+    const sent = fetchMock.mock.calls.map(([, init]) =>
+      JSON.parse((init as RequestInit).body as string),
+    );
+    const inTopic = { chat_id: String(id), message_thread_id: 7 };
+    expect(sent).toEqual([
+      { ...inTopic, text: expect.stringMatching(/^Linked/) },
+      { ...inTopic, text: expect.stringMatching(/expired or was already used/) },
+      { ...inTopic, text: expect.stringMatching(/already connected to another ADI/) },
+    ]);
+  });
 });
 
 describe("routing", () => {
