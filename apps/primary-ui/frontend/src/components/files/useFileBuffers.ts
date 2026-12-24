@@ -394,6 +394,12 @@ export function useFileBuffers(params: {
     await refetchGit();
   }
 
+  /** Drops the unsaved edits: with no baseline, the effects above load what was read last. */
+  function handleDiscard() {
+    setBaseline(null);
+    setOfficeBaseline(null);
+  }
+
   return {
     buffer,
     setBuffer,
@@ -428,5 +434,6 @@ export function useFileBuffers(params: {
     handleRedo,
     handleSave,
     handleReload,
+    handleDiscard,
   };
 }

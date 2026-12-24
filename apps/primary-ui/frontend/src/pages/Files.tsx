@@ -16,6 +16,8 @@ import { parseGitTargetRef } from "../components/files/files-git-utils";
 import { useFileBuffers } from "../components/files/useFileBuffers";
 import { useFileShortcuts } from "../components/files/useFileShortcuts";
 import { useRequestedPath } from "../components/files/useRequestedPath";
+import { useUnsavedGuard } from "../components/files/useUnsavedGuard";
+import { ConfirmDialog } from "../components/settings/ConfirmDialog";
 import {
   defaultModeForKind,
   fileKindForPath,
@@ -39,7 +41,9 @@ import { useFilesSource } from "../lib/files-source";
 import { useLinkedMachine } from "../lib/linked-machine";
 
 export function Files() {
-  const source = useLinkedMachine(useFilesSource);
+  const chosenSource = useLinkedMachine(useFilesSource);
+  // The machine of the open file. It follows the choice below, once there are no unsaved edits.
+  const [source, setSource] = useState(chosenSource);
   const { path: activePath, comparePath, gitRef, invalid, requestedMode } = useRequestedPath();
   const [diffTargets, setDiffTargets] = useState<{
     key: string;
@@ -165,6 +169,8 @@ export function Files() {
       }
     },
   });
+  if (source !== chosenSource && !buffers.dirty) setSource(chosenSource);
+  const guard = useUnsavedGuard({ dirty: buffers.dirty, path: activePath, source, chosenSource });
 
   function handleModeChange(next: FileViewMode) {
     if (!support[next]) return;
@@ -267,7 +273,8 @@ export function Files() {
 
   useFileShortcuts({
     enabled: Boolean(activePath) && !isSqliteKind,
-    isEditableMode,
+    // Undo in the question would take back the edits that it is about.
+    isEditableMode: isEditableMode && !guard.asking,
     dirty: buffers.dirty,
     saving: buffers.saving,
     canUndo: buffers.canUndo,
@@ -419,6 +426,18 @@ export function Files() {
           delimitedWorkbook={buffers.delimitedWorkbook}
           editorContainerRef={editorContainerRef}
         />
+      )}
+
+      {guard.asking && (
+        <ConfirmDialog
+          title={`Leave “${fileNameOf(activePath)}” without saving?`}
+          confirmLabel="Discard changes"
+          busy={false}
+          onConfirm={buffers.handleDiscard}
+          onClose={guard.stay}
+        >
+          Your changes to this file will be lost.
+        </ConfirmDialog>
       )}
     </main>
   );

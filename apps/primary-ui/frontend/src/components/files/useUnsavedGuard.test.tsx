@@ -1,0 +1,549 @@
+/// <reference types="node" />
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  BrowserRouter,
+  Link,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  type NavigateFunction,
+} from "react-router-dom";
+
+import { ChatSelectionProvider } from "../../lib/app-chat-selection";
+import { setFilesSource } from "../../lib/files-source";
+import { Files } from "../../pages/Files";
+import { FilesSidebar } from "../FilesSidebar";
+import { NodeSelector } from "../NodeSelector";
+
+type Listener = (event: object) => void;
+
+/** As much of a DOM node as React draws the page with and a test clicks and types in. */
+class FakeNode {
+  namespaceURI = "http://www.w3.org/1999/xhtml";
+  style = {};
+  value = "";
+  attributes: Record<string, string> = {};
+  parentNode?: FakeNode;
+  childNodes: FakeNode[] = [];
+  listeners: [type: string, listener: Listener][] = [];
+  constructor(
+    readonly ownerDocument: object,
+    readonly nodeName: string,
+    readonly nodeType = 1,
+    public nodeValue = "",
+  ) {}
+  get tagName() {
+    return this.nodeName;
+  }
+  /** How React gives a new text area its text. */
+  set defaultValue(text: string) {
+    this.value = text;
+  }
+  addEventListener(type: string, listener: Listener) {
+    this.listeners.push([type, listener]);
+  }
+  setAttribute(name: string, value: unknown) {
+    this.attributes[name] = String(value);
+  }
+  removeAttribute(name: string) {
+    delete this.attributes[name];
+  }
+  /** Outside a browser, React watches the field that has the focus as it did in Internet Explorer. */
+  attachEvent() {}
+  detachEvent() {}
+  focus() {}
+  showModal() {}
+  close() {}
+  querySelector() {
+    return null;
+  }
+  getBoundingClientRect() {
+    return { left: 0, bottom: 0, height: 0 };
+  }
+  appendChild(child: FakeNode) {
+    this.insertBefore(child);
+  }
+  insertBefore(child: FakeNode, next?: FakeNode) {
+    child.parentNode?.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(next ? this.childNodes.indexOf(next) : this.childNodes.length, 0, child);
+  }
+  removeChild(child: FakeNode) {
+    this.childNodes.splice(this.childNodes.indexOf(child), 1);
+    child.parentNode = undefined;
+  }
+  get textContent(): string {
+    return this.nodeValue + this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(text: string) {
+    this.childNodes = [];
+    this.nodeValue = text;
+  }
+  find(matches: (node: FakeNode) => boolean): FakeNode | undefined {
+    for (const child of this.childNodes) {
+      const found = matches(child) ? child : child.find(matches);
+      if (found) return found;
+    }
+  }
+  fire(type: string) {
+    for (let node: FakeNode | undefined = this; node; node = node.parentNode)
+      for (const [each, listener] of node.listeners)
+        if (each === type) listener({ type, target: this, button: 0, preventDefault() {} });
+  }
+}
+
+/** A browser tab with the entries of its history, of which one is open. */
+function openTab(address: string) {
+  const entries: { state: unknown; url: URL }[] = [
+    { state: null, url: new URL(address, "http://app.adi") },
+  ];
+  let at = 0;
+  const unloadListeners = new Set<unknown>();
+  const tab = {
+    /** How many moves through the history have not arrived yet. */
+    moving: 0,
+    entries: () => entries.map(({ url }) => url.pathname + url.search + url.hash),
+    address: () => tab.entries()[at],
+    /** Whether anything listens for the tab to be closed or loaded again. */
+    guarded: () => unloadListeners.size > 0,
+    /** Whether the browser asks before it closes the tab. */
+    asksToClose: () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })),
+    /** Follows a link to a part of the page, which the router has no hand in. */
+    jump(hash: string) {
+      entries.splice((at += 1), Infinity, { state: null, url: new URL(hash, entries[at - 1].url) });
+      window.dispatchEvent(new Event("popstate"));
+    },
+  };
+  class Window extends EventTarget {
+    innerWidth = 1280;
+    innerHeight = 800;
+    HTMLIFrameElement = class {};
+    setTimeout = setTimeout;
+    clearTimeout = clearTimeout;
+    matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    get location() {
+      return entries[at].url;
+    }
+    history = {
+      get state() {
+        return entries[at].state;
+      },
+      pushState(state: unknown, _title: string, url: string) {
+        entries.splice((at += 1), Infinity, { state, url: new URL(url, entries[at - 1].url) });
+      },
+      replaceState(state: unknown, _title: string, url = "") {
+        entries[at] = { state, url: url ? new URL(url, entries[at].url) : entries[at].url };
+      },
+      go(steps: number) {
+        assert.ok(steps, "a history that goes nowhere loads the page again");
+        tab.moving += 1;
+        setTimeout(() => {
+          tab.moving -= 1;
+          if (!entries[at + steps]) return;
+          at += steps;
+          window.dispatchEvent(new Event("popstate"));
+        });
+      },
+    };
+    addEventListener(...args: Parameters<EventTarget["addEventListener"]>) {
+      if (args[0] === "beforeunload") unloadListeners.add(args[1]);
+      super.addEventListener(...args);
+    }
+    removeEventListener(...args: Parameters<EventTarget["removeEventListener"]>) {
+      if (args[0] === "beforeunload") unloadListeners.delete(args[1]);
+      super.removeEventListener(...args);
+    }
+  }
+  const window = new Window();
+  return { tab, window };
+}
+
+/**
+ * Goes from the chats to these addresses, with the page, the file tree and the topbar's picker as
+ * the app draws them. Every machine has the files `a.txt` and `b.txt`. They hold their name, and on
+ * another machine than this one its name too.
+ */
+async function openApp(context: TestContext, ...addresses: string[]) {
+  const { tab, window } = openTab("/chats");
+  const files = new Map<string, string>();
+  const gates: { write?: Promise<void> } = {};
+  const document = {
+    nodeType: 9,
+    title: "",
+    body: undefined as FakeNode | undefined,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: (tag: string) => new FakeNode(document, tag),
+    createElementNS: (_namespace: string, tag: string) => new FakeNode(document, tag),
+    createTextNode: (text: string) => new FakeNode(document, "#text", 3, text),
+  };
+  const body = (document.body = new FakeNode(document, "body"));
+  const container = new FakeNode(document, "div");
+  body.appendChild(container);
+  const globals: Record<string, unknown> = {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    document,
+    window,
+    HTMLElement: FakeNode,
+    fetch(url: string, init?: RequestInit) {
+      // The fleet never answers. The picker then offers this machine and the one the page is on.
+      const [, machine = "here", request] = /(?:\/node\/([^/]+)\/api)?\/fs\/(.+)$/.exec(url) ?? [];
+      if (!request) return new Promise(() => {});
+      const { path, content } = JSON.parse(String(init?.body)) as Record<string, string>;
+      const file = `${machine}:${path}`;
+      const original = machine === "here" ? path : `${path} on ${machine}`;
+      const answer = {
+        list: () => ({ entries: ["a.txt", "b.txt"].map((name) => ({ name, is_dir: false })) }),
+        read: () => ({ path, content: files.get(file) ?? original, size: 1 }),
+        "git-base": () => ({ path, in_git: false }),
+        write: () => ({ path, content: files.set(file, content).get(file), size: 1 }),
+      }[request]!;
+      return (gates[request as "write"] ?? Promise.resolve()).then(() => Response.json(answer()));
+    },
+  };
+  const originals = Object.keys(globals).map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  );
+  Object.assign(globalThis, globals);
+
+  const cache = new QueryClient();
+  let navigate!: NavigateFunction;
+  function App() {
+    navigate = useNavigate();
+    const { pathname } = useLocation();
+    return (
+      <ChatSelectionProvider>
+        <Link to="/chats?path=a.txt">Chats</Link>
+        <NodeSelector pathname={pathname} />
+        <Routes>
+          <Route path="/chats" element={<main>No file here</main>} />
+          <Route path="/messages" element={<Navigate to="/chats" replace />} />
+          <Route
+            path="/files/*"
+            element={
+              <>
+                <FilesSidebar />
+                <Files />
+              </>
+            }
+          />
+        </Routes>
+      </ChatSelectionProvider>
+    );
+  }
+  const root = createRoot(container as unknown as Element);
+  context.after(async () => {
+    await act(async () => root.unmount());
+    cache.clear();
+    // The module that holds a tab's machine is shared by every test file of a run.
+    setFilesSource();
+    for (const [name, original] of originals) {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  });
+
+  const fetching = () => cache.isFetching({ queryKey: ["files"] }) > 0;
+  /** Does something and waits until the page has nothing more to load and to draw. */
+  async function step(action: () => unknown) {
+    await act(async () => void action());
+    for (let turn = 0, busy = true; busy; turn += 1) {
+      assert.ok(turn < 1_000, "the page never settled");
+      busy = fetching() || tab.moving > 0;
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    }
+  }
+  const at = (what: string, matches: (node: FakeNode) => boolean) => {
+    const node = body.find(matches);
+    assert.ok(node, `the page has ${what}`);
+    return node;
+  };
+  const slot = (name: string) => (node: FakeNode) => node.attributes["data-slot"] === name;
+  const type = (field: FakeNode, text: string) => {
+    field.fire("focusin");
+    field.value = text;
+    field.fire("keyup");
+  };
+  const app = {
+    step,
+    tab,
+    files,
+    /** The text in the editor, if there is a file on the page. */
+    editor: () => body.find(slot("code-editor-input"))?.value,
+    /** The machine that the picker names. */
+    machine: () => at("a picker", slot("node-selector")).textContent,
+    question: () => body.find(slot("confirm-dialog"))?.textContent,
+    edit: (text: string) => step(() => type(at("an editor", slot("code-editor-input")), text)),
+    click: (label: string) =>
+      step(() =>
+        at(
+          `something to click called ${label}`,
+          (node) => /^(a|button)$/.test(node.nodeName) && node.textContent === label,
+        ).fire("click"),
+      ),
+    async openPath(path: string) {
+      await step(() => type(at("a path box", slot("files-path-input")), path));
+      await step(() => at("a form", (node) => node.nodeName === "form").fire("submit"));
+    },
+    async pick(machine: string) {
+      await step(() => at("a picker", slot("node-selector")).fire("click"));
+      const menu = at("a menu", slot("node-selector-menu"));
+      const item = menu.find((node) => node.nodeName === "button" && node.textContent === machine);
+      assert.ok(item, `the picker offers ${machine}`);
+      await step(() => item.fire("click"));
+    },
+    navigate: (to: string) => step(() => navigate(to)),
+    /** What the browser's Back and Forward do. */
+    go: (steps: number) => step(() => window.history.go(steps)),
+    jump: (hash: string) => step(() => tab.jump(hash)),
+    press: (key: string) =>
+      step(() => window.dispatchEvent(Object.assign(new Event("keydown"), { key, metaKey: true }))),
+    /** Holds back the answer to a save until the returned function is called. */
+    holdSave() {
+      let open = () => {};
+      gates.write = new Promise<void>((resolve) => (open = resolve));
+      return () => step(open);
+    },
+  };
+  await step(() =>
+    root.render(
+      <StrictMode>
+        <QueryClientProvider client={cache}>
+          <BrowserRouter window={window as unknown as globalThis.Window}>
+            <App />
+          </BrowserRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    ),
+  );
+  for (const address of addresses) await app.navigate(address);
+  return app;
+}
+type App = Awaited<ReturnType<typeof openApp>>;
+
+const waysOut: {
+  way: string;
+  opened?: string;
+  before?: (app: App) => Promise<void>;
+  leave: (app: App) => Promise<void>;
+  /** Where that leads, and what the editor shows there. */
+  to: string;
+  shows?: string;
+  machine?: string;
+}[] = [
+  {
+    way: "a file in the tree",
+    leave: (app) => app.click("b.txt"),
+    to: "/files?path=b.txt",
+    shows: "b.txt",
+  },
+  {
+    way: "the path box",
+    leave: (app) => app.openPath("b.txt"),
+    to: "/files?path=b.txt",
+    shows: "b.txt",
+  },
+  { way: "the store's root in the header", leave: (app) => app.click("store"), to: "/files" },
+  {
+    way: "another page with the file's path in its address",
+    leave: (app) => app.click("Chats"),
+    to: "/chats?path=a.txt",
+  },
+  { way: "a link that leads on", leave: (app) => app.navigate("/messages"), to: "/chats" },
+  { way: "Back", leave: (app) => app.go(-1), to: "/chats" },
+  {
+    way: "Forward",
+    before: async (app) => {
+      await app.click("b.txt");
+      await app.go(-1);
+    },
+    leave: (app) => app.go(1),
+    to: "/files?path=b.txt",
+    shows: "b.txt",
+  },
+  {
+    way: "another machine",
+    before: (app) => app.step(() => setFilesSource("studio")),
+    leave: (app) => app.pick("This machine"),
+    to: "/files?path=a.txt",
+    shows: "a.txt",
+    machine: "This machine",
+  },
+  {
+    way: "another machine than the link's",
+    opened: "/files?path=a.txt&node=studio",
+    leave: (app) => app.pick("This machine"),
+    to: "/files?path=a.txt",
+    shows: "a.txt",
+    machine: "This machine",
+  },
+  {
+    way: "a link to the same file on another machine",
+    leave: (app) => app.navigate("/files?path=a.txt&node=studio"),
+    to: "/files?path=a.txt&node=studio",
+    shows: "a.txt on studio",
+    machine: "studio",
+  },
+];
+
+for (const { way, opened = "/files?path=a.txt", before, leave, to, shows, machine } of waysOut) {
+  test(`${way}: unsaved edits are only dropped once somebody says so`, async (context) => {
+    const app = await openApp(context, opened);
+    await before?.(app);
+    await app.edit(`${app.editor()}, edited`);
+    assert.equal(app.question(), undefined);
+    const looks = () => ({
+      address: app.tab.address(),
+      entries: app.tab.entries(),
+      machine: app.machine(),
+      editor: app.editor(),
+    });
+    const stayed = looks();
+
+    await leave(app);
+    assert.match(app.question() ?? "", /a\.txt/);
+    assert.equal(app.editor(), stayed.editor);
+    await app.click("Cancel");
+    assert.equal(app.question(), undefined);
+    assert.deepEqual(looks(), stayed);
+
+    await leave(app);
+    await app.click("Discard changes");
+    assert.equal(app.question(), undefined);
+    assert.equal(app.tab.address(), to);
+    assert.equal(app.editor(), shows);
+    assert.equal(app.machine(), machine ?? stayed.machine);
+
+    // From here on nothing stands between the router and the tab any more.
+    await app.navigate("/files?path=b.txt");
+    assert.match(app.editor() ?? "", /^b\.txt/);
+    await app.go(-1);
+    assert.equal(app.editor(), shows);
+  });
+
+  test(`${way}: a file without unsaved edits is left without a question`, async (context) => {
+    const app = await openApp(context, opened);
+    await before?.(app);
+    const saved = app.editor()!;
+    await app.edit(`${saved}, edited`);
+    await app.edit(saved);
+    await leave(app);
+    assert.equal(app.question(), undefined);
+    assert.equal(app.tab.address(), to);
+    assert.equal(app.editor(), shows);
+    if (machine) assert.equal(app.machine(), machine);
+  });
+}
+
+test("other addresses of the open file keep the edits and raise no question", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt&node=studio");
+  await app.edit("edited");
+  const others = ["/files?path=a.txt#L1", "/files/a.txt", "/files?path=a.txt&mode=view"];
+  for (const address of others) {
+    await app.navigate(address);
+    assert.equal(app.question(), undefined);
+    assert.equal(app.tab.address(), address);
+  }
+  await app.go(-others.length);
+  assert.equal(app.question(), undefined);
+  assert.equal(app.editor(), "edited");
+});
+
+for (const order of ["leave, then save", "save, then leave"]) {
+  test(`${order}: the page goes on once the edits are saved`, async (context) => {
+    const app = await openApp(context, "/files?path=a.txt");
+    await app.edit("edited");
+    const answer = app.holdSave();
+    for (const action of order.split(", then ")) {
+      await (action === "save" ? app.press("s") : app.click("b.txt"));
+    }
+    assert.match(app.question() ?? "", /a\.txt/);
+    assert.equal(app.editor(), "edited");
+    await answer();
+    assert.equal(app.question(), undefined);
+    assert.equal(app.files.get("here:a.txt"), "edited");
+    assert.equal(app.tab.address(), "/files?path=b.txt");
+    assert.equal(app.editor(), "b.txt");
+    await app.edit("b.txt, edited");
+    assert.equal(app.question(), undefined);
+  });
+}
+
+test("Undo in the question leaves the edits alone", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt");
+  await app.edit("edited");
+  await app.click("b.txt");
+  await app.press("z");
+  await app.click("Cancel");
+  assert.equal(app.editor(), "edited");
+});
+
+test("Back twice is one question, and Cancel returns all the way", async (context) => {
+  const app = await openApp(context, "/files?path=b.txt", "/files?path=a.txt");
+  await app.edit("edited");
+  await app.navigate("/files?path=a.txt#L1");
+  await app.go(-2);
+  await app.go(-1);
+  assert.equal(app.tab.address(), "/chats");
+  await app.click("Cancel");
+  assert.equal(app.question(), undefined);
+  assert.equal(app.tab.address(), "/files?path=a.txt#L1");
+  assert.equal(app.editor(), "edited");
+});
+
+test("the question goes away when the tab comes back to the file by itself", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt");
+  await app.edit("edited");
+  await app.go(-1);
+  assert.match(app.question() ?? "", /a\.txt/);
+  await app.go(1);
+  assert.equal(app.question(), undefined);
+  assert.equal(app.editor(), "edited");
+});
+
+test("Cancel finds the way back to an entry that a link within the page made", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt");
+  await app.jump("#page-content");
+  await app.edit("edited");
+  await app.go(-2);
+  assert.match(app.question() ?? "", /a\.txt/);
+  await app.click("Cancel");
+  assert.equal(app.question(), undefined);
+  assert.equal(app.tab.address(), "/files?path=a.txt#page-content");
+  assert.equal(app.editor(), "edited");
+  await app.go(-1);
+  await app.click("Discard changes");
+  assert.equal(app.tab.address(), "/chats");
+  assert.equal(app.editor(), undefined);
+});
+
+test("the browser asks before it closes the tab only while there are unsaved edits", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt");
+  const asks = () => {
+    // A listener that lets the tab close would still keep the page out of the back/forward cache.
+    assert.equal(app.tab.guarded(), app.tab.asksToClose());
+    return app.tab.guarded();
+  };
+  assert.equal(asks(), false);
+  await app.edit("edited");
+  assert.equal(asks(), true);
+  await app.edit("a.txt");
+  assert.equal(asks(), false);
+  await app.edit("edited");
+  await app.press("s");
+  assert.equal(asks(), false);
+  await app.edit("edited again");
+  await app.click("b.txt");
+  await app.click("Cancel");
+  assert.equal(asks(), true);
+  await app.click("b.txt");
+  await app.click("Discard changes");
+  assert.equal(asks(), false);
+});

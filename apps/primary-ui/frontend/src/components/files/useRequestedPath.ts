@@ -1,16 +1,20 @@
-import { useLocation, useSearchParams } from "react-router-dom";
+import { useLocation, type Path } from "react-router-dom";
 
 import { normalizeFilePath, type FileViewMode } from "../../lib/files";
 
-export function useRequestedPath(): {
+export function useRequestedPath() {
+  return requestedPath(useLocation());
+}
+
+/** What an address of the Files page asks for. */
+export function requestedPath({ pathname, search }: Pick<Path, "pathname" | "search">): {
   path: string;
   comparePath: string | null;
   gitRef: string | null;
   invalid: boolean;
   requestedMode: FileViewMode | null;
 } {
-  const [searchParams] = useSearchParams();
-  const { pathname } = useLocation();
+  const searchParams = new URLSearchParams(search);
   const rawCompare = searchParams.get("compare");
   const normalizedCompare = rawCompare ? normalizeFilePath(rawCompare) : "";
   const comparePath = normalizedCompare || null;

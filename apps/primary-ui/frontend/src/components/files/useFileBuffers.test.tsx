@@ -235,6 +235,7 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
     save: () => step(() => page.buffers.handleSave()),
     /** The Reload of the header, and the Retry that the page shows in place of a failed read. */
     reload: () => step(() => page.buffers.handleReload()),
+    discard: () => step(() => page.buffers.handleDiscard()),
     /** Loses the network, on which reads wait until it is back. */
     disconnect: () => step(() => onlineManager.setOnline(false)),
     /** Gets the network back, or loses it for a moment, on which the open file is read again. */
@@ -285,6 +286,19 @@ for (const extension of everyKind) {
     await server.put("a", "a, by an agent again");
     await editor.reconnect();
     assert.deepEqual(editor.shows(), ["a, by an agent again", "saved"]);
+  });
+
+  test(`${extension}: discarding the unsaved edits shows what was read last`, async (context) => {
+    const { editor, server } = await openEditor(context, extension);
+    await editor.edit("a, edited");
+    await editor.discard();
+    assert.deepEqual(editor.shows(), ["a", "saved"]);
+
+    await editor.edit("a, edited again");
+    await server.put("a", "a, by an agent");
+    await editor.reconnect();
+    await editor.discard();
+    assert.deepEqual(editor.shows(), ["a, by an agent", "saved"]);
   });
 
   test(`${extension}: an edit made during a save stays, with the undo history`, async (context) => {
