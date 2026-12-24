@@ -26,11 +26,18 @@ struct ServiceView: View {
     @State private var failure: String?
     @State private var asking = false
     @State private var challenge = AuthChallenge()
+    /// The page of this service that was last asked for in a new tab.
+    @State private var tab: Tab?
     /// Counts the tries at opening this service. Changing it is what runs the opening again.
     @State private var attempt = 0
     /// True once the node has agreed to share the service, so a second try does not ask again —
     /// and does not wait out the node's grant window a second time.
     @State private var granted = false
+
+    private struct Tab: Identifiable {
+        let path: String
+        var id: String { path }
+    }
 
     var body: some View {
         Group {
@@ -39,6 +46,7 @@ struct ServiceView: View {
                     url: url,
                     node: node.petname,
                     challenge: challenge,
+                    opened: { tab = Tab(path: $0) },
                     // A page that never arrived is a dark, empty screen with nothing to say why —
                     // which reads as the app being broken rather than the service being down.
                     failed: { failure = $0 }
@@ -152,6 +160,18 @@ struct ServiceView: View {
         } message: {
             Text("This node asks for a password. It was shown once on the node when it paired.")
         }
+        // Over the page that asked, not in its place: that one keeps its position and whatever has
+        // been typed into it, and closing this one is the way back to it.
+        .sheet(item: $tab) { tab in
+            NavigationStack {
+                ServiceView(node: node, service: service, path: tab.path, model: model)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { self.tab = nil }
+                        }
+                    }
+            }
+        }
     }
 
     /// Open the service again from the top: the port is asked for again, and the page — a new
@@ -213,10 +233,14 @@ private struct WebView: UIViewRepresentable {
     /// the URL is a loopback port and says nothing about whose service is behind it.
     let node: String
     let challenge: AuthChallenge
+    /// Called with the path when the page asks for another one of its service in a new tab.
+    let opened: (String) -> Void
     /// Called with the reason when the page itself could not be loaded.
     let failed: (String) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(node: node, challenge: challenge, failed: failed) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(page: url, node: node, challenge: challenge, opened: opened, failed: failed)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         // The default, persistent data store: the port a service is served on is stable across
@@ -224,6 +248,7 @@ private struct WebView: UIViewRepresentable {
         // non-persistent store would throw that away on every launch.
         let view = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
         view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
         // The page surface under the page, in three places because a white flash can come from any
         // of them: the view itself before the first paint, the scroll view when a page is
         // rubber-banded past its own end, and the default opaque white a WKWebView starts with. A
@@ -244,14 +269,28 @@ private struct WebView: UIViewRepresentable {
 
     func updateUIView(_ view: WKWebView, context: Context) {}
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    /// A dialog is not part of this view, so it would stay up after the page that asked is gone.
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.dialog?.dismiss(animated: false)
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        private let page: URL
         private let node: String
         private let challenge: AuthChallenge
+        private let opened: (String) -> Void
         private let failed: (String) -> Void
+        /// What the page is asking the person right now.
+        fileprivate weak var dialog: UIAlertController?
 
-        init(node: String, challenge: AuthChallenge, failed: @escaping (String) -> Void) {
+        init(
+            page: URL, node: String, challenge: AuthChallenge,
+            opened: @escaping (String) -> Void, failed: @escaping (String) -> Void
+        ) {
+            self.page = page
             self.node = node
             self.challenge = challenge
+            self.opened = opened
             self.failed = failed
         }
 
@@ -290,5 +329,89 @@ private struct WebView: UIViewRepresentable {
                 }
             }
         }
+
+        // Without the four below WebKit answers for the person and tells nobody: `confirm` is false,
+        // `prompt` is null, `alert` shows nothing, and `window.open` and `target="_blank"` open
+        // nothing. The panel asks before it stops or restarts services, so those buttons would be
+        // dead.
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            switch NewTab(navigationAction.request.url, askedBy: page) {
+            case .own(let path): opened(path)
+            case .away(let address): UIApplication.shared.open(address)
+            case nil: break
+            }
+            return nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping () -> Void
+        ) {
+            ask(message, for: webView, cancel: false) { _ in completionHandler() }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (Bool) -> Void
+        ) {
+            ask(message, for: webView) { completionHandler($0 != nil) }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (String?) -> Void
+        ) {
+            ask(prompt, for: webView, suggesting: defaultText ?? "", answer: completionHandler)
+        }
+
+        /// Put a page's question to the person. The answer is what they typed, an empty text where
+        /// there was nothing to type, or `nil` when they cancelled.
+        ///
+        /// A page that is not on the screen has nobody to ask. Its question counts as cancelled.
+        private func ask(
+            _ question: String, for view: WKWebView, suggesting text: String? = nil, cancel: Bool = true,
+            answer: @escaping (String?) -> Void
+        ) {
+            let answer = Answer(answer)
+            let dialog = UIAlertController(title: nil, message: question, preferredStyle: .alert)
+            if let text { dialog.addTextField { $0.text = text } }
+            if cancel { dialog.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in answer.give(nil) }) }
+            dialog.addAction(UIAlertAction(title: "OK", style: .default) { [weak dialog] _ in
+                answer.give(dialog?.textFields?.first?.text ?? "")
+            })
+            // Only the topmost view controller can present.
+            var top = view.window?.rootViewController
+            while let next = top?.presentedViewController { top = next }
+            top?.present(dialog, animated: true)
+            self.dialog = dialog
+        }
+    }
+}
+
+/// An answer that a page is waiting for, given exactly once. WebKit raises an exception when one is
+/// dropped, so a dialog that goes away without either button counts as cancelled.
+private final class Answer {
+    private var waiting: ((String?) -> Void)?
+
+    init(_ waiting: @escaping (String?) -> Void) { self.waiting = waiting }
+
+    deinit { waiting?(nil) }
+
+    func give(_ text: String?) {
+        waiting?(text)
+        waiting = nil
     }
 }

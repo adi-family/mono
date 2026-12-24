@@ -196,6 +196,10 @@ The grant is mirrored into the phone's own registry afterwards, so its node list
 the node will actually serve — the same thing pairing does for the grants it writes. The mirror is
 never consulted when opening: the node decides every request on its own copy (§5).
 
+A page's `confirm`, `alert` and `prompt` come up as the phone's own dialogs. What it opens in a new
+tab comes up in a sheet over it when it is on the same service, whose port only this app can reach.
+Any other web or mail address goes to the phone, and nothing else is opened (`NewTab`).
+
 ## Two decisions worth knowing
 
 **A port per service, not one gateway.** On a Mac the front door owns `*.n.adi` and hands the
