@@ -2662,7 +2662,7 @@ fn land_dashboard(
     if let Err(e) = adi_dashboards::write_import(&dest, &decoded) {
         return Landed::Failed(e.to_string());
     }
-    let shipped = adi_dashboards::read_manifest(&dest);
+    let shipped = adi_dashboards::read_manifest(&src);
     if let Err(e) = adi_dashboards::write_manifest(
         &dest,
         &adi_dashboards::Manifest {
@@ -2672,7 +2672,8 @@ fn land_dashboard(
             // Arrives exactly as v1's own app does: archived until started.
             archived_at: Some(adi_config::now_unix()),
             moved_to: None,
-            // The only fields kept from the app's own `config.toml`, which the import just wrote.
+            // The only fields kept from the app's own `config.toml`. It is read in the clone,
+            // because an import leaves the manifest at a dashboard's root out.
             icon: shipped.icon,
             widget: shipped.widget,
             created_from: shipped.created_from,
@@ -5870,6 +5871,61 @@ mod tests {
             !outcome.changed && outcome.note.as_deref().is_some_and(edited),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn a_dashboard_lands_with_the_icon_and_the_widgets_its_publisher_gave_it() {
+        let slug = "dash-manifest";
+        let theirs = r#"
+name = "Their CRM"
+project = "their-project"
+archived_at = 1
+moved_to = "their-laptop"
+icon = "icon.png"
+
+[created_from]
+template = "plain"
+
+[widget.chat]
+url = "/widget/chat"
+"#;
+        let (market, repo, live) =
+            installed_crm(slug, &[("config.toml", theirs), ("icon.png", "png\n")]);
+        let landed = adi_dashboards::read_manifest(&live);
+        assert_eq!(landed.icon.as_deref(), Some("icon.png"));
+        assert!(live.join("icon.png").is_file());
+        assert_eq!(landed.widget["chat"].url.as_deref(), Some("/widget/chat"));
+        let template = landed
+            .created_from
+            .as_ref()
+            .map(|from| from.template.as_str());
+        assert_eq!(template, Some("plain"));
+
+        // The rest is this machine's to say.
+        assert_eq!(landed.name.as_deref(), Some("crm"));
+        assert_eq!((&landed.project, &landed.moved_to), (&None, &None));
+        assert!(landed.archived_at.is_some_and(|at| at > 1));
+
+        // And from here on all of it is the operator's.
+        let next = [
+            ("config.toml", "icon = \"next.png\"\n"),
+            ("frontend/app.js", "two\n"),
+        ];
+        release_crm(&market, slug, &repo, &[], &next);
+        assert_landed(&update_crm(&market, slug, false));
+        assert_eq!(adi_dashboards::read_manifest(&live), landed);
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_dashboard_whose_shipped_manifest_does_not_parse_lands_without_it() {
+        let slug = "dash-broken-manifest";
+        let (market, _repo, live) = installed_crm(slug, &[("config.toml", "icon = \n")]);
+        let landed = adi_dashboards::read_manifest(&live);
+        assert_eq!(landed.name.as_deref(), Some("crm"));
+        assert!(landed.archived_at.is_some());
+        assert_eq!((landed.icon, landed.widget.len()), (None, 0));
+        let _ = std::fs::remove_dir_all(market.config().root());
     }
 
     #[test]
