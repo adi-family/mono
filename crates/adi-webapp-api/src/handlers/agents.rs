@@ -149,7 +149,7 @@ pub(crate) fn agents_state(store: &Agents) -> Result<AgentsState, AgentStoreErro
 
 /// [`agents_state`] for a caller that already holds [`Agents::list`]'s result: an answer that
 /// carries runs as well hands the same definitions to [`all_agent_runs_among`], since listing them
-/// parses every one again.
+/// reads every file again.
 pub(crate) fn agents_state_among(store: &Agents, all: &[StoredAgent]) -> AgentsState {
     let sessions = adi_agents::running_sessions();
     // `all` is reused per row for `spawned_by` — the reverse of everyone's `can_spawn` — and for
