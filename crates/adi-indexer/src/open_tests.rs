@@ -348,6 +348,9 @@ fn no_embedder_opens_an_index_of_any_width_and_still_says_it_cannot_embed() {
         project.search(&indexer),
         Err(Error::Embed(embed::EmbedError::Unavailable(_)))
     ));
+    assert_eq!(indexer.vector_count(), 1);
+    project.index(&indexer);
+    assert_eq!(indexer.vector_count(), 0);
 }
 
 #[test]

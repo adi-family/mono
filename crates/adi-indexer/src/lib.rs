@@ -483,6 +483,13 @@ impl Indexer {
         self.storage.get_status()
     }
 
+    /// How many symbols have a vector. The model in [`status`](Self::status) does not say: it is
+    /// on record from the moment a run starts, whether or not it goes on to embed anything.
+    #[must_use]
+    pub fn vector_count(&self) -> usize {
+        self.index.count()
+    }
+
     pub fn start_watching(&self) -> Result<mpsc::UnboundedReceiver<Vec<PathBuf>>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let watcher = Watcher::new(self.project_path.clone(), Arc::new(self.config.clone()), tx);

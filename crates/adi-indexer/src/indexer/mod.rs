@@ -736,6 +736,7 @@ async fn process_file(
         ext.to_ascii_lowercase()
     ));
     let cached = cache.get(&cache_key, embedder.model_name());
+    let was_cached = cached.is_some();
 
     let (parsed, cached_embeddings) = if let Some(cached_data) = cached {
         debug!("Global cache hit for: {}", relative_path.display());
@@ -875,8 +876,9 @@ async fn process_file(
             compute_embeddings(embedder, &texts_to_embed, batch_size)?
         };
 
-        // Replace stale or malformed cached batches with the successful result.
-        {
+        // Replace stale or malformed cached batches with the successful result. A text-only run
+        // has no vectors to put there, and the entry may hold those of every other checkout.
+        if embedder.dimensions() != 0 || !was_cached {
             let _ = cache.put(
                 &cache_key,
                 &CachedFileData {

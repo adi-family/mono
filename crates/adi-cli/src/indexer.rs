@@ -216,7 +216,15 @@ fn languages(json: bool) {
 }
 
 fn index(path: Option<&Path>, json: bool) -> Result<(), String> {
-    let indexer = open(path)?;
+    let (embedder, unresolved) = resolve_embedder();
+    let indexer = open_with(path, embedder)?;
+    if let Some(error) = unresolved {
+        let status = indexer
+            .status()
+            .map_err(|e| format!("status failed: {e}"))?;
+        refuse_to_drop_vectors(indexer.vector_count(), &status.embedding_model, &error)?;
+        report_text_only(&error);
+    }
     let progress = block_on(indexer.index()).map_err(|e| format!("indexing failed: {e}"))?;
 
     if json {
@@ -544,14 +552,43 @@ fn tree(path: Option<&Path>, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse an `index` run that would go on without its embedding backend at the cost of the
+/// `vectors` the index holds.
+///
+/// To the indexer a run without an embedder is a change of model like any other, so it drops what
+/// the `model` on record made. An index that has no vectors loses nothing by it, and one that is
+/// text only already is not changing its model.
+fn refuse_to_drop_vectors(
+    vectors: usize,
+    model: &str,
+    error: &adi_embeddings::Error,
+) -> Result<(), String> {
+    if vectors == 0 || model == NoEmbedder.model_name() {
+        return Ok(());
+    }
+    Err(format!(
+        "embedding backend registry: {error} — not indexing, because without a backend the run \
+         would drop the {vectors} vector(s) in the index; assign a backend that works, or delete \
+         the project's `.adi/tree` to index it for text search only"
+    ))
+}
+
 /// Open the index for `path`, or for the current directory when none was given.
 fn open(path: Option<&Path>) -> Result<Indexer, String> {
+    let (embedder, unresolved) = resolve_embedder();
+    if let Some(error) = unresolved {
+        report_text_only(&error);
+    }
+    open_with(path, embedder)
+}
+
+fn open_with(path: Option<&Path>, embedder: Arc<dyn Embedder>) -> Result<Indexer, String> {
     let project = match path {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().map_err(|e| format!("no current directory: {e}"))?,
     };
 
-    block_on(Indexer::open_with_embedder(&project, resolve_embedder()))
+    block_on(Indexer::open_with_embedder(&project, embedder))
         .map_err(|e| format!("could not open the index: {e}"))
 }
 
@@ -561,21 +598,23 @@ fn open(path: Option<&Path>) -> Result<Indexer, String> {
 /// cannot reach the registry without a cycle — this is where that resolution happens instead,
 /// for the one production caller of the indexing entry point.
 ///
-/// A backend this build cannot construct (the assignment names `candle` and this binary has no
-/// `candle` feature) degrades to [`NoEmbedder`], exactly what `Indexer::open` built by hand
+/// A backend that cannot be had (the assignment was cleared, or names `candle` and this binary has
+/// no `candle` feature) degrades to [`NoEmbedder`], exactly what `Indexer::open` built by hand
 /// before this crate resolved through the registry: indexing and FTS search still work, semantic
-/// search reports there is nothing to search.
-fn resolve_embedder() -> Arc<dyn Embedder> {
+/// search reports there is nothing to search. The error comes back beside it, for the one command
+/// that must not always settle for that: see [`refuse_to_drop_vectors`].
+fn resolve_embedder() -> (Arc<dyn Embedder>, Option<adi_embeddings::Error>) {
     match adi_embeddings::resolve(
         &adi_config::Config::open(),
         adi_embeddings::CONSUMER_INDEXER,
     ) {
-        Ok(embedder) => embedder,
-        Err(e) => {
-            eprintln!("embedding backend registry: {e} — indexing without semantic search");
-            Arc::new(NoEmbedder)
-        }
+        Ok(embedder) => (embedder, None),
+        Err(e) => (Arc::new(NoEmbedder), Some(e)),
     }
+}
+
+fn report_text_only(error: &adi_embeddings::Error) {
+    eprintln!("embedding backend registry: {error} — indexing without semantic search");
 }
 
 /// Every entry point here does one bounded piece of work and then exits, so each builds its own
@@ -689,6 +728,22 @@ mod tests {
             }
             other => panic!("got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_index_run_without_its_backend_is_refused_only_over_vectors_it_would_drop() {
+        let error = adi_embeddings::Error::Unassigned("indexer".into());
+
+        let refusal = refuse_to_drop_vectors(3, "jina", &error)
+            .expect_err("the run would have dropped the vectors jina made");
+        assert!(refusal.contains(&error.to_string()), "{refusal}");
+        assert!(refusal.contains("3 vector(s)"), "{refusal}");
+
+        // Never indexed, or only by a backend that did not answer: both report a model.
+        assert_eq!(refuse_to_drop_vectors(0, "jina", &error), Ok(()));
+        assert_eq!(refuse_to_drop_vectors(0, "none", &error), Ok(()));
+        // Text only already. An older build kept the vectors of files it failed to read then.
+        assert_eq!(refuse_to_drop_vectors(3, "none", &error), Ok(()));
     }
 
     #[test]

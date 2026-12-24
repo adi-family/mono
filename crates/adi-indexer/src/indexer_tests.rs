@@ -6,7 +6,7 @@
 mod tests {
     use crate::cache::GlobalCache;
     use crate::config::Config;
-    use crate::embed::{EmbedError, Embedder};
+    use crate::embed::{EmbedError, Embedder, NoEmbedder};
     use crate::error::{Error, Result};
     use crate::indexer::index_project;
     use crate::parser::{Parser, TreeSitterParser};
@@ -951,6 +951,48 @@ mod tests {
         assert_eq!(fixture.vector("changed"), Some(vec![0.9; 8]));
         assert_eq!(fixture.vector("untouched"), Some(vec![0.9; 8]));
         assert_eq!(fixture.index.dimensions(), 8);
+    }
+
+    /// The cache is the machine's: what a checkout without a backend writes to it, every other
+    /// checkout of the same files reads.
+    #[test]
+    fn a_text_only_run_leaves_the_vectors_in_the_shared_cache() {
+        #[derive(Debug, Default)]
+        struct CountingStub(AtomicUsize);
+        impl Embedder for CountingStub {
+            fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                StubEmbedder.embed(texts)
+            }
+            fn dimensions(&self) -> u32 {
+                StubEmbedder.dimensions()
+            }
+            fn model_name(&self) -> &'static str {
+                "stub"
+            }
+        }
+
+        let config = Config::default();
+        let machine = Fixture::new();
+        let checkout = || {
+            let mut fixture = Fixture::new();
+            fixture.cache = machine.cache.clone();
+            fixture.write("lib.rs", "fn shared() {}\n");
+            fixture
+        };
+        checkout().run(&config);
+
+        let text_only = checkout();
+        let progress = text_only.run_with_embedder(&config, Arc::new(NoEmbedder));
+        assert!(progress.errors.is_empty());
+        assert_eq!(text_only.vector("shared"), None);
+
+        let third = checkout();
+        let embedder = Arc::new(CountingStub::default());
+        third.run_with_embedder(&config, embedder.clone());
+        assert_eq!(third.vector("shared"), Some(vec![0.5; 4]));
+        let asked = embedder.0.load(Ordering::SeqCst);
+        assert_eq!(asked, 0, "the cached vectors were gone");
     }
 
     /// Reprocessing a file gives its symbols new ids, and every edge pointing into it dies with
