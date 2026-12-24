@@ -150,10 +150,6 @@ try {
     await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
   }
-  async function tokenColor(selector, property = "backgroundColor") {
-    const color = await until(() => evaluate(`(() => {const el=${q(selector)};if(!el)return null;const color=getComputedStyle(el)[${JSON.stringify(property)}];return color.startsWith('oklch(')?color:null;})()`), `${selector} applies a theme token`);
-    assert.match(color, /^oklch\(/);
-  }
   async function settingsLink() {
     assert.equal(await evaluate(`${q('[data-slot="global-navigation"] a[aria-label="Settings"]')}?.href`), `${origin}/settings`);
   }
@@ -161,6 +157,8 @@ try {
   await Promise.all([send("Runtime.enable"), send("Page.enable"), send("Log.enable"), send("Network.enable")]);
   await send("Network.setBypassServiceWorker", { bypass: true });
   await send("Fetch.enable", { patterns: [{ urlPattern: "*/api/*", requestStage: "Request" }] });
+  // `Fetch` does not see WebSockets. One that never opens keeps the app's live socket off the machine too.
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.WebSocket = new Proxy(window.WebSocket, { construct: (target, args) => new URL(args[0], location.href).pathname === "/api/ws" ? { readyState: 0, send() {}, close() {} } : Reflect.construct(target, args) });` });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
 
 

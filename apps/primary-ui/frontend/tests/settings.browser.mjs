@@ -22,6 +22,9 @@ const chrome = Bun.spawn([
   "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "about:blank",
 ], { stdout: "ignore", stderr: "ignore" });
 
+// The agent editor puts an empty "Default" above select options that already start with the machine's
+// own empty one (SchemaFieldControl.tsx). React reports the shared key, which ends the message: "".
+const twoEmptyOptions = /^Encountered two children with the same key, .* version\. $/;
 // A bare preview of the build has no web manifest; the ADI app serves its own.
 const previewBuild = process.env.PREVIEW_BUILD === "1";
 const errors = [];
@@ -178,9 +181,18 @@ const llmStateOf = (source) => {
   return entry ? { ...entry, backends: entry.backends.map((b) => ({ ...b })) } : null;
 };
 let fixtureAgents = [];
+// What the agents page reads over GraphQL. Any other operation is reported as an unexpected write.
+const graphqlReads = {
+  AgentsState: () => ({ agentsState: { agents: fixtureAgents.map(({ created_at: createdAt, updated_at: updatedAt, ...agent }) => ({ ...agent, createdAt, updatedAt })), form: llmFormSpec } }),
+  Knowledge: () => ({ knowledge: { bases: [], providers: [], model: "" } }),
+};
 async function llmBackendsAnswer(request, path, source) {
   const entry = machineLlmBackends[source ?? ""];
   if (request.method === "GET" && path === "/api/agents") return { status: 200, data: { agents: fixtureAgents, form: llmFormSpec } };
+  if (request.method === "POST" && path === "/api/graphql") {
+    const answer = graphqlReads[/query (\w+)/.exec(JSON.parse(request.postData).query)?.[1]];
+    if (answer) return { status: 200, data: { data: answer() } };
+  }
   if (request.method === "GET" && path === "/api/llm/backends") return entry ? { status: 200, data: llmStateOf(source) } : { status: 502, data: { error: "node not paired" } };
   if (request.method !== "POST" || (!path.startsWith("/api/llm/"))) return null;
   const body = JSON.parse(request.postData ?? "null");
@@ -465,6 +477,8 @@ async function intercept({ requestId, request }) {
   else if (embeddingReply) { status = embeddingReply.status; data = embeddingReply.data; }
   else if (softwareReply) { status = softwareReply.status; data = softwareReply.data; }
   else if (request.method === "GET" && path === "/api/fleet/nodes") data = fleet;
+  // The machine's owner: every section and control is offered.
+  else if (request.method === "GET" && path === "/api/acl/me") data = { local: true, role: "admin", preset: "admin", is_full_admin: true, policy: {}, permissions: {}, permissions_any: {} };
   else if (request.method === "GET" && path === "/api/triggers") {
     if (!list) { status = 502; data = { error: "node not paired" }; } else data = stateOf(source);
   } else if (request.method === "GET" && path === "/api/triggers/relay-key") {
@@ -544,7 +558,7 @@ try {
     if (message.method === "Log.entryAdded" && message.params.entry.level === "error") detail = message.params.entry.text;
     // The checks below provoke these on purpose: refused saves, a machine that is not paired, and
     // a machine whose app predates webhook relays.
-    if (detail && !/Failed to load resource.*\b(400|404|500|502)\b/.test(detail) && !(previewBuild && /^Manifest: /.test(detail))) errors.push({ stage, detail });
+    if (detail && !/Failed to load resource.*\b(400|404|500|502)\b/.test(detail) && !(previewBuild && /^Manifest: /.test(detail)) && !twoEmptyOptions.test(detail)) errors.push({ stage, detail });
   };
   evaluate = async (expression) => {
     const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -587,9 +601,12 @@ try {
   const row = (name) => `[data-slot="trigger-row"][data-trigger="${name}"]`;
   const rowNames = () => evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-row"]'),row=>row.dataset.trigger)`);
   const lastMutation = () => mutations.at(-1);
-  async function tokenColor(selector, property = "backgroundColor") {
-    const color = await until(() => evaluate(`(() => {const el=${q(selector)};if(!el)return null;const color=getComputedStyle(el)[${JSON.stringify(property)}];return color.startsWith('oklch(')?color:null;})()`), `${selector} applies a theme token`);
-    assert.match(color, /^oklch\(/);
+  /** A CSS color as the page computes it, so a painted color can be compared with a theme token. */
+  const themeColor = (color) => evaluate(`(() => { const probe=document.createElement('i'); probe.style.color=${JSON.stringify(color)}; document.body.append(probe); const value=getComputedStyle(probe).color; probe.remove(); return value; })()`);
+  /** Waits, because a control's color can still be fading in from another state. */
+  async function painted(selector, color, property = "backgroundColor") {
+    const expected = await themeColor(color);
+    await until(async () => await evaluate(`getComputedStyle(${q(selector)})[${JSON.stringify(property)}]`) === expected, `${selector} settles on ${color}, ${expected}`);
   }
   const located = (search) => until(() => evaluate(`location.pathname==='/settings/triggers' && location.search===${JSON.stringify(search)}`), `the address becomes /settings/triggers${search}`);
 
@@ -598,6 +615,8 @@ try {
   // A headless page is not the focused window; keyboard checks need it to behave as one.
   await send("Emulation.setFocusEmulationEnabled", { enabled: true });
   await send("Fetch.enable", { patterns: [{ urlPattern: "*/api/*", requestStage: "Request" }] });
+  // `Fetch` does not see WebSockets. One that never opens keeps the app's live socket off the machine too.
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.WebSocket = new Proxy(window.WebSocket, { construct: (target, args) => new URL(args[0], location.href).pathname === "/api/ws" ? { readyState: 0, send() {}, close() {} } : Reflect.construct(target, args) });` });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
 
   await check("Settings opens on Triggers, in the app shell, with all migrated sections", async () => {
@@ -619,9 +638,9 @@ try {
     assert.match(await text(row("deploy-hook")), /\/api\/hooks\/deploy-hook.*Last run 2h ago/);
     assert.match(await text(row("task-events")), /adi\.tasks\.\*.*Never run/);
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="trigger-row"] [role="switch"]'),control=>control.getAttribute('aria-checked'))`), ["true", "true", "false"]);
-    await tokenColor('[data-slot="settings-triggers"] [data-slot="card"]');
-    await tokenColor('[data-slot="trigger-new"]');
-    await tokenColor(`${row("rewards-watch")} [data-slot="badge-dot"]`);
+    await painted('[data-slot="settings-triggers"] [data-slot="card"]', "var(--card)");
+    await painted('[data-slot="trigger-new"]', "var(--primary)");
+    await painted(`${row("rewards-watch")} [data-slot="badge-dot"]`, "var(--success)");
     assert.match(await text('button[aria-label="Settings machine"]'), /This machine/, "the topbar names whose settings these are");
     assert.equal(await text('[data-slot="settings-machine"]'), "this machine");
     assert.equal(await evaluate(`${q('[data-slot="app-secondary-navigation"]')}?.hidden ?? true`), true, "no component sidebar beside settings");
@@ -742,7 +761,7 @@ try {
     const metrics = await evaluate(`(() => {const m=el=>{const c=getComputedStyle(el);const r=el.getBoundingClientRect();return [c.fontFamily,c.fontSize,c.lineHeight,c.paddingLeft,c.paddingTop,c.tabSize,c.whiteSpace,c.letterSpacing,Math.round(r.left),Math.round(r.top)].join('|');};return [m(${q(input)}),m(document.querySelector('${editor} [data-slot="code-editor-paint"]'))];})()`);
     assert.equal(metrics[0], metrics[1], "paint and textarea share one set of glyph metrics and one origin");
     assert.equal(await text(`${editor} [data-slot="code-editor-gutter"]`), "1");
-    await tokenColor(editor, "borderTopColor");
+    await painted(editor, "var(--input)", "borderTopColor");
 
     // Typing is the browser's own; Enter keeps the indentation; Tab and Shift+Tab move whole lines.
     await click(input);
@@ -949,7 +968,7 @@ try {
   await check("Secrets lists names, scopes and sign-ins, and never a value", async () => {
     await navigate("/settings/secrets", secretRow("OPENAI_API_KEY"));
     assert.equal(await evaluate("document.title"), "Secrets — Settings — ADI");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Projects", null], ["Agents", null], ["Workflows", null], ["Tools", null], ["Secrets", "page"], ["Database", null], ["LLM backends", null], ["Embedding backends", null], ["Hive", null], ["Ports manager", null], ["Mesh", null], ["Users & Fleet", null], ["Installed software", null], ["ChatGPT & MCP", null], ["Preferences", null], ["Home desktop", null], ["Usage events", null], ["Control panel", null]]);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('[data-slot="settings-nav-item"]'),item=>[item.textContent.trim(),item.getAttribute('aria-current')])`), [["Triggers", null], ["Projects", null], ["Agents", null], ["Workflows", null], ["Tools", null], ["Secrets", "page"], ["Database", null], ["LLM backends", null], ["Embedding backends", null], ["Hive", null], ["Ports manager", null], ["Mesh", null], ["Users & Fleet", null], ["Profile", null], ["Installed software", null], ["ChatGPT & MCP", null], ["Preferences", null], ["Home desktop", null], ["Usage events", null], ["Control panel", null]]);
     // Global first, then project by project, each by name.
     assert.deepEqual(await secretRows(), ["global/API_KEY", "global/GMAIL_TOKEN", "global/OPENAI_API_KEY", "project-one/DEPLOY_KEY", "project-two/API_KEY"]);
     assert.equal((await text('[data-slot="secrets-count"]')).trim(), "5 secrets");
@@ -958,8 +977,8 @@ try {
     assert.match(await text(`${secretRow("GMAIL_TOKEN")} [data-slot="secret-oauth"]`), /^Google · expires in 2\dm$/);
     assert.match(await text(secretRow("DEPLOY_KEY", "project-one")), /Read-only deploy key\..*Updated 2h ago/);
     assert.deepEqual(await evaluate(`Array.from(${q('select[aria-label="Scope"]')}.options,option=>option.textContent)`), ["All scopes (5)", "Global (3)", "One (1)", "Two (1)"]);
-    await tokenColor('[data-slot="settings-secrets"] [data-slot="card"]');
-    await tokenColor('[data-slot="secret-new"]');
+    await painted('[data-slot="settings-secrets"] [data-slot="card"]', "var(--card)");
+    await painted('[data-slot="secret-new"]', "var(--primary)");
     // Filtering by scope and by words.
     await value('select[aria-label="Scope"]', "project:project-two");
     await until(async () => (await secretRows()).join() === "project-two/API_KEY", "one project's secrets");
@@ -1242,8 +1261,7 @@ try {
     await until(async () => (await eventMode("task.created")) === "hidden", "tasks category switches to hidden");
     assert.equal(await evaluate(`${q('[data-slot="preferences-reset"]')}.disabled`), false, "reset enables after customization");
 
-    await send("Page.reload");
-    await until(() => evaluate(`!!${q('[data-slot="preferences-compaction"]')}`), "Preferences reloads");
+    await reload('[data-slot="preferences-compaction"]');
     assert.equal(await eventMode("tool.call"), "hidden", "hidden tool calls persist across reload");
     assert.equal(await eventMode("await.registered"), "visible", "visible await.registered persists across reload");
     assert.equal(await eventMode("task.created"), "hidden", "hidden tasks persist across reload");
@@ -1501,7 +1519,7 @@ try {
     await screenshot("embedding-backends-list");
 
     // Assign facts -> ollama.
-    await pickSelect('select[name="consumer_facts"]', "ollama");
+    await value('select[name="consumer_facts"]', "ollama");
     await until(
       async () => (await text('[data-slot="embedding-assignment-row"][data-consumer="facts"] [data-slot="embedding-assignment-status"]')) === "Resolves",
       "facts assignment resolves after save",

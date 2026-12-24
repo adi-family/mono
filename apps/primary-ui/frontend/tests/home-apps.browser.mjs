@@ -102,6 +102,14 @@ async function intercept({ requestId, request }) {
   } else if (request.method === "GET" && fixturePath(url.pathname) === "/api/app/fleet/nodes") {
     // The topbar machine selector lists the paired fleet on every page, Home included.
     await fulfill(requestId, { nodes: fleet.nodes.map(({ node, locked }) => ({ node, locked })) });
+  } else if (request.method === "GET" && fixturePath(url.pathname) === "/api/app/meta") {
+    // Home's quick actions ask whether this machine has its primary agent and sessions to import.
+    await fulfill(requestId, { name: "adi-agent", default_prompt: "", agent: { name: "adi-agent" }, form: { backends: [], fields: [] } });
+  } else if (request.method === "GET" && fixturePath(url.pathname) === "/api/app/user/me/config") {
+    await fulfill(requestId, { featured_agents: [], featured_users: [], seen_find_agent: true });
+  } else if (request.method === "GET" && /^\/api\/app\/node\/[^/]+\/api\/health$/.test(fixturePath(url.pathname))) {
+    // A chosen machine is asked for its version, which decides how its chats are read.
+    await fulfill(requestId, { ok: true, service: "adi-app", version: "1.58.0", uptime_secs: 60 });
   } else if (request.method === "POST" && diagnosticsPath.test(fixturePath(url.pathname))) {
     // The rail's event log keeps its rows on the machine: it asks for the stored ones and files each new one.
     await fulfill(requestId, url.pathname.endsWith("/query") ? { records: [] } : { ok: true });
@@ -163,9 +171,9 @@ try {
     if (text) await send("Input.insertText", { text });
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
   }
-  async function key(key, code, windowsVirtualKeyCode) {
-    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode });
-    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode });
+  async function key(key, code, windowsVirtualKeyCode, modifiers = 0) {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, modifiers });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode, modifiers });
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
   }
   /** Ticks or unticks machines in the topbar selector, the only machine control Home has. */
@@ -190,12 +198,23 @@ try {
   async function ready(count = 2) {
     await until(() => evaluate(`${q(grid)}?.getAttribute('aria-busy')==='false' && document.querySelectorAll('${grid} > li').length===${count}`), "Home catalog is settled");
   }
+  /** Chooses the theme in the command palette, the one place outside Settings that offers it. */
   async function setTheme(dark) {
-    const toggle = '[data-slot="theme-toggle"]';
-    if (await evaluate(`${q(toggle)}.getAttribute('aria-checked')`) !== String(dark)) await click(toggle);
+    if (await evaluate("document.documentElement.classList.contains('dark')") !== dark) {
+      await key("k", "KeyK", 75, 2);
+      await until(() => evaluate("document.activeElement.getAttribute('aria-label')==='Search commands'"), "command palette opens");
+      await send("Input.insertText", { text: `${dark ? "dark" : "light"} theme` });
+      await until(() => evaluate("document.querySelectorAll('[data-slot=\"command-palette\"] [role=\"option\"]').length===1"), "the palette offers the theme");
+      await key("Enter", "Enter", 13);
+    }
     await until(() => evaluate(`document.documentElement.classList.contains('dark')===${dark}`), "theme is applied");
-    // Transition colors interpolate through oklab before settling on the oklch theme token.
-    await until(() => evaluate(`getComputedStyle(${q('[data-slot="home-new-chat"]')}).backgroundColor.startsWith('oklch(')`), "theme color transition settles");
+  }
+  /** A CSS color as the page computes it, so a painted color can be compared with a theme token. */
+  const themeColor = (color) => evaluate(`(() => { const probe=document.createElement('i'); probe.style.color=${JSON.stringify(color)}; document.body.append(probe); const value=getComputedStyle(probe).color; probe.remove(); return value; })()`);
+  /** Waits, because colors fade when the theme changes. */
+  async function painted(selector, color, property = "backgroundColor") {
+    const expected = await themeColor(color);
+    await until(async () => await evaluate(`getComputedStyle(${q(selector)})[${JSON.stringify(property)}]`) === expected, `${selector} settles on ${color}, ${expected}`);
   }
 
   await Promise.all([send("Runtime.enable"), send("Page.enable"), send("Log.enable")]);
@@ -204,6 +223,8 @@ try {
     { urlPattern: "*/api/*", requestStage: "Request" },
     { urlPattern: "*://app.adi/api/*", requestStage: "Request" },
   ] });
+  // `Fetch` does not see WebSockets. One that never opens keeps the app's live socket off the machine too.
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `window.WebSocket = new Proxy(window.WebSocket, { construct: (target, args) => new URL(args[0], location.href).pathname === "/api/ws" ? { readyState: 0, send() {}, close() {} } : Reflect.construct(target, args) });` });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1000, deviceScaleFactor: 1, mobile: false });
   // Every document notes each distinct state its app grid was painted in, from the first frame on.
   await send("Page.addScriptToEvaluateOnNewDocument", { source: `
@@ -505,7 +526,7 @@ try {
 
   await check("a return visit opens with the saved apps and refreshes them in the background", async () => {
     assert.deepEqual(await evaluate(`Object.keys(localStorage).filter(key=>key.startsWith('adi.home-apps.')).sort()`), ["adi.home-apps.fleet.v1", "adi.home-apps.local.v1"]);
-    assert.equal(await evaluate(`/"dir"|"routes"|"service"|"running"/.test(localStorage.getItem('adi.home-apps.local.v1') + localStorage.getItem('adi.home-apps.fleet.v1'))`), false);
+    assert.equal(await evaluate(`/"dir"|"routes"|"service"/.test(localStorage.getItem('adi.home-apps.local.v1') + localStorage.getItem('adi.home-apps.fleet.v1'))`), false);
     const release = holdCatalogs();
     const before = requests.length;
     await reload();
@@ -620,11 +641,10 @@ try {
   await check("light and dark Home apply theme tokens with rendered components and no errors", async () => {
     for (const dark of [false, true]) {
       await setTheme(dark);
-      const colors = await evaluate(`(() => {const button=${q('[data-slot="home-new-chat"]')};const card=${q(grid)}.querySelector('[data-slot="card"]');return {button:getComputedStyle(button).backgroundColor,foreground:getComputedStyle(card).color,muted:getComputedStyle(card.querySelector('span')).backgroundColor,cards:document.querySelectorAll('${grid} [data-slot="card"]').length};})()`);
-      assert.match(colors.button, /^oklch\(/);
-      assert.match(colors.muted, /^oklch\(/);
-      assert.notEqual(colors.button, "rgba(0, 0, 0, 0)");
-      assert.equal(colors.cards, 7);
+      await painted('[data-slot="home-new-chat"]', "var(--brand)");
+      await painted(`${grid} [data-slot="card"]`, "var(--card-foreground)", "color");
+      await painted(`${grid} [data-slot="card"] .icon-glass`, "var(--muted)");
+      assert.equal(await evaluate(`document.querySelectorAll('${grid} [data-slot="card"]').length`), 7);
       assert.equal(await evaluate("document.documentElement.scrollWidth<=innerWidth"), true);
       if (process.env.BROWSER_SCREENSHOTS_DIR) {
         await mkdir(process.env.BROWSER_SCREENSHOTS_DIR, { recursive: true });

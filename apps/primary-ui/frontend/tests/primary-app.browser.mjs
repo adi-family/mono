@@ -3,9 +3,10 @@
  * Run: bun frontend/tests/primary-app.browser.mjs
  * Optional: SHOWCASE_URL (default http://app.adi), CHROME_BIN, BROWSER_SCREENSHOTS_DIR,
  * MARKETPLACE_ONLY=1 to check just the catalog (also works against the dashboard).
- * API GETs and the read-only POSTs (two transcript reads, a trigger's log tail, the event log's
- * stored rows) reach the real backend; every other API write is blocked before it leaves Chrome
- * and fails this check.
+ * API GETs, GraphQL queries and the read-only POSTs (two transcript reads, a trigger's log tail, the
+ * event log's stored rows, the MCP app catalog) reach the real backend; every other API write is
+ * blocked before it leaves Chrome and fails this check. The live socket, `/api/ws`, is not
+ * intercepted: it only carries reads.
  */
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -21,11 +22,16 @@ const chrome = Bun.spawn([
   "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "about:blank",
 ], { stdout: "ignore", stderr: "ignore" });
 
-const readPosts = new Set(["/api/agents/run/peek", "/api/agents/run/steps", "/api/triggers/log", "/api/diagnostics/query", "/api/knowledge/notes", "/api/knowledge/note/get", "/api/knowledge/search"]);
+const readPosts = new Set(["/api/agents/run/peek", "/api/agents/run/steps", "/api/triggers/log", "/api/diagnostics/query", "/api/knowledge/notes", "/api/knowledge/note/get", "/api/knowledge/search", "/api/mcp/app/agent-catalog"]);
 // The rail's event log files each event the page reports with `POST /api/diagnostics/report`,
 // which adds a row to the machine's stored log. A read-only smoke must not, so it is acknowledged
 // here without leaving Chrome. Listed in the summary like the stubbed requests.
 const acknowledgedPosts = new Set(["/api/diagnostics/report"]);
+/** Whether a GraphQL request is a named query. A document that mentions a mutation anywhere is held to be a write. */
+const readsOnly = (postData) => {
+  const { query = "" } = JSON.parse(postData ?? "{}");
+  return /\bquery \w+/.test(query) && !/\bmutation\b/.test(query);
+};
 // The native Settings page refreshes the updater's record with `POST /api/update/check` whenever
 // that record has gone stale (about half a day). That request leaves the machine and rewrites
 // ~/.adi/mono/update/state.json, which a read-only smoke must not do — and which could flip the
@@ -59,11 +65,12 @@ async function until(fn, description, timeout = 20000) {
 async function intercept({ requestId, request }) {
   const url = new URL(request.url);
   const path = url.pathname;
-  const nativePath = path.replace(/^\/api\/node\/[a-z0-9-]+\/api(?=\/)/, "/api");
+  // The dashboard reaches the same API under /api/app, and a paired machine's through the relay.
+  const nativePath = path.replace(/^\/api\/app(?=\/)/, "/api").replace(/^\/api\/node\/[a-z0-9-]+\/api(?=\/)/, "/api");
   const label = `${request.method} ${url.origin}${path}`;
   requests.push({ stage, method: request.method, path });
   if (url.origin === origin && (request.method === "GET" || request.method === "HEAD"
-    || (request.method === "POST" && readPosts.has(nativePath)))) {
+    || (request.method === "POST" && (readPosts.has(nativePath) || (nativePath === "/api/graphql" && readsOnly(request.postData)))))) {
     await send("Fetch.continueRequest", { requestId });
   } else if (url.origin === origin && request.method === "POST" && acknowledgedPosts.has(nativePath)) {
     stubbed.push(label);
@@ -157,9 +164,11 @@ try {
     await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
   }
-  async function tokenColor(selector, property = "backgroundColor") {
-    const color = await until(() => evaluate(`(() => {const el=${q(selector)};if(!el)return null;const color=getComputedStyle(el)[${JSON.stringify(property)}];return color.startsWith('oklch(')?color:null;})()`), `${selector} applies a theme token`);
-    assert.match(color, /^oklch\(/);
+  /** A CSS color as the page computes it, so a painted color can be compared with a theme token. */
+  const themeColor = (color) => evaluate(`(() => { const probe=document.createElement('i'); probe.style.color=${JSON.stringify(color)}; document.body.append(probe); const value=getComputedStyle(probe).color; probe.remove(); return value; })()`);
+  async function painted(selector, color, property = "backgroundColor") {
+    const expected = await themeColor(color);
+    await until(async () => await evaluate(`getComputedStyle(${q(selector)})[${JSON.stringify(property)}]`) === expected, `${selector} settles on ${color}, ${expected}`);
   }
   async function settingsLink() {
     assert.equal(await evaluate(`${q('[data-slot="global-navigation"] a[aria-label="Settings"]')}?.href`), `${origin}/settings`);
@@ -189,7 +198,7 @@ try {
     await until(imagesLoaded, "marketplace icons and previews decode");
     // Cards are summaries only: no inline preview toggle, galleries live on the package page.
     assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Marketplace"] [data-slot="card"] button[aria-expanded]').length`), 0, "cards have no quick preview toggle");
-    await tokenColor('main[aria-label="Marketplace"] [data-slot="card"]');
+    await painted('main[aria-label="Marketplace"] [data-slot="card"]', "var(--card)");
     // The topbar alone says whose marketplace this is; the page does not repeat it.
     assert.match(await evaluate(`${q('button[aria-label="Marketplace machine"]')}?.textContent ?? ''`), /This machine/, "the topbar names the machine being browsed");
     assert.equal(await evaluate(`document.querySelectorAll('[data-slot="marketplace-machine"]').length`), 0, "no machine and sources line under the filters");
@@ -233,9 +242,10 @@ try {
       await navigate("/", grid);
       await until(() => evaluate(`${q(grid)}?.getAttribute('aria-busy')==='false'`), "live Home catalog settles");
       assert.equal(await evaluate("document.title"), "Home — ADI");
-      assert.equal(await evaluate(`getComputedStyle(${q(grid)}).display`), "grid");
+      // The desktop places each app itself; the plain grid is a choice in Settings.
+      assert(await evaluate(`(() => { const list=${q(grid)}; return getComputedStyle(list).display==='grid' || Array.from(list.children).every(tile=>getComputedStyle(tile).position==='absolute'); })()`), "the apps are laid out");
       assert.equal(await evaluate(`${q('[data-slot="home-new-chat"]')}?.textContent.trim()`), "New chat");
-      await tokenColor('[data-slot="home-new-chat"]');
+      await painted('[data-slot="home-new-chat"]', "var(--brand)");
       await settingsLink();
       const health = await evaluate(`fetch('/api/health').then(async response=>({status:response.status,data:await response.json()}))`);
       assert.equal(health.status, 200);
@@ -252,8 +262,8 @@ try {
       await navigate("/library/", '#gallery #button-example [data-slot="button"]');
       await until(() => evaluate("location.pathname==='/library'"), "library URL is canonical");
       assert.equal(await evaluate(`${q('#card-example')}?.dataset.slot`), "card");
-      await tokenColor('#button-example [data-slot="button"]');
-      await tokenColor('#card-example');
+      await painted('#button-example [data-slot="button"]', "var(--brand)");
+      await painted('#card-example', "var(--card)");
       await screenshot("library");
     });
 
@@ -261,7 +271,7 @@ try {
       // Explicit empty agent keeps this a new draft instead of opening a real transcript.
       await navigate("/chats/?agent=", '[data-slot="app-chat"] [data-slot="chat-composer-input"]');
       await until(() => evaluate(`location.pathname==='/chats' && !!${q('[data-slot="app-chat-sidebar"]')}`), "chat URL is canonical and its sidebar is mounted");
-      assert.equal(await evaluate(`${q('[data-slot="chat-composer-input"]')}.value`), "");
+      assert.equal(await evaluate(`${q('[data-slot="chat-composer-input"]')}.textContent`), "");
       await settingsLink();
       await click('button[aria-label="Conversation sources"]');
       const fleet = '[data-slot="node-selector-menu"] a[role="menuitem"]';
@@ -287,7 +297,7 @@ try {
       assert.equal(await evaluate(`${q('[data-slot="settings-setup-wizard"]')}.href`), `${origin}/setup`, "the setup wizard is one click away from Settings");
       assert.match(await evaluate(`${q('button[aria-label="Settings machine"]')}?.textContent ?? ''`), /This machine/);
       assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Settings"] [role="alert"]').length`), 0, "no request errors");
-      await tokenColor('[data-slot="trigger-new"]');
+      await painted('[data-slot="trigger-new"]', "var(--primary)");
       // The native app has to hand these addresses to the React shell, or a reload lands in the old panel.
       for (const path of ["/settings", "/settings/", "/settings/triggers/"]) {
         // The page already on screen matches the same selectors, so wait for the new document.
@@ -315,7 +325,8 @@ try {
     await check("Tasks sits between Chats and Marketplace in navigation and renders live tasks", async () => {
       await navigate("/", grid);
       const navLabels = await evaluate(`Array.from(document.querySelectorAll('[data-slot="global-navigation"] a[aria-label]'), a => a.getAttribute('aria-label'))`);
-      assert.deepEqual(navLabels.slice(0, 5), ["ADI home", "Chats", "Tasks", "Knowledge", "Marketplace"], "left bar order is Home, Chats, Tasks, Knowledge, Marketplace");
+      const ordered = ["ADI home", "Chats", "Tasks", "Knowledge", "Marketplace"];
+      assert.deepEqual(navLabels.filter((label) => ordered.includes(label)), ordered, "left bar order is Home, Chats, Tasks, Knowledge, Marketplace");
       await click('[data-slot="global-navigation"] a[aria-label="Tasks"]');
       await until(() => evaluate(`location.pathname==='/tasks' && !!${q('main[aria-label="Tasks"]')}`), "Tasks page opens from global navigation");
       assert.equal(await evaluate("document.title"), "Tasks — ADI");
@@ -373,27 +384,32 @@ try {
       await screenshot("tasks");
     });
 
-    await check("Knowledge renders Global home, base notes, and survives direct reload", async () => {
+    await check("Knowledge renders its home, base notes, and survives direct reload", async () => {
       await navigate("/", grid);
       await click('[data-slot="global-navigation"] a[aria-label="Knowledge"]');
       await until(() => evaluate(`location.pathname==='/knowledge' && !!${q('main[aria-label="Knowledge"]')}`), "Knowledge page opens from global navigation");
       assert.equal(await evaluate("document.title"), "Knowledge — ADI");
       assert.equal(await evaluate(`${q('[data-slot="app-topbar"] h1')}.textContent`), "Knowledge");
       assert.match(await evaluate(`${q('button[aria-label="Knowledge machine"]')}?.textContent ?? ''`), /This machine/);
-      const settled = '[data-slot="knowledge-home-card"], [data-slot="knowledge-empty"]';
-      await until(() => evaluate(`!!${q(settled)}`), "live knowledge bases settle");
+      const settled = '[data-region="knowledge-home"]';
       const liveBases = await evaluate(`fetch('/api/knowledge').then(r => r.json()).then(d => d.bases)`);
-      assert.equal(await evaluate(`document.querySelectorAll('[data-slot="knowledge-home-card"]').length`), liveBases.length, "every knowledge base renders on Knowledge home");
+      await until(() => evaluate(`${q(settled)}?.textContent.includes(${JSON.stringify(` in ${liveBases.length} knowledge base${liveBases.length === 1 ? "" : "s"}`)})`), "the home counts every live knowledge base");
+      for (const level of ["global", "agent", "project"]) {
+        const group = `[data-slot="knowledge-sidebar-group-${level}"]`;
+        if (await evaluate(`${q(group)}?.dataset.expanded==='false'`)) await click(`${group} > button`);
+        await until(() => evaluate(`${q(group)}?.dataset.expanded!=='false'`), `the ${level} knowledge bases unfold`);
+      }
+      assert.deepEqual((await evaluate(`Array.from(document.querySelectorAll('[data-slot="knowledge-base-item"]'),item=>item.dataset.baseId)`)).sort(), liveBases.map((base) => base.id).sort(), "every knowledge base is listed beside the home");
       await screenshot("knowledge-home");
       const withNotes = liveBases.find((base) => base.notes > 0);
       if (withNotes) {
-        await click(`[data-slot="knowledge-home-card"][data-base-id=${JSON.stringify(withNotes.id)}]`);
+        await click(`[data-slot="knowledge-base-item"][data-base-id=${JSON.stringify(withNotes.id)}]`);
         await until(() => evaluate(`!!${q('[data-slot="knowledge-note-row"]')}`), "clicking a base opens its notes");
-        assert.equal(await evaluate(`!!${q('[data-region="knowledge-bases"] [data-region="global-search"]')}`), false, "sidebar hides Search all knowledge when viewing a base");
+        assert.equal(await evaluate(`!!${q('[data-region="global-search"]')}`), false, "a base is shown without the search over all knowledge");
         assert(await evaluate(`!!${q('article[data-region="note-view"] h2')}`), "first note renders in the reader pane");
         await screenshot("knowledge-base");
-        await click('[data-slot="knowledge-global-nav"]');
-        await until(() => evaluate(`!!${q('[data-region="knowledge-home"]')}`), "Global returns to Knowledge home");
+        await click('[data-slot="knowledge-home-nav"]');
+        await until(() => evaluate(`!!${q(settled)}`), "Home returns to Knowledge home");
       }
       assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Knowledge"] [role="alert"]').length`), 0, "no request errors on Knowledge");
       for (const path of ["/knowledge", "/knowledge/"]) {
@@ -423,7 +439,7 @@ try {
       }
       assert.equal(await evaluate(`document.querySelectorAll('[data-slot="secret-value"]').length`), 0, "no value is shown");
       assert.equal(await evaluate(`document.querySelectorAll('main[aria-label="Settings"] [role="alert"]').length`), 0, "no request errors");
-      await tokenColor('[data-slot="secret-new"]');
+      await painted('[data-slot="secret-new"]', "var(--primary)");
       await navigate("/settings/secrets?new=1", '[data-slot="secret-form"] [name="value"]');
       assert.equal(await evaluate(`${q('[data-slot="secret-form"] [name="value"]')}.dataset.masked`), "true", "a value being typed is masked");
       assert.deepEqual(requests.filter((request) => request.stage === stage && request.method === "POST" && !request.path.endsWith("/diagnostics/query")), [], "listing secrets and opening the form sent nothing and asked for no value");
