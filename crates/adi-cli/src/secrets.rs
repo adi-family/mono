@@ -818,31 +818,37 @@ fn run_policy(
     if enable && disable {
         return Err("--enable and --disable are mutually exclusive".to_string());
     }
-    let mut policy = UserSecretsPolicy::load(store.config());
     let edited =
         enable || disable || overridable.is_some() || missing.is_some() || max_lease.is_some();
-    if edited {
-        if enable {
-            policy.enabled = true;
-        }
-        if disable {
-            policy.enabled = false;
-        }
-        if let Some(overridable) = overridable {
-            policy.overridable = overridable
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(missing) = &missing {
-            policy.missing = parse_missing(missing)?;
-        }
-        if let Some(max_lease) = max_lease {
-            policy.max_lease = Some(max_lease);
-        }
-        policy.save(store.config()).map_err(|e| e.to_string())?;
-    }
+    let policy = if edited {
+        let missing = missing.as_deref().map(parse_missing).transpose()?;
+        // Refuses a file it cannot read, where `load` answers the defaults: saving those would
+        // erase every rule but the one that changes.
+        UserSecretsPolicy::edit(store.config(), |policy| {
+            if enable {
+                policy.enabled = true;
+            }
+            if disable {
+                policy.enabled = false;
+            }
+            if let Some(overridable) = overridable {
+                policy.overridable = overridable
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if let Some(missing) = missing {
+                policy.missing = missing;
+            }
+            if let Some(max_lease) = max_lease {
+                policy.max_lease = Some(max_lease);
+            }
+        })
+        .map_err(|e| e.to_string())?
+    } else {
+        UserSecretsPolicy::load(store.config())
+    };
     if json {
         print_json(&serde_json::json!({
             "enabled": policy.enabled,
@@ -1765,6 +1771,33 @@ pub(crate) mod tests {
             Missing::Fail,
             "untouched by a disable-only call"
         );
+    }
+
+    #[test]
+    fn policy_edit_leaves_a_file_it_cannot_read_alone() {
+        let store = scratch("edit-unreadable");
+        run_policy(
+            &store,
+            false,
+            None,
+            true,
+            false,
+            Some(vec!["ANTHROPIC_API_KEY".to_string()]),
+            None,
+            None,
+            true,
+        )
+        .expect("edit");
+        let path = store.config().root().join("secrets/settings.toml");
+        let mut typo = std::fs::read_to_string(&path).expect("the policy file");
+        typo.push_str("max_lease = 72h\n");
+        std::fs::write(&path, &typo).expect("write the typo");
+
+        let err = run_policy(&store, false, None, false, true, None, None, None, true)
+            .expect_err("a file that does not parse");
+
+        assert!(err.contains("settings.toml"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("still there"), typo);
     }
 
     #[test]
