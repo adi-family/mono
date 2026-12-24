@@ -4,11 +4,11 @@
 
 > Triggers for the adi platform: named code blocks that launch one of two ways — as a webhook, or as a supervised long-lived background process. Each trigger is one TOML file (kind, runtime, code block, enabled flag, settings) under ~/.adi/mono/triggers, prefillable from a preset catalog. Code blocks run as shell or TypeScript, with settings exported as ADI_<KEY> and any event payload handed over via ADI_PAYLOAD_FILE; the optional `supervisor` feature keeps background triggers alive.
 
-20 structs · 4 enums · 3 type aliases across 11 files.
+22 structs · 4 enums · 3 type aliases across 11 files.
 
 ## Index
 
-- [`src/dispatch.rs`](#srcdispatchrs) — `EventObserver`, `Unfinished`, `EventDispatcher`
+- [`src/dispatch.rs`](#srcdispatchrs) — `EventObserver`, `Now`, `Progress`, `Unfinished`, `EventDispatcher`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/fire.rs`](#srcfirers) — `Firing`, `NotFired`, `Launch`, `EventFiles`
 - [`src/hook_secret.rs`](#srchook_secretrs) — `HookSecret`, `Migrated`, `MigrateError`
@@ -26,10 +26,35 @@
 
 ### type `EventObserver`
 
-A callback handed every event this dispatcher catches up on, beside the triggers it fires.
+A callback told of every event within a tick of it reaching the log, ahead of the triggers and whether or not they can be started.
 
 ```rust
 pub type EventObserver = Arc<dyn Fn(&EventRecord) + Send + Sync>;
+```
+
+### struct `Now`
+
+Both clocks at the start of a pass: this process's own, which nobody sets, and the one that events are stamped by.
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Now {
+    instant: Instant,
+    unix: u64,
+}
+```
+
+### struct `Progress`
+
+What the passes so far have done and found out, for the next one to go by.
+
+```rust
+#[derive(Debug, Default)]
+struct Progress {
+    observed: Option<u64>,
+    unfinished: Option<Unfinished>,
+    short_since: Option<Instant>,
+}
 ```
 
 ### struct `Unfinished`
@@ -41,7 +66,7 @@ What has already been done about the event the cursor is on, for another attempt
 struct Unfinished {
     seq: u64,
     settled: BTreeSet<String>,
-    held_since: Option<Instant>,
+    retry_at: Option<Instant>,
 }
 ```
 
@@ -55,7 +80,7 @@ pub struct EventDispatcher {
     events: Events,
     observer: Option<EventObserver>,
     told: Mutex<BTreeSet<String>>,
-    unfinished: Mutex<Option<Unfinished>>,
+    progress: Mutex<Progress>,
     shutdown: watch::Sender<bool>,
     done: watch::Sender<bool>,
 }

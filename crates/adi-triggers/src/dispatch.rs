@@ -17,8 +17,14 @@
 //!
 //! The one failure an event does wait out is this machine's own. Having no disk, memory, processes
 //! or descriptors left says nothing about the trigger, and it passes. So the cursor stays on the
-//! event, and it is tried again for the triggers that could not be started, for ten minutes at the
-//! most: a shortage that lasts must not wedge the log either.
+//! event, and it is tried again for the triggers that could not be started. A shortage that lasts
+//! must not wedge the log either, so each event has ten minutes from when it was published, or from
+//! when the shortage began if that was later. Those behind it wait in the same ten minutes, not in
+//! ten more of their own, and delivery falls no further behind than that.
+//!
+//! The [observer](EventObserver) waits for none of this, so it has a cursor of its own,
+//! [`OBSERVER`]. What it wakes is runs awaiting an event. An event it hears of late would wake a run
+//! that only began to wait after it was published, and that run's wait would be spent on it.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,24 +33,26 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
+use adi_config::now_unix;
 use adi_events::{EventRecord, Events, LoggedEvent};
 
 use crate::fire::NotFired;
 use crate::listing::newly_broken;
-use crate::{Firing, SUBSCRIBER, Trigger, Triggers};
+use crate::{Firing, OBSERVER, SUBSCRIBER, Trigger, Triggers};
 
-/// A callback handed every event this dispatcher catches up on, beside the triggers it fires.
+/// A callback told of every event within a tick of it reaching the log, ahead of the triggers and
+/// whether or not they can be started.
 ///
 /// It runs on the dispatch tick, so an observer must return promptly: hand the event to a worker,
 /// don't do the work here.
 pub type EventObserver = Arc<dyn Fn(&EventRecord) + Send + Sync>;
 
 /// How often the log is polled. Short, because event latency is user-visible ("I created a task,
-/// did my hook run?"), and polling with nothing new is a single cheap, indexed query.
+/// did my hook run?"), and polling with nothing new is a few cheap, indexed queries.
 const TICK: Duration = Duration::from_secs(1);
 
-/// How long an event waits for the triggers that this machine cannot start. Everything behind it
-/// in the log waits with it, so there is an end to it.
+/// How long an event waits for the triggers that this machine cannot start, counted as
+/// [`Now::waited`] does. Everything behind it in the log waits with it, so there is an end to it.
 const HOLD_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// What the pause between two attempts at a waiting event grows to. An attempt resolves the
@@ -56,18 +64,51 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 /// the next tick, exactly as it would if it had just now been appended.
 const MAX_PER_TICK: usize = 200;
 
-/// What has already been done about the event the cursor is on, for another attempt to leave out.
+/// Both clocks at the start of a pass: this process's own, which nobody sets, and the one that
+/// events are stamped by.
+#[derive(Debug, Clone, Copy)]
+struct Now {
+    instant: Instant,
+    unix: u64,
+}
+
+impl Now {
+    /// How long `event` has waited for this machine, which has been short of something for
+    /// `short_for`. That is since it was published, or since the shortage began if that was later:
+    /// an event can be hours old when the app starts, and nobody tried it in that time.
+    fn waited(self, event: &EventRecord, short_for: Duration) -> Duration {
+        // `None` is an event from before the clock was set back. By its own time it would be held
+        // until the clock is past that again, which can take days.
+        let age = self.unix.checked_sub(event.emitted_at);
+        age.map_or(short_for, |age| short_for.min(Duration::from_secs(age)))
+    }
+}
+
+/// What the passes so far have done and found out, for the next one to go by.
 ///
 /// Every step is noted here before it is logged. On a full disk the log line is what has panicked,
-/// and the next pass goes by this. A restart does not have it, and delivers the event from the
-/// start, like any other that was not acked.
+/// and the pass ended there. A restart does not have this, and delivers the event that the cursor
+/// is on from the start, like any other that was not acked.
+#[derive(Debug, Default)]
+struct Progress {
+    /// The last event the observer was told of, which is not to be told again if its ack failed.
+    observed: Option<u64>,
+    /// `None` while the cursor is on an event that has not been looked at yet.
+    unfinished: Option<Unfinished>,
+    /// Since when this machine has been unable to start triggers. A trigger that starts does not end
+    /// it, only a log that is caught up with: where every event takes a few attempts, each would
+    /// otherwise get ten minutes of its own again.
+    short_since: Option<Instant>,
+}
+
+/// What has already been done about the event the cursor is on, for another attempt to leave out.
 #[derive(Debug)]
 struct Unfinished {
     seq: u64,
     /// The triggers that are not to be tried again: they started, or they are broken.
     settled: BTreeSet<String>,
-    /// Since when this machine has been unable to start one of the others.
-    held_since: Option<Instant>,
+    /// When to try the others again, once this machine could not start one of them.
+    retry_at: Option<Instant>,
 }
 
 /// Catches up on the event log and fires matching event triggers. Cheap to clone behind an `Arc`;
@@ -75,14 +116,12 @@ struct Unfinished {
 pub struct EventDispatcher {
     triggers: Triggers,
     events: Events,
-    /// Told about every event this dispatcher catches up on, so something other than a trigger
-    /// can react to one without reading the log itself. `None` for a dispatcher nobody is
-    /// listening in on.
+    /// Told about every event, so something other than a trigger can react to one without reading
+    /// the log itself. `None` for a dispatcher nobody is listening in on.
     observer: Option<EventObserver>,
     /// The broken triggers the log has been told about.
     told: Mutex<BTreeSet<String>>,
-    /// `None` while the cursor is on an event that has not been looked at yet.
-    unfinished: Mutex<Option<Unfinished>>,
+    progress: Mutex<Progress>,
     /// Stops the dispatch loop.
     shutdown: watch::Sender<bool>,
     /// Flipped once the loop has exited, so [`stop`](Self::stop) can await a clean end.
@@ -128,9 +167,9 @@ impl EventDispatcher {
         ));
     }
 
-    /// Start the dispatcher with someone listening in: `observer` is handed every drained event
-    /// alongside the triggers it fires. This is how the app wakes [awaiting
-    /// runs](adi_events) on an event without a second drainer racing this one for records.
+    /// Start the dispatcher with someone listening in: `observer` is told of every event, without
+    /// waiting for a trigger to start. This is how the app wakes [awaiting runs](adi_events) on an
+    /// event without a second drainer racing this one for records.
     ///
     /// # Panics
     /// If called outside a tokio runtime.
@@ -162,7 +201,7 @@ impl EventDispatcher {
                 events,
                 observer,
                 told: Mutex::default(),
-                unfinished: Mutex::default(),
+                progress: Mutex::default(),
                 shutdown,
                 done,
             }),
@@ -193,14 +232,12 @@ impl EventDispatcher {
             // work (and, for a match, a spawned process). At one tick a second it would otherwise
             // hold an async worker every second, for as long as the app is up.
             let dispatcher = Arc::clone(&self);
-            let pause = tokio::task::spawn_blocking(move || dispatcher.dispatch_pending())
-                .await
-                .unwrap_or_else(|e| {
-                    warn!(error = %e, "dispatching caught-up events failed");
-                    TICK
-                });
+            if let Err(e) = tokio::task::spawn_blocking(move || dispatcher.dispatch_pending()).await
+            {
+                warn!(error = %e, "dispatching caught-up events failed");
+            }
             tokio::select! {
-                () = tokio::time::sleep(pause) => {}
+                () = tokio::time::sleep(TICK) => {}
                 _ = rx.changed() => break,
             }
             if *rx.borrow_and_update() {
@@ -210,52 +247,70 @@ impl EventDispatcher {
         let _ = self.done.send(true);
     }
 
-    /// Catch up on up to [`MAX_PER_TICK`] events past this dispatcher's own cursor and fire the
-    /// event triggers each one matches. Returns how long to wait before the next pass.
+    /// Tell the observer what is new, then catch up on up to [`MAX_PER_TICK`] events past this
+    /// dispatcher's own cursor and fire the event triggers each one matches.
     ///
     /// Every caught-up event is acked whether or not it had a subscriber (an unsubscribed event is
     /// simply dropped) — acked one at a time, right after it is handled, so a crash partway through
     /// a batch replays only what that crash actually missed. The pass ends at an event that is not
     /// handled yet: see [`deliver`](Self::deliver).
-    fn dispatch_pending(&self) -> Duration {
+    fn dispatch_pending(&self) {
         self.dispatch(
-            Instant::now(),
+            Now {
+                instant: Instant::now(),
+                unix: now_unix(),
+            },
             |trigger, event| {
                 self.triggers
                     .fire_event(trigger, &event.name, Some(event.payload.as_bytes()))
             },
-            |seq| self.events.ack(SUBSCRIBER, seq),
-        )
+            |subscriber, seq| self.events.ack(subscriber, seq),
+        );
     }
 
     /// [`dispatch_pending`](Self::dispatch_pending), with what a test cannot make happen passed in:
     /// the time, and a machine on which `fire` and `ack` fail.
     fn dispatch(
         &self,
-        now: Instant,
+        now: Now,
         fire: impl Fn(&str, &EventRecord) -> std::result::Result<Firing, NotFired>,
-        ack: impl Fn(u64) -> adi_events::Result<()>,
-    ) -> Duration {
-        let caught_up = match self.events.catch_up(SUBSCRIBER, MAX_PER_TICK) {
+        ack: impl Fn(&str, u64) -> adi_events::Result<()>,
+    ) {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let heard_to = match self.observe(&mut progress, &ack) {
+            Ok(heard_to) => heard_to,
+            Err(e) => {
+                warn!(error = %e, "couldn't catch up on the event log");
+                return;
+            }
+        };
+        let retry_at = progress.unfinished.as_ref().and_then(|held| held.retry_at);
+        if retry_at.is_some_and(|at| now.instant < at) {
+            return;
+        }
+
+        let mut caught_up = match self.events.catch_up(SUBSCRIBER, MAX_PER_TICK) {
             Ok(caught_up) => caught_up,
             Err(e) => {
                 warn!(error = %e, "couldn't catch up on the event log");
-                return TICK;
+                return;
             }
         };
         if caught_up.is_empty() {
-            return TICK;
+            progress.short_since = None;
+            return;
         }
+        // The triggers must not get ahead of the observer. After a restart it goes on from the
+        // further of the two cursors, and would never hear of an event that only they were given.
+        caught_up.retain(|ev| ev.seq <= heard_to);
 
         // The enabled event triggers, loaded once for this batch. A read failure leaves the
         // cursor where it was so these events are retried next tick rather than silently skipped.
-        // The observer hears nothing before this either: it would be told of the same events again
-        // on every tick that fails.
         let listing = match self.triggers.list_tolerant() {
             Ok(listing) => listing,
             Err(e) => {
                 warn!(error = %e, "couldn't read triggers; leaving the cursor where it was");
-                return TICK;
+                return;
             }
         };
         {
@@ -276,46 +331,64 @@ impl EventDispatcher {
             .collect();
 
         for ev in &caught_up {
-            if let Some(pause) = self.deliver(ev, &subscribers, now, &fire, &ack) {
-                return pause;
+            if !Self::deliver(ev, &subscribers, now, &mut progress, &fire, &ack) {
+                return;
             }
         }
-        TICK
     }
 
-    /// Tell the observer of `ev`, fire those of `subscribers` that it matches, and ack it.
+    /// Tell the observer of the events it has not heard of, whatever the triggers are waiting for.
+    /// Returns how far into the log it has heard now.
+    fn observe(
+        &self,
+        progress: &mut Progress,
+        ack: &impl Fn(&str, u64) -> adi_events::Result<()>,
+    ) -> adi_events::Result<u64> {
+        let Some(observer) = &self.observer else {
+            return Ok(u64::MAX);
+        };
+        // What the triggers are past counts as heard. A build in which the observer had no cursor
+        // yet told it of those, and this one must not tell it of the whole log again.
+        let triggers = self.events.cursor(SUBSCRIBER)?;
+        let mut heard_to = self.events.cursor(OBSERVER)?.max(triggers);
+        for ev in self.events.after(heard_to, MAX_PER_TICK)? {
+            let is_news = progress.observed.replace(ev.seq) != Some(ev.seq);
+            if is_news {
+                observer(&ev.record);
+            }
+            heard_to = ev.seq;
+            if let Err(e) = ack(OBSERVER, ev.seq) {
+                if is_news {
+                    warn!(error = %e, seq = ev.seq, "couldn't advance the event observer's cursor; will retry");
+                }
+                break;
+            }
+        }
+        Ok(heard_to)
+    }
+
+    /// Fire those of `subscribers` that `ev` matches, and ack it. Returns whether that is done, for
+    /// the pass to go on to the next event.
     ///
     /// A fire that fails is logged and never retried, unless this machine is what failed it: `ev`
-    /// is then held for that trigger, up to [`HOLD_FOR`]. While it is held, or its ack fails, this
-    /// returns how long to wait before the next attempt, which does only what is left to do.
+    /// is then held for that trigger, up to [`HOLD_FOR`]. Another attempt at an event that is held,
+    /// or whose ack failed, does only what is left to do.
     fn deliver(
-        &self,
         ev: &LoggedEvent,
         subscribers: &[Trigger],
-        now: Instant,
+        now: Now,
+        progress: &mut Progress,
         fire: &impl Fn(&str, &EventRecord) -> std::result::Result<Firing, NotFired>,
-        ack: &impl Fn(u64) -> adi_events::Result<()>,
-    ) -> Option<Duration> {
+        ack: &impl Fn(&str, u64) -> adi_events::Result<()>,
+    ) -> bool {
         let event = &ev.record.name;
-        let mut unfinished = self
-            .unfinished
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let begun = match &mut *unfinished {
+        let begun = match &mut progress.unfinished {
             Some(begun) if begun.seq == ev.seq => begun,
-            other => {
-                let begun = other.insert(Unfinished {
-                    seq: ev.seq,
-                    settled: BTreeSet::new(),
-                    held_since: None,
-                });
-                // Whoever is listening in hears about the event whether or not a trigger wanted it:
-                // an awaiting run is subscribed to the *bus*, not to anyone's trigger.
-                if let Some(observer) = self.observer.as_ref() {
-                    observer(&ev.record);
-                }
-                begun
-            }
+            other => other.insert(Unfinished {
+                seq: ev.seq,
+                settled: BTreeSet::new(),
+                retry_at: None,
+            }),
         };
 
         // The project this event names, read once from its payload — a subscriber restricted by
@@ -352,31 +425,31 @@ impl EventDispatcher {
             }
         }
 
-        let mut pause = TICK;
         if let Some(e) = &shortage {
-            let is_news = begun.held_since.is_none();
-            let held_for = now.saturating_duration_since(*begun.held_since.get_or_insert(now));
-            if is_news {
-                warn!(triggers = %refused.join(", "), event = %event, seq = ev.seq, error = %e, limit = ?HOLD_FOR, "this machine cannot start these event triggers now; holding the event, and all that follow it");
-            }
-            pause = held_for.clamp(TICK, LONGEST_PAUSE);
-            if held_for < HOLD_FOR {
-                return Some(pause);
+            let short_since = *progress.short_since.get_or_insert(now.instant);
+            let short_for = now.instant.saturating_duration_since(short_since);
+            let retry_at = now.instant + short_for.clamp(TICK, LONGEST_PAUSE);
+            let is_news = begun.retry_at.replace(retry_at).is_none();
+            if now.waited(&ev.record, short_for) < HOLD_FOR {
+                if is_news {
+                    warn!(triggers = %refused.join(", "), event = %event, seq = ev.seq, error = %e, limit = ?HOLD_FOR, "this machine cannot start these event triggers now; holding the event, and all later ones for every trigger");
+                }
+                return false;
             }
         }
-        if let Err(e) = ack(ev.seq) {
+        if let Err(e) = ack(SUBSCRIBER, ev.seq) {
             warn!(error = %e, "couldn't advance the event dispatcher's cursor");
-            return Some(pause);
+            return false;
         }
 
-        let was_held = begun.held_since.is_some();
-        *unfinished = None;
+        let was_held = begun.retry_at.is_some();
+        progress.unfinished = None;
         if let Some(e) = &shortage {
             error!(triggers = %refused.join(", "), event = %event, seq = ev.seq, error = %e, "this machine still cannot start these event triggers; they miss the event");
         } else if was_held {
             info!(event = %event, seq = ev.seq, "the event is no longer held");
         }
-        None
+        true
     }
 }
 
@@ -412,6 +485,18 @@ mod tests {
 
     impl Event for OtherEvent {
         const NAME: &'static str = "test.other.created";
+    }
+
+    /// A record as the test wrote it, so that it can say when the event was published.
+    #[derive(Serialize)]
+    struct Recorded(EventRecord);
+
+    impl Event for Recorded {
+        const NAME: &'static str = "test.recorded";
+
+        fn to_record(&self) -> adi_events::Result<EventRecord> {
+            Ok(self.0.clone())
+        }
     }
 
     fn scratch(tag: &str) -> Triggers {
@@ -696,20 +781,25 @@ mod tests {
         );
     }
 
-    type Failure = Box<dyn Fn() -> Error>;
+    type Failure<E> = Box<dyn Fn() -> E>;
 
     /// A dispatcher with the machine under it in the test's hands: no process is started, and the
-    /// test says which fires and acks fail.
+    /// test says what time it is, and which fires and acks fail. It gives a time as how long that is
+    /// after the test began.
     struct Rig {
         store: Triggers,
         bus: Events,
         dispatcher: Arc<EventDispatcher>,
+        began: Now,
         /// The payload of each event the observer was told of.
         heard: Arc<Mutex<Vec<String>>>,
         /// Each trigger that started, and the payload it was given.
         fired: RefCell<Vec<String>>,
-        failing: RefCell<BTreeMap<&'static str, Failure>>,
-        acks_fail: Cell<bool>,
+        /// How often one was to be started.
+        attempts: Cell<usize>,
+        failing: RefCell<BTreeMap<&'static str, Failure<Error>>>,
+        /// The cursors that cannot be moved.
+        stuck: RefCell<BTreeMap<&'static str, Failure<adi_events::Error>>>,
     }
 
     impl Drop for Rig {
@@ -725,24 +815,48 @@ mod tests {
             for name in triggers {
                 save_event_trigger(&store, name, "true", &["test.items.*"]);
             }
-            let heard = Arc::new(Mutex::new(Vec::new()));
-            let listener = Arc::clone(&heard);
-            let observer: EventObserver = Arc::new(move |record: &EventRecord| {
-                listener.lock().expect("heard").push(record.payload.clone());
-            });
+            let heard = Arc::default();
             Self {
                 bus: Events::with_config(store.config().clone()),
-                dispatcher: EventDispatcher::new(store.clone(), Some(observer)).0,
+                dispatcher: Self::dispatcher(&store, &heard),
                 store,
+                began: Now {
+                    instant: Instant::now(),
+                    unix: now_unix(),
+                },
                 heard,
                 fired: RefCell::default(),
+                attempts: Cell::default(),
                 failing: RefCell::default(),
-                acks_fail: Cell::new(false),
+                stuck: RefCell::default(),
             }
         }
 
+        fn dispatcher(store: &Triggers, heard: &Arc<Mutex<Vec<String>>>) -> Arc<EventDispatcher> {
+            let listener = Arc::clone(heard);
+            let observer: EventObserver = Arc::new(move |record: &EventRecord| {
+                listener.lock().expect("heard").push(record.payload.clone());
+            });
+            EventDispatcher::new(store.clone(), Some(observer)).0
+        }
+
+        /// Go on with what a restarted app has: the store, and nothing the last one remembered.
+        fn restart(&mut self) {
+            self.dispatcher = Self::dispatcher(&self.store, &self.heard);
+        }
+
+        /// Publish an event as the test begins.
         fn emit(&self, payload: &str) {
-            self.bus.emit("test.items.created", payload).expect("emit");
+            self.emit_at(Duration::ZERO, ItemCreated::NAME, payload);
+        }
+
+        fn emit_at(&self, at: Duration, name: &str, payload: &str) {
+            let record = EventRecord {
+                name: name.into(),
+                payload: payload.into(),
+                emitted_at: self.began.unix + at.as_secs(),
+            };
+            self.bus.emit_event(&Recorded(record)).expect("emit");
         }
 
         fn fail(&self, trigger: &'static str, with: impl Fn() -> Error + 'static) {
@@ -753,10 +867,18 @@ mod tests {
             self.failing.borrow_mut().remove(trigger);
         }
 
-        fn pass(&self, now: Instant) -> Duration {
+        fn stick(&self, cursor: &'static str, with: impl Fn() -> adi_events::Error + 'static) {
+            self.stuck.borrow_mut().insert(cursor, Box::new(with));
+        }
+
+        fn pass(&self, at: Duration) {
             self.dispatcher.dispatch(
-                now,
+                Now {
+                    instant: self.began.instant + at,
+                    unix: self.began.unix + at.as_secs(),
+                },
                 |trigger, event| {
+                    self.attempts.set(self.attempts.get() + 1);
                     if let Some(failure) = self.failing.borrow().get(trigger) {
                         return Err(failure().into());
                     }
@@ -767,16 +889,16 @@ mod tests {
                         log: PathBuf::new(),
                     })
                 },
-                |seq| {
-                    if self.acks_fail.get() {
-                        return Err(adi_config::Error::Io(ErrorKind::StorageFull.into()).into());
+                |cursor, seq| {
+                    if let Some(failure) = self.stuck.borrow().get(cursor) {
+                        return Err(failure());
                     }
-                    self.bus.ack(SUBSCRIBER, seq)
+                    self.bus.ack(cursor, seq)
                 },
-            )
+            );
         }
 
-        /// The payload of each event that is not acked yet.
+        /// The payload of each event that the triggers are not done with.
         fn waiting(&self) -> Vec<String> {
             let events = self.bus.catch_up(SUBSCRIBER, 10).expect("catch up");
             events.into_iter().map(|ev| ev.record.payload).collect()
@@ -791,10 +913,18 @@ mod tests {
         Error::Io(ErrorKind::StorageFull.into())
     }
 
+    fn cursor_not_written() -> adi_events::Error {
+        adi_config::Error::Io(ErrorKind::StorageFull.into()).into()
+    }
+
     const SECOND: Duration = Duration::from_secs(1);
 
+    /// When an event is tried for the last time that is still held after it. The next attempt is a
+    /// whole pause later, and there it is given up.
+    const LAST_HELD: Duration = HOLD_FOR.saturating_sub(LONGEST_PAUSE);
+
     /// A full disk says nothing about the trigger it stopped, so the event waits for that one. The
-    /// others, and whoever is listening in, still get it once.
+    /// others still get it once.
     #[test]
     fn an_event_waits_for_a_trigger_that_a_full_disk_stopped() {
         let rig = Rig::new("held", &["backup", "notify", "sync"]);
@@ -802,17 +932,15 @@ mod tests {
         rig.emit("e2");
         rig.fail("notify", disk_full);
 
-        let start = Instant::now();
         for seconds in 0..3 {
-            rig.pass(start + SECOND * seconds);
+            rig.pass(SECOND * seconds);
             assert_eq!(rig.waiting(), ["e1", "e2"]);
-            assert_eq!(rig.heard(), ["e1"]);
             assert_eq!(*rig.fired.borrow(), ["backup e1", "sync e1"]);
         }
 
         rig.mend("notify");
         rig.fired.take();
-        rig.pass(start + SECOND * 3);
+        rig.pass(SECOND * 4);
         assert!(rig.waiting().is_empty());
         assert_eq!(rig.heard(), ["e1", "e2"]);
         assert_eq!(
@@ -821,26 +949,89 @@ mod tests {
         );
     }
 
+    /// An agent that begins to await an event while others are held must not be woken by one of
+    /// those. So the observer hears of each as it is published, and a restart does not repeat it.
+    #[test]
+    fn an_observer_is_told_at_once_and_once_whatever_is_held() {
+        let mut rig = Rig::new("observed", &["notify"]);
+        rig.fail("notify", disk_full);
+        rig.emit("e1");
+        for seconds in 0..5 {
+            rig.pass(SECOND * seconds);
+            assert_eq!(rig.heard(), ["e1"]);
+        }
+
+        // Between two attempts at e1, which are four seconds apart by now.
+        rig.emit("e2");
+        rig.pass(SECOND * 5);
+        assert_eq!(rig.heard(), ["e1", "e2"]);
+
+        rig.restart();
+        rig.emit("e3");
+        rig.pass(SECOND * 6);
+        assert_eq!(rig.heard(), ["e1", "e2", "e3"]);
+        assert_eq!(rig.waiting(), ["e1", "e2", "e3"]);
+
+        rig.mend("notify");
+        rig.pass(SECOND * 7);
+        assert!(rig.waiting().is_empty());
+        assert_eq!(rig.heard(), ["e1", "e2", "e3"]);
+        assert_eq!(*rig.fired.borrow(), ["notify e1", "notify e2", "notify e3"]);
+    }
+
+    /// The first start after an update finds a log that the observer has no cursor on.
+    #[test]
+    fn an_observer_is_not_told_again_of_what_an_older_build_delivered() {
+        let rig = Rig::new("older-build", &["notify"]);
+        rig.emit("e1");
+        rig.emit("e2");
+        rig.bus.ack(SUBSCRIBER, 1).expect("ack");
+        rig.pass(Duration::ZERO);
+        assert_eq!(rig.heard(), ["e2"]);
+        assert_eq!(*rig.fired.borrow(), ["notify e2"]);
+        // One that stayed behind would keep every later event from being cleared out of the log.
+        assert_eq!(rig.bus.cursor(OBSERVER).expect("cursor"), 2);
+    }
+
+    /// A store whose triggers cannot be read ends the pass before any of them gets the event, and
+    /// that is every second until somebody sees to it.
+    #[test]
+    fn an_observer_is_told_once_while_the_triggers_cannot_be_read() {
+        let rig = Rig::new("unreadable", &[]);
+        rig.emit("e1");
+        std::fs::write(rig.store.dir(), "").expect("a file where the directory belongs");
+        for seconds in 0..3 {
+            rig.pass(SECOND * seconds);
+            assert_eq!(rig.heard(), ["e1"]);
+            assert_eq!(rig.waiting(), ["e1"]);
+        }
+
+        std::fs::remove_file(rig.store.dir()).expect("remove the file");
+        save_event_trigger(&rig.store, "notify", "true", &["test.items.*"]);
+        rig.pass(SECOND * 3);
+        assert_eq!(rig.heard(), ["e1"]);
+        assert_eq!(*rig.fired.borrow(), ["notify e1"]);
+    }
+
     /// What is wrong with the trigger itself will be wrong the next time too. The event does not
     /// wait for it, and does not come back to it while it waits for another.
     #[test]
     fn an_event_does_not_wait_for_a_trigger_that_is_broken() {
         let rig = Rig::new("broken-trigger", &["broken", "notify"]);
-        let now = Instant::now();
         for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
             rig.fail("broken", move || Error::Io(kind.into()));
             rig.emit("e1");
-            rig.pass(now);
+            rig.pass(Duration::ZERO);
             assert!(rig.waiting().is_empty(), "{kind}");
         }
 
         rig.fail("notify", disk_full);
         rig.emit("e2");
-        rig.pass(now);
+        rig.pass(Duration::ZERO);
         assert_eq!(rig.waiting(), ["e2"]);
         rig.mend("broken");
         rig.mend("notify");
-        rig.pass(now);
+        rig.pass(SECOND);
         assert_eq!(*rig.fired.borrow(), ["notify e1", "notify e1", "notify e2"]);
     }
 
@@ -858,7 +1049,7 @@ mod tests {
         rig.emit("e1");
 
         let log = Captured::start();
-        rig.pass(Instant::now());
+        rig.pass(Duration::ZERO);
         let lines = log.lines();
         assert_eq!(lines.len(), 1, "{lines:#?}");
         assert!(lines[0].contains("notify.toml"), "{lines:#?}");
@@ -866,53 +1057,104 @@ mod tests {
     }
 
     /// A disk that stays full does not hold up for good what is behind the event, least of all what
-    /// has no use for the trigger.
+    /// has no use for the trigger. The ones behind it have been waiting as well, and do not get ten
+    /// more minutes each: at that rate a busy log would never be caught up with.
     #[test]
     fn an_event_is_given_up_in_the_end_and_the_ones_behind_it_get_their_turn() {
         let rig = Rig::new("given-up", &["notify"]);
         save_event_trigger(&rig.store, "audit", "true", &["test.other.*"]);
-        rig.emit("e1");
-        rig.bus.emit("test.other.created", "other").expect("emit");
-        rig.emit("e2");
         rig.fail("notify", disk_full);
+        rig.emit("e1");
+        rig.emit_at(Duration::ZERO, OtherEvent::NAME, "other");
+        rig.emit("e2");
+        rig.emit_at(HOLD_FOR / 2, ItemCreated::NAME, "e3");
 
-        let start = Instant::now();
-        let almost = HOLD_FOR.saturating_sub(SECOND);
-        rig.pass(start);
-        rig.pass(start + almost);
-        assert_eq!(rig.waiting(), ["e1", "other", "e2"]);
-        rig.pass(start + HOLD_FOR);
-        assert_eq!(rig.waiting(), ["e2"]);
+        rig.pass(Duration::ZERO);
+        rig.pass(LAST_HELD);
+        assert_eq!(rig.waiting(), ["e1", "other", "e2", "e3"]);
+        rig.pass(HOLD_FOR);
+        assert_eq!(rig.waiting(), ["e3"]);
 
-        // Which has as long to wait as the first one had.
-        rig.pass(start + HOLD_FOR + almost);
-        assert_eq!(rig.waiting(), ["e2"]);
-        rig.mend("notify");
-        rig.pass(start + HOLD_FOR * 2);
-        assert_eq!(*rig.fired.borrow(), ["audit other", "notify e2"]);
-        assert_eq!(rig.heard(), ["e1", "other", "e2"]);
+        // Which was published five minutes later, and is given up five minutes later.
+        rig.pass(HOLD_FOR / 2 + LAST_HELD);
+        assert_eq!(rig.waiting(), ["e3"]);
+        rig.pass(HOLD_FOR / 2 + HOLD_FOR);
+        assert!(rig.waiting().is_empty());
+        assert_eq!(*rig.fired.borrow(), ["audit other"]);
     }
 
-    /// The disk that has no room for a payload may have none for the cursor either, and then the
-    /// same event comes up again with nothing left to do about it.
+    /// An event that is hours old when the app starts was not tried in that time. One from before
+    /// the clock was set back must not be held until the clock is there again.
+    #[test]
+    fn an_event_has_ten_minutes_whatever_time_it_carries() {
+        let hours = SECOND * 3600 * 5;
+        for (tag, published, start) in [
+            ("hours-old", Duration::ZERO, hours),
+            ("to-come", hours, Duration::ZERO),
+        ] {
+            let rig = Rig::new(tag, &["notify"]);
+            rig.fail("notify", disk_full);
+            rig.emit_at(published, ItemCreated::NAME, "e1");
+            rig.pass(start);
+            rig.pass(start + LAST_HELD);
+            assert_eq!(rig.waiting(), ["e1"], "{tag}");
+            rig.pass(start + HOLD_FOR);
+            assert!(rig.waiting().is_empty(), "{tag}");
+        }
+    }
+
+    /// A machine that is short of something can still start a trigger now and then. If that ended
+    /// the shortage, the next event would have ten minutes from there, and so on.
+    #[test]
+    fn a_shortage_is_over_when_the_log_is_caught_up_with() {
+        let rig = Rig::new("on-and-off", &["notify"]);
+        save_event_trigger(&rig.store, "audit", "true", &["test.other.*"]);
+        rig.fail("notify", disk_full);
+        rig.fail("audit", disk_full);
+        rig.emit("e1");
+        rig.emit_at(Duration::ZERO, OtherEvent::NAME, "other");
+        rig.pass(Duration::ZERO);
+        rig.mend("notify");
+        rig.pass(LAST_HELD);
+        assert_eq!(*rig.fired.borrow(), ["notify e1"]);
+        assert_eq!(rig.waiting(), ["other"]);
+        rig.pass(HOLD_FOR);
+        assert!(rig.waiting().is_empty());
+
+        // The next one begins with the first event it stops, here one that waited for the app.
+        rig.pass(HOLD_FOR + SECOND);
+        rig.emit_at(HOLD_FOR * 2, OtherEvent::NAME, "other");
+        rig.pass(HOLD_FOR * 3);
+        assert_eq!(rig.waiting(), ["other"]);
+    }
+
+    /// The disk that has no room for a payload may have none for a cursor either, and then the same
+    /// event comes up again with nothing left to do about it.
     #[test]
     fn an_event_whose_ack_fails_is_not_delivered_again() {
-        let rig = Rig::new("unacked", &["notify"]);
-        rig.emit("e1");
-        rig.emit("e2");
-        rig.acks_fail.set(true);
-        let now = Instant::now();
-        for _ in 0..3 {
-            rig.pass(now);
-            assert_eq!(rig.heard(), ["e1"]);
-            assert_eq!(*rig.fired.borrow(), ["notify e1"]);
-        }
+        for stuck in [&[OBSERVER][..], &[SUBSCRIBER], &[OBSERVER, SUBSCRIBER]] {
+            let rig = Rig::new("unacked", &["notify"]);
+            rig.emit("e1");
+            rig.emit("e2");
+            for &cursor in stuck {
+                rig.stick(cursor, cursor_not_written);
+            }
+            let log = Captured::start();
+            for seconds in 0..3 {
+                rig.pass(SECOND * seconds);
+            }
+            // Not at every attempt, which is once a second for as long as the disk is full.
+            let mut lines = log.lines();
+            lines.retain(|line| line.contains("observer's cursor"));
+            assert!(lines.len() < 3, "{stuck:?}: {lines:#?}");
 
-        rig.acks_fail.set(false);
-        rig.pass(now);
-        assert!(rig.waiting().is_empty());
-        assert_eq!(rig.heard(), ["e1", "e2"]);
-        assert_eq!(*rig.fired.borrow(), ["notify e1", "notify e2"]);
+            rig.stuck.take();
+            rig.pass(SECOND * 3);
+            assert!(rig.waiting().is_empty(), "{stuck:?}");
+            assert_eq!(rig.heard(), ["e1", "e2"], "{stuck:?}");
+            let fired = rig.fired.borrow();
+            assert_eq!(*fired, ["notify e1", "notify e2"], "{stuck:?}");
+        }
     }
 
     /// Giving an event up is for the good of the ones behind it. They gain nothing by it while the
@@ -922,15 +1164,14 @@ mod tests {
         let rig = Rig::new("unacked-held", &["notify"]);
         rig.emit("e1");
         rig.fail("notify", disk_full);
-        rig.acks_fail.set(true);
-        let start = Instant::now();
+        rig.stick(SUBSCRIBER, cursor_not_written);
         for held_for in [Duration::ZERO, HOLD_FOR, HOLD_FOR * 2] {
-            rig.pass(start + held_for);
+            rig.pass(held_for);
         }
 
         rig.mend("notify");
-        rig.acks_fail.set(false);
-        rig.pass(start + HOLD_FOR * 3);
+        rig.stuck.take();
+        rig.pass(HOLD_FOR * 3);
         assert!(rig.waiting().is_empty());
         assert_eq!(*rig.fired.borrow(), ["notify e1"]);
     }
@@ -941,12 +1182,17 @@ mod tests {
     fn a_pass_that_panics_is_taken_up_where_it_ended() {
         let rig = Rig::new("panic", &["backup", "notify"]);
         rig.emit("e1");
+        let ends = |at| {
+            catch_unwind(AssertUnwindSafe(|| rig.pass(at))).expect_err("the pass should panic");
+        };
+        rig.stick(OBSERVER, || panic!("failed printing to stderr"));
+        ends(Duration::ZERO);
+        rig.stuck.take();
         rig.fail("notify", || panic!("failed printing to stderr"));
-        let now = Instant::now();
-        catch_unwind(AssertUnwindSafe(|| rig.pass(now))).expect_err("the pass should panic");
+        ends(SECOND);
 
         rig.mend("notify");
-        rig.pass(now);
+        rig.pass(SECOND * 2);
         assert!(rig.waiting().is_empty());
         assert_eq!(rig.heard(), ["e1"]);
         assert_eq!(*rig.fired.borrow(), ["backup e1", "notify e1"]);
@@ -957,12 +1203,15 @@ mod tests {
         let rig = Rig::new("pause", &["notify"]);
         rig.emit("e1");
         rig.fail("notify", disk_full);
-        let start = Instant::now();
-        for (held_for, pause) in [(0, 1), (1, 1), (7, 7), (30, 30), (300, 30)] {
-            assert_eq!(rig.pass(start + SECOND * held_for), SECOND * pause);
+        let mut tried = Vec::new();
+        for second in 0..100 {
+            let before = rig.attempts.get();
+            rig.pass(SECOND * second);
+            if rig.attempts.get() > before {
+                tried.push(second);
+            }
         }
-        rig.mend("notify");
-        assert_eq!(rig.pass(start + SECOND * 330), TICK);
+        assert_eq!(tried, [0, 1, 2, 4, 8, 16, 32, 62, 92]);
     }
 
     /// An event can be tried for ten minutes, and the log is told twice: when that starts, and how
@@ -974,16 +1223,15 @@ mod tests {
             rig.emit("e1");
             rig.fail("notify", disk_full);
             rig.fail("sync", disk_full);
-            let start = Instant::now();
             let log = Captured::start();
             for seconds in 0..5 {
-                rig.pass(start + SECOND * seconds);
+                rig.pass(SECOND * seconds);
             }
             if outcome == "delivered" {
                 rig.mend("notify");
                 rig.mend("sync");
             }
-            rig.pass(start + HOLD_FOR);
+            rig.pass(HOLD_FOR);
             let mut lines = log.lines();
             lines.retain(|line| !line.contains("event trigger fired"));
 

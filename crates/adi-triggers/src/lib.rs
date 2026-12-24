@@ -89,6 +89,12 @@ const MANIFEST_EXT: &str = "toml";
 /// up under it.
 pub const SUBSCRIBER: &str = "triggers.event-dispatcher";
 
+/// The cursor that dispatcher keeps for its observer, which is told of an event at once, while
+/// [`SUBSCRIBER`] stays on one for which this machine cannot start a trigger. So a dispatcher that
+/// has stopped leaves both behind, and a machine that is short of something only `SUBSCRIBER`.
+/// Public and unchanging for the same reasons.
+pub const OBSERVER: &str = "triggers.event-observer";
+
 /// The trigger registry: lists, reads, mutates, and fires the per-trigger manifests under the
 /// `triggers` module dir. Cheap to clone; all state is on disk.
 #[derive(Debug, Clone)]
