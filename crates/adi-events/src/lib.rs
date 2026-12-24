@@ -137,16 +137,15 @@ impl From<rusqlite::Error> for Error {
 const MODULE: &str = "events";
 const DB_FILE: &str = "log.db";
 
-/// Applied to every connection, in this order — `busy_timeout` must lead, since switching journal
-/// mode takes a lock of its own and would otherwise fail outright against a store another process
-/// is mid-write on (see `adi-db` and `adi-tasks`, which document the same trap).
+/// Applied to every connection, once it has its busy timeout: switching journal mode takes a lock of
+/// its own and would otherwise fail outright against a store another process is mid-write on (see
+/// `adi-db` and `adi-tasks`, which document the same trap).
 ///
 /// `journal_size_limit` is what brings `log.db-wal` back down after a backlog. SQLite deletes that
 /// file when the last connection closes and never shortens it before then, and a service keeps its
 /// connection open for as long as it runs (see [`connection`]). 16 MiB is what `tasks.db` allows
 /// itself, and four times what a checkpoint lets this log reach in ordinary use.
 const PRAGMAS: &str = "\
-    pragma busy_timeout = 5000;\n\
     pragma journal_mode = WAL;\n\
     pragma synchronous = NORMAL;\n\
     pragma journal_size_limit = 16777216;\n";

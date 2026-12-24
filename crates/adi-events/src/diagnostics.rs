@@ -4,14 +4,16 @@
 //! records more than that can be in the table.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing_subscriber::{Layer, layer::Context};
 
+use crate::connection::is_busy;
 use crate::{Events, Result};
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS diagnostics (
@@ -81,6 +83,12 @@ pub struct Query {
 impl Events {
     /// Append a diagnostic. The same event key can safely be submitted more than once.
     pub fn report(&self, diagnostic: &Diagnostic) -> Result<()> {
+        Self::check(diagnostic)?;
+        let conn = self.lock()?;
+        Self::insert(&conn, diagnostic)
+    }
+
+    fn check(diagnostic: &Diagnostic) -> Result<()> {
         if diagnostic.source.trim().is_empty()
             || diagnostic.area.trim().is_empty()
             || diagnostic.message.trim().is_empty()
@@ -98,7 +106,10 @@ impl Events {
                 "records must be at most 64 KiB".into(),
             ));
         }
-        let conn = self.lock()?;
+        Ok(())
+    }
+
+    fn insert(conn: &Connection, diagnostic: &Diagnostic) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -115,7 +126,7 @@ impl Events {
             "DELETE FROM diagnostics WHERE recorded_at < ?1",
             [now.saturating_sub(30 * 24 * 60 * 60 * 1000)],
         )?;
-        if stored == 1 && opens_block(&conn, conn.last_insert_rowid())? {
+        if stored == 1 && opens_block(conn, conn.last_insert_rowid())? {
             // The cutoff counts rows. The newest id less 100,000 would need no walk, but an
             // ignored replay still uses up an id, so ids run ahead of the row count: a key
             // replayed 100,000 times would have the next write drop every record there is.
@@ -296,6 +307,13 @@ fn repeat_key(metadata: &tracing::Metadata<'_>, message: &str) -> u64 {
     hasher.finish()
 }
 
+/// How long storing one record may hold up the thread that logged it, usually one of the dozen
+/// workers an async runtime has. Warnings come in bursts when something is wrong, which is also
+/// when the log is locked: with the 5 seconds a statement otherwise waits, a burst of seven parks
+/// more than half of those workers at once. Others are normally done with the log in milliseconds,
+/// so what this gives up on is a stall and not a queue.
+const STORE_WAIT: Duration = Duration::from_millis(250);
+
 /// Add to a tracing registry to persist warnings and errors from a service and its libraries.
 /// Formatting still goes to the normal process log. Store failures go to stderr, never back
 /// through tracing (which would recurse) and never through `eprintln!` (see [`complain`]). No
@@ -304,11 +322,21 @@ fn repeat_key(metadata: &tracing::Metadata<'_>, message: &str) -> u64 {
 /// A message that one callsite keeps repeating is stored a few times a minute and only counted
 /// after that. The next record stored for it carries the count as `suppressed_repeats` in its
 /// context. The process log is not limited.
+///
+/// A record waits a quarter of a second at most for others to finish with the store, and is then
+/// dropped. The next record stored, whatever its message, carries the number dropped before it as
+/// `dropped_diagnostics` in its context. That includes the repeats a dropped record was to account
+/// for. Stderr is told when the first is dropped and when storing works again.
 #[derive(Debug)]
 pub struct DiagnosticLayer {
     store: Events,
     source: String,
+    /// [`STORE_WAIT`], except in the tests that need another.
+    pub(crate) wait: Duration,
     repeats: Mutex<RepeatLimiter>,
+    /// Occurrences no stored record accounts for yet: records dropped because the store was in
+    /// use, and the repeats those were to account for.
+    dropped: AtomicU64,
 }
 
 impl DiagnosticLayer {
@@ -316,18 +344,22 @@ impl DiagnosticLayer {
         Self {
             store,
             source: source.into(),
+            wait: STORE_WAIT,
             repeats: Mutex::default(),
+            dropped: AtomicU64::new(0),
         }
     }
 
+    /// Returns what there is to [`complain`] about, if anything.
+    ///
     /// `now` is a function so that the events this layer ignores, which is nearly all of them,
     /// never pay for a clock read, and so that a test can cross a window without sleeping.
-    fn persist(&self, event: &tracing::Event<'_>, now: impl FnOnce() -> Instant) {
+    fn persist(&self, event: &tracing::Event<'_>, now: impl FnOnce() -> Instant) -> Option<String> {
         let metadata = event.metadata();
         let level = match *metadata.level() {
             tracing::Level::ERROR => Level::Error,
             tracing::Level::WARN => Level::Warning,
-            _ => return,
+            _ => return None,
         };
         let mut fields = Fields::default();
         event.record(&mut fields);
@@ -336,9 +368,7 @@ impl DiagnosticLayer {
         } else {
             fields.message.chars().take(16000).collect()
         };
-        let Some(suppressed) = self.admit(repeat_key(metadata, &message), now) else {
-            return;
-        };
+        let suppressed = self.admit(repeat_key(metadata, &message), now)?;
         let diagnostic = Diagnostic {
             level,
             source: self.source.clone(),
@@ -347,13 +377,46 @@ impl DiagnosticLayer {
             context: fields.into_context(metadata, suppressed),
             event_key: None,
         };
-        if let Err(error) = self.store.report(&diagnostic) {
-            complain(&format!("diagnostic storage failed: {error}"));
+        match self.append(diagnostic) {
+            Ok(0) => None,
+            Ok(dropped) => Some(format!(
+                "diagnostic storage works again; diagnostics dropped meanwhile: {dropped}"
+            )),
+            // The record keeps its place in the message's burst. Given back, it would have a flood
+            // that meets a locked store wait for every occurrence, not for five a minute.
+            Err(error) if is_busy(&error) => {
+                let earlier = self.dropped.fetch_add(1 + suppressed, Ordering::Relaxed);
+                (earlier == 0).then(|| {
+                    format!(
+                        "diagnostic storage failed: {error}; dropping diagnostics until it works again"
+                    )
+                })
+            }
+            Err(error) => Some(format!("diagnostic storage failed: {error}")),
         }
     }
 
-    /// Returns with the limiter unlocked. The store write that follows can wait seconds on another
-    /// process, and every thread that logs a warning in the meantime needs this lock.
+    /// Stores `diagnostic` and, with it, how many were dropped before it. Returns that number.
+    fn append(&self, mut diagnostic: Diagnostic) -> Result<u64> {
+        Events::check(&diagnostic)?;
+        let conn = self.store.log.lock_within(self.wait)?;
+        // In one transaction, because each statement by itself would wait for the lock again, and
+        // one that got no lock after the insert would have a stored record counted as dropped.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        // Nobody else has the connection until this returns, so no other record can be stored with
+        // the same count. More may be dropped meanwhile, which is why it is not set to zero.
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        if dropped > 0 {
+            diagnostic.context["dropped_diagnostics"] = json!(dropped);
+        }
+        Events::insert(&tx, &diagnostic)?;
+        tx.commit()?;
+        self.dropped.fetch_sub(dropped, Ordering::Relaxed);
+        Ok(dropped)
+    }
+
+    /// Returns with the limiter unlocked. The store write that follows may have to wait, and every
+    /// thread that logs a warning in the meantime needs this lock.
     fn admit(&self, key: u64, now: impl FnOnce() -> Instant) -> Option<u64> {
         let mut repeats = self.repeats.lock().unwrap_or_else(PoisonError::into_inner);
         repeats.admit(key, now())
@@ -362,7 +425,9 @@ impl DiagnosticLayer {
 
 impl<S: tracing::Subscriber> Layer<S> for DiagnosticLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        self.persist(event, Instant::now);
+        if let Some(line) = self.persist(event, Instant::now) {
+            complain(&line);
+        }
     }
 }
 
@@ -530,6 +595,11 @@ mod tests {
 
     /// Each stored record's message and `suppressed_repeats`, oldest first.
     fn stored(store: &Events) -> Vec<(String, Option<u64>)> {
+        stored_with(store, "suppressed_repeats")
+    }
+
+    /// Each stored record's message and the count its context has under `key`, oldest first.
+    fn stored_with(store: &Events, key: &str) -> Vec<(String, Option<u64>)> {
         let query = Query {
             limit: Some(500),
             ..Query::default()
@@ -538,8 +608,8 @@ mod tests {
         rows.reverse();
         rows.into_iter()
             .map(|row| {
-                let suppressed = row.diagnostic.context["suppressed_repeats"].as_u64();
-                (row.diagnostic.message, suppressed)
+                let count = row.diagnostic.context[key].as_u64();
+                (row.diagnostic.message, count)
             })
             .collect()
     }
@@ -668,6 +738,180 @@ mod tests {
         assert_eq!(limiter.admit(first, later), None);
         assert_eq!(limiter.admit(second, later), None);
         assert_eq!(limiter.windows.len(), REPEATS_TRACKED);
+    }
+
+    /// On 2026-12-17 seven gateway warnings met a locked log. Each parked the worker that logged it
+    /// for the 5 seconds a statement waits, and its record was lost all the same.
+    #[test]
+    fn a_burst_of_warnings_does_not_wait_out_a_locked_log() {
+        use tracing_subscriber::prelude::*;
+        const BURST: u64 = 7;
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let elsewhere = store.in_another_process();
+        let writer = elsewhere.lock().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let logging = tracing::Dispatch::new(
+            tracing_subscriber::registry()
+                .with(DiagnosticLayer::new(store.clone(), "test-service")),
+        );
+        let warn = |message: &str| {
+            tracing::dispatcher::with_default(&logging, || tracing::warn!("{message}"));
+        };
+        let logged = Instant::now();
+        std::thread::scope(|scope| {
+            for node in 0..BURST {
+                scope.spawn(move || warn(&format!("node {node} did not answer the frame")));
+            }
+        });
+        let parked = logged.elapsed();
+        writer.execute_batch("COMMIT").unwrap();
+        drop(writer);
+        warn("a node answered again");
+        warn("a peer went away");
+
+        assert!(parked < Duration::from_secs(1), "parked for {parked:?}");
+        assert_eq!(
+            stored_with(&store, "dropped_diagnostics"),
+            [
+                ("a node answered again".to_string(), Some(BURST)),
+                ("a peer went away".to_string(), None),
+            ]
+        );
+        drop(logging);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A layer on `store` that drops a record rather than wait for anybody.
+    fn impatient(store: &Events) -> DiagnosticLayer {
+        DiagnosticLayer {
+            wait: Duration::ZERO,
+            ..DiagnosticLayer::new(store.clone(), "test-service")
+        }
+    }
+
+    /// Hands over what the layer would say on stderr.
+    struct Overheard(DiagnosticLayer, std::sync::Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Overheard {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let line = self.0.persist(event, Instant::now);
+            self.1.lock().unwrap().extend(line);
+        }
+    }
+
+    /// Which records get stored is up to the scheduler. That each is either stored or in exactly
+    /// one stored record's count is not.
+    #[test]
+    fn every_warning_of_a_crowd_is_stored_or_counted_once() {
+        use tracing_subscriber::prelude::*;
+        const THREADS: usize = 4;
+        const EACH: usize = 50;
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-crowd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        assert!(store.diagnostics(&Query::default()).unwrap().is_empty());
+        let processes = [store.clone(), store.in_another_process()].map(|store| {
+            let mut layer = DiagnosticLayer::new(store, "test-service");
+            // Short enough that in this crowd about half of the records are dropped.
+            layer.wait = Duration::from_millis(1);
+            let quiet = Overheard(layer, std::sync::Arc::default());
+            tracing::Dispatch::new(tracing_subscriber::registry().with(quiet))
+        });
+        std::thread::scope(|scope| {
+            for (process, logging) in processes.iter().enumerate() {
+                for thread in 0..THREADS {
+                    scope.spawn(move || {
+                        let _logging = tracing::dispatcher::set_default(logging);
+                        for n in 0..EACH {
+                            tracing::warn!("{process}-{thread}-{n}");
+                        }
+                    });
+                }
+            }
+        });
+        for logging in &processes {
+            tracing::dispatcher::with_default(logging, || tracing::warn!("nobody else around"));
+        }
+
+        let rows = stored_with(&store, "dropped_diagnostics");
+        let dropped: u64 = rows.iter().filter_map(|(_, dropped)| *dropped).sum();
+        assert_eq!(
+            rows.len() + usize::try_from(dropped).unwrap(),
+            processes.len() * (THREADS * EACH + 1),
+            "{} stored, {dropped} counted",
+            rows.len()
+        );
+        drop(processes);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_locked_log_is_complained_about_once_not_for_every_warning() {
+        use tracing_subscriber::prelude::*;
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-complaints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let elsewhere = store.in_another_process();
+        let writer = elsewhere.lock().unwrap();
+        let said = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(Overheard(impatient(&store), said.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            for peer in 0..20 {
+                tracing::warn!("peer {peer} did not answer");
+            }
+            writer.execute_batch("COMMIT").unwrap();
+            for peer in 0..20 {
+                tracing::warn!("peer {peer} went away");
+            }
+        });
+        drop(writer);
+
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("database is locked"), "{said:?}");
+        assert!(said[1].ends_with(": 20"), "{said:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The first record after a suppressed stretch is the only one that says how long the stretch
+    /// was, and it can be dropped like any other.
+    #[test]
+    fn repeats_a_dropped_record_was_to_account_for_are_counted_with_it() {
+        use tracing_subscriber::prelude::*;
+        let dir = std::env::temp_dir().join(format!(
+            "adi-diagnostics-dropped-repeats-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let elsewhere = store.in_another_process();
+        let writer = elsewhere.lock().unwrap();
+        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
+        let subscriber = tracing_subscriber::registry().with(At(impatient(&store), clock.clone()));
+        let socket_closed = || tracing::warn!("socket closed");
+        tracing::subscriber::with_default(subscriber, || {
+            (0..1000).for_each(|_| socket_closed());
+            *clock.lock().unwrap() += REPEAT_WINDOW;
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            socket_closed();
+            writer.execute_batch("COMMIT").unwrap();
+            tracing::warn!("upstream unavailable");
+        });
+        drop(writer);
+
+        let suppressed = 1000 - u64::from(REPEAT_BURST);
+        assert_eq!(
+            stored_with(&store, "dropped_diagnostics").pop(),
+            Some(("upstream unavailable".to_string(), Some(1 + suppressed)))
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `complain` is what a failed store write is reported with; it must return whatever stderr

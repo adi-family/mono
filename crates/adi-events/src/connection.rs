@@ -20,23 +20,35 @@
 //! # What holding it forbids
 //!
 //! **Nothing may log through `tracing` while it holds the connection.** A warning runs
-//! `DiagnosticLayer` on the thread that logged it, and the layer would wait there for a lock its
-//! own caller has: that thread never returns, and neither does any that asks for the log after it.
-//! [`complain`](crate::diagnostics::complain) is the way to say something. For the same reason a
-//! method that holds the connection must not call one that takes it.
+//! `DiagnosticLayer` on the thread that logged it, and the layer would wait there for a connection
+//! its own caller has, then give up and drop the record.
+//! [`complain`](crate::diagnostics::complain) is the way to say something. Nor may a method that
+//! holds the connection call one that takes it: it would wait in [`Shared::lock`] for good, and so
+//! would every call after it.
 //!
-//! Callers queue for it, readers included. One that is waiting out `busy_timeout` on another
-//! process's write lock keeps every other thread's call waiting too.
+//! Callers queue for it, readers included. One that is waiting out its busy timeout on another
+//! process's write lock keeps every other thread's call waiting too. The layer alone leaves that
+//! queue after a moment, with [`Shared::lock_within`], because the thread it would keep there is
+//! whichever one had something to log.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use adi_config::Module;
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode, ffi};
 
-use crate::{DB_FILE, PRAGMAS, Result, SCHEMA, diagnostics};
+use crate::{DB_FILE, Error, PRAGMAS, Result, SCHEMA, diagnostics};
+
+/// How long a statement waits for whoever has the log locked, unless its caller came through
+/// [`Shared::lock_within`].
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often [`Shared::lock_within`] looks whether the connection has come free. Most calls are
+/// done with it sooner than this.
+const POLL_EVERY: Duration = Duration::from_millis(1);
 
 /// A store's connection, and where to open it.
 #[derive(Debug)]
@@ -77,22 +89,60 @@ impl Shared {
     /// # Errors
     /// Whatever kept it from being opened. The next call tries again.
     pub(crate) fn lock(&self) -> Result<Guard<'_>> {
-        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ready(conn, BUSY_TIMEOUT)
+    }
+
+    /// [`lock`](Self::lock) for a caller that would rather go without than wait longer than
+    /// `limit`: for the calls ahead of it in this process, and then for whoever has the log locked.
+    /// SQLite allows what is left for the second wait to each statement anew, so a caller with more
+    /// than one starts with `BEGIN IMMEDIATE`, after which none of them has to wait.
+    ///
+    /// # Errors
+    /// Those of [`lock`](Self::lock), and one that [`is_busy`] recognizes when the connection did
+    /// not come free in time.
+    pub(crate) fn lock_within(&self, limit: Duration) -> Result<Guard<'_>> {
+        let deadline = Instant::now() + limit;
+        let conn = loop {
+            match self.conn.try_lock() {
+                Ok(conn) => break conn,
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                // Polled because `std` has no way to wait for a mutex with a time limit. SQLite
+                // waits for a locked file no differently.
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(POLL_EVERY);
+                }
+                Err(TryLockError::WouldBlock) => return Err(in_use()),
+            }
+        };
+        self.ready(conn, deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Makes what `conn` guards an open connection to the log, whose statements wait no longer
+    /// than `busy_timeout`. That is set for each caller, since the one before may have had less.
+    fn ready<'a>(
+        &self,
+        mut conn: MutexGuard<'a, Option<Connection>>,
+        busy_timeout: Duration,
+    ) -> Result<Guard<'a>> {
         if conn.as_ref().is_some_and(has_moved) {
             // Closed before the next one is opened, not replaced by it. When only `log.db` went,
             // both have the same `-shm` open, and closing a file releases every POSIX lock the
             // process has on it: this one would take the locks of the next one with it.
             *conn = None;
         }
-        if conn.is_none() {
-            *conn = Some(self.open()?);
+        if let Some(open) = conn.as_ref() {
+            open.busy_timeout(busy_timeout)?;
+        } else {
+            *conn = Some(self.open(busy_timeout)?);
         }
         Ok(Guard(conn))
     }
 
-    fn open(&self) -> Result<Connection> {
+    fn open(&self, busy_timeout: Duration) -> Result<Connection> {
         self.module.ensure_dir()?;
         let conn = Connection::open(self.module.raw_path(DB_FILE))?;
+        conn.busy_timeout(busy_timeout)?;
         conn.execute_batch(PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(diagnostics::SCHEMA)?;
@@ -109,8 +159,22 @@ impl Deref for Guard<'_> {
     fn deref(&self) -> &Connection {
         self.0
             .as_ref()
-            .expect("`Shared::lock` opens it before it returns a guard")
+            .expect("`Shared::ready` opens it before it returns a guard")
     }
+}
+
+/// What [`Shared::lock_within`] fails with when a call in this process kept the connection. It has
+/// the code of SQLite's own `database is locked`: to the caller the two are one thing.
+fn in_use() -> Error {
+    Error::Sqlite(rusqlite::Error::SqliteFailure(
+        ffi::Error::new(ffi::SQLITE_BUSY),
+        Some("another call in this process is still using the log".into()),
+    ))
+}
+
+/// Whether `error` means that others were using the log for as long as the caller would wait.
+pub(crate) fn is_busy(error: &Error) -> bool {
+    matches!(error, Error::Sqlite(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy))
 }
 
 /// Whether the log at `conn`'s path is no longer the file `conn` has open: it was deleted, renamed,
@@ -149,6 +213,7 @@ impl crate::Events {
 mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     use adi_config::Config;
     use tracing_subscriber::prelude::*;
@@ -268,9 +333,10 @@ mod tests {
         const THREADS: usize = 8;
         const EACH: usize = 25;
         let bus = scratch("threads");
-        let logging = tracing::Dispatch::new(
-            tracing_subscriber::registry().with(DiagnosticLayer::new(bus.clone(), "layer")),
-        );
+        let mut layer = DiagnosticLayer::new(bus.clone(), "layer");
+        // Not a test of what the layer drops, which on a busy machine it may have to.
+        layer.wait = Duration::from_secs(60);
+        let logging = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
         std::thread::scope(|scope| {
             for thread in 0..THREADS {
                 let (bus, logging) = (&bus, &logging);
@@ -307,6 +373,57 @@ mod tests {
             assert_eq!(messages, sent, "{source}");
         }
         drop(logging);
+        clean_up(bus);
+    }
+
+    /// The wait that a shorter busy timeout would leave in place: a call on another thread has the
+    /// connection, and keeps it while it waits out its own 5 seconds for the log.
+    #[test]
+    fn a_warning_does_not_queue_behind_a_call_that_waits_for_the_log() {
+        let bus = scratch("queue");
+        let elsewhere = bus.in_another_process();
+        let writer = elsewhere.lock().expect("open");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("lock the log");
+        let logging =
+            tracing_subscriber::registry().with(DiagnosticLayer::new(bus.clone(), "layer"));
+
+        let (parked, emitted) = std::thread::scope(|scope| {
+            let emit = scope.spawn(|| bus.emit("adi.test.created", "{}"));
+            while bus.log.conn.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            let logged = Instant::now();
+            tracing::subscriber::with_default(logging, || tracing::warn!("meanwhile"));
+            let parked = logged.elapsed();
+            writer.execute_batch("COMMIT").expect("unlock the log");
+            (parked, emit.join().expect("join"))
+        });
+        drop(writer);
+        clean_up(bus);
+
+        assert!(parked < Duration::from_secs(1), "parked for {parked:?}");
+        emitted.expect("only the layer has less than 5 seconds");
+    }
+
+    #[test]
+    fn a_time_limit_is_not_left_behind_for_the_next_caller() {
+        let bus = scratch("time-limit");
+        let limit = Duration::from_millis(250);
+        let busy_timeout = |conn: crate::Result<super::Guard<'_>>| -> Duration {
+            let millis = conn
+                .expect("open")
+                .query_row("pragma busy_timeout", [], |row| row.get(0))
+                .expect("read the busy timeout");
+            Duration::from_millis(millis)
+        };
+        let opened_with = busy_timeout(bus.log.lock_within(limit));
+        assert!(opened_with <= limit, "{opened_with:?}");
+        assert_eq!(busy_timeout(bus.lock()), super::BUSY_TIMEOUT);
+        let used_with = busy_timeout(bus.log.lock_within(limit));
+        assert!(used_with <= limit, "{used_with:?}");
+        assert_eq!(busy_timeout(bus.lock()), super::BUSY_TIMEOUT);
         clean_up(bus);
     }
 

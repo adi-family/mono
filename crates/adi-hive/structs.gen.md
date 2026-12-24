@@ -471,6 +471,7 @@ enum Awake {
     Shutdown,
     Exited {
         cleanly: bool,
+        reason: String,
     },
     Idle,
 }
@@ -497,6 +498,10 @@ Why the on-demand loop gave up its process, once the run/drain cycle is over.
 enum Ended {
     Shutdown,
     Stopped,
+    Died {
+        reason: String,
+        ran_for: Duration,
+    },
     Restart,
 }
 ```
