@@ -9,6 +9,7 @@
 //!
 //! So a view is three strings and a borrow, and every question it answers is a fresh read.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
@@ -127,6 +128,72 @@ impl Session for SessionRef<'_> {
 
     fn log_path(&self) -> &Path {
         &self.log
+    }
+}
+
+/// The view an engine is started through: a [`SessionRef`] whose first written state ends the
+/// launch, in the one statement that writes it.
+///
+/// With two statements the launcher can die in between, and a look can land there. State first
+/// leaves an engine at work beside a mark that still stands, and the run ends as a launch that was
+/// lost, whatever its engine answered. Mark first leaves neither, which is a run that is over.
+///
+/// For the one [`send`](crate::runner::Runner::send) of a start, and for nothing after it. What a
+/// runner writes later — the thread that waits for its child, a stop, a rewind — belongs to no
+/// launch and must not end the one of a newer turn, so [`state_writer`](Session::state_writer)
+/// hands out the plain writer.
+#[derive(Debug)]
+pub(crate) struct LaunchSession<'a> {
+    session: SessionRef<'a>,
+    /// What came of this one view, which no other process can make untrue.
+    wrote: Cell<bool>,
+}
+
+impl<'a> LaunchSession<'a> {
+    pub(super) fn new(store: &'a SessionStore, agent: &str, id: &str) -> Self {
+        Self {
+            session: SessionRef::new(store, agent, id),
+            wrote: Cell::new(false),
+        }
+    }
+
+    /// Whether the runner has written its state, and so ended the launch.
+    pub(crate) fn wrote(&self) -> bool {
+        self.wrote.get()
+    }
+}
+
+impl Session for LaunchSession<'_> {
+    fn id(&self) -> &str {
+        self.session.id()
+    }
+
+    fn agent(&self) -> &str {
+        self.session.agent()
+    }
+
+    fn has_started(&self) -> bool {
+        self.session.has_started()
+    }
+
+    fn state(&self) -> Option<serde_json::Value> {
+        self.session.state()
+    }
+
+    fn set_state(&self, value: serde_json::Value) -> Result<()> {
+        self.session
+            .store
+            .set_launched_state(&self.session.agent, &self.session.id, &value)?;
+        self.wrote.set(true);
+        Ok(())
+    }
+
+    fn state_writer(&self) -> Option<Box<dyn StateWriter>> {
+        self.session.state_writer()
+    }
+
+    fn log_path(&self) -> &Path {
+        self.session.log_path()
     }
 }
 
@@ -283,6 +350,70 @@ mod tests {
             view.state(),
             Some(serde_json::json!({ "session_id": "kept" })),
         );
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// Whatever writes after the start may do so while a newer turn is starting, and must leave that
+    /// one its mark.
+    #[test]
+    fn only_the_view_a_launch_starts_through_ends_it() {
+        let store = scratch("launch-view");
+        let id = store
+            .create("solver", Backend::HarnessAdi, "/tmp", "go")
+            .expect("create")
+            .id;
+        store.mark_launching("solver", &id).expect("mark");
+        let marked = || store.get("solver", &id).expect("record").launching;
+        let state = |pid: u32| serde_json::json!({ "pid": pid });
+        let launch = store.session_for_launch("solver", &id);
+
+        let view = store.session("solver", &id);
+        view.set_state(state(1)).expect("a plain write");
+        let writer = launch.state_writer().expect("the plain writer");
+        assert!(
+            writer
+                .compare_and_set_state(&state(1), state(2))
+                .expect("a conditional write")
+        );
+        writer.set_state(state(3)).expect("another plain write");
+        assert!(
+            store
+                .clear_runner_pid("solver", &id, 3, None)
+                .expect("a dead child is struck out")
+        );
+        assert!(marked());
+
+        rusqlite::Connection::open(store.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(
+                    "CREATE TRIGGER apart BEFORE UPDATE OF launching ON sessions
+                     WHEN NEW.runner_state IS OLD.runner_state BEGIN
+                         SELECT RAISE(ABORT, 'a statement of its own');
+                     END;",
+                )
+            })
+            .expect("install the trigger");
+        assert!(!launch.wrote());
+        launch.set_state(state(4)).expect("the first state");
+        assert!(launch.wrote());
+        assert!(!marked());
+        assert_eq!(view.state(), Some(state(4)));
+
+        std::fs::write(view.log_path(), "first turn").expect("the runner opens the log");
+        assert_eq!(launch.id(), view.id());
+        assert_eq!(launch.agent(), view.agent());
+        assert_eq!(launch.state(), view.state());
+        assert_eq!(launch.log_path(), view.log_path());
+        assert!(launch.has_started());
+
+        store.delete("solver", &id).expect("delete");
+        let launch = store.session_for_launch("solver", &id);
+        assert!(matches!(
+            launch.set_state(state(5)),
+            Err(crate::Error::NotFound(_))
+        ));
+        assert!(!launch.wrote());
 
         let _ = std::fs::remove_dir_all(store.dir());
     }

@@ -34,6 +34,10 @@ pub trait Session {
 
     /// Replace the runner's scratch space.
     ///
+    /// Inside a [`send`](super::Runner::send) this also says that the engine is up, and from here
+    /// on [`is_alive`](super::Runner::is_alive) alone decides whether the run is over. So a send
+    /// writes once it has something to be found alive by, and not before.
+    ///
     /// # Errors
     /// Returns store write errors.
     fn set_state(&self, value: serde_json::Value) -> Result<()>;

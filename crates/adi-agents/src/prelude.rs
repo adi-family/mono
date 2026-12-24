@@ -39,7 +39,10 @@ use crate::runner::RunSpec;
 /// How long one pre-run command may take before it is killed. The same budget the `Bash` tool
 /// gives a call, for the same reason: this *is* that tool, run early. It is a backstop rather than
 /// an expectation — a prelude is an orientation read, and a launch waits inside it.
-const TIMEOUT_MS: u64 = 120_000;
+///
+/// A launch gives no sign of life while a command runs, so
+/// [`LAUNCHING_GRACE_MS`](crate::LAUNCHING_GRACE_MS) is built on this.
+pub(crate) const TIMEOUT_MS: u64 = 120_000;
 
 /// How many commands one launch may pre-run. Nothing sensible needs more, and a launch is a
 /// synchronous call somebody is waiting on — an API caller that sends two hundred would otherwise

@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-207 structs · 60 enums · 6 type aliases across 74 files.
+208 structs · 60 enums · 6 type aliases across 74 files.
 
 ## Index
 
@@ -79,7 +79,7 @@
 - [`src/store/questions.rs`](#srcstorequestionsrs) — `Question`, `Choice`, `AnsweredBy`, `Answer`, `Ask`, `Request`
 - [`src/store/queue.rs`](#srcstorequeuers) — `QueueMode`, `QueuedMessage`
 - [`src/store/record.rs`](#srcstorerecordrs) — `SessionRecord`, `RunOutcome`
-- [`src/store/session.rs`](#srcstoresessionrs) — `SessionRef`, `StateSource`, `StoredState`
+- [`src/store/session.rs`](#srcstoresessionrs) — `SessionRef`, `StateSource`, `LaunchSession`, `StoredState`
 - [`src/store/transcript.rs`](#srcstoretranscriptrs) — `Turn`, `TranscriptPage`
 - [`src/trace.rs`](#srctracers) — `TraceOptions`, `TraceStatus`, `TraceSpanKind`, `RunTrace`, `TraceSummary`, `TraceNode`, `TraceSpan`, `TraceTool`, `TraceEvent`, `TraceLink`, `TraceProblem`, `ConvKey`, `LoadedConv`
 
@@ -4327,6 +4327,18 @@ Whether this view asks for the runner's state slot, or already has the copy a li
 enum StateSource {
     Fresh,
     Listed(Option<serde_json::Value>),
+}
+```
+
+### struct `LaunchSession`
+
+The view an engine is started through: a `SessionRef` whose first written state ends the launch, in the one statement that writes it.
+
+```rust
+#[derive(Debug)]
+pub(crate) struct LaunchSession<'a> {
+    session: SessionRef<'a>,
+    wrote: Cell<bool>,
 }
 ```
 

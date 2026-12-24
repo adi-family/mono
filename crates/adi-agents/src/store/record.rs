@@ -45,12 +45,14 @@ pub struct SessionRecord {
     /// Unix milliseconds the session last *said* something: the moment on the last turn recorded
     /// for it, never earlier than its start.
     ///
-    /// Maintained by [`append_turn`](super::SessionStore::append_turn) and by nothing else, which is
-    /// the whole of its meaning. It used to be derived per read from the newest mtime across the
-    /// session's files, which read as "the last moment it moved" — and moving is not speaking. A run
-    /// spooling into its log, a runner parking a sidecar, and above all a finished answer being
-    /// committed by the act of *opening the chat* all touched a file, and each one sent a
-    /// conversation whose last word was said days ago back to the top of a rail sorted by this.
+    /// Maintained by [`append_turn`](super::SessionStore::append_turn), which is the whole of its
+    /// meaning — and, while an engine is being started for it, by `renew_launching`, so that a
+    /// look can tell a slow start from one whose launcher is gone. It used to be derived per read
+    /// from the newest mtime across the session's files, which read as "the last moment it moved"
+    /// — and moving is not speaking. A run spooling into its log, a runner parking a sidecar, and
+    /// above all a finished answer being committed by the act of *opening the chat* all touched a
+    /// file, and each one sent a conversation whose last word was said days ago back to the top of
+    /// a rail sorted by this.
     pub last_activity: u64,
     /// Whether a reader has hidden this session from the rail. A listing preference and nothing
     /// more — a hidden session still runs, still keeps its log, and is still returned here; it is
@@ -128,15 +130,14 @@ pub struct SessionRecord {
     /// by whatever *started* it, not by whatever today's server policy or mesh identity says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::LeaseRef>,
-    /// Whether this session is between [`create_as`](super::SessionStore::create_as) and the
-    /// runner's first write into [`runner_state`](Self::runner_state) — set by
-    /// [`mark_launching`](super::SessionStore::mark_launching), cleared by
-    /// [`clear_launching`](super::SessionStore::clear_launching) once the attempt is over,
-    /// whichever way (ADI-MONO-218).
+    /// Whether an engine is being started for this session: from the commit that files a launch, or
+    /// from just before a later question is recorded, up to the runner's first write into
+    /// [`runner_state`](Self::runner_state) — set by `mark_launching` and gone with that write
+    /// (`LaunchSession`), or, when none comes, by `clear_launching` (ADI-MONO-218).
     ///
-    /// `false` for every session not opened through the one launch path that calls either — a
-    /// session built directly by [`create`](super::SessionStore::create), most of all in a test
-    /// exercising something else, is simply never in this window.
+    /// `false` for every session not opened by a launch — one built directly by
+    /// [`create`](super::SessionStore::create), most of all in a test exercising something else, is
+    /// simply never in this window.
     #[serde(default)]
     pub launching: bool,
 }
@@ -326,11 +327,12 @@ pub(super) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecor
 /// Disambiguates ids minted within the same millisecond by one process.
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// A unique, time-sortable session id: `<unix_millis>-<seq>`.
+/// A time-sortable session id: `<unix_millis>-<seq>`.
 ///
 /// The millis prefix is zero-padded so ids sort lexicographically by start time — which is what lets
 /// the listing's index answer "newest first" without a sort — and the sequence separates two
-/// sessions opened in the same millisecond.
+/// sessions this process opens in the same millisecond. Another process may mint the very same id
+/// in it, so the store [asks for the next one](super::SessionStore::create_as) when it is taken.
 pub(super) fn new_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

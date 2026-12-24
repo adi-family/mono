@@ -62,6 +62,7 @@ pub use questions::{
 pub use queue::{QueueMode, QueuedMessage};
 pub use record::{RunOutcome, SessionRecord};
 pub(crate) use record::{head, started_at};
+pub(crate) use session::LaunchSession;
 pub use session::SessionRef;
 pub use transcript::{TranscriptPage, Turn, assistant_turn, user_turn, user_turn_with};
 
@@ -279,6 +280,13 @@ impl SessionStore {
         SessionRef::as_listed(self, &record.agent, &record.id, record.runner_state.clone())
     }
 
+    /// The view to start an engine through, for a session that is marked as
+    /// [`launching`](SessionRecord::launching). See [`LaunchSession`].
+    #[must_use]
+    pub(crate) fn session_for_launch(&self, agent: &str, id: &str) -> LaunchSession<'_> {
+        LaunchSession::new(self, agent, id)
+    }
+
     /// Open a session for `agent` and return its record.
     ///
     /// `cwd` is pinned here and re-used for every later turn — an engine's session store is keyed by
@@ -331,12 +339,11 @@ impl SessionStore {
         // The agent's directory is made here rather than at first spawn: a runner is handed
         // `log_path` and expects to be able to open it.
         std::fs::create_dir_all(self.agent_dir(agent))?;
-        let id = record::new_id();
-        let started = record::started_at(&id);
         let session = SessionRecord {
-            started_at: started,
-            last_activity: started,
-            id,
+            // These three come with whichever id is found free.
+            id: String::new(),
+            started_at: 0,
+            last_activity: 0,
             agent: agent.to_string(),
             backend,
             runner,
@@ -347,46 +354,71 @@ impl SessionStore {
             title: None,
             agent_title: None,
             launched_by: launched_by.to_string(),
-            // Set by [`set_overrides`](Self::set_overrides) immediately after, on the rare launch
-            // that has any — a session is opened by far more callers than can have an opinion here.
+            // The four a launch sets, in the commit that holds this insert
+            // (`Agents::file_launch`). What is opened by anything else has nothing racing to
+            // finish it, runs its agent as defined, on the backend named above and on the server's
+            // own values.
             overrides: None,
-            // Set by [`pin_chain`](Self::pin_chain) on the first turn, once the agent's list has
-            // been resolved against the backend store. A session is opened by callers that have no
-            // chain to give it — a simulated run, a session restored by a test — and those answer on
-            // the backend named above, exactly as they did before chains existed.
             chain: None,
+            lease: None,
+            launching: false,
             runner_state: None,
             outcome: None,
-            // Set by `set_lease` immediately after, by the one caller that has computed one
-            // (`run_agent`, over `user_scope`). Every other
-            // caller — every automation, every launch with no mesh identity attached — leaves
-            // this `None`, which reads as "server values only".
-            lease: None,
-            // Set by `mark_launching` immediately after, by the one caller that is actually about
-            // to attempt a `send` (`Agents::launch_run`) — every other caller of `create`/
-            // `create_as` opens a record with nothing racing to finish it, and leaves this `false`.
-            launching: false,
         };
-        self.conn()?
-            .execute(
-                "INSERT INTO sessions
-                   (agent, id, backend, cwd, message, started_at, last_activity, hidden, runner,
-                    launched_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
-                rusqlite::params![
-                    session.agent,
-                    session.id,
-                    session.backend.to_string(),
-                    session.cwd.to_string_lossy(),
-                    session.message,
-                    session.started_at,
-                    session.last_activity,
-                    session.runner.as_ref().map(|k| k.as_str().to_string()),
-                    session.launched_by,
-                ],
-            )
-            .map_err(|e| db::sql_err("open a session in", e))?;
-        Ok(session)
+        self.insert_under_free_id(session, record::new_id)
+    }
+
+    /// Write `session` down under the first id out of `mint` that no session has, whichever agent
+    /// it belongs to.
+    ///
+    /// Every process numbers its sessions from zero, so two that open one in the same millisecond
+    /// mint the same id. Under one agent the second launch would fail; under two, whatever knows
+    /// a session by its id alone — [`agent_of`](Self::agent_of), an await on somebody's `run_id` —
+    /// would take one for the other.
+    ///
+    /// # Errors
+    /// Returns database errors, and [`Error::Session`] when every id minted is taken.
+    fn insert_under_free_id(
+        &self,
+        mut session: SessionRecord,
+        mut mint: impl FnMut() -> String,
+    ) -> Result<SessionRecord> {
+        /// More programs than ever launch in one millisecond, so all that this bounds is a mint
+        /// that repeats itself.
+        const TRIES: usize = 100;
+        let conn = self.conn()?;
+        for _ in 0..TRIES {
+            session.id = mint();
+            session.started_at = record::started_at(&session.id);
+            session.last_activity = session.started_at;
+            let filed = conn
+                .execute(
+                    "INSERT INTO sessions
+                       (agent, id, backend, cwd, message, started_at, last_activity, hidden,
+                        runner, launched_by)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9
+                     WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?2)",
+                    rusqlite::params![
+                        session.agent,
+                        session.id,
+                        session.backend.to_string(),
+                        session.cwd.to_string_lossy(),
+                        session.message,
+                        session.started_at,
+                        session.last_activity,
+                        session.runner.as_ref().map(|k| k.as_str().to_string()),
+                        session.launched_by,
+                    ],
+                )
+                .map_err(|e| db::sql_err("open a session in", e))?;
+            if filed > 0 {
+                return Ok(session);
+            }
+        }
+        Err(Error::Session(format!(
+            "couldn't open a session: {} is taken, and so is every other id tried",
+            session.id
+        )))
     }
 
     /// One session's record, or `None` when there is nothing filed under that id.
@@ -1045,17 +1077,17 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Mark a just-created session as still launching: its record exists, but nothing has reached
-    /// far enough into a runner's `send` to write anything into its
-    /// [`runner_state`](SessionRecord::runner_state) (ADI-MONO-218). Until
-    /// [`clear_launching`](Self::clear_launching)
-    /// undoes it, a listing reads this session as running even though its runner would otherwise
-    /// say it is not — which is the whole point: a child that has not been spawned yet, or a pid
-    /// not yet written, must not be mistaken for a run that already finished.
+    /// Mark a session as launching: an engine is about to be started for it, and nothing has
+    /// reached far enough into a runner's `send` to write anything into its
+    /// [`runner_state`](SessionRecord::runner_state) (ADI-MONO-218). Until the mark is taken away,
+    /// or its launch has been silent for too long ([`renew_launching`](Self::renew_launching)), a
+    /// listing reads this session as running even though its runner would otherwise say it is not
+    /// — which is the whole point: a child that has not been spawned yet, or a pid not yet
+    /// written, must not be mistaken for a run that already finished.
     ///
-    /// Called only from the one launch path that is about to attempt a `send`. A session opened
-    /// directly through [`create`](Self::create)/[`create_as`](Self::create_as) by anything else
-    /// is never marked, and reads exactly as it always has.
+    /// Called in the commit that files a launch, and ahead of the question of every later turn. A
+    /// session opened directly through [`create`](Self::create)/[`create_as`](Self::create_as) by
+    /// anything else is never marked, and reads exactly as it always has.
     ///
     /// # Errors
     /// Returns database errors.
@@ -1069,11 +1101,34 @@ impl SessionStore {
         Ok(())
     }
 
-    /// The other half of [`mark_launching`](Self::mark_launching): the attempt to start this
-    /// session is over, whichever way it came out — a `send` that succeeded, one that failed and
-    /// recorded [`LAUNCH_FAILED`](crate::LAUNCH_FAILED), or a launch that chose to park a queued
-    /// message instead of sending at all. From here a listing goes back to judging this session by
-    /// its runner alone.
+    /// Say that a marked launch is still under way, and return whether there is one: `false` when
+    /// the mark is gone, or the session is.
+    ///
+    /// For a step of a launch that may take a while. A look gives a launch up once it has been
+    /// silent for too long, and measures that from [`last_activity`](SessionRecord::last_activity),
+    /// so that is what this moves.
+    ///
+    /// # Errors
+    /// Returns database errors.
+    pub(crate) fn renew_launching(&self, agent: &str, id: &str) -> Result<bool> {
+        let renewed = self
+            .conn()?
+            .execute(
+                "UPDATE sessions SET last_activity = MAX(last_activity, ?3)
+                 WHERE agent = ?1 AND id = ?2 AND launching = 1",
+                rusqlite::params![agent, id, db::now_ms()],
+            )
+            .map_err(|e| db::sql_err("renew the launch mark of", e))?;
+        Ok(renewed > 0)
+    }
+
+    /// Take away the mark of a start that writes no state: a message typed into a terminal that
+    /// was open already, one parked in the queue, one whose engine never came up. Every other
+    /// start loses it [with its first state](Self::set_launched_state).
+    ///
+    /// From here a listing goes back to judging this session by its runner alone, so whatever else
+    /// says what becomes of it — the queue row, the outcome — has to be there first, or arrive in
+    /// the same commit.
     ///
     /// # Errors
     /// Returns database errors.
@@ -1115,6 +1170,26 @@ impl SessionStore {
                 rusqlite::params![agent, id, value.to_string()],
             )
             .map_err(|e| db::sql_err("write runner state to", e))?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("{agent}: no session {id}")));
+        }
+        Ok(())
+    }
+
+    /// [`set_runner_state`](Self::set_runner_state) for an engine that has just been started: the
+    /// same statement ends its launch.
+    ///
+    /// # Errors
+    /// Those of [`set_runner_state`](Self::set_runner_state).
+    fn set_launched_state(&self, agent: &str, id: &str, value: &serde_json::Value) -> Result<()> {
+        let changed = self
+            .conn()?
+            .execute(
+                "UPDATE sessions SET runner_state = ?3, launching = 0
+                 WHERE agent = ?1 AND id = ?2",
+                rusqlite::params![agent, id, value.to_string()],
+            )
+            .map_err(|e| db::sql_err("write the state of a started engine to", e))?;
         if changed == 0 {
             return Err(Error::NotFound(format!("{agent}: no session {id}")));
         }
@@ -1716,10 +1791,12 @@ impl SessionStore {
 
     /// Record a turn, where it stays.
     ///
-    /// This is also the only thing that moves a session's `last_activity`, which is the point of
-    /// keeping it here rather than deriving it: a listing sorted by when a conversation last *spoke*
-    /// must not move because the conversation was read, spooled into, or had a finished answer
-    /// committed by the act of opening it. Only a message counts, and only a message passes here.
+    /// This is also what moves a session's `last_activity`, which is the point of keeping it here
+    /// rather than deriving it: a listing sorted by when a conversation last *spoke* must not move
+    /// because the conversation was read, spooled into, or had a finished answer committed by the
+    /// act of opening it. Only a message counts, and only a message passes here. The one other
+    /// thing that moves it is a launch that is still under way (`renew_launching`), whose own
+    /// message has either just been recorded or is about to be.
     ///
     /// The two view-only flags ([`pending`](Turn::pending), [`queued`](Turn::queued)) are cleared on
     /// the way in and the moment is filled in if unset — see [`transcript::append`] for why. Build
@@ -1933,6 +2010,42 @@ mod tests {
                 rusqlite::params![agent, id, message, started],
             )
             .unwrap();
+    }
+
+    /// Two programs that launch in the same millisecond mint the same id, each of them numbering its
+    /// own launches from zero.
+    #[test]
+    fn a_session_never_gets_an_id_that_another_one_has() {
+        const TAKEN: &str = "0000000001000-0000";
+        let store = scratch("taken-ids");
+        seed(&store, "first", TAKEN, "the one that has it");
+        let session = |agent: &str| SessionRecord {
+            agent: agent.to_string(),
+            message: "the one that comes second".to_string(),
+            ..SessionRecord::default()
+        };
+
+        for (agent, free) in [
+            ("second", "0000000002000-0001"),
+            ("first", "0000000003000-0001"),
+        ] {
+            let mut mint = [TAKEN, TAKEN, free].into_iter().map(str::to_string);
+            let filed = store
+                .insert_under_free_id(session(agent), || mint.next().expect("one of the three"))
+                .expect("the free one");
+            assert_eq!(filed.id, free);
+            assert_eq!(filed.started_at, record::started_at(free));
+            assert_eq!(store.get(agent, free), Some(filed));
+        }
+        assert_eq!(store.agent_of(TAKEN).as_deref(), Some("first"));
+        let holder = store.get("first", TAKEN).expect("untouched");
+        assert_eq!(holder.message, "the one that has it");
+
+        let stuck = store.insert_under_free_id(session("third"), || TAKEN.to_string());
+        assert!(matches!(stuck, Err(Error::Session(_))), "{stuck:?}");
+        assert!(store.list("third").is_empty());
+
+        let _ = std::fs::remove_dir_all(store.dir());
     }
 
     /// The window is inclusive at `since`, and a session nobody is on record as having launched
@@ -2774,6 +2887,37 @@ mod tests {
             odd.last_activity, odd.started_at,
             "a turn older than the start never drags activity backwards",
         );
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// Only a launch has silence to break. For anything else a renewal would send a conversation
+    /// that said nothing to the top of the rail.
+    #[test]
+    fn a_renewal_moves_only_a_launch_and_never_backwards() {
+        let store = scratch("renewal");
+        let now = now_ms();
+        let id = format!("{:013}-0001", now - 3_600_000);
+        seed(&store, "talker", &id, "go");
+        let activity = || store.get("talker", &id).expect("record").last_activity;
+
+        assert!(!store.renew_launching("talker", &id).expect("not marked"));
+        assert_eq!(activity(), now - 3_600_000);
+
+        store.mark_launching("talker", &id).expect("mark");
+        assert!(store.renew_launching("talker", &id).expect("marked"));
+        assert!(activity() >= now);
+
+        let ahead = Turn {
+            at: now + 3_600_000,
+            ..user_turn("from a clock that was set back since")
+        };
+        store.append_turn("talker", &id, ahead).expect("append");
+        assert!(store.renew_launching("talker", &id).expect("marked"));
+        assert_eq!(activity(), now + 3_600_000);
+
+        store.delete("talker", &id).expect("delete");
+        assert!(!store.renew_launching("talker", &id).expect("gone"));
 
         let _ = std::fs::remove_dir_all(store.dir());
     }

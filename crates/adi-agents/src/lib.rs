@@ -136,11 +136,10 @@ const MANIFEST_EXT: &str = "toml";
 /// this reason" from "there was no model — the command could not be spawned".
 const LAUNCH_FAILED: &str = "launch_failed";
 
-/// The `terminal_reason` of a run whose grace to get a pid into its state slot ran out with
-/// nothing ever having started ([`note_finished`](Agents::note_finished), ADI-MONO-218) —
-/// distinct from [`LAUNCH_FAILED`], which means a runner's `send` actually ran and said why. This
-/// means `send` never got that far: most likely the process driving the launch died between
-/// [`create_as`](store::SessionStore::create_as) and the runner's first pid write.
+/// The `terminal_reason` of a run whose launch went silent for longer than it may
+/// ([`note_finished`](Agents::note_finished), ADI-MONO-218) — distinct from [`LAUNCH_FAILED`],
+/// which is the launcher itself saying why nothing started. This means that it said nothing at
+/// all: most likely its process died before the runner's first pid write.
 const LAUNCH_LOST: &str = "launch_lost";
 
 /// The `terminal_reason` of a run whose process exited without writing a terminal result/metrics
@@ -149,13 +148,15 @@ const LAUNCH_LOST: &str = "launch_lost";
 /// reports `is_error: true` rather than looking like a clean completion.
 pub(crate) const EXITED_WITHOUT_RESULT: &str = "exited_without_result";
 
-/// How long a session may sit [`launching`](store::SessionRecord::launching) with no pid before
-/// [`note_finished`](Agents::note_finished) gives up on it and records [`LAUNCH_LOST`] rather than
-/// waiting forever (ADI-MONO-218). The window the race actually needs is the time to spawn a
-/// child and write its pid — milliseconds — so this is generous on purpose: wide enough that no
-/// real launch, however loaded the machine, trips it, narrow enough that a launcher that really
-/// did die between `create_as` and `send` leaves nothing stuck for long.
-const LAUNCHING_GRACE_MS: u64 = 60_000;
+/// How long a session may sit [`launching`](store::SessionRecord::launching) without a sign of
+/// life before [`note_finished`](Agents::note_finished) gives up on it and records
+/// [`LAUNCH_LOST`] rather than waiting forever (ADI-MONO-218).
+///
+/// A launch gives one before each command of its prelude and none while the command runs, so this
+/// has to outlast the slowest command there can be and everything between that and the pid. In
+/// 1,243 launches the longest silence was 41 s. More than this would only let what a dead launcher
+/// left behind keep its place under the [run cap](RunLimits) for longer.
+const LAUNCHING_GRACE_MS: u64 = prelude::TIMEOUT_MS + 60_000;
 
 /// The `terminal_reason` of a turn refused because its lease had no live value and the effective
 /// `missing` is `"fail"` (ADI-MONO-181 P2.7,
@@ -1437,21 +1438,20 @@ impl Agents {
                 .is_some_and(|runner| runner.is_alive(&store.session_as_listed(record)))
     }
 
-    /// Whether `record` is marked [`launching`](store::SessionRecord::launching) and is still
-    /// within [`LAUNCHING_GRACE_MS`] of its newest turn — the window
-    /// [`mark_launching`](SessionStore::mark_launching) opens and
-    /// [`clear_launching`](SessionStore::clear_launching) closes, during which a listing must read
-    /// a session as running whatever its runner says, because nothing has been spawned for the
+    /// Whether `record` is marked [`launching`](store::SessionRecord::launching) and has given a
+    /// sign of life within [`LAUNCHING_GRACE_MS`] — the window
+    /// [`mark_launching`](SessionStore::mark_launching) opens, during which a listing must read a
+    /// session as running whatever its runner says, because nothing has been spawned for the
     /// runner to have an opinion about yet (ADI-MONO-218).
     ///
     /// Measured from [`last_activity`](store::SessionRecord::last_activity) — the moment of the turn
-    /// just recorded — rather than the session's creation, so it covers the start of *every* turn
-    /// and not only the first. A reply records its question and then spends real time resolving the
-    /// engine (a Codex login digest can shell out to `codex --version`) before any child exists to
-    /// be found alive; keyed to creation, that window read as idle on an existing conversation, and
-    /// a poll landing in it let the lazy clock settle the *previous* turn's answer onto the new
-    /// question. The opening launch is unchanged: a freshly created session's newest turn is its
-    /// opening one, recorded the instant it began.
+    /// just recorded, or of the last time the launch [said that it goes
+    /// on](SessionStore::renew_launching) — rather than the session's creation, so it covers the
+    /// start of *every* turn and not only the first. A reply records its question and then spends
+    /// real time resolving the engine (a Codex login digest can shell out to `codex --version`)
+    /// before any child exists to be found alive; keyed to creation, that window read as idle on an
+    /// existing conversation, and a poll landing in it let the lazy clock settle the *previous*
+    /// turn's answer onto the new question.
     ///
     /// Past the grace this reads `false` even for a still-`launching` record: that is exactly the
     /// case [`note_finished`](Self::note_finished) treats as lost rather than running, and nothing
@@ -1687,7 +1687,8 @@ impl Agents {
     /// thread. Terminal (PTY) runs fall back to [`Self::launch`].
     ///
     /// # Errors
-    /// Returns [`Error::NotFound`], validation, policy, cap, or session-creation errors.
+    /// Returns [`Error::NotFound`], validation, policy, cap, or session-creation errors, and
+    /// [`Error::Launch`] when there is no thread to be had.
     pub fn launch_async(
         &self,
         name: &str,
@@ -1882,20 +1883,17 @@ impl Agents {
         // Fail before anything is written down: a mistyped argument should leave no session behind.
         runner.check(&spec)?;
         let store = self.sessions();
-        let record = store.create_as(
-            &agent.name,
-            agent.manifest.runtime().clone(),
+        let record = Self::file_launch(
+            &store,
+            &agent,
             None,
             &spec.cwd,
             message,
-            launched_by.unwrap_or_default(),
+            options,
+            chain.as_ref(),
         )?;
-        // From here until `send_or_note_failure` below clears it (or the lease-wait branch does,
-        // just below, for the one path that never reaches `send` at all), this run reads as
-        // running even though no runner has anything to say about it yet. Without this, a listing
-        // that lands in this exact window sees "not running, no outcome" and records this run's
-        // ending before it has even started (ADI-MONO-218).
-        store.mark_launching(&agent.name, &record.id)?;
+        let give_up =
+            |error: &Error| self.note_launch_failure(&store, &agent.name, &record.id, error);
         // The launch was allowed to proceed above only because `spawn_policy` is still `observe` —
         // logged and published now that there is a run id to name, so an operator can see what
         // switching to `enforce` would have stopped before doing it.
@@ -1912,26 +1910,6 @@ impl Agents {
                 record.id.clone(),
                 message.to_string(),
             );
-        }
-        // Written onto the session before its first turn goes out, because from here on the
-        // conversation is what says how it runs: every later turn re-reads the agent, and re-applies
-        // this over it.
-        if let Some(overrides) = overrides {
-            store.set_overrides(&agent.name, &record.id, overrides)?;
-        }
-        // Written for the same reason, at the same moment: whose lease this conversation's turns
-        // look for is decided at launch, from the mesh identity that opened it, and must not
-        // change because a later turn is read under different server policy or caller identity.
-        // See `LaunchOptions::lease`.
-        if let Some(lease) = lease {
-            store.set_lease(&agent.name, &record.id, lease)?;
-        }
-        // Written for the same reason and at the same moment, and it is the stronger of the two: the
-        // agent and every backend it names are re-read on every turn, so without this a definition
-        // edited mid-conversation — or a backend deleted from under it — would change what a live
-        // chat is talking to, and the deletion would change it silently.
-        if let Some(chain) = &chain {
-            store.pin_chain(&agent.name, &record.id, chain)?;
         }
         pin_tool_help(&store, &agent.name, &record.id, &mut spec);
         freeze_owner_instructions(&store, &agent.name, &record.id, owner_instructions);
@@ -1959,17 +1937,20 @@ impl Agents {
             })
         {
             // This run is never going to call `send` at all — it is parked on the queue instead,
-            // and already protected from `note_finished` by that (`Pending::blocks`). Clear the
-            // mark rather than leave it to time out at the grace and be misread as a lost launch.
-            store.clear_launching(&agent.name, &record.id)?;
-            store.enqueue(
-                &agent.name,
-                &record.id,
-                message,
-                images,
-                markers,
-                QueueMode::Regular,
-            )?;
+            // and protected from `note_finished` by that (`Pending::blocks`) before its mark goes.
+            // A mark that cannot be taken away only delays the start until the grace is over,
+            // and is no reason to refuse a message that is accepted.
+            store
+                .enqueue(
+                    &agent.name,
+                    &record.id,
+                    message,
+                    images,
+                    markers,
+                    QueueMode::Regular,
+                )
+                .inspect_err(give_up)?;
+            let _ = store.clear_launching(&agent.name, &record.id);
             self.note_waiting_on_unlock(&store, &agent.name, &record.id, &user, &names);
             return Ok(Launch::Process {
                 command: agent.manifest.runtime().to_string(),
@@ -1998,7 +1979,9 @@ impl Agents {
             // since `marker`, for who wrote it.
             turn.steps = prelude::steps(&ran);
             turn.markers = markers.to_vec();
-            store.append_turn(&agent.name, &record.id, turn)?;
+            store
+                .append_turn(&agent.name, &record.id, turn)
+                .inspect_err(give_up)?;
         }
         spec.image_paths = images
             .iter()
@@ -2169,15 +2152,10 @@ impl Agents {
         runner.check(&precheck)?;
 
         let store = self.sessions();
-        let record = store.create_as(
-            &agent.name,
-            agent.manifest.runtime().clone(),
-            None,
-            &cwd,
-            message,
-            launched_by.unwrap_or_default(),
-        )?;
-        store.mark_launching(&agent.name, &record.id)?;
+        let record =
+            Self::file_launch(&store, &agent, None, &cwd, message, options, chain.as_ref())?;
+        let give_up =
+            |error: &Error| self.note_launch_failure(&store, &record.agent, &record.id, error);
         if let Some(caller) = &spawn_refusal {
             self.emit_spawn_refused(caller, &agent.name, &record.id, false);
         }
@@ -2188,15 +2166,6 @@ impl Agents {
                 record.id.clone(),
                 message.to_string(),
             );
-        }
-        if let Some(overrides) = overrides {
-            store.set_overrides(&agent.name, &record.id, overrides)?;
-        }
-        if let Some(lease) = lease {
-            store.set_lease(&agent.name, &record.id, lease)?;
-        }
-        if let Some(chain) = &chain {
-            store.pin_chain(&agent.name, &record.id, chain)?;
         }
         freeze_owner_instructions(&store, &agent.name, &record.id, owner_instructions);
         let session = store.session(&agent.name, &record.id);
@@ -2215,15 +2184,17 @@ impl Agents {
                 self.lease_values(),
             )
         }) {
-            store.clear_launching(&agent.name, &record.id)?;
-            store.enqueue(
-                &agent.name,
-                &record.id,
-                message,
-                images,
-                markers,
-                QueueMode::Regular,
-            )?;
+            store
+                .enqueue(
+                    &agent.name,
+                    &record.id,
+                    message,
+                    images,
+                    markers,
+                    QueueMode::Regular,
+                )
+                .inspect_err(give_up)?;
+            let _ = store.clear_launching(&agent.name, &record.id);
             self.note_waiting_on_unlock(&store, &agent.name, &record.id, &user, &names);
             return Ok(launch_result);
         }
@@ -2232,7 +2203,9 @@ impl Agents {
         // background thread finishes tool-help capture, prelude commands, and process spawn.
         let mut turn = store::user_turn_with(message, images.to_vec());
         turn.markers = markers.to_vec();
-        store.append_turn(&agent.name, &record.id, turn)?;
+        store
+            .append_turn(&agent.name, &record.id, turn)
+            .inspect_err(give_up)?;
 
         let bg_agents = self.clone_handle();
         let bg_run_id = record.id.clone();
@@ -2242,7 +2215,7 @@ impl Agents {
         let bg_markers = markers.to_vec();
         let bg_lease = lease.clone();
         let bg_caller = caller.clone();
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(format!("adi-launch-{}", record.id))
             .spawn(move || {
                 let store = bg_agents.sessions();
@@ -2337,9 +2310,54 @@ impl Agents {
                         metadata,
                     );
                 }
-            });
+            })
+            .map_err(|e| Error::Launch(format!("couldn't start a thread for it: {e}")))
+            .inspect_err(give_up)?;
 
         Ok(launch_result)
+    }
+
+    /// Open the session of a launch: marked as [`launching`](SessionRecord::launching), and with
+    /// everything on it that says how the conversation runs.
+    ///
+    /// One commit, because a look can land between any two, and a launcher can die there. A
+    /// session without its mark reads as a run that is over, and gets its ending recorded before
+    /// it has begun (ADI-MONO-218). One without its [`overrides`](SessionRecord::overrides), its
+    /// [`lease`](SessionRecord::lease) or its [`chain`](SessionRecord::chain) answers its later
+    /// messages on other settings than the ones it was launched with, because every turn reads the
+    /// agent and its backends afresh.
+    ///
+    /// `runner` names what drives the run when that is not whatever the agent's backend implies.
+    fn file_launch(
+        store: &SessionStore,
+        agent: &StoredAgent,
+        runner: Option<runner::RunnerKind>,
+        cwd: &std::path::Path,
+        message: &str,
+        options: &LaunchOptions<'_>,
+        chain: Option<&llm::PinnedChain>,
+    ) -> Result<SessionRecord> {
+        store.with_outbox(|| {
+            let record = store.create_as(
+                &agent.name,
+                agent.manifest.runtime().clone(),
+                runner,
+                cwd,
+                message,
+                options.launched_by.unwrap_or_default(),
+            )?;
+            store.mark_launching(&agent.name, &record.id)?;
+            if let Some(overrides) = options.overrides.filter(|o| !o.is_empty()) {
+                store.set_overrides(&agent.name, &record.id, overrides)?;
+            }
+            if let Some(lease) = &options.lease {
+                store.set_lease(&agent.name, &record.id, lease)?;
+            }
+            if let Some(chain) = chain {
+                store.pin_chain(&agent.name, &record.id, chain)?;
+            }
+            Ok((record, None))
+        })
     }
 
     /// Really run this launch's opening commands, and report what they produced plus how many were
@@ -2348,6 +2366,11 @@ impl Agents {
     /// The agent's standing prelude first, then the launch's own: an agent that always opens by
     /// reading its brief keeps doing so, and this run's task-specific read follows it — which is
     /// also the order somebody reading the transcript expects them in.
+    ///
+    /// Before each command the launch says that it is still under way
+    /// ([`renew_launching`](SessionStore::renew_launching)), because one alone may take most of
+    /// the time that a launch may be silent for. Once its mark is gone nobody waits for the output
+    /// any more, and the rest is left un-run.
     ///
     /// Nothing is run when there is nothing to run, so an agent with no prelude never pays for the
     /// shell this would otherwise open.
@@ -2369,11 +2392,16 @@ impl Agents {
         if commands.is_empty() {
             return (Vec::new(), 0);
         }
-        let dir = self.sessions().agent_dir(&agent.name);
-        (
-            prelude::run(&commands, spec, &dir, conv),
-            commands.len().saturating_sub(prelude::MAX_COMMANDS),
-        )
+        let store = self.sessions();
+        let dir = store.agent_dir(&agent.name);
+        let ran = commands
+            .chunks(1)
+            .take(prelude::MAX_COMMANDS)
+            // A store that cannot be written to says nothing about whether the launch is wanted.
+            .take_while(|_| store.renew_launching(&agent.name, conv).unwrap_or(true))
+            .flat_map(|command| prelude::run(command, spec, &dir, conv))
+            .collect();
+        (ran, commands.len().saturating_sub(prelude::MAX_COMMANDS))
     }
 
     /// Say something into one of a harness agent's conversations (`run_id` is the conversation id).
@@ -3390,12 +3418,12 @@ impl Agents {
         // Checked before the question is written down, so a spec this engine cannot run leaves no
         // dangling unanswered turn in the transcript.
         runner.check(&spec)?;
-        // Mark this turn launching before its question is recorded, exactly as `launch_run` does for
-        // a fresh launch — so the window from here until `send_or_note_failure` clears it reads as
-        // running. Without it the gap between recording the question and the child being found alive
-        // reads as idle, and a once-a-second poll landing in it lets the lazy clock `settle` the
-        // previous turn's answer onto this one (ADI-MONO-218, now covering replies too). After
-        // `runner.check`, so an unrunnable spec still leaves nothing dangling.
+        // Mark this turn launching before its question is recorded, so that the window from here
+        // until the engine's state is written reads as running, as a fresh launch does from its
+        // first commit on. Without it the gap between recording the question and the child being
+        // found alive reads as idle, and a once-a-second poll landing in it lets the lazy clock
+        // `settle` the previous turn's answer onto this one (ADI-MONO-218). After `runner.check`,
+        // so an unrunnable spec still leaves nothing dangling.
         store.mark_launching(&agent.name, &record.id)?;
         for message in messages {
             let mut turn = store::user_turn_with(&message.text, message.images.clone());
@@ -3443,24 +3471,26 @@ impl Agents {
         run_id: &str,
         message: &str,
     ) -> Result<()> {
-        let session = store.session(agent, run_id);
-        let result = runner.send(spec, &session, message);
-        // The attempt is over, whichever way it came out — clear the mark its launch left before
-        // the caller even learns the result (ADI-MONO-218). Both launch paths set it: a fresh
-        // launch in `launch_run`, and every later turn in `start_turn`, so this closes the window
-        // for an ordinary reply as much as for the opening message.
-        let _ = store.clear_launching(agent, run_id);
-        let error = match result {
-            Ok(()) => return Ok(()),
-            Err(error) => error,
-        };
-        self.note_launch_failure(store, agent, run_id, &error);
-        Err(error)
+        let session = store.session_for_launch(agent, run_id);
+        if let Err(error) = runner.send(spec, &session, message) {
+            self.note_launch_failure(store, agent, run_id, &error);
+            return Err(error);
+        }
+        // Typing into a terminal that was open already leaves no state, and so nothing that took
+        // the mark away with it.
+        if !session.wrote() {
+            let _ = store.clear_launching(agent, run_id);
+        }
+        Ok(())
     }
 
-    /// Clear `launching`, append an error assistant turn, and record a `LAUNCH_FAILED` outcome.
+    /// Append an error assistant turn, and put a [`LAUNCH_FAILED`] outcome in the place of the
+    /// launch mark.
+    ///
+    /// One commit for the two, because a look that found neither would read an ending of its own
+    /// out of the empty log, and the reason would never be the run's outcome. When it cannot be
+    /// made the mark stays, and the run is found [lost](LAUNCH_LOST) once its grace is over.
     fn note_launch_failure(&self, store: &SessionStore, agent: &str, run_id: &str, error: &Error) {
-        let _ = store.clear_launching(agent, run_id);
         let text = format!("The run could not start: {error}");
         let _ = store.append_turn(
             agent,
@@ -3480,9 +3510,8 @@ impl Agents {
         // and the event it announces are made atomic here (ADI-MONO-149), inside the one
         // `with_event` transaction, rather than racing a crash between them.
         let _ = self.with_event(|| {
-            let recorded = store
-                .record_outcome(agent, run_id, &outcome)
-                .unwrap_or(false);
+            let recorded = store.record_outcome(agent, run_id, &outcome)?;
+            store.clear_launching(agent, run_id)?;
             let event = recorded.then(|| AgentRunFinished {
                 agent: agent.to_string(),
                 run_id: run_id.to_string(),
@@ -4827,21 +4856,29 @@ impl Agents {
         let runner = HumanRunner::new();
         let mut spec = self.launch_spec(&agent, None)?;
         let store = self.sessions();
-        let record = store.create_as(
-            &agent.name,
-            agent.manifest.runtime().clone(),
+        let by_hand = LaunchOptions {
+            launched_by: Some(launcher::HUMAN),
+            ..LaunchOptions::default()
+        };
+        let record = Self::file_launch(
+            &store,
+            &agent,
             Some(runner.kind()),
             &spec.cwd,
             message,
-            launcher::HUMAN,
+            &by_hand,
+            None,
         )?;
         pin_tool_help(&store, &agent.name, &record.id, &mut spec);
         name_conversation(&mut spec, &record.id);
-        let session = store.session(&agent.name, &record.id);
-        store.append_turn(&agent.name, &record.id, user_turn(message))?;
-        runner.send(&spec, &session, message)?;
+        store
+            .append_turn(&agent.name, &record.id, user_turn(message))
+            .inspect_err(|error| {
+                self.note_launch_failure(&store, &agent.name, &record.id, error);
+            })?;
+        self.send_or_note_failure(&runner, &spec, &store, &agent.name, &record.id, message)?;
 
-        let launch = launch_of(&agent, &runner, &session);
+        let launch = launch_of(&agent, &runner, &store.session(&agent.name, &record.id));
         let event = AgentRunStarted::of(name, message, &launch);
         // Pruning rides in the same outbox transaction as the event, exactly as `launch_run` does
         // — see that call site's comment (ADI-MONO-149).
@@ -7930,6 +7967,19 @@ mod tests {
             ..replying.clone()
         };
         assert!(!Agents::still_launching(&expired));
+    }
+
+    /// One prelude command may take two minutes and says nothing meanwhile, and what comes between it
+    /// and the engine's pid takes its time too.
+    #[test]
+    fn a_launch_is_given_longer_than_its_longest_silence() {
+        let silent_for = |seconds: u64| SessionRecord {
+            launching: true,
+            last_activity: now_ms() - seconds * 1_000,
+            ..SessionRecord::default()
+        };
+        assert!(Agents::still_launching(&silent_for(130)));
+        assert!(!Agents::still_launching(&silent_for(190)));
     }
 
     /// A lease'd session with a queued message, `missing = "wait"`, and no live value: the message
@@ -11275,14 +11325,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.config.root());
     }
 
-    /// ADI-MONO-218: the race `launch_run` leaves open between `create_as` and a runner's first
-    /// pid write. A listing that lands in that exact window — modeled here by `mark_launching`,
-    /// the same call `launch_run` makes right after `create_as`, with nothing yet written to the
+    /// ADI-MONO-218: the window between a launch being filed and its runner's first pid write. A
+    /// listing that lands in it — modeled here by `mark_launching`, with nothing yet written to the
     /// runner state — must not record an outcome or publish `adi.agents.run.finished` for a run
-    /// that has not even started. Once the window closes (`clear_launching`, the same call
-    /// `send_or_note_failure` makes once `send` returns) and the run really ends, the next listing
-    /// must publish exactly one `run.finished`, carrying the real ending rather than the empty one
-    /// the race used to steal it with.
+    /// that has not even started. Once the window closes, with the state a runner writes from
+    /// `send`, and the run really ends, the next listing must publish exactly one `run.finished`,
+    /// carrying the real ending rather than the empty one the race used to steal it with.
     #[test]
     fn a_listing_mid_launch_does_not_steal_the_real_ending() {
         let store = scratch("launching-race");
@@ -11292,8 +11340,6 @@ mod tests {
         let record = sessions
             .create("watcher", Backend::HarnessAdi, "/tmp", "go")
             .expect("create");
-        // Exactly what `launch_run` does immediately after `create_as`, before anything calls
-        // `send` — the window this test has to land a listing inside of.
         sessions
             .mark_launching("watcher", &record.id)
             .expect("mark");
@@ -11314,14 +11360,11 @@ mod tests {
             "nothing here is finished yet",
         );
 
-        // The runner's own first state write lands, and the attempt concludes — exactly what
-        // `send` and then `send_or_note_failure` do for a real launch.
+        // The runner's own first state write lands, through the view a real launch hands it.
         sessions
-            .set_runner_state("watcher", &record.id, serde_json::json!({}))
+            .session_for_launch("watcher", &record.id)
+            .set_state(serde_json::json!({}))
             .expect("state");
-        sessions
-            .clear_launching("watcher", &record.id)
-            .expect("clear");
 
         // The run really ends now.
         let mut log = std::fs::OpenOptions::new()
@@ -11591,6 +11634,529 @@ mod tests {
             "none of these looks had an ending to announce"
         );
         let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Watch, from inside the database, for what a look from another process, or a launcher that is
+    /// killed, must never find. A session filed without its launch mark is refused. An engine's
+    /// state beside a mark that still stands, and a mark taken away with nothing in its place, are
+    /// only noted: a launch goes on when such a write fails, so a refusal would hide it.
+    ///
+    /// Returns a way to read what has been noted so far.
+    fn guard_the_launch_mark(sessions: &SessionStore) -> impl Fn() -> Vec<String> {
+        let _ = sessions.agents();
+        let sql = rusqlite::Connection::open(sessions.db_path()).expect("open");
+        sql.execute_batch(
+            // A deferred key is looked up when the transaction that wrote it commits.
+            "CREATE TABLE marked (agent, id, PRIMARY KEY (agent, id));
+             CREATE TABLE filed (agent, id, FOREIGN KEY (agent, id) REFERENCES marked
+                 DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER filing AFTER INSERT ON sessions BEGIN
+                 INSERT INTO filed VALUES (NEW.agent, NEW.id);
+             END;
+             CREATE TRIGGER marking AFTER UPDATE OF launching ON sessions
+             WHEN NEW.launching = 1 BEGIN
+                 INSERT OR IGNORE INTO marked VALUES (NEW.agent, NEW.id);
+             END;
+             CREATE TABLE noted (what);
+             CREATE TRIGGER state_first AFTER UPDATE OF runner_state ON sessions
+             WHEN NEW.launching = 1 BEGIN
+                 INSERT INTO noted VALUES ('the state is written, the mark still stands');
+             END;
+             CREATE TRIGGER mark_first AFTER UPDATE OF launching ON sessions
+             WHEN OLD.launching = 1 AND NEW.launching = 0
+                 AND NEW.runner_state IS NULL AND NEW.outcome IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM queue
+                                 WHERE agent = NEW.agent AND session = NEW.id) BEGIN
+                 INSERT INTO noted VALUES ('the mark is gone, and nothing is there instead');
+             END;",
+        )
+        .expect("install the guard");
+        move || {
+            sql.prepare("SELECT what FROM noted")
+                .and_then(|mut noted| noted.query_map([], |row| row.get(0))?.collect())
+                .expect("read the notes")
+        }
+    }
+
+    /// Everything a launch has committed by any moment has to say that a run is coming, that it
+    /// runs, or how it ended.
+    #[test]
+    #[cfg(unix)]
+    fn a_launch_says_what_becomes_of_the_run_in_every_commit() {
+        fn until(what: &str, done: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let store = scratch("launch-commits");
+        let (bin, _) = fake_engine(&store, "claude");
+        std::fs::write(
+            std::path::Path::new(&bin).join("claude"),
+            "#!/bin/sh\nexec sleep 60\n",
+        )
+        .expect("an engine that runs until it is stopped");
+        let mut manifest = spec("process:claude");
+        manifest.path = vec![bin];
+        store.save("solver", manifest).expect("save");
+        let sessions = store.sessions();
+        let noted = guard_the_launch_mark(&sessions);
+        let bus = adi_events::Events::with_config(store.config().clone());
+
+        let options = LaunchOptions::default();
+        for (how, launch) in [
+            ("launch", store.launch("solver", "go", &options)),
+            ("launch_async", store.launch_async("solver", "go", &options)),
+            ("simulate", store.simulate("solver", "go")),
+        ] {
+            let run_id = match launch {
+                Ok(Launch::Process { run_id, .. }) => run_id,
+                other => panic!("{how}: {other:?}"),
+            };
+            // The last thing a launch does, on whichever thread it does it.
+            until(how, || {
+                bus.catch_up("test", 100)
+                    .expect("catch up")
+                    .iter()
+                    .any(|e| {
+                        e.record.name == AgentRunStarted::NAME && e.record.payload.contains(&run_id)
+                    })
+            });
+            let record = sessions.get("solver", &run_id).expect("record");
+            assert!(!record.launching, "{how}: {record:?}");
+            assert!(Agents::session_is_alive(&sessions, &record), "{how}");
+
+            // The thread that waits for the engine writes to the store once more, and would bring
+            // back a directory that is already deleted.
+            assert!(store.stop_run("solver", &run_id).expect("stop"), "{how}");
+            until("the engine is struck off", || {
+                sessions
+                    .runner_state("solver", &run_id)
+                    .is_some_and(|state| !state["pid"].is_number())
+            });
+        }
+        assert_eq!(noted(), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Without its chain, its lease or its overrides a run answers on other settings than the ones
+    /// it was launched with, and without its mark it is taken for one that is over.
+    #[test]
+    fn a_launch_that_cannot_be_filed_whole_files_nothing() {
+        let overrides = RunOverrides {
+            unattended: Some(true),
+            ..RunOverrides::default()
+        };
+        let options = LaunchOptions {
+            overrides: Some(&overrides),
+            lease: Some(LeaseRef {
+                user: "u-aaa".into(),
+                names: vec!["K".into()],
+            }),
+            ..LaunchOptions::default()
+        };
+        for column in ["launching", "overrides", "lease", "chain"] {
+            let store = scratch(&format!("filed-whole-{column}"));
+            llm::LlmBackends::with_config(store.config.clone())
+                .save(
+                    "work",
+                    llm::LlmBackendManifest {
+                        runtime: "process:claude".into(),
+                        model: "opus".into(),
+                        ..llm::LlmBackendManifest::default()
+                    },
+                )
+                .expect("save the backend");
+            let mut manifest = spec("process:claude");
+            manifest.backends = vec![llm::AgentBackendEntry::new("work")];
+            store.save("solver", manifest).expect("save");
+            let sessions = store.sessions();
+            let _ = sessions.agents();
+            rusqlite::Connection::open(sessions.db_path())
+                .and_then(|sql| {
+                    sql.execute_batch(&format!(
+                        "CREATE TRIGGER full BEFORE UPDATE OF {column} ON sessions BEGIN
+                             SELECT RAISE(ABORT, 'no room for it');
+                         END;"
+                    ))
+                })
+                .expect("fill the disk");
+
+            let mut launches = vec![
+                store.launch("solver", "go", &options),
+                store.launch_async("solver", "go", &options),
+            ];
+            if column == "launching" {
+                launches.push(store.simulate("solver", "go"));
+            }
+            for launch in launches {
+                let refused = launch.expect_err(column).to_string();
+                assert!(refused.contains("no room for it"), "{column}: {refused}");
+            }
+            assert!(sessions.list("solver").is_empty(), "{column}");
+            let _ = std::fs::remove_dir_all(store.config.root());
+        }
+    }
+
+    /// A store whose agent `worker` cannot start for the caller of the second value until somebody
+    /// unlocks a secret.
+    fn locked_worker(tag: &str) -> (Agents, LaunchOptions<'static>) {
+        let store = scratch(tag);
+        let mut manifest = spec("harness:claude-sdk");
+        manifest.secrets = vec![SecretAttachment {
+            project: None,
+            name: "K".into(),
+        }];
+        store.save("worker", manifest).expect("save");
+        adi_secrets::UserSecretsPolicy {
+            enabled: true,
+            overridable: vec!["K".to_string()],
+            missing: adi_secrets::Missing::Wait,
+            ..adi_secrets::UserSecretsPolicy::default()
+        }
+        .save(&store.config)
+        .expect("save policy");
+        store
+            .set_auto_title_enabled(false)
+            .expect("no title guesses");
+        let options = LaunchOptions {
+            lease: Some(LeaseRef {
+                user: "u-aaa".into(),
+                names: vec!["K".into()],
+            }),
+            ..LaunchOptions::default()
+        };
+        (store, options)
+    }
+
+    /// A parked launch is kept from reading as one that is over by its message in the queue, once
+    /// its mark is gone.
+    #[test]
+    fn a_parked_launch_is_in_the_queue_before_its_mark_goes() {
+        let (store, options) = locked_worker("parked-launch-mark");
+        let sessions = store.sessions();
+        let noted = guard_the_launch_mark(&sessions);
+        let parked = |marked: bool| {
+            for launch in [
+                store.launch("worker", "go", &options),
+                store.launch_async("worker", "go", &options),
+            ] {
+                let run_id = match launch {
+                    Ok(Launch::Process { run_id, .. }) => run_id,
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(sessions.queue_len("worker", &run_id), 1);
+                let record = sessions.get("worker", &run_id).expect("record");
+                assert_eq!(record.launching, marked);
+            }
+        };
+
+        parked(false);
+        assert_eq!(noted(), Vec::<String>::new());
+        // Its message is accepted by then, so a caller told otherwise would send it again.
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(
+                    "CREATE TRIGGER full BEFORE UPDATE OF launching ON sessions
+                     WHEN NEW.launching = 0 BEGIN
+                         SELECT RAISE(ABORT, 'no room for it');
+                     END;",
+                )
+            })
+            .expect("fill the disk");
+        parked(true);
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// The caller has the error in hand, so a run that goes on reading as one that starts, holding
+    /// its place under the cap until its grace is over, is no use to anybody.
+    #[test]
+    fn a_launch_whose_message_cannot_be_kept_is_a_failed_one() {
+        let (store, parked) = locked_worker("message-not-kept");
+        let sessions = store.sessions();
+        let _ = sessions.agents();
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(
+                    "CREATE TRIGGER no_turn BEFORE INSERT ON turns WHEN NEW.role = 'user' BEGIN
+                         SELECT RAISE(ABORT, 'no room for it');
+                     END;
+                     CREATE TRIGGER no_row BEFORE INSERT ON queue BEGIN
+                         SELECT RAISE(ABORT, 'no room for it');
+                     END;",
+                )
+            })
+            .expect("fill the disk");
+
+        let plain = LaunchOptions::default();
+        for launch in [
+            store.launch("worker", "go", &plain),
+            store.launch_async("worker", "go", &plain),
+            store.launch("worker", "go", &parked),
+            store.launch_async("worker", "go", &parked),
+            store.simulate("worker", "go"),
+        ] {
+            let refused = launch.expect_err("not kept").to_string();
+            assert!(refused.contains("no room for it"), "{refused}");
+        }
+        let records = sessions.list("worker");
+        assert_eq!(records.len(), 5);
+        for record in records {
+            assert!(!record.launching, "{record:?}");
+            let turns = sessions.turns("worker", &record.id);
+            assert!(turns[0].text.contains("no room for it"), "{turns:?}");
+            let outcome = record.outcome.expect("an ending");
+            assert_eq!(outcome.terminal_reason.as_deref(), Some(LAUNCH_FAILED));
+        }
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Between a mark that is gone and an ending that is not yet there, a look would read an ending
+    /// of its own out of an empty log.
+    #[test]
+    fn a_failed_start_gives_up_its_mark_only_for_its_ending() {
+        let store = scratch("failed-start-mark");
+        store.save("nobody", spec("harness:adi")).expect("save");
+        let agent = store.get("nobody").expect("get").expect("present");
+        let sessions = store.sessions();
+        let started = || {
+            let conv = sessions
+                .create("nobody", Backend::HarnessAdi, "/tmp", "hello?")
+                .expect("create")
+                .id;
+            sessions.mark_launching("nobody", &conv).expect("mark");
+            sessions
+                .append_turn("nobody", &conv, user_turn("hello?"))
+                .expect("the question");
+            conv
+        };
+        let (first, second) = (started(), started());
+        let noted = guard_the_launch_mark(&sessions);
+        let failed = |conv: &str| {
+            store
+                .send_or_note_failure(
+                    &DeadRunner,
+                    &dead_spec(),
+                    &sessions,
+                    "nobody",
+                    conv,
+                    "hello?",
+                )
+                .expect_err("the launch error still reaches the caller");
+            let record = sessions.get("nobody", conv).expect("record");
+            (
+                record.launching,
+                record.outcome.and_then(|outcome| outcome.terminal_reason),
+            )
+        };
+
+        assert_eq!(failed(&first), (false, Some(LAUNCH_FAILED.to_string())));
+        assert_eq!(noted(), Vec::<String>::new());
+
+        // An ending that cannot be written leaves the mark, for a later look to call it lost.
+        let sql = rusqlite::Connection::open(sessions.db_path()).expect("open");
+        sql.execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE OF outcome ON sessions BEGIN
+                 SELECT RAISE(ABORT, 'no room for it');
+             END;",
+        )
+        .expect("fill the disk");
+        assert_eq!(failed(&second), (true, None));
+        sql.execute_batch(
+            "DROP TRIGGER full;
+             UPDATE sessions SET last_activity = last_activity - 200000;",
+        )
+        .expect("room again, and much later");
+        let endings: Vec<_> = store
+            .runs(&agent)
+            .into_iter()
+            .map(|run| (run.run_id, run.outcome.and_then(|o| o.terminal_reason)))
+            .collect();
+        assert_eq!(
+            endings,
+            [
+                (second, Some(LAUNCH_LOST.to_string())),
+                (first, Some(LAUNCH_FAILED.to_string())),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// A terminal that was open already. Typing into it is all there is to a send, and leaves no
+    /// state behind.
+    #[derive(Debug)]
+    struct OpenPane;
+
+    impl Runner for OpenPane {
+        fn kind(&self) -> runner::RunnerKind {
+            runner::RunnerKind::new("open-pane")
+        }
+        fn check(&self, _: &RunSpec) -> Result<()> {
+            Ok(())
+        }
+        fn send(&self, _: &RunSpec, _: &dyn Session, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn is_alive(&self, _: &dyn Session) -> bool {
+            true
+        }
+        fn stop(&self, session: &dyn Session, grace: Duration) -> Result<runner::Stopped> {
+            DeadRunner.stop(session, grace)
+        }
+        fn emits(&self) -> runner::EventKinds {
+            DeadRunner.emits()
+        }
+        fn events(
+            &self,
+            session: &dyn Session,
+            since: Option<&serde_json::Value>,
+        ) -> Result<runner::EventBatch> {
+            DeadRunner.events(session, since)
+        }
+    }
+
+    #[test]
+    fn a_send_that_writes_no_state_still_ends_the_launch() {
+        let store = scratch("open-pane");
+        let sessions = store.sessions();
+        let conv = sessions
+            .create("pane", Backend::PtyClaude, "/tmp", "go")
+            .expect("create")
+            .id;
+        sessions.mark_launching("pane", &conv).expect("mark");
+        store
+            .send_or_note_failure(&OpenPane, &dead_spec(), &sessions, "pane", &conv, "go")
+            .expect("typed");
+        assert!(!sessions.get("pane", &conv).expect("record").launching);
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// A launch of `solver` under way for longer than it may be silent, with `trigger` run on every
+    /// sign of life it gives from here on.
+    #[cfg(unix)]
+    fn silent_launch(tag: &str, trigger: &str) -> (Agents, StoredAgent, String) {
+        let store = scratch(tag);
+        store.save("solver", spec("harness:adi")).expect("save");
+        let agent = store.get("solver").expect("get").expect("present");
+        let sessions = store.sessions();
+        let conv = sessions
+            .create("solver", Backend::HarnessAdi, "/tmp", "go")
+            .expect("create")
+            .id;
+        sessions.mark_launching("solver", &conv).expect("mark");
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(&format!(
+                    "UPDATE sessions SET last_activity = last_activity - 200000;
+                     CREATE TABLE signs (at);
+                     CREATE TRIGGER sign AFTER UPDATE OF last_activity ON sessions BEGIN
+                         {trigger};
+                     END;"
+                ))
+            })
+            .expect("age it");
+        (store, agent, conv)
+    }
+
+    /// Any of a prelude's sixteen commands may take two minutes. Together they outlast every grace.
+    #[test]
+    #[cfg(unix)]
+    fn every_prelude_command_says_that_the_launch_goes_on() {
+        let (store, agent, conv) = silent_launch(
+            "prelude-signs",
+            "INSERT INTO signs VALUES (NEW.last_activity)",
+        );
+        let sessions = store.sessions();
+        let going_on = || Agents::still_launching(&sessions.get("solver", &conv).expect("record"));
+        assert!(!going_on());
+
+        let run_spec = RunSpec {
+            path: std::env::var("PATH").expect("a PATH"),
+            ..dead_spec()
+        };
+        let commands = vec!["true".to_string(); prelude::MAX_COMMANDS + 2];
+        let (ran, dropped) = store.pre_run(&agent, &run_spec, &conv, &commands);
+
+        assert!(ran.iter().all(|one| one.ok), "{ran:?}");
+        assert_eq!((ran.len(), dropped), (prelude::MAX_COMMANDS, 2));
+        assert!(going_on());
+        let signs: usize = rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| sql.query_row("SELECT COUNT(*) FROM signs", [], |row| row.get(0)))
+            .expect("count them");
+        assert_eq!(signs, prelude::MAX_COMMANDS);
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// A launch called off while a command runs has nobody left to run the next one for.
+    #[test]
+    #[cfg(unix)]
+    fn a_launch_that_is_called_off_runs_no_more_of_its_prelude() {
+        let (store, agent, conv) =
+            silent_launch("prelude-called-off", "UPDATE sessions SET launching = 0");
+        let run_spec = RunSpec {
+            path: std::env::var("PATH").expect("a PATH"),
+            ..dead_spec()
+        };
+        let commands = ["echo first".to_string(), "echo second".to_string()];
+        let (ran, _) = store.pre_run(&agent, &run_spec, &conv, &commands);
+        let ran: Vec<_> = ran.iter().map(|one| one.command.as_str()).collect();
+        assert_eq!(ran, ["echo first"]);
+
+        store.sessions().delete("solver", &conv).expect("delete");
+        let (ran, _) = store.pre_run(&agent, &run_spec, &conv, &commands);
+        assert!(ran.is_empty(), "{ran:?}");
+        let _ = std::fs::remove_dir_all(store.config.root());
+
+        // That it cannot be asked does not mean it was called off.
+        let (store, agent, conv) =
+            silent_launch("prelude-no-room", "SELECT RAISE(ABORT, 'no room for it')");
+        let (ran, _) = store.pre_run(&agent, &run_spec, &conv, &commands);
+        assert_eq!(ran.len(), 2, "{ran:?}");
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// The caller of `launch_async` hears of nothing its thread does, so a thread that never was has
+    /// to be said to the caller, and in the run.
+    #[test]
+    #[cfg(unix)]
+    fn a_launch_that_gets_no_thread_fails_and_says_so() {
+        let store = scratch("no-thread");
+        store.save("solver", spec("process:claude")).expect("save");
+        let child = std::process::Command::new(std::env::current_exe().expect("this program"))
+            .args([
+                "--exact",
+                "tests::launch_without_threads_child",
+                "--nocapture",
+            ])
+            .env("ADI_TEST_NO_THREADS_ROOT", store.config.root())
+            // The stack every new thread asks for, and more than there are addresses.
+            .env("RUST_MIN_STACK", (1_u64 << 60).to_string())
+            .output()
+            .expect("run the child");
+        assert!(child.status.success(), "{child:?}");
+
+        let agent = store.get("solver").expect("get").expect("present");
+        let run = store.runs(&agent).remove(0);
+        assert!(!run.running);
+        let outcome = run.outcome.expect("an ending");
+        assert_eq!(outcome.terminal_reason.as_deref(), Some(LAUNCH_FAILED));
+        let turns = store.sessions().turns("solver", &run.run_id);
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert_eq!(turns[0].text, "go");
+        assert!(turns[1].text.contains("could not start"), "{turns:?}");
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn launch_without_threads_child() {
+        let Some(root) = std::env::var_os("ADI_TEST_NO_THREADS_ROOT") else {
+            return;
+        };
+        let store = Agents::with_config(Config::with_root(root));
+        let launch = store.launch_async("solver", "go", &LaunchOptions::default());
+        assert!(matches!(launch, Err(Error::Launch(_))), "{launch:?}");
     }
 
     /// ADI-MONO-129 (1): the launcher's blind spot `adi.agents.run.idle` exists to close. Published

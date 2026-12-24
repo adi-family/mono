@@ -173,8 +173,8 @@ pub fn assistant_turn(content: &TurnContent) -> Turn {
 /// arrives here, and left alone it would sit "running" in a finished conversation for ever.
 ///
 /// All of it in one transaction: the sequence number is read and used under the same lock, so two
-/// processes appending at once cannot mint the same one, and a session's activity can never
-/// disagree with its last turn.
+/// processes appending at once cannot mint the same one, and nobody sees a turn without the
+/// activity that comes with it.
 ///
 /// # Errors
 /// Returns [`Error::NotFound`] when the session is gone, and database errors.

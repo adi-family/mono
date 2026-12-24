@@ -170,8 +170,9 @@ pub struct RunInfo {
     /// Unix milliseconds the run last *said* something — the moment on the last turn of its
     /// transcript. Not the newest change to its files: a run spooling into its log, or a reader
     /// committing an answer that finished hours ago, is not the conversation speaking, and a listing
-    /// sorted by this must not reshuffle for either. Never earlier than `started_at`, so a run with
-    /// no transcript to read still sorts by when it began.
+    /// sorted by this must not reshuffle for either. A run that is still being started keeps moving
+    /// it until its engine is up. Never earlier than `started_at`, so a run with no transcript to
+    /// read still sorts by when it began.
     pub last_activity: u64,
     /// The task the run was launched with.
     pub message: String,

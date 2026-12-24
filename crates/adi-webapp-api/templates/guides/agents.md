@@ -184,8 +184,8 @@ question you ask the store rather than a stack of logs.
   — and written down exactly once, so the event does not repeat. A run still being launched — its
   session opened, its engine not yet spawned — reads as running rather than finished for exactly
   that reason: a listing landing in that gap must not mistake "nothing to report yet" for "already
-  over" (ADI-MONO-218). One still stuck there a full minute later, almost always because whatever
-  was launching it died first, is recorded honestly as `launch_lost`.
+  over" (ADI-MONO-218). One that gives no sign of life there for three minutes, almost always
+  because whatever was launching it died first, is recorded honestly as `launch_lost`.
 - `unknown` means the run stopped without leaving anything an engine parser could read. That is the
   one case worth opening the log for.
 
