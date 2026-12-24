@@ -20,9 +20,11 @@ Every port it hands out avoids three things:
 | **static**  | `reserve(service, key)`    | yes        | the port must be stable across restarts (so config, resolvers, docs can name it) |
 | **dynamic** | `allocate_dynamic()`       | no         | any free port will do; ephemeral / throwaway        |
 
-`reserve` is idempotent: the same `(service, key)` always returns the same port. The
-read-modify-write is serialized by a cross-process lock file, so concurrent callers
-never race onto the same port.
+`reserve` is idempotent: the same `(service, key)` always returns the same port. A
+first reservation is a read-modify-write serialized by a cross-process lock file, so
+concurrent callers never race onto the same port. An existing lease is answered from a
+plain read of the registry and takes no lock, so it is cheap to ask for on every config
+load and still answers while the lock is held or cannot be created.
 
 ```rust
 use adi_ports_manager::Ports;

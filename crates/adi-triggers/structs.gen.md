@@ -212,6 +212,8 @@ pub struct RunState {
     #[serde(default)]
     pub started_at: u64,
     #[serde(default)]
+    pub started_millis: u64,
+    #[serde(default)]
     pub restarts: u32,
     #[serde(default)]
     pub heartbeat_at: u64,

@@ -4,13 +4,13 @@
 
 > The adi LLM gateway: one loopback endpoint every model client is pointed at, which forwards each request verbatim to the provider and journals it to the shared store.
 
-11 structs · 4 enums across 5 files.
+13 structs · 4 enums across 5 files.
 
 ## Index
 
 - [`src/config.rs`](#srcconfigrs) — `Settings`, `Placeholders`, `Route`
 - [`src/http.rs`](#srchttprs) — `Request`, `Reader`
-- [`src/journal.rs`](#srcjournalrs) — `Entry`, `Message`, `Journal`
+- [`src/journal.rs`](#srcjournalrs) — `Retention`, `Entry`, `Message`, `Journal`, `Writer`
 - [`src/placeholders.rs`](#srcplaceholdersrs) — `Mode`, `Shape`, `Dict`, `Rewriter`, `Expander`, `Frames`
 - [`src/proxy.rs`](#srcproxyrs) — `Gateway`
 
@@ -28,6 +28,8 @@ The gateway's settings.
 pub struct Settings {
     pub routes: BTreeMap<String, String>,
     pub max_logged_body: usize,
+    pub journal_max_rows: u64,
+    pub journal_max_age_days: u64,
     pub placeholders: Placeholders,
 }
 ```
@@ -91,6 +93,18 @@ pub struct Reader<'a> {
 
 ## `src/journal.rs`
 
+### struct `Retention`
+
+How much of the journal is kept. A limit of zero is no limit, and with both at zero nothing is ever deleted.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    pub max_rows: u64,
+    pub max_age_days: u64,
+}
+```
+
 ### struct `Entry`
 
 One request's row, filled in as the exchange proceeds.
@@ -137,6 +151,18 @@ A handle onto the writing thread. Cloning it is how each connection gets one.
 #[derive(Debug, Clone)]
 pub struct Journal {
     tx: Sender<Message>,
+}
+```
+
+### struct `Writer`
+
+What the writing thread owns: the connection, and the limits it prunes the table to.
+
+```rust
+#[derive(Debug)]
+struct Writer {
+    conn: rusqlite::Connection,
+    retention: Retention,
 }
 ```
 

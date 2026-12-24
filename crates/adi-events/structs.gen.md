@@ -159,7 +159,7 @@ pub struct Query {
 
 ### struct `Window`
 
-One message's record of being stored and dropped, from the first occurrence it covers.
+One message's stored and dropped occurrences over a `REPEAT_WINDOW`.
 
 ```rust
 #[derive(Debug)]
@@ -172,7 +172,7 @@ struct Window {
 
 ### struct `RepeatLimiter`
 
-Decides which occurrences of a message are stored. Keyed by `repeat_key` rather than by the message, so a flood of long messages costs it eight bytes each.
+Decides which occurrences of a message are stored. Keyed by `repeat_key` rather than by the message, so a message of 16,000 characters costs it no more to remember than a short one.
 
 ```rust
 #[derive(Debug, Default)]

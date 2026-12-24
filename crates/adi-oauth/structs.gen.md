@@ -4,13 +4,13 @@
 
 > Generic node-side OAuth 2.0 client (ADI-MONO-248): a provider registry of public facts (authorize/token URL, default scopes, PKCE, token-endpoint auth), the authorization-code+PKCE flow run against the OAuth callback relay (adi-relay's callback module), and the orchestration that stores the result in adi-secrets and refreshes it on demand. Client id/secret stay local in adi-secrets; the code is never exchanged anywhere but this node.
 
-6 structs · 2 enums across 3 files.
+7 structs · 2 enums across 3 files.
 
 ## Index
 
 - [`src/flow.rs`](#srcflowrs) — `PendingAuth`, `TokenResponse`
 - [`src/provider.rs`](#srcproviderrs) — `TokenAuth`, `ProviderDef`
-- [`src/registry.rs`](#srcregistryrs) — `StartedFlow`, `FlowStatus`, `Flow`, `FlowRegistry`
+- [`src/registry.rs`](#srcregistryrs) — `StartedFlow`, `FlowStatus`, `Flow`, `FlowRegistry`, `PollerSlot`
 
 ---
 
@@ -138,5 +138,13 @@ pub struct FlowRegistry {
     flows: Mutex<HashMap<String, Flow>>,
     poller_started: AtomicBool,
 }
+```
+
+### struct `PollerSlot`
+
+The poller task's hold on `FlowRegistry::poller_started`, given back when the task's future is dropped. The loop never returns, so a drop means a panic unwound it or the runtime it was spawned on went away, and clearing the flag is what lets the next `FlowRegistry::start` spawn a replacement. A flag left set with no task behind it keeps every later flow `Pending`, with nothing pulling for it or sweeping its timeout.
+
+```rust
+struct PollerSlot(Arc<FlowRegistry>);
 ```
 

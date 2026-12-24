@@ -56,11 +56,22 @@ impl Ports {
         &self.config
     }
 
-    /// Reserve a **static** port for `(service, key)`, persisting it. Idempotent.
+    /// Reserve a **static** port for `(service, key)`, persisting it. Idempotent: an existing
+    /// lease is returned from a lock-free read of the registry, and the cross-process lock is
+    /// taken only when that read yields none.
     ///
     /// # Errors
     /// Fails if the lock times out, the range is exhausted, or the registry I/O fails.
     pub fn reserve(&self, service: &str, key: &str) -> Result<u16> {
+        // Hives re-request their services' leases on every config reload, so an answer already
+        // on disk must not need the lock: its file cannot be created on a full disk, and one
+        // stalled holder times out every waiter. Reading unlocked is sound because
+        // `Registry::save` replaces the file by rename. Only a hit is trusted: a miss may
+        // predate another process's allocation and a failed read says nothing, so both go on
+        // to the locked re-read below.
+        if let Ok(Some(port)) = self.get(service, key) {
+            return Ok(port);
+        }
         let _lock = FileLock::acquire(&self.lock_path())?;
         let mut registry = Registry::load(&self.config.registry_path)?;
         if let Some(port) = registry.get(service, key) {
@@ -159,7 +170,9 @@ impl Ports {
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::path::{Path, PathBuf};
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread;
 
     use super::*;
 
@@ -226,6 +239,70 @@ mod tests {
             ports.release("frontend", "http").expect("release again"),
             None
         );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn existing_lease_is_returned_while_the_lock_is_held() {
+        let (ports, path) = ports_with(8000..=9000);
+        let port = ports.reserve("svc", "http").expect("reserve");
+
+        let held = FileLock::acquire(&ports.lock_path()).expect("take the lock");
+        assert_eq!(
+            ports
+                .reserve("svc", "http")
+                .expect("an existing lease needs no lock"),
+            port
+        );
+        // The same held lock must still refuse an allocation, or the lookup above could have
+        // passed against a lock nobody was really holding.
+        let err = ports
+            .reserve("other", "http")
+            .expect_err("a first reservation needs the lock");
+        assert!(matches!(err, Error::LockTimeout { .. }));
+
+        drop(held);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn racing_first_reservations_of_one_pair_agree() {
+        const RACERS: usize = 8;
+        let (ports, path) = ports_with(8000..=9000);
+        let start = Barrier::new(RACERS);
+        let got: Vec<u16> = thread::scope(|scope| {
+            let racers: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        ports.reserve("svc", "http").expect("reserve")
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .map(|racer| racer.join().expect("racer panicked"))
+                .collect()
+        });
+        assert!(
+            got.iter().all(|&port| port == got[0]),
+            "racers disagree: {got:?}"
+        );
+        assert_eq!(ports.leases().expect("leases").len(), 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn reserve_reports_a_corrupt_registry_and_leaves_it_alone() {
+        let (ports, path) = ports_with(8000..=9000);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        std::fs::write(&path, b"{ not json").expect("write garbage");
+
+        let err = ports
+            .reserve("svc", "http")
+            .expect_err("corrupt must error");
+        assert!(matches!(err, Error::Corrupt { .. }));
+        assert_eq!(std::fs::read(&path).expect("read back"), b"{ not json");
         cleanup(&path);
     }
 
