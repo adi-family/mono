@@ -140,8 +140,23 @@ function nextFreeCell(occupied: Set<string>, columns: number, startRow = 0): Gri
 }
 
 /**
+ * The key of an item's cell in windows of just `columns` columns, which are too narrow for the
+ * cells under the item keys. Both kinds are in one list for the sake of older versions of Home:
+ * they look up item keys only, so they show the wide arrangement, and write the rest back as it was.
+ */
+const narrowKey = (key: string, columns: number) => `columns:${columns}:${key}`;
+const NARROW_KEY_PREFIX = /^columns:\d+:/;
+
+/**
+ * How many columns each result of `resolvePositions` is for. Home passes the result on to every
+ * action that places an item, but the number only to the one that moves it.
+ */
+const columnsOf = new WeakMap<FreeformPositions, number>();
+
+/**
  * Resolves a unique grid cell for every visible app key.
- * Saved positions are honored (clamped into available columns if the viewport narrowed);
+ * Positions saved for windows of just this width come first (see `placeItems`), then the shared
+ * ones are honored (clamped into available columns if the viewport narrowed);
  * newly discovered apps fill the first open slots from top-left.
  */
 export function resolvePositions(
@@ -153,9 +168,11 @@ export function resolvePositions(
   const resolved: FreeformPositions = {};
   const occupied = new Set<string>();
   const unplaced: string[] = [];
+  const own = keys.filter((key) => saved[narrowKey(key, cols)]);
+  const others = keys.filter((key) => !saved[narrowKey(key, cols)]);
 
-  for (const key of keys) {
-    const pos = saved[key];
+  for (const key of [...own, ...others]) {
+    const pos = saved[narrowKey(key, cols)] ?? saved[key];
     if (!pos) {
       unplaced.push(key);
       continue;
@@ -178,7 +195,53 @@ export function resolvePositions(
     occupied.add(cellKey(slot.col, slot.row));
   }
 
+  columnsOf.set(resolved, cols);
   return resolved;
+}
+
+/**
+ * Adds `cells`, set in the window that shows `resolved`, to the saved ones. Windows of all widths
+ * share these as long as they fit. A narrower window shows its icons squeezed together, and sharing
+ * those places would rearrange the wider ones. So with the first change there, windows of its width
+ * get an arrangement of their own. They keep it even when the shared one fits again, or hiding the
+ * only icon that did not fit would move all the others.
+ */
+export function placeItems(
+  resolved: FreeformPositions,
+  saved: FreeformPositions,
+  cells: FreeformPositions,
+  columns = columnsOf.get(resolved),
+): FreeformPositions {
+  const narrow =
+    columns !== undefined &&
+    Object.keys(resolved).some(
+      (key) => saved[narrowKey(key, columns)] || saved[key]?.col >= columns,
+    );
+  if (!narrow) return { ...saved, ...cells };
+  const next = { ...saved };
+  for (const [key, cell] of Object.entries(cells)) next[narrowKey(key, columns)] = cell;
+  return next;
+}
+
+/**
+ * Removes the cells of `key` for windows of every width. `successor` gets each of them, unless it
+ * has one for that width already.
+ */
+export function forgetItem(
+  saved: FreeformPositions,
+  key: string,
+  successor?: string,
+): FreeformPositions {
+  const savedKeys = Object.keys(saved).filter(
+    (savedKey) => savedKey.replace(NARROW_KEY_PREFIX, "") === key,
+  );
+  if (savedKeys.length === 0) return saved;
+  const next = { ...saved };
+  for (const savedKey of savedKeys) {
+    delete next[savedKey];
+    if (successor) next[savedKey.slice(0, -key.length) + successor] ??= saved[savedKey];
+  }
+  return next;
 }
 
 /**
@@ -258,7 +321,7 @@ export function moveAppToCell(
 ): FreeformPositions {
   const shifted = shiftItemsForTarget(resolved, draggedKey, targetCol, targetRow, columns);
   if (shifted === resolved) return saved;
-  return { ...saved, ...shifted };
+  return placeItems(resolved, saved, shifted, Math.max(2, columns));
 }
 
 export function gridOffsetX(canvasWidth: number, columns: number): number {

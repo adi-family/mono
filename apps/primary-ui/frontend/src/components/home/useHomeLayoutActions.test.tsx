@@ -13,6 +13,8 @@ import {
   readFreeformFolders,
   readFreeformPositions,
   readHiddenApps,
+  resolvePositions,
+  shortcutItemKey,
   writeBackgroundImage,
   writeCustomNames,
   writeCustomShortcuts,
@@ -175,6 +177,33 @@ test("a layout action keeps what another tab has changed since Home was opened",
     mail: { col: 1, row: 0 },
     [`shortcut:${shortcuts[1].id}`]: { col: 5, row: 0 },
   });
+});
+
+test("a custom icon added in a narrow window leaves the wide arrangement alone", async (context) => {
+  const cells = { mail: { col: 0, row: 0 }, notes: { col: 9, row: 0 } };
+  const home = await openHome(context, (storage) => writeFreeformPositions(cells, storage));
+  const shown = (columns: number) => {
+    const added = home.layout.customShortcuts.map((shortcut) => shortcutItemKey(shortcut.id));
+    return resolvePositions([...added, ...Object.keys(cells)], home.layout.savedPositions, columns);
+  };
+  await home.act((layout) => layout.handleMoveItemToCell("mail", 0, 5, shown(4), 4));
+  const narrow = shown(4);
+  const stored = readFreeformPositions(home.storage);
+
+  // Free here only: "mail" is still there in the wide window.
+  const at = { col: 0, row: 0 };
+  const wiki = { url: "https://wiki.example/", name: "Wiki", customIconUrl: null };
+  await home.act((layout) =>
+    layout.handleCreateShortcutAt(at, { ...wiki, iconMode: "auto" }, shown(4)),
+  );
+  const [{ id }] = home.layout.customShortcuts;
+  assert.deepEqual(shown(4), { ...narrow, [shortcutItemKey(id)]: at });
+  assert.deepEqual(shown(10), { ...cells, [shortcutItemKey(id)]: { col: 1, row: 0 } });
+
+  await home.act((layout) => layout.handleDeleteShortcut(id));
+  assert.deepEqual(readFreeformPositions(home.storage), stored);
+  await home.act((layout) => layout.resetLayout());
+  assert.deepEqual(readFreeformPositions(home.storage), {});
 });
 
 test("an open Home page shows the layout that another tab stores", async (context) => {

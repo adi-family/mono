@@ -7,6 +7,7 @@ import {
   deleteCustomShortcut,
   deleteFolder,
   folderItemKey,
+  forgetItem,
   hideAppKey,
   HOME_BG_IMAGE_KEY,
   HOME_CUSTOM_NAMES_KEY,
@@ -16,6 +17,7 @@ import {
   HOME_LAYOUT_KEY,
   HOME_ORDER_KEY,
   moveAppToCell,
+  placeItems,
   readBackgroundImage,
   readCustomNames,
   readCustomShortcuts,
@@ -140,7 +142,9 @@ export function useHomeLayoutActions() {
       const occupied = Object.values(resolvedPositions).some(
         (pos) => pos.col === cell.col && pos.row === cell.row,
       );
-      const updated = occupied ? { ...current } : { ...current, [key]: cell };
+      const updated = occupied
+        ? { ...current }
+        : placeItems(resolvedPositions, current, { [key]: cell });
       writeFreeformPositions(updated);
       return updated;
     });
@@ -164,7 +168,7 @@ export function useHomeLayoutActions() {
         (pos) => pos.col === cell.col && pos.row === cell.row,
       );
       if (occupied) return current;
-      const updated = { ...current, [key]: cell };
+      const updated = placeItems(resolvedPositions, current, { [key]: cell });
       writeFreeformPositions(updated);
       return updated;
     });
@@ -198,11 +202,9 @@ export function useHomeLayoutActions() {
       return cleaned;
     });
     setSavedPositions((current) => {
-      if (!Object.hasOwn(current, key)) return current;
-      const copy = { ...current };
-      delete copy[key];
-      writeFreeformPositions(copy);
-      return copy;
+      const next = forgetItem(current, key);
+      if (next !== current) writeFreeformPositions(next);
+      return next;
     });
     setSavedOrder((current) => {
       if (!current.includes(key)) return current;
@@ -240,11 +242,8 @@ export function useHomeLayoutActions() {
       return next;
     });
     setSavedPositions((current) => {
-      const key = folderItemKey(folderId);
-      if (!Object.hasOwn(current, key)) return current;
-      const next = { ...current };
-      delete next[key];
-      writeFreeformPositions(next);
+      const next = forgetItem(current, folderItemKey(folderId));
+      if (next !== current) writeFreeformPositions(next);
       return next;
     });
     if (openFolderId === folderId) setOpenFolderId(null);
@@ -279,10 +278,11 @@ export function useHomeLayoutActions() {
     setFolders(nextFolders);
     writeFreeformFolders(nextFolders);
     setSavedPositions((current) => {
-      const next = { ...current, ...resolvedPositions };
-      delete next[targetAppKey];
-      delete next[draggedAppKey];
-      next[folderItemKey(folder.id)] = cell;
+      const key = folderItemKey(folder.id);
+      const shown = { ...resolvedPositions, [key]: cell };
+      const placed = placeItems(resolvedPositions, current, shown);
+      // In windows of other widths the folder takes the place of the app that was dropped on.
+      const next = forgetItem(forgetItem(placed, draggedAppKey), targetAppKey, key);
       writeFreeformPositions(next);
       return next;
     });

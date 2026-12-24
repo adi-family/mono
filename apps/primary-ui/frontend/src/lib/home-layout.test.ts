@@ -63,6 +63,7 @@ import {
   writeFreeformPositions,
   writeHiddenApps,
   writeHomeMode,
+  type FreeformPositions,
 } from "./home-layout";
 
 function memoryStorage(): Storage {
@@ -157,6 +158,85 @@ test("moves an app to an empty cell or swaps with an occupied cell", () => {
     a: { col: 1, row: 0 },
     b: { col: 2, row: 0 },
   });
+});
+
+/** Icons that somebody spread over a window of ten columns, the most that Home has room for. */
+const spread: FreeformPositions = Object.fromEntries(
+  Array.from({ length: 18 }, (_, index) => [
+    `app${index}`,
+    { col: (index * 3) % 10, row: Math.floor((index * 3) / 10) },
+  ]),
+);
+const icons = Object.keys(spread);
+
+test("moving icons in a narrow window moves nothing in a wide one", () => {
+  for (let columns = 2; columns < 10; columns += 1) {
+    let saved = spread;
+    for (const [icon, col, row] of [
+      ["app7", 1, 0],
+      ["app2", 0, 4],
+    ] as const) {
+      const shown = resolvePositions(icons, saved, columns);
+      const dropped = shiftItemsForTarget(shown, icon, col, row, columns);
+      assert.notDeepEqual(dropped, shown);
+      saved = moveAppToCell(shown, saved, icon, col, row, columns);
+      assert.deepEqual(resolvePositions(icons, saved, columns), dropped);
+      assert.deepEqual(resolvePositions(icons, saved, 10), spread);
+    }
+  }
+});
+
+test("a narrow window starts from the wide arrangement and then keeps its own", () => {
+  const narrow = moveAppToCell(resolvePositions(icons, spread, 4), spread, "app0", 3, 9, 4);
+  assert.deepEqual(resolvePositions(icons, narrow, 5), resolvePositions(icons, spread, 5));
+
+  const both = moveAppToCell(resolvePositions(icons, narrow, 10), narrow, "app1", 4, 5, 10);
+  assert.deepEqual(resolvePositions(icons, both, 10), { ...spread, app1: { col: 4, row: 5 } });
+  assert.deepEqual(resolvePositions(icons, both, 4), resolvePositions(icons, narrow, 4));
+
+  // It stays apart while none of the icons that did not fit is on the desktop.
+  const near = icons.filter((icon) => spread[icon].col < 4);
+  const { app0, ...rest } = resolvePositions(near, narrow, 4);
+  assert.deepEqual(app0, { col: 3, row: 9 });
+  const moved = moveAppToCell({ app0, ...rest }, narrow, "app0", 0, 8, 4);
+  assert.deepEqual(resolvePositions(near, moved, 4), { app0: { col: 0, row: 8 }, ...rest });
+  assert.deepEqual(resolvePositions(icons, moved, 10), spread);
+});
+
+test("windows with room for every icon share one arrangement", () => {
+  const saved = { a: { col: 0, row: 0 }, b: { col: 3, row: 1 } };
+  const moved = moveAppToCell(resolvePositions(["a", "b"], saved, 5), saved, "a", 4, 2, 5);
+  assert.deepEqual(moved, { a: { col: 4, row: 2 }, b: { col: 3, row: 1 } });
+});
+
+test("an icon that is new to a window gets a free place there and moves no other", () => {
+  const withNew = [...icons, "new"];
+  const saved = moveAppToCell(resolvePositions(withNew, spread, 4), spread, "new", 1, 0, 4);
+  const narrow = resolvePositions(withNew, saved, 4);
+  assert.deepEqual(narrow.new, { col: 1, row: 0 });
+  assert.deepEqual(resolvePositions(withNew, saved, 10), { ...spread, new: { col: 1, row: 0 } });
+
+  // Placed in the wide window, where the narrow one has another icon.
+  const { web, ...others } = resolvePositions(
+    ["web", ...withNew],
+    { ...saved, web: { col: 1, row: 0 } },
+    4,
+  );
+  assert.deepEqual(others, narrow);
+  assert.ok(Object.values(narrow).every((cell) => cell.col !== web.col || cell.row !== web.row));
+});
+
+test("older versions still find the wide arrangement under the keys of the icons", () => {
+  const storage = memoryStorage();
+  storage.setItem(HOME_LAYOUT_KEY, JSON.stringify(spread));
+  const old = readFreeformPositions(storage);
+  assert.deepEqual(resolvePositions(icons, old, 10), spread);
+
+  const saved = moveAppToCell(resolvePositions(icons, old, 4), old, "app7", 1, 0, 4);
+  writeFreeformPositions(saved, storage);
+  assert.deepEqual(readFreeformPositions(storage), saved);
+  const stored = JSON.parse(storage.getItem(HOME_LAYOUT_KEY) ?? "{}");
+  assert.deepEqual(Object.fromEntries(icons.map((icon) => [icon, stored[icon]])), spread);
 });
 
 test("round-trips pixel and cell coordinates with horizontal centering", () => {
