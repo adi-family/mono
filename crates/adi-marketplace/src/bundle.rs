@@ -351,7 +351,8 @@ enum Relanded {
 
 /// Install `<marketplace>/<slug>` (the whole bundle) or `<marketplace>/<slug>/<kind>/<name>` (one
 /// element of it): read the pinned tree, land every element the selection names into its real
-/// store location, and record what happened.
+/// store location, and record each one as it lands — an install that is cut short is finished by
+/// the next call, which leaves what is on record as it stands.
 ///
 /// `name` is the legacy single-dashboard bundle's own knob — what to call the copy — passed
 /// straight through to [`crate::install::install`] when the tree turns out to be that shape, and
@@ -366,8 +367,9 @@ enum Relanded {
 /// [`Error::NotSynced`] / [`Error::UnknownApp`] for a bundle that is not cached, whatever
 /// [`BundleEntry::validate`] refuses, [`Error::Git`] for a clone failure, [`Error::CarriesRust`]
 /// for a repository that ships Rust under a kind directory, [`Error::UnknownElement`] when a
-/// single-element address names nothing the tree carries, and [`Error::EmptyBundle`] when the tree
-/// carries nothing installable at all. Every other way *one element* can fail is not one of these
+/// single-element address names nothing the tree carries, [`Error::EmptyBundle`] when the tree
+/// carries nothing installable at all, and [`Error::Config`] when an element that landed cannot be
+/// recorded, which ends the call there. Every other way *one element* can fail is not one of these
 /// — it is reported in that element's own [`ElementOutcome::note`], and the rest of the selection
 /// still lands.
 pub fn install(
@@ -568,11 +570,18 @@ pub fn install(
         if let Some(ledgered) = ledgered {
             renames.remember(el.kind, &name, &ledgered.id);
             ledger.elements.push(ledgered);
+            // Not once at the end: an element that landed before the process died, or the disk
+            // filled up, belongs to nobody unless it is on record, and the next install collides
+            // with it. One that cannot be recorded ends the call before there are more of them.
+            write_ledger(market, &addr.marketplace, &addr.slug, scope, &ledger)?;
         }
         outcomes.push(outcome);
     }
 
-    write_ledger(market, &addr.marketplace, &addr.slug, scope, &ledger)?;
+    if ledger.elements.is_empty() {
+        // An install that had every element refused is listed all the same, as one holding none.
+        write_ledger(market, &addr.marketplace, &addr.slug, scope, &ledger)?;
+    }
 
     // Starting on install. A hive service arrives parked; when the caller asked to start it — the
     // panel's default, and the CLI without `--no-start` — copy each landed service's block into
@@ -747,9 +756,10 @@ impl Renames {
 ///
 /// # Errors
 /// [`Error::BundleNotInstalled`] when nothing is installed from this address yet, whatever
-/// [`entry_of`] and [`BundleEntry::validate`] refuse, and [`Error::Git`] when the internal clone
-/// cannot be moved onto the pin. Anything one element's own relanding can fail on is reported in
-/// that element's own [`ElementUpdateOutcome::note`] instead — the rest of the ledger still updates.
+/// [`entry_of`] and [`BundleEntry::validate`] refuse, [`Error::Git`] when the internal clone cannot
+/// be moved onto the pin, and [`Error::Config`] when an element that landed cannot be recorded,
+/// which ends the call there. Anything one element's own relanding can fail on is reported in that
+/// element's own [`ElementUpdateOutcome::note`] instead — the rest of the ledger still updates.
 pub fn update(
     market: &Marketplace,
     marketplace: &str,
@@ -859,7 +869,13 @@ pub fn update(
             ),
         };
         let (outcome, row) = fold_update(el, relanded, &pin.commit);
-        ledger.elements[i] = row;
+        if row != ledger.elements[i] {
+            ledger.elements[i] = row;
+            // As [`install`] does: an element relanded with no record of it reads as edited by
+            // hand from then on. The ledger's own commit only moves once every element has had its
+            // turn, so an update that is cut short still reads as one to make.
+            write_ledger(market, marketplace, slug, scope, &ledger)?;
+        }
         outcomes.push(outcome);
     }
 
@@ -3620,6 +3636,51 @@ mod tests {
         .expect("binary");
     }
 
+    /// Runs `call`, then puts the store back to what a process killed in the middle of it leaves
+    /// behind: as it was while `call` was downloading the binary at `artifact`, which holds `bytes`
+    /// from then on.
+    ///
+    /// The moment is held by a named pipe in the artifact's place: neither end of one opens until
+    /// the other does. The store goes back to the path it was at, because the fingerprint of a tool
+    /// or a binary takes its path in.
+    #[cfg(unix)]
+    fn kill_while_downloading(
+        market: &Marketplace,
+        artifact: &Path,
+        bytes: &'static [u8],
+        call: impl FnOnce(),
+    ) {
+        use std::io::Write as _;
+
+        let made = std::process::Command::new("mkfifo").arg(artifact).status();
+        assert!(made.expect("run mkfifo").success());
+        let root = market.config().root().to_path_buf();
+        let left = root.with_extension("killed");
+        let (copied, was_copied) = std::sync::mpsc::channel();
+        let (from, to, pipe) = (root.clone(), left.clone(), artifact.to_path_buf());
+        std::thread::spawn(move || {
+            let mut held = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&pipe)
+                .expect("open the pipe");
+            std::fs::remove_file(&pipe).expect("unlink the pipe");
+            std::fs::write(&pipe, bytes).expect("artifact");
+            let cp = std::process::Command::new("cp")
+                .arg("-R")
+                .args([&from, &to])
+                .status();
+            assert!(cp.expect("run cp").success());
+            copied.send(()).expect("the call is still downloading");
+            held.write_all(bytes).expect("let the call go on");
+        });
+        call();
+        was_copied
+            .try_recv()
+            .expect("nothing was downloaded, so the call was never stopped");
+        std::fs::remove_dir_all(&root).expect("drop what the call went on to do");
+        std::fs::rename(&left, &root).expect("put back what it had done by then");
+    }
+
     // MARK: the tests
 
     #[test]
@@ -4710,6 +4771,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 
+    /// Without a record of the tool the first call landed, the second would refuse it as somebody
+    /// else's.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_killed_halfway_carries_on_from_what_had_landed() {
+        let cli = b"#!/bin/sh\necho cli\n";
+        let (market, ..) = fixture("kill-install", "kill-install", |root| {
+            write_tool(root, "csv-import");
+            write_binary(root, "cli", &root.with_file_name("cli"), cli);
+            write_template(root, "report");
+        });
+        let artifact = upstream_dir(&market).with_file_name("cli");
+        kill_while_downloading(&market, &artifact, cli, || {
+            install(&market, "adi/kill-install", "", false, &Scope::Global).expect("install");
+        });
+
+        let ledger = read_ledger(&market, "adi", "kill-install", &Scope::Global)
+            .expect("the tool had landed by then");
+        let recorded: Vec<(Kind, &str)> = ledger
+            .elements
+            .iter()
+            .map(|el| (el.kind, el.name.as_str()))
+            .collect();
+        assert_eq!(recorded, [(Kind::Tool, "csv-import")]);
+
+        let again = unwrap_bundle(
+            install(&market, "adi/kill-install", "", false, &Scope::Global).expect("again"),
+        );
+        assert_eq!(again.elements.len(), 3, "{again:?}");
+        for element in &again.elements {
+            assert_eq!(
+                element.id.as_ref(),
+                Some(&element.name),
+                "{:?}",
+                again.elements
+            );
+        }
+        let ledger = read_ledger(&market, "adi", "kill-install", &Scope::Global).expect("ledger");
+        assert_eq!(ledger.elements.len(), 3, "{ledger:?}");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Behind a link to nowhere there is no ledger to read, and no place to write one either.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_that_cannot_record_an_element_lands_no_more_of_them() {
+        let (market, ..) = fixture("unrecorded", "unrecorded", |root| {
+            write_agent(root, "a-bot", "");
+            write_agent(root, "b-bot", "");
+        });
+        let installs = market
+            .config()
+            .module(crate::MODULE)
+            .raw_path(&format!("{INSTALLS_DIR}/adi"));
+        std::fs::create_dir_all(&installs).expect("dir");
+        std::os::unix::fs::symlink("nowhere", installs.join("unrecorded")).expect("link");
+
+        let err = install(&market, "adi/unrecorded", "", false, &Scope::Global)
+            .expect_err("nothing that landed can be recorded");
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        let agents = adi_agents::Agents::with_config(market.config().clone());
+        assert!(agents.get("a-bot").expect("get").is_some());
+        assert!(
+            agents.get("b-bot").expect("get").is_none(),
+            "one element nobody has a record of is enough"
+        );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
     // MARK: update
 
     #[test]
@@ -5318,6 +5448,47 @@ mod tests {
         update(&market, "adi", "upd-late-only", &Scope::Global, &[]).expect("update");
         assert!(!outdated(&market, "upd-late-only"));
         assert_eq!(agent_tags(&market, "late-bot"), ["second"]);
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Without a record of the tool the first call relanded, the second would take the new release
+    /// for an edit of the old one and leave the tool alone from then on.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_killed_halfway_carries_on_from_what_had_landed() {
+        let v1 = b"#!/bin/sh\necho v1\n";
+        let v2 = b"#!/bin/sh\necho v2\n";
+        let (market, repo, _first) = fixture("kill-update", "kill-update", |root| {
+            let artifact = root.with_file_name("cli-v1");
+            std::fs::write(&artifact, v1).expect("artifact v1");
+            write_tool(root, "csv-import");
+            write_binary(root, "cli", &artifact, v1);
+            write_template(root, "report");
+        });
+        unwrap_bundle(
+            install(&market, "adi/kill-update", "", false, &Scope::Global).expect("install"),
+        );
+        let artifact = upstream_dir(&market).with_file_name("cli-v2");
+        advance(&market, "kill-update", &repo, |root| {
+            std::fs::write(root.join("tools").join("csv-import.sh"), v2).expect("tool v2");
+            write_binary(root, "cli", &artifact, v2);
+            let files = root.join("templates").join("report").join("files");
+            std::fs::write(files.join("README.md"), "goodbye\n").expect("template v2");
+        });
+        kill_while_downloading(&market, &artifact, v2, || {
+            update(&market, "adi", "kill-update", &Scope::Global, &[]).expect("update");
+        });
+        assert!(outdated(&market, "kill-update"), "two are still to come");
+
+        let done = update(&market, "adi", "kill-update", &Scope::Global, &[]).expect("again");
+        let tool = update_of(&done, Kind::Tool, "csv-import");
+        assert!(tool.note.is_none(), "nobody edited it: {tool:?}");
+        assert!(update_of(&done, Kind::Binary, "cli").changed, "{done:?}");
+        assert!(
+            update_of(&done, Kind::Template, "report").changed,
+            "{done:?}"
+        );
+        assert!(!outdated(&market, "kill-update"));
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 
