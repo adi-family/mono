@@ -4,7 +4,7 @@
 
 > The code indexer: tree-sitter parsing into a per-project SQLite index of files, symbols, and the call graph, searchable by name (FTS5), by path, or by meaning (jina code embeddings over a usearch vector index). Pure library — `adi-mono indexer` is its CLI.
 
-80 structs · 11 enums · 3 type aliases across 42 files.
+81 structs · 11 enums · 3 type aliases across 42 files.
 
 ## Index
 
@@ -38,7 +38,7 @@
 - [`src/lang/typescript.rs`](#srclangtypescriptrs) — `TypeScriptAnalyzer`
 - [`src/lib.rs`](#srclibrs) — `Indexer`
 - [`src/migrations/runner.rs`](#srcmigrationsrunnerrs) — `SqlMigration`
-- [`src/open_tests.rs`](#srcopen_testsrs) — `SmallEmbedder`
+- [`src/open_tests.rs`](#srcopen_testsrs) — `SmallEmbedder`, `Model`
 - [`src/parser/treesitter/analyzers/base.rs`](#srcparsertreesitteranalyzersbasers) — `AnalyzerBase`
 - [`src/parser/treesitter/analyzers/generic.rs`](#srcparsertreesitteranalyzersgenericrs) — `GenericAnalyzer`
 - [`src/parser/treesitter/mod.rs`](#srcparsertreesittermodrs) — `TreeSitterParser`
@@ -832,6 +832,15 @@ pub struct SqlMigration {
 ```rust
 #[derive(Debug)]
 struct SmallEmbedder;
+```
+
+### struct `Model`
+
+An embedder of any model and width, for the tests where the one an index is reopened with is not the one that built it.
+
+```rust
+#[derive(Debug)]
+struct Model(&'static str, u32);
 ```
 
 ---

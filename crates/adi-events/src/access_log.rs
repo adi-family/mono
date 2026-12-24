@@ -32,12 +32,27 @@
 //! re-point in between. Binding the two lookups takes `openat`, which std does not expose, so the
 //! rule keeps a planted link from costing anybody else a file; it is not a defence against the
 //! store's owner.
+//!
+//! # Retention
+//!
+//! A day's file is removed once `KEEP_DAYS` full days have passed since. Any of the writers may be
+//! the only one running, so each process does it, ahead of its first append of a UTC day, and a
+//! failure is as silent as one of [`record`]'s.
+//!
+//! The name alone decides, and only a name this module gives counts. Its date is when the lines
+//! were written, which the mtime of a copied or restored file is not; and a day somebody set aside
+//! under another name is theirs to keep.
+//!
+//! Root prunes too, in a directory that is the user's. Removing a name never reaches what a link
+//! there leads to, so the most a re-pointed directory can cost anybody is another old file named
+//! the same way.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adi_config::Config;
 use serde::{Deserialize, Serialize};
@@ -48,6 +63,11 @@ pub const MODULE: &str = "access-log";
 
 /// Environment variable to opt out of access logging (`0`, `false`, or `off`).
 pub const ENV_ENABLED: &str = "ADI_ACCESS_LOG";
+
+/// How many days of files are kept behind today's: as long as the `VictoriaLogs` they are shipped
+/// to keeps the lines (`-retentionPeriod=30d` in `observability/hive.yaml`). It refuses lines older
+/// than that as well, so a file removed here holds nothing the shipper could still deliver.
+const KEEP_DAYS: u64 = 30;
 
 /// One structured access-log record, formatted for direct ingestion by `VictoriaLogs`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -207,14 +227,59 @@ impl AccessLog {
 
     /// Append one entry to today's daily JSONL file.
     ///
+    /// The first append a process makes on a UTC day also removes the files past the retention:
+    /// see this module's header.
+    ///
     /// # Errors
     /// Returns an I/O or serialization error if the directory cannot be created or the line cannot
-    /// be appended.
+    /// be appended. A file that could not be removed is not an error.
     pub fn write(&self, entry: &AccessEntry) -> std::io::Result<()> {
+        // Not kept per directory: a process records into one store.
+        static PRUNED_ON: AtomicU64 = AtomicU64::new(0);
+        self.write_at(entry, SystemTime::now(), &PRUNED_ON)
+    }
+
+    /// [`Self::write`] at `now`, in a process that last pruned on the UTC day `pruned_on` (days
+    /// since the epoch).
+    fn write_at(
+        &self,
+        entry: &AccessEntry,
+        now: SystemTime,
+        pruned_on: &AtomicU64,
+    ) -> io::Result<()> {
         let mut line = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
         line.push(b'\n');
-        let mut file = open_day_file(&self.dir, &daily_filename(SystemTime::now()))?;
+        let today = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
+        // Ahead of the append, which fails on a full volume: that is when the space is needed.
+        if pruned_on.swap(today, Ordering::Relaxed) != today {
+            self.prune(now);
+        }
+        let mut file = open_day_file(&self.dir, &daily_filename(now))?;
         file.write_all(&line)
+    }
+
+    /// Remove the day files that are more than [`KEEP_DAYS`] days behind `now`.
+    ///
+    /// Every error is ignored: `NotFound` is another writer pruning at the same moment, and a file
+    /// that cannot be removed today is still past its day tomorrow.
+    fn prune(&self, now: SystemTime) {
+        let Some(horizon) = now.checked_sub(Duration::from_secs(KEEP_DAYS * 86_400)) else {
+            return;
+        };
+        let oldest_kept = daily_filename(horizon);
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            // The date is fixed-width, so the names sort in the order of their days.
+            if name
+                .to_str()
+                .is_some_and(|name| is_day_file(name) && name < oldest_kept.as_str())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Best-effort append: silently ignores errors so access logging can never break a request.
@@ -493,6 +558,19 @@ fn daily_filename(now: SystemTime) -> String {
     format!("access-{year:04}-{month:02}-{day:02}.jsonl")
 }
 
+/// Whether `name` is one [`daily_filename`] gives.
+fn is_day_file(name: &str) -> bool {
+    name.strip_prefix("access-")
+        .and_then(|rest| rest.strip_suffix(".jsonl"))
+        .is_some_and(|date| {
+            date.len() == 10
+                && date.bytes().enumerate().all(|(at, byte)| match at {
+                    4 | 7 => byte == b'-',
+                    _ => byte.is_ascii_digit(),
+                })
+        })
+}
+
 fn format_rfc3339_millis(now: SystemTime) -> String {
     let (year, month, day, hour, min, sec, millis) = utc_components(now);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
@@ -532,7 +610,6 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn utc_components_handles_epoch_and_leap_day() {
@@ -626,6 +703,11 @@ mod tests {
     /// A day pinned in the past, so a test that plants a file by name cannot miss the name the
     /// code under test opens when the run straddles UTC midnight.
     const DAY_FILE: &str = "access-2024-02-29.jsonl";
+
+    /// 2024-02-29T12:34:56Z, a moment of [`DAY_FILE`]'s day.
+    fn on_day_file() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_709_210_096)
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let dir =
@@ -816,6 +898,113 @@ mod tests {
             fs::read_to_string(&elsewhere).expect("read"),
             "theirs\nours\n"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pruning_removes_the_day_files_past_the_retention_and_nothing_else() {
+        let tmp = scratch("prune");
+        let expired = [
+            "access-2023-12-31.jsonl",
+            "access-2024-01-20.jsonl",
+            "access-2024-01-29.jsonl",
+        ];
+        // Sorted. The first five would sort before the cutoff, but this module named none of them.
+        let kept = [
+            "access-2023-12-31.incident.jsonl",
+            "access-2023-12-31.jsonl.gz",
+            "access-2023-12.jsonl",
+            "access-2023-eu-01.jsonl",
+            "access-2023_12_31.jsonl",
+            "access-2024-01-30.jsonl",
+            "access-2024-01-31.jsonl",
+            DAY_FILE,
+            "notes.txt",
+        ];
+        // A day file by name that cannot be removed, which must not stop the rest from going.
+        let stuck = "access-2000-01-01.jsonl";
+        fs::create_dir_all(tmp.join(stuck)).expect("mkdir");
+        for name in expired.iter().chain(&kept) {
+            fs::write(tmp.join(name), b"{}\n").expect("plant");
+        }
+
+        AccessLog::with_dir(&tmp).prune(on_day_file());
+
+        let mut left: Vec<String> = fs::read_dir(&tmp)
+            .expect("read dir")
+            .map(|e| {
+                e.expect("dir entry")
+                    .file_name()
+                    .into_string()
+                    .expect("utf-8")
+            })
+            .collect();
+        left.sort();
+        assert_eq!(left[0], stuck);
+        assert_eq!(left[1..], kept);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_process_prunes_on_its_first_write_of_a_utc_day_and_not_again_that_day() {
+        const HOUR: Duration = Duration::from_secs(3_600);
+        let tmp = scratch("prune-daily");
+        let log = AccessLog::with_dir(&tmp);
+        let expired = tmp.join("access-2000-01-01.jsonl");
+        let plant = || fs::write(&expired, b"{}\n").expect("plant");
+        let write = |now, pruned_on: &AtomicU64| {
+            log.write_at(&entry("any"), now, pruned_on).expect("write");
+        };
+        let pruned_on = AtomicU64::new(0);
+
+        // On a fresh store, where there is no directory to read yet.
+        write(on_day_file(), &pruned_on);
+        plant();
+        write(on_day_file() + HOUR, &pruned_on);
+        assert!(expired.exists(), "read the directory twice in one day");
+        write(on_day_file() + 24 * HOUR, &pruned_on);
+        assert!(!expired.exists(), "the next day began without a prune");
+
+        plant();
+        write(on_day_file() + 24 * HOUR, &AtomicU64::new(0));
+        assert!(!expired.exists(), "a new process wrote without a prune");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A full volume fails every append, so a prune that waited for one to succeed would never
+    /// come. A directory in the day file's place fails it here.
+    #[test]
+    fn a_write_that_fails_has_pruned_all_the_same() {
+        let tmp = scratch("prune-then-fail");
+        fs::create_dir_all(tmp.join(DAY_FILE)).expect("mkdir");
+        let expired = tmp.join("access-2000-01-01.jsonl");
+        fs::write(&expired, b"{}\n").expect("plant");
+
+        let written =
+            AccessLog::with_dir(&tmp).write_at(&entry("lost"), on_day_file(), &AtomicU64::new(0));
+
+        assert!(written.is_err(), "appended to a directory");
+        assert!(!expired.exists(), "the failed append came before the prune");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The front door prunes as root, in a directory where the user can plant a link to a file
+    /// that is not theirs.
+    #[cfg(unix)]
+    #[test]
+    fn pruning_a_link_leaves_the_file_it_leads_to() {
+        let tmp = scratch("prune-link");
+        let dir = tmp.join("access-log");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let elsewhere = tmp.join("somebody-elses-file");
+        fs::write(&elsewhere, b"theirs\n").expect("write");
+        let link = dir.join("access-2000-01-01.jsonl");
+        std::os::unix::fs::symlink(&elsewhere, &link).expect("symlink");
+
+        AccessLog::with_dir(&dir).prune(on_day_file());
+
+        assert!(fs::symlink_metadata(&link).is_err(), "the link is left");
+        assert_eq!(fs::read_to_string(&elsewhere).expect("read"), "theirs\n");
         let _ = fs::remove_dir_all(&tmp);
     }
 
