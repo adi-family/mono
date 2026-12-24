@@ -531,7 +531,13 @@ fn json_objects(raw: &str) -> Vec<Value> {
                 depth += 1;
             }
             b'}' => {
-                depth -= 1;
+                // A closer with nothing open (a doubled `}`) is skipped rather than counted: an
+                // underflowed depth makes every later `{` read as nested, and nothing after it is
+                // salvaged.
+                let Some(shallower) = depth.checked_sub(1) else {
+                    continue;
+                };
+                depth = shallower;
                 if depth == 0 {
                     // Byte indices of ASCII braces are always char boundaries.
                     if let Ok(value) = serde_json::from_str::<Value>(&raw[object_at..=i]) {
@@ -599,6 +605,21 @@ mod tests {
         assert_eq!(salvaged.len(), 2);
         assert!(salvaged[0]["why"].as_str().unwrap().contains("tricky"));
         assert_eq!(salvaged[1]["verdict"], "independent");
+    }
+
+    /// A `}` with nothing open must not be counted. One step below zero panics a debug build and
+    /// wraps a release one, where every later `{` then reads as nested and none of the verdicts
+    /// after it is salvaged.
+    #[test]
+    fn a_closing_brace_with_no_opener_costs_none_of_the_verdicts_after_it() {
+        let doubled = r#"[{"i":0,"verdict":"independent"}}, {"i":1,"verdict":"controversy"},
+          {"i":2,"verdict":"narrows"}] ok"#;
+        let salvaged = json_objects(doubled);
+        let indices: Vec<_> = salvaged.iter().map(|entry| entry["i"].as_u64()).collect();
+        assert_eq!(indices, [Some(0), Some(1), Some(2)]);
+        assert_eq!(salvaged[1]["verdict"], "controversy");
+
+        assert!(json_objects("[}").is_empty());
     }
 
     #[test]
