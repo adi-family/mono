@@ -1,6 +1,6 @@
 import { applyD1Migrations, env } from "cloudflare:test";
-import { beforeAll, describe, expect, it } from "vitest";
-import { sha256Base64url } from "../src/crypto";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { sha256Base64url, signJwt } from "../src/crypto";
 import { handleRequest } from "../src/router";
 import type { Env } from "../src/types";
 
@@ -78,6 +78,27 @@ function refresh(refreshToken: string, now: number): Promise<Response> {
     new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }),
     now,
   );
+}
+
+/** Pair a node the router has not seen before. Returns the token it is to connect with. */
+async function pairNode(nodeId: string, now: number): Promise<string> {
+  const paired = await post("/node/pair", { node_id: nodeId }, now);
+  expect(paired.status).toBe(200);
+  return ((await paired.json()) as { node_token: string }).node_token;
+}
+
+/** Connect as a node does and hang up. Returns the status the router answered with. */
+async function dial(token: string, now: number, bindings: Env = testEnv): Promise<number> {
+  const answer = await handleRequest(
+    new Request("https://mcp.withadi.dev/node/connect", {
+      headers: { Upgrade: "websocket", Authorization: `Bearer ${token}` },
+    }),
+    bindings,
+    now,
+  );
+  answer.webSocket?.accept();
+  answer.webSocket?.close(1000, "test done");
+  return answer.status;
 }
 
 describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
@@ -1402,5 +1423,62 @@ describe("refresh token rotation", () => {
     }
     // An hour is more than a used token has left, so only an unused one gets through.
     expect((await refresh(token, now + 3600)).status).toBe(200);
+  });
+});
+
+describe("node token lifetime", () => {
+  const DAY = 24 * 60 * 60;
+  /** The router answers a connect first and does its D1 write after that. */
+  const eventually = (check: () => unknown) => vi.waitFor(check, { timeout: 4000 });
+
+  it("lasts for as long as the node goes on connecting, and a year after that", async () => {
+    const now = 1_800_020_000;
+    const token = await pairNode("node-in-use", now);
+    expect(await dial(token, now + 340 * DAY)).toBe(101);
+
+    await eventually(async () => expect(await dial(token, now + 370 * DAY)).toBe(101));
+    const pairing = { node_id: "node-in-use" };
+    expect((await post("/node/pair", pairing, now + 370 * DAY, token)).status).toBe(200);
+
+    expect(await dial(token, now + (370 + 365) * DAY)).toBe(401);
+  });
+
+  it("ends after a year for a node that has not connected since", async () => {
+    const now = 1_800_021_000;
+    const token = await pairNode("node-away", now);
+    expect(await dial(token, now + 366 * DAY)).toBe(401);
+    const pairing = { node_id: "node-away" };
+    expect((await post("/node/pair", pairing, now + 366 * DAY, token)).status).toBe(401);
+    // Being turned away does not count as a connect.
+    expect(await dial(token, now + 367 * DAY)).toBe(401);
+  });
+
+  it("does not cover a token the router has not signed, however busy the node", async () => {
+    const now = 1_800_022_000;
+    await pairNode("node-forged", now);
+    for (const exp of [now - DAY, now + DAY]) {
+      const claims = { typ: "node", node_id: "node-forged", iat: now - 2 * DAY, exp };
+      expect(await dial(await signJwt(claims, testEnv.ROUTER_SECRET), now)).toBe(101);
+      expect(await dial(await signJwt(claims, "some other secret"), now)).toBe(401);
+    }
+  });
+
+  it("lets a node connect without waiting for D1, or failing with it", async () => {
+    const now = 1_800_023_000;
+    const token = await pairNode("node-d1-down", now);
+    let failD1!: (reason: Error) => void;
+    const answer = new Promise<never>((_, reject) => {
+      failD1 = reject;
+    });
+    const statement = { bind: () => statement, run: () => answer };
+    const silent = { prepare: () => statement } as unknown as D1Database;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await dial(token, now + DAY, { ...testEnv, MCP_STATE: silent })).toBe(101);
+      failD1(new Error("D1 is down"));
+      await eventually(() => expect(logged).toHaveBeenCalledOnce());
+    } finally {
+      logged.mockRestore();
+    }
   });
 });

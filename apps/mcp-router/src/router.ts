@@ -3,6 +3,7 @@
  * RFC 7591 DCR + PKCE S256 + RFC 8707 resource indicators + RFC 9207 issuer identification) and
  * Streamable HTTP `/mcp` gateway forwarding RPC frames to sharded hibernatable Durable Objects.
  */
+import { waitUntil } from "cloudflare:workers";
 import {
   randomPairingCode,
   randomToken,
@@ -32,6 +33,11 @@ const REFRESH_TOKEN_TTL_SECS = 60 * 24 * 60 * 60;
  */
 const REFRESH_GRACE_SECS = 60;
 const NODE_TOKEN_TTL_SECS = 365 * 24 * 60 * 60;
+/**
+ * How old `nodes.updated_at` has to be before a connect renews it. Nodes reconnect often, and hardly
+ * any of those connects should cost a D1 write.
+ */
+const NODE_SEEN_RENEW_SECS = 30 * 24 * 60 * 60;
 
 const READ_ONLY_CAP_SCOPES = [
   "status:read",
@@ -1260,11 +1266,37 @@ async function authenticateNode(
     !claims ||
     claims.typ !== "node" ||
     !claims.node_id ||
-    (typeof claims.exp === "number" && claims.exp <= now)
+    (typeof claims.exp === "number" &&
+      claims.exp <= now &&
+      !(await isNodeInUse(env, claims.node_id, now)))
   ) {
     return { ok: false, resp: Response.json({ error: "invalid node token" }, { status: 401 }) };
   }
   return { ok: true, nodeId: claims.node_id };
+}
+
+/**
+ * Whether a node has paired or connected within the life of a token. Only pairing again gets a node
+ * a new token, so the one it holds outlives its `exp` for as long as the node is in use.
+ */
+async function isNodeInUse(env: Env, nodeId: string, now: number): Promise<boolean> {
+  const node = await env.MCP_STATE.prepare("SELECT updated_at FROM nodes WHERE node_id = ?")
+    .bind(nodeId)
+    .first<{ updated_at: number }>();
+  return node !== null && now - node.updated_at < NODE_TOKEN_TTL_SECS;
+}
+
+/** Note the time of a connect for `isNodeInUse`. */
+async function recordConnect(env: Env, nodeId: string, now: number): Promise<void> {
+  try {
+    await env.MCP_STATE.prepare(
+      "UPDATE nodes SET updated_at = ? WHERE node_id = ? AND updated_at < ?",
+    )
+      .bind(now, nodeId, now - NODE_SEEN_RENEW_SECS)
+      .run();
+  } catch (error) {
+    console.error("cannot record that a node connected:", error);
+  }
 }
 
 /** Mint a short-lived join code so a headless remote ADI server can attach to an existing grant. */
@@ -1474,6 +1506,9 @@ async function handleGrantNodeDetach(request: Request, env: Env, now: number): P
 async function handleNodeConnect(request: Request, env: Env, now: number): Promise<Response> {
   const auth = await authenticateNode(request, env, now);
   if (!auth.ok) return auth.resp;
+
+  // Not awaited: a node must be able to connect while D1 is stuck, and it gives a dial 20 seconds.
+  waitUntil(recordConnect(env, auth.nodeId, now));
 
   const shard = env.NODE_SHARD.get(
     env.NODE_SHARD.idFromName(shardNameForNode(auth.nodeId, env.SHARD_COUNT)),
