@@ -193,7 +193,8 @@ fn watch_acl_refusal(
     }
     if watch.method == "POST" && route_path == "/api/graphql" {
         let acl = crate::handlers::resolve_caller_acl(store, Some(sender.as_fleet_sender()));
-        for needed in adi_webapp_api::graphql::live_query_requirements(watch.body.as_bytes()) {
+        let body = watch.body.as_bytes();
+        for needed in adi_webapp_api::graphql::live_query_requirements(store, body) {
             if let Err(msg) = needed.check(&acl) {
                 let refusal = crate::handlers::error(403, &msg);
                 return Some((refusal.status, refusal.body));
@@ -703,13 +704,23 @@ mod tests {
             &[
                 "agents:read@secret",
                 "knowledge:read@secret",
+                "knowledge:read@global/secret",
                 "projects:read@secret",
             ],
         );
+        let sessions = adi_agents::store::SessionStore::new(store.0.module("sessions").dir());
+        let run_of = |agent: &str| {
+            let run = sessions.create(agent, "harness:adi".into(), "/tmp", "hello");
+            run.expect("session").id
+        };
         for (query, variables) in [
             (r#"{ agent(name: "NAME") { name } }"#, json!({})),
             (r#"{ project(id: " NAME ") { id } }"#, json!({})),
             (r#"{ knowledgeNotes(base: "NAME") { base } }"#, json!({})),
+            (
+                r#"{ knowledgeNotes(base: "GLOBAL/ NAME") { base } }"#,
+                json!({}),
+            ),
             (
                 r#"{ knowledgeNote(base: "NAME", id: "n") { id } }"#,
                 json!({}),
@@ -730,6 +741,15 @@ mod tests {
                 "query($input: ConversationViewInput!) { conversation(input: $input) { id } }",
                 json!({ "input": { "agent": "NAME", "runId": "r" } }),
             ),
+            // The panel leaves the agent blank for a chat opened from a link.
+            (
+                "query($input: ConversationViewInput!) { conversation(input: $input) { id } }",
+                json!({ "input": { "agent": "", "runId": "RUN" } }),
+            ),
+            (
+                r#"{ conversation(input: { agent: " ", runId: " RUN " }) { id } }"#,
+                json!({}),
+            ),
             (
                 "query($agent: String!, $limit: Int) {
                     conversation(input: { agent: $agent, runId: \"r\", limit: $limit }) { id }
@@ -742,9 +762,11 @@ mod tests {
             ),
         ] {
             let named = |name: &str| {
-                let variables = variables.to_string().replace("NAME", name);
+                let run = run_of(name);
+                let fill = |text: &str| text.replace("NAME", name).replace("RUN", &run);
+                let variables = fill(&variables.to_string());
                 (
-                    query.replace("NAME", name),
+                    fill(query),
                     serde_json::from_str(&variables).expect("variables"),
                 )
             };

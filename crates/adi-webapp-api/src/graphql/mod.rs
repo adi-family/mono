@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use adi_acl::RouteRequirement;
 use adi_agents::Agents;
+use adi_config::Config;
 use adi_events::Events;
-use adi_knowledge::KnowledgeStore;
+use adi_knowledge::{BaseId, KnowledgeStore};
 use adi_projects::Projects;
 use adi_tasks::{NewTask as StoreNewTask, TaskPatch, Tasks};
 use async_graphql::{
@@ -191,18 +192,21 @@ pub fn classify_live_query(body: &[u8]) -> Option<LiveQueryCadence> {
 }
 
 /// What a caller must hold to watch `body` over `/api/ws`: the requirement each root field's
-/// resolver would check.
+/// resolver would check. `store` is the one the query reads.
 ///
 /// The live hub runs a query without the identity of whoever watches it, so the resolvers refuse
 /// nothing there and only a check of these stands before the answer. Whatever cannot be read off
 /// the root fields is [`RouteRequirement::Unmapped`], which only an unrestricted caller meets: a
-/// fragment at the root, a scoped field that leaves out its resource, anything but a query.
+/// fragment at the root, a scoped field that leaves out its resource, anything but a query. So is
+/// a chat named only by a run id that no run has: the hub goes on answering a watch it let through,
+/// and the run that gets the id may be one this caller must not see.
 #[must_use]
-pub fn live_query_requirements(body: &[u8]) -> Vec<RouteRequirement> {
-    root_field_requirements(body).unwrap_or_else(|| vec![RouteRequirement::Unmapped])
+pub fn live_query_requirements(store: &Config, body: &[u8]) -> Vec<RouteRequirement> {
+    root_field_requirements(&Agents::with_config(store.clone()), body)
+        .unwrap_or_else(|| vec![RouteRequirement::Unmapped])
 }
 
-fn root_field_requirements(body: &[u8]) -> Option<Vec<RouteRequirement>> {
+fn root_field_requirements(agents: &Agents, body: &[u8]) -> Option<Vec<RouteRequirement>> {
     // Read as `execute_http` reads it, so that this judges the request the executor will run.
     let request: GqlRequest = serde_json::from_slice(body).ok()?;
     let doc = parse_query(&request.query).ok()?;
@@ -224,13 +228,10 @@ fn root_field_requirements(body: &[u8]) -> Option<Vec<RouteRequirement>> {
             if name.starts_with("__") {
                 continue;
             }
+            let argument =
+                |path: &[&str]| argument_text(path, &field.node, &op.node, &request.variables);
             let resource = match scope_argument(name) {
-                Some(path) => Some(argument_text(
-                    path,
-                    &field.node,
-                    &op.node,
-                    &request.variables,
-                )?),
+                Some(path) => Some(resource_read(agents, name, argument(path)?, argument)?),
                 None => None,
             };
             requirements.push(field_requirement(false, name, resource.as_deref()));
@@ -253,6 +254,22 @@ fn scope_argument(field: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The resource a root field reads when its arguments name `named`. `conversation` takes a blank
+/// agent, which is how the panel asks for a chat opened from a link, and reads the chat of whichever
+/// agent has the run; `None` when no agent has it.
+fn resource_read(
+    agents: &Agents,
+    field: &str,
+    named: String,
+    argument: impl FnOnce(&[&str]) -> Option<String>,
+) -> Option<String> {
+    if field != "conversation" || !named.trim().is_empty() {
+        return Some(named);
+    }
+    let run = argument(&["input", "runId"])?;
+    agents.agent_of_run(run.trim())
+}
+
 /// The string at `path` in the arguments of `field`, with variables filled in as the executor
 /// fills them in.
 fn argument_text(
@@ -262,7 +279,7 @@ fn argument_text(
     variables: &Variables,
 ) -> Option<String> {
     let (argument, inner) = path.split_first()?;
-    let mut value = field
+    let value = field
         .get_argument(argument)?
         .node
         .clone()
@@ -275,7 +292,19 @@ fn argument_text(
                 .ok_or(())
         })
         .ok()?;
-    for key in inner {
+    text_at(value, inner)
+}
+
+/// [`argument_text`] for the field a resolver is running.
+fn resolver_argument_text(ctx: &Context<'_>, path: &[&str]) -> Option<String> {
+    let (argument, inner) = path.split_first()?;
+    let arguments = ctx.field().arguments().ok()?;
+    let (_, value) = arguments.into_iter().find(|(name, _)| name == argument)?;
+    text_at(value, inner)
+}
+
+fn text_at(mut value: GqlValue, path: &[&str]) -> Option<String> {
+    for key in path {
         let GqlValue::Object(mut fields) = value else {
             return None;
         };
@@ -387,22 +416,36 @@ pub(crate) fn require_acl(
     let app = app_ctx(ctx)?;
     let acl =
         crate::handlers::resolve_caller_acl(app.projects.config(), Some(caller.as_fleet_sender()));
-    field_requirement(is_mutation, field, resource)
+    let resource = resource.and_then(|named| {
+        resource_read(&app.agents, field, named.to_string(), |path| {
+            resolver_argument_text(ctx, path)
+        })
+    });
+    field_requirement(is_mutation, field, resource.as_deref())
         .check(&acl)
         .map_err(GqlError::new)
 }
 
-/// The ACL requirement of one root field. The resource is trimmed because the lookups behind the
-/// fields trim it too, so a rule about `x` has to hold for `" x"`.
+/// The ACL requirement of one root field. The resource is spelled the way the lookup behind the
+/// field reads it, or a rule would hold for one spelling only: every lookup trims, and a knowledge
+/// base goes through [`BaseId`], which takes `GLOBAL/ x` for `global/x` and `global` for
+/// `global/default`.
 fn field_requirement(is_mutation: bool, field: &str, resource: Option<&str>) -> RouteRequirement {
-    adi_acl::graphql_requirement(
-        is_mutation,
-        field,
-        resource
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-    )
+    let resource = resource
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut needed = adi_acl::graphql_requirement(is_mutation, field, resource);
+    if let RouteRequirement::Require {
+        permission,
+        resource: Some(base),
+    } = &mut needed
+        && permission.starts_with("knowledge:")
+        && let Ok(id) = base.parse::<BaseId>()
+    {
+        *base = id.to_string();
+    }
+    needed
 }
 
 pub(crate) async fn run_blocking<T, E, F>(work: F) -> async_graphql::Result<T>
@@ -1129,7 +1172,6 @@ impl CoreMutation {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use adi_config::Config;
 
     pub fn test_schema() -> (tempfile::TempDir, AppSchema) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1153,7 +1195,7 @@ mod tests {
     use std::collections::HashMap;
 
     use adi_acl::AclPolicy;
-    use adi_config::Config;
+    use adi_agents::store::SessionStore;
     use adi_mesh::fleet::{FleetRegistry, NodeRecord, Role};
     use async_graphql::{Positioned, parser::parse_schema};
 
@@ -1380,58 +1422,151 @@ mod tests {
             .collect()
     }
 
-    /// The live hub checks [`live_query_requirements`] and the resolvers check for themselves, so
-    /// a field the two disagree on is one a peer can watch but not query, or the reverse.
-    #[tokio::test]
-    async fn a_live_query_is_refused_exactly_when_its_resolver_refuses_it() {
-        let (dir, schema) = test_schema();
-        let store = Config::with_root(dir.path().to_path_buf());
-        let caller = GraphqlCaller {
+    fn peer() -> GraphqlCaller {
+        GraphqlCaller {
             petname: "laptop-b".to_string(),
             nickname: "laptop-b".to_string(),
             user: "igor".to_string(),
             user_scope: None,
-        };
-        let queries = one_query_per_root_field();
-        let secret = || vec!["*@secret".to_string()];
-        for (preset, allow, deny) in [
-            ("minimal", Vec::new(), Vec::new()),
-            ("minimal", secret(), Vec::new()),
-            ("viewer", Vec::new(), secret()),
-            ("viewer", Vec::new(), Vec::new()),
-        ] {
-            let mut registry = FleetRegistry::default();
-            registry.nodes.insert(
-                caller.petname.clone(),
-                NodeRecord {
-                    key: "a".repeat(52),
-                    nickname: caller.nickname.clone(),
-                    role: Role::Member,
-                    acl: AclPolicy {
-                        preset: Some(preset.to_string()),
-                        allow: allow.clone(),
-                        deny: deny.clone(),
-                    },
-                    ..NodeRecord::default()
-                },
-            );
-            registry.save_to(&store).expect("save");
-            let acl = crate::handlers::resolve_caller_acl(&store, Some(caller.as_fleet_sender()));
+        }
+    }
 
+    /// File [`peer`] in the fleet registry of `store`, under these ACL rules.
+    fn pair(store: &Config, preset: &str, allow: &[&str], deny: &[&str]) {
+        let rules = |rules: &[&str]| rules.iter().map(ToString::to_string).collect();
+        let mut registry = FleetRegistry::default();
+        registry.nodes.insert(
+            peer().petname,
+            NodeRecord {
+                key: "a".repeat(52),
+                nickname: peer().nickname,
+                role: Role::Member,
+                acl: AclPolicy {
+                    preset: Some(preset.to_string()),
+                    allow: rules(allow),
+                    deny: rules(deny),
+                },
+                ..NodeRecord::default()
+            },
+        );
+        registry.save_to(store).expect("save");
+    }
+
+    /// Whether [`peer`] is refused `query`. The live hub checks [`live_query_requirements`] and the
+    /// resolvers check for themselves, so this fails for a query the two disagree on: a peer could
+    /// watch it but not run it, or the reverse.
+    async fn refused(schema: &AppSchema, store: &Config, query: &str) -> bool {
+        let body = serde_json::json!({ "query": query }).to_string();
+        let answer = execute_http(schema, body.as_bytes(), Some(peer())).await;
+        let acl = crate::handlers::resolve_caller_acl(store, Some(peer().as_fleet_sender()));
+        let refused = live_query_requirements(store, body.as_bytes())
+            .iter()
+            .any(|needed| needed.check(&acl).is_err());
+        assert_eq!(
+            refused,
+            answer.body.contains("access denied"),
+            "{query} under {acl:?}: {}",
+            answer.body
+        );
+        refused
+    }
+
+    #[tokio::test]
+    async fn a_live_query_is_refused_exactly_when_its_resolver_refuses_it() {
+        let (dir, schema) = test_schema();
+        let store = Config::with_root(dir.path().to_path_buf());
+        let queries = one_query_per_root_field();
+        for (preset, allow, deny) in [
+            ("minimal", &[][..], &[][..]),
+            ("minimal", &["*@secret"], &[]),
+            ("viewer", &[], &["*@secret"]),
+            ("viewer", &[], &[]),
+        ] {
+            pair(&store, preset, allow, deny);
             for query in &queries {
-                let body = serde_json::json!({ "query": query }).to_string();
-                let answer = execute_http(&schema, body.as_bytes(), Some(caller.clone())).await;
-                let refused = live_query_requirements(body.as_bytes())
-                    .iter()
-                    .any(|needed| needed.check(&acl).is_err());
-                assert_eq!(
-                    refused,
-                    answer.body.contains("access denied"),
-                    "{query} for {preset} +{allow:?} -{deny:?}: {}",
-                    answer.body
-                );
+                refused(&schema, &store, query).await;
             }
         }
+    }
+
+    /// A rule names a resource the way it is stored. A query may spell a knowledge base loosely, or
+    /// ask for a chat by its run alone, and is still judged by what it would read.
+    #[tokio::test]
+    async fn a_scoped_rule_holds_however_a_query_names_the_resource() {
+        let (dir, schema) = test_schema();
+        let store = Config::with_root(dir.path().to_path_buf());
+        let sessions = SessionStore::new(store.module("sessions").dir());
+        let chat_of = |agent: &str| {
+            let run = sessions
+                .create(agent, "harness:adi".into(), "/tmp", "hello")
+                .expect("session")
+                .id;
+            format!(r#"{{ conversation(input: {{ agent: " ", runId: " {run} " }}) {{ id }} }}"#)
+        };
+        let notes_in = |base: &str| format!(r#"{{ knowledgeNotes(base: "{base}") {{ base }} }}"#);
+
+        let rules = [
+            "agents:read@secret",
+            "knowledge:read@global/secret",
+            "knowledge:read@project:acme/default",
+        ];
+        let named_by_a_rule = [
+            chat_of("secret"),
+            notes_in(" global/secret "),
+            notes_in("GLOBAL/secret"),
+            notes_in("global/ secret"),
+            notes_in("global /secret"),
+            notes_in("project:acme"),
+        ];
+        let others = [
+            chat_of("writer"),
+            notes_in("GLOBAL/ open"),
+            notes_in("project:acme/secret"),
+            notes_in("secret"),
+        ];
+
+        pair(&store, "viewer", &[], &rules);
+        for query in &named_by_a_rule {
+            assert!(refused(&schema, &store, query).await, "denied: {query}");
+        }
+        for query in &others {
+            assert!(
+                !refused(&schema, &store, query).await,
+                "not denied: {query}"
+            );
+        }
+
+        pair(&store, "minimal", &rules, &[]);
+        for query in &named_by_a_rule {
+            assert!(!refused(&schema, &store, query).await, "granted: {query}");
+        }
+        for query in &others {
+            assert!(
+                refused(&schema, &store, query).await,
+                "not granted: {query}"
+            );
+        }
+    }
+
+    /// The one query the two sides answer differently. A resolver is asked once and can say that
+    /// there is no such chat, while the hub would show it to the watcher as soon as there is one.
+    #[tokio::test]
+    async fn a_chat_no_agent_has_is_missing_when_asked_for_and_refused_when_watched() {
+        let (dir, schema) = test_schema();
+        let store = Config::with_root(dir.path().to_path_buf());
+        pair(&store, "viewer", &[], &[]);
+        let body = br#"{"query":"{ conversation(input: { agent: \"\", runId: \"r\" }) { id } }"}"#;
+
+        let answer = execute_http(&schema, body, Some(peer())).await;
+        assert!(
+            answer.body.contains("no such conversation"),
+            "{}",
+            answer.body
+        );
+        assert_eq!(
+            live_query_requirements(&store, body),
+            [RouteRequirement::Unmapped]
+        );
     }
 
     #[tokio::test]
