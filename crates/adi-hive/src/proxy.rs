@@ -321,6 +321,9 @@ async fn handle_redirect_https<S: ClientStream>(
     tls_port: u16,
 ) -> anyhow::Result<()> {
     let head = read_head(&mut client).await?;
+    if head.is_empty() {
+        return Ok(());
+    }
     let Some(host) = extract_host(&head) else {
         return respond_error(&mut client, 400, "Bad Request", "Missing Host header.").await;
     };
@@ -401,6 +404,9 @@ async fn handle<S: ClientStream>(
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     let head = read_head(&mut client).await?;
+    if head.is_empty() {
+        return Ok(());
+    }
     let method = extract_method(&head).unwrap_or_else(|| "UNKNOWN".to_owned());
     let target = extract_target(&head);
     let target_str = target.as_deref().unwrap_or("/");
@@ -746,6 +752,10 @@ fn is_informational(head: &[u8]) -> bool {
 }
 
 /// Read a client's request head, giving up on a client that stays silent for [`READ_TIMEOUT`].
+///
+/// Empty when the client closed without sending a byte. That is no request, so a caller neither
+/// answers nor records it. A bare connect is how `adi-mono status` checks that a hive is up, every
+/// two seconds while the menu-bar app runs, and all there is to a preconnect a browser never used.
 async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
     read_head_within(stream, Some(READ_TIMEOUT), "request").await
 }
@@ -1634,6 +1644,59 @@ mod tests {
             gave_up.expect_err("no request ever arrived").to_string(),
             "timed out reading request head",
         );
+    }
+
+    /// What a client reads back when `request` is all it sends before it closes its half.
+    async fn answer_to<F>(
+        serve: impl FnOnce(tokio::io::DuplexStream) -> F,
+        request: &[u8],
+    ) -> String
+    where
+        F: Future<Output = anyhow::Result<()>>,
+    {
+        let (mut client, front) = tokio::io::duplex(16 * 1024);
+        client.write_all(request).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut answer = String::new();
+        let (served, read) = tokio::join!(serve(front), client.read_to_string(&mut answer));
+        served.expect("handled");
+        read.unwrap();
+        answer
+    }
+
+    /// A liveness check or an unused preconnect (see [`read_head`]), not a malformed request. The
+    /// access log is off in a test, so the answer stands in for the `UNKNOWN /` record that would
+    /// come with it.
+    #[tokio::test]
+    async fn a_connection_closed_without_a_byte_is_not_answered() {
+        let (router, demand) = (Router::new(&[], None), Demand::default());
+        let answer = answer_to(|front| handle(front, &router, &demand), b"").await;
+        assert_eq!(answer, "", "nothing was asked");
+    }
+
+    #[tokio::test]
+    async fn the_https_redirect_does_not_answer_a_connection_closed_without_a_byte() {
+        let answer = answer_to(|front| handle_redirect_https(front, 443), b"").await;
+        assert_eq!(answer, "", "nothing was asked");
+    }
+
+    /// Whoever sent anything at all did ask, and is told what was wrong with it.
+    #[tokio::test]
+    async fn a_request_that_names_no_host_is_still_refused() {
+        let (router, demand) = (Router::new(&[], None), Demand::default());
+        for request in [&b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n"[..], b"G"] {
+            for answer in [
+                answer_to(|front| handle(front, &router, &demand), request).await,
+                answer_to(|front| handle_redirect_https(front, 443), request).await,
+            ] {
+                assert!(
+                    answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                    "{:?} got: {}",
+                    String::from_utf8_lossy(request),
+                    &answer[..answer.len().min(64)]
+                );
+            }
+        }
     }
 
     /// A host owned end to end is spliced whole in both directions — the response reaches the client

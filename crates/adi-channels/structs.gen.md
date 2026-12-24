@@ -4,11 +4,11 @@
 
 > The node side of Channels: the outbound WebSocket client to the channel-router, the adi.channels.message event, the connection store (provider + routing key -> agent/trigger/app-route target), dispatch to an agent with thread->conversation mapping, and the automatic post-back of a run's answer.
 
-29 structs · 8 enums · 2 type aliases across 11 files.
+28 structs · 8 enums · 2 type aliases across 11 files.
 
 ## Index
 
-- [`src/client.rs`](#srcclientrs) — `DedupCache`, `RouterClient`, `UpSince`
+- [`src/client.rs`](#srcclientrs) — `DedupCache`, `RouterClient`
 - [`src/connect.rs`](#srcconnectrs) — `Connected`, `Router`
 - [`src/connection.rs`](#srcconnectionrs) — `Target`, `Allowlist`, `ConnectionManifest`, `Connection`, `Connections`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
@@ -50,18 +50,6 @@ pub struct RouterClient {
     pub agents: Agents,
     pub events: Events,
     pub connected: Arc<AtomicBool>,
-}
-```
-
-### struct `UpSince`
-
-When a connection came up, by two clocks. The monotonic one stands still while the machine sleeps (macOS, Linux), and a laptop can sleep through nearly all of a connection's life. The wall clock counts that time, but it can be set back.
-
-```rust
-#[derive(Debug, Clone, Copy)]
-struct UpSince {
-    monotonic: Instant,
-    wall: SystemTime,
 }
 ```
 
