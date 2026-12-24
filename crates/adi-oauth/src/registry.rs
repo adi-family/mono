@@ -31,7 +31,7 @@ const DEFAULT_RELAY_URL: &str = "https://callback.withadi.dev";
 /// A flow that hasn't heard back from the provider within this long is abandoned: marked
 /// [`FlowStatus::Error`] rather than left `Pending` forever, and its callback is best-effort
 /// deregistered. 15 minutes comfortably covers a human reading a consent screen.
-const FLOW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const FLOW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// A finished flow's entry is dropped this long after it last changed — long enough for a slow
 /// poller to still see the final status, short enough not to accumulate forever on a node that

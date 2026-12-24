@@ -10,27 +10,37 @@
 //! no `--reveal` or `read` for `--user`: a user scope is write-only everywhere (§7).
 
 use adi_core::{Adi, Missing, Secret, Secrets, UserSecretsPolicy};
+use adi_oauth::registry::{FLOW_TIMEOUT, FlowStatus};
 use clap::Subcommand;
 
 use crate::format::{print_json, resolve_scope, scope_label};
 
-/// `block_on` for the OAuth subcommands below — the same shape `adi-cli/src/triggers.rs`'s own
+/// `block_on` for the `adi-oauth` calls below — the same shape `adi-cli/src/triggers.rs`'s own
 /// `block_on` is (a one-shot multi-threaded runtime for a CLI subcommand that never needs one
-/// for anything else): [`adi_oauth::registry::FlowRegistry`]'s background poller is
-/// `tokio::spawn`ed, so this has to be a *real* runtime a `start` command can keep polling on
-/// while it waits, not a bare `Builder::new_current_thread().block_on(...)`.
+/// for anything else). The runtime takes every task spawned on it down with it, so nothing the
+/// future `tokio::spawn`s outlives this call: a sign-in, which is finished by the poller its
+/// start spawns, goes through [`start_and_wait`] instead.
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    new_runtime().block_on(future)
+}
+
+fn new_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("building a tokio runtime for this one-shot CLI subcommand")
-        .block_on(future)
 }
 
 /// How long a `--node` request waits before giving up — generous for a loopback hop plus a QUIC
 /// round trip to the peer, short enough that an unreachable or unpaired node fails as that rather
 /// than hanging the shell.
 pub(crate) const NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long `secrets oauth start` waits for a sign-in to end. The registry times a flow out
+/// itself after [`FLOW_TIMEOUT`], but only between two pulls of the relay, so this allows a
+/// minute more, longer than one pull can take, for the registry's own verdict to come first.
+const OAUTH_WAIT: std::time::Duration =
+    FLOW_TIMEOUT.saturating_add(std::time::Duration::from_secs(60));
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SecretsCommand {
@@ -399,35 +409,27 @@ fn run_oauth(command: OauthCommand) -> Result<(), String> {
             json,
         } => {
             let scopes = scope.unwrap_or_default();
-            let started = block_on(registry.start(
-                &provider,
-                project.as_deref(),
-                &name,
-                scopes,
-                description,
-            ))?;
-            if !json {
-                println!(
-                    "Callback URL (register this with {provider} once): {}",
-                    started.callback_url
-                );
-                println!("Open to sign in: {}", started.authorize_url);
-                eprintln!("Waiting for the sign-in to complete…");
-            }
-            let status = block_on(async {
-                loop {
-                    match registry.status(&started.flow_id) {
-                        Some(
-                            adi_oauth::registry::FlowStatus::Pending
-                            | adi_oauth::registry::FlowStatus::Exchanging,
-                        )
-                        | None => {
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        }
-                        Some(terminal) => return terminal,
-                    }
+            let start = async {
+                let started = registry
+                    .start(&provider, project.as_deref(), &name, scopes, description)
+                    .await?;
+                if !json {
+                    println!(
+                        "Callback URL (register this with {provider} once): {}",
+                        started.callback_url
+                    );
+                    println!("Open to sign in: {}", started.authorize_url);
+                    eprintln!("Waiting for the sign-in to complete…");
                 }
-            });
+                Ok(started)
+            };
+            let runtime = new_runtime();
+            let (started, status) = start_and_wait(
+                &runtime,
+                start,
+                |started| registry.status(&started.flow_id),
+                OAUTH_WAIT,
+            )?;
             match status {
                 adi_oauth::registry::FlowStatus::Done { name } => {
                     if json {
@@ -450,12 +452,40 @@ fn run_oauth(command: OauthCommand) -> Result<(), String> {
                 }
                 adi_oauth::registry::FlowStatus::Pending
                 | adi_oauth::registry::FlowStatus::Exchanging => {
-                    unreachable!("the loop above only returns a terminal status")
+                    unreachable!("`start_and_wait` only returns a terminal status")
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Start a sign-in and wait for it to end, both on `runtime`: what finishes the flow is a task
+/// `start` leaves running there, and that task lives no longer than the runtime does.
+///
+/// A flow that has not ended `give_up_after` its start is reported as [`FlowStatus::Error`], the
+/// way the registry reports one it timed out itself.
+fn start_and_wait<S>(
+    runtime: &tokio::runtime::Runtime,
+    start: impl std::future::Future<Output = Result<S, String>>,
+    status: impl Fn(&S) -> Option<FlowStatus>,
+    give_up_after: std::time::Duration,
+) -> Result<(S, FlowStatus), String> {
+    runtime.block_on(async {
+        let started = start.await?;
+        let deadline = tokio::time::Instant::now() + give_up_after;
+        loop {
+            match status(&started) {
+                Some(FlowStatus::Pending | FlowStatus::Exchanging) | None => {}
+                Some(terminal) => return Ok((started, terminal)),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let message = "timed out waiting for the sign-in to complete".to_string();
+                return Ok((started, FlowStatus::Error { message }));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
 }
 
 /// `secrets leases`: with `--node <server>`, the caller's own live leases there (§7); with
@@ -758,6 +788,10 @@ fn print_secret(secret: &Secret) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
+
     use clap::{CommandFactory as _, Parser};
 
     /// A parser wrapper, so the group's argv surface can be exercised without the whole
@@ -973,6 +1007,84 @@ mod tests {
         );
 
         assert!(reveal_value(&store, None, "NOPE").is_err());
+    }
+
+    /// What ends a sign-in is a task `start` leaves running — the registry's poller — so the wait
+    /// has to share that task's runtime. The stand-in poller here answers only once the wait has
+    /// asked for a status, which is after `start` returned: one that was cancelled in between
+    /// never answers, and the wait runs into its deadline.
+    #[test]
+    fn an_oauth_wait_ends_with_the_verdict_of_the_task_start_spawned() {
+        let asked = Arc::new(AtomicBool::new(false));
+        let verdict = Arc::new(OnceLock::new());
+        let poller = {
+            let (asked, verdict) = (Arc::clone(&asked), Arc::clone(&verdict));
+            async move {
+                while !asked.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let _ = verdict.set(FlowStatus::Done {
+                    name: "X_TOKEN".to_string(),
+                });
+            }
+        };
+
+        let (flow, status) = start_and_wait(
+            &new_runtime(),
+            async {
+                tokio::spawn(poller);
+                Ok("flow-1")
+            },
+            |_| {
+                asked.store(true, Ordering::SeqCst);
+                Some(verdict.get().cloned().unwrap_or(FlowStatus::Pending))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("starts");
+
+        assert_eq!(flow, "flow-1");
+        assert_eq!(
+            status,
+            FlowStatus::Done {
+                name: "X_TOKEN".to_string()
+            }
+        );
+    }
+
+    /// A flow nothing ever answers for ends as an error, so neither output mode waits forever.
+    #[test]
+    fn an_oauth_wait_gives_up_at_its_deadline() {
+        let wait_on = |status: Option<FlowStatus>| {
+            let ((), status) = start_and_wait(
+                &new_runtime(),
+                async { Ok(()) },
+                |()| status.clone(),
+                Duration::ZERO,
+            )
+            .expect("starts");
+            status
+        };
+        for unfinished in [
+            None,
+            Some(FlowStatus::Pending),
+            Some(FlowStatus::Exchanging),
+        ] {
+            let status = wait_on(unfinished.clone());
+            assert!(
+                matches!(status, FlowStatus::Error { .. }),
+                "{unfinished:?} ended as {status:?}"
+            );
+        }
+
+        let done = FlowStatus::Done {
+            name: "X_TOKEN".to_string(),
+        };
+        assert_eq!(
+            wait_on(Some(done.clone())),
+            done,
+            "a verdict already in wins over the deadline"
+        );
     }
 
     #[test]
