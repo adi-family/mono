@@ -1,5 +1,5 @@
 /// <reference types="node" />
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   readSaved,
@@ -35,6 +35,52 @@ const words = (payload: unknown) => {
     throw new Error("not a list of words");
   return payload as string[];
 };
+
+const browserGlobals = ["window", "document", "setTimeout", "clearTimeout"].map(
+  (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+);
+afterEach(() => {
+  for (const [name, original] of browserGlobals)
+    if (original) Object.defineProperty(globalThis, name, original);
+    else Reflect.deleteProperty(globalThis, name);
+});
+
+/** An open page for one test: its timers run and its events happen only when the test says so. */
+function openPage(storage: Storage) {
+  type Listener = (event: { type: string }) => void;
+  const timers = new Map<number, { run: () => void; delay: number }>();
+  const listeners = new Map<string, Set<Listener>>();
+  const document = { visibilityState: "visible" };
+  let started = 0;
+  Object.assign(globalThis, {
+    document,
+    window: {
+      localStorage: storage,
+      addEventListener(type: string, listener: Listener) {
+        listeners.set(type, (listeners.get(type) ?? new Set()).add(listener));
+      },
+    },
+    setTimeout(run: () => void, delay: number) {
+      timers.set(++started, { run, delay });
+      return started;
+    },
+    clearTimeout: (id: number) => timers.delete(id),
+  });
+  const happens = (type: string) => listeners.get(type)?.forEach((listener) => listener({ type }));
+  return {
+    delays: () => [...timers.values()].map(({ delay }) => delay),
+    runTimers() {
+      const due = [...timers.values()];
+      timers.clear();
+      due.forEach(({ run }) => run());
+    },
+    leave: () => happens("pagehide"),
+    turn(visibilityState: "visible" | "hidden") {
+      document.visibilityState = visibilityState;
+      happens("visibilitychange");
+    },
+  };
+}
 
 test("a saved result comes back through its parser with the time it was saved", () => {
   const storage = memoryStorage();
@@ -149,4 +195,147 @@ test("a family keeps its most recently saved members, counting those left by ear
   assert.equal(writeSavedIn(family, "b", ["b"], storage, 6000), true);
   assert.deepEqual(readSavedIn(family, "b", words, storage)?.data, ["b"]);
   assert.equal(readSavedIn(family, "c", words, storage), undefined);
+});
+
+const lists: SavedFamily = { prefix: "list:", keep: 3 };
+
+test("a member that keeps changing is stored at once, and then only as it was when the hold ends", () => {
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  for (let change = 1; change <= 100; change++)
+    writeSavedIn(lists, "a", [`change ${change}`], storage, change * 1000 + 0.7);
+  assert.deepEqual(storage.writes, ["list:a"]);
+  assert.equal(storage.getItem("list:a"), `{"savedAt":1000,"payload":["change 1"]}`);
+  // The page reads back what it saved last, whether or not that is stored yet.
+  const newest = { data: ["change 100"], savedAt: 100_000 };
+  assert.deepEqual(readSavedIn(lists, "a", words, storage), newest);
+  assert.deepEqual(page.delays(), [300_000], "the first held result starts the only timer");
+
+  page.runTimers();
+  assert.deepEqual(storage.writes, ["list:a", "list:a"]);
+  assert.equal(storage.getItem("list:a"), `{"savedAt":100000,"payload":["change 100"]}`);
+  assert.deepEqual(readSavedIn(lists, "a", words, storage), newest);
+  assert.deepEqual(page.delays(), []);
+
+  assert.equal(writeSavedIn(lists, "a", ["change 101"], storage, 101_000), false);
+  assert.equal(storage.writes.length, 2, "the next change is held again");
+  assert.deepEqual(page.delays(), [300_000]);
+});
+
+test("one hold covers every member that changes during it, and one that changed back costs nothing", () => {
+  const threads: SavedFamily = { prefix: "thread:", keep: 3 };
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  for (const [family, id] of [
+    [lists, "a"],
+    [lists, "b"],
+    [threads, "a"],
+  ] as const) {
+    writeSavedIn(family, id, ["first"], storage, 1000);
+    writeSavedIn(family, id, ["second"], storage, 2000);
+  }
+  writeSavedIn(lists, "b", ["first"], storage, 3000);
+  assert.deepEqual(page.delays(), [300_000]);
+  storage.writes.length = 0;
+  page.runTimers();
+  assert.deepEqual(storage.writes, ["list:a", "thread:a"]);
+});
+
+test("a held result is read as a stored one would be, not as the object that was saved", () => {
+  const storage = memoryStorage();
+  openPage(storage);
+  writeSavedIn(lists, "a", ["first"], storage, 1000);
+  const second = ["second"];
+  writeSavedIn(lists, "a", second, storage, 2000);
+  assert.notEqual(readSavedIn(lists, "a", words, storage)?.data, second);
+  writeSavedIn(lists, "a", { words: "second" }, storage, 3000);
+  assert.equal(readSavedIn(lists, "a", words, storage), undefined, "its parser may refuse it");
+});
+
+test("a page that is left or hidden stores what it holds at once", () => {
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  const stored = () => readSaved("list:a", words, storage)?.data[0];
+  writeSavedIn(lists, "a", ["first"], storage, 1000);
+  writeSavedIn(lists, "a", ["second"], storage, 2000);
+  page.leave();
+  assert.equal(stored(), "second");
+  assert.deepEqual(page.delays(), [], "nothing is left for the timer");
+  // The page came back, as it does from the browser's back and forward cache.
+  writeSavedIn(lists, "a", ["third"], storage, 3000);
+  page.turn("visible");
+  assert.equal(stored(), "second");
+  page.turn("hidden");
+  assert.equal(stored(), "third");
+  assert.equal(storage.writes.length, 3);
+});
+
+test("a held result gives way to a newer one that another tab stored", () => {
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  writeSavedIn(lists, "a", ["first"], storage, 1000);
+  writeSavedIn(lists, "a", ["held here"], storage, 2000);
+  storage.setItem("list:a", `{"savedAt":3000,"payload":["other tab"]}`);
+  const other = { data: ["other tab"], savedAt: 3000 };
+  assert.deepEqual(readSavedIn(lists, "a", words, storage), other);
+  page.runTimers();
+  assert.deepEqual(readSaved("list:a", words, storage), other);
+
+  writeSavedIn(lists, "a", ["newer here"], storage, 4000);
+  page.runTimers();
+  assert.deepEqual(readSaved("list:a", words, storage), { data: ["newer here"], savedAt: 4000 });
+});
+
+test("entries stored while the clock ran fast do not pass for the newest once it is right again", () => {
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  const fast = `{"savedAt":${Date.now() + 3_600_000},"payload":["fast clock"]}`;
+  writeSavedIn(lists, "a", ["first"], storage, 1000);
+  writeSavedIn(lists, "a", ["right clock"], storage, 2000);
+  for (const id of ["a", "b", "c"]) storage.setItem(`list:${id}`, fast);
+  page.runTimers();
+  assert.deepEqual(readSaved("list:a", words, storage), { data: ["right clock"], savedAt: 2000 });
+  writeSavedIn(lists, "d", ["new member"], storage, 3000);
+  assert.deepEqual(readSaved("list:d", words, storage)?.data, ["new member"]);
+  assert.equal(storage.length, 3);
+});
+
+test("a member is as old as its held result, which goes with the member when it is dropped", () => {
+  const pair: SavedFamily = { prefix: "list:", keep: 2 };
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  writeSavedIn(pair, "a", ["a"], storage, 1000);
+  writeSavedIn(pair, "b", ["b"], storage, 2000);
+  writeSavedIn(pair, "a", ["a", "again"], storage, 3000);
+  storage.writes.length = 0;
+  writeSavedIn(pair, "c", ["c"], storage, 4000);
+  assert.deepEqual(storage.writes, ["list:c"], "making room stores nothing else");
+  assert.equal(readSavedIn(pair, "b", words, storage), undefined);
+  assert.deepEqual(readSavedIn(pair, "a", words, storage)?.data, ["a", "again"]);
+  writeSavedIn(pair, "c", ["c", "again"], storage, 5000);
+  writeSavedIn(pair, "d", ["d"], storage, 6000);
+  assert.equal(readSavedIn(pair, "a", words, storage), undefined);
+  page.runTimers();
+  assert.deepEqual([...Array(storage.length).keys()].map((index) => storage.key(index)).sort(), [
+    "list:c",
+    "list:d",
+  ]);
+  assert.deepEqual(readSaved("list:c", words, storage)?.data, ["c", "again"]);
+});
+
+test("a store that is full when the hold ends keeps its older copy and still takes the rest", () => {
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  for (const id of ["a", "b"]) {
+    writeSavedIn(lists, id, ["first"], storage, 1000);
+    writeSavedIn(lists, id, ["second"], storage, 2000);
+  }
+  const { setItem } = storage;
+  storage.setItem = (key, value) => {
+    if (key === "list:a") throw new Error("quota");
+    setItem(key, value);
+  };
+  page.runTimers();
+  assert.deepEqual(readSavedIn(lists, "a", words, storage), { data: ["first"], savedAt: 1000 });
+  assert.deepEqual(readSavedIn(lists, "b", words, storage), { data: ["second"], savedAt: 2000 });
 });

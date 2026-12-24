@@ -20,8 +20,21 @@ export interface SavedFamily {
 
 /** One result larger than this is not worth the quota: it is left out, and so is its old copy. */
 const maxEntryChars = 400_000;
+/**
+ * How long a member of a family that changed again is held before it is stored. Live lists change
+ * every few seconds while an agent works, and WebKit appends every write, whole, to a log that
+ * shrinks only when the app restarts. In a replay of one busy machine's writes, holding for a
+ * minute still left two fifths of the volume, and five minutes left a sixth.
+ */
+const holdMs = 5 * 60_000;
 /** What this page last stored under each key, so a poll that changed nothing writes nothing. */
 const written = new WeakMap<Storage, Map<string, string>>();
+
+/** The newest result of each member this page has yet to store, and the timer that will. */
+const held = new WeakMap<
+  Storage,
+  { results: Map<string, Saved<unknown>>; timer: ReturnType<typeof setTimeout> }
+>();
 
 export function browserStorage(): Storage | undefined {
   try {
@@ -79,7 +92,7 @@ export function writeSaved(
       seen.delete(key);
       return false;
     }
-    // `savedAt` leads so that pruning can read an entry's age without parsing the entry.
+    // `savedAt` leads so that `storedAt` can read an entry's age without parsing the entry.
     storage.setItem(key, `{"savedAt":${Math.floor(now)},"payload":${body}}`);
     seen.set(key, mark);
     return true;
@@ -88,31 +101,98 @@ export function writeSaved(
   }
 }
 
+/** When the entry under `key` was saved, or 0 if that is not known. */
+function storedAt(key: string, storage: Storage): number {
+  const stamp = /^\{"savedAt":(\d+),/.exec(storage.getItem(key)?.slice(0, 40) ?? "");
+  const savedAt = stamp ? Number(stamp[1]) : 0;
+  // A time still to come is from before the clock was set back, and would pass for the newest.
+  return savedAt <= Date.now() ? savedAt : 0;
+}
+
+/** Whether another tab has stored something newer than `result` under its key. */
+function isOvertaken(key: string, result: Saved<unknown>, storage: Storage): boolean {
+  try {
+    return storedAt(key, storage) > result.savedAt;
+  } catch {
+    return false;
+  }
+}
+
+function hold(key: string, result: Saved<unknown>, storage: Storage) {
+  const waiting = held.get(storage);
+  if (waiting) {
+    waiting.results.set(key, result);
+    return;
+  }
+  const timer = setTimeout(() => storeHeld(storage), holdMs);
+  // Bun and Node would keep a test run alive for this timer; a browser's has no `unref`.
+  (timer as { unref?: () => void }).unref?.();
+  held.set(storage, { results: new Map([[key, result]]), timer });
+  // A page that is left or hidden may never run again. Adding a listener again does nothing.
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", storeOnLeaving);
+    window.addEventListener("visibilitychange", storeOnLeaving);
+  }
+}
+
+/** Stores everything held, each result under the time it was read. */
+function storeHeld(storage: Storage) {
+  const waiting = held.get(storage);
+  if (!waiting) return;
+  held.delete(storage);
+  clearTimeout(waiting.timer);
+  for (const [key, result] of waiting.results)
+    if (!isOvertaken(key, result, storage)) writeSaved(key, result.data, storage, result.savedAt);
+}
+
+function storeOnLeaving(event: Event) {
+  if (event.type === "visibilitychange" && document.visibilityState !== "hidden") return;
+  const storage = browserStorage();
+  if (storage) storeHeld(storage);
+}
+
 function prune({ prefix, keep }: SavedFamily, storage: Storage) {
+  const results = held.get(storage)?.results;
   const entries: { key: string; savedAt: number }[] = [];
   for (let index = 0; index < storage.length; index++) {
     const key = storage.key(index);
     if (!key?.startsWith(prefix)) continue;
-    const stamp = /^\{"savedAt":(\d+),/.exec(storage.getItem(key)?.slice(0, 40) ?? "");
-    entries.push({ key, savedAt: stamp ? Number(stamp[1]) : 0 });
+    // The stored copy of a member that is held looks older than the member is.
+    const savedAt = Math.max(storedAt(key, storage), results?.get(key)?.savedAt ?? 0);
+    entries.push({ key, savedAt });
   }
   entries.sort((a, b) => b.savedAt - a.savedAt);
   for (const { key } of entries.slice(keep)) {
     storage.removeItem(key);
     seenBy(storage).delete(key);
+    results?.delete(key);
   }
 }
 
+/** One member of a family as this page or another last saved it, stored yet or not. */
 export function readSavedIn<T>(
   family: SavedFamily,
   id: string,
   parse: (payload: unknown) => T,
   storage = browserStorage(),
 ): Saved<T> | undefined {
-  return readSaved(family.prefix + id, parse, storage);
+  const key = family.prefix + id;
+  const result = storage && held.get(storage)?.results.get(key);
+  if (!storage || !result || isOvertaken(key, result, storage))
+    return readSaved(key, parse, storage);
+  try {
+    return { data: parse(JSON.parse(JSON.stringify(result.data))), savedAt: result.savedAt };
+  } catch {
+    return undefined;
+  }
 }
 
-/** Stores one member of a family and, the first time this page stores it, drops the family's oldest beyond `keep`. */
+/**
+ * Saves one member of a family. The first time this page does, it is stored at once and the
+ * family's oldest beyond `keep` are dropped. Every later result is held in place of the one before,
+ * and stored after `holdMs` or when the page is left or hidden, so `payload` must not be changed
+ * once it is passed. Answers whether this call stored anything.
+ */
 export function writeSavedIn(
   family: SavedFamily,
   id: string,
@@ -122,9 +202,12 @@ export function writeSavedIn(
 ): boolean {
   if (!storage) return false;
   const key = family.prefix + id;
-  const known = seenBy(storage).has(key);
+  if (seenBy(storage).has(key)) {
+    hold(key, { data: payload, savedAt: Math.floor(now) }, storage);
+    return false;
+  }
   const stored = writeSaved(key, payload, storage, now);
-  if (stored && !known) {
+  if (stored) {
     try {
       prune(family, storage);
     } catch {
