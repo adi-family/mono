@@ -112,6 +112,9 @@ impl Supervisor {
         // their own process groups, so a hard-killed host leaves them behind. Clear them before
         // starting, or every restart of the host leaks another copy of every background trigger.
         supervisor.reap_orphans();
+        // One-off fires are another matter — they are left to finish — but the files staged for
+        // them are only ever removed by the host that fired them, and that host is gone.
+        fire::sweep_orphaned_event_files(&supervisor.store.dir());
         tokio::spawn(Arc::clone(&supervisor).reconcile_loop(rx));
         supervisor
     }
@@ -854,6 +857,30 @@ mod tests {
         assert!(
             reaped(&mut orphan).await,
             "a matching command line should identify an orphan that has no start time"
+        );
+
+        sup.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A one-off fire is detached, so a host killed while one runs never gets to remove the
+    /// files it staged for it, and no later fire will reuse their names. Starting up is the one
+    /// moment anything goes looking for them.
+    #[tokio::test]
+    async fn a_new_supervisor_clears_the_event_files_a_dead_host_left() {
+        let store = scratch("orphan-files");
+        let logs = store.dir().join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        // Staged a week ago by a pid no process can have.
+        let orphan = logs.join(format!("hook.{}-0.payload", i32::MAX));
+        std::fs::File::create(&orphan)
+            .expect("plant")
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60))
+            .expect("backdate");
+
+        let sup = Supervisor::start(store.clone());
+        assert!(
+            !orphan.exists(),
+            "what a dead host staged should be gone once a new one has started"
         );
 
         sup.stop(Duration::from_secs(5)).await;

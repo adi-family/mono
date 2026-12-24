@@ -12,16 +12,23 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::trigger::{RUNTIME_TS, Trigger, normalize_runtime};
 
 /// Where a trigger's fire artifacts live under the module dir: `logs/<name>.log` (the code
-/// block's combined stdout+stderr) and `logs/<name>.payload` (the last event payload).
+/// block's combined stdout+stderr) and, for as long as a fire that carries an event is running,
+/// that fire's [`EventFiles`].
 const LOGS_DIR: &str = "logs";
 
+/// The extensions of a launch's two [`EventFiles`]: the event's body, and its request headers
+/// as JSON.
+const PAYLOAD_EXT: &str = "payload";
+const HEADERS_EXT: &str = "headers";
+
 /// Where a non-shell runtime's code block is materialized so its interpreter can run it:
-/// `src/<name>.ts`. Rewritten from the manifest on every launch, so it never drifts.
+/// `src/<name>.ts`. Brought in line with the manifest on every launch, so it never drifts.
 const SRC_DIR: &str = "src";
 
 /// A payload no larger than this is *also* exported inline as `ADI_PAYLOAD`, saving trivial
@@ -45,7 +52,7 @@ pub struct Firing {
 /// A resolved, ready-to-spawn invocation of a trigger's code block: what to execute, where, and
 /// with which environment. Runtime-agnostic by construction — the caller only decides *how* to
 /// spawn it (detached via `std::process`, or supervised via `tokio::process`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Launch {
     /// The interpreter to execute (`sh`, `bun`).
     pub(crate) program: &'static str,
@@ -53,6 +60,9 @@ pub(crate) struct Launch {
     pub(crate) args: Vec<String>,
     /// The environment to add on top of the inherited one.
     pub(crate) env: Vec<(String, String)>,
+    /// The files `env` points the code block at for its event. Dropping them removes them, so
+    /// whoever spawns this launch holds on to them until the process has exited.
+    pub(crate) event_files: EventFiles,
 }
 
 /// The log file for a trigger's runs: `<module_dir>/logs/<name>.log`.
@@ -61,21 +71,108 @@ pub(crate) fn log_path(module_dir: &Path, name: &str) -> PathBuf {
     module_dir.join(LOGS_DIR).join(format!("{name}.log"))
 }
 
-/// The payload file a fire writes for its code block: `<module_dir>/logs/<name>.payload`.
-#[must_use]
-pub(crate) fn payload_path(module_dir: &Path, name: &str) -> PathBuf {
-    module_dir.join(LOGS_DIR).join(format!("{name}.payload"))
+/// The files one launch stages for the event it was fired with — the payload and the request
+/// headers — at `logs/<name>.<pid>-<n>.payload` and `.headers`. Removed when this is dropped.
+///
+/// They are the launch's own because fires of one trigger overlap: a burst of webhooks or a
+/// replayed batch launches the next code block before the last has read its event. Under one
+/// name shared by every fire of the trigger, each block would read whichever delivery was
+/// written last, and check one delivery's signature header against another's body. The pid
+/// keeps the names apart from those of any other process firing out of the same store.
+#[derive(Debug)]
+pub(crate) struct EventFiles {
+    /// `<module_dir>/logs`.
+    dir: PathBuf,
+    /// `<name>.<pid>-<n>`: the file name both files share, short of the extension.
+    stem: String,
+    written: Vec<PathBuf>,
 }
 
-/// The headers file a fire writes for its code block: `<module_dir>/logs/<name>.headers`.
-#[must_use]
-pub(crate) fn headers_path(module_dir: &Path, name: &str) -> PathBuf {
-    module_dir.join(LOGS_DIR).join(format!("{name}.headers"))
+impl EventFiles {
+    fn new(module_dir: &Path, name: &str) -> Self {
+        Self {
+            dir: module_dir.join(LOGS_DIR),
+            stem: format!("{name}.{}-{}", std::process::id(), next_unique()),
+            written: Vec::new(),
+        }
+    }
+
+    /// Write `bytes` to this launch's `.<ext>` file and return its path.
+    fn write(&mut self, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.dir)?;
+        let file = self.dir.join(format!("{}.{ext}", self.stem));
+        // Owned before it is written: a write that fails part-way (a full disk) has already
+        // created the file.
+        self.written.push(file.clone());
+        std::fs::write(&file, bytes)?;
+        Ok(file)
+    }
+}
+
+impl Drop for EventFiles {
+    fn drop(&mut self) {
+        for file in &self.written {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// How long a dead host's event file is left where it is. A fire is detached, so the code block
+/// the file was staged for can outlive the host and still be about to read it; a block that has
+/// not opened its event after a day is not going to.
+#[cfg(feature = "supervisor")]
+const ORPHANED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove the [`EventFiles`] of hosts that are gone. A fire's files are removed by the host that
+/// staged them, when the code block exits — so a host that died or was restarted while a block
+/// was still running left them where nothing will ever look again.
+///
+/// Best-effort: a file that cannot be examined or removed is still there for the next start.
+#[cfg(feature = "supervisor")]
+pub(crate) fn sweep_orphaned_event_files(module_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(module_dir.join(LOGS_DIR)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(host) = name.to_str().and_then(event_file_host) else {
+            continue;
+        };
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|written| written.elapsed().is_ok_and(|age| age >= ORPHANED_AFTER));
+        if old && !adi_osext::pid_alive(host) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The pid of the host that staged `file_name`, if that is the name of one of a launch's
+/// [`EventFiles`]: `<name>.<pid>-<n>.payload` or `.headers`.
+#[cfg(feature = "supervisor")]
+fn event_file_host(file_name: &str) -> Option<u32> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if ext != PAYLOAD_EXT && ext != HEADERS_EXT {
+        return None;
+    }
+    let (_, launch) = stem.rsplit_once('.')?;
+    let (pid, n) = launch.split_once('-')?;
+    n.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
+/// A number no other call in this process is given: with the pid, what keeps the file names of
+/// one launch from colliding with those of another running beside it.
+fn next_unique() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Resolve `trigger` into a spawnable [`Launch`]: pick the interpreter for its runtime (staging
 /// a `ts` block to `src/<name>.ts`), export its identity and every setting, and — when the event
-/// carries one — write the payload file the block reads.
+/// carries them — write the payload and headers files the block reads, which the returned
+/// launch owns.
 ///
 /// # Errors
 /// [`Error::NoCode`] when the trigger has no code block, or [`Error::Io`] when the staged
@@ -120,13 +217,9 @@ pub(crate) fn launch(
     env.extend(extra_env(&trigger.manifest.extra));
 
     // The payload is written *before* the spawn so the code block always finds a complete file.
+    let mut event_files = EventFiles::new(module_dir, &trigger.name);
     if let Some(bytes) = payload {
-        let file = payload_path(module_dir, &trigger.name);
-        std::fs::create_dir_all(
-            file.parent()
-                .expect("payload path has the logs dir as parent"),
-        )?;
-        std::fs::write(&file, bytes)?;
+        let file = event_files.write(PAYLOAD_EXT, bytes)?;
         env.push(("ADI_PAYLOAD_FILE".to_string(), file.display().to_string()));
         if bytes.len() <= INLINE_PAYLOAD_MAX
             && let Ok(text) = std::str::from_utf8(bytes)
@@ -139,16 +232,17 @@ pub(crate) fn launch(
     // same way the payload is, so a code block can verify a provider's HMAC signature over a
     // header it couldn't see at all before this.
     if let Some(h) = headers {
-        let file = headers_path(module_dir, &trigger.name);
-        std::fs::create_dir_all(
-            file.parent()
-                .expect("headers path has the logs dir as parent"),
-        )?;
-        std::fs::write(&file, serde_json::to_vec(h).expect("header map serializes"))?;
+        let json = serde_json::to_vec(h).expect("header map serializes");
+        let file = event_files.write(HEADERS_EXT, &json)?;
         env.push(("ADI_HEADERS_FILE".to_string(), file.display().to_string()));
     }
 
-    Ok(Launch { program, args, env })
+    Ok(Launch {
+        program,
+        args,
+        env,
+        event_files,
+    })
 }
 
 /// Export a trigger's settings into its code block as `ADI_<KEY>`, uppercased with `-` folded
@@ -179,13 +273,32 @@ fn extra_env(extra: &BTreeMap<String, String>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Write a non-shell code block to `<module_dir>/src/<name>.<ext>` so its interpreter has a file
-/// to run, returning that path. Rewritten every launch: the manifest is the source of truth.
+/// Bring `<module_dir>/src/<name>.<ext>` in line with a non-shell code block so its interpreter
+/// has a file to run, returning that path. Done on every launch: the manifest is the source of
+/// truth.
+///
+/// Another launch of the same trigger may have an interpreter loading this very file right now,
+/// so it must never hold anything but a whole block. A module that already matches is left
+/// untouched, and a changed one is written beside it and renamed over it — writing in place
+/// truncates first, and a module loaded in that instant is empty.
 fn stage_source(module_dir: &Path, name: &str, code: &str, ext: &str) -> Result<PathBuf> {
     let dir = module_dir.join(SRC_DIR);
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(format!("{name}.{ext}"));
-    std::fs::write(&file, code)?;
+    if std::fs::read(&file).is_ok_and(|staged| staged == code.as_bytes()) {
+        return Ok(file);
+    }
+
+    let scratch = dir.join(format!(
+        "{name}.{ext}.{}-{}.tmp",
+        std::process::id(),
+        next_unique()
+    ));
+    let replaced = std::fs::write(&scratch, code).and_then(|()| std::fs::rename(&scratch, &file));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&scratch);
+    }
+    replaced?;
     Ok(file)
 }
 
@@ -205,7 +318,8 @@ pub(crate) fn open_log(module_dir: &Path, name: &str, append: bool) -> Result<st
 /// Spawn `trigger`'s code block detached: its own process group, in `$HOME` (a trigger shouldn't
 /// inherit the daemon's working directory), with its identity and the payload in the
 /// environment, and output redirected to the trigger's log (truncated — each fire replaces the
-/// last).
+/// last). The payload and headers files are this fire's own ([`EventFiles`]) and are removed
+/// once the code block exits.
 ///
 /// # Errors
 /// [`Error::NoCode`] when the trigger has no code block, [`Error::Io`] when the log/payload
@@ -240,11 +354,14 @@ pub(crate) fn fire(
         .spawn()
         .map_err(|e| Error::Launch(format!("couldn't spawn {}: {e}", spec.program)))?;
     let pid = child.id();
+    let event_files = spec.event_files;
     // Reaped on a thread of its own: this is the launch every event source funnels into
     // (`Triggers::fire`/`fire_event`), so on a long-running daemon a fire that is never waited
-    // on is a zombie left behind on every matching event, not a one-off leak.
+    // on is a zombie left behind on every matching event, not a one-off leak. The event files
+    // are held across the wait because the block may open them at any point until it exits.
     std::thread::spawn(move || {
         let _ = child.wait();
+        drop(event_files);
     });
     Ok(Firing {
         pid,
@@ -286,6 +403,8 @@ pub(crate) fn read_log(module_dir: &Path, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
     use super::*;
     use crate::trigger::{KIND_BACKGROUND, RUNTIME_SH, TriggerManifest};
     use crate::{HOOK_SECRET_EXTRA, HOOK_SECRET_REF_EXTRA};
@@ -331,6 +450,33 @@ mod tests {
         );
     }
 
+    /// Poll until `pred` holds. The budget is generous because what is waited on is a real
+    /// process, which a machine busy with the rest of the workspace's suites can starve for
+    /// seconds.
+    fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
+        for _ in 0..1500 {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// The payload and headers files present under `dir`'s logs, by file name.
+    fn event_files(dir: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(dir.join(LOGS_DIR)) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".payload") || name.ends_with(".headers"))
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn firing_without_code_is_refused() {
         let dir = scratch_dir("nocode");
@@ -369,10 +515,6 @@ mod tests {
             "printf '%s|' \"$ADI_PAYLOAD\"; cat \"$ADI_PAYLOAD_FILE\"",
         );
         let firing = fire(&dir, &t, Some(b"{\"x\":1}"), None, None, &[]).expect("fire");
-        assert_eq!(
-            std::fs::read(payload_path(&dir, "hook")).expect("payload file"),
-            b"{\"x\":1}"
-        );
         let text = wait_for_log(&firing.log, |s| s.contains('|') && s.len() > 8);
         assert_eq!(text, "{\"x\":1}|{\"x\":1}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -391,10 +533,6 @@ mod tests {
         let text = wait_for_log(&firing.log, |s| !s.is_empty());
         let got: HashMap<String, String> = serde_json::from_str(&text).expect("json headers");
         assert_eq!(got, headers);
-        assert_eq!(
-            std::fs::read(headers_path(&dir, "hook")).expect("headers file"),
-            serde_json::to_vec(&headers).unwrap()
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -406,7 +544,198 @@ mod tests {
         let t = trigger("hook", "printf '%s' \"${ADI_HEADERS_FILE:-unset}\"");
         let firing = fire(&dir, &t, None, None, None, &[]).expect("fire");
         assert_eq!(wait_for_log(&firing.log, |s| !s.is_empty()), "unset");
-        assert!(!headers_path(&dir, "hook").exists());
+        assert_eq!(event_files(&dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two deliveries to one trigger, the second landing before the first's code block has read
+    /// its event — a burst of webhooks, a replayed batch. Each block must read the delivery it
+    /// was fired for: handed a path every fire shares, both would read the later one, and a
+    /// block would check one delivery's signature header against the other's body.
+    #[test]
+    fn overlapping_fires_each_read_their_own_payload_and_headers() {
+        let dir = scratch_dir("overlap");
+        let gate = dir.join("gate");
+        let out = dir.join("out");
+        // Held at the gate until both fires have landed, so which block reads first is not
+        // left to timing.
+        let t = trigger(
+            "hook",
+            "until [ -e \"$GATE\" ]; do sleep 0.02; done\n\
+             printf '%s|%s\\n' \"$(cat \"$ADI_PAYLOAD_FILE\")\" \"$(cat \"$ADI_HEADERS_FILE\")\" >> \"$OUT\"",
+        );
+        let run_env = vec![
+            ("GATE".to_string(), gate.display().to_string()),
+            ("OUT".to_string(), out.display().to_string()),
+        ];
+        let delivery = |id: &str| HashMap::from([("x-delivery".to_string(), id.to_string())]);
+
+        fire(
+            &dir,
+            &t,
+            Some(b"first"),
+            Some(&delivery("1")),
+            None,
+            &run_env,
+        )
+        .expect("first fire");
+        fire(
+            &dir,
+            &t,
+            Some(b"second"),
+            Some(&delivery("2")),
+            None,
+            &run_env,
+        )
+        .expect("second fire");
+        std::fs::write(&gate, b"").expect("open the gate");
+
+        let read = || {
+            let mut lines: Vec<String> = std::fs::read_to_string(&out)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            lines.sort();
+            lines
+        };
+        assert!(
+            wait_until(|| read().len() == 2),
+            "both code blocks should have reported; got {:?}",
+            read()
+        );
+        assert_eq!(
+            read(),
+            vec![
+                "first|{\"x-delivery\":\"1\"}".to_string(),
+                "second|{\"x-delivery\":\"2\"}".to_string(),
+            ]
+        );
+        assert!(
+            wait_until(|| event_files(&dir).is_empty()),
+            "a fire's files should go once its code block has exited; left: {:?}",
+            event_files(&dir)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file a launch exports to its code block, by the variable it is exported under.
+    fn exported_file(spec: &Launch, var: &str) -> PathBuf {
+        let (_, file) = spec
+            .env
+            .iter()
+            .find(|(key, _)| key == var)
+            .unwrap_or_else(|| panic!("{var} is not exported"));
+        PathBuf::from(file)
+    }
+
+    /// The handover itself, without a process in the way: each launch's files are complete by
+    /// the time it is built, are no other launch's, and last exactly as long as it does.
+    #[test]
+    fn a_launch_stages_event_files_of_its_own_and_removes_them_when_dropped() {
+        let dir = scratch_dir("own-files");
+        let t = trigger("hook", "true");
+        let headers =
+            HashMap::from([("x-hub-signature-256".to_string(), "sha256=abc".to_string())]);
+
+        let first = launch(&dir, &t, Some(b"one"), Some(&headers), None, &[]).expect("launch");
+        let second = launch(&dir, &t, Some(b"two"), None, None, &[]).expect("launch");
+        let first_payload = exported_file(&first, "ADI_PAYLOAD_FILE");
+        let first_headers = exported_file(&first, "ADI_HEADERS_FILE");
+        let second_payload = exported_file(&second, "ADI_PAYLOAD_FILE");
+        assert_eq!(std::fs::read(&first_payload).expect("payload"), b"one");
+        assert_eq!(std::fs::read(&second_payload).expect("payload"), b"two");
+        assert_eq!(
+            std::fs::read(&first_headers).expect("headers"),
+            serde_json::to_vec(&headers).unwrap()
+        );
+
+        drop(first);
+        assert!(!first_payload.exists() && !first_headers.exists());
+        assert_eq!(
+            std::fs::read(&second_payload).expect("payload"),
+            b"two",
+            "another launch's files are not this one's to remove"
+        );
+        drop(second);
+        assert_eq!(event_files(&dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fire that never starts has no exit to clear its files at, so it must not leave them:
+    /// every delivery to a trigger whose interpreter is missing would add two more.
+    #[test]
+    fn a_fire_that_fails_to_start_leaves_no_event_files() {
+        let dir = scratch_dir("failed-start");
+        let t = trigger("hook", "true");
+        let headers = HashMap::from([("x-delivery".to_string(), "1".to_string())]);
+        // A directory where the log belongs: the event is staged, then the log cannot be opened.
+        std::fs::create_dir_all(log_path(&dir, "hook")).expect("block the log");
+
+        assert!(matches!(
+            fire(&dir, &t, Some(b"{}"), Some(&headers), None, &[]),
+            Err(Error::Io(_))
+        ));
+        assert_eq!(event_files(&dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pid no process can have: above every platform's limit, and still a valid `pid_t`.
+    #[cfg(feature = "supervisor")]
+    const NO_SUCH_PID: u32 = i32::MAX.cast_unsigned();
+
+    /// Plant `name` under `dir`'s logs, last written `age` ago.
+    #[cfg(feature = "supervisor")]
+    fn plant(dir: &Path, name: &str, age: Duration) {
+        let logs = dir.join(LOGS_DIR);
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        let file = std::fs::File::create(logs.join(name)).expect("plant");
+        file.set_modified(SystemTime::now() - age)
+            .expect("backdate");
+    }
+
+    /// What a host that died mid-fire leaves is cleared, and nothing else is: not the files of a
+    /// host still running, not those a detached code block may yet read, and none of the other
+    /// things kept beside them.
+    #[cfg(feature = "supervisor")]
+    #[test]
+    fn the_sweep_takes_only_old_event_files_of_hosts_that_are_gone() {
+        let dir = scratch_dir("sweep");
+        let old = ORPHANED_AFTER + Duration::from_secs(60);
+        let recent = Duration::from_secs(60);
+        let me = std::process::id();
+
+        for orphaned in [
+            format!("hook.{NO_SUCH_PID}-0.payload"),
+            format!("hook.{NO_SUCH_PID}-0.headers"),
+            format!("dotted.name-2.{NO_SUCH_PID}-41.payload"),
+        ] {
+            plant(&dir, &orphaned, old);
+        }
+        let mut kept = vec![
+            (format!("hook.{NO_SUCH_PID}-1.payload"), recent),
+            (format!("hook.{me}-0.payload"), old),
+            (format!("hook.{me}-0.headers"), old),
+            ("hook.payload".to_string(), old),
+            ("hook.headers".to_string(), old),
+            (format!("hook.{NO_SUCH_PID}-0.log"), old),
+            ("hook.log".to_string(), old),
+        ];
+        for (name, age) in &kept {
+            plant(&dir, name, *age);
+        }
+
+        sweep_orphaned_event_files(&dir);
+
+        let mut left: Vec<String> = std::fs::read_dir(dir.join(LOGS_DIR))
+            .expect("logs dir")
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        left.sort();
+        kept.sort();
+        let kept: Vec<String> = kept.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(left, kept);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -521,6 +850,71 @@ mod tests {
             std::fs::read_to_string(&staged).expect("staged module"),
             "console.log('hi');\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every launch of a `ts` trigger stages its module again, and that launch may be a second
+    /// fire whose `bun` is about to load the same file. An unchanged block has to be left alone:
+    /// writing it again truncates it first, and a module loaded in that instant is empty.
+    #[test]
+    fn restaging_an_unchanged_block_leaves_the_module_alone() {
+        let dir = scratch_dir("ts-unchanged");
+        let mut t = trigger("poller", "console.log('hi');\n");
+        t.manifest.runtime = RUNTIME_TS.into();
+        launch(&dir, &t, None, None, None, &[]).expect("launch");
+
+        let staged = dir.join(SRC_DIR).join("poller.ts");
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .expect("open the staged module")
+            .set_modified(long_ago)
+            .expect("backdate it");
+
+        launch(&dir, &t, None, None, None, &[]).expect("launch again");
+        assert_eq!(
+            std::fs::metadata(&staged)
+                .and_then(|meta| meta.modified())
+                .expect("mtime"),
+            long_ago,
+            "a module that already matches its block must not be written again"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An edited block does have to be written, and the same reader must still never find it
+    /// half-done: the new module replaces the old one whole, so a `bun` that had already opened
+    /// the file reads all of the block it was launched for.
+    #[test]
+    fn restaging_an_edited_block_replaces_the_module_whole() {
+        let dir = scratch_dir("ts-edited");
+        let mut t = trigger("poller", "console.log('before');\n");
+        t.manifest.runtime = RUNTIME_TS.into();
+        launch(&dir, &t, None, None, None, &[]).expect("launch");
+
+        let staged = dir.join(SRC_DIR).join("poller.ts");
+        let mut loading = std::fs::File::open(&staged).expect("open the staged module");
+
+        t.manifest.code = "console.log('after');\n".into();
+        launch(&dir, &t, None, None, None, &[]).expect("launch the edited block");
+
+        let mut loaded = String::new();
+        loading.read_to_string(&mut loaded).expect("read");
+        assert_eq!(
+            loaded, "console.log('before');\n",
+            "a module already being loaded must not change under its reader"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&staged).expect("staged module"),
+            "console.log('after');\n"
+        );
+        let left: Vec<String> = std::fs::read_dir(dir.join(SRC_DIR))
+            .expect("src dir")
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        assert_eq!(left, vec!["poller.ts".to_string()], "nothing else is left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -253,6 +253,10 @@ impl Triggers {
     /// gating belongs to the event source (a manual fire is an explicit user action and always
     /// allowed).
     ///
+    /// Both files are written for this fire alone, so deliveries that overlap never read each
+    /// other's, and they are removed when the code block exits — a block that leaves work
+    /// running behind it must have read them by then.
+    ///
     /// # Errors
     /// [`Error::NotFound`] for an unregistered name, plus everything the spawn can return
     /// ([`Error::NoCode`], [`Error::Io`], [`Error::Launch`]).
