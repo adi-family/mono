@@ -348,6 +348,7 @@ test("the enabled switch re-saves the whole definition with only the flag change
     extra: { a: "1" },
     events: ["adi.**"],
     trigger_on: ["adin"],
+    expected_updated_at: 2,
   });
   assert.deepEqual(enabledBody(base, true), {
     name: "deploy-hook",
@@ -361,7 +362,10 @@ test("the enabled switch re-saves the whole definition with only the flag change
     extra: {},
     events: [],
     trigger_on: [],
+    expected_updated_at: 2,
   });
+  // Written by hand, a definition has no stamp, and 0 would say that it must not be there.
+  assert.equal(enabledBody({ ...base, updated_at: 0 }, true).expected_updated_at, undefined);
 });
 
 test("a draft is checked for the problems that would fail or mislead", () => {
@@ -383,6 +387,12 @@ test("a draft is checked for the problems that would fail or mislead", () => {
     draftProblem({ ...emptyDraft, name: "x", kind: "event", events: "adi.tasks.*" }),
     null,
   );
+  const taken = ["deploy-hook", "nightly"];
+  assert.equal(
+    draftProblem({ ...emptyDraft, name: " Nightly ", kind: "webhook" }, taken),
+    "A trigger named “nightly” already exists. Open that one, or pick another name.",
+  );
+  assert.equal(draftProblem({ ...emptyDraft, name: "nightly-2", kind: "webhook" }, taken), null);
 });
 
 test("the code hint says how the block is launched and where its input arrives", () => {

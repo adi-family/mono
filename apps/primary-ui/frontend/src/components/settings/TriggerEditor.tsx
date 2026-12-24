@@ -289,26 +289,32 @@ function RelayGroup({
 export function TriggerEditor({
   source,
   state,
+  name,
   trigger,
   initialPreset,
   busy,
   error,
   onSave,
+  onEdited,
 }: {
   source?: string;
   state: TriggersState;
-  /** The trigger being edited; absent for a new one. */
+  /** The trigger being edited; `null` for a new one. */
+  name: string | null;
+  /** That trigger as it is stored now; absent once it is deleted. */
   trigger?: Trigger;
   initialPreset?: string | null;
   busy: boolean;
   error: string | null;
   /** Resolves to the trigger as the machine stored it, or to nothing when the save failed. */
   onSave: (body: SaveTrigger) => Promise<Trigger | undefined>;
+  /** Hears whether the form of a stored trigger holds edits. */
+  onEdited: (edited: boolean) => void;
 }) {
   const presets = state.presets ?? [];
   // The draft as it was when it last agreed with the machine, and the version it agreed with.
-  const [base, setBase] = useState<{ draft: TriggerDraft; updatedAt?: number }>(() => {
-    if (trigger) return { draft: draftOf(trigger), updatedAt: trigger.updated_at };
+  const [base, setBase] = useState<{ draft: TriggerDraft; version?: Trigger }>(() => {
+    if (trigger) return { draft: draftOf(trigger), version: trigger };
     const preset = presets.find((item) => item.id === initialPreset);
     return { draft: preset ? applyPreset(emptyDraft, preset) : emptyDraft };
   });
@@ -327,7 +333,8 @@ export function TriggerEditor({
     mode: "onSubmit",
     reValidateMode: "onSubmit",
     resolver: (values): ResolverResult<TriggerDraft> => {
-      const found = draftProblem(values);
+      const taken = name === null ? state.triggers.map((item) => item.name) : [];
+      const found = draftProblem(values, taken);
       if (found)
         return { values: {}, errors: { root: { validate: { type: "validate", message: found } } } };
       return { values, errors: {} };
@@ -387,30 +394,54 @@ export function TriggerEditor({
       .map((id) => ({ id, name: id })),
   ];
   const fields = settingFields(draft, presets);
-  const body = saveBody(draft, presets);
-  const changed =
-    !trigger || JSON.stringify(body) !== JSON.stringify(saveBody(base.draft, presets));
   const eventTypes = state.event_types ?? [];
 
-  // A form without edits shows what is stored now: saving from it must not put an older definition
-  // back.
-  useLayoutEffect(() => {
-    if (!trigger || changed || trigger.updated_at === base.updatedAt) return;
-    const stored = draftOf(trigger);
-    reset(stored);
-    setBase({ draft: stored, updatedAt: trigger.updated_at });
-  }, [trigger?.updated_at]);
+  const bodyOf = (values: TriggerDraft) => JSON.stringify(saveBody(values, presets));
+  // The stamp counts seconds, and stays as it was when a project's rename changes the definition.
+  const versionOf = (stored?: Trigger) =>
+    stored && `${stored.updated_at} ${bodyOf(draftOf(stored))}`;
+  const changed = name === null || bodyOf(draft) !== bodyOf(base.draft);
+  // Stored since by somebody else. While a save is under way, it may be that save.
+  const newer = !busy && versionOf(trigger) !== versionOf(base.version) ? trigger : undefined;
+  const deleted = name !== null && !trigger;
+  // A secret that was kept in the definition is never sent here, so it cannot be put back.
+  const secretLost =
+    draft.kind === "webhook" &&
+    base.version?.hook_secret_status === "inline" &&
+    !draft.extra.secret?.trim();
+  const notice = newer
+    ? "This trigger was changed since you opened it."
+    : deleted
+      ? "This trigger was deleted since you opened it. Create it again to keep your edits." +
+        (secretLost ? " Its secret is gone: enter one, or anyone can call the webhook." : "")
+      : null;
 
-  async function save(values: TriggerDraft) {
-    const stored = await onSave(saveBody(values, presets));
+  function load(version: Trigger) {
+    const stored = draftOf(version);
+    reset(stored);
+    setBase({ draft: stored, version });
+  }
+
+  // A form without edits shows what is stored now: saving from it must not put an older definition
+  // back. That is settled when the stored one changes and not when the last edit is undone, or an
+  // undo too many would swap the text and leave nothing to redo.
+  useLayoutEffect(() => {
+    if (!trigger || versionOf(trigger) === versionOf(base.version)) return;
+    if (!changed || bodyOf(draft) === bodyOf(draftOf(trigger))) load(trigger);
+  }, [versionOf(trigger)]);
+
+  // Once the trigger is deleted this is settled: the form stays, even if its edits are undone.
+  useEffect(() => {
+    if (trigger) onEdited(changed);
+  }, [!trigger, changed]);
+
+  async function save(values: TriggerDraft, expected_updated_at?: number) {
+    const stored = await onSave({ ...saveBody(values, presets), expected_updated_at });
     if (!stored) return;
     // The answer does not fill the form in again: it lacks a webhook's secret, and more may have
     // been typed by now. But the endpoint a relay gave the trigger comes from nowhere else.
     const relay_endpoint = stored.extra?.relay_endpoint ?? "";
-    setBase({
-      draft: { ...values, extra: { ...values.extra, relay_endpoint } },
-      updatedAt: stored.updated_at,
-    });
+    setBase({ draft: { ...values, extra: { ...values.extra, relay_endpoint } }, version: stored });
     setValue("extra", { ...getValues("extra"), relay_endpoint });
   }
 
@@ -437,7 +468,10 @@ export function TriggerEditor({
       // The form reports its own problems, in one place and in words that name the fix.
       noValidate
       className="space-y-8"
-      onSubmit={handleSubmit(save)}
+      // Never the stamp of `trigger`: that is what the list shows by now, not what was edited here.
+      onSubmit={handleSubmit((values) =>
+        save(values, trigger ? base.version?.updated_at || undefined : 0),
+      )}
     >
       {presets.length > 0 && (
         <Group
@@ -471,7 +505,7 @@ export function TriggerEditor({
         <Field
           label="Name"
           hint={
-            trigger ? (
+            name !== null ? (
               "The name is the trigger's file, so it cannot be changed."
             ) : draft.kind === "webhook" && draft.name.trim() ? (
               <>
@@ -488,7 +522,7 @@ export function TriggerEditor({
               {...controlProps}
               mono
               required
-              readOnly={!!trigger}
+              readOnly={name !== null}
               autoComplete="off"
               spellCheck={false}
               placeholder="deploy-hook"
@@ -804,11 +838,50 @@ export function TriggerEditor({
       </Field>
 
       <div className="flex flex-wrap items-center gap-3 border-t pt-5">
+        {notice && (
+          <div className="flex basis-full flex-wrap items-center gap-x-3 gap-y-2">
+            <p
+              role="alert"
+              data-slot="trigger-form-notice"
+              className="text-muted-foreground text-sm"
+            >
+              {notice}
+            </p>
+            {newer && (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  title="Your edits are dropped."
+                  onClick={() => load(newer)}
+                >
+                  Load the new version
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  title="The new version is replaced by what is here."
+                  onClick={handleSubmit((values) => save(values))}
+                >
+                  Save anyway
+                </Button>
+              </>
+            )}
+          </div>
+        )}
         <Button
           type="submit"
           data-slot="trigger-save"
-          disabled={busy || !changed}
-          disabledReason={busy ? "The trigger is being saved." : "There are no changes to save."}
+          disabled={busy || !!newer || !(changed || deleted)}
+          disabledReason={
+            busy
+              ? "The trigger is being saved."
+              : newer
+                ? "Choose what to do with the new version first."
+                : "There are no changes to save."
+          }
         >
           {busy && <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />}
           {busy ? "Saving…" : trigger ? "Save changes" : "Create trigger"}

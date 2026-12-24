@@ -5,9 +5,15 @@ import { test, type TestContext } from "node:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate, type NavigateFunction } from "react-router-dom";
 
-import { triggerHref, triggersKey, type SaveTrigger, type Trigger } from "../../lib/triggers";
+import {
+  newTriggerHref,
+  triggerHref,
+  triggersKey,
+  type SaveTrigger,
+  type Trigger,
+} from "../../lib/triggers";
 import { TriggersSettings } from "./TriggersSettings";
 
 const hook: Trigger = {
@@ -23,21 +29,38 @@ const hook: Trigger = {
 /** A machine whose triggers other people and agents save as well. */
 class Machine {
   triggers = [hook];
+  /** What it was asked to save. */
+  saves: SaveTrigger[] = [];
+  /** Whether it predates the stamp on a save, and so accepts every one. */
+  older = false;
+  /** Whether its answers to saves get lost on the way. */
+  unheard = false;
+  /** Whether it fails to say which triggers it has. */
+  silent = false;
   /** Why it runs nothing by hand, if it does not. */
   refusal?: string;
+  private now = hook.updated_at;
   private asked = 0;
   private held?: Promise<void>;
 
   /** Stores a definition a minute after the one before it. */
-  store(definition: Partial<SaveTrigger> & { name: string }) {
+  store(definition: Partial<Trigger> & { name: string }) {
     const { name } = definition;
     const before = this.triggers.find((trigger) => trigger.name === name) ?? hook;
-    const stored = { ...before, ...definition, updated_at: before.updated_at + 60 };
+    const stored = { ...before, ...definition, updated_at: (this.now += 60) };
     const relay = stored.extra?.relay;
     // Another relay gives the trigger another endpoint. Otherwise it is the one the save carries.
     if (relay && relay !== before.extra?.relay)
       stored.extra = { ...stored.extra, relay_endpoint: `on-${relay}` };
     this.triggers = [...this.triggers.filter((trigger) => trigger.name !== name), stored];
+  }
+
+  private save({ expected_updated_at: expected, ...definition }: SaveTrigger) {
+    const current = this.triggers.find((trigger) => trigger.name === definition.name);
+    const met = expected === 0 ? !current : expected === current?.updated_at;
+    if (expected !== undefined && !met && !this.older) return false;
+    this.store(definition);
+    return true;
   }
 
   /** Keeps the answers to saves back until the function it returns is called. */
@@ -53,12 +76,17 @@ class Machine {
     const state = { triggers: this.triggers, kinds: [{ id: "webhook", label: "On a call" }] };
     switch (path) {
       case "/triggers":
-        return [200, state];
+        return this.silent ? [502, { error: "no answer" }] : [200, state];
       case "/triggers/save":
-        this.store(body);
+        this.saves.push(body);
+        if (!this.save(body)) return [409, { error: `trigger ${body.name} is not as it was` }];
+        if (this.unheard) throw new TypeError("Failed to fetch");
+        return [200, { ...state, triggers: this.triggers }];
+      case "/triggers/delete":
+        this.triggers = this.triggers.filter((trigger) => trigger.name !== body.name);
         return [200, { ...state, triggers: this.triggers }];
       case "/triggers/fire":
-        return this.refusal ? [400, { error: this.refusal }] : [200, { message: "Fired.", state }];
+        return this.refusal ? [409, { error: this.refusal }] : [200, { message: "Fired.", state }];
       case "/triggers/log":
         return [200, { name: body.name, fired: true, output: "It ran." }];
       case "/projects":
@@ -72,8 +100,8 @@ class Machine {
     this.asked += 1;
     const path = url.replace("/api/app", "");
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (path === "/triggers/save") await this.held;
     const [status, data] = this.answer(path, body);
+    if (path === "/triggers/save") await this.held;
     return Response.json(data, { status });
   };
 
@@ -100,6 +128,7 @@ class FakeNode {
   hidden?: string;
   disabled?: string;
   "data-slot"?: string;
+  "aria-label"?: string;
   parentNode?: FakeNode;
   children: FakeNode[] = [];
   listeners: { type: string; listener: (event: object) => void }[] = [];
@@ -112,6 +141,8 @@ class FakeNode {
     this.listeners.push({ type, listener });
   }
   removeEventListener() {}
+  showModal() {}
+  close() {}
   setAttribute(name: string, value: string) {
     Object.assign(this, { [name]: value });
   }
@@ -151,16 +182,16 @@ class FakeNode {
     for (let node: FakeNode | undefined = this; node; node = node.parentNode)
       for (const on of node.listeners) if (on.type === type) on.listener(event);
   }
-  /** The props React drew the node with: it hears typing only from a real DOM. */
-  get props(): Record<string, (event: object) => void> {
+  /** The props React drew the node with: it hears typing and picks an option only in a real DOM. */
+  get props(): { value: string; onChange: (event: object) => void } {
     return Object.entries(this).find(([key]) => key.startsWith("__reactProps$"))![1];
   }
 }
 
 const storage = () => ({ getItem: () => null, setItem() {} });
 
-/** Opens a page of the triggers of `machine`. */
-async function openTriggers(context: TestContext, machine: Machine, address: string) {
+/** Opens pages of the triggers of `machine` one after the other, and stays on the last. */
+async function openTriggers(context: TestContext, machine: Machine, ...addresses: string[]) {
   const document = {
     nodeType: 9,
     body: undefined as FakeNode | undefined,
@@ -184,6 +215,7 @@ async function openTriggers(context: TestContext, machine: Machine, address: str
       clearTimeout() {},
     },
     fetch: machine.fetch,
+    HTMLElement: class {},
   };
   const originals = Object.keys(globals).map(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
@@ -204,11 +236,16 @@ async function openTriggers(context: TestContext, machine: Machine, address: str
     await act(async () => void action());
     await machine.settle();
   }
+  let navigate!: NavigateFunction;
+  function Triggers() {
+    navigate = useNavigate();
+    return <TriggersSettings />;
+  }
   await step(() =>
     root.render(
       <QueryClientProvider client={cache}>
-        <MemoryRouter initialEntries={[address]}>
-          <TriggersSettings />
+        <MemoryRouter initialEntries={addresses}>
+          <Triggers />
         </MemoryRouter>
       </QueryClientProvider>,
     ),
@@ -223,12 +260,17 @@ async function openTriggers(context: TestContext, machine: Machine, address: str
     get(`${tag} ${label}`, (node) => node.tagName === tag && node.textContent === label);
   const field = (name: string) =>
     get(`a field ${name}`, (node) => node.name === name || node["data-slot"] === name);
+  const canPress = (label: string) => labelled("button", label).disabled === undefined;
+  const submit = () => step(() => get("a form", (node) => node.tagName === "form").fire("submit"));
   return {
     step,
     /** The list is read again, as it is every five seconds. */
     poll: () => step(() => cache.refetchQueries({ queryKey: triggersKey() })),
     text: (slot: string) => tab.find((node) => node["data-slot"] === slot)?.textContent,
-    value: (name: string) => field(name).value,
+    value(name: string) {
+      const node = field(name);
+      return node.tagName === "select" ? node.props.value : node.value;
+    },
     type: (name: string, value: string) =>
       step(() => {
         const node = field(name);
@@ -236,13 +278,20 @@ async function openTriggers(context: TestContext, machine: Machine, address: str
         node.props.onChange({ target: node, currentTarget: node });
       }),
     follow: (label: string) => step(() => labelled("a", label).fire("click")),
+    back: () => step(() => navigate(-1)),
+    /** Turns a trigger on or off in the list. */
+    flip: (name: string) =>
+      step(() =>
+        get(`a switch for ${name}`, (node) => node["aria-label"] === `${name} enabled`).fire(
+          "click",
+        ),
+      ),
+    submit,
+    canPress,
     press(label: string) {
       const button = labelled("button", label);
-      assert.equal(button.disabled, undefined, `${label} can be pressed`);
-      if (button.type !== "submit") return step(() => button.fire("click"));
-      let form = button;
-      while (form.tagName !== "form") form = form.parentNode!;
-      return step(() => form.fire("submit"));
+      assert.ok(canPress(label), `${label} can be pressed`);
+      return button.type === "submit" ? submit() : step(() => button.fire("click"));
     },
   };
 }
@@ -288,11 +337,25 @@ test("what is typed while a save is under way is still there to save", async (co
   const answer = machine.hold();
   await page.press("Save changes");
   await page.type("code", "echo two");
-  await page.step(answer);
+  // The list has the save before its answer is here. It is nobody else's.
+  await page.poll();
   assert.equal(machine.triggers[0].code, "echo one");
+  assert.equal(page.text("trigger-form-notice"), undefined);
+  await page.step(answer);
   assert.equal(page.value("code"), "echo two");
   await page.press("Save changes");
   assert.equal(machine.triggers[0].code, "echo two");
+});
+
+test("another trigger's page starts with that trigger's definition", async (context) => {
+  const machine = new Machine();
+  machine.store({ name: "nightly", code: "echo night" });
+  const addresses = ["deploy-hook", "nightly"].map((name) => triggerHref(name));
+  const page = await openTriggers(context, machine, ...addresses);
+  await page.type("code", "echo day");
+  await page.back();
+  assert.equal(page.value("name"), "deploy-hook");
+  assert.equal(page.value("code"), "echo deploy");
 });
 
 test("a saved form has the address the relay gave the trigger, and the next save keeps it", async (context) => {
@@ -311,7 +374,7 @@ test("a saved form has the address the relay gave the trigger, and the next save
 
 test("a failure is shown over the log while the log is open", async (context) => {
   const machine = new Machine();
-  machine.refusal = "trigger `deploy-hook` has no code block to run";
+  machine.refusal = "trigger `deploy-hook` is still running";
   const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
   await page.press("Fire once");
   assert.equal(page.text("trigger-form-error"), machine.refusal);
@@ -320,4 +383,253 @@ test("a failure is shown over the log while the log is open", async (context) =>
   await page.follow("Log");
   await page.press("Fire once");
   assert.equal(page.text("trigger-error"), machine.refusal);
+});
+
+const changed = "This trigger was changed since you opened it.";
+const deleted = "This trigger was deleted since you opened it. Create it again to keep your edits.";
+
+test("a save over somebody else's change is refused and keeps what was typed", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  // The page has not heard of it yet.
+  machine.store({ name: "deploy-hook", code: "echo theirs" });
+  await page.press("Save changes");
+  assert.equal(machine.saves[0].expected_updated_at, hook.updated_at);
+  assert.equal(machine.triggers[0].code, "echo theirs");
+  assert.equal(page.value("code"), "echo mine");
+  assert.equal(page.text("trigger-form-notice"), changed);
+  assert.equal(page.text("trigger-form-error"), undefined, "it is said once");
+
+  await page.press("Save anyway");
+  assert.equal(machine.triggers[0].code, "echo mine");
+  assert.equal(page.text("trigger-form-notice"), undefined);
+  assert.equal(page.text("trigger-notice"), "Saved “deploy-hook”.");
+});
+
+test("the new version is loaded only when that is asked for", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  machine.store({ name: "deploy-hook", code: "echo theirs" });
+  await page.poll();
+  assert.equal(page.value("code"), "echo mine");
+  assert.equal(page.text("trigger-form-notice"), changed);
+  // A save would still name the version the edits were made to, not the one in the list by now.
+  assert.equal(page.canPress("Save changes"), false);
+  await page.submit();
+  assert.equal(machine.saves[0].expected_updated_at, hook.updated_at);
+  assert.equal(machine.triggers[0].code, "echo theirs");
+
+  await page.press("Load the new version");
+  assert.equal(page.value("code"), "echo theirs");
+  assert.equal(page.text("trigger-form-notice"), undefined);
+  await page.type("code", "echo both");
+  await page.press("Save changes");
+  assert.equal(machine.triggers[0].code, "echo both");
+});
+
+test("an older machine takes every save, so the page itself asks about a change it knows of", async (context) => {
+  const machine = new Machine();
+  machine.older = true;
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  machine.store({ name: "deploy-hook", code: "echo theirs" });
+  await page.press("Save changes");
+  assert.equal(machine.triggers[0].code, "echo mine", "as before");
+  assert.equal(page.text("trigger-notice"), "Saved “deploy-hook”.");
+
+  await page.type("code", "echo mine again");
+  machine.store({ name: "deploy-hook", code: "echo theirs again" });
+  await page.poll();
+  assert.equal(page.text("trigger-form-notice"), changed);
+  assert.equal(page.canPress("Save changes"), false);
+});
+
+test("a refusal is shown when the list cannot say what has changed", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  machine.store({ name: "deploy-hook", code: "echo theirs" });
+  machine.silent = true;
+  await page.press("Save changes");
+  assert.equal(page.text("trigger-form-error"), "trigger deploy-hook is not as it was");
+});
+
+test("a definition written by hand has no stamp to check a save against", async (context) => {
+  const machine = new Machine();
+  machine.triggers = [{ ...hook, updated_at: 0 }];
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  await page.press("Save changes");
+  assert.equal(machine.triggers[0].code, "echo mine");
+});
+
+test("a change is noticed by the stamp alone, and without it", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  // A project got another name, and the triggers filed under it follow.
+  machine.triggers = [{ ...hook, project: "site" }];
+  await page.poll();
+  assert.equal(page.value("project"), "site");
+  await page.type("code", "echo mine");
+  machine.triggers = [{ ...hook, project: "website" }];
+  await page.poll();
+  assert.equal(page.text("trigger-form-notice"), changed);
+  await page.press("Save anyway");
+  assert.equal(page.text("trigger-form-notice"), undefined);
+
+  // Another secret is no difference that the page is told of.
+  await page.type("code", "echo mine again");
+  machine.store({ name: "deploy-hook" });
+  await page.press("Save changes");
+  assert.equal(page.text("trigger-form-notice"), changed);
+});
+
+test("undoing the edits does not swap the text for the new version", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  machine.store({ name: "deploy-hook", code: "echo theirs" });
+  await page.poll();
+  await page.type("code", "echo deploy");
+  await page.poll();
+  assert.equal(page.value("code"), "echo deploy");
+  assert.equal(page.text("trigger-form-notice"), changed);
+});
+
+test("a save whose answer got lost is not taken for somebody else's", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  machine.unheard = true;
+  await page.press("Save changes");
+  assert.equal(page.text("trigger-form-error"), "Failed to fetch");
+  machine.unheard = false;
+  await page.press("Save changes");
+  assert.equal(page.text("trigger-form-notice"), undefined);
+  assert.equal(page.text("trigger-form-error"), undefined);
+  assert.equal(page.canPress("Save changes"), false, "it is saved");
+});
+
+test("a new trigger does not replace the one that has its name", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, newTriggerHref);
+  await page.type("name", "Deploy-Hook");
+  await page.type("kind", "webhook");
+  await page.press("Create trigger");
+  assert.equal(
+    page.text("trigger-form-error"),
+    "A trigger named “deploy-hook” already exists. Open that one, or pick another name.",
+  );
+  assert.equal(machine.saves.length, 0);
+
+  // This one was created since the page last read the list.
+  await page.type("name", "nightly");
+  machine.store({ name: "nightly", code: "echo theirs" });
+  await page.press("Create trigger");
+  assert.equal(machine.saves[0].expected_updated_at, 0);
+  assert.equal(page.text("trigger-form-error"), "trigger nightly is not as it was");
+
+  await page.type("name", "weekly");
+  await page.press("Create trigger");
+  assert.equal(page.text("trigger-notice"), "Created “weekly”.");
+  assert.deepEqual(
+    machine.triggers.map((trigger) => [trigger.name, trigger.code]),
+    [
+      ["deploy-hook", "echo deploy"],
+      ["nightly", "echo theirs"],
+      ["weekly", ""],
+    ],
+  );
+});
+
+test("a trigger deleted elsewhere leaves its form while that has edits", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  machine.triggers = [];
+  await page.press("Save changes");
+  assert.equal(machine.triggers.length, 0, "the save was meant for a trigger that is there");
+  assert.equal(page.value("code"), "echo mine");
+  assert.equal(page.text("trigger-status"), "Deleted");
+  assert.equal(page.text("trigger-form-notice"), deleted);
+
+  // Undoing the edits is no reason to take the form away.
+  await page.type("code", "echo deploy");
+  assert.equal(page.canPress("Create trigger"), true);
+  await page.type("code", "echo mine");
+  await page.press("Create trigger");
+  assert.equal(machine.saves[1].expected_updated_at, 0);
+  assert.equal(machine.triggers[0].code, "echo mine");
+  assert.equal(page.text("trigger-notice"), "Created “deploy-hook”.");
+  assert.equal(page.text("trigger-status"), "Listening");
+  assert.equal(page.text("trigger-form-notice"), undefined);
+  assert.equal(page.canPress("Save changes"), false);
+  await page.follow("Log");
+  assert.equal(page.text("trigger-notice"), undefined, "the message stays with the form");
+
+  machine.triggers = [];
+  await page.poll();
+  assert.match(page.text("trigger-missing")!, /^No trigger named “deploy-hook”/);
+  assert.equal(page.text("trigger-form"), undefined);
+});
+
+test("edits behind the log of a trigger that is deleted elsewhere come to the front", async (context) => {
+  const machine = new Machine();
+  machine.store({ name: "deploy-hook", hook_secret_status: "inline" });
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  await page.follow("Log");
+  machine.triggers = [];
+  await page.poll();
+  assert.equal(page.value("code"), "echo mine");
+  assert.equal(
+    page.text("trigger-form-notice"),
+    `${deleted} Its secret is gone: enter one, or anyone can call the webhook.`,
+  );
+
+  await page.press("Create trigger");
+  assert.equal(page.value("code"), "echo mine", "the form is still in front");
+  assert.equal(page.text("trigger-notice"), "Created “deploy-hook”.");
+  await page.follow("Log");
+  assert.equal(page.text("trigger-notice"), undefined);
+});
+
+test("the question about deleting a trigger goes away with it", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  await page.press("Delete…");
+  assert.match(page.text("confirm-dialog")!, /^Delete deploy-hook/);
+  machine.triggers = [];
+  await page.poll();
+  assert.equal(page.text("confirm-dialog"), undefined);
+  machine.unheard = true;
+  await page.press("Create trigger");
+  assert.equal(page.text("trigger-form-error"), "Failed to fetch");
+  await page.poll();
+  assert.equal(page.text("trigger-status"), "Listening", "it is there again");
+  assert.equal(page.text("confirm-dialog"), undefined);
+
+  await page.type("code", "echo more");
+  await page.press("Delete…");
+  await page.press("Delete trigger");
+  assert.equal(page.text("trigger-notice"), "Deleted “deploy-hook”.");
+  assert.match(page.text("triggers-empty")!, /^No triggers on this machine yet/);
+});
+
+test("a switch in the list does not undo what was saved since the list was read", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref());
+  machine.store({ name: "deploy-hook", code: "echo theirs" });
+  await page.flip("deploy-hook");
+  assert.equal(machine.saves[0].expected_updated_at, hook.updated_at);
+  assert.equal(page.text("trigger-error"), "trigger deploy-hook is not as it was");
+  assert.equal(machine.triggers[0].code, "echo theirs");
+
+  await page.flip("deploy-hook");
+  assert.equal(machine.triggers[0].enabled, false);
+  assert.equal(machine.triggers[0].code, "echo theirs");
+  assert.equal(page.text("trigger-status"), "Disabled");
 });

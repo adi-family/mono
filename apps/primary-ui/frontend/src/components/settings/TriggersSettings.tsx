@@ -19,9 +19,11 @@ import { sourceName } from "../../lib/app-chat-sources";
 import { NotificationPopover } from "../NotificationPopover";
 import { useSettingsSource } from "../../lib/settings-source";
 import {
+  changeTriggers,
   enabledBody,
   filterTriggers,
   formatAge,
+  isConflict,
   loadTriggers,
   newTriggerHref,
   runtimeOrDefault,
@@ -77,7 +79,8 @@ function useTriggerActions(source?: string) {
   const key = triggersKey(source);
   const pending = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // `outdated`: a save was refused because the trigger has changed, and the list shows that by now.
+  const [error, setError] = useState<{ message: string; outdated: boolean } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   // A message about a write that also moves the page — created, deleted — outlives that one move.
   const carried = useRef(false);
@@ -85,7 +88,7 @@ function useTriggerActions(source?: string) {
   async function run<T>(
     label: string,
     path: string,
-    body: unknown,
+    body: SaveTrigger | { name: string },
     stateOf: (result: T) => TriggersState,
   ): Promise<T | null> {
     if (pending.current) return null;
@@ -94,12 +97,19 @@ function useTriggerActions(source?: string) {
     setError(null);
     setNotice(null);
     try {
-      const result = await settingsRequest<T>(source, path, body);
+      const result = await changeTriggers<T>(source, path, body);
       await cache.cancelQueries({ queryKey: key });
       cache.setQueryData(key, stateOf(result));
       return result;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "The request failed. Try again.");
+      const message = cause instanceof Error ? cause.message : "The request failed. Try again.";
+      let outdated = false;
+      if (path === "/triggers/save" && isConflict(cause)) {
+        // Read at once what the save was refused for. Where that fails, the refusal has to do.
+        await cache.invalidateQueries({ queryKey: key });
+        outdated = !cache.getQueryState(key)?.isInvalidated;
+      }
+      setError({ message, outdated });
       return null;
     } finally {
       pending.current = false;
@@ -109,7 +119,8 @@ function useTriggerActions(source?: string) {
 
   return {
     busy,
-    error,
+    error: error?.message ?? null,
+    outdated: !!error?.outdated,
     notice,
     announce: (message: string, carry = false) => {
       carried.current = carry;
@@ -441,9 +452,15 @@ function TriggerDetail({
 }) {
   const navigate = useNavigate();
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Whether the form holds edits. They stay on the page when the trigger is deleted elsewhere.
+  const [edited, setEdited] = useState(false);
   const trigger =
     name === null ? undefined : query.data?.triggers.find((item) => item.name === name);
   const showLog = !!trigger && view === "log";
+  // The question goes away with the trigger, and must not come back when a save creates it again.
+  useEffect(() => {
+    if (!trigger) setConfirmDelete(false);
+  }, [!trigger]);
   const back = (
     <Link
       to={triggerHref()}
@@ -475,7 +492,7 @@ function TriggerDetail({
         <LoadProblem subject="triggers" machine={machine} query={query} />
       </>
     );
-  if (name !== null && !trigger) {
+  if (name !== null && !trigger && !edited) {
     return (
       <>
         {back}
@@ -498,12 +515,18 @@ function TriggerDetail({
       {back}
       <SettingsSection
         data-slot="settings-trigger"
-        data-trigger={trigger?.name}
+        data-trigger={name ?? undefined}
         title={
-          trigger ? (
+          name !== null ? (
             <span className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <span className="font-mono break-all">{trigger.name}</span>
-              <TriggerStatusBadge trigger={trigger} />
+              <span className="font-mono break-all">{name}</span>
+              {trigger ? (
+                <TriggerStatusBadge trigger={trigger} />
+              ) : (
+                <StatusBadge slot="trigger-status" status="deleted" variant="muted">
+                  Deleted
+                </StatusBadge>
+              )}
             </span>
           ) : (
             "New trigger"
@@ -519,7 +542,7 @@ function TriggerDetail({
               ]
                 .filter(Boolean)
                 .join(" · ")
-            : description
+            : name === null && description
         }
         actions={
           trigger && (
@@ -607,24 +630,26 @@ function TriggerDetail({
         {/* What is typed lives in the form alone, so the log hides it instead of taking its place. */}
         <Activity mode={showLog ? "hidden" : "visible"}>
           <TriggerEditor
-            // A different trigger is a different form.
-            key={trigger?.name ?? "new"}
             source={source}
             state={query.data}
+            name={name}
             trigger={trigger}
             initialPreset={initialPreset}
             busy={actions.busy?.startsWith("save:") ?? false}
-            error={confirmDelete || showLog ? null : actions.error}
+            // The form of a stored trigger says itself what has changed, and offers what to do.
+            error={
+              confirmDelete || showLog || (actions.outdated && name !== null) ? null : actions.error
+            }
             onSave={async (body) => {
               const saved = await actions.save(body);
               if (!saved) return undefined;
-              actions.announce(
-                trigger ? `Saved “${body.name}”.` : `Created “${body.name}”.`,
-                !trigger,
-              );
-              if (!trigger) navigate(triggerHref(body.name), { replace: true });
+              // A deleted trigger that is created again may still be at the address of its log.
+              const moves = name === null || view === "log";
+              actions.announce(`${trigger ? "Saved" : "Created"} “${body.name}”.`, moves);
+              if (moves) navigate(triggerHref(body.name), { replace: true });
               return saved.triggers.find((item) => item.name === body.name);
             }}
+            onEdited={setEdited}
           />
         </Activity>
       </SettingsSection>
@@ -640,6 +665,8 @@ function TriggerDetail({
           }}
           onConfirm={async () => {
             if (!(await actions.remove(trigger.name))) return;
+            // Or the form would say for a moment that somebody else deleted it.
+            setEdited(false);
             actions.announce(`Deleted “${trigger.name}”.`, true);
             navigate(triggerHref(), { replace: true });
           }}
@@ -689,6 +716,8 @@ function TriggersSection({ source }: { source?: string }) {
   if (name !== null || creating)
     return (
       <TriggerDetail
+        // A different trigger is a different form.
+        key={name ?? ""}
         source={source}
         machine={machine}
         query={query}

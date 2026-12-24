@@ -1,3 +1,5 @@
+import { AppChatError } from "./app-chat/types";
+import { request, type JsonObject } from "./app-chat/wire";
 import { settingsRequest } from "./settings-api";
 
 // The request helper and the project list are shared by every settings section.
@@ -52,6 +54,8 @@ export type Trigger = {
   pid?: number | null;
   uptime_secs?: number | null;
   restarts?: number;
+  /** What guards a webhook. A secret kept `inline`, in the definition, is never sent to the panel. */
+  hook_secret_status?: "none" | "inline" | "ref" | "ref_missing";
 };
 export type TriggersState = {
   triggers: Trigger[];
@@ -73,6 +77,13 @@ export type SaveTrigger = {
   extra: Record<string, string>;
   events: string[];
   trigger_on: string[];
+  /**
+   * The `updated_at` of the version this was written from, or 0 if there must be none. A machine
+   * that has another one answers 409 and stores nothing. Left out, the save always goes through, as
+   * it does on an older machine. It has to be left out for a definition written by hand, whose
+   * `updated_at` is 0 as well.
+   */
+  expected_updated_at?: number;
 };
 export type TriggerRunResult = { message: string; state: TriggersState };
 export type TriggerLog = {
@@ -104,6 +115,16 @@ export const loadTriggers =
   (source?: string) =>
   ({ signal }: { signal: AbortSignal }) =>
     settingsRequest<TriggersState>(source, "/triggers", undefined, signal);
+
+/** Changes a machine's triggers. Its error has the HTTP status, which `settingsRequest` drops. */
+export const changeTriggers = async <T>(
+  source: string | undefined,
+  path: string,
+  body: JsonObject,
+) => (await request(path, undefined, body, source)) as T;
+
+/** For a save: whether it was refused because the trigger is not the version it was written from. */
+export const isConflict = (cause: unknown) => cause instanceof AppChatError && cause.status === 409;
 
 /** An unset runtime is a shell block — the same default the server saves. */
 export const runtimeOrDefault = (runtime?: string | null) => runtime?.trim() || "sh";
@@ -366,12 +387,19 @@ export function settingFields(
   return fields;
 }
 
-/** A message for the first problem that would make the save fail or mislead, else `null`. */
-export function draftProblem(draft: TriggerDraft): string | null {
+/**
+ * A message for the first problem that would make the save fail or mislead, else `null`. `taken`
+ * are the names a new trigger cannot have. A definition is a file of that name, and a Mac's file
+ * system ignores case, so a save under another spelling would replace the trigger that is there.
+ */
+export function draftProblem(draft: TriggerDraft, taken: string[] = []): string | null {
   const name = draft.name.trim();
   if (!name) return "A trigger name is required.";
   if (!triggerNamePattern.test(name))
     return "Use letters, digits, '.', '-' or '_' in the name: it is also the webhook URL segment.";
+  const other = taken.find((each) => each.toLowerCase() === name.toLowerCase());
+  if (other)
+    return `A trigger named “${other}” already exists. Open that one, or pick another name.`;
   if (!draft.kind.trim()) return "Pick how this trigger launches.";
   if (draft.kind === "event" && parseEventPatterns(draft.events).length === 0)
     return "An event trigger needs at least one event pattern.";
@@ -423,6 +451,7 @@ export function enabledBody(trigger: Trigger, enabled: boolean): SaveTrigger {
     extra: { ...(trigger.extra ?? {}) },
     events: [...(trigger.events ?? [])],
     trigger_on: [...(trigger.trigger_on ?? [])],
+    expected_updated_at: trigger.updated_at || undefined,
   };
 }
 
