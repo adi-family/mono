@@ -1110,7 +1110,7 @@ mod tests {
             working_dir: dir.clone(),
             ..on_demand(
                 "web",
-                "trap '' TERM; echo $$ >> starts; while :; do sleep 0.05; done",
+                "trap '' TERM; echo $$ >> starts; while :; do : > beat; sleep 0.05; done",
                 minute,
                 grace,
             )
@@ -1132,7 +1132,11 @@ mod tests {
         wait_for_phase(&demand, "web", Phase::Running).await;
 
         // And it is the *same* process: the escalation was cancelled, not survived by a new one.
+        // Its next sign of life is what says so: a process that was killed a moment ago still has
+        // its pid, and the supervisor may not have noticed yet.
         tokio::time::sleep(grace).await;
+        std::fs::remove_file(dir.join("beat")).expect("it was running");
+        wait_for("a sign of life", || dir.join("beat").exists().then_some(())).await;
         assert_eq!(demand.phase("web"), Some(Phase::Running));
         assert_eq!(
             started(),
