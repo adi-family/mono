@@ -60,10 +60,12 @@ export function ToolsMcpSection({
   onUpdate: (patch: Partial<AgentDraft>) => void;
   onSetArg: (name: string, value: string) => void;
 }) {
-  const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
-  const [oauthError, setOauthError] = useState<string | null>(null);
+  /** The sign-in that the machine is asked to start or to drop right now, by its `signInKey`. */
+  const [oauthBusyKey, setOauthBusyKey] = useState<string | null>(null);
   /** The sign-ins that are waited for, each under its `signInKey`. */
   const [signIns, setSignIns] = useState<Record<string, McpSignIn | undefined>>({});
+  /** What went wrong with a sign-in, under the same key. */
+  const [signInErrors, setSignInErrors] = useState<Record<string, string | undefined>>({});
   const [inspectServerId, setInspectServerId] = useState<string | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
@@ -193,16 +195,34 @@ export function ToolsMcpSection({
     list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
 
   /**
-   * The editor goes from one agent to another without closing. The sign-in of an agent is waited for
-   * only with that agent, and one without an agent with each that has none of its own.
+   * The editor goes from one agent to another without closing. What becomes of an agent's sign-in is
+   * shown only with that agent, and of one without an agent with each that has none of its own.
    */
   const signInKey = (serverId: string, agent?: string) => [source, agent, serverId].join("|");
   const setSignIn = (serverId: string, agent?: string, signIn?: McpSignIn) =>
     setSignIns((all) => ({ ...all, [signInKey(serverId, agent)]: signIn }));
+  const setSignInError = (serverId: string, agent?: string, error?: string) =>
+    setSignInErrors((all) => ({ ...all, [signInKey(serverId, agent)]: error }));
+  /** Either kind of sign-in makes up for a failure of the other: the agent then has one. */
+  function clearSignInErrors(serverId: string) {
+    setSignInError(serverId, savedAgentName);
+    setSignInError(serverId);
+  }
+  /** How the sign-in to a server stands for the agent on screen. */
+  function signInTo({ id, oauth }: McpServerDto) {
+    const keys = [signInKey(id, savedAgentName)];
+    if (!oauth?.connected || oauth.source !== "agent") keys.push(signInKey(id));
+    return {
+      busy: keys.some((key) => key === oauthBusyKey),
+      signIn: keys.map((key) => signIns[key]).find(Boolean),
+      error: keys.map((key) => signInErrors[key]).find(Boolean),
+    };
+  }
 
   async function handleMcpSignIn(serverId: string, agentTarget?: string) {
-    setOauthBusyId(serverId);
-    setOauthError(null);
+    const key = signInKey(serverId, agentTarget);
+    setOauthBusyKey(key);
+    clearSignInErrors(serverId);
     setSignIn(serverId, agentTarget);
     try {
       const started = await startMcpOAuth(serverId, agentTarget, source);
@@ -215,22 +235,23 @@ export function ToolsMcpSection({
       // can reach, a `javascript:` one would run as the panel.
       window.open(started.authorize_url, "_blank", "noopener");
     } catch (e) {
-      setOauthError(e instanceof Error ? e.message : String(e));
+      setSignInError(serverId, agentTarget, e instanceof Error ? e.message : String(e));
     } finally {
-      setOauthBusyId((cur) => (cur === serverId ? null : cur));
+      setOauthBusyKey((cur) => (cur === key ? null : cur));
     }
   }
 
   async function handleMcpDisconnect(serverId: string, agentTarget?: string) {
-    setOauthBusyId(serverId);
-    setOauthError(null);
+    const key = signInKey(serverId, agentTarget);
+    setOauthBusyKey(key);
+    clearSignInErrors(serverId);
     try {
       await disconnectMcpOAuth(serverId, agentTarget, source);
       await onRefetchMcp();
     } catch (e) {
-      setOauthError(e instanceof Error ? e.message : String(e));
+      setSignInError(serverId, agentTarget, e instanceof Error ? e.message : String(e));
     } finally {
-      setOauthBusyId(null);
+      setOauthBusyKey((cur) => (cur === key ? null : cur));
     }
   }
 
@@ -536,11 +557,16 @@ export function ToolsMcpSection({
       {mcpServers.length > 0 && (
         <div className="space-y-2">
           <p className="text-xs font-medium text-muted-foreground">MCP servers</p>
-          {oauthError && (
-            <p role="alert" className="text-xs text-destructive">
-              {oauthError}
-            </p>
-          )}
+          {mcpServers.map((server) => {
+            const { error } = signInTo(server);
+            return (
+              error && (
+                <p key={server.id} role="alert" className="text-xs text-destructive">
+                  {server.name || server.id}: {error}
+                </p>
+              )
+            );
+          })}
           <div className="grid gap-2 sm:grid-cols-2">
             {mcpServers.map((server) => {
               const checked = draft.mcp.includes(server.id);
@@ -551,10 +577,7 @@ export function ToolsMcpSection({
               const oauthSource = server.oauth?.source;
               const isAgentOverride = oauthConnected && oauthSource === "agent";
               const isGlobalInherited = oauthConnected && oauthSource === "global";
-              const busy = oauthBusyId === server.id;
-              const signIn =
-                signIns[signInKey(server.id, savedAgentName)] ??
-                (isAgentOverride ? undefined : signIns[signInKey(server.id)]);
+              const { busy, signIn } = signInTo(server);
               return (
                 <label
                   key={server.id}
@@ -682,8 +705,10 @@ export function ToolsMcpSection({
                         onEnd={() => setSignIn(server.id, signIn.agent)}
                         onTimeUp={() => {
                           setSignIn(server.id, signIn.agent);
-                          setOauthError(
-                            `The sign-in to ${server.name || server.id} was not finished within 5 minutes. Start it again.`,
+                          setSignInError(
+                            server.id,
+                            signIn.agent,
+                            "The sign-in was not finished within 5 minutes. Start it again.",
                           );
                         }}
                       />

@@ -28,6 +28,8 @@ const linkTo = (state: string) => ({
   target: "_blank",
   rel: "noopener noreferrer",
 });
+const unfinished = (server: string) =>
+  `${server}: The sign-in was not finished within 5 minutes. Start it again.`;
 
 type Listener = (event: object) => void;
 
@@ -156,7 +158,7 @@ async function openSettings(context: TestContext, tab: object | null = null) {
     clearTimeout: stopTimer,
     fetch: async (url: string, init?: RequestInit) => {
       let body: object;
-      if (url.endsWith("/mcp/oauth/start")) {
+      if (/\/mcp\/oauth\/(start|disconnect)$/.test(url)) {
         settings.asked.push(JSON.parse(String(init?.body)));
         body = await new Promise<object>((resolve) => unanswered.push(resolve));
       } else {
@@ -209,7 +211,7 @@ async function openSettings(context: TestContext, tab: object | null = null) {
     signedIn: {} as Record<string, Pick<McpOAuthStatusDto, "connected" | "source"> | undefined>,
     /** What the machine answers instead of its servers. */
     failure: undefined as { error: string } | undefined,
-    /** What the machine was asked to start a sign-in for, in order. */
+    /** What the machine was asked to start or to drop a sign-in for, in order. */
     asked: [] as object[],
     /** The lists of servers that machines were asked for, in order. */
     lists: [] as string[],
@@ -225,6 +227,12 @@ async function openSettings(context: TestContext, tab: object | null = null) {
           rel,
         })),
     text: () => page.textContent,
+    /** What the settings say went wrong. */
+    alerts: () =>
+      page
+        .all("p")
+        .filter(({ attributes }) => attributes.role === "alert")
+        .map(({ textContent }) => textContent),
     buttons,
     /** Clicks what says `label`. Answers whether the page left nothing for the browser to do. */
     async click(server: string, label: string) {
@@ -236,7 +244,7 @@ async function openSettings(context: TestContext, tab: object | null = null) {
       await act(async () => void (prevented = found.click()));
       return prevented;
     },
-    /** Has the machine answer the oldest start of a sign-in that waits. */
+    /** Has the machine answer the oldest of those requests that waits. */
     answer: (body: McpOAuthStarted | { error: string }) =>
       act(async () => {
         unanswered.shift()!(body);
@@ -376,10 +384,10 @@ test("the settings lead to a sign-in only as long as the machine waits for it", 
   await settings.answer(startedAs("s-1"));
   await settings.pass(5 * minute + aMoment);
   assert.deepEqual(settings.links("Linear"), []);
-  assert.match(settings.text(), /The sign-in to Linear was not finished within 5 minutes\./);
+  assert.deepEqual(settings.alerts(), [unfinished("Linear")]);
 
   await settings.click("Linear", "Sign in (agent)");
-  assert.doesNotMatch(settings.text(), /not finished/);
+  assert.deepEqual(settings.alerts(), []);
   await settings.answer(startedAs("s-2"));
   assert.deepEqual(settings.links("Linear"), [linkTo("s-2")]);
 });
@@ -405,6 +413,49 @@ test("the sign-in of an agent is waited for only with that agent", async (contex
   assert.equal(await settings.asks(), false, "the settings were left");
 });
 
+test("sign-ins that were not finished are reported only with their agent", async (context) => {
+  const settings = await openSettings(context);
+  for (const server of ["Linear", "Notion"]) {
+    await settings.click(server, "Sign in (agent)");
+    await settings.answer(startedAs(server));
+  }
+  await settings.pass(5 * minute + aMoment);
+  const both = [unfinished("Linear"), unfinished("Notion")];
+  assert.deepEqual(settings.alerts(), both);
+  for (const elsewhere of [{ agent: "scout", source: "studio" }, { agent: "solver" }]) {
+    await settings.show(elsewhere);
+    assert.deepEqual(settings.alerts(), []);
+  }
+
+  await settings.click("Linear", "Sign in (agent)");
+  await settings.show({ agent: "scout" });
+  assert.deepEqual(settings.alerts(), both, "the other agent's sign-in settles nothing here");
+  await settings.click("Linear", "Global");
+  assert.deepEqual(settings.alerts(), [unfinished("Notion")]);
+});
+
+for (const { action, signedIn } of [
+  { action: "Sign in (agent)", signedIn: undefined },
+  { action: "Clear override", signedIn: { connected: true, source: "agent" } as const },
+])
+  test(`"${action}" that fails after the person has gone on is reported only with its agent`, async (context) => {
+    const settings = await openSettings(context);
+    settings.signedIn.Linear = signedIn;
+    await settings.show({ agent: "solver" });
+    await settings.click("Linear", action);
+
+    settings.signedIn.Linear = undefined;
+    await settings.show({ agent: "scout" });
+    assert.deepEqual(settings.buttons("Linear"), ["Apps", "Sign in (agent)", "Global"]);
+    await settings.answer({ error: "the node is restarting" });
+    assert.deepEqual(settings.alerts(), []);
+
+    settings.signedIn.Linear = signedIn;
+    await settings.show({ agent: "solver" });
+    assert.deepEqual(settings.asked, [{ id: "linear", agent: "solver" }]);
+    assert.deepEqual(settings.alerts(), ["Linear: the node is restarting"]);
+  });
+
 test("a sign-in for every agent is waited for with each that has none of its own", async (context) => {
   const settings = await openSettings(context);
   await settings.show({});
@@ -418,6 +469,16 @@ test("a sign-in for every agent is waited for with each that has none of its own
   await settings.show({ agent: "solver" });
   assert.deepEqual(settings.links("Linear"), []);
   assert.equal(await settings.asks(), false);
+
+  settings.signedIn.Linear = undefined;
+  await settings.show({ agent: "scout" });
+  await settings.pass(5 * minute);
+  assert.deepEqual(settings.alerts(), [unfinished("Linear")]);
+  await settings.show({ agent: "reviewer" });
+  assert.deepEqual(settings.alerts(), [unfinished("Linear")]);
+  settings.signedIn.Linear = { connected: true, source: "agent" };
+  await settings.show({ agent: "solver" });
+  assert.deepEqual(settings.alerts(), [], "nothing to start again there");
 });
 
 test("a machine that gives no answer for a while does not end the wait", async (context) => {
@@ -444,11 +505,11 @@ test("a sign-in the machine could not start can be tried again", async (context)
     "Starting… (disabled)",
   ]);
   await settings.answer({ error: "could not discover the authorization server" });
-  assert.match(settings.text(), /could not discover the authorization server/);
+  assert.deepEqual(settings.alerts(), ["Linear: could not discover the authorization server"]);
   assert.deepEqual([settings.opened, settings.links("Linear")], [[], []]);
 
   await settings.click("Linear", "Sign in (agent)");
-  assert.doesNotMatch(settings.text(), /could not discover/);
+  assert.deepEqual(settings.alerts(), []);
   await settings.answer(startedAs("s-1"));
   assert.deepEqual(settings.links("Linear"), [linkTo("s-1")]);
 });
