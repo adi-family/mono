@@ -37,9 +37,10 @@ struct StatusPoll {
     private var attended = -TimeInterval.infinity
     /// The poll's own call that has no answer yet, by the time it was made.
     private var pending: TimeInterval?
-    /// The latest call made by anyone, and the one whose answer is on screen.
+    /// The latest call made by anyone, and those whose report and trust settings are on screen.
     private var newest = -TimeInterval.infinity
-    private var shown = -TimeInterval.infinity
+    private var shownReport = -TimeInterval.infinity
+    private var shownTrust = -TimeInterval.infinity
 
     /// Decide whether a call is due: none is pending, and the newest is as old as the pace allows.
     ///
@@ -60,16 +61,26 @@ struct StatusPoll {
         return Step(ask: ask, trust: hurry, next: pending == nil ? newest + pace - now : pace)
     }
 
-    /// Take the answer to a call made at `asked`, and say whether it may be shown.
+    /// Take the answer to a call made at `asked`, and say what of it may be shown. `report` and
+    /// `trust` tell whether it has those: a failed call has no report, and only some calls read the
+    /// trust settings.
     ///
     /// Every answer comes through here, also those to the call an action makes when its command has
     /// ended. That call never waits for the poll's, so the poll's can be the older one and still
-    /// finish later. Shown then, it would put the state from before the command back on screen.
-    mutating func answered(_ asked: TimeInterval) -> Bool {
+    /// finish later. Shown then, its report would put the state from before the command back on
+    /// screen.
+    ///
+    /// Each of the two is held against the last of its own kind, not against the last answer. The
+    /// call after a command does not read the trust settings, so those of an older poll are still
+    /// the latest there are. At launch they are the first, and without them the window offers a
+    /// setup that is already done.
+    mutating func answered(_ asked: TimeInterval, report: Bool,
+                           trust: Bool) -> (report: Bool, trust: Bool) {
         if pending == asked { pending = nil }
         newest = max(newest, asked)
-        guard asked >= shown else { return false }
-        shown = asked
-        return true
+        let show = (report: report && asked >= shownReport, trust: trust && asked >= shownTrust)
+        if show.report { shownReport = asked }
+        if show.trust { shownTrust = asked }
+        return show
     }
 }

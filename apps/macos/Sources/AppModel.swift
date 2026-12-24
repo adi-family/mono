@@ -644,9 +644,10 @@ final class AppModel: ObservableObject {
 
     /// The only way a status gets on screen, because calls overlap and may end out of order.
     private func publish(_ reading: StatusReading) {
-        guard poll.answered(reading.asked) else { return }
-        if let report = reading.report { self.report = report }
-        if let trusted = reading.trusted { sslTrusted = trusted }
+        let show = poll.answered(reading.asked, report: reading.report != nil,
+                                 trust: reading.trusted != nil)
+        if show.report, let report = reading.report { self.report = report }
+        if show.trust, let trusted = reading.trusted { sslTrusted = trusted }
     }
 
     /// Trigger `adi-mono <args>` off the main thread — some actions prompt for an admin
