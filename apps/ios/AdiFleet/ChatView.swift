@@ -157,7 +157,7 @@ struct ChatView: View {
         // the send arrow back: a message sent mid-answer is queued behind it.
         let stops = empty && thread.running
         return VStack(spacing: 8) {
-            if let failure = thread.failure {
+            if let failure = thread.writeFailure ?? thread.failure {
                 Note(icon: .triangleAlert, text: failure)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -178,9 +178,8 @@ struct ChatView: View {
                         Task {
                             if await thread.send(text) {
                                 scroll()
-                            } else if draft.isEmpty {
-                                // Not sent: hand the words back rather than losing them.
-                                draft = text
+                            } else {
+                                draft = ChatThread.putBack(text, above: draft)
                             }
                         }
                     }

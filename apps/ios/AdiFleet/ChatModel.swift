@@ -231,9 +231,13 @@ final class ChatThread {
     private(set) var ask: Ask?
     private(set) var loaded = false
     private(set) var sending = false
-    /// Why the last read or write failed. A failed poll does not clear the transcript: what was
-    /// read is still true, and the next poll usually succeeds.
+    /// Why the last read failed. A failed poll does not clear the transcript: what was read is
+    /// still true, and the next poll usually succeeds.
     var failure: String?
+    /// Why the last thing asked for here was not done: a message sent, a stop, an answer. It stays
+    /// until something is asked for again. In `failure` the next good read would clear it, seconds
+    /// later and before anybody had read it.
+    private(set) var writeFailure: String?
 
     /// The expanded tool calls, keyed by `turn/from`. Absent means collapsed.
     private(set) var expanded: [String: [Step]] = [:]
@@ -292,13 +296,14 @@ final class ChatThread {
         guard !message.isEmpty, !sending else { return false }
         sending = true
         defer { sending = false }
+        writeFailure = nil
         do {
             if let runID {
                 take(try await api.reply(agent: agent, run: runID, message: message, limit: limit))
             } else {
                 let started = try await api.start(agent: agent, message: message)
                 guard !started.runID.isEmpty else {
-                    failure = "\(agent) runs in a terminal, so it has no chat to open here."
+                    writeFailure = "\(agent) runs in a terminal, so it has no chat to open here."
                     return false
                 }
                 runID = started.runID
@@ -308,37 +313,49 @@ final class ChatThread {
             failure = nil
             return true
         } catch {
-            failure = error.localizedDescription
+            writeFailure = error.localizedDescription
             return false
         }
     }
 
+    /// What the composer holds once `message` was not sent: the message again, above whatever has
+    /// been typed since. It is for the person to send again, never for the app: after a timeout the
+    /// machine may have the message already, and then the next read shows it.
+    static func putBack(_ message: String, above draft: String) -> String {
+        [message, draft]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n\n")
+    }
+
     func stop() async {
         guard let runID else { return }
+        writeFailure = nil
         do {
             try await api.stop(agent: agent, run: runID)
             await read()
         } catch {
-            failure = error.localizedDescription
+            writeFailure = error.localizedDescription
         }
     }
 
     func answer(_ ask: Ask, replies: [String]) async {
         guard let runID else { return }
+        writeFailure = nil
         do {
             take(try await api.answer(agent: agent, run: runID, ask: ask.id, replies: replies, limit: limit))
         } catch {
-            failure = error.localizedDescription
+            writeFailure = error.localizedDescription
         }
     }
 
     /// Take a queued message back. `index` is its position among the queued turns.
     func unqueue(_ turn: Turn) async {
         guard let runID, let index = turns.filter(\.queued).firstIndex(of: turn) else { return }
+        writeFailure = nil
         do {
             take(try await api.unqueue(agent: agent, run: runID, index: index, limit: limit))
         } catch {
-            failure = error.localizedDescription
+            writeFailure = error.localizedDescription
         }
     }
 
@@ -360,10 +377,11 @@ final class ChatThread {
         guard let runID, !expanding.contains(key) else { return }
         expanding.insert(key)
         defer { expanding.remove(key) }
+        writeFailure = nil
         do {
             expanded[key] = try await api.steps(agent: agent, run: runID, turn: turn, from: from, to: to)
         } catch {
-            failure = error.localizedDescription
+            writeFailure = error.localizedDescription
         }
     }
 
