@@ -171,6 +171,15 @@ test("a snippet knows the height of a new frame", async (context) => {
   assert.match(iframe().attributes.srcDoc, new RegExp(`min-height:${newHeight}px !important`));
 });
 
+test("a view that is reloaded starts in a frame of the height that a new one has", async (context) => {
+  const page = await openForm(context);
+  const iframe = page.iframe();
+  assert.notEqual(iframe.clientHeight, page.newHeight);
+  await page.press("Reload view");
+  assert.notEqual(page.iframe(), iframe);
+  assert.equal(page.iframe().clientHeight, page.newHeight);
+});
+
 test("a view keeps its document and its height, however it is expanded and closed", async (context) => {
   const page = await openForm(context);
   const iframe = page.iframe();

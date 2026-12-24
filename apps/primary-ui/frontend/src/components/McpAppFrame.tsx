@@ -912,6 +912,8 @@ export function SandboxedUiFrame({
               initializedRef.current = false;
               hasCommunicatedRef.current = false;
               autoRetryCountRef.current = 0;
+              // A view that is never shorter than its frame would keep the height of the one before it.
+              setHeight(DEFAULT_INLINE_HEIGHT);
               setReloadNonce((n) => n + 1);
               onReload?.();
             }}
