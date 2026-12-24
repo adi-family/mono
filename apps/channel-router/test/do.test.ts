@@ -6,6 +6,7 @@ import type { RegisterLimiter } from "../src/rate_limiter";
 import { handle } from "../src/router";
 import { signNodeToken } from "../src/state";
 import { doId } from "../src/types";
+import type { Connection } from "../src/types";
 import { migrate } from "./migrate";
 
 beforeAll(migrate);
@@ -654,6 +655,73 @@ describe("POST /disconnect", () => {
       NOW,
     );
     expect(res.status).toBe(401);
+  });
+});
+
+describe("connections that nobody linked", () => {
+  /** Register as any node does, without the admin bearer, which would skip the limit. Each call has
+   * an address of its own, to stay clear of the limit per address. */
+  function attempt(node: string, now: number): Promise<Response> {
+    const target = { kind: "agent", agent: "a" };
+    const request = new Request("https://router.example/register", {
+      method: "POST",
+      headers: { "cf-connecting-ip": `ip-${Math.random()}` },
+      body: JSON.stringify({ node, provider: "telegram", target }),
+    });
+    return handle(request, env, now);
+  }
+
+  /** As many as a node may have pending, and the link code of the last. */
+  async function twentyAttempts(): Promise<{ node: string; link_code: string }> {
+    const node = `node-given-up-${Math.random()}`;
+    let link_code = "";
+    for (let i = 0; i < 20; i++) {
+      const res = await attempt(node, NOW);
+      expect(res.status).toBe(200);
+      ({ link_code } = (await res.json()) as RegisterResult);
+    }
+    return { node, link_code };
+  }
+
+  it("count against the limit for a day", async () => {
+    const { node } = await twentyAttempts();
+    expect((await attempt(node, NOW + DAY - 1000)).status).toBe(429);
+    expect((await attempt(node, NOW + DAY)).status).toBe(200);
+  });
+
+  it("make room for another once one of them is linked", async () => {
+    const { node, link_code } = await twentyAttempts();
+    expect((await attempt(node, NOW)).status).toBe(429);
+    await startUpdate(24_000, link_code);
+    expect((await attempt(node, NOW)).status).toBe(200);
+  });
+
+  it("do not count if they are from before their time was recorded", async () => {
+    const { node } = await twentyAttempts();
+    const stub = env.NODE_CONNECTION.get(doId(env.NODE_CONNECTION, node, "telegram"));
+    await runInDurableObject(stub, async (_object, { storage }) => {
+      const stored = await storage.list<Connection>({ prefix: "conn:" });
+      for (const [key, { created_at: _, ...old }] of stored) await storage.put(key, old);
+    });
+    expect((await attempt(node, NOW)).status).toBe(200);
+  });
+
+  it("keep the node's token good until the node disconnects them", async () => {
+    const node = `node-given-up-${Math.random()}`;
+    const givenUp = (await (await attempt(node, NOW)).json()) as RegisterResult;
+    const later = NOW + 2 * DAY;
+    const { token, connection } = (await (await attempt(node, later)).json()) as RegisterResult;
+
+    const disconnect = async (id: string): Promise<unknown> => {
+      const request = new Request("https://router.example/disconnect", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ connection: id }),
+      });
+      return (await handle(request, env, later)).json();
+    };
+    expect(await disconnect(connection)).toEqual({ ok: true, revoked: false });
+    expect(await disconnect(givenUp.connection)).toEqual({ ok: true, revoked: true });
   });
 });
 

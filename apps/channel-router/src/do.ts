@@ -25,12 +25,21 @@ import type { Allowlist, ChannelMessage, Connection, Env, Target } from "./types
  * long enough to overflow this has bigger problems than one dropped event. */
 const MAX_SPOOL = 100;
 
-/** How many never-linked connections one `(node, provider)` pair may hold at once, when
- * `register`'s caller isn't the admin bearer (ADI-MONO-125's open self-registration) --
- * generous enough that a node juggling several in-flight connects never notices, bounded so an
- * open `/register` can't be used to spam pending connections onto one node forever. A *linked*
- * connection never counts against this -- only ones still waiting on Start/Allow. */
+/** How many connections of one `(node, provider)` pair may be pending at once, when `register`'s
+ * caller isn't the admin bearer (ADI-MONO-125's open self-registration) -- generous enough that a
+ * node juggling several in-flight connects never notices, bounded so an open `/register` can't be
+ * used to spam connections onto one node. A *linked* connection never counts against this -- only
+ * ones still waiting on Start/Allow, and those for {@link PENDING_FOR_SECONDS}. */
 const MAX_PENDING_CONNECTIONS = 20;
+
+/** How long a connection that nobody links counts as pending. Its link code is dead long before
+ * (`LINK_CODE_TTL_SECONDS`), so by then nothing can link it any more.
+ *
+ * It is no longer counted after that, but it is not deleted, because the node still lists it. A node
+ * uses its token for as long as it lists any connection of the provider, and `disconnect` revokes
+ * the token with the last one on file here. Nor can a node up to 1.68 take a connection off its list
+ * that is unknown here. */
+const PENDING_FOR_SECONDS = 24 * 60 * 60;
 
 type QueuedFrame =
   | {
@@ -161,8 +170,9 @@ export class NodeConnection implements DurableObject {
     if (body.enforce_pending_cap) {
       const existing = await this.ctx.storage.list<Connection>({ prefix: "conn:" });
       let pending = 0;
-      for (const connection of existing.values()) {
-        if (!connection.linked) pending++;
+      // One without a time is from before it was recorded. Not counted, it can still be linked.
+      for (const { linked, created_at = 0 } of existing.values()) {
+        if (!linked && now - created_at < PENDING_FOR_SECONDS) pending++;
       }
       if (pending >= MAX_PENDING_CONNECTIONS) {
         return Response.json(
@@ -196,6 +206,7 @@ export class NodeConnection implements DurableObject {
       allowlist: body.allowlist ?? { kind: "owner_only" },
       threads: {},
       linked: false,
+      created_at: now,
     };
     await this.ctx.storage.put(`conn:${connectionId}`, connection);
 

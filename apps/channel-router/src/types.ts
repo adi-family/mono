@@ -89,6 +89,8 @@ export interface Connection {
    * needs directly in the request, node-side (§5) is the only consumer. */
   threads: Record<string, string>;
   linked: boolean;
+  /** When it was registered, in epoch seconds. Absent on one from before this was recorded. */
+  created_at?: number;
   /** A per-connection credential, set at link time -- Slack's per-workspace bot token (§4: one
    * app, many workspaces, each handing back its own token, unlike Telegram's single `env`
    * secret). AES-GCM ciphertext under `ROUTER_SECRET` (`state.ts`'s `encryptCredential`), never
