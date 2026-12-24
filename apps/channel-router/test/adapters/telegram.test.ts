@@ -137,6 +137,66 @@ describe("telegram normalize", () => {
     expect(messages[0].attachments).toEqual([]);
   });
 
+  const file = { file_id: "f", file_unique_id: "u" };
+  const gif = { ...file, file_name: "cat.mp4" };
+
+  it.each([
+    ["a voice message", { voice: file }, "A voice message was attached"],
+    ["audio", { audio: { ...file, file_name: "a.mp3" } }, "An audio file was attached: a.mp3"],
+    ["a video", { video: file }, "A video was attached"],
+    ["a video message", { video_note: file }, "A video message was attached"],
+    // Telegram fills in `document` for an animation as well.
+    ["an animation", { document: gif, animation: gif }, "An animation was attached: cat.mp4"],
+    ["a document", { document: { ...file, file_name: "a.pdf" } }, "A document was attached: a.pdf"],
+    ["a document without a name", { document: file }, "A document was attached"],
+    ["a sticker", { sticker: file }, "A sticker was attached"],
+    ["a location", { location: { latitude: 38.7, longitude: -9.1 } }, "A location was attached"],
+    ["a contact", { contact: { phone_number: "+351900000000" } }, "A contact was attached"],
+    ["a poll", { poll: { id: "1", question: "Lunch?" } }, "A poll was attached"],
+    ["a dice roll", { dice: { emoji: "🎲", value: 4 } }, "A dice roll was attached"],
+    ["a story", { story: { id: 1, chat: { id: 556 } } }, "A story was attached"],
+  ])("mentions %s that has no caption", async (_, content, what) => {
+    const payload = update({ message_id: 1, chat: { id: 555 }, ...content });
+    const messages = await telegramAdapter.normalize(payload, "conn-1");
+    expect(messages).toHaveLength(1);
+    expect(messages[0].text).toBe(`[${what}. This channel cannot pass it on.]`);
+    expect(messages[0].attachments).toEqual([]);
+  });
+
+  it("puts a caption before the note", async () => {
+    const payload = update({
+      message_id: 1,
+      chat: { id: 555 },
+      caption: "sum this up",
+      document: { ...file, file_name: "a.pdf" },
+    });
+    const messages = await telegramAdapter.normalize(payload, "conn-1");
+    expect(messages.map((message) => message.text)).toEqual([
+      "sum this up\n\n[A document was attached: a.pdf. This channel cannot pass it on.]",
+    ]);
+  });
+
+  it.each([
+    ["a join", { new_chat_members: [{ id: 43, first_name: "Bob" }] }],
+    ["a new title", { new_chat_title: "Team" }],
+    ["a new chat photo", { new_chat_photo: [file] }],
+    ["a pin", { pinned_message: { message_id: 1, chat: { id: 555 }, text: "read me" } }],
+  ])("forwards nothing for %s", async (_, content) => {
+    const payload = update({ message_id: 2, chat: { id: 555 }, from: { id: 43 }, ...content });
+    expect(await telegramAdapter.normalize(payload, "conn-1")).toEqual([]);
+  });
+
+  it("forwards a live location once, and not every step of it", async () => {
+    const message = {
+      message_id: 1,
+      chat: { id: 555 },
+      location: { latitude: 38.7, longitude: -9.1, live_period: 3600 },
+    };
+    expect(await telegramAdapter.normalize(update(message), "conn-1")).toHaveLength(1);
+    const step = { update_id: 2, edited_message: message };
+    expect(await telegramAdapter.normalize(step, "conn-1")).toEqual([]);
+  });
+
   it("gives a forum topic its own thread id", async () => {
     const payload = update({
       message_id: 1,

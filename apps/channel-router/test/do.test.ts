@@ -855,6 +855,7 @@ describe("credentials stay in the router", () => {
   }
 
   const photo = [{ file_id: "big", width: 800, height: 600 }];
+  const document = { file_id: "doc", file_name: "a.pdf" };
   const files = [
     { url_private: "https://files.slack.com/a.png", name: "a.png", mimetype: "image/png" },
   ];
@@ -866,7 +867,7 @@ describe("credentials stay in the router", () => {
       thread: String(TELEGRAM_CHAT),
       link: (code) => startUpdate(TELEGRAM_CHAT, code),
       updates: ["message", "edited_message", "channel_post"].flatMap((kind) =>
-        [{ text: "hi" }, { photo }, { photo, caption: "what is this?" }].map(
+        [{ text: "hi" }, { photo }, { photo, caption: "what is this?" }, { document }].map(
           (content) => () =>
             webhook({
               update_id: 2,

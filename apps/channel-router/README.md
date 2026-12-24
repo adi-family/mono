@@ -53,9 +53,11 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   `sendChatAction` with `action: "typing"` -- there's no cancel call, so clearing (`status: ""`)
   is a no-op. Telegram refuses a message over 4096 characters, so a longer reply goes out as
   several, each ending at a blank line, a newline or a space where there is one; ten at most, and
-  a reply that needs more ends with a note that the rest was cut. A photo is not forwarded: the
-  agent gets its caption, if it has one, and a note that a photo was attached, because the only
-  address Telegram has for a file contains the bot's token.
+  a reply that needs more ends with a note that the rest was cut. Only text is forwarded (the only
+  address Telegram has for a file contains the bot's token): for a photo, a document, a voice
+  message, a sticker, a location and so on the agent gets the caption, if there is one, and a note
+  of what was attached. A service message (somebody joined, a message was pinned) is not forwarded
+  at all, and a live location only once.
 - **`slack`** -- `SLACK_CLIENT_ID` + `SLACK_CLIENT_SECRET` + `SLACK_SIGNING_SECRET` enable it
   (ADI-MONO-123, [`src/adapters/slack.ts`](src/adapters/slack.ts)). Unlike Telegram, the bot
   token itself isn't one of these: Slack hands back a different token per workspace at "Add to

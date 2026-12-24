@@ -5,7 +5,8 @@
  *   `X-Telegram-Bot-Api-Secret-Token`.
  * - `routingKey`: `message.chat.id` -- a DM, group, or channel (Telegram calls all three
  *   "chat").
- * - `normalize`: one `ChannelMessage` per update. A photo is mentioned in the text and not linked:
+ * - `normalize`: one `ChannelMessage` per update, and none for a service message (somebody joined,
+ *   a message was pinned). A photo or any other file is mentioned in the text and not linked:
  *   Telegram's address for a file has the bot's token in it, and whoever has that can read and
  *   answer every chat on this deployment, not just their own.
  * - `extractLinkCode`: Telegram's own "link" is just another webhook -- `/start <code>` arrives
@@ -38,14 +39,34 @@ interface TelegramChat {
   id: number;
 }
 
-interface TelegramMessage {
+/** What a person can send besides text, and what the note about it calls it. An animation is looked
+ * for before a document because Telegram fills in `document` for one as well. A venue has no entry
+ * because Telegram fills in `location` for it. */
+const MEDIA = [
+  ["photo", "A photo"],
+  ["voice", "A voice message"],
+  ["audio", "An audio file"],
+  ["video", "A video"],
+  ["video_note", "A video message"],
+  ["animation", "An animation"],
+  ["document", "A document"],
+  ["sticker", "A sticker"],
+  ["location", "A location"],
+  ["contact", "A contact"],
+  ["poll", "A poll"],
+  ["dice", "A dice roll"],
+  ["story", "A story"],
+] as const;
+
+type MediaField = (typeof MEDIA)[number][0];
+
+interface TelegramMessage extends Partial<Record<MediaField, { file_name?: string }>> {
   message_id: number;
   message_thread_id?: number;
   chat: TelegramChat;
   from?: TelegramUser;
   text?: string;
   caption?: string;
-  photo?: unknown[];
   reply_to_message?: { message_id: number };
 }
 
@@ -70,14 +91,17 @@ function startCommandArg(text: string | undefined): string | null {
   return match[1] ?? "";
 }
 
-/** Stands in the text for a photo, and is all the text of one without a caption: a node drops a
- * message with neither text nor attachments, and the sender would never get an answer. */
-const PHOTO_NOTE = "[A photo was attached. This channel cannot pass pictures on.]";
-
+/** What was written, and after it a note about what was sent with it. Without a caption the note is
+ * all the text: a node drops a message with neither text nor attachments, and the sender would never
+ * get an answer. */
 function textOf(message: TelegramMessage): string {
   const written = message.text ?? message.caption ?? "";
-  if (!message.photo?.length) return written;
-  return written ? `${written}\n\n${PHOTO_NOTE}` : PHOTO_NOTE;
+  const media = MEDIA.find(([field]) => message[field]);
+  if (!media) return written;
+  const [field, what] = media;
+  const name = message[field]?.file_name;
+  const note = `[${what} was attached${name ? `: ${name}` : ""}. This channel cannot pass it on.]`;
+  return written ? `${written}\n\n${note}` : note;
 }
 
 /** Call a method of the Bot API. The bot's token is part of the address, and what `fetch` throws
@@ -170,6 +194,16 @@ export const telegramAdapter: ChannelAdapter = {
     // of its inputs and shouldn't assume the caller always checked first.
     if (startCommandArg(message.text) !== null) return [];
 
+    // While a live location is shared, Telegram reports every step of it as an edit, and each
+    // would start a turn.
+    if (rawKind === "edited_message" && message.location) return [];
+
+    // Empty for a service message, and for media that has no entry in `MEDIA`. A node must not get
+    // one of those: it takes the first sender it hears from for the owner of the chat, and that
+    // could be somebody who has only just joined.
+    const text = textOf(message);
+    if (!text) return [];
+
     const thread =
       message.message_thread_id != null
         ? `${message.chat.id}:${message.message_thread_id}`
@@ -186,7 +220,7 @@ export const telegramAdapter: ChannelAdapter = {
           id: String(message.from?.id ?? message.chat.id),
           name: message.from?.username ?? message.from?.first_name ?? "unknown",
         },
-        text: textOf(message),
+        text,
         attachments: [],
         reply_to: message.reply_to_message
           ? `telegram:${message.reply_to_message.message_id}`
