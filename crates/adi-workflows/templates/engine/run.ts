@@ -14,8 +14,9 @@
  * `TaskGaveUp` reached the top uncaught), or `{"type":"error","message":…}` (anything else
  * thrown — a bad `input`, a reused step key, a plain exception). A *fourth* possible line,
  * `{"type":"suspend"}`, means a checkpoint has nothing resolved yet: nothing wrong, just nothing
- * further to do this attempt. The explicit `exit(0)` after every one of these matters: an open
- * stdin reader otherwise keeps `bun` alive even with nothing left to read or write.
+ * further to do this attempt. It is sent from inside that checkpoint, which does not return to the
+ * workflow. The explicit `exit(0)` after every one of these matters: an open stdin reader otherwise
+ * keeps `bun` alive even with nothing left to read or write.
  *
  * Seeded by the platform from `crates/adi-workflows/templates/engine/run.ts`; local edits are
  * overwritten on the next start.
@@ -87,7 +88,7 @@ if (!body || typeof body.run !== "function") {
   throw await fail("the workflow file has no default workflow(...) export");
 }
 
-const ctx = createCtx({ runId, dir, slot });
+const ctx = createCtx({ runId, dir, slot, suspend: () => done({ type: "suspend" }) });
 
 try {
   let output = await body.run(ctx, input);
@@ -104,6 +105,7 @@ try {
   await done({ type: "result", value: output ?? null });
 } catch (err) {
   if (err instanceof Suspend) {
+    // From a client that an older build has seeded, which knows no `suspend`.
     await done({ type: "suspend" });
   } else if (err instanceof TaskGaveUp) {
     await done({ type: "gave_up", reason: err.reason });

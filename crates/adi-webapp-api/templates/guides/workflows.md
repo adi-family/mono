@@ -67,6 +67,14 @@ same closing happens to *every* still-open task of a run the moment the run itse
 the reason, so nothing a workflow created is ever left dangling once its own run is gone. An
 underlying task given up on throws `TaskGaveUp`; uncaught, it fails the whole run.
 
+**An attempt ends at the first checkpoint that has to wait.** The `bun` process exits right there,
+inside the call, and a later attempt starts from the top and replays its way back to it. So:
+
+- A `try`/`catch` around a checkpoint never sees the wait. It sees a `TaskGaveUp`, or a real error.
+- No `finally` runs either, so do not count on one to close what you opened before a wait.
+- Await one checkpoint at a time. `Promise.race` against a `ctx.sleep` is not a deadline: give the
+  `ctx.task` or `ctx.waitFor` a `timeout`.
+
 ## The two rules that keep a replay honest
 
 **Never call `Date.now()` / `Math.random()` / `crypto.randomUUID()` outside `ctx.step`.** A

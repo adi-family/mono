@@ -80,7 +80,10 @@ export function manual(): ManualTrigger {
   return { type: "manual" };
 }
 
-/** A workflow's `ctx` parameter — every building block spec section E lists. */
+/** A workflow's `ctx` parameter — every building block spec section E lists.
+ *
+ * Await these one at a time. The attempt ends at the first one that has to wait: the process exits
+ * inside the call, and no `catch` or `finally` around it runs. A later attempt replays up to it. */
 export interface Ctx {
   /**
    * Run `fn` once and remember its return value. `fn` may run more than once if the process
@@ -157,10 +160,10 @@ export class TaskGaveUp extends Error {
   }
 }
 
-/** Thrown internally by every `ctx` checkpoint that has nothing resolved yet. The run harness's
- * own top-level `catch` is the only thing that should ever see one — it means "nothing further
- * this attempt", not an error in the workflow. Exported only so that harness (a different file,
- * `run.ts`, importing this same package) can `instanceof` it. */
+/** What a `ctx` checkpoint with nothing resolved yet throws when the run harness gives it no other
+ * way to end the attempt (see [`createCtx`]). It means "nothing further this attempt", not an error
+ * in the workflow, but the workflow's own `catch` gets to see it before the harness does. So it is
+ * only for a client and a harness that two different builds have seeded. */
 export class Suspend extends Error {
   constructor() {
     super("workflow suspended: a checkpoint has nothing resolved yet");
@@ -213,10 +216,18 @@ async function* readLines(): AsyncGenerator<string> {
   }
 }
 
-/** The arguments every `ctx` checkpoint call is fully determined by. */
-export function createCtx(opts: { runId: string; dir: string; slot: string }): Ctx {
+/** The arguments every `ctx` checkpoint call is fully determined by, and `suspend`, which ends the
+ * attempt and never returns. A checkpoint with nothing resolved yet awaits it, so that no `catch` or
+ * `finally` of the workflow runs just because there is no answer yet. */
+export function createCtx(opts: {
+  runId: string;
+  dir: string;
+  slot: string;
+  suspend?: () => Promise<never>;
+}): Ctx {
   const lines = readLines();
   const seen = new Set<string>();
+  const suspend = opts.suspend ?? (() => Promise.reject(new Suspend()));
 
   function claim(key: string): void {
     if (key === "_root") {
@@ -260,7 +271,7 @@ export function createCtx(opts: { runId: string; dir: string; slot: string }): C
       case "gave_up":
         throw new TaskGaveUp(typeof reply.reason === "string" ? reply.reason : "");
       default:
-        throw new Suspend();
+        return suspend();
     }
   }
 
@@ -324,7 +335,7 @@ export function createCtx(opts: { runId: string; dir: string; slot: string }): C
       const reply = await rpc({ type: "waitFor", key, event, where, timeoutMs: timeout });
       if (reply.state === "ok") return reply.value;
       if (reply.state === "timed_out") return { timed_out: true };
-      throw new Suspend();
+      return suspend();
     },
 
     async sleep({ key, until }) {
@@ -332,7 +343,7 @@ export function createCtx(opts: { runId: string; dir: string; slot: string }): C
       const untilMs = until instanceof Date ? until.getTime() : new Date(until).getTime();
       const reply = await rpc({ type: "sleep", key, until: untilMs });
       if (reply.state === "ok") return;
-      throw new Suspend();
+      return suspend();
     },
 
     async ask({ key, person, text }) {

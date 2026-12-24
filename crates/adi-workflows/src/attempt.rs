@@ -2306,19 +2306,115 @@ mod tests {
         assert_eq!(outcome, Outcome::Completed(json!({"a": 1, "b": 2})));
     }
 
+    /// A body that takes whatever `checkpoint` throws for a failure, and has something to do then
+    /// and something to do in any case.
+    fn guarded(checkpoint: &str, marker: &std::path::Path) -> String {
+        format!(
+            "import {{ writeFileSync }} from \"node:fs\";\n\
+             import {{ manual, workflow }} from \"@adi/workflows\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {{\n\
+             \x20 try {{\n\
+             \x20   return {{ answer: await {checkpoint} }};\n\
+             \x20 }} catch (err) {{\n\
+             \x20   return {{ instead: await ctx.step({{ key: \"instead\", fn: () => String(err) }}) }};\n\
+             \x20 }} finally {{\n\
+             \x20   writeFileSync({marker:?}, \"\");\n\
+             \x20 }}\n\
+             }});\n"
+        )
+    }
+
+    #[test]
+    fn a_checkpoint_that_has_to_wait_is_nothing_a_workflow_can_catch() {
+        for (tag, checkpoint) in [
+            (
+                "caught-task",
+                "ctx.task({ key: \"wait\", title: \"review\", person: \"igor\" })",
+            ),
+            (
+                "caught-event",
+                "ctx.waitFor({ key: \"wait\", event: \"never.sent\" })",
+            ),
+            (
+                "caught-sleep",
+                "ctx.sleep({ key: \"wait\", until: \"2999-01-01\" })",
+            ),
+        ] {
+            let config = scratch(tag);
+            let engine = Engine::with_config(config.clone());
+            engine.bootstrap().expect("bootstrap");
+            let marker = config.root().join("finally-ran");
+            write_workflow(&config, "wf.ts", &guarded(checkpoint, &marker));
+            let started = engine
+                .start_manual("wf", &json!({}), "req-1")
+                .expect("start");
+
+            assert_eq!(engine.run_tick()[0].outcome, Outcome::Suspended, "{tag}");
+            assert_eq!(
+                engine.runs().list_steps(&started.run_key).unwrap(),
+                [],
+                "{tag}"
+            );
+            assert!(!marker.exists(), "{tag}: `finally` ran");
+            std::fs::remove_dir_all(config.root()).ok();
+        }
+    }
+
+    /// What a workflow does catch: somebody gave up on the task.
+    #[test]
+    fn a_workflow_takes_its_other_branch_once_a_task_is_given_up_on() {
+        let config = scratch("caught-give-up");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        let marker = config.root().join("finally-ran");
+        write_workflow(
+            &config,
+            "wf.ts",
+            &guarded(
+                "ctx.task({ key: \"wait\", title: \"review\", person: \"igor\" })",
+                &marker,
+            ),
+        );
+        let started = engine
+            .start_manual("wf", &json!({}), "req-1")
+            .expect("start");
+        assert_eq!(engine.run_tick()[0].outcome, Outcome::Suspended);
+        let tasks = Tasks::with_config(config.clone());
+        let task = tasks.find_step(&started.run_key, "wait").unwrap().unwrap();
+        assert_eq!(task.task.status, TaskStatus::Open);
+        assert_eq!(task.task.give_up_reason, None, "nobody has answered yet");
+
+        tasks.give_up(&task.task.id, "no time").expect("give up");
+        assert_eq!(
+            engine.run_tick()[0].outcome,
+            Outcome::Completed(json!({"instead": "TaskGaveUp: task given up on: no time"}))
+        );
+        assert!(marker.exists(), "`finally` runs when the body ends");
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
     /// The client and the harness are two files, and an older build that starts on the same store
-    /// puts its own back one after the other. Its client cannot claim stdout, and writes its
-    /// requests to `process.stdout`.
+    /// puts its own back one after the other. This makes `file` what such a build puts there.
+    fn put_back_older(config: &Config, file: &str, newer: &str, older: &str) {
+        let path = config.root().join(file);
+        let seeded = std::fs::read_to_string(&path).expect("a seeded file");
+        assert!(seeded.contains(newer), "{file} has no {newer:?}");
+        std::fs::write(&path, seeded.replace(newer, older)).expect("an older file");
+    }
+
+    /// An older client cannot claim stdout, and writes its requests to `process.stdout`.
     #[test]
     fn a_run_completes_with_a_client_older_than_its_harness() {
         let config = scratch("older-client");
         let engine = Engine::with_config(config.clone());
         engine.bootstrap().expect("bootstrap");
-        let client = config.root().join("node_modules/@adi/workflows/index.ts");
-        let seeded = std::fs::read_to_string(&client).expect("the seeded client");
-        let older = seeded.replace("export function claimStdout", "function claimStdout");
-        assert_ne!(older, seeded);
-        std::fs::write(&client, older).expect("an older client");
+        put_back_older(
+            &config,
+            "node_modules/@adi/workflows/index.ts",
+            "export function claimStdout",
+            "function claimStdout",
+        );
         write_workflow(
             &config,
             "plain.ts",
@@ -2337,6 +2433,42 @@ mod tests {
             Outcome::Completed(json!({"a": 1}))
         );
         std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// With an older build on either side, a wait is thrown through the workflow for the harness to
+    /// catch. It has to end the attempt there as well, and not the run.
+    #[test]
+    fn a_checkpoint_waits_whichever_of_client_and_harness_is_older() {
+        for (tag, file, newer) in [
+            (
+                "waiting-older-harness",
+                "workflows-engine/run.ts",
+                ", suspend: () => done({ type: \"suspend\" })",
+            ),
+            (
+                "waiting-older-client",
+                "node_modules/@adi/workflows/index.ts",
+                "opts.suspend ?? ",
+            ),
+        ] {
+            let config = scratch(tag);
+            let engine = Engine::with_config(config.clone());
+            engine.bootstrap().expect("bootstrap");
+            put_back_older(&config, file, newer, "");
+            write_workflow(
+                &config,
+                "wf.ts",
+                "import { manual, workflow } from \"@adi/workflows\";\n\
+                 export const on = manual();\n\
+                 export default workflow((ctx) =>\n\
+                 \x20 ctx.task({ key: \"wait\", title: \"review\", person: \"igor\" }));\n",
+            );
+            engine
+                .start_manual("wf", &json!({}), "req-1")
+                .expect("start");
+            assert_eq!(engine.run_tick()[0].outcome, Outcome::Suspended, "{tag}");
+            std::fs::remove_dir_all(config.root()).ok();
+        }
     }
 
     /// The describe harness gives its answer on stdout as well.
