@@ -50,14 +50,16 @@ pub enum Error {
     #[error("--from {0} is neither a fact id nor #N for a fact staged in this batch")]
     BadSource(String),
 
-    /// A `--from #N` naming a staged fact that a verdict has since thrown away.
+    /// A `--from #N` naming a staged fact that a verdict has since thrown away, in a batch where
+    /// something that lands would rest on it.
     ///
     /// Refused rather than skipped: an edge that is quietly not written is a derived node that
     /// never goes stale, which is the one outcome this design exists to prevent — arriving as
     /// silence rather than as an error.
     #[error(
         "--from {0} names a fact this transaction dropped, so there is nothing to derive from. \
-         Re-run `tx show` and pick a source that is still staged."
+         Rule again on the pair that dropped it (`tx show` lists them), or `tx abort` and stage \
+         the batch again from another source."
     )]
     SourceDropped(String),
 

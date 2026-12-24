@@ -93,7 +93,7 @@ pub enum Error {
     NoSuchFact(String),
     #[error("--from {0} is neither a fact id nor #N for a fact staged in this batch")]
     BadSource(String),
-    #[error( "--from {0} names a fact this transaction dropped, so there is nothing to derive from. \ Re-run `tx show` and pick a source that is still staged." )]
+    #[error( "--from {0} names a fact this transaction dropped, so there is nothing to derive from. \ Rule again on the pair that dropped it (`tx show` lists them), or `tx abort` and stage \ the batch again from another source." )]
     SourceDropped(String),
     #[error( "merge needs --fact: the one sentence that says what both say.\n left: {left}\n right: {right}" )]
     MergeNeedsFact {

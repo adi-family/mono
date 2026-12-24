@@ -680,16 +680,21 @@ impl Db {
         // follows from that one". With `#1` named as well the two are premises side by side: both
         // rest on the batch's other sources, and neither rests on the other.
         let mut premises = BTreeSet::new();
-        // When nothing landed there is nothing to link, and a dropped `#N` is no error.
-        if !ids_by_seq.is_empty() {
-            for source in &sources {
-                let ids = resolve_source(&tx, source, 0, Some(&ids_by_seq))?;
-                if source.starts_with('#') {
-                    premises.extend(ids);
-                } else {
-                    given.extend(ids);
-                }
+        let mut dropped_premise = None;
+        for source in &sources {
+            match resolve_source(&tx, source, 0, Some(&ids_by_seq)) {
+                Ok(ids) if source.starts_with('#') => premises.extend(ids),
+                Ok(ids) => given.extend(ids),
+                Err(e @ Error::SourceDropped(_)) => dropped_premise = dropped_premise.or(Some(e)),
+                Err(e) => return Err(e),
             }
+        }
+        // A dropped `#N` is an error only when something landed that would rest on it. Nothing did
+        // when all that landed are premises, or when nothing landed at all.
+        if let Some(e) = dropped_premise
+            && ids_by_seq.iter().any(|(_, id)| !premises.contains(id))
+        {
+            return Err(e);
         }
         // Premises first: replacing one can cut it loose from a base fact that the rest of the batch
         // rewrites, and `link` refuses that fact an edge from it for as long as it is built on it.

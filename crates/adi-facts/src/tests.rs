@@ -1658,6 +1658,21 @@ fn a_from_pointing_at_a_fact_this_batch_dropped_fails_rather_than_dangling() {
         err.to_string().contains("tx show"),
         "it says what to do next: {err}"
     );
+
+    // And that works. The refusal closed nothing, and the new ruling brings the premise back.
+    store
+        .resolve(
+            &id,
+            &staging.tx,
+            against_base.pair,
+            Verdict::Coexist,
+            None,
+            None,
+            "igor",
+        )
+        .expect("resolve");
+    let done = store.commit(&id, &staging.tx).expect("commit");
+    assert_eq!((done.added.len(), done.linked), (2, 1));
 }
 
 /// A batch that derives from one of its own members: everything else links to it, and it does not
@@ -2029,7 +2044,7 @@ fn a_premise_that_another_fact_was_written_over_is_refused_as_a_source() {
 
 /// A premise that was thrown away leaves the conclusion with nothing to rest on, whether that gets a
 /// row of its own or replaces a base fact. When the conclusion is thrown away too, nothing is
-/// missing.
+/// missing, not even to another premise that lands: that one never rested on the first.
 #[test]
 fn a_dropped_premise_is_refused_for_as_long_as_something_would_rest_on_it() {
     for (conclusion, refused) in [
@@ -2038,24 +2053,34 @@ fn a_dropped_premise_is_refused_for_as_long_as_something_would_rest_on_it() {
         (Verdict::Supersede, true),
         (Verdict::Drop, false),
     ] {
-        let (_dir, store, id, seeded) = holding(&[
-            "The company is incorporated in Delaware.",
-            "Filing plan assumes Nevada.",
-        ]);
-        let done = land(
-            &store,
-            &id,
-            &["#0"],
-            &[
+        for another_lands in [false, true] {
+            let case = format!("{conclusion} of the conclusion, another premise: {another_lands}");
+            let (_dir, store, id, seeded) = holding(&[
+                "The company is incorporated in Delaware.",
+                "Filing plan assumes Nevada.",
+            ]);
+            let mut sources = vec!["#0"];
+            let mut batch = vec![
                 "The company is incorporated in Delaware.",
                 "Filing plan assumes Delaware.",
-            ],
-            &[(0, &seeded[0], Verdict::Drop), (1, &seeded[1], conclusion)],
-        );
-        match done {
-            Err(Error::SourceDropped(source)) if refused => assert_eq!(source, "#0"),
-            Ok(done) if !refused => assert_eq!((done.dropped, done.linked), (2, 0)),
-            other => panic!("{conclusion} of the conclusion: {other:?}"),
+            ];
+            if another_lands {
+                sources.push("#2");
+                batch.push("The registered agent is in Wilmington.");
+            }
+            let rulings = [
+                (0, &*seeded[0], Verdict::Drop),
+                (1, &*seeded[1], conclusion),
+            ];
+            match land(&store, &id, &sources, &batch, &rulings) {
+                Err(Error::SourceDropped(source)) if refused => assert_eq!(source, "#0", "{case}"),
+                Ok(done) if !refused => assert_eq!(
+                    (done.added.len(), done.dropped, done.linked),
+                    (usize::from(another_lands), 2, 0),
+                    "{case}"
+                ),
+                other => panic!("{case}: {other:?}"),
+            }
         }
     }
 }
