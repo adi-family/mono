@@ -23,8 +23,17 @@ const BIND_IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// enough that a supervisor's `SIGTERM` is never the thing that has to escalate to `SIGKILL`.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long the accept loop waits after a failed `accept`. The usual cause is a process out of
+/// descriptors, and what a loop that went straight back would do then depends on the system. Linux
+/// leaves the connection queued, so it would fail on the same one over and over at full speed.
+/// macOS throws the connection away, so it would lose every client in the queue within a moment.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // launchd starts a service with 256 descriptors, and here one streamed answer holds two of
+    // them for minutes.
+    let fd_limit = adi_osext::raise_fd_limit();
     init_tracing();
 
     let settings = Arc::new(Settings::load()?);
@@ -45,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
         providers = ?settings.prefixes(),
         journal_max_rows = settings.journal_max_rows,
         journal_max_age_days = settings.journal_max_age_days,
+        fd_limit,
         "adi-llm-gateway listening"
     );
     // Loud on purpose. An operator reading this log after a model started behaving oddly should
@@ -61,6 +71,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
+            // The shutdown first: while every `accept` fails at once, a random pick could leave it
+            // unread for several pauses in a row.
+            biased;
             () = &mut shutdown => {
                 journal.flush(FLUSH_TIMEOUT);
                 info!("shutting down");
@@ -76,7 +89,10 @@ async fn main() -> anyhow::Result<()> {
                     });
                 }
                 // One failed accept is not a reason to stop serving the ones that follow.
-                Err(e) => warn!(error = %e, "accept failed"),
+                Err(e) => {
+                    warn!(error = %e, "accept failed");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                }
             },
         }
     }

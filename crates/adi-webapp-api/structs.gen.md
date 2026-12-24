@@ -1070,6 +1070,8 @@ pub struct CustomChatRoomViewEnvelope {
 
 ### struct `InFlightGuard`
 
+One run's claim on its consumer, given up when dropped.
+
 ```rust
 struct InFlightGuard(String);
 ```
