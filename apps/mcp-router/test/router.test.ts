@@ -10,6 +10,76 @@ beforeAll(async () => {
   await applyD1Migrations(testEnv.MCP_STATE, testEnv.TEST_MIGRATIONS);
 });
 
+interface TokenPair {
+  access_token: string;
+  refresh_token: string;
+}
+
+/** `POST` a form as it is and anything else as JSON, with the router's clock at `now`. */
+function post(path: string, body: object, now: number, bearer?: string): Promise<Response> {
+  const isForm = body instanceof URLSearchParams;
+  const headers = new Headers({
+    "content-type": isForm ? "application/x-www-form-urlencoded" : "application/json",
+  });
+  if (bearer) headers.set("authorization", `Bearer ${bearer}`);
+  return handleRequest(
+    new Request(`https://mcp.withadi.dev${path}`, {
+      method: "POST",
+      headers,
+      body: isForm ? body.toString() : JSON.stringify(body),
+    }),
+    testEnv,
+    now,
+  );
+}
+
+/** Take a new client through pairing and consent. Returns the first tokens it gets. */
+async function connectClient(name: string, now: number): Promise<TokenPair> {
+  const redirectUri = "https://chatgpt.com/callback";
+  const verifier = "v".repeat(64);
+  const registered = await post("/oauth/register", { redirect_uris: [redirectUri] }, now);
+  const { client_id } = (await registered.json()) as { client_id: string };
+  const paired = await post(
+    "/node/pair",
+    { node_id: `node-${name}`, grant_id: `grant-${name}` },
+    now,
+  );
+  const { pairing_code } = (await paired.json()) as { pairing_code: string };
+  const consent = await post(
+    "/oauth/authorize",
+    new URLSearchParams({
+      response_type: "code",
+      client_id,
+      redirect_uri: redirectUri,
+      code_challenge: await sha256Base64url(verifier),
+      code_challenge_method: "S256",
+      pairing_code,
+    }),
+    now,
+  );
+  const code = new URL(consent.headers.get("location")!).searchParams.get("code")!;
+  const exchanged = await post(
+    "/oauth/token",
+    new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      code_verifier: verifier,
+      redirect_uri: redirectUri,
+    }),
+    now,
+  );
+  expect(exchanged.status).toBe(200);
+  return (await exchanged.json()) as TokenPair;
+}
+
+function refresh(refreshToken: string, now: number): Promise<Response> {
+  return post(
+    "/oauth/token",
+    new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }),
+    now,
+  );
+}
+
 describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
   it("exposes RFC 9728, RFC 8414, and OpenAI domain challenge endpoints", async () => {
     const prm = await handleRequest(
@@ -1277,5 +1347,60 @@ describe("adi-mcp-router OAuth 2.1 + MCP gateway", () => {
       now + 4,
     );
     expect(refreshAfter.status).toBe(400);
+  });
+});
+
+describe("refresh token rotation", () => {
+  it("takes a used token for 60 seconds more, so a lost answer does not end the connection", async () => {
+    const now = 1_800_010_000;
+    const { refresh_token: used } = await connectClient("refresh-lost", now);
+    const lost = await refresh(used, now);
+    expect(lost.status).toBe(200);
+
+    const retried = await refresh(used, now + 30);
+    expect(retried.status).toBe(200);
+    const pair = (await retried.json()) as TokenPair;
+    const ping = { jsonrpc: "2.0", id: 1, method: "ping" };
+    expect((await post("/mcp", ping, now + 30, pair.access_token)).status).toBe(200);
+
+    // Counted from the first use: the one at 30 seconds has not bought it more time.
+    expect((await refresh(used, now + 61)).status).toBe(400);
+    expect((await refresh(pair.refresh_token, now + 3600)).status).toBe(200);
+  });
+
+  it("gives two refreshes at once a pair each, and both go on working", async () => {
+    const now = 1_800_011_000;
+    const { refresh_token: shared } = await connectClient("refresh-twice", now);
+    const answers = await Promise.all([refresh(shared, now), refresh(shared, now)]);
+    expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
+    for (const answer of answers) {
+      const pair = (await answer.json()) as TokenPair;
+      expect((await refresh(pair.refresh_token, now + 3600)).status).toBe(200);
+    }
+  });
+
+  it("refuses the used and the current token of a revoked grant at once", async () => {
+    const now = 1_800_012_000;
+    const { refresh_token: used } = await connectClient("refresh-revoked", now);
+    const { refresh_token: current } = (await (await refresh(used, now)).json()) as TokenPair;
+    await post("/oauth/revoke", new URLSearchParams({ token: current }), now + 1);
+    expect((await refresh(used, now + 1)).status).toBe(400);
+    expect((await refresh(current, now + 1)).status).toBe(400);
+  });
+
+  it("leaves the token unused when its successor cannot be stored", async () => {
+    const now = 1_800_013_000;
+    const { refresh_token: token } = await connectClient("refresh-unstored", now);
+    await testEnv.MCP_STATE.prepare(
+      `CREATE TRIGGER refuse_refresh_tokens BEFORE INSERT ON refresh_tokens
+       BEGIN SELECT RAISE(ABORT, 'no room for another token'); END`,
+    ).run();
+    try {
+      await expect(refresh(token, now)).rejects.toThrow("no room for another token");
+    } finally {
+      await testEnv.MCP_STATE.prepare("DROP TRIGGER refuse_refresh_tokens").run();
+    }
+    // An hour is more than a used token has left, so only an unused one gets through.
+    expect((await refresh(token, now + 3600)).status).toBe(200);
   });
 });

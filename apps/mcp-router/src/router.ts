@@ -26,6 +26,11 @@ const JOIN_CODE_TTL_SECS = 15 * 60;
 const AUTH_CODE_TTL_SECS = 5 * 60;
 const ACCESS_TOKEN_TTL_SECS = 60 * 60;
 const REFRESH_TOKEN_TTL_SECS = 60 * 24 * 60 * 60;
+/**
+ * How long a refresh token goes on working after its first use. When the answer to that use is
+ * lost, or two refreshes start at once, it is the only token the client has to come back with.
+ */
+const REFRESH_GRACE_SECS = 60;
 const NODE_TOKEN_TTL_SECS = 365 * 24 * 60 * 60;
 
 const READ_ONLY_CAP_SCOPES = [
@@ -892,7 +897,7 @@ async function handleToken(request: Request, env: Env, now: number): Promise<Res
       return oauthError("invalid_grant", "authorization code was already used");
     }
 
-    return issueTokenPair(env, origin, {
+    const pair = await prepareTokenPair(env, origin, {
       nodeId: row.node_id,
       grantId: row.grant_id,
       clientId: row.client_id,
@@ -900,6 +905,8 @@ async function handleToken(request: Request, env: Env, now: number): Promise<Res
       scope: row.scopes,
       now,
     });
+    await pair.insert.run();
+    return pair.response;
   }
 
   if (grantType === "refresh_token") {
@@ -924,7 +931,13 @@ async function handleToken(request: Request, env: Env, now: number): Promise<Res
         revoked_at: number | null;
       }>();
 
-    if (!row || row.revoked_at !== null || row.expires_at < now) {
+    // Revoking a grant stamps `revoked_at` as well, and within the grace such a token gets past
+    // this check. The lookup after it is what refuses it.
+    if (
+      !row ||
+      row.expires_at < now ||
+      (row.revoked_at !== null && now - row.revoked_at > REFRESH_GRACE_SECS)
+    ) {
       return oauthError("invalid_grant", "refresh_token is invalid, expired, or revoked");
     }
     const revoked = await env.MCP_STATE.prepare(
@@ -936,17 +949,7 @@ async function handleToken(request: Request, env: Env, now: number): Promise<Res
       return oauthError("invalid_grant", "grant has been revoked");
     }
 
-    // Rotate refresh token atomically on every use.
-    const rotated = await env.MCP_STATE.prepare(
-      "UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
-    )
-      .bind(now, hash)
-      .run();
-    if ((rotated.meta.changes ?? 0) === 0) {
-      return oauthError("invalid_grant", "refresh_token was already used or revoked");
-    }
-
-    return issueTokenPair(env, origin, {
+    const pair = await prepareTokenPair(env, origin, {
       nodeId: row.node_id,
       grantId: row.grant_id,
       clientId: row.client_id,
@@ -954,12 +957,26 @@ async function handleToken(request: Request, env: Env, now: number): Promise<Res
       scope: row.scopes,
       now,
     });
+    // Rotate on every use. A batch is one transaction, so when the new token cannot be stored the
+    // old one stays unused. A repeated use matches no row in the UPDATE, on purpose: the grace
+    // counts from the first.
+    await env.MCP_STATE.batch([
+      env.MCP_STATE.prepare(
+        "UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+      ).bind(now, hash),
+      pair.insert,
+    ]);
+    return pair.response;
   }
 
   return oauthError("unsupported_grant_type", `unsupported grant_type: ${grantType}`);
 }
 
-async function issueTokenPair(
+/**
+ * A new token pair: the answer that carries it, and the statement that puts its refresh token on
+ * file. The caller runs `insert` before it returns `response`.
+ */
+async function prepareTokenPair(
   env: Env,
   issuer: string,
   input: {
@@ -970,7 +987,7 @@ async function issueTokenPair(
     scope: string;
     now: number;
   },
-): Promise<Response> {
+): Promise<{ insert: D1PreparedStatement; response: Response }> {
   const claims: AccessTokenClaims = {
     iss: issuer,
     sub: input.nodeId,
@@ -985,23 +1002,20 @@ async function issueTokenPair(
   const refreshToken = `rt_${randomToken(32)}`;
   const refreshHash = await sha256Base64url(refreshToken);
 
-  await env.MCP_STATE.prepare(
+  const insert = env.MCP_STATE.prepare(
     `INSERT INTO refresh_tokens
       (token_hash, client_id, resource, node_id, grant_id, scopes, expires_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      refreshHash,
-      input.clientId,
-      input.resource,
-      input.nodeId,
-      input.grantId,
-      input.scope,
-      input.now + REFRESH_TOKEN_TTL_SECS,
-    )
-    .run();
-
-  return Response.json(
+  ).bind(
+    refreshHash,
+    input.clientId,
+    input.resource,
+    input.nodeId,
+    input.grantId,
+    input.scope,
+    input.now + REFRESH_TOKEN_TTL_SECS,
+  );
+  const response = Response.json(
     {
       access_token: accessToken,
       token_type: "Bearer",
@@ -1011,6 +1025,7 @@ async function issueTokenPair(
     },
     { status: 200, headers: { "cache-control": "no-store" } },
   );
+  return { insert, response };
 }
 
 async function handleRevoke(request: Request, env: Env, now: number): Promise<Response> {
