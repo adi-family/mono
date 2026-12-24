@@ -4,11 +4,11 @@
 
 > Core shared library for the adi-family workspace.
 
-25 structs · 7 enums across 15 files.
+26 structs · 7 enums across 15 files.
 
 ## Index
 
-- [`src/app.rs`](#srcapprs) — `Loops`, `App`
+- [`src/app.rs`](#srcapprs) — `Loops`, `Hold`, `App`
 - [`src/bun.rs`](#srcbunrs) — `Artifact`, `Outcome`, `Staging`
 - [`src/channels.rs`](#srcchannelsrs) — `ImportDocument`
 - [`src/commands.rs`](#srccommandsrs) — `Report`, `SetupReport`, `Adi`
@@ -30,13 +30,26 @@
 
 ### struct `Loops`
 
-The two loops inside the panel that everything waiting depends on, read from what they leave on disk: the await scheduler's heartbeat and the event dispatcher's cursor.
+The two loops inside the panel that everything waiting depends on, read from what they leave on disk: the await scheduler's heartbeat, the event dispatcher's cursor, and what it logs when it begins to hold an event.
 
 ```rust
 struct Loops {
     scheduler: adi_agents::awaits::Scheduler,
-    dispatch: Option<adi_events::Lag>,
+    dispatch: Option<Lag>,
+    hold: Option<Hold>,
     now: u64,
+}
+```
+
+### struct `Hold`
+
+The dispatcher keeping an event back, and every event behind it, because this machine cannot start some of the triggers it is for.
+
+```rust
+struct Hold {
+    since: u64,
+    triggers: String,
+    error: String,
 }
 ```
 

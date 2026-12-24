@@ -142,6 +142,32 @@ mod macos {
     }
 }
 
+// ── launchd: how long a stop may take ───────────────────────────────────────────────────────
+
+/// How long the dashboards supervisor may take to stop before launchd kills it: the `ExitTimeOut`
+/// of its job.
+///
+/// adi-hive kills a service that ignores SIGTERM after 5 s. By default launchd gives a job 5 s as
+/// well and starts counting earlier, so it would end the hive just before that. Nothing else ends
+/// such a service: it leads a process group of its own, which launchd leaves alone, and it would
+/// keep its port from the copy that the next hive starts. Hence above the 20 s that a hive waits
+/// for its services at most (`TERM_TIMEOUT` in its `main.rs`). systemd waits 90 s, and then ends
+/// everything in the unit.
+///
+/// The other jobs keep the default. They have no services to stop, and the panel, which waits for
+/// its request handlers without a limit, would only be offline for longer.
+#[cfg(any(unix, test))]
+const SUPERVISOR_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a job that was booted out may take to go away.
+///
+/// launchd lets its process stop in its own time and kills it only after the job's `ExitTimeOut`.
+/// Hence more than the longest that a plist of ours sets: with less, a service that is merely slow
+/// to stop would be given up on and left off.
+#[cfg(any(target_os = "macos", test))]
+const UNLOAD_LIMIT: std::time::Duration =
+    SUPERVISOR_EXIT_TIMEOUT.saturating_add(std::time::Duration::from_secs(5));
+
 // ── launchd: installing a job (whoever calls it says how to run launchctl and how to pause) ─────
 //
 // Compiled for tests on every host, like the renderers below. All there is to get wrong here is the
@@ -152,14 +178,9 @@ mod job {
     use std::path::Path;
     use std::time::Duration;
 
+    use super::UNLOAD_LIMIT;
     use crate::proc::Output;
 
-    /// How long a job that was booted out may take to go away.
-    ///
-    /// launchd lets its process stop in its own time and kills it only after the job's
-    /// `ExitTimeOut`, 5 s unless the plist sets one. This has to stay above the longest that a
-    /// plist of ours sets, or a service that is merely slow to stop is given up on and left off.
-    pub const UNLOAD_LIMIT: Duration = Duration::from_secs(35);
     const UNLOAD_POLL: Duration = Duration::from_millis(100);
 
     const BOOTSTRAP_TRIES: u32 = 10;
@@ -253,6 +274,8 @@ mod job {
 // ── launchd plist rendering (pure) ──────────────────────────────────────────────────────────
 #[cfg(any(unix, test))]
 mod plist {
+    use super::SUPERVISOR_EXIT_TIMEOUT;
+
     /// Identical XML for a per-user `LaunchAgent` and a root `LaunchDaemon`; only the install location differs.
     ///
     /// `ProcessType` is `Interactive` because launchd applies the class to the job *and to every
@@ -262,6 +285,8 @@ mod plist {
     /// and app the machine is also running. Leaving the key out is not enough — launchd.plist(5)
     /// still puts "light resource limits" on an unspecified job — and `Adaptive` follows XPC
     /// activity, which services that speak HTTP and DNS never have.
+    ///
+    /// The dashboards supervisor alone also gets an `ExitTimeOut`, `SUPERVISOR_EXIT_TIMEOUT`.
     #[must_use]
     pub fn plist_xml(
         label: &str,
@@ -269,14 +294,18 @@ mod plist {
         log: &str,
         env: &[(String, String)],
     ) -> String {
-        render_plist(
-            label,
-            program,
-            log,
-            env,
-            "    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>",
-            "Interactive",
-        )
+        let exit_timeout = if label == crate::dashboards::label() {
+            format!(
+                "\n    <key>ExitTimeOut</key>\n    <integer>{}</integer>",
+                SUPERVISOR_EXIT_TIMEOUT.as_secs()
+            )
+        } else {
+            String::new()
+        };
+        let lifecycle = format!(
+            "    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>{exit_timeout}"
+        );
+        render_plist(label, program, log, env, &lifecycle, "Interactive")
     }
 
     /// Plist for a periodic one-shot job: fires at load and every `interval_secs`; no `KeepAlive`.
@@ -1377,7 +1406,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    use super::{job, plist, unit};
+    use super::{UNLOAD_LIMIT, job, plist, unit};
     use crate::proc::Output;
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1472,6 +1501,52 @@ mod tests {
             21600,
         );
         assert_eq!(process_type(&xml), "Background");
+    }
+
+    /// The seconds launchd reads for `ExitTimeOut`, once for every time the key is there.
+    fn exit_timeouts(xml: &str) -> Vec<u64> {
+        xml.split("<key>ExitTimeOut</key>")
+            .skip(1)
+            .map(|rest| {
+                rest.trim_start()
+                    .strip_prefix("<integer>")
+                    .and_then(|value| value.split_once("</integer>")?.0.parse().ok())
+                    .unwrap_or_else(|| panic!("ExitTimeOut is not followed by a number: {xml}"))
+            })
+            .collect()
+    }
+
+    fn keepalive_plist(label: &str) -> String {
+        plist::plist_xml(label, &argv(&["/opt/adi"]), "/tmp/log", &[])
+    }
+
+    /// Killed any sooner, the supervisor leaves behind the services that were slow to stop, and the
+    /// next one starts each of them a second time.
+    #[test]
+    fn the_supervisor_gets_the_time_it_needs_to_stop_its_services() {
+        let xml = keepalive_plist(&crate::dashboards::label());
+        let [seconds] = exit_timeouts(&xml)[..] else {
+            panic!("expected one ExitTimeOut: {xml}");
+        };
+        assert!(
+            seconds > 20,
+            "adi-hive waits that long for its services (TERM_TIMEOUT in its main.rs): {seconds}"
+        );
+        assert!(
+            Duration::from_secs(seconds) < UNLOAD_LIMIT,
+            "an install would give up on a supervisor that is still stopping: {seconds}"
+        );
+    }
+
+    /// The panel least of all: it stops only when its request handlers have returned, however long
+    /// that takes, and is offline until then.
+    #[test]
+    fn no_other_job_may_take_longer_to_stop() {
+        let front_door = adi_config::Flavor::current().label("dns-landing");
+        for label in [crate::app::label(), crate::dns::label(), front_door] {
+            let xml = keepalive_plist(&label);
+            assert!(exit_timeouts(&xml).is_empty(), "{xml}");
+        }
     }
 
     #[test]
@@ -1592,7 +1667,7 @@ mod tests {
         let error = run.result.expect_err("nothing new was loaded");
         assert!(error.contains("family.adi.app.dashboards"), "{error}");
         assert_eq!(run.tries, 0);
-        assert_eq!(run.paused, job::UNLOAD_LIMIT);
+        assert_eq!(run.paused, UNLOAD_LIMIT);
     }
 
     #[test]
