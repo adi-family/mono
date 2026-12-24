@@ -416,8 +416,13 @@ impl Secrets {
     /// timestamps, the provider metadata — is preserved: the secret did not change, its address
     /// did.
     ///
-    /// A secret with a refresh token is moved under its [`lock`](Self::lock). When it is being
-    /// refreshed just then, this waits for that to finish and moves the token it stored.
+    /// A secret with a refresh token is moved under its [`lock`](Self::lock). When a refresh holds
+    /// that just then, this waits for it to finish and moves the token it stored. The other secrets
+    /// go first, so a run that starts under the new id in the meantime has them.
+    ///
+    /// One refresh takes no lock: the manual one of a login made through `oauth-router`
+    /// (`POST /api/secrets/refresh`). A rename that meets it does not wait. It can move a refresh
+    /// token the provider has just retired, and the new one is then stored under the old id.
     ///
     /// The old scope's directory is removed if that leaves it empty. If something else is still in
     /// it, such as the file a [`lock`](Self::lock) leaves behind, it stays, and that is not an
@@ -433,10 +438,14 @@ impl Secrets {
         if from == to {
             return Ok(0);
         }
-        let secrets = self.list(Some(from))?;
+        let mut secrets = self.list(Some(from))?;
         if secrets.is_empty() {
             return Ok(0);
         }
+        // Whatever is moved after a login that is being refreshed has to wait along with it, so the
+        // logins go last.
+        let can_refresh = |secret: &Secret| secret.oauth.as_ref().is_some_and(|o| o.has_refresh);
+        secrets.sort_by_key(can_refresh);
 
         let key = crypto::load_or_create_key(&self.dir())?;
         self.ensure_scope_dir(Scope::Project(to))?;
@@ -447,9 +456,10 @@ impl Secrets {
             // one it got in return. A move in between would take along the spent token and leave
             // the good one under the old id. The new address needs no lock, as nothing is there to
             // refresh yet, and with one lock at a time two renames never wait for each other.
-            let _lock = match &secret.oauth {
-                Some(oauth) if oauth.has_refresh => Some(self.lock(Some(from), name)?),
-                _ => None,
+            let _lock = if can_refresh(&secret) {
+                Some(self.lock(Some(from), name)?)
+            } else {
+                None
             };
             let source = self.manifest_file(Scope::Project(from), name)?;
             // Deleted, or moved by the same rename asked for twice, while this one waited.
@@ -1225,6 +1235,91 @@ mod tests {
         std::fs::remove_dir_all(store.config().root()).ok();
     }
 
+    /// Wait for what another thread is about to do.
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gave up waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Rename `old` to `new` on a thread of its own, and return once that has listed the secrets.
+    fn start_rename(store: &Secrets) -> std::thread::JoinHandle<Result<usize>> {
+        let renaming = store.clone();
+        let rename = std::thread::spawn(move || renaming.rename_project("old", "new"));
+        // It makes this directory right after it has listed them.
+        wait_for("the rename to start", || {
+            store.dir().join("projects/new").exists()
+        });
+        rename
+    }
+
+    /// A refresh takes seconds when the provider is slow, and a run that starts under the new id in
+    /// that time needs the other secrets.
+    #[test]
+    fn rename_project_moves_the_other_secrets_before_it_waits_for_a_login() {
+        let store = scratch("rename-project-order");
+        store
+            .set_oauth(Some("old"), "A_TOKEN", &relay_login("refresh"), None)
+            .expect("log in");
+        store
+            .set(Some("old"), "B_KEY", "s3cr3t", None)
+            .expect("set");
+
+        let refresh = store.lock(Some("old"), "A_TOKEN").expect("lock");
+        let rename = start_rename(&store);
+        wait_for("B_KEY to move while A_TOKEN is refreshed", || {
+            store.get(Some("new"), "B_KEY").expect("get").is_some()
+        });
+        drop(refresh);
+
+        let moved = rename.join().expect("the rename panicked");
+        assert_eq!(moved.expect("rename"), 2);
+        std::fs::remove_dir_all(store.config().root()).ok();
+    }
+
+    /// A refresh that started in the middle of the move would trade in the token that is being
+    /// carried off, and store the new one under the old id.
+    #[cfg(unix)]
+    #[test]
+    fn rename_project_holds_the_lock_until_the_login_has_moved() {
+        let store = scratch("rename-project-holds");
+        store
+            .set_oauth(Some("old"), "TOKEN", &relay_login("refresh"), None)
+            .expect("log in");
+
+        let held = store.lock(Some("old"), "TOKEN").expect("lock");
+        let rename = start_rename(&store);
+        // The move begins with a read of the login. A named pipe in its place makes that last until
+        // this test writes to the pipe.
+        let login = store.dir().join("projects/old/TOKEN.toml");
+        let manifest = std::fs::read(&login).expect("read");
+        std::fs::remove_file(&login).expect("remove");
+        let made = std::process::Command::new("mkfifo").arg(&login).status();
+        assert!(made.expect("run mkfifo").success());
+        drop(held);
+
+        let lock = std::fs::File::open(login.with_extension("toml.lock")).expect("lock file");
+        wait_for("the rename to hold the lock during the move", || {
+            let free = fs2::FileExt::try_lock_exclusive(&lock).is_ok();
+            if free {
+                fs2::FileExt::unlock(&lock).expect("unlock");
+            }
+            !free
+        });
+        std::fs::write(&login, manifest).expect("write to the pipe");
+
+        let _refresh = store.lock(Some("old"), "TOKEN").expect("lock");
+        assert!(!login.exists(), "the lock was free before the login moved");
+        let moved = rename.join().expect("the rename panicked");
+        assert_eq!(moved.expect("rename"), 1);
+        std::fs::remove_dir_all(store.config().root()).ok();
+    }
+
     /// As when the same rename is asked for twice: the one that gets the lock second finds nothing.
     #[test]
     fn rename_project_passes_over_a_login_that_is_gone_once_it_has_the_lock() {
@@ -1234,13 +1329,7 @@ mod tests {
             .expect("log in");
 
         let held = store.lock(Some("old"), "TOKEN").expect("lock");
-        let renaming = store.clone();
-        let rename = std::thread::spawn(move || renaming.rename_project("old", "new"));
-        // By the time it makes this directory, it has listed the login.
-        while !store.dir().join("projects/new").exists() {
-            assert!(!rename.is_finished(), "the rename did not wait");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let rename = start_rename(&store);
         assert!(store.remove(Some("old"), "TOKEN").expect("remove"));
         drop(held);
 

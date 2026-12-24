@@ -75,8 +75,10 @@ provider id alone can't, since both can mint e.g. a `google` secret:**
   serializes the refresh itself, so two concurrent readers of the same expired secret — in this
   process or another (`adi-app` and `adi-mono` are separate processes) — spend its rotating
   refresh token exactly once; the second just re-reads what the first stored. A project rename
-  takes the same lock for each secret that holds a refresh token, so it never moves one that is
-  being refreshed.
+  takes the same lock for each secret that holds a refresh token, so it waits for such a refresh
+  and moves the token it stored. The manual renewal of an `oauth-router` secret takes no lock, and
+  a rename does not wait for it: the renamed project can be left with a refresh token the provider
+  has just retired, and the new one under the old id.
 
 This module itself never talks to a provider's token endpoint — `adi-oauth` is the only crate
 that does, reading/writing through `adi_secrets::Secrets` like any other caller.
