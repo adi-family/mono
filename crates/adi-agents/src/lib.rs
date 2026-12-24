@@ -4073,7 +4073,7 @@ impl Agents {
     /// has skipped that pass and must not trust `state`.
     fn list_runs(store: &SessionStore, agent: &StoredAgent, runner: &dyn Runner) -> Vec<RunInfo> {
         store
-            .list(&agent.name)
+            .list_for_runs(&agent.name)
             .into_iter()
             .map(|record| {
                 // Still within its grace to get a pid written (ADI-MONO-218) reads as running
@@ -11032,6 +11032,50 @@ mod tests {
             serde_json::from_str(&finished.record.payload).expect("payload json");
         assert_eq!(payload["is_error"], true);
         assert_eq!(payload["terminal_reason"], EXITED_WITHOUT_RESULT);
+    }
+
+    /// The listing hands the rules that judge a run a record without its chain or its lease. This
+    /// session has both, the chain on an engine unlike the one it runs on, so a rule that came to
+    /// read either would say one thing of the listed run and another of the whole record.
+    #[test]
+    fn a_listed_run_is_judged_as_its_whole_record_is() {
+        let store = scratch("listed-run-judged");
+        store.save("solver", spec("harness:adi")).expect("save");
+        let id = seed_live_run(&store, "process:claude", "solver");
+        let sessions = store.sessions();
+        let row = llm::ResolvedBackend {
+            backend: "work".into(),
+            row: 1,
+            label: "work".into(),
+            runtime: Backend::HarnessAdi,
+            credential: "work-login".into(),
+            model: "work-model".into(),
+            context_tokens: 0,
+            arguments: BTreeMap::new(),
+            limit_rules: Vec::new(),
+            probe: None,
+            replayable: true,
+        };
+        let chain = llm::PinnedChain {
+            entries: vec![row],
+            ..llm::PinnedChain::default()
+        };
+        sessions.pin_chain("solver", &id, &chain).expect("pin");
+        let lease = LeaseRef {
+            user: "u-aaa".into(),
+            names: vec!["K".into()],
+        };
+        sessions.set_lease("solver", &id, &lease).expect("lease");
+
+        let agent = store.get("solver").expect("get").expect("present");
+        let run = store.runs(&agent).remove(0);
+        let whole = sessions.get("solver", &id).expect("record");
+        assert!(whole.chain.is_some() && whole.lease.is_some());
+        assert_eq!(run.capabilities, session_capabilities(&whole));
+        assert!(run.running, "its process is this one");
+        assert!(Agents::session_is_alive(&sessions, &whole));
+
+        let _ = std::fs::remove_dir_all(sessions.dir());
     }
 
     /// ADI-MONO-218: the race `launch_run` leaves open between `create_as` and a runner's first

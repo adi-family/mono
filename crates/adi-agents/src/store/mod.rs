@@ -87,6 +87,24 @@ const RECORD_COLUMNS: &str = "agent, id, backend, cwd, message, started_at, last
                               hidden, runner_state, outcome, runner, starred, launched_by, \
                               overrides, title, chain, chain_at, lease, launching, agent_title";
 
+/// What [`SessionStore::list_for_runs`] asks for: [`RECORD_COLUMNS`], position for position, with
+/// constants for the chain, its position and the lease.
+///
+/// Each session is reached twice. `i` is answered from the `sessions_listing` index alone, and `s`
+/// gives only columns that every store, migrated or fresh, keeps ahead of `tool_help`, so none of
+/// the pages that one fills are read. A column the listing comes to need has to be one or the
+/// other.
+///
+/// `+?1` rather than `?1` because the planner marks a bare parameter it has weighed, and a
+/// statement holding a marked one is compiled again each time it is bound, however long it has
+/// been kept prepared. The plus changes neither the comparison nor the index that answers it.
+const RUNS_LISTING: &str = "\
+    SELECT s.agent, s.id, s.backend, s.cwd, s.message, s.started_at, s.last_activity, s.hidden, \
+           s.runner_state, s.outcome, i.runner, i.starred, i.launched_by, i.overrides, i.title, \
+           NULL, 0, NULL, i.launching, i.agent_title \
+    FROM sessions AS i JOIN sessions AS s ON s.rowid = i.rowid \
+    WHERE i.agent = +?1 ORDER BY i.started_at DESC, i.id DESC";
+
 /// The sessions under one root.
 ///
 /// Cheap to clone and safe to hold: it owns a path and no cached state, so two of them over the
@@ -416,6 +434,22 @@ impl SessionStore {
         stmt.query_map([agent], record::from_row)
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// [`Self::list`] for the run listing, which is asked for every agent on every poll: the same
+    /// sessions in the same order, but with `chain` and `lease` left `None` whatever the session
+    /// holds. The listing shows neither, and chains are most of the JSON a whole record carries.
+    ///
+    /// Not for a caller that goes on to act on a session: [`Self::get`] has the whole record.
+    pub(crate) fn list_for_runs(&self, agent: &str) -> Vec<SessionRecord> {
+        self.read(|conn| {
+            conn.prepare_cached(RUNS_LISTING)
+                .and_then(|mut stmt| {
+                    stmt.query_map([agent], record::from_row)
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+        })
     }
 
     /// Every session whose `launched_by` equals `launched_by`, oldest first.
@@ -1288,8 +1322,9 @@ impl SessionStore {
         let Ok(conn) = self.conn() else {
             return std::collections::HashSet::new();
         };
+        // `+?1` for the reason `RUNS_LISTING` has it: this is asked beside it, just as often.
         let Ok(mut stmt) =
-            conn.prepare_cached("SELECT DISTINCT session FROM queue WHERE agent = ?1")
+            conn.prepare_cached("SELECT DISTINCT session FROM queue WHERE agent = +?1")
         else {
             return std::collections::HashSet::new();
         };
@@ -3262,6 +3297,201 @@ mod tests {
             Some(serde_json::json!({ "pid": 9999 })),
             "and the default view re-reads",
         );
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// What the run listing gives up, and nothing else. Both listings decode by position through
+    /// the one [`record::from_row`], each from a column list of its own, so a column added to one
+    /// of them or moved in it shows up here as two listings that disagree.
+    #[test]
+    fn the_run_listing_is_the_whole_listing_bar_the_chain_and_the_lease() {
+        const ELDER: &str = "1750000000000-0001";
+        const YOUNGER: &str = "1750000000000-0002";
+        let store = scratch("list-for-runs");
+        // One flag to a session, so that no two of them can trade places unnoticed.
+        seed(&store, "solver", ELDER, "the elder of the pair");
+        store.set_hidden("solver", ELDER, true).expect("hide");
+        seed(&store, "solver", YOUNGER, "the younger of the pair");
+        store.mark_launching("solver", YOUNGER).expect("mark");
+        seed(&store, "writer", "1750000000000-0003", "another agent's");
+        let full = store
+            .create_as(
+                "solver",
+                Backend::ProcessClaude,
+                Some(crate::runner::RunnerKind::new("human")),
+                "/tmp/work",
+                "the one with everything",
+                "human:someone",
+            )
+            .expect("create")
+            .id;
+        store.set_starred("solver", &full, true).expect("star");
+        store
+            .set_title("solver", &full, Some("the reader's name"))
+            .expect("rename");
+        store
+            .set_agent_title("solver", &full, Some("the agent's name"))
+            .expect("self-name");
+        let overrides = crate::RunOverrides {
+            unattended: Some(true),
+            ..crate::RunOverrides::default()
+        };
+        store
+            .set_overrides("solver", &full, &overrides)
+            .expect("overrides");
+        store
+            .set_runner_state("solver", &full, serde_json::json!({ "pid": 4711 }))
+            .expect("state");
+        let outcome = RunOutcome {
+            result_head: "DONE".to_string(),
+            ..RunOutcome::default()
+        };
+        store
+            .record_outcome("solver", &full, &outcome)
+            .expect("outcome");
+        store
+            .pin_chain("solver", &full, &pinned(&["anthropic", "codex"]))
+            .expect("pin");
+        let lease = crate::LeaseRef {
+            user: "u-aaa".to_string(),
+            names: vec!["K".to_string()],
+        };
+        store.set_lease("solver", &full, &lease).expect("lease");
+
+        let mut whole = store.list("solver");
+        let ids: Vec<&str> = whole.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(ids, [full.as_str(), YOUNGER, ELDER], "newest first");
+        let (chain, lease) = (whole[0].chain.take(), whole[0].lease.take());
+        assert!(
+            chain.is_some() && lease.is_some(),
+            "there is something for the run listing to leave out",
+        );
+        assert_eq!(store.list_for_runs("solver"), whole);
+
+        // Building the index is best-effort, like every migration, and this connection already has
+        // the statement prepared against it.
+        store
+            .conn()
+            .expect("conn")
+            .execute("DROP INDEX sessions_listing", [])
+            .expect("drop");
+        assert_eq!(
+            store.list_for_runs("solver"),
+            whole,
+            "the index makes the listing cheaper, never different",
+        );
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// Pages `conn` has had to fetch from the file because its cache did not hold them.
+    #[allow(unsafe_code)]
+    fn pages_read(conn: &rusqlite::Connection) -> i32 {
+        let (mut read, mut peak) = (0, 0);
+        // SAFETY: the handle is `conn`'s own, which outlives the call, and both out-pointers are
+        // to live locals.
+        let status = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                conn.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+                &raw mut read,
+                &raw mut peak,
+                0,
+            )
+        };
+        assert_eq!(status, rusqlite::ffi::SQLITE_OK);
+        read
+    }
+
+    /// A session's `tool_help` fills pages of its own in the middle of the row, and SQLite reaches
+    /// a column stored behind it by reading every one of them. A migrated store is tried as well as
+    /// a fresh one because some columns a fresh one keeps ahead of it are behind it there: a column
+    /// added later went on the end of the table.
+    #[test]
+    fn the_run_listing_does_not_read_a_sessions_tool_help() {
+        const SESSIONS: usize = 20;
+        for migrated in [false, true] {
+            let store = scratch("list-for-runs-pages");
+            if migrated {
+                std::fs::create_dir_all(store.dir()).expect("root");
+                rusqlite::Connection::open(store.db_path())
+                    .expect("open")
+                    .execute_batch(
+                        "CREATE TABLE sessions (
+                             agent TEXT NOT NULL, id TEXT NOT NULL,
+                             backend TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '',
+                             message TEXT NOT NULL DEFAULT '',
+                             started_at INTEGER NOT NULL DEFAULT 0,
+                             last_activity INTEGER NOT NULL DEFAULT 0,
+                             hidden INTEGER NOT NULL DEFAULT 0, runner_state TEXT,
+                             PRIMARY KEY (agent, id))",
+                    )
+                    .expect("the first schema");
+            }
+            for n in 0..SESSIONS {
+                let id = format!("1750000000000-{n:04}");
+                seed(&store, "solver", &id, "task");
+                store
+                    .freeze_tool_help("solver", &id, &"x".repeat(64 * 1024))
+                    .expect("freeze");
+            }
+            // Something in each, because a NULL is answered from the head of the row and would
+            // cost nothing wherever its column is stored.
+            store
+                .conn()
+                .expect("conn")
+                .execute(
+                    "UPDATE sessions SET runner = 'human', launched_by = 'human',
+                         overrides = '{}', title = 'theirs', agent_title = 'its own'",
+                    [],
+                )
+                .expect("fill the columns behind it");
+
+            // On a connection that has read nothing yet: a page it already holds is not fetched.
+            db::forget_connections();
+            let conn = store.conn().expect("reopen");
+            let before = pages_read(&conn);
+            assert_eq!(store.list_for_runs("solver").len(), SESSIONS);
+            let read = pages_read(&conn) - before;
+            assert!(
+                read < 40,
+                "{read} pages for {SESSIONS} sessions of 16 pages of tool help each \
+                 (migrated: {migrated})",
+            );
+
+            let _ = std::fs::remove_dir_all(store.dir());
+        }
+    }
+
+    /// Keeping a statement prepared saves nothing when binding its parameter marks it for compiling
+    /// again, and nothing about the answer says that happened.
+    #[test]
+    fn a_polled_listing_compiles_its_statements_once() {
+        let store = scratch("list-for-runs-prepared");
+        seed(&store, "solver", "1750000000000-0001", "task");
+        for _ in 0..3 {
+            assert_eq!(store.list_for_runs("solver").len(), 1);
+            assert!(store.sessions_with_queue("solver").is_empty());
+        }
+
+        let conn = store.conn().expect("conn");
+        for sql in [
+            RUNS_LISTING,
+            "SELECT DISTINCT session FROM queue WHERE agent = +?1",
+        ] {
+            let stmt = conn.prepare_cached(sql).expect("prepare");
+            assert_eq!(
+                stmt.get_status(rusqlite::StatementStatus::Run),
+                3,
+                "not the statement the listing ran: {sql}",
+            );
+            assert_eq!(
+                stmt.get_status(rusqlite::StatementStatus::RePrepare),
+                0,
+                "compiled again on reuse: {sql}",
+            );
+        }
 
         let _ = std::fs::remove_dir_all(store.dir());
     }

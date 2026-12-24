@@ -188,7 +188,8 @@ CREATE INDEX IF NOT EXISTS attachments_of_session ON attachments (agent, session
 /// `adi_tasks`'s `tasks.db` carries the identical table for the identical reason.
 const OUTBOX_SCHEMA: &str = adi_events::outbox::SCHEMA;
 
-/// Columns added to a table that already exists, applied after [`SCHEMA`].
+/// Columns added to a table that already exists, and the index that needs them there first, applied
+/// after [`SCHEMA`].
 ///
 /// SQLite has no `ADD COLUMN IF NOT EXISTS`, and `CREATE TABLE IF NOT EXISTS` is a no-op against a
 /// store built before the column existed — so a plain schema bump reaches new machines and silently
@@ -294,6 +295,15 @@ const MIGRATIONS: &[&str] = &[
     // DEFAULT 0`: nobody was keeping this before the column existed, so a task already in such a
     // run of endings starts its count here rather than being called stuck on the first look.
     "ALTER TABLE task_dispatch ADD COLUMN uncounted_streak INTEGER NOT NULL DEFAULT 0",
+    // Everything the run listing asks of a session that is stored behind its `tool_help`, in the
+    // listing's own order. SQLite reaches a column by reading every page of what is stored ahead of
+    // it, and `tool_help` alone is some 16 KB: without this, each poll reads all of that for every
+    // session to get to a title and a launcher. Not in `SCHEMA`, because a store from before any of
+    // these columns cannot be indexed on them until the statements above have run. `IF NOT EXISTS`
+    // keeps whatever already goes by this name, so a different set of columns needs a new one.
+    "CREATE INDEX IF NOT EXISTS sessions_listing
+         ON sessions (agent, started_at DESC, id DESC, runner, starred, launched_by, overrides,
+                      title, agent_title, launching)",
 ];
 
 // One connection per thread per database.
