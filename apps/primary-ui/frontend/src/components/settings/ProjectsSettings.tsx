@@ -51,6 +51,7 @@ import {
 
 import { errorText } from "../../lib/app-chat-errors";
 import { sourceName } from "../../lib/app-chat-sources";
+import { fileNameOf } from "../../lib/files";
 import { inRequestOrder, startPolling } from "../../lib/polling";
 import {
   archiveProject,
@@ -87,7 +88,6 @@ import {
   projectsKey,
   projectTreeRows,
   projectWorkspacesKey,
-  readProjectFile,
   readProjectHookLog,
   removeProject,
   removeWorkspace,
@@ -99,7 +99,6 @@ import {
   TERMINAL_QUICK_KEYS,
   unarchiveProject,
   validateProjectSlug,
-  writeProjectFile,
   type NewService,
   type Project,
   type ProjectDetail,
@@ -116,6 +115,7 @@ import { useSettingsSource } from "../../lib/settings-source";
 import { PageLoader } from "../PageLoader";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { Disclosure, Fact, LoadProblem, Messages } from "./shared";
+import { useProjectFileEditor } from "./useProjectFileEditor";
 
 const HOOK_TEMPLATE_OPTIONS = [
   { value: "blank", label: "blank" },
@@ -925,6 +925,29 @@ function ProjectServicesTab({
   );
 }
 
+// ---- File editors --------------------------------------------------------------------------
+
+/** Asks before an editor drops text that is not saved, or not yet. */
+function LeaveFileDialog({ editor }: { editor: ReturnType<typeof useProjectFileEditor> }) {
+  const { file, leaving } = editor;
+  if (!file || !leaving) return null;
+  const verb = leaving.to === file.path ? "Reload" : "Leave";
+  const name = fileNameOf(file.path);
+  // Not what was typed during the save: that is lost even if the save succeeds.
+  const beingSaved = file.sent === file.buffer;
+  return (
+    <ConfirmDialog
+      title={`${verb} “${name}” ${beingSaved ? "before it is saved" : "without saving"}?`}
+      confirmLabel={beingSaved ? `${verb} anyway` : "Discard changes"}
+      busy={false}
+      onConfirm={editor.discard}
+      onClose={editor.stay}
+    >
+      {beingSaved ? "If the save fails, your" : "Your"} changes to this file will be lost.
+    </ConfirmDialog>
+  );
+}
+
 // ---- Workspaces & Hooks Tab ----------------------------------------------------------------
 
 function workspaceStatusBadge(status: string): {
@@ -1007,14 +1030,16 @@ function ProjectWorkspacesTab({
   const [hookRuns, setHookRuns] = useState(0);
   const [hookLog, setHookLog] = useState<ProjectHookLog | null>(null);
 
-  // Hook script editor state
-  const [hookEditor, setHookEditor] = useState<{
-    name: string;
-    original: string;
-    buffer: string;
-    loading: boolean;
-    saving: boolean;
-  } | null>(null);
+  const hookEditor = useProjectFileEditor({
+    source,
+    projectId,
+    onSaved(path) {
+      void cache.invalidateQueries({ queryKey: projectWorkspacesKey(source, projectId) });
+      onNotice(`Saved hook “${path}”.`);
+    },
+    onError,
+  });
+  const { file: hookFile, dirty: hookDirty, saving: hookSaving } = hookEditor;
 
   function applyWorkspaces(next: WorkspacesState) {
     cache.setQueryData(projectWorkspacesKey(source, projectId), next);
@@ -1160,44 +1185,6 @@ function ProjectWorkspacesTab({
     }
   }
 
-  async function handleOpenHookEditor(name: string) {
-    setHookEditor({ name, original: "", buffer: "", loading: true, saving: false });
-    try {
-      const file = await readProjectFile(source, projectId, hookRelPath(name));
-      setHookEditor({
-        name,
-        original: file.content,
-        buffer: file.content,
-        loading: false,
-        saving: false,
-      });
-    } catch (cause) {
-      setHookEditor(null);
-      onError(cause instanceof Error ? cause.message : "Failed to read hook script.");
-    }
-  }
-
-  async function handleSaveHookEditor() {
-    if (!hookEditor) return;
-    setHookEditor((cur) => (cur ? { ...cur, saving: true } : cur));
-    try {
-      const saved = await writeProjectFile(
-        source,
-        projectId,
-        hookRelPath(hookEditor.name),
-        hookEditor.buffer,
-      );
-      setHookEditor((cur) =>
-        cur ? { ...cur, original: saved.content, buffer: saved.content, saving: false } : cur,
-      );
-      await cache.invalidateQueries({ queryKey: projectWorkspacesKey(source, projectId) });
-      onNotice(`Saved hook “${hookRelPath(hookEditor.name)}”.`);
-    } catch (cause) {
-      setHookEditor((cur) => (cur ? { ...cur, saving: false } : cur));
-      onError(cause instanceof Error ? cause.message : "Failed to save hook script.");
-    }
-  }
-
   if (wsQuery.isPending) {
     return (
       <p className="text-muted-foreground flex items-center gap-2 py-8 text-sm">
@@ -1211,7 +1198,6 @@ function ProjectWorkspacesTab({
   }
 
   const snapshot = wsQuery.data;
-  const hookEditorDirty = hookEditor ? hookEditor.buffer !== hookEditor.original : false;
 
   return (
     <div className="space-y-5">
@@ -1381,16 +1367,16 @@ function ProjectWorkspacesTab({
       )}
 
       {/* Hook Script Editor */}
-      {hookEditor && (
+      {hookFile && (
         <Card data-slot="hook-editor-panel" className="gap-3 py-4 shadow-none">
           <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 px-4">
             <div className="flex flex-wrap items-center gap-2">
               <Code2 className="text-muted-foreground size-4" aria-hidden="true" />
               <CardTitle className="text-base">
-                Hook — <code className="font-mono text-sm">{hookRelPath(hookEditor.name)}</code>
+                Hook — <code className="font-mono text-sm">{hookFile.path}</code>
               </CardTitle>
-              <Badge variant={hookEditorDirty ? "warning" : "muted"}>
-                {hookEditorDirty ? "Unsaved changes" : "Saved"}
+              <Badge variant={hookDirty ? "warning" : "muted"}>
+                {hookDirty ? "Unsaved changes" : "Saved"}
               </Badge>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1398,9 +1384,9 @@ function ProjectWorkspacesTab({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={hookEditor.loading || hookEditor.saving}
+                disabled={hookFile.loading || hookSaving}
                 disabledReason="Wait for hook editor action to finish."
-                onClick={() => void handleOpenHookEditor(hookEditor.name)}
+                onClick={() => hookEditor.open(hookFile.path)}
               >
                 <RefreshCw className="size-3.5" aria-hidden="true" />
                 Reload
@@ -1408,32 +1394,30 @@ function ProjectWorkspacesTab({
               <Button
                 type="button"
                 size="sm"
-                disabled={hookEditor.loading || hookEditor.saving || !hookEditorDirty}
-                disabledReason={hookEditorDirty ? "Saving hook script…" : "No unsaved changes."}
-                onClick={() => void handleSaveHookEditor()}
+                disabled={hookFile.loading || hookSaving || !hookDirty}
+                disabledReason={hookDirty ? "Saving hook script…" : "No unsaved changes."}
+                onClick={() => void hookEditor.save()}
               >
                 <Save className="size-3.5" aria-hidden="true" />
-                {hookEditor.saving ? "Saving…" : "Save"}
+                {hookSaving ? "Saving…" : "Save"}
               </Button>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setHookEditor(null)}>
+              <Button type="button" size="sm" variant="ghost" onClick={hookEditor.close}>
                 <X className="size-3.5" aria-hidden="true" />
                 Close
               </Button>
             </div>
           </CardHeader>
           <CardContent className="px-4">
-            {hookEditor.loading ? (
+            {hookFile.loading ? (
               <p className="text-muted-foreground py-6 text-sm">Loading hook script…</p>
             ) : (
               <CodeEditor
-                aria-label={`Hook script ${hookEditor.name}`}
-                label={`${hookRelPath(hookEditor.name)} · runs as sh -c`}
+                aria-label={`Hook script ${fileNameOf(hookFile.path)}`}
+                label={`${hookFile.path} · runs as sh -c`}
                 language="sh"
                 rows={14}
-                value={hookEditor.buffer}
-                onValueChange={(next) =>
-                  setHookEditor((cur) => (cur ? { ...cur, buffer: next } : cur))
-                }
+                value={hookFile.buffer}
+                onValueChange={hookEditor.edit}
               />
             )}
           </CardContent>
@@ -1704,7 +1688,7 @@ function ProjectWorkspacesTab({
                               type="button"
                               size="sm"
                               variant="outline"
-                              onClick={() => void handleOpenHookEditor(hook.name)}
+                              onClick={() => hookEditor.open(hookRelPath(hook.name))}
                             >
                               <Code2 className="size-3.5" aria-hidden="true" />
                               Edit
@@ -1762,6 +1746,8 @@ function ProjectWorkspacesTab({
         </CardContent>
       </Card>
 
+      <LeaveFileDialog editor={hookEditor} />
+
       {confirmRemoveWs && (
         <ConfirmDialog
           title={`Unregister workspace “${confirmRemoveWs.name}”?`}
@@ -1802,13 +1788,16 @@ function ProjectFilesTab({
 }) {
   const cache = useQueryClient();
   const [dir, setDir] = useState("");
-  const [openFile, setOpenFile] = useState<{
-    path: string;
-    original: string;
-    buffer: string;
-    loading: boolean;
-    saving: boolean;
-  } | null>(null);
+  const editor = useProjectFileEditor({
+    source,
+    projectId,
+    onSaved(path) {
+      void cache.invalidateQueries({ queryKey: projectFilesKey(source, projectId, dir) });
+      onNotice(`Saved “${path}”.`);
+    },
+    onError,
+  });
+  const { file: openFile, dirty, saving } = editor;
 
   const filesQuery = useQuery({
     queryKey: projectFilesKey(source, projectId, dir),
@@ -1817,41 +1806,6 @@ function ProjectFilesTab({
   });
 
   const breadcrumbs = useMemo(() => buildFileBreadcrumbs(projectId, dir), [projectId, dir]);
-
-  async function loadFile(path: string) {
-    setOpenFile({ path, original: "", buffer: "", loading: true, saving: false });
-    try {
-      const fc = await readProjectFile(source, projectId, path);
-      setOpenFile({
-        path: fc.path,
-        original: fc.content,
-        buffer: fc.content,
-        loading: false,
-        saving: false,
-      });
-    } catch (cause) {
-      setOpenFile(null);
-      onError(cause instanceof Error ? cause.message : "Could not read file.");
-    }
-  }
-
-  async function saveOpenFile() {
-    if (!openFile) return;
-    setOpenFile((cur) => (cur ? { ...cur, saving: true } : cur));
-    try {
-      const fc = await writeProjectFile(source, projectId, openFile.path, openFile.buffer);
-      setOpenFile((cur) =>
-        cur ? { ...cur, original: fc.content, buffer: fc.content, saving: false } : cur,
-      );
-      await cache.invalidateQueries({ queryKey: projectFilesKey(source, projectId, dir) });
-      onNotice(`Saved “${fc.path}”.`);
-    } catch (cause) {
-      setOpenFile((cur) => (cur ? { ...cur, saving: false } : cur));
-      onError(cause instanceof Error ? cause.message : "Failed to save file.");
-    }
-  }
-
-  const dirty = openFile ? openFile.buffer !== openFile.original : false;
 
   return (
     <div className="space-y-5">
@@ -1965,7 +1919,7 @@ function ProjectFilesTab({
                               type="button"
                               onClick={() => {
                                 if (entry.is_dir) setDir(entryPath);
-                                else void loadFile(entryPath);
+                                else editor.open(entryPath);
                               }}
                               className="inline-flex cursor-pointer items-center gap-2 font-mono text-sm underline-offset-4 hover:underline"
                             >
@@ -2015,9 +1969,9 @@ function ProjectFilesTab({
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={openFile.loading || openFile.saving}
+                    disabled={openFile.loading || saving}
                     disabledReason="Wait for file operation to finish."
-                    onClick={() => void loadFile(openFile.path)}
+                    onClick={() => editor.open(openFile.path)}
                   >
                     <RefreshCw className="size-3.5" aria-hidden="true" />
                     Reload
@@ -2025,14 +1979,14 @@ function ProjectFilesTab({
                   <Button
                     type="button"
                     size="sm"
-                    disabled={openFile.loading || openFile.saving || !dirty}
+                    disabled={openFile.loading || saving || !dirty}
                     disabledReason={dirty ? "Saving file…" : "No unsaved changes."}
-                    onClick={() => void saveOpenFile()}
+                    onClick={() => void editor.save()}
                   >
                     <Save className="size-3.5" aria-hidden="true" />
-                    {openFile.saving ? "Saving…" : "Save"}
+                    {saving ? "Saving…" : "Save"}
                   </Button>
-                  <Button type="button" size="sm" variant="ghost" onClick={() => setOpenFile(null)}>
+                  <Button type="button" size="sm" variant="ghost" onClick={editor.close}>
                     <X className="size-3.5" aria-hidden="true" />
                     Close
                   </Button>
@@ -2047,15 +2001,15 @@ function ProjectFilesTab({
                   language={codeLanguageForPath(openFile.path)}
                   rows={16}
                   value={openFile.buffer}
-                  onValueChange={(next) =>
-                    setOpenFile((cur) => (cur ? { ...cur, buffer: next } : cur))
-                  }
+                  onValueChange={editor.edit}
                 />
               )}
             </div>
           )}
         </CardContent>
       </Card>
+
+      <LeaveFileDialog editor={editor} />
     </div>
   );
 }
