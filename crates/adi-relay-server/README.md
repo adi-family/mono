@@ -215,6 +215,18 @@ Signed, no body. `batch` optional, clamped to `pull_batch_max`. Waits up to
 `pull_long_poll_secs` (25s by default) for at least one record across every endpoint the caller's
 key owns, returning immediately if one is already queued.
 
+A node gives one poll 40 seconds end to end (`adi_relay::register::LONG_POLL_TIMEOUT`), and the
+request has no way to ask the relay for a shorter wait — so keep `pull_long_poll_secs` well inside
+that. At 40 or more, every idle poll ends as a timeout on the node, which backs off before it
+polls again.
+
+If the node's connection closes while a poll is held — its own timeout, a restart, a proxy in
+between giving up — the relay abandons that poll on the spot rather than letting it run out its
+window, where the next record to arrive would be deleted and written to a socket nobody reads.
+Behind a reverse proxy that depends on the proxy closing its upstream connection when the node's
+goes away, as Caddy's `reverse_proxy` does by default. A half-close counts as a hang-up on this
+route (and on `GET /v1/callback-pull`): the relay cannot tell the two apart.
+
 ```json
 { "records": [
   { "id": 4821, "endpoint_id": "wh_7f3kq9m2m2x8qr4n", "received_at": 1793000012,

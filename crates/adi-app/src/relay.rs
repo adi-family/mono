@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adi_relay::keys::RelayIdentity;
-use adi_relay::register::{http_client, relay_error_message, signed_headers};
+use adi_relay::register::{http_client, long_poll_request, relay_error_message};
 use adi_relay::seal::Sealed;
 use adi_triggers::{Supervisor, Trigger, Triggers};
 use adi_webapp_api::handlers::{self, Response};
@@ -56,13 +56,7 @@ struct PulledRecord {
 /// A short, user-facing reason: a transport failure, a non-2xx relay response, or one that
 /// didn't answer the shape the pull response promises.
 async fn pull(relay_url: &str, identity: &RelayIdentity) -> Result<Vec<PulledRecord>, String> {
-    let path = "/v1/pull";
-    let url = format!("{}{path}", relay_url.trim_end_matches('/'));
-    let mut req = http_client().get(&url);
-    for (k, v) in signed_headers(identity, "GET", path, b"") {
-        req = req.header(k, v);
-    }
-    let resp = req
+    let resp = long_poll_request(relay_url, identity, "/v1/pull")
         .send()
         .await
         .map_err(|e| format!("could not reach {relay_url}: {e}"))?;
@@ -426,6 +420,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         adi_relay::keys::load_or_create_in(&adi_config::Config::with_root(root))
             .expect("mint a scratch identity")
+    }
+
+    /// `pull` against a fake relay: what it sends is the signed long-poll a relay expects, and
+    /// the records array it gets back decodes into something this node's sealing key opens.
+    #[tokio::test]
+    async fn pull_sends_a_signed_long_poll_and_decodes_the_records_array() {
+        let identity = scratch_identity("pull");
+        let sealed = adi_relay::seal::seal(&identity.sealing_public(), "wh_test", 9, b"payload");
+        let body = serde_json::json!({
+            "records": [{
+                "id": 9,
+                "endpoint_id": "wh_test",
+                "received_at": 1000,
+                "sealed": {
+                    "ephemeral_pubkey": sealed.ephemeral_pubkey_b64(),
+                    "nonce": sealed.nonce_b64(),
+                    "ciphertext": sealed.ciphertext_b64(),
+                },
+            }],
+            "has_more": false,
+        })
+        .to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "the connection closed before the request head ended");
+                request.extend_from_slice(&chunk[..n]);
+            }
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&request).to_string()
+        });
+
+        let pulled = pull(&format!("http://{addr}/"), &identity)
+            .await
+            .expect("pulls");
+
+        let request = captured.await.unwrap();
+        assert_eq!(request.lines().next().unwrap(), "GET /v1/pull HTTP/1.1");
+        let lowered = request.to_ascii_lowercase();
+        for header in [
+            adi_relay::sign::HEADER_KEY,
+            adi_relay::sign::HEADER_TIMESTAMP,
+            adi_relay::sign::HEADER_NONCE,
+            adi_relay::sign::HEADER_SIGNATURE,
+        ] {
+            assert!(
+                lowered.contains(&format!("{header}: ")),
+                "a pull is signed, and this one has no {header}: {request}"
+            );
+        }
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].id, 9);
+        assert_eq!(pulled[0].endpoint_id, "wh_test");
+        let opened = adi_relay::seal::open(&identity.sealing, "wh_test", 9, &pulled[0].sealed)
+            .expect("opens with this node's sealing key");
+        assert_eq!(&*opened, b"payload");
     }
 
     /// `replay` end to end against a real loopback socket standing in for `adi-app`'s own

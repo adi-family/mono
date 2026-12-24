@@ -8,14 +8,15 @@
 //! redirect's query string, not a captured HTTP request. Forcing both into one shape would have
 //! bought nothing but an `Option` field neither caller needs.
 //!
-//! Shares [`crate::register::http_client`], [`crate::register::signed_headers`], and
-//! [`crate::register::relay_error_message`] with the webhook module — those three are generic
-//! over "a signed call against a relay", not webhook-specific.
+//! Shares [`crate::register::http_client`], [`crate::register::signed_headers`],
+//! [`crate::register::long_poll_request`], and [`crate::register::relay_error_message`] with the
+//! webhook module — those four are generic over "a signed call against a relay", not
+//! webhook-specific.
 
 use base64::Engine as _;
 
 use crate::keys::RelayIdentity;
-use crate::register::{http_client, relay_error_message, signed_headers};
+use crate::register::{http_client, long_poll_request, relay_error_message, signed_headers};
 use crate::seal::Sealed;
 
 /// A freshly (or previously) registered callback endpoint.
@@ -127,13 +128,7 @@ pub async fn pull(
     relay_url: &str,
     identity: &RelayIdentity,
 ) -> Result<Vec<PulledCallback>, String> {
-    let path = "/v1/callback-pull";
-    let url = format!("{}{path}", relay_url.trim_end_matches('/'));
-    let mut req = http_client().get(&url);
-    for (k, v) in signed_headers(identity, "GET", path, b"") {
-        req = req.header(k, v);
-    }
-    let resp = req
+    let resp = long_poll_request(relay_url, identity, "/v1/callback-pull")
         .send()
         .await
         .map_err(|e| format!("could not reach {relay_url}: {e}"))?;

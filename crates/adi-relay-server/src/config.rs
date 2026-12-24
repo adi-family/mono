@@ -55,6 +55,9 @@ pub struct Limits {
     pub default_retention_secs: u64,
     pub max_retention_secs: u64,
     pub pull_batch_max: u32,
+    /// How long an idle `GET /v1/pull` is held. A node cannot ask for less and gives up after
+    /// `adi_relay::register::LONG_POLL_TIMEOUT`, so a window that long or longer turns every
+    /// idle poll into a timeout on the node.
     pub pull_long_poll_secs: u64,
     /// Not in `relay.toml` — the per-endpoint pending-record cap is a single number (10,000)
     /// regardless of mode, so it isn't part of the mode-default table below.
@@ -119,6 +122,7 @@ pub struct CallbackLimits {
     pub default_retention_secs: u64,
     pub max_retention_secs: u64,
     pub pull_batch_max: u32,
+    /// Bounded by a node's own timeout exactly like [`Limits::pull_long_poll_secs`].
     pub pull_long_poll_secs: u64,
 }
 
@@ -552,6 +556,31 @@ pull_long_poll_secs                         = 25
             cfg.callback_limits.max_retention_secs < cfg.limits.max_retention_secs,
             "a stolen OAuth code should sit in storage for less time than a webhook record"
         );
+    }
+
+    /// A node gives one poll `adi_relay::register::LONG_POLL_TIMEOUT` and has no way to ask for
+    /// a shorter wait, so every mode's default window has to end inside it with room for the
+    /// round trip — otherwise each idle poll dies as a timeout on the node, which then backs
+    /// off without ever having been told the queue was empty.
+    #[test]
+    fn every_modes_default_long_poll_window_ends_inside_a_nodes_own_timeout() {
+        const ROUND_TRIP_SECS: u64 = 10;
+        let node_gives_up_after = adi_relay::register::LONG_POLL_TIMEOUT.as_secs();
+        for mode in [Mode::Public, Mode::Enterprise, Mode::SelfHost] {
+            for (family, window) in [
+                ("limits", Limits::defaults_for(mode).pull_long_poll_secs),
+                (
+                    "callback_limits",
+                    CallbackLimits::defaults_for(mode).pull_long_poll_secs,
+                ),
+            ] {
+                assert!(
+                    window + ROUND_TRIP_SECS <= node_gives_up_after,
+                    "{mode} [{family}] holds a poll for {window}s, but a node gives up after \
+                     {node_gives_up_after}s"
+                );
+            }
+        }
     }
 
     #[test]

@@ -55,7 +55,8 @@ fn ensure_crypto_provider() {
 }
 
 /// A client for one relay call, shared by every caller in this module — the register/delete
-/// calls here and `adi-app`'s own poller (`pull`, `replay`).
+/// calls here and `adi-app`'s own poller (`pull`, `replay`). Its 15 s total suits a call the
+/// relay answers at once; a long-poll outlasts it, so one is built by [`long_poll_request`].
 #[must_use]
 pub fn http_client() -> reqwest::Client {
     ensure_crypto_provider();
@@ -64,6 +65,13 @@ pub fn http_client() -> reqwest::Client {
         .build()
         .unwrap_or_default()
 }
+
+/// How long a node gives one long-poll (`GET /v1/pull`, `GET /v1/callback-pull`) before giving
+/// up on it. A relay holds an idle poll for its own `pull_long_poll_secs` — 25 s unless its
+/// operator changed it, and nothing in the request can ask for less — so this has to outlast
+/// that window with room for the round trip. Any shorter and every idle poll ends as a transport
+/// error a few seconds before the relay would have answered it.
+pub const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(40);
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -97,6 +105,22 @@ pub fn signed_headers(
         (crate::sign::HEADER_NONCE.to_string(), signed.nonce),
         (crate::sign::HEADER_SIGNATURE.to_string(), signed.signature),
     ]
+}
+
+/// A signed `GET` of one of a relay's long-poll routes, with [`LONG_POLL_TIMEOUT`] in place of
+/// [`http_client`]'s own 15 s. Built here, once, so the webhook pull (`adi-app`'s poller) and
+/// [`crate::callback::pull`] cannot disagree about how long a poll may take.
+pub fn long_poll_request(
+    relay_url: &str,
+    identity: &RelayIdentity,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    let url = format!("{}{path}", relay_url.trim_end_matches('/'));
+    let mut req = http_client().get(&url).timeout(LONG_POLL_TIMEOUT);
+    for (k, v) in signed_headers(identity, "GET", path, b"") {
+        req = req.header(k, v);
+    }
+    req
 }
 
 /// The `{ "error": "...", "message": "..." }` body every relay non-2xx answers with — the
@@ -483,6 +507,31 @@ mod tests {
     fn an_unknown_relay_name_plans_nothing_rather_than_erroring() {
         let incoming = extra(&[("relay", "not-a-real-relay")]);
         assert!(matches!(plan(None, &incoming), Plan::Unchanged));
+    }
+
+    /// The shared client gives up after 15 s and a relay holds an idle poll for 25, so a
+    /// long-poll has to carry its own timeout — while staying the signed `GET` a relay expects.
+    #[test]
+    fn a_long_poll_request_carries_its_own_timeout_and_is_signed() {
+        let identity = scratch_identity("long-poll-request");
+        let request = long_poll_request("http://relay.example/", &identity, "/v1/pull?batch=10")
+            .build()
+            .expect("builds");
+
+        assert_eq!(request.timeout(), Some(&LONG_POLL_TIMEOUT));
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(
+            request.url().as_str(),
+            "http://relay.example/v1/pull?batch=10"
+        );
+        for header in [
+            crate::sign::HEADER_KEY,
+            crate::sign::HEADER_TIMESTAMP,
+            crate::sign::HEADER_NONCE,
+            crate::sign::HEADER_SIGNATURE,
+        ] {
+            assert!(request.headers().contains_key(header), "missing {header}");
+        }
     }
 
     /// A bare HTTP/1.1 response with a correct `Content-Length`, written to `stream`.

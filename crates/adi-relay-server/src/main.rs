@@ -82,9 +82,47 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, state: &AppState) -> an
         return Ok(());
     }
 
-    let resp = dispatch(state, &req, peer.ip().to_string()).await;
+    let remote_ip = peer.ip().to_string();
+    let resp = if is_long_poll(req.method.as_str(), req.route_path()) {
+        // A pull deletes what it hands out, so a parked one whose client is gone must not stay
+        // armed: the next record would wake it and be answered to a socket nobody reads.
+        // Dropping it mid-wait loses nothing — it only ever waits between two store pulls. The
+        // handler is polled first so that a response that is ready is always written, and a
+        // client that keeps the socket busy cannot hold the poll past its deadline.
+        tokio::select! {
+            biased;
+            resp = dispatch(state, &req, remote_ip) => resp,
+            () = peer_closed(&mut stream) => {
+                debug!(%peer, path = %req.path, "client hung up during a long-poll");
+                return Ok(());
+            }
+        }
+    } else {
+        dispatch(state, &req, remote_ip).await
+    };
     http::write_json(&mut stream, resp.status, &resp.body).await?;
     Ok(())
+}
+
+/// The two routes that park instead of answering at once, and so the only two [`handle`] stops
+/// early when the client goes away. Every other route runs to completion whatever the socket
+/// does: a webhook sender, or a proxy in front of one, may half-close after writing its request,
+/// which is indistinguishable from a hang-up here and must not cost it the delivery.
+fn is_long_poll(method: &str, path: &str) -> bool {
+    method == "GET" && matches!(path, "/v1/pull" | "/v1/callback-pull")
+}
+
+/// Resolves once the peer has closed its end of `stream`, or the socket has failed. The one
+/// request a connection carries is already parsed by the time this runs, so anything else the
+/// peer sends is read and dropped: stray bytes are not a hang-up.
+async fn peer_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    let mut scratch = [0u8; 256];
+    loop {
+        match tokio::io::AsyncReadExt::read(stream, &mut scratch).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// `GET /<id>` at the hostname's own root is the callback relay's browser-facing ingress
@@ -198,6 +236,10 @@ mod tests {
         );
         stream.write_all(full.as_bytes()).await.unwrap();
         stream.write_all(body).await.unwrap();
+        read_response(&mut stream).await
+    }
+
+    async fn read_response(stream: &mut TcpStream) -> (u16, String) {
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();
         let text = String::from_utf8_lossy(&response);
@@ -463,5 +505,267 @@ Host: relay"
         )
         .await;
         assert_eq!(status, 404);
+    }
+
+    /// Far longer than any test below runs, so a parked poll can only end by being answered or
+    /// by being abandoned — never by reaching its own deadline.
+    const WINDOW_SECS: u64 = 600;
+
+    /// A generous bound on what must happen without waiting out [`WINDOW_SECS`].
+    const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A relay whose connections the test accepts itself and hands to [`handle`] one at a time,
+    /// so it holds each handler's task and can wait for it to end instead of guessing when it
+    /// has.
+    struct Relay {
+        state: Arc<AppState>,
+        listener: TcpListener,
+        _db: tempfile::TempDir,
+    }
+
+    impl Relay {
+        async fn start() -> Self {
+            let db = tempfile::tempdir().expect("scratch dir");
+            let config = Config::parse(&format!(
+                "mode=\"public\"\nbind=\"127.0.0.1:0\"\ndb_path='{}'\nhostname=\"relay.example\"\n\
+                 [limits]\npull_long_poll_secs = {WINDOW_SECS}\n\
+                 [callback_limits]\npull_long_poll_secs = {WINDOW_SECS}\n",
+                db.path().join("relay.db").display()
+            ))
+            .expect("parses");
+            Self {
+                state: Arc::new(AppState::open(config).expect("open")),
+                listener: TcpListener::bind("127.0.0.1:0").await.expect("bind"),
+                _db: db,
+            }
+        }
+
+        /// One bodyless request on a fresh connection, its server side run through [`handle`]
+        /// exactly as the accept loop runs it.
+        async fn request(
+            &self,
+            head: &str,
+        ) -> (TcpStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
+            let addr = self.listener.local_addr().expect("addr");
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            let (stream, peer) = self.listener.accept().await.expect("accept");
+            let state = Arc::clone(&self.state);
+            let handler = tokio::spawn(async move { handle(stream, peer, &state).await });
+            client
+                .write_all(
+                    format!("{head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                )
+                .await
+                .expect("write");
+            (client, handler)
+        }
+
+        /// Wait until a long-poll is parked on the relay's `Notify`. That type has no waiter
+        /// count, but `notify_one` banks a permit only when nobody is waiting — so a probe that
+        /// finds no permit to take has just woken a parked poll. The closing yield gives that
+        /// poll its turn to find the queue still empty and park again (on the single-threaded
+        /// test runtime every woken task runs before a yield returns), so whatever the caller
+        /// does next meets a poll that is waiting rather than one already going round its loop.
+        async fn parked(&self) {
+            let probe = async {
+                loop {
+                    self.state.notify.notify_one();
+                    let permit = self.state.notify.notified();
+                    tokio::pin!(permit);
+                    if !permit.as_mut().enable() {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(PROMPTLY, probe)
+                .await
+                .expect("the poll never parked");
+            tokio::task::yield_now().await;
+        }
+
+        /// Open a signed poll of `path`, hang up once it has parked, and wait for its handler to
+        /// end — which, inside [`PROMPTLY`], only noticing the hang-up can bring about.
+        async fn hang_up_mid_poll(&self, signing: &SigningKey, path: &str) {
+            let (client, abandoned) = self.request(&signed_head(signing, "GET", path, b"")).await;
+            self.parked().await;
+            drop(client);
+            tokio::time::timeout(PROMPTLY, abandoned)
+                .await
+                .expect("a poll whose client hung up must end, not stay armed for its window")
+                .expect("the handler task joins")
+                .expect("a hang-up is not a connection error");
+        }
+
+        /// A signed poll of `path` by a client that stays for the answer: the records it got.
+        async fn poll(&self, signing: &SigningKey, path: &str) -> Vec<serde_json::Value> {
+            let (mut client, _handler) =
+                self.request(&signed_head(signing, "GET", path, b"")).await;
+            let (status, body) = tokio::time::timeout(PROMPTLY, read_response(&mut client))
+                .await
+                .expect("a poll with something queued answers at once");
+            assert_eq!(status, 200, "{body}");
+            let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+            v["records"].as_array().expect("records").clone()
+        }
+    }
+
+    fn fingerprint(signing: &SigningKey) -> adi_relay::openssh::Fingerprint {
+        adi_relay::openssh::Fingerprint::of_key(&signing.verifying_key())
+    }
+
+    fn sealing_key_b64() -> String {
+        let secret = x25519_dalek::StaticSecret::from([13u8; 32]);
+        base64::engine::general_purpose::STANDARD
+            .encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
+    }
+
+    /// A node's HTTP timeout (or its restart, or a proxy giving up) closes the connection while
+    /// the relay still holds the poll. Left armed for the rest of its window, that poll is the
+    /// first thing the next webhook wakes — and a pull deletes what it hands out, so the webhook
+    /// is answered to a socket nobody reads and is gone.
+    #[tokio::test]
+    async fn a_webhook_poll_whose_client_hung_up_ends_and_leaves_the_next_webhook_queued() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[44u8; 32]);
+        relay
+            .state
+            .store
+            .insert_endpoint(
+                "wh_a",
+                fingerprint(&signing).as_str(),
+                "k",
+                &sealing_key_b64(),
+                300,
+                1000,
+            )
+            .unwrap();
+
+        relay.hang_up_mid_poll(&signing, "/v1/pull").await;
+
+        let queued = routes::ingress(
+            &relay.state,
+            "wh_a",
+            "POST",
+            "",
+            &std::collections::HashMap::new(),
+            b"{}",
+        );
+        assert_eq!(queued.status, 202, "{}", queued.body);
+        let records = relay.poll(&signing, "/v1/pull").await;
+        assert_eq!(
+            records.len(),
+            1,
+            "the webhook that arrived after the hang-up belongs to the node's next poll"
+        );
+    }
+
+    /// The OAuth flow's twin of the test above: an abandoned callback poll must not be the one
+    /// that takes the authorization code the browser delivers a moment later.
+    #[tokio::test]
+    async fn a_callback_poll_whose_client_hung_up_ends_and_leaves_the_next_code_queued() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[45u8; 32]);
+        relay
+            .state
+            .store
+            .find_or_create_callback(
+                "cb_a",
+                fingerprint(&signing).as_str(),
+                "k",
+                "global/X_TOKEN",
+                &sealing_key_b64(),
+                None,
+                120,
+                1000,
+            )
+            .unwrap();
+
+        relay.hang_up_mid_poll(&signing, "/v1/callback-pull").await;
+
+        let (status, page) = routes::callback_ingress(&relay.state, "cb_a", "code=abc&state=s1");
+        assert_eq!(status, 200, "{page}");
+        let records = relay.poll(&signing, "/v1/callback-pull").await;
+        assert_eq!(
+            records.len(),
+            1,
+            "the code that arrived after the hang-up belongs to the node's next poll"
+        );
+    }
+
+    #[test]
+    fn only_the_two_pull_routes_are_stopped_by_a_hang_up() {
+        assert!(is_long_poll("GET", "/v1/pull"));
+        assert!(is_long_poll("GET", "/v1/callback-pull"));
+        // A sender that half-closes after its request must still have the webhook captured.
+        assert!(!is_long_poll("POST", "/h/wh_abc"));
+        assert!(!is_long_poll("GET", "/h/wh_abc"));
+        assert!(!is_long_poll("GET", "/cb_abc"));
+        assert!(!is_long_poll("POST", "/v1/endpoints"));
+        assert!(!is_long_poll("GET", "/v1/callbacks"));
+        assert!(!is_long_poll("POST", "/v1/pull"));
+    }
+
+    #[tokio::test]
+    async fn peer_closed_reads_past_stray_bytes_and_resolves_on_the_hang_up() {
+        // An in-memory pipe, not a socket: what one end wrote is readable at the other the
+        // moment the write returns, so the single poll below is known to meet the stray bytes.
+        // A socket's `readable()` cannot promise that — it may resolve with nothing to read,
+        // and for a freshly accepted socket on macOS it usually does.
+        let (mut client, mut stream) = tokio::io::duplex(64);
+        client.write_all(b"\r\n").await.expect("write");
+        tokio::select! {
+            biased;
+            () = peer_closed(&mut stream) => {
+                panic!("bytes from a client that is still connected are not a hang-up")
+            }
+            () = std::future::ready(()) => {}
+        }
+
+        drop(client);
+        tokio::time::timeout(PROMPTLY, peer_closed(&mut stream))
+            .await
+            .expect("a closed connection is noticed");
+    }
+
+    /// The other half of watching the socket: a connection that is merely quiet — every node's,
+    /// for the whole window — is not a hang-up, and its poll is still woken and answered.
+    #[tokio::test]
+    async fn a_parked_poll_whose_client_is_still_waiting_is_woken_and_answered() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[46u8; 32]);
+        relay
+            .state
+            .store
+            .insert_endpoint(
+                "wh_b",
+                fingerprint(&signing).as_str(),
+                "k",
+                &sealing_key_b64(),
+                300,
+                1000,
+            )
+            .unwrap();
+
+        let (mut client, _handler) = relay
+            .request(&signed_head(&signing, "GET", "/v1/pull", b""))
+            .await;
+        relay.parked().await;
+        let queued = routes::ingress(
+            &relay.state,
+            "wh_b",
+            "POST",
+            "",
+            &std::collections::HashMap::new(),
+            b"{}",
+        );
+        assert_eq!(queued.status, 202, "{}", queued.body);
+
+        let (status, body) = tokio::time::timeout(PROMPTLY, read_response(&mut client))
+            .await
+            .expect("a node still waiting on its poll is answered as soon as a record arrives");
+        assert_eq!(status, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["records"].as_array().unwrap().len(), 1, "{body}");
     }
 }

@@ -472,6 +472,11 @@ fn pull_response(records: Vec<PulledRecord>) -> serde_json::Value {
 /// `GET /v1/pull?batch=<n>` — waits up to `pull_long_poll_secs` for at least one record across
 /// every endpoint the caller's key owns, woken early by [`AppState::notify`] whenever ingress
 /// accepts something.
+///
+/// The accept loop drops this future the moment the caller hangs up (`main.rs`'s `handle`). That
+/// is only safe while the wait at the bottom of the loop stays its one `.await`: a pull deletes
+/// what it returns, so an await between `store.pull` and the `return` would let a hang-up
+/// discard records that are already gone from the store.
 pub async fn pull(
     state: &AppState,
     headers: &HashMap<String, String>,
@@ -758,7 +763,8 @@ fn callback_pull_response(records: Vec<PulledCallbackRecord>) -> serde_json::Val
 /// `GET /v1/callback-pull` — the OAuth flow's own twin of [`pull`]: waits up to the callback
 /// limits' own `pull_long_poll_secs` for at least one record across every callback the caller's
 /// key owns, woken early by [`AppState::notify`] the same `Notify` ingress and webhook ingress
-/// both use — one waiter list for the whole relay, not two.
+/// both use — one waiter list for the whole relay, not two. Dropped on a hang-up exactly like
+/// [`pull`], under the same one-`.await` rule.
 pub async fn callback_pull(
     state: &AppState,
     headers: &HashMap<String, String>,
