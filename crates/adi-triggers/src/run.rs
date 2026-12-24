@@ -15,6 +15,10 @@ use adi_config::now_unix;
 /// Where run states live under the module dir.
 pub(crate) const RUN_DIR: &str = "run";
 
+/// The file in [`RUN_DIR`] that the store's one supervisor keeps locked for as long as it runs.
+#[cfg(feature = "supervisor")]
+pub(crate) const LOCK_FILE: &str = "supervisor.lock";
+
 /// How long a heartbeat stays trustworthy. Comfortably above the supervisor's tick so a busy
 /// machine never blinks a healthy trigger to "stopped", and short enough that a hard-killed app
 /// stops claiming its triggers are up within a few seconds.

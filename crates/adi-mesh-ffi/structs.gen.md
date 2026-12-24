@@ -4,14 +4,14 @@
 
 > The viewer half of the adi mesh behind a C ABI, so a platform that cannot run adi — an iPhone — can still reach a node by key: pair, then open <service>.<node> on a loopback port.
 
-15 structs · 4 enums · 1 type alias across 4 files.
+16 structs · 4 enums · 1 type alias across 4 files.
 
 ## Index
 
 - [`src/lib.rs`](#srclibrs) — `Reply`
 - [`src/viewer/catalog.rs`](#srcviewercatalogrs) — `Catalog`, `DashboardInfo`, `DashboardsReply`, `RawDashboard`, `FleetReply`, `RawPeer`, `HttpReply`
 - [`src/viewer/ports.rs`](#srcviewerportsrs) — `PortMap`
-- [`src/viewer.rs`](#srcviewerrs) — `NodeInfo`, `Paired`, `Transport`, `Origin`, `Health`, `Shared`, `LiveSplice`, `Viewer`, `Opened`, `Unreachable`, `Retry`
+- [`src/viewer.rs`](#srcviewerrs) — `NodeInfo`, `Paired`, `Transport`, `Origin`, `Health`, `Route`, `Shared`, `LiveSplice`, `Viewer`, `Opened`, `Unreachable`, `Retry`
 
 ---
 
@@ -226,6 +226,18 @@ struct Health {
 }
 ```
 
+### struct `Route`
+
+A loopback port handed out this run, and the machine behind it.
+
+```rust
+#[derive(Debug)]
+struct Route {
+    port: u16,
+    target: watch::Sender<Option<EndpointId>>,
+}
+```
+
 ### struct `Shared`
 
 Everything shared with the spawned tasks.
@@ -246,7 +258,7 @@ struct Shared {
     shutdown: watch::Sender<bool>,
     ticket: Mutex<Option<String>>,
     pairings: Mutex<Vec<Paired>>,
-    open: Mutex<HashMap<(String, String), u16>>,
+    open: Mutex<HashMap<(String, String), Route>>,
 }
 ```
 

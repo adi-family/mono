@@ -10,10 +10,17 @@
 //! [`TICK`] (and immediately whenever [`Supervisor::poke`] is called after a save), so any
 //! writer — the API, the CLI, a hand-edited TOML — steers it without an IPC path. Each live
 //! process publishes its [`RunState`](crate::RunState) so other processes can report status.
+//!
+//! A store has **one** supervisor, however many apps are open on it. The first to start locks the
+//! store for as long as it runs; any other stands by, and takes over within a [`TICK`] of the lock
+//! coming free. Two at work would each launch a copy of every trigger, publish theirs over the
+//! other's, and take the other's for orphans.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
@@ -30,7 +37,8 @@ use crate::trigger::Trigger;
 
 /// How often the desired state is re-read from the store, and how often a live process
 /// refreshes its heartbeat. Well under the run state's staleness window, so a healthy trigger
-/// never blinks to "stopped".
+/// never blinks to "stopped". Also how often a supervisor standing by looks whether the store
+/// has come free.
 const TICK: Duration = Duration::from_secs(3);
 
 /// First delay before relaunching a code block that exited; doubles on each successive exit.
@@ -92,6 +100,8 @@ pub struct Supervisor {
     wake: Notify,
     /// Per-trigger restart epochs, bumped to force a restart.
     epochs: std::sync::Mutex<BTreeMap<String, u64>>,
+    /// Set while the store is another supervisor's and this one only waits for it.
+    standing_by: AtomicBool,
     /// Stops the reconcile loop itself.
     shutdown: watch::Sender<bool>,
     /// Flipped once the loop has torn every supervised process down, so [`Supervisor::stop`]
@@ -103,19 +113,19 @@ impl Supervisor {
     /// Start supervising `store`'s background triggers: spawns the reconcile loop and returns
     /// immediately. Triggers come up over the next moment, not synchronously.
     ///
+    /// While another supervisor has the store, this one stands by instead: it launches nothing,
+    /// kills nothing, and takes over once the other is gone.
+    ///
     /// # Panics
     /// If called outside a tokio runtime.
     #[must_use]
     pub fn start(store: Triggers) -> Arc<Self> {
         let (supervisor, rx) = Self::new(store);
-        // Anything still running from a previous supervisor is an orphan: its processes live in
-        // their own process groups, so a hard-killed host leaves them behind. Clear them before
-        // starting, or every restart of the host leaks another copy of every background trigger.
-        supervisor.reap_orphans();
+        let lock = supervisor.claim();
         // One-off fires are another matter — they are left to finish — but the files staged for
         // them are only ever removed by the host that fired them, and that host is gone.
         fire::sweep_orphaned_event_files(&supervisor.store.dir());
-        tokio::spawn(Arc::clone(&supervisor).reconcile_loop(rx));
+        tokio::spawn(Arc::clone(&supervisor).run(lock, rx));
         supervisor
     }
 
@@ -138,6 +148,7 @@ impl Supervisor {
                 store,
                 wake: Notify::new(),
                 epochs: std::sync::Mutex::new(BTreeMap::new()),
+                standing_by: AtomicBool::new(false),
                 shutdown,
                 done,
             }),
@@ -153,11 +164,21 @@ impl Supervisor {
 
     /// Restart a trigger even though its definition didn't change (the Restart action): bump its
     /// epoch so the next reconcile sees a different spec, and wake that reconcile.
+    ///
+    /// Epochs live in memory, so while this supervisor is standing by, the one that runs the
+    /// trigger never sees the bump. It does relaunch whatever exits, so then the process itself is
+    /// told to.
     pub fn request_restart(&self, name: &str) {
         if let Ok(mut epochs) = self.epochs.lock() {
             *epochs.entry(name.to_string()).or_default() += 1;
         }
         self.poke();
+        if self.standing_by.load(Ordering::Relaxed)
+            && let Some(state) = self.store.status(name)
+            && is_recorded_process(&state)
+        {
+            signal_group(state.pid, "TERM");
+        }
     }
 
     /// Signal the reconcile loop to stop, without waiting. Prefer [`Supervisor::stop`] at
@@ -180,15 +201,42 @@ impl Supervisor {
         let _ = tokio::time::timeout(grace, done.changed()).await;
     }
 
-    /// Kill anything a previous supervisor left running.
+    /// Become the store's supervisor, if it has none: lock it, and kill what the last one left
+    /// running. `None` while it is another's.
+    fn claim(&self) -> Option<File> {
+        let lock = match self.store.lock_supervision() {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                // Only on the way in: the other app can go on for days, and this is asked every
+                // tick.
+                if !self.standing_by.swap(true, Ordering::Relaxed) {
+                    warn!("another app is running this store's background triggers; standing by");
+                }
+                return None;
+            }
+            Err(e) => {
+                warn!(error = %e, "couldn't lock the trigger store; will retry");
+                return None;
+            }
+        };
+        if self.standing_by.swap(false, Ordering::Relaxed) {
+            info!("taking over this store's background triggers");
+        }
+        // Anything still running from a previous supervisor is an orphan: its processes live in
+        // their own process groups, so a hard-killed host leaves them behind. Clear them before
+        // starting, or every restart of the host leaks another copy of every background trigger.
+        self.reap_orphans();
+        Some(lock)
+    }
+
+    /// Kill anything a previous supervisor left running. Only for the holder of the store's lock.
     ///
     /// Every state published at this moment belongs to a *previous* run — this supervisor has
-    /// just been constructed and published nothing, and a store has one supervisor. Freshness is
-    /// deliberately not consulted: the host is restarted in seconds, so a hard-killed supervisor
-    /// leaves a heartbeat that still looks alive, and skipping those is exactly how a leak
-    /// survives a restart. Safety comes from identity instead — a pid is only signalled while it
-    /// is *still the process the state recorded* ([`is_recorded_process`]) — so a recycled pid
-    /// is never hit.
+    /// published nothing yet, and the lock says there is no other. Freshness is deliberately not
+    /// consulted: the host is restarted in seconds, so a hard-killed supervisor leaves a heartbeat
+    /// that still looks alive, and skipping those is exactly how a leak survives a restart. Safety
+    /// comes from identity instead — a pid is only signalled while it is *still the process the
+    /// state recorded* ([`is_recorded_process`]) — so a recycled pid is never hit.
     fn reap_orphans(&self) {
         for (name, state) in self.store.published_run_states() {
             if is_recorded_process(&state) {
@@ -199,17 +247,48 @@ impl Supervisor {
         }
     }
 
+    /// What [`start`](Self::start) spawns: stand by until the store is this supervisor's, then
+    /// supervise it, until told to stop.
+    async fn run(self: Arc<Self>, mut lock: Option<File>, mut rx: watch::Receiver<bool>) {
+        while lock.is_none() && self.next_tick(&mut rx).await {
+            let supervisor = Arc::clone(&self);
+            lock = tokio::task::spawn_blocking(move || supervisor.claim())
+                .await
+                .unwrap_or_default();
+        }
+        if lock.is_some() {
+            self.reconcile_loop(&mut rx).await;
+        }
+        // Only now that every process is down: whoever has the store next kills what it finds
+        // still running.
+        if let Some(lock) = lock {
+            let _ = lock.unlock();
+        }
+        let _ = self.done.send(true);
+    }
+
+    /// Wait for the next tick, or for a poke before it. `false` once told to stop.
+    async fn next_tick(&self, rx: &mut watch::Receiver<bool>) -> bool {
+        tokio::select! {
+            () = tokio::time::sleep(TICK) => {}
+            () = self.wake.notified() => debug!("triggers supervisor poked"),
+            _ = rx.changed() => return false,
+        }
+        !*rx.borrow_and_update()
+    }
+
     /// The reconcile loop: bring the running set in line with the store, then wait for the next
     /// tick, a poke, or shutdown.
-    async fn reconcile_loop(self: Arc<Self>, mut rx: watch::Receiver<bool>) {
+    async fn reconcile_loop(self: &Arc<Self>, rx: &mut watch::Receiver<bool>) {
         let mut running: BTreeMap<String, Running> = BTreeMap::new();
+        let mut stopping: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
         loop {
             // Reading the store is the only disk work a tick does, so it is the only part that
             // goes to the blocking pool. Everything the reconcile does with the answer is
             // in-memory, and keeping it here is what lets `running` stay a plain local.
-            let supervisor = Arc::clone(&self);
+            let supervisor = Arc::clone(self);
             match tokio::task::spawn_blocking(move || supervisor.wanted()).await {
-                Ok(Ok(wanted)) => self.reconcile(wanted, &mut running),
+                Ok(Ok(wanted)) => self.reconcile(wanted, &mut running, &mut stopping),
                 Ok(Err(e)) => {
                     warn!(error = %e, "couldn't read triggers; leaving the running set alone")
                 }
@@ -218,12 +297,7 @@ impl Supervisor {
                 }
             }
 
-            tokio::select! {
-                () = tokio::time::sleep(TICK) => {}
-                () = self.wake.notified() => debug!("triggers supervisor poked"),
-                _ = rx.changed() => break,
-            }
-            if *rx.borrow_and_update() {
+            if !self.next_tick(rx).await {
                 break;
             }
         }
@@ -232,10 +306,10 @@ impl Supervisor {
         for r in running.values() {
             let _ = r.shutdown.send(true);
         }
-        for (_, r) in running {
-            let _ = r.task.await;
+        let tasks = running.into_values().map(|r| r.task);
+        for task in tasks.chain(stopping.into_values()) {
+            let _ = task.await;
         }
-        let _ = self.done.send(true);
     }
 
     /// Start what should be running and isn't, stop what shouldn't, and restart anything whose
@@ -243,11 +317,18 @@ impl Supervisor {
     ///
     /// `wanted` is read by the caller ([`Self::reconcile_loop`]) rather than here, so the disk
     /// read can happen off the async runtime while this stays pure bookkeeping.
+    ///
+    /// `stopping` keeps the task of a trigger that was told to stop until it has. That can take
+    /// longer than it takes for the trigger to be wanted again, and then the new task has to
+    /// [wait for it](supervise).
     fn reconcile(
         &self,
         mut wanted: BTreeMap<String, Spec>,
         running: &mut BTreeMap<String, Running>,
+        stopping: &mut BTreeMap<String, JoinHandle<()>>,
     ) {
+        stopping.retain(|_, task| !task.is_finished());
+
         // Drop anything no longer wanted, or wanted differently. A changed one is restarted by
         // being stopped here and re-started below, since it stays in `wanted`.
         let stale: Vec<String> = running
@@ -261,6 +342,7 @@ impl Supervisor {
                 // Signal and move on: awaiting here would block reconciles for the whole
                 // SIGTERM grace period.
                 let _ = r.shutdown.send(true);
+                stopping.insert(name, r.task);
             }
         }
 
@@ -269,7 +351,8 @@ impl Supervisor {
         for (name, spec) in wanted {
             info!(trigger = %name, runtime = %spec.runtime, "starting background trigger");
             let (shutdown, rx) = watch::channel(false);
-            let task = tokio::spawn(supervise(self.store.clone(), spec.clone(), rx));
+            let last = stopping.remove(&name);
+            let task = tokio::spawn(supervise(self.store.clone(), spec.clone(), last, rx));
             running.insert(
                 name,
                 Running {
@@ -306,7 +389,22 @@ impl Supervisor {
 }
 
 /// Supervise one trigger: launch, watch, relaunch with backoff — until the stop signal arrives.
-async fn supervise(store: Triggers, spec: Spec, mut rx: watch::Receiver<bool>) {
+///
+/// `last` is the task that ran this trigger before, if it may still be stopping, and nothing is
+/// launched until it has. Two processes would otherwise overlap for as long as the old one takes to
+/// exit. And its task ends by clearing the trigger's run state, which by then would be the new
+/// process's: a host killed before the next heartbeat would leave that process running with
+/// nothing on record to reap it by.
+async fn supervise(
+    store: Triggers,
+    spec: Spec,
+    last: Option<JoinHandle<()>>,
+    mut rx: watch::Receiver<bool>,
+) {
+    if let Some(last) = last {
+        let _ = last.await;
+    }
+
     let mut backoff = INITIAL_BACKOFF;
     let mut restarts = 0u32;
 
@@ -568,14 +666,31 @@ mod tests {
     use crate::TriggerManifest;
     use crate::trigger::{KIND_BACKGROUND, KIND_WEBHOOK, RUNTIME_SH};
 
-    fn scratch(tag: &str) -> Triggers {
+    /// A store of the test's own, removed when the test is through with it.
+    struct Scratch(Triggers);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Triggers;
+
+        fn deref(&self) -> &Triggers {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.config().root());
+        }
+    }
+
+    fn scratch(tag: &str) -> Scratch {
         let root = std::env::temp_dir().join(format!(
             "adi-triggers-sup-{tag}-{}-{:?}",
             std::process::id(),
             std::thread::current().id(),
         ));
         let _ = std::fs::remove_dir_all(&root);
-        Triggers::with_config(adi_config::Config::with_root(root))
+        Scratch(Triggers::with_config(adi_config::Config::with_root(root)))
     }
 
     fn save(store: &Triggers, name: &str, kind: &str, code: &str, enabled: bool) {
@@ -717,6 +832,198 @@ mod tests {
         sup.shutdown();
     }
 
+    /// A code block that takes half a second to stop, and says in its log what becomes of it: `up`,
+    /// then `stopping` once it is told to, then `down` if it is left to finish. One that is killed
+    /// outright says neither of the last two, and one that is signalled again while it is stopping
+    /// does not say `down`, because that ends its `sleep`.
+    const SLOW_TO_STOP: &str = "trap 'echo stopping; sleep 0.5 && echo down; exit 0' TERM\n\
+                                echo up\n\
+                                while :; do sleep 0.05; done";
+
+    /// What every copy of `svc` launched so far has said, in order. They all append to the one
+    /// log, which is what makes two that overlap visible.
+    fn history(store: &Triggers) -> Vec<String> {
+        store
+            .read_log("svc")
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| matches!(*line, "up" | "stopping" | "down"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Start supervising a store whose one trigger is [`SLOW_TO_STOP`], and wait for it to be up.
+    async fn supervise_slow_to_stop(store: &Triggers) -> Arc<Supervisor> {
+        save(store, "svc", KIND_BACKGROUND, SLOW_TO_STOP, true);
+        let sup = Supervisor::start(store.clone());
+        assert!(
+            wait_until(|| store.status("svc").is_some() && history(store) == ["up"]).await,
+            "should come up"
+        );
+        sup
+    }
+
+    /// A restart is one process after another, never two at once. What is launched beside a process
+    /// that is still stopping is not only a second copy: the task stopping the old one clears the
+    /// trigger's run state when it is done, and then the new process is recorded nowhere, so a
+    /// host killed at that moment orphans it for good.
+    #[tokio::test]
+    async fn a_restart_waits_for_the_old_process_to_be_gone() {
+        let store = scratch("restart-slow");
+        let sup = supervise_slow_to_stop(&store).await;
+        let old = store.status("svc").expect("running").pid;
+
+        sup.request_restart("svc");
+        assert!(
+            wait_until(|| history(&store).len() == 4).await,
+            "restart should produce a new process; got {:?}",
+            history(&store)
+        );
+        assert_eq!(history(&store), ["up", "stopping", "down", "up"]);
+
+        let new = || store.status("svc").map(|s| s.pid).filter(|pid| *pid != old);
+        assert!(wait_until(|| new().is_some()).await, "and publish it");
+        for _ in 0..10 {
+            assert!(
+                new().is_some(),
+                "nothing may withdraw the new process's state"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        sup.stop(Duration::from_secs(10)).await;
+    }
+
+    /// Switching a trigger off and on again is a restart in two steps, and the second can come
+    /// while the first is still being carried out.
+    #[tokio::test]
+    async fn a_trigger_switched_back_on_waits_for_its_old_process_too() {
+        let store = scratch("off-and-on");
+        let sup = supervise_slow_to_stop(&store).await;
+
+        save(&store, "svc", KIND_BACKGROUND, SLOW_TO_STOP, false);
+        sup.poke();
+        assert!(
+            wait_until(|| history(&store) == ["up", "stopping"]).await,
+            "disabling should stop it"
+        );
+        save(&store, "svc", KIND_BACKGROUND, SLOW_TO_STOP, true);
+        sup.poke();
+        assert!(
+            wait_until(|| history(&store).len() == 4).await,
+            "enabling should start it again; got {:?}",
+            history(&store)
+        );
+        assert_eq!(history(&store), ["up", "stopping", "down", "up"]);
+
+        sup.stop(Duration::from_secs(10)).await;
+    }
+
+    /// The host exits as soon as [`Supervisor::stop`] returns, so a process that was already being
+    /// stopped by then has to be waited for like the rest.
+    #[tokio::test]
+    async fn stopping_waits_for_a_trigger_that_was_just_switched_off() {
+        let store = scratch("stop-while-stopping");
+        let sup = supervise_slow_to_stop(&store).await;
+
+        save(&store, "svc", KIND_BACKGROUND, SLOW_TO_STOP, false);
+        sup.poke();
+        assert!(
+            wait_until(|| history(&store) == ["up", "stopping"]).await,
+            "disabling should stop it"
+        );
+        sup.stop(Duration::from_secs(10)).await;
+        assert_eq!(history(&store), ["up", "stopping", "down"]);
+        assert!(
+            store.published_run_states().is_empty(),
+            "a process that is gone should not be recorded as running"
+        );
+    }
+
+    /// Two apps open on one store: a build under development beside the installed panel, each on a
+    /// port of its own. What the second one's supervisor finds published is no orphan, because
+    /// somebody is running it.
+    #[tokio::test]
+    async fn a_second_supervisor_leaves_the_first_ones_trigger_alone() {
+        let store = scratch("second");
+        let first = supervise_slow_to_stop(&store).await;
+        let state = store.status("svc").expect("running");
+
+        let second = Supervisor::start(store.clone());
+        // Longer than a supervisor that means to launch a copy of its own takes to do it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        second.stop(Duration::from_secs(10)).await;
+        assert_eq!(history(&store), ["up"], "one copy, and nobody touched it");
+        assert_eq!(
+            store.status("svc").map(|s| (s.pid, s.started_millis)),
+            Some((state.pid, state.started_millis)),
+            "and it is still the one on record"
+        );
+
+        first.stop(Duration::from_secs(10)).await;
+    }
+
+    /// Standing by is not giving up. The app that has the store is restarted too, and if the other
+    /// did not take over, nothing would run the triggers from then on.
+    #[tokio::test]
+    async fn a_supervisor_standing_by_takes_over_from_one_that_stops() {
+        let store = scratch("takeover");
+        let first = supervise_slow_to_stop(&store).await;
+        let second = Supervisor::start(store.clone());
+
+        first.shutdown();
+        // Poked all the while, so that it is looking the moment the store comes free. If that were
+        // before the first one's process is gone, it would kill it for an orphan.
+        let relaunched = wait_until(|| {
+            second.poke();
+            history(&store).len() == 4
+        });
+        assert!(
+            relaunched.await,
+            "the second should run the trigger once the first has stopped; got {:?}",
+            history(&store)
+        );
+        assert_eq!(history(&store), ["up", "stopping", "down", "up"]);
+
+        second.stop(Duration::from_secs(10)).await;
+    }
+
+    /// An app is forever spawning something, and a child that has yet to exec has a copy of every
+    /// file its parent has open. The one of the lock must not keep the next supervisor waiting.
+    #[tokio::test]
+    async fn a_supervisor_that_stops_frees_the_store_even_with_the_lock_file_still_open() {
+        let store = scratch("unlock");
+        let (sup, rx) = Supervisor::new(store.clone());
+        let lock = sup.claim().expect("nobody has the store");
+        let _childs_copy = lock.try_clone().expect("clone");
+        tokio::spawn(Arc::clone(&sup).run(Some(lock), rx));
+
+        sup.stop(Duration::from_secs(5)).await;
+        assert!(
+            store.lock_supervision().expect("lock").is_some(),
+            "a store whose supervisor has stopped should be free"
+        );
+    }
+
+    /// The app a trigger is restarted from need not be the one running it.
+    #[tokio::test]
+    async fn a_restart_asked_of_a_supervisor_standing_by_reaches_the_trigger() {
+        let store = scratch("restart-elsewhere");
+        let first = supervise_slow_to_stop(&store).await;
+        let second = Supervisor::start(store.clone());
+
+        second.request_restart("svc");
+        assert!(
+            wait_until(|| history(&store).len() == 4).await,
+            "restart should produce a new process; got {:?}",
+            history(&store)
+        );
+        assert_eq!(history(&store), ["up", "stopping", "down", "up"]);
+
+        second.stop(Duration::from_secs(10)).await;
+        first.stop(Duration::from_secs(10)).await;
+    }
+
     /// What a hard-killed host leaves behind: `name`'s code block launched, and its run state
     /// published, by the code [`supervise`] itself runs — and then nobody watching it. A state
     /// assembled by the test instead can agree with the reaper where a real one does not.
@@ -728,6 +1035,15 @@ mod tests {
     /// the line: a group kill landing in the middle of a fork misses the child being made, which
     /// would then outlive the test.
     async fn launch_orphan(store: &Triggers, name: &str) -> (Child, RunState) {
+        let (host, orphan, state) = launch_under_a_host(store, name).await;
+        host.unlock().expect("unlock");
+        (orphan, state)
+    }
+
+    /// [`launch_orphan`], but with the host still alive as far as a supervisor can tell: the store
+    /// is locked, and has been since before the launch. Unlocking it is the host's death.
+    async fn launch_under_a_host(store: &Triggers, name: &str) -> (File, Child, RunState) {
+        let host = store.lock_supervision().expect("lock").expect("not held");
         let trigger = store.get(name).expect("get").expect("saved");
         let (child, command) = spawn(store, &Spec::of(&trigger, 0)).await.expect("launch");
         let state = launched_state(child.id().expect("pid"), 0, command);
@@ -737,7 +1053,7 @@ mod tests {
             wait_until(|| log().contains("settled")).await,
             "the code block should have reached its sleep"
         );
-        (child, state)
+        (host, child, state)
     }
 
     /// A block whose shell replaces itself with `sleep`, so the process shows `sleep 300` rather
@@ -805,6 +1121,33 @@ mod tests {
         assert!(
             reaped(&mut orphan).await,
             "a fresh heartbeat must not shield an orphan from the reaper"
+        );
+
+        sup.stop(Duration::from_secs(5)).await;
+    }
+
+    /// Until its host is gone, a published process is no orphan, whoever starts up beside it. Once
+    /// the host is, a supervisor that has been standing by finds the process like a new one would.
+    #[tokio::test]
+    async fn a_supervisor_standing_by_reaps_only_once_the_host_is_gone() {
+        let store = scratch("standby-reap");
+        save(&store, "leaky", KIND_BACKGROUND, EXECS_SLEEP, false);
+        let (host, mut child, state) = launch_under_a_host(&store, "leaky").await;
+
+        let sup = Supervisor::start(store.clone());
+        // Poked, so that it has also looked again by the time this looks.
+        sup.poke();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(store.published_run_states(), [("leaky".into(), state)]);
+        assert!(
+            child.try_wait().expect("wait").is_none(),
+            "a process whose host is alive must be left running"
+        );
+
+        host.unlock().expect("unlock");
+        assert!(
+            reaped(&mut child).await,
+            "the orphan should be killed once its host is gone"
         );
 
         sup.stop(Duration::from_secs(5)).await;

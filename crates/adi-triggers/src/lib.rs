@@ -405,6 +405,40 @@ impl Triggers {
         }
     }
 
+    /// Take the lock that makes its holder the store's one supervisor, or `None` while another
+    /// supervisor has it, in this process or any other.
+    ///
+    /// The kernel gives the lock up for a host that is killed, and the triggers that host leaves
+    /// running do not keep it: std opens files close-on-exec. A holder that lives on has to
+    /// [unlock](std::fs::File::unlock) it, not just drop it. Until it execs, a child that some
+    /// other thread is spawning has the file open too, and the lock lasts until the last copy is
+    /// closed.
+    ///
+    /// Nothing may remove the lock file, because a supervisor that then created a new one would
+    /// lock that beside the holder of the old.
+    ///
+    /// # Errors
+    /// [`Error::Config`] or [`Error::Io`] when the lock file can't be created, opened, or locked.
+    #[cfg(feature = "supervisor")]
+    pub(crate) fn lock_supervision(&self) -> Result<Option<std::fs::File>> {
+        let dir = self
+            .config
+            .module(TRIGGERS_MODULE)
+            .ensure_dir()?
+            .join(run::RUN_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(run::LOCK_FILE))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(Error::Io(e)),
+        }
+    }
+
     /// Delete a trigger definition (its fire log is kept — history is cheap and separate).
     /// Returns `false` if it wasn't registered.
     ///
