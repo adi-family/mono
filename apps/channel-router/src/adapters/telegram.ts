@@ -72,9 +72,11 @@ const MEDIA = [
 type Media = Partial<Record<(typeof MEDIA)[number][0], { file_name?: string }>>;
 
 /** Text in a rich message: a string, a list of pieces, or an object around the text it formats. An
- * emoji and a formula have no `text`, but a field of their own. */
+ * emoji and a formula have no `text`, but a field of their own, and a caption can have a `credit`. */
 type RichText =
-  string | RichText[] | { text?: RichText; alternative_text?: string; expression?: string };
+  | string
+  | RichText[]
+  | { text?: RichText; alternative_text?: string; expression?: string; credit?: RichText };
 
 /** A block of a rich message, whatever its type: the fields that can hold something written. */
 interface RichBlock extends Media {
@@ -153,7 +155,8 @@ function plainText(text: RichText | undefined): string {
   if (!text) return "";
   if (typeof text === "string") return text;
   if (Array.isArray(text)) return text.map(plainText).join("");
-  return text.expression ?? text.alternative_text ?? plainText(text.text);
+  const own = text.expression ?? text.alternative_text ?? plainText(text.text);
+  return joined([own, plainText(text.credit)], "\n");
 }
 
 function textOfBlock(block: RichBlock): string {
@@ -162,15 +165,15 @@ function textOfBlock(block: RichBlock): string {
     return `${mark} ${textOfBlocks(item.blocks, "\n").replaceAll("\n", "\n  ")}`;
   });
   const rows = (block.cells ?? []).map((row) => row.map(plainText).join(" | "));
+  // An expandable quote has its only paragraph in `text` as well.
+  const own = block.blocks ? { ...block, text: textOfBlocks(block.blocks) } : block;
   return joined(
     [
       plainText(block.summary),
-      // An expandable quote has its only paragraph in `text` as well.
-      block.blocks ? textOfBlocks(block.blocks) : plainText(block),
+      plainText(own),
       ...items,
       ...rows,
       plainText(block.caption),
-      plainText(block.credit),
       noteOn(block),
     ],
     "\n",
@@ -178,7 +181,16 @@ function textOfBlock(block: RichBlock): string {
 }
 
 function textOfBlocks(blocks: RichBlock[], separator = "\n\n"): string {
-  return joined(blocks.map(textOfBlock), separator);
+  const texts = blocks.map((block) => {
+    try {
+      return textOfBlock(block);
+    } catch {
+      // Of a kind that is not known here, in a form of its own. An error would have Telegram deliver
+      // the message again, to end the same way.
+      return "";
+    }
+  });
+  return joined(texts, separator);
 }
 
 function writtenIn({ text, caption, rich_message }: TelegramMessage): string {

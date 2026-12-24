@@ -343,6 +343,11 @@ describe("telegram normalize -- rich messages", () => {
       "It works.\nAlice",
     ],
     [
+      "a pull quote",
+      [{ type: "pullquote", text: "It works.", credit: "Alice" }],
+      "It works.\nAlice",
+    ],
+    [
       "a collapsible block",
       [{ type: "details", summary: "Log", blocks: [paragraph("one"), paragraph("two")] }],
       "Log\none\n\ntwo",
@@ -351,6 +356,11 @@ describe("telegram normalize -- rich messages", () => {
       "a question about a photo",
       [paragraph("What is this?"), { type: "photo", photo, caption: { text: "from today" } }],
       "What is this?\n\nfrom today\n[A photo was attached. This channel cannot pass it on.]",
+    ],
+    [
+      "whom a photo is from",
+      [{ type: "photo", photo, caption: { text: "The bridge", credit: "Alice" } }],
+      "The bridge\nAlice\n[A photo was attached. This channel cannot pass it on.]",
     ],
     [
       "a voice message",
@@ -366,6 +376,15 @@ describe("telegram normalize -- rich messages", () => {
     const payload = update({ message_id: 1, chat: { id: 555 }, rich_message: { blocks } });
     const messages = await telegramAdapter.normalize(payload, "conn-1");
     expect(messages.map((message) => message.text)).toEqual([text]);
+  });
+
+  // Every update is searched for a link code, in chats that nobody has linked as well.
+  it("passes on the rest when a block has a form it does not know", async () => {
+    const blocks = [paragraph("one"), { type: "new", items: [{ text: "?" }] }, paragraph("two")];
+    const payload = update({ message_id: 1, chat: { id: 555 }, rich_message: { blocks } });
+    expect(telegramAdapter.extractLinkCode!(payload)).toBeNull();
+    const messages = await telegramAdapter.normalize(payload, "conn-1");
+    expect(messages.map((message) => message.text)).toEqual(["one\n\ntwo"]);
   });
 });
 
