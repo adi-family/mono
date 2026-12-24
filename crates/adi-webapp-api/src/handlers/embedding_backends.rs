@@ -19,7 +19,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use adi_agents::Agents;
 use adi_embeddings::{
@@ -191,6 +191,10 @@ pub fn test_embedding_backend(store: &Agents, body: &[u8]) -> Response {
 
 /// `POST /api/embeddings/reembed` — re-embed every base or indexed project for one consumer
 /// (`knowledge`, `facts`, or `indexer`) using its currently assigned backend.
+///
+/// Refused with a 409 while an earlier run for the same consumer is still going. A run takes
+/// minutes and does not end when its client gives up on it (a request proxied to a paired node is
+/// cut off long before), so a client that asks again must not start a second one beside it.
 #[must_use]
 pub fn reembed_consumer(store: &Agents, body: &[u8]) -> Response {
     let req = require!(body, ReembedConsumerRequest);
@@ -201,7 +205,9 @@ pub fn reembed_consumer(store: &Agents, body: &[u8]) -> Response {
     ) {
         return error(400, "consumer must be one of indexer, knowledge, facts");
     }
-    let _guard = InFlightGuard::enter(consumer);
+    let Some(_guard) = InFlightGuard::enter(consumer) else {
+        return error(409, &format!("{consumer} is already being re-embedded"));
+    };
     match consumer {
         CONSUMER_KNOWLEDGE => reembed_knowledge_all(store, req.force),
         CONSUMER_FACTS => reembed_facts_all(store, req.force),
@@ -210,34 +216,38 @@ pub fn reembed_consumer(store: &Agents, body: &[u8]) -> Response {
     }
 }
 
-fn in_flight_set() -> &'static Mutex<BTreeSet<String>> {
+/// The consumers this process is re-embedding right now.
+///
+/// A poisoned lock is recovered: a name nobody could take out again would keep its consumer
+/// refused until the process restarts.
+fn in_flight_set() -> MutexGuard<'static, BTreeSet<String>> {
     static SET: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 fn is_reembedding(consumer: &str) -> bool {
-    in_flight_set()
-        .lock()
-        .map(|set| set.contains(consumer))
-        .unwrap_or(false)
+    in_flight_set().contains(consumer)
 }
 
+/// One run's claim on its consumer, given up when dropped.
 struct InFlightGuard(String);
 
 impl InFlightGuard {
-    fn enter(consumer: &str) -> Self {
-        if let Ok(mut set) = in_flight_set().lock() {
-            set.insert(consumer.to_string());
+    /// `None` while another run holds `consumer`. No guard may exist for a claim that was lost:
+    /// dropping it would give up the other run's.
+    fn enter(consumer: &str) -> Option<Self> {
+        if !in_flight_set().insert(consumer.to_string()) {
+            return None;
         }
-        Self(consumer.to_string())
+        Some(Self(consumer.to_string()))
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = in_flight_set().lock() {
-            set.remove(&self.0);
-        }
+        in_flight_set().remove(&self.0);
     }
 }
 
@@ -769,7 +779,10 @@ impl FromBody for ReembedConsumerRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use adi_knowledge::{HashEmbedder, NewKnowledge};
     use serde_json::{Value, json};
 
     fn scratch() -> Agents {
@@ -976,8 +989,16 @@ mod tests {
         );
     }
 
+    /// Held by every test that posts a real consumer name: the in-flight set is one per process, so
+    /// two of them side by side would refuse each other's runs.
+    fn reembeds_take_turns() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn reembed_consumer_validates_consumer_and_handles_empty_stores() {
+        let _turn = reembeds_take_turns();
         let store = scratch();
         assert_eq!(reembed_consumer(&store, b"{}").status, 400);
         assert_eq!(
@@ -1001,5 +1022,110 @@ mod tests {
             assert_eq!(v["consumer"], consumer);
             assert_eq!(v["targets"], 0);
         }
+    }
+
+    /// The names are ones no request can carry, so no other test's run is met here.
+    #[test]
+    fn a_consumer_is_claimed_by_one_run_until_that_run_ends() {
+        let first = InFlightGuard::enter("claimed").expect("nothing holds it yet");
+        assert!(InFlightGuard::enter("claimed").is_none());
+        assert!(
+            is_reembedding("claimed"),
+            "the lost claim gave up the first"
+        );
+        assert!(
+            InFlightGuard::enter("another").is_some(),
+            "consumers do not wait for each other"
+        );
+
+        drop(first);
+        assert!(!is_reembedding("claimed"));
+        assert!(InFlightGuard::enter("claimed").is_some());
+    }
+
+    /// Whether the page is told that `knowledge` is being re-embedded, which is what its button
+    /// goes by.
+    fn reported_as_reembedding(store: &Agents) -> bool {
+        let v: Value = serde_json::from_str(&embedding_backends(store).body).unwrap();
+        let knowledge = v["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["consumer"] == "knowledge")
+            .unwrap();
+        knowledge["index_status"]["reembedding"] == true
+    }
+
+    /// The first run is caught inside its embedder: an ollama that has been asked for a vector and
+    /// has not answered. The second request therefore always arrives in the middle of it.
+    #[test]
+    fn a_second_reembed_is_refused_while_the_first_is_running() {
+        let _turn = reembeds_take_turns();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Agents::with_config(adi_config::Config::with_root(dir.path()));
+
+        let notes = KnowledgeStore::with_config(store.config().clone())
+            .with_embedder(Arc::new(HashEmbedder));
+        let base = "global/notes".parse().unwrap();
+        notes.ensure_base(&base).unwrap();
+        let note = NewKnowledge {
+            title: "Deploy".to_string(),
+            ..NewKnowledge::default()
+        };
+        notes.add(&base, note).unwrap();
+
+        let reembed = || {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || {
+                reembed_consumer(&store, br#"{"consumer":"knowledge"}"#)
+            })
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let ollama = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = json!({
+                "id": "ollama",
+                "runtime": "ollama",
+                "model": "nomic-embed-text",
+                "dimensions": 1,
+                "base_url": format!("http://{}", ollama.local_addr().unwrap()),
+            });
+            let saved = save_embedding_backend(&store, backend.to_string().as_bytes());
+            assert_eq!(saved.status, 200, "{}", saved.body);
+            let assigned =
+                save_embedding_settings(&store, br#"{"assignments":{"knowledge":"ollama"}}"#);
+            assert_eq!(assigned.status, 200, "{}", assigned.body);
+
+            let mut first = reembed();
+            let mut asked = tokio::select! {
+                connection = ollama.accept() => connection.unwrap().0,
+                ended = &mut first => panic!("the first run never asked for a vector: {ended:?}"),
+            };
+
+            let Response { status, body } = tokio::select! {
+                second = reembed() => second.unwrap(),
+                _ = ollama.accept() => panic!("a second run is embedding beside the first"),
+            };
+            assert_eq!(status, 409, "{body}");
+            assert!(
+                body.contains("knowledge is already being re-embedded"),
+                "{body}"
+            );
+            assert!(
+                reported_as_reembedding(&store),
+                "the refused request cleared the running one's mark"
+            );
+
+            crate::http::read_request(&mut asked).await.unwrap();
+            crate::http::write_json(&mut asked, 200, r#"{"embeddings":[[1.0]]}"#)
+                .await
+                .unwrap();
+            let Response { status, body } = first.await.unwrap();
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["embedded"], 1, "{body}");
+
+            assert!(!reported_as_reembedding(&store));
+            assert_eq!(reembed().await.unwrap().status, 200, "the next run starts");
+        });
     }
 }
