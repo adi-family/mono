@@ -9,7 +9,10 @@
 //! when it starts", concretely; nothing else needs one, since a created task or child run row is
 //! itself that memory for `ctx.task`/`ctx.run`/`ctx.ask`).
 
+use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -28,10 +31,19 @@ const DB_FILE: &str = "workflows.db";
 /// text, which is what is actually stored.
 pub const MAX_STEP_VALUE_BYTES: usize = 256 * 1024;
 
+/// `synchronous = FULL` syncs the write-ahead log at every commit. `NORMAL`, the usual companion of
+/// WAL, leaves that to the next checkpoint, which a connection that stays open may not reach for
+/// days: a machine that loses power comes back without the latest changes. A step that had acted
+/// then acts again, and a slot that `schedules.db` has as fired has no run.
+///
+/// `journal_size_limit` is what brings `workflows.db-wal` back down after a backlog. SQLite deletes
+/// that file with the last connection and never shortens it before then. A checkpoint is due every
+/// 4 MB, so 16 MiB cuts back a backlog and nothing else.
 const PRAGMAS: &str = "\
     pragma busy_timeout = 5000;\n\
     pragma journal_mode = WAL;\n\
-    pragma synchronous = NORMAL;\n";
+    pragma synchronous = FULL;\n\
+    pragma journal_size_limit = 16777216;\n";
 
 const SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS runs (
@@ -114,6 +126,119 @@ fn add_column_if_missing(conn: &Connection, sql: &str) -> Result<()> {
     }
 }
 
+/// The one connection a process keeps to a `workflows.db`. Every [`WorkflowStore`] on that file
+/// shares it: the first call that needs it opens it, and it closes with the last of those handles.
+/// A service holds one for life, in its [`Engine`](crate::Engine); a command leaves none behind.
+///
+/// It is kept because this store is polled, every second and again for every unfinished run. While
+/// nobody else has the database open, opening it creates `workflows.db-wal` and `workflows.db-shm`
+/// and closing it deletes them, so with a connection per call a poll that finds nothing would still
+/// need three free descriptors and room on the disk. One that is already open goes on reading.
+///
+/// Callers queue for it, readers included: while one waits out its busy timeout on another
+/// process's write lock, every other thread's call waits too.
+#[derive(Debug)]
+struct Shared {
+    path: PathBuf,
+    /// `None` until a call needs it, and again after an open that failed.
+    conn: Mutex<Option<Connection>>,
+}
+
+impl Shared {
+    /// What this process's other handles on the database at `path` already share, or something new
+    /// to share when there are none.
+    fn of(path: PathBuf) -> Arc<Self> {
+        // Weak, so that it is the handles that keep a connection open and never this map.
+        static SHARED: Mutex<BTreeMap<PathBuf, Weak<Shared>>> = Mutex::new(BTreeMap::new());
+
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = shared.get(&path).and_then(Weak::upgrade) {
+            return existing;
+        }
+        shared.retain(|_, other| other.strong_count() > 0);
+        let new = Arc::new(Self {
+            path: path.clone(),
+            conn: Mutex::new(None),
+        });
+        shared.insert(path, Arc::downgrade(&new));
+        new
+    }
+
+    /// The connection, for this caller alone until the guard is dropped. It is opened here when
+    /// nothing has opened it yet, and again when the file it has open is no longer the database.
+    ///
+    /// Every other call in the process waits for whoever holds it, so it is for running statements
+    /// and nothing else. A [`WorkflowStore`] method called while holding it would wait here for
+    /// good.
+    ///
+    /// # Errors
+    /// [`Error::Store`] with whatever kept it from being opened. The next call tries again.
+    fn lock(&self) -> Result<Guard<'_>> {
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        if conn.as_ref().is_some_and(has_moved) {
+            // Closed before the next one is opened, not replaced by it. When only `workflows.db`
+            // went, both have the same `-shm` open, and closing a file releases every POSIX lock
+            // the process has on it: this one would take the locks of the next one with it.
+            *conn = None;
+        }
+        if conn.is_none() {
+            *conn = Some(self.open()?);
+        }
+        Ok(Guard(conn))
+    }
+
+    fn open(&self) -> Result<Connection> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                Error::Store(anyhow::anyhow!("couldn't create {}: {e}", dir.display()))
+            })?;
+        }
+        let conn = Connection::open(&self.path)
+            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't open workflows.db: {e}")))?;
+        conn.execute_batch(PRAGMAS)
+            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't configure workflows.db: {e}")))?;
+        conn.execute_batch(SCHEMA).map_err(|e| {
+            Error::Store(anyhow::anyhow!("couldn't create the workflows schema: {e}"))
+        })?;
+        migrate(&conn)?;
+        Ok(conn)
+    }
+}
+
+/// The connection while a caller holds it. [`Shared::lock`] says what must not happen then.
+struct Guard<'a>(MutexGuard<'a, Option<Connection>>);
+
+impl Deref for Guard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.0
+            .as_ref()
+            .expect("`Shared::lock` opens it before it returns a guard")
+    }
+}
+
+/// Whether the database at `conn`'s path is no longer the file `conn` has open: it was deleted,
+/// renamed, or replaced by another. SQLite does not look before a write in WAL mode. It goes on
+/// committing to a file nobody else will ever open, and reports success.
+#[cfg(unix)]
+fn has_moved(conn: &Connection) -> bool {
+    let mut moved = 0;
+    conn.file_control(
+        Some(rusqlite::MAIN_DB),
+        rusqlite::FileControl::HasMoved(&mut moved),
+    )
+    .is_ok()
+        && moved != 0
+}
+
+/// Never: SQLite opens its files on Windows without `FILE_SHARE_DELETE`, so nobody can delete or
+/// rename one while it is open.
+#[cfg(not(unix))]
+fn has_moved(_: &Connection) -> bool {
+    false
+}
+
 /// One started workflow run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RunRow {
@@ -152,9 +277,13 @@ pub struct RunRow {
 }
 
 /// The workflow-run store: `workflows.db` under its own module dir.
+///
+/// Cheap to clone, and to make again for the same store: a process's handles on one store share
+/// one connection to it, opened by the first call that needs it and closed with the last handle.
 #[derive(Debug, Clone)]
 pub struct WorkflowStore {
     config: Config,
+    db: Arc<Shared>,
 }
 
 impl Default for WorkflowStore {
@@ -167,36 +296,20 @@ impl WorkflowStore {
     /// Open the store backed by the standard config (`~/.adi/mono`, honoring `$ADI_DIR`).
     #[must_use]
     pub fn open() -> Self {
-        Self {
-            config: Config::open(),
-        }
+        Self::with_config(Config::open())
     }
 
     /// Open the store backed by a caller-supplied [`Config`] — for tests or alternate installs.
     #[must_use]
     pub fn with_config(config: Config) -> Self {
-        Self { config }
+        let db = Shared::of(config.module(MODULE).raw_path(DB_FILE));
+        Self { config, db }
     }
 
     /// The `workflows-runs` module directory (where `workflows.db` lives).
     #[must_use]
     pub fn dir(&self) -> PathBuf {
         self.config.module(MODULE).dir().to_path_buf()
-    }
-
-    fn connect(&self) -> Result<Connection> {
-        let dir = self.dir();
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't create {}: {e}", dir.display())))?;
-        let conn = Connection::open(dir.join(DB_FILE))
-            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't open workflows.db: {e}")))?;
-        conn.execute_batch(PRAGMAS)
-            .map_err(|e| Error::Store(anyhow::anyhow!("couldn't configure workflows.db: {e}")))?;
-        conn.execute_batch(SCHEMA).map_err(|e| {
-            Error::Store(anyhow::anyhow!("couldn't create the workflows schema: {e}"))
-        })?;
-        migrate(&conn)?;
-        Ok(conn)
     }
 
     /// Claim `run_key` for a brand-new run — the one write every starter (schedule, event,
@@ -220,7 +333,7 @@ impl WorkflowStore {
         cause: &serde_json::Value,
         caused_by_run: Option<&str>,
     ) -> Result<RunRow> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let now = adi_config::now_unix();
         let outcome = conn.execute(
             "INSERT INTO runs (run_key, workflow, file_path, file_hash, input, cause, caused_by_run, root_task, finished_at, created_at) \
@@ -265,7 +378,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn set_root_task(&self, run_key: &str, task_id: &str) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE runs SET root_task = ?1 WHERE run_key = ?2",
             params![task_id, run_key],
@@ -281,7 +394,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn mark_finished(&self, run_key: &str) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE runs SET finished_at = ?1 WHERE run_key = ?2",
             params![seq_i64(adi_config::now_unix()), run_key],
@@ -297,7 +410,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn unfinish(&self, run_key: &str) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE runs SET finished_at = NULL WHERE run_key = ?1",
             [run_key],
@@ -313,7 +426,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn list_unfinished(&self) -> Result<Vec<RunRow>> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs \
@@ -336,7 +449,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn delete_run(&self, run_key: &str) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute("DELETE FROM runs WHERE run_key = ?1", [run_key])
             .map_err(|e| Error::Store(anyhow::anyhow!("couldn't delete a run: {e}")))?;
         conn.execute("DELETE FROM step_journal WHERE run_key = ?1", [run_key])
@@ -355,7 +468,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn get_run(&self, run_key: &str) -> Result<Option<RunRow>> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.query_row(
             &format!("SELECT {RUN_COLUMNS} FROM runs WHERE run_key = ?1"),
             [run_key],
@@ -371,7 +484,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn runs_for(&self, workflow: &str) -> Result<Vec<RunRow>> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs WHERE workflow = ?1 ORDER BY created_at, run_key"
@@ -396,7 +509,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn is_enabled(&self, workflow: &str) -> Result<bool> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let enabled: Option<i64> = conn
             .query_row(
                 "SELECT enabled FROM workflow_enabled WHERE workflow = ?1",
@@ -419,7 +532,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn set_enabled(&self, workflow: &str, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "INSERT INTO workflow_enabled (workflow, enabled, updated_at) VALUES (?1, ?2, ?3) \
              ON CONFLICT(workflow) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
@@ -436,7 +549,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRow>> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs ORDER BY id DESC LIMIT ?1"
@@ -457,7 +570,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn has_unfinished_child(&self, run_key: &str) -> Result<bool> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM runs WHERE caused_by_run = ?1 AND finished_at IS NULL",
@@ -492,7 +605,7 @@ impl WorkflowStore {
         {
             return Err(Error::JournalEntryTooLarge(record.step_key.clone()));
         }
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let outcome = conn.execute(
             "INSERT INTO step_journal (run_key, step_key, kind, outcome, value, task_id, ref_key, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -529,7 +642,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn get_step(&self, run_key: &str, step_key: &str) -> Result<Option<StepRecord>> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.query_row(
             "SELECT step_key, kind, outcome, value, task_id, ref_key \
              FROM step_journal WHERE run_key = ?1 AND step_key = ?2",
@@ -546,7 +659,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn list_steps(&self, run_key: &str) -> Result<Vec<StepRecord>> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let mut stmt = conn
             .prepare(
                 "SELECT step_key, kind, outcome, value, task_id, ref_key \
@@ -573,7 +686,7 @@ impl WorkflowStore {
             return Ok(Vec::new());
         }
         let discarded = all[keep..].to_vec();
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "DELETE FROM step_journal WHERE run_key = ?1 AND id NOT IN \
              (SELECT id FROM step_journal WHERE run_key = ?1 ORDER BY id LIMIT ?2)",
@@ -594,7 +707,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn children_signature(&self, run_key: &str) -> Result<(i64, i64)> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.query_row(
             "SELECT COUNT(*), COALESCE(MAX(finished_at), 0) FROM runs \
              WHERE caused_by_run = ?1 AND finished_at IS NOT NULL",
@@ -617,7 +730,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn list_pending(&self, run_key: &str) -> Result<Vec<(String, serde_json::Value)>> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let mut stmt = conn
             .prepare("SELECT step_key, state FROM step_pending WHERE run_key = ?1")
             .map_err(|e| Error::Store(anyhow::anyhow!("couldn't read pending state: {e}")))?;
@@ -647,7 +760,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read failure.
     pub fn get_pending(&self, run_key: &str, step_key: &str) -> Result<Option<serde_json::Value>> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         let found: Option<String> = conn
             .query_row(
                 "SELECT state FROM step_pending WHERE run_key = ?1 AND step_key = ?2",
@@ -667,7 +780,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn restamp_step(&self, run_key: &str, record: &StepRecord) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE step_journal SET task_id = ?1, ref_key = ?2 WHERE run_key = ?3 AND step_key = ?4",
             params![record.task_id, record.ref_key, run_key, record.step_key],
@@ -686,7 +799,7 @@ impl WorkflowStore {
         step_key: &str,
         state: &serde_json::Value,
     ) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "INSERT INTO step_pending (run_key, step_key, state) VALUES (?1, ?2, ?3) \
              ON CONFLICT(run_key, step_key) DO UPDATE SET state = excluded.state",
@@ -706,7 +819,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a read or write failure.
     pub fn bump_crash_streak(&self, run_key: &str) -> Result<u32> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE runs SET crash_streak = crash_streak + 1 WHERE run_key = ?1",
             [run_key],
@@ -731,7 +844,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn clear_crash_streak(&self, run_key: &str) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE runs SET crash_streak = 0, next_attempt_at = NULL WHERE run_key = ?1",
             [run_key],
@@ -746,7 +859,7 @@ impl WorkflowStore {
     /// # Errors
     /// [`Error::Store`] on a write failure.
     pub fn set_next_attempt_at(&self, run_key: &str, at_ms: u64) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE runs SET next_attempt_at = ?1 WHERE run_key = ?2",
             params![seq_i64(at_ms), run_key],
@@ -956,6 +1069,23 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         WorkflowStore::with_config(Config::with_root(root))
+    }
+
+    /// Give the test's handle up and remove what it left on disk.
+    fn discard(store: WorkflowStore) {
+        let root = store.config.root().to_path_buf();
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn create(store: &WorkflowStore, run_key: &str) {
+        store
+            .create_run(run_key, "wf", "/wf.ts", "h", &json!({}), &json!({}), None)
+            .expect("create a run");
+    }
+
+    fn wal(store: &WorkflowStore) -> PathBuf {
+        store.dir().join(format!("{DB_FILE}-wal"))
     }
 
     #[test]
@@ -1168,5 +1298,176 @@ mod tests {
         let found = store.get_run("wf@evt:42").unwrap().unwrap();
         assert_eq!(found.input, input);
         assert_eq!(found.cause, cause);
+    }
+
+    /// With a handle made for the one call, which is what the schedule sweep has.
+    #[cfg(unix)]
+    #[test]
+    fn polling_does_not_reopen_the_database() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let store = scratch("polling");
+        create(&store, "wf@1");
+        let inode = || std::fs::metadata(wal(&store)).ok().map(|meta| meta.ino());
+        let opened = inode().expect("the database stays open after the call that opened it");
+        for _ in 0..100 {
+            let poll = WorkflowStore::with_config(store.config.clone());
+            assert!(!poll.is_enabled("wf").expect("is it enabled"));
+            assert!(poll.list_unfinished().expect("list unfinished").is_empty());
+        }
+        assert_eq!(inode(), Some(opened));
+        discard(store);
+    }
+
+    /// Which is what a full disk, or a process out of descriptors, is like.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_database_works_where_no_file_can_be_created() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let store = scratch("no-new-files");
+        create(&store, "wf@1");
+        let dir = store.dir();
+        let chmod = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        chmod(0o500);
+        let written = store.set_root_task("wf@1", "t1");
+        let read = store.list_unfinished();
+        chmod(0o700);
+        discard(store);
+
+        written.expect("write");
+        assert_eq!(read.expect("read").len(), 1);
+    }
+
+    #[test]
+    fn the_connection_closes_with_the_last_handle_on_its_store() {
+        let first = scratch("last-handle");
+        let second = WorkflowStore::with_config(first.config.clone());
+        create(&first, "wf@1");
+        let (wal, root) = (wal(&first), first.config.root().to_path_buf());
+
+        drop(first);
+        assert!(wal.exists(), "another handle still has the database open");
+        drop(second);
+        assert!(!wal.exists(), "SQLite removes it as the database closes");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_deleted_while_open_is_created_again() {
+        for only_the_database in [false, true] {
+            let store = scratch("deleted");
+            create(&store, "wf@before");
+            if only_the_database {
+                std::fs::remove_file(store.dir().join(DB_FILE)).expect("delete the database");
+            } else {
+                std::fs::remove_dir_all(store.dir()).expect("delete the directory");
+            }
+
+            create(&store, "wf@after");
+            // Not through the store, which would find its own write in a deleted file as well.
+            let runs: String = Connection::open(store.dir().join(DB_FILE))
+                .expect("open what is there now")
+                .query_row("SELECT group_concat(run_key) FROM runs", [], |row| {
+                    row.get(0)
+                })
+                .expect("read the runs");
+            assert_eq!(runs, "wf@after");
+            discard(store);
+        }
+    }
+
+    /// A service and the commands run beside it, each of which opens and closes the database. This
+    /// takes a second process: SQLite keeps the connections of one process apart by its own
+    /// bookkeeping, and only those of different processes by file locks.
+    #[test]
+    fn two_processes_on_one_store_lose_nothing() {
+        const ROOT: &str = "ADI_WORKFLOWS_TEST_ROOT";
+        const EACH: usize = 50;
+        if let Some(root) = std::env::var_os(ROOT) {
+            for n in 0..EACH {
+                let command = WorkflowStore::with_config(Config::with_root(&root));
+                create(&command, &format!("command@{n}"));
+            }
+            return;
+        }
+
+        let store = scratch("two-processes");
+        create(&store, "service@first");
+        let mut commands = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args([
+                "--exact",
+                "store::tests::two_processes_on_one_store_lose_nothing",
+            ])
+            .env(ROOT, store.config.root())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start the second process");
+        // Not before the commands are under way, so that the two write at the same time.
+        while store.get_run("command@0").expect("read").is_none()
+            && commands.try_wait().expect("look at it").is_none()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for n in 0..EACH {
+            create(&store, &format!("service@{n}"));
+        }
+        let ended = commands.wait_with_output().expect("wait for it");
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(ended.status.success(), "{said}");
+
+        let config = store.config.clone();
+        drop(store);
+        let store = WorkflowStore::with_config(config);
+        assert_eq!(store.list_runs(1000).expect("list").len(), 2 * EACH + 1);
+        discard(store);
+    }
+
+    /// As the attempts of two runs do, beside the requests that show them.
+    #[test]
+    fn threads_sharing_the_connection_lose_nothing() {
+        const THREADS: usize = 8;
+        const EACH: usize = 25;
+        let store = scratch("threads");
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let store = store.clone();
+                scope.spawn(move || {
+                    let run_key = format!("wf@{thread}");
+                    create(&store, &run_key);
+                    for n in 0..EACH {
+                        let outcome = StepOutcome::Ok(json!(thread));
+                        let step = StepRecord::new(n.to_string(), StepKind::Step, outcome);
+                        store.put_step(&run_key, &step).expect("journal a step");
+                    }
+                });
+            }
+        });
+        for thread in 0..THREADS {
+            let steps = store.list_steps(&format!("wf@{thread}")).expect("list");
+            assert_eq!(steps.len(), EACH);
+            let own = StepOutcome::Ok(json!(thread));
+            assert!(steps.iter().all(|step| step.outcome == own));
+        }
+        discard(store);
+    }
+
+    /// With `NORMAL` every other test here would pass, and none can cut the power. So this reads
+    /// what the connection is set to: as the pragma answers, 2 is `FULL`, and -1 would be no limit.
+    #[test]
+    fn the_kept_connection_syncs_every_commit_and_limits_its_log() {
+        let store = scratch("pragmas");
+        let conn = store.db.lock().expect("open");
+        let pragma = |name: &str| -> i64 {
+            conn.query_row(&format!("pragma {name}"), [], |row| row.get(0))
+                .expect("read a pragma")
+        };
+        assert_eq!(pragma("synchronous"), 2);
+        assert_eq!(pragma("journal_size_limit"), 16 * 1024 * 1024);
+        drop(conn);
+        discard(store);
     }
 }
