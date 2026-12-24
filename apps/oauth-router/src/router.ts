@@ -158,21 +158,24 @@ async function handleCallback(
   const provider = resolveProvider(providerId, env);
   if (!provider) return problem(404, `unknown or unconfigured provider: ${providerId}`);
 
-  const clearCookie = clearNonceCookie(providerId, isHttps(url));
-
   const stateToken = url.searchParams.get("state");
   const state = stateToken
     ? await verifyState(stateToken, env.STATE_SECRET, STATE_TTL_SECONDS, Math.floor(now / 1000))
     : null;
-  if (!state || state.p !== providerId) {
-    return problem(400, "invalid or expired state", clearCookie);
-  }
+  if (!state || state.p !== providerId) return problem(400, "invalid or expired state");
 
   // Double-submit CSRF check: the nonce in the signed state must match the cookie we set.
-  const cookieNonce = readCookie(request, nonceCookieName(providerId));
-  if (!cookieNonce || cookieNonce !== state.n) {
-    return problem(400, "state / cookie mismatch", clearCookie);
-  }
+  const cookieName = [
+    nonceCookieName(providerId, state.n),
+    // The name that all sign-ins with a provider shared before each had its own. One that was open
+    // during that deploy comes back with it, so this can go STATE_TTL_SECONDS after the deploy.
+    `oauth_nonce_${providerId}`,
+  ].find((name) => readCookie(request, name) === state.n);
+  if (!cookieName) return problem(400, "state / cookie mismatch");
+
+  // Whatever the outcome from here on, this sign-in is over. A refusal above clears nothing: the
+  // cookies it came with belong to other sign-ins, which can still finish.
+  const clearCookie = clearNonceCookie(cookieName, isHttps(url));
 
   // The delivery target is re-validated (env may have changed since login).
   const target = allowedRedirect(state.r, env);
@@ -308,14 +311,23 @@ function isHttps(url: URL): boolean {
   return url.protocol === "https:";
 }
 
-function nonceCookieName(providerId: string): string {
-  return `oauth_nonce_${providerId}`;
+/**
+ * Every sign-in has a cookie of its own, named after the start of its nonce. Several can be open in
+ * one browser, and under one name the last to start would replace the nonce of the others. The name
+ * only tells them apart: what the callback compares is the whole nonce.
+ *
+ * Each request here carries the cookies of all open sign-ins, until they expire with their state.
+ * Chrome keeps at most 180 cookies for a site, which makes a `Cookie` header of about 9 KB, and
+ * Cloudflare accepts at least 16 KB.
+ */
+function nonceCookieName(providerId: string, nonce: string): string {
+  return `oauth_nonce_${providerId}_${nonce.slice(0, 8)}`;
 }
 
 /** A short-lived, HttpOnly, Lax nonce cookie. `Lax` still rides the top-level callback GET. */
 function nonceCookie(providerId: string, nonce: string, secure: boolean): string {
   const attrs = [
-    `${nonceCookieName(providerId)}=${nonce}`,
+    `${nonceCookieName(providerId, nonce)}=${nonce}`,
     "HttpOnly",
     "SameSite=Lax",
     "Path=/",
@@ -325,15 +337,9 @@ function nonceCookie(providerId: string, nonce: string, secure: boolean): string
   return attrs.join("; ");
 }
 
-/** The same cookie, expired — sent on every callback outcome so the nonce never lingers. */
-function clearNonceCookie(providerId: string, secure: boolean): string {
-  const attrs = [
-    `${nonceCookieName(providerId)}=`,
-    "HttpOnly",
-    "SameSite=Lax",
-    "Path=/",
-    "Max-Age=0",
-  ];
+/** The cookie of one sign-in, expired — sent on every outcome of it, so its nonce never lingers. */
+function clearNonceCookie(name: string, secure: boolean): string {
+  const attrs = [`${name}=`, "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=0"];
   if (secure) attrs.push("Secure");
   return attrs.join("; ");
 }

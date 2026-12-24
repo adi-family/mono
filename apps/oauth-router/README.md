@@ -161,7 +161,8 @@ provider missing from that list is a secret that never got set.
 - **Signed state.** `state` is HMAC-signed and expires (10 min), so a forged or replayed
   callback is rejected before any code is exchanged.
 - **CSRF double-submit.** The nonce inside `state` must match an `HttpOnly` cookie set at
-  login, defeating login-CSRF.
+  login, defeating login-CSRF. Every sign-in has a cookie of its own, so several can be open in
+  one browser and finish in any order. A callback clears the cookie of its own sign-in only.
 - **Open-redirect guard.** A `?redirect=` is honoured only if its origin is on the
   allow-list (`APP_URL` + `ALLOWED_REDIRECT_ORIGINS`); everything else falls back to
   `APP_URL`. The gate is the *origin*, so any path under an allowed origin is fine (e.g.

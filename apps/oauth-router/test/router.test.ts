@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 
 import { handle } from "../src/router";
+import { signState, verifyState } from "../src/state";
 import type { Env } from "../src/types";
 
 const NOW = 1_700_000_000_000; // fixed epoch ms so signed state is deterministic
@@ -15,22 +16,66 @@ function env(overrides: Partial<Env> = {}): Env {
   } as Env;
 }
 
-/** Run a login and pull out the signed state and the nonce cookie it set. */
+/** Run a login and pull out the signed state and the cookie it set, as a browser sends it back. */
 async function login(
   e: Env,
   path = "https://router.example/login/google",
 ): Promise<{
   location: URL;
   state: string;
-  nonce: string;
+  cookie: string;
 }> {
   const res = await handle(new Request(path), e, NOW);
   expect(res.status).toBe(302);
   const location = new URL(res.headers.get("location")!);
   const state = location.searchParams.get("state")!;
-  const setCookie = res.headers.get("set-cookie")!;
-  const nonce = /oauth_nonce_google=([^;]+)/.exec(setCookie)![1];
-  return { location, state, nonce };
+  const cookie = res.headers.get("set-cookie")!.split(";")[0];
+  return { location, state, cookie };
+}
+
+/**
+ * A browser as the router sees it: it keeps the cookies it is given by name, and sends back every
+ * one it has. So nothing here has to know what a sign-in calls its cookie.
+ */
+function browser(e: Env) {
+  const cookies = new Map<string, string>();
+  const cookieHeader = () => [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
+
+  async function open(url: string): Promise<Response> {
+    const res = await handle(new Request(url, { headers: { cookie: cookieHeader() } }), e, NOW);
+    const set = res.headers.get("set-cookie");
+    if (set) {
+      const [, name, value] = /^([^=]+)=([^;]*)/.exec(set)!;
+      if (/; Max-Age=0\b/.test(set)) cookies.delete(name);
+      else cookies.set(name, value);
+    }
+    return res;
+  }
+
+  /** Start a sign-in. Answers the address the provider returns to once the person has approved. */
+  async function signIn(code = "CODE"): Promise<string> {
+    const res = await open("https://router.example/login/google");
+    const state = new URL(res.headers.get("location")!).searchParams.get("state")!;
+    return `https://router.example/callback/google?${new URLSearchParams({ code, state })}`;
+  }
+
+  return { cookies, cookieHeader, open, signIn };
+}
+
+/** A provider that answers every code with a token named after it. */
+function stubExchange() {
+  const exchange = vi.fn(async (_url: string, init: RequestInit) =>
+    tokenResponse({ access_token: `token for ${(init.body as URLSearchParams).get("code")}` }),
+  );
+  vi.stubGlobal("fetch", exchange);
+  return exchange;
+}
+
+/** The token that a callback hands to the app. */
+async function deliveredToken(res: Response): Promise<string | null> {
+  expect(res.status, await res.text()).toBe(302);
+  const { hash } = new URL(res.headers.get("location")!);
+  return new URLSearchParams(hash.slice(1)).get("access_token");
 }
 
 function tokenResponse(body: unknown, status = 200): Response {
@@ -121,7 +166,7 @@ describe("login", () => {
 describe("callback", () => {
   it("exchanges the code and redirects the token back to the app", async () => {
     const e = env();
-    const { state, nonce } = await login(e);
+    const { state, cookie } = await login(e);
 
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
       tokenResponse({
@@ -137,7 +182,7 @@ describe("callback", () => {
       new Request(
         `https://router.example/callback/google?code=CODE&state=${encodeURIComponent(state)}`,
         {
-          headers: { cookie: `oauth_nonce_google=${nonce}` },
+          headers: { cookie },
         },
       ),
       e,
@@ -162,7 +207,7 @@ describe("callback", () => {
   it("exchanges the code against the same pinned redirect_uri the login used", async () => {
     // OAuth requires the two to match exactly; both have to read ROUTER_URL, not the Host.
     const e = env({ ROUTER_URL: "https://oauth-router.withadi.dev" });
-    const { state, nonce } = await login(e, "https://oauth-router.withadi.dev/login/google");
+    const { state, cookie } = await login(e, "https://oauth-router.withadi.dev/login/google");
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
       tokenResponse({ access_token: "AT" }),
     );
@@ -171,7 +216,7 @@ describe("callback", () => {
     await handle(
       new Request(
         `https://oauth-router.withadi.dev/callback/google?code=CODE&state=${encodeURIComponent(state)}`,
-        { headers: { cookie: `oauth_nonce_google=${nonce}` } },
+        { headers: { cookie } },
       ),
       e,
       NOW + 5_000,
@@ -183,7 +228,7 @@ describe("callback", () => {
 
   it("keeps the refresh_token out of the fragment unless opted in", async () => {
     const e = env();
-    const { state, nonce } = await login(e);
+    const { state, cookie } = await login(e);
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => tokenResponse({ access_token: "AT", refresh_token: "RT" })),
@@ -193,7 +238,7 @@ describe("callback", () => {
       new Request(
         `https://router.example/callback/google?code=CODE&state=${encodeURIComponent(state)}`,
         {
-          headers: { cookie: `oauth_nonce_google=${nonce}` },
+          headers: { cookie },
         },
       ),
       e,
@@ -205,7 +250,7 @@ describe("callback", () => {
 
   it("forwards the refresh_token when INCLUDE_REFRESH_TOKEN=true", async () => {
     const e = env({ INCLUDE_REFRESH_TOKEN: "true" });
-    const { state, nonce } = await login(e);
+    const { state, cookie } = await login(e);
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => tokenResponse({ access_token: "AT", refresh_token: "RT" })),
@@ -215,7 +260,7 @@ describe("callback", () => {
       new Request(
         `https://router.example/callback/google?code=CODE&state=${encodeURIComponent(state)}`,
         {
-          headers: { cookie: `oauth_nonce_google=${nonce}` },
+          headers: { cookie },
         },
       ),
       e,
@@ -249,13 +294,28 @@ describe("callback", () => {
     expect(res.status).toBe(400);
   });
 
+  it("rejects a cookie that matches the state in its name only", async () => {
+    const e = env();
+    const { state, cookie } = await login(e);
+    const [name, nonce] = cookie.split("=");
+    const res = await handle(
+      new Request(
+        `https://router.example/callback/google?code=CODE&state=${encodeURIComponent(state)}`,
+        { headers: { cookie: `${name}=${nonce.slice(0, 8)}` } },
+      ),
+      e,
+      NOW + 5_000,
+    );
+    expect([res.status, await res.text()]).toEqual([400, "state / cookie mismatch\n"]);
+  });
+
   it("forwards a provider-side error to the app as a fragment", async () => {
     const e = env();
-    const { state, nonce } = await login(e);
+    const { state, cookie } = await login(e);
     const res = await handle(
       new Request(
         `https://router.example/callback/google?error=access_denied&state=${encodeURIComponent(state)}`,
-        { headers: { cookie: `oauth_nonce_google=${nonce}` } },
+        { headers: { cookie } },
       ),
       e,
       NOW + 5_000,
@@ -268,7 +328,7 @@ describe("callback", () => {
 
   it("redirects with an error when the token exchange fails", async () => {
     const e = env();
-    const { state, nonce } = await login(e);
+    const { state, cookie } = await login(e);
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => tokenResponse({ error: "invalid_grant" }, 400)),
@@ -278,7 +338,7 @@ describe("callback", () => {
       new Request(
         `https://router.example/callback/google?code=CODE&state=${encodeURIComponent(state)}`,
         {
-          headers: { cookie: `oauth_nonce_google=${nonce}` },
+          headers: { cookie },
         },
       ),
       e,
@@ -287,6 +347,148 @@ describe("callback", () => {
     expect(res.status).toBe(302);
     const frag = new URLSearchParams(new URL(res.headers.get("location")!).hash.slice(1));
     expect(frag.get("error")).toBe("token_exchange_failed");
+  });
+
+  it.each(["code=CODE", "error=access_denied"])(
+    "keeps the query string of the return address (%s)",
+    async (answer) => {
+      // The control panel puts the id of the sign-in there, and finds the secret it is for by it.
+      const returnTo = "http://app.adi/settings/secrets?signin=ab12";
+      const e = env({ APP_URL: "http://app.adi" });
+      const { state, cookie } = await login(
+        e,
+        `https://router.example/login/google?${new URLSearchParams({ redirect: returnTo })}`,
+      );
+      stubExchange();
+
+      const res = await handle(
+        new Request(
+          `https://router.example/callback/google?${answer}&state=${encodeURIComponent(state)}`,
+          { headers: { cookie } },
+        ),
+        e,
+        NOW + 5_000,
+      );
+      const [address, fragment] = res.headers.get("location")!.split("#");
+      expect(address).toBe(returnTo);
+      expect(new URLSearchParams(fragment).get("provider")).toBe("google");
+    },
+  );
+
+  it.each([
+    ["https://router.example", ["Secure"]],
+    ["http://localhost:8788", []],
+  ])("sets and clears the cookie with the same attributes on %s", async (origin, secure) => {
+    const e = env();
+    const started = await handle(new Request(`${origin}/login/google`), e, NOW);
+    const [set, ...setWith] = started.headers.get("set-cookie")!.split("; ");
+    expect(setWith).toEqual(["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=600", ...secure]);
+
+    const state = new URL(started.headers.get("location")!).searchParams.get("state")!;
+    const finished = await handle(
+      new Request(`${origin}/callback/google?error=access_denied&state=${state}`, {
+        headers: { cookie: set },
+      }),
+      e,
+      NOW,
+    );
+    const [cleared, ...clearedWith] = finished.headers.get("set-cookie")!.split("; ");
+    expect(cleared).toBe(`${set.split("=")[0]}=`);
+    expect(clearedWith).toEqual(["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=0", ...secure]);
+  });
+});
+
+describe("sign-ins that are open in one browser at once", () => {
+  it.each([
+    ["the order they started in", ["first", "second"]],
+    ["the opposite order", ["second", "first"]],
+  ])("finish in %s", async (_order, codes) => {
+    stubExchange();
+    const person = browser(env());
+    const returns = new Map([
+      ["first", await person.signIn("first")],
+      ["second", await person.signIn("second")],
+    ]);
+
+    for (const code of codes) {
+      const res = await person.open(returns.get(code)!);
+      expect(await deliveredToken(res)).toBe(`token for ${code}`);
+    }
+    expect(person.cookies.size).toBe(0);
+  });
+
+  it("survive a return that belongs to somebody else's sign-in", async () => {
+    // Login CSRF: the state is genuine, but this browser never started that sign-in.
+    const exchange = stubExchange();
+    const person = browser(env());
+    const own = await person.signIn("own");
+
+    const res = await person.open(await browser(env()).signIn("foreign"));
+    expect([res.status, await res.text()]).toEqual([400, "state / cookie mismatch\n"]);
+    expect(exchange).not.toHaveBeenCalled();
+
+    expect(await deliveredToken(await person.open(own))).toBe("token for own");
+  });
+
+  it("survive a return whose state was changed", async () => {
+    const exchange = stubExchange();
+    const person = browser(env());
+    const own = new URL(await person.signIn("own"));
+
+    // The nonce is the one this browser has a cookie for, so only the signature gives it away.
+    const claims = await verifyState(
+      own.searchParams.get("state")!,
+      "test-secret",
+      600,
+      NOW / 1000,
+    );
+    const changed = new URL(own);
+    changed.searchParams.set(
+      "state",
+      await signState({ ...claims!, r: "https://app.example/elsewhere" }, "another-secret"),
+    );
+    const res = await person.open(changed.toString());
+    expect([res.status, await res.text()]).toEqual([400, "invalid or expired state\n"]);
+    expect(exchange).not.toHaveBeenCalled();
+
+    expect(await deliveredToken(await person.open(own.toString()))).toBe("token for own");
+  });
+
+  it("finish once each", async () => {
+    const exchange = stubExchange();
+    const person = browser(env());
+    const callback = await person.signIn();
+
+    expect(await deliveredToken(await person.open(callback))).toBe("token for CODE");
+    const again = await person.open(callback);
+    expect([again.status, await again.text()]).toEqual([400, "state / cookie mismatch\n"]);
+    expect(exchange).toHaveBeenCalledOnce();
+  });
+
+  it("finish with the cookie name of the deployment before this one", async () => {
+    stubExchange();
+    const person = browser(env());
+    const before = await person.signIn("before");
+    const [nonce] = person.cookies.values();
+    person.cookies.clear();
+    person.cookies.set("oauth_nonce_google", nonce);
+    const after = await person.signIn("after");
+
+    expect(await deliveredToken(await person.open(before))).toBe("token for before");
+    expect(person.cookies.has("oauth_nonce_google")).toBe(false);
+    expect(await deliveredToken(await person.open(after))).toBe("token for after");
+  });
+
+  it("fit into one Cookie header, as many as a browser keeps", async () => {
+    // Chrome keeps at most 180 cookies for a site, and Cloudflare accepts a header of 16 KB.
+    stubExchange();
+    const person = browser(env());
+    const first = await person.signIn("first");
+    for (let open = 1; open < 180; open++) await person.signIn();
+
+    expect(person.cookies.size).toBe(180);
+    expect(person.cookieHeader().length).toBeLessThan(16 * 1024);
+    expect(await deliveredToken(await person.open(first))).toBe("token for first");
   });
 });
 
