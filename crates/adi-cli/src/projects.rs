@@ -35,9 +35,10 @@ pub(crate) enum ProjectsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Rename a project's id — the slug in its URL and the name of its directory. Everything
-    /// filed under it (tools, agents, triggers, secrets, its database and knowledge bases)
-    /// follows the new id.
+    /// Rename a project's id — the slug in its URL and the name of its directory. What is filed
+    /// under it (tools, agents, triggers, tasks, MCP servers, secrets, its database and knowledge
+    /// bases) follows the new id; its dashboards do not yet. Tasks keep the ids they have: `OLD-7`
+    /// stays `OLD-7`.
     Rename {
         /// The project to rename.
         id: String,
@@ -427,6 +428,8 @@ fn print_followed(report: &adi_core::ProjectRenamed) {
         ("tools", report.tools),
         ("agents", report.agents),
         ("triggers", report.triggers),
+        ("tasks", report.tasks),
+        ("MCP servers", report.mcp_servers),
         ("secrets", report.secrets),
         ("knowledge bases", report.knowledge),
         ("databases", usize::from(report.database)),

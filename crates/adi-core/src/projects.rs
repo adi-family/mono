@@ -1,16 +1,20 @@
 //! Renaming a project — the one project operation no single store can finish on its own.
 //!
 //! A project's id is its directory name under `projects/`, and it is *also* the word half the
-//! store writes down about it: a tool or an agent filed under it, a trigger's allowlist, its
-//! encrypted secrets, its database, its knowledge bases. [`adi_projects`] owns the registry and
-//! nothing else, so a rename that stopped there would leave every one of those pointing at an id
-//! nothing answers to — and each of them fails *quietly*: a run starts in the wrong directory, an
-//! attached secret injects nothing, a base drops out of an agent's wish list.
+//! store writes down about it: a tool, an agent, a task or an MCP server filed under it, a trigger's
+//! allowlist, its encrypted secrets, its database, its knowledge bases. [`adi_projects`] owns the
+//! registry and nothing else, so a rename that stopped there would leave every one of those pointing
+//! at an id nothing answers to — and each of them fails *quietly*: a run starts in the wrong
+//! directory, an attached secret injects nothing, a base drops out of an agent's wish list, a task
+//! out of the project's.
 //!
 //! So the rename lives here, where every store is in reach, and each store owns the part of it
 //! only that store can do (re-encrypting a secret under its new scope, moving a database with its
 //! sidecars). This is the single place that list of followers exists — the CLI and the control
 //! panel both come through here rather than each remembering it.
+//!
+//! Dashboards are still missing from it. `adi_dashboards::rename_project` does their part, but this
+//! crate does not depend on that one, so nothing calls it and a dashboard goes on naming the old id.
 //!
 //! **The registry moves first.** Everything downstream is a reference to the project, so a
 //! reference is never re-pointed at an id the move then failed to produce. What follows is
@@ -37,6 +41,11 @@ pub struct ProjectRenamed {
     pub agents: usize,
     /// Triggers re-pointed at it (their project and `trigger_on` allowlists).
     pub triggers: usize,
+    /// Tasks re-filed under it, finished ones too. Their ids keep the old project's key.
+    pub tasks: usize,
+    /// MCP servers re-filed under it. Outside an agent's run a server is given the secrets of its own
+    /// project, so one left behind would come up without them.
+    pub mcp_servers: usize,
     /// Project-scoped secrets re-encrypted into the new scope.
     pub secrets: usize,
     /// Knowledge bases moved to the new scope.
@@ -75,6 +84,8 @@ pub fn rename_project(config: &Config, from: &str, to: &str) -> Result<ProjectRe
         tools: 0,
         agents: 0,
         triggers: 0,
+        tasks: 0,
+        mcp_servers: 0,
         secrets: 0,
         knowledge: 0,
         database: false,
@@ -98,6 +109,16 @@ pub fn rename_project(config: &Config, from: &str, to: &str) -> Result<ProjectRe
         &mut report.warnings,
         "triggers",
         adi_triggers::Triggers::with_config(config.clone()).rename_project(from, to),
+    );
+    report.tasks = follow(
+        &mut report.warnings,
+        "tasks",
+        adi_tasks::Tasks::with_config(config.clone()).rename_project(from, to),
+    );
+    report.mcp_servers = follow(
+        &mut report.warnings,
+        "MCP servers",
+        adi_mcp::McpServers::with_config(config.clone()).rename_project(from, to),
     );
     report.secrets = follow(
         &mut report.warnings,
@@ -148,6 +169,45 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         Config::with_root(root)
+    }
+
+    /// File a task under `project`, returning its id.
+    fn file_task(tasks: &adi_tasks::Tasks, project: &str, parent: Option<&str>) -> String {
+        tasks
+            .create(
+                "ship it".into(),
+                None,
+                Some(project.into()),
+                None,
+                parent.map(Into::into),
+                None,
+            )
+            .expect("task")
+            .task
+            .id
+    }
+
+    fn project_of_task(tasks: &adi_tasks::Tasks, id: &str) -> Option<String> {
+        tasks.get(id).expect("task").task.project
+    }
+
+    /// File an MCP server named `id` under `project`.
+    fn file_server(servers: &adi_mcp::McpServers, id: &str, project: &str) {
+        let transport = adi_mcp::Transport::Http {
+            url: "http://tracker.adi/mcp/".into(),
+            headers: std::collections::BTreeMap::new(),
+        };
+        servers
+            .save(
+                id,
+                adi_mcp::Manifest::new(id, transport).with_project(project),
+            )
+            .expect("MCP server");
+    }
+
+    fn project_of_server(servers: &adi_mcp::McpServers, id: &str) -> Option<String> {
+        let server = servers.get(id).expect("get").expect("present");
+        server.manifest.project
     }
 
     /// The whole point of the operation: after it, nothing in the store still names the old id.
@@ -207,6 +267,14 @@ mod tests {
         db.exec(Some("old"), "create table t (body text)", &[])
             .expect("table");
 
+        let tasks = adi_tasks::Tasks::with_config(config.clone());
+        let task = file_task(&tasks, "old", None);
+        let subtask = file_task(&tasks, "old", Some(&task));
+        let servers = adi_mcp::McpServers::with_config(config.clone());
+        file_server(&servers, "tracker", "old");
+        let their_task = file_task(&tasks, "other", None);
+        file_server(&servers, "their-tracker", "other");
+
         let report = rename_project(&config, "old", "new").expect("rename");
         assert!(report.is_clean(), "{:?}", report.warnings);
         assert_eq!(report.project.id, "new");
@@ -215,6 +283,8 @@ mod tests {
         assert_eq!(report.tools, 1);
         assert_eq!(report.agents, 1);
         assert_eq!(report.triggers, 1);
+        assert_eq!(report.tasks, 2);
+        assert_eq!(report.mcp_servers, 1);
         assert_eq!(report.secrets, 1);
         assert_eq!(report.knowledge, 1);
         assert!(report.database);
@@ -272,6 +342,73 @@ mod tests {
                 .iter()
                 .any(|t| t.name == "t")
         );
+        for id in [&task, &subtask] {
+            assert_eq!(project_of_task(&tasks, id).as_deref(), Some("new"), "{id}");
+        }
+        assert_eq!(
+            project_of_server(&servers, "tracker").as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            project_of_task(&tasks, &their_task).as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            project_of_server(&servers, "their-tracker").as_deref(),
+            Some("other")
+        );
+        let _ = std::fs::remove_dir_all(config.root());
+    }
+
+    /// Whatever a rename left behind, because its store failed to follow or because the build that
+    /// did it knew of fewer stores, still names the old id. The same rename again picks it up.
+    #[test]
+    fn the_same_rename_again_carries_what_the_first_one_left_behind() {
+        let config = scratch("again");
+        let projects = Projects::with_config(config.clone());
+        projects
+            .create_with_id("old", None, None, None)
+            .expect("project");
+        let tasks = adi_tasks::Tasks::with_config(config.clone());
+        let task = file_task(&tasks, "old", None);
+
+        // To its own id: nothing to follow, so nothing is touched.
+        let report = rename_project(&config, "old", "old").expect("same id");
+        assert_eq!((report.tasks, report.is_clean()), (0, true));
+        assert_eq!(project_of_task(&tasks, &task).as_deref(), Some("old"));
+
+        // The registry alone, which is all of a rename that no store followed.
+        projects.rename("old", "new").expect("rename");
+        assert_eq!(project_of_task(&tasks, &task).as_deref(), Some("old"));
+
+        let report = rename_project(&config, "old", "new").expect("again");
+        assert_eq!(report.project.id, "new");
+        assert_eq!((report.tasks, report.is_clean()), (1, true));
+        assert_eq!(project_of_task(&tasks, &task).as_deref(), Some("new"));
+        let _ = std::fs::remove_dir_all(config.root());
+    }
+
+    #[test]
+    fn a_store_that_cannot_follow_is_a_warning_and_the_others_still_move() {
+        let config = scratch("blocked");
+        Projects::with_config(config.clone())
+            .create_with_id("old", None, None, None)
+            .expect("project");
+        let servers = adi_mcp::McpServers::with_config(config.clone());
+        file_server(&servers, "tracker", "old");
+        // A regular file where the task store keeps its directory fails it on every OS.
+        std::fs::write(config.root().join("tasks"), "not a directory").expect("block the tasks");
+
+        let report = rename_project(&config, "old", "new").expect("rename");
+        assert_eq!(report.project.id, "new");
+        assert_eq!((report.tasks, report.mcp_servers), (0, 1));
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].starts_with("tasks still point at the old id"),
+            "{:?}",
+            report.warnings
+        );
+        let _ = std::fs::remove_dir_all(config.root());
     }
 
     /// The registry move is the gate. A refused rename must leave every follower untouched, or a

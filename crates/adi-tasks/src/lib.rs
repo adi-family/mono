@@ -832,6 +832,27 @@ impl Tasks {
         Ok(())
     }
 
+    /// Follow a project rename into this store: every task filed under `from`, finished ones too, is
+    /// re-filed under `to`. Returns how many tasks changed.
+    ///
+    /// Their ids stay as they are. `<KEY>-<n>` is a name people have written down, in commits and in
+    /// other tasks, so `OLD-7` goes on being `OLD-7`; only a task created from now on takes its key
+    /// from `to`.
+    ///
+    /// `updated_at` does not move and no `adi.tasks.updated` is emitted: following a rename is not
+    /// work anybody did on the task.
+    ///
+    /// # Errors
+    /// [`Error::Store`] on an I/O failure, and then no task has changed.
+    pub fn rename_project(&self, from: &str, to: &str) -> Result<usize> {
+        if from == to {
+            return Ok(0);
+        }
+        let conn = self.conn()?;
+        self.migrate(&conn)?;
+        db::rename_project(&conn, from, to)
+    }
+
     /// Append a comment to a task and emit `adi.tasks.commented`.
     ///
     /// # Errors
@@ -1860,6 +1881,11 @@ mod tests {
                 "update tasks t8",
             ],
         );
+        store.rename_project("demo", "shop").expect("rename");
+        wrote(
+            "a project rename",
+            &["update tasks DEMO-1", "update tasks DEMO-2"],
+        );
         store.delete("DEMO-1").expect("delete");
         wrote(
             "a delete with two children",
@@ -1995,6 +2021,12 @@ mod tests {
 
         put(&mut doc, store.reopen("DEMO-3").expect("reopen"));
         check("reopen", &doc);
+
+        store.rename_project("demo", "shop").expect("rename");
+        for task in &mut doc.tasks {
+            task.project = task.project.take().map(|_| "shop".into());
+        }
+        check("rename_project", &doc);
 
         discard(&[&store, &whole]);
     }
@@ -2351,6 +2383,80 @@ mod tests {
             Some("t1")
         );
         assert!(matches!(store.get("t2"), Err(Error::NotFound(_))));
+    }
+
+    /// Everything but the project has to come through as it was. The fixture's `updated_at` lies in
+    /// the past, so that moving it would show.
+    #[test]
+    fn rename_project_refiles_that_projects_tasks_and_nobody_elses() {
+        let task = |id: &str, project: Option<&str>| Task {
+            id: id.into(),
+            project: project.map(Into::into),
+            ..TaskView::example().task
+        };
+        let doc = TasksDoc {
+            next_id: 1,
+            seq: [("OLD".to_string(), 3), ("OTHER".to_string(), 1)].into(),
+            tasks: vec![
+                task("OLD-1", Some("old")),
+                Task {
+                    parent: Some("OLD-1".into()),
+                    ..task("OLD-2", Some("old"))
+                },
+                Task {
+                    status: TaskStatus::Done,
+                    ..task("OLD-3", Some("old"))
+                },
+                task("OTHER-1", Some("other")),
+                task("t1", None),
+            ],
+        };
+        let store = scratch("rename-project");
+        save_in_full(&store, &doc).expect("write the fixture");
+
+        assert_eq!(store.rename_project("old", "old").expect("same id"), 0);
+        assert_eq!(store.rename_project("old", "new").expect("rename"), 3);
+
+        let mut refiled = doc.tasks;
+        for task in &mut refiled[..3] {
+            task.project = Some("new".into());
+        }
+        let stored: Vec<Task> = store
+            .list(None, None, None, None)
+            .expect("list")
+            .into_iter()
+            .map(|view| view.task)
+            .collect();
+        assert_eq!(stored, refiled);
+        let events = adi_events::Events::with_config(store.config().clone())
+            .catch_up("sub", 10)
+            .expect("catch up");
+        assert!(events.is_empty(), "a rename edits no task: {events:?}");
+
+        let subtask = mk(&store, "next", Some("OLD-1")).task;
+        assert_eq!(subtask.id, "NEW-1", "a new task takes the new key");
+        assert_eq!(subtask.project.as_deref(), Some("new"));
+
+        assert_eq!(store.rename_project("old", "new").expect("again"), 0);
+        discard(&[&store]);
+    }
+
+    /// Left waiting, a pre-SQLite task file would be imported after the rename, old id and all.
+    #[test]
+    fn rename_project_covers_a_task_file_that_is_still_to_be_imported() {
+        let store = scratch("rename-project-legacy");
+        let legacy = br#"{"next_id":0,"seq":{"OLD":1},"tasks":[{"id":"OLD-1","title":"legacy task",
+            "status":"open","project":"old","created_at":1,"updated_at":1}]}"#;
+        store
+            .config()
+            .module("tasks")
+            .write_raw("tasks.json", legacy)
+            .expect("write legacy task file");
+
+        assert_eq!(store.rename_project("old", "new").expect("rename"), 1);
+        let task = store.get("OLD-1").expect("get").task;
+        assert_eq!(task.project.as_deref(), Some("new"));
+        discard(&[&store]);
     }
 
     #[test]
