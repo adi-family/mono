@@ -50,6 +50,7 @@ import {
 } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
+import { inRequestOrder, startPolling } from "../../lib/polling";
 import {
   archiveProject,
   buildFileBreadcrumbs,
@@ -993,12 +994,14 @@ function ProjectWorkspacesTab({
   // Interactive PTY terminal state
   const [openTermName, setOpenTermName] = useState<string | null>(null);
   const [termSnapshot, setTermSnapshot] = useState<WorkspaceTerm | null>(null);
+  const [termView] = useState(() => inRequestOrder(setTermSnapshot));
   const [termInput, setTermInput] = useState("");
   const [termSending, setTermSending] = useState(false);
   const termPreRef = useRef<HTMLPreElement>(null);
 
   // Live hook log state
   const [watchedHook, setWatchedHook] = useState<string | null>(null);
+  const [hookRuns, setHookRuns] = useState(0);
   const [hookLog, setHookLog] = useState<ProjectHookLog | null>(null);
 
   // Hook script editor state
@@ -1017,23 +1020,11 @@ function ProjectWorkspacesTab({
   // Poll PTY terminal peek every 1s while open
   useEffect(() => {
     if (!openTermName) return;
-    let active = true;
-    const poll = async () => {
-      try {
-        const peek = await peekWorkspaceTerminal(source, projectId, openTermName);
-        if (active && peek.id === projectId && peek.name === openTermName) {
-          setTermSnapshot(peek);
-        }
-      } catch {
-        // Ignore transient poll failure
-      }
-    };
-    const timer = setInterval(() => void poll(), 1000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [source, projectId, openTermName]);
+    return startPolling(
+      (signal) => termView.setFrom(peekWorkspaceTerminal(source, projectId, openTermName, signal)),
+      1000,
+    );
+  }, [source, projectId, openTermName, termView]);
 
   // Keep terminal scrolled to bottom when new output arrives
   useEffect(() => {
@@ -1042,33 +1033,27 @@ function ProjectWorkspacesTab({
     pre.scrollTop = pre.scrollHeight;
   }, [termSnapshot?.output]);
 
-  // Poll hook log every 1s while watched
+  // Poll hook log every 1s while watched. A run starts it over, because a read that is still out
+  // may hold the log of the run before.
   useEffect(() => {
     if (!watchedHook) return;
-    let active = true;
-    const poll = async () => {
-      try {
-        const snap = await readProjectHookLog(source, projectId, watchedHook);
-        if (active && snap.id === projectId && snap.name === watchedHook) {
-          setHookLog(snap);
-        }
-      } catch {
-        // Ignore transient poll failure
-      }
-    };
-    void poll();
-    const timer = setInterval(() => void poll(), 1000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [source, projectId, watchedHook]);
+    return startPolling(
+      async (signal) => {
+        const snap = await readProjectHookLog(source, projectId, watchedHook, signal);
+        if (signal.aborted) return;
+        if (snap.id === projectId && snap.name === watchedHook) setHookLog(snap);
+      },
+      1000,
+      { immediate: true },
+    );
+  }, [source, projectId, watchedHook, hookRuns]);
 
   async function handleOpenTerminal(workspaceName: string) {
     setOpenTermName(workspaceName);
-    setTermSnapshot(null);
+    termView.set(null);
     try {
       const snap = await openWorkspaceTerminal(source, projectId, workspaceName);
+      // Shown even if a later peek was answered first: that one may have come before the session.
       setTermSnapshot(snap);
     } catch (cause) {
       setOpenTermName(null);
@@ -1081,8 +1066,7 @@ function ProjectWorkspacesTab({
     if (!text && !key) return;
     setTermSending(true);
     try {
-      const snap = await sendWorkspaceTerminal(source, projectId, openTermName, text, key);
-      setTermSnapshot(snap);
+      await termView.setFrom(sendWorkspaceTerminal(source, projectId, openTermName, text, key));
     } catch (cause) {
       onError(cause instanceof Error ? cause.message : "Failed to send input to terminal.");
     } finally {
@@ -1093,8 +1077,7 @@ function ProjectWorkspacesTab({
   async function handleKillTerminal() {
     if (!openTermName) return;
     try {
-      const snap = await killWorkspaceTerminal(source, projectId, openTermName);
-      setTermSnapshot(snap);
+      termView.set(await killWorkspaceTerminal(source, projectId, openTermName));
       onNotice(`Killed terminal session for “${openTermName}”.`);
     } catch (cause) {
       onError(cause instanceof Error ? cause.message : "Failed to kill terminal session.");
@@ -1126,7 +1109,7 @@ function ProjectWorkspacesTab({
       applyWorkspaces(next);
       if (openTermName === confirmRemoveWs.name) {
         setOpenTermName(null);
-        setTermSnapshot(null);
+        termView.set(null);
       }
       onNotice(`Unregistered workspace “${confirmRemoveWs.name}” (files kept on disk).`);
       setConfirmRemoveWs(null);
@@ -1167,6 +1150,7 @@ function ProjectWorkspacesTab({
       applyWorkspaces(res.state);
       setHookLog(null);
       setWatchedHook(name);
+      setHookRuns((runs) => runs + 1);
       onNotice(res.message || `Running hook “${name}”.`);
     } catch (cause) {
       onError(cause instanceof Error ? cause.message : "Failed to run hook.");
@@ -1272,7 +1256,7 @@ function ProjectWorkspacesTab({
                 variant="ghost"
                 onClick={() => {
                   setOpenTermName(null);
-                  setTermSnapshot(null);
+                  termView.set(null);
                 }}
               >
                 <X className="size-3.5" aria-hidden="true" />
