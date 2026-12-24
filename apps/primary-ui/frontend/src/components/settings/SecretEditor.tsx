@@ -94,6 +94,12 @@ export function SecretValueInput({
 const oauthOnlyHere = "Sign-in returns to the ADI app itself. Open this page there to authorize.";
 const relayBusyReason = "A sign-in is already in progress.";
 
+/**
+ * How long a relay sign-in is worth asking about while no answer comes. The machine ends one that
+ * nobody finished after 15 minutes, `FLOW_TIMEOUT` in adi-oauth, or up to a minute later.
+ */
+const relaySignInLastsMs = 16 * 60_000;
+
 /** The scope of a returned sign-in until one is chosen. No project can have this id. */
 const noScope = "?";
 const scopeName = (project: string | null | undefined, projects: SettingsProject[]) =>
@@ -212,6 +218,7 @@ export function NewSecretForm({
   // `done`, unlike every other secrets mutation which answers with a fresh list itself.
   useEffect(() => {
     if (!relayFlow) return;
+    const overAt = Date.now() + relaySignInLastsMs;
     let cancelled = false;
     async function poll() {
       while (!cancelled) {
@@ -222,9 +229,13 @@ export function NewSecretForm({
           result = await oauthFlowStatus(source, relayFlow!.flow_id);
         } catch (cause) {
           if (cancelled) return;
-          setRelayStatus(
-            `Error: ${cause instanceof Error ? cause.message : "The request failed."}`,
-          );
+          const failure = `The last check failed (${cause instanceof Error ? cause.message : "no answer"}).`;
+          // The sign-in goes on without this page, and the machine may answer again before it ends.
+          if (Date.now() < overAt) {
+            setRelayStatus(`Waiting for sign-in… ${failure}`);
+            continue;
+          }
+          setRelayStatus(`Stopped waiting for this sign-in. ${failure}`);
           setRelayBusy(false);
           setRelayFlow(null);
           return;
@@ -285,6 +296,9 @@ export function NewSecretForm({
     // Opened synchronously inside the click itself, so it counts as a user gesture and isn't
     // popup-blocked; navigated to the real authorize URL once `/oauth/start` answers.
     const opened = window.open("about:blank", "_blank");
+    // `noopener` would leave no tab to navigate. Without an opener, the provider's page has no way to
+    // reach the panel either.
+    if (opened) opened.opener = null;
     setRelayBusy(true);
     setRelayStatus("Starting…");
     try {
@@ -294,6 +308,9 @@ export function NewSecretForm({
         project: project || null,
         description: description.trim() || null,
       });
+      // The tab is still on a page of the panel's own, where a `javascript:` address runs as the panel.
+      if (!/^https?:/i.test(started.authorize_url))
+        throw new Error("The machine gave no web address to sign in at.");
       if (opened) {
         opened.location.href = started.authorize_url;
       } else {

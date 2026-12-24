@@ -46,6 +46,8 @@ export function SecretDetail({
 }) {
   const navigate = useNavigate();
   const [confirmDelete, setConfirmDelete] = useState(false);
+  /** The secret as it was when its sign-in was opened again. It changes once that is stored. */
+  const [reauthorizing, setReauthorizing] = useState<string | null>(null);
   const secret =
     !creating && target
       ? query.data?.secrets.find((item) => secretId(item) === secretId(target))
@@ -137,6 +139,7 @@ export function SecretDetail({
 
   const value = actions.revealed[secretId(secret)];
   const expiry = expiryText(secret.oauth?.expires_at);
+  const version = `${secretId(secret)}:${secret.updated_at}`;
   return (
     <>
       {back}
@@ -260,21 +263,33 @@ export function SecretDetail({
                     },
                     secret.oauth!.scope ?? null,
                   );
-                  actions.announce(
-                    `The ${providerLabel(secret.oauth!.provider)} sign-in opened in a new tab. When it finishes, that tab returns here with ${secret.name} stored again.`,
-                  );
+                  setReauthorizing(version);
                 }}
               >
                 Re-authorize
               </Button>
             </div>
+            {reauthorizing === version && (
+              <p
+                role="status"
+                data-slot="secret-oauth-opened"
+                className="text-muted-foreground mt-3 text-sm leading-relaxed"
+              >
+                The {providerLabel(secret.oauth.provider)} sign-in opened in a new tab. When it
+                finishes, that tab returns here with{" "}
+                <span className="font-mono">{secret.name}</span> stored again. From the ADI app it
+                opens in your browser instead, and the page it returns to there asks which secret it
+                is for: <span className="font-mono">{secret.name}</span> in{" "}
+                {secret.project ? projectName(secret.project, projects) : "the global scope"}.
+              </p>
+            )}
           </div>
         )}
 
         <h4 className="mb-4 text-sm font-medium">Replace the value</h4>
         <ReplaceSecretForm
           // The form starts over for another secret, and after this one was saved elsewhere.
-          key={`${secretId(secret)}:${secret.updated_at}`}
+          key={version}
           secret={secret}
           busy={actions.busy === `set:${secretId(secret)}`}
           error={confirmDelete ? null : actions.saveError}

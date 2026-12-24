@@ -138,7 +138,8 @@ export function useSecretActions(source?: string) {
     },
     setOAuth: async (machine: string | undefined, body: ReturnType<typeof oauthSecretBody>) => {
       const state = await write(`set:${secretId(body)}`, "/secrets/set-oauth", body, machine);
-      // No form sent this, so a refusal must not wait for one to show it.
+      // A refusal must not wait for a save form to show it: a return with a record has none, and the
+      // form that asks for a missing record shows `error`.
       if (!state) setFailed(null);
       return state;
     },

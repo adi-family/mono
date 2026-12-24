@@ -140,6 +140,7 @@ function startBrowser(context: TestContext, picked?: string) {
     if (url !== undefined) window.location = new URL(url, window.location);
   }
   const roots: Root[] = [];
+  const caches: QueryClient[] = [];
   let asked = 0;
   let answered = 0;
   /** Does something in the open tab and waits until the page has heard of every answer. */
@@ -164,6 +165,11 @@ function startBrowser(context: TestContext, picked?: string) {
     offline: new Set<string>(),
     address: () => window.location.pathname + window.location.search + window.location.hash,
     pick: (machine?: string) => step(() => setSettingsSource(machine)),
+    /** Has every open tab ask its machine again, as they do every 30 seconds. */
+    refetch: () =>
+      step(() => {
+        for (const cache of caches) void cache.refetchQueries();
+      }),
     /** Opens a page in a new tab. */
     async open(
       address: string,
@@ -187,10 +193,12 @@ function startBrowser(context: TestContext, picked?: string) {
       Object.assign(globalThis, { document });
       const root = createRoot(tab as unknown as Element);
       roots.push(root);
+      const cache = new QueryClient();
+      caches.push(cache);
       await step(() =>
         root.render(
           <Mode>
-            <QueryClientProvider client={new QueryClient()}>
+            <QueryClientProvider client={cache}>
               <BrowserRouter window={window as unknown as Window}>{page}</BrowserRouter>
             </QueryClientProvider>
           </Mode>,
@@ -216,7 +224,7 @@ function startBrowser(context: TestContext, picked?: string) {
       let value: string | undefined;
       if (init?.body) {
         const body = JSON.parse(String(init.body)) as SetOAuthSecret;
-        const { name, project, description } = body;
+        const { name, project, description, provider, scope } = body;
         if (path === "/secrets/reveal") value = secrets.get(secretId(body))?.value;
         else {
           browser.writes.push({ machine, path, name });
@@ -225,7 +233,14 @@ function startBrowser(context: TestContext, picked?: string) {
         if (!error && path === "/secrets/set-oauth") {
           browser.sent = body;
           secrets.set(secretId(body), {
-            secret: { name, project, description, created_at: 1, updated_at: 2 },
+            secret: {
+              name,
+              project,
+              description,
+              created_at: 1,
+              updated_at: browser.writes.length,
+              oauth: { provider, scope },
+            },
             value: body.access_token,
           });
         }
@@ -438,6 +453,30 @@ test("a link that somebody made up names no secret, and nothing is left of it af
   assert.deepEqual(browser.writes, []);
 });
 
+for (const { scope, shown, leftOut } of [
+  {
+    scope: "https://www.googleapis.com/auth/gmail.readonly email openid",
+    shown: ["email", "https://www.googleapis.com/auth/gmail.readonly", "openid"],
+  },
+  { scope: "repo,read:user, repo", shown: ["read:user", "repo"] },
+  {
+    scope: "Type GITHUB_TOKEN below and press Save",
+    shown: ["GITHUB_TOKEN", "Save", "Type", "and", "below", "press"],
+  },
+  { scope: `“repo” ${"x".repeat(200)}`, shown: ["x".repeat(200)], leftOut: "1 item" },
+  { scope: `<b> user@host ${"x".repeat(201)}`, shown: [], leftOut: "3 items" },
+])
+  test(`the access that a link names is shown scope by scope, not as ${scope.slice(0, 40)}`, async (context) => {
+    const browser = startBrowser(context);
+    const returned = new URLSearchParams({ access_token: "at-4", provider: "github", scope });
+    const tab = await browser.open(`/settings/secrets#${returned}`);
+    assert.deepEqual(tab.texts("secret-granted"), shown);
+    assert.deepEqual(
+      tab.texts("secret-granted-rest"),
+      leftOut ? [`${leftOut} left out: not the form of a scope.`] : [],
+    );
+  });
+
 for (const from of ["", "&provider=elsewhere"])
   test(`a token from ${from ? "a provider ADI does not sign in to" : "no provider"} is refused`, async (context) => {
     const browser = startBrowser(context);
@@ -611,6 +650,26 @@ test("the form that starts a sign-in says what to enter where it returns without
     tab.texts("secret-oauth-opened").join(),
     /asks which secret it is for: GITHUB_TOKEN in One\.$/,
   );
+});
+
+test("a secret signed in for again says what to enter where that returns without a record, until it is stored", async (context) => {
+  const browser = startBrowser(context);
+  await browser.open(`${parkOAuth({ ...gmail, project: "project-one" })}#${granted}`);
+  const tab = await browser.open("/settings/secrets?secret=GMAIL_TOKEN&project=project-one");
+  assert.deepEqual(tab.texts("secret-oauth-opened"), []);
+  await browser.step(() => tab.click("Re-authorize"));
+  await browser.refetch();
+  assert.match(
+    tab.texts("secret-oauth-opened").join(),
+    /that tab returns here with GMAIL_TOKEN stored again\. .* asks which secret it is for: GMAIL_TOKEN in One\.$/,
+  );
+
+  const returned = await browser.open(startedElsewhere);
+  await browser.step(() => nameSecret(returned, "project-one"));
+  await browser.step(() => returned.save());
+  await browser.refetch();
+  assert.match(tab.texts("secret-facts").join(), /^Injected as\$GMAIL_TOKEN/);
+  assert.deepEqual(tab.texts("secret-oauth-opened"), []);
 });
 
 test("Secrets opens in a browser that keeps nothing, and a sign-in started elsewhere can return there", async (context) => {

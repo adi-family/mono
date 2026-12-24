@@ -81,14 +81,31 @@ class FakeNode {
   }
 }
 
+/** A tab as the browser opens it at the click, on a blank page of the panel's own. */
+function blankTab() {
+  const tab = {
+    /** What a page in this tab can reach the panel by. */
+    opener: {} as object | null,
+    /** The addresses the tab was led to, and what its opener was by then. */
+    led: [] as { to: string; opener: object | null }[],
+    closed: 0,
+    location: {
+      set href(to: string) {
+        tab.led.push({ to, opener: tab.opener });
+      },
+    },
+    close() {
+      tab.closed += 1;
+    },
+  };
+  return tab;
+}
+
 /**
  * Opens the form of a secret that comes through the callback relay, in a browser that answers
  * `window.open` with `tab` and whose clock moves only with `pass`.
  */
-async function openRelayForm(
-  context: TestContext,
-  tab: { location: { href: string }; close: () => void } | null,
-) {
+async function openRelayForm(context: TestContext, tab: object | null) {
   const timers = new Map<number, { run: () => void; due: number }>();
   let now = 0;
   let lastTimer = 0;
@@ -133,11 +150,14 @@ async function openRelayForm(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
   );
   Object.assign(globalThis, globals);
+  const { now: realNow } = Date;
+  Date.now = () => now;
 
   const page = new FakeNode(document, "div");
   const root = createRoot(page as unknown as Element);
   context.after(async () => {
     await act(async () => root.unmount());
+    Date.now = realNow;
     for (const [name, original] of originals) {
       if (original) Object.defineProperty(globalThis, name, original);
       else Reflect.deleteProperty(globalThis, name);
@@ -224,21 +244,33 @@ test("a sign-in that got no tab at the click is opened once its address is known
   assert.deepEqual(form.links(), linked, "the browser may have blocked that one too");
 });
 
-test("a tab opened at the click is led to the sign-in, and no other is opened", async (context) => {
-  const tab = { location: { href: "about:blank" }, close() {} };
+test("a tab opened at the click is led to the sign-in, whose page cannot reach the panel", async (context) => {
+  const tab = blankTab();
   const form = await openRelayForm(context, tab);
   await form.click("Connect X");
   await form.answer(started);
-  assert.equal(tab.location.href, started.authorize_url);
-  assert.deepEqual(form.opened, [atTheClick]);
+  assert.deepEqual(tab.led, [{ to: started.authorize_url, opener: null }]);
+  assert.deepEqual(form.opened, [atTheClick], "no other tab is opened");
   assert.deepEqual(form.links(), linked, "the tab may be closed by mistake");
+});
+
+test("a sign-in at anything but a web address is not opened", async (context) => {
+  const tab = blankTab();
+  const form = await openRelayForm(context, tab);
+  await form.click("Connect X");
+  // In a page of the panel's own, this would run as the panel.
+  await form.answer({ ...started, authorize_url: "javascript:void 0" });
+  assert.deepEqual(tab.led, []);
+  assert.equal(tab.closed, 1);
+  assert.match(form.text(), /Error: The machine gave no web address to sign in at\./);
+  assert.deepEqual(form.links(), []);
+  assert.equal(form.offers("Connect X"), true);
 });
 
 for (const { status, says } of [
   { status: { status: "done", name: "X_TOKEN" }, says: /Connected — stored as X_TOKEN\./ },
   { status: { status: "error", message: "access_denied" }, says: /Error: access_denied/ },
   { status: { status: "unknown" }, says: /Lost track of this sign-in\./ },
-  { status: { error: "the node is restarting" }, says: /Error: the node is restarting/ },
 ] as const)
   test(`the form links to the sign-in until it hears ${JSON.stringify(status)}`, async (context) => {
     const form = await openRelayForm(context, null);
@@ -259,6 +291,46 @@ for (const { status, says } of [
     assert.equal(form.opened.length, 2, "nothing was opened while it waited");
   });
 
+test("a sign-in is stored although the machine gave no answer about it for a while", async (context) => {
+  const form = await openRelayForm(context, null);
+  await form.click("Connect X");
+  await form.answer(started);
+  form.status = { error: "studio did not answer in time" };
+  await form.pass(15 * 60_000);
+  assert.match(
+    form.text(),
+    /Waiting for sign-in… The last check failed \(studio did not answer in time\)\./,
+  );
+  assert.deepEqual(form.links(), linked);
+  assert.equal(form.offers("Connect X"), false);
+
+  form.status = { status: "pending" };
+  await form.pass(1500);
+  assert.doesNotMatch(form.text(), /The last check failed/);
+  form.status = { status: "done", name: "X_TOKEN" };
+  await form.pass(1500);
+  assert.match(form.text(), /Connected — stored as X_TOKEN\./);
+});
+
+test("the form stops waiting when the sign-in's time is over and the machine gives no answer", async (context) => {
+  const form = await openRelayForm(context, null);
+  await form.click("Connect X");
+  await form.answer(started);
+  // A machine that was asleep meanwhile did not count that time, and waits for longer.
+  await form.pass(60 * 60_000);
+  assert.deepEqual(form.links(), linked);
+  assert.equal(form.offers("Connect X"), false);
+
+  form.status = { error: "studio did not answer in time" };
+  await form.pass(1500);
+  assert.match(
+    form.text(),
+    /Stopped waiting for this sign-in\. The last check failed \(studio did not answer in time\)\./,
+  );
+  assert.deepEqual(form.links(), []);
+  assert.equal(form.offers("Connect X"), true);
+});
+
 test("the form that comes back after another kind of value links to no earlier sign-in", async (context) => {
   const form = await openRelayForm(context, null);
   await form.click("Connect X");
@@ -271,13 +343,12 @@ test("the form that comes back after another kind of value links to no earlier s
 });
 
 test("a sign-in the machine refuses closes the tab it got", async (context) => {
-  let closed = 0;
-  const tab = { location: { href: "about:blank" }, close: () => void (closed += 1) };
+  const tab = blankTab();
   const form = await openRelayForm(context, tab);
   await form.click("Connect X");
   await form.answer({ error: "X_CLIENT_ID is not set" });
   assert.match(form.text(), /Error: X_CLIENT_ID is not set/);
-  assert.equal(closed, 1);
+  assert.equal(tab.closed, 1);
   assert.deepEqual(form.opened, [atTheClick]);
   assert.deepEqual(form.links(), []);
 });

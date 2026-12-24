@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { Button, SettingsSection } from "@design-system/ui";
+import { Badge, Button, SettingsSection } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
 import {
@@ -57,6 +57,40 @@ function takeRecord(result: ReturnedSignIn["result"]): PendingOAuth | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The access that the address of an unclaimed token names. In a made-up one that can be a sentence,
+ * such as "Type GITHUB_TOKEN below and press Save". Each word of it passes for a scope, so they are
+ * shown one by one and sorted: to a provider the order means nothing, but it makes the sentence.
+ */
+function AccessGranted({ scope }: { scope: string }) {
+  const named = new Set(scope.split(/[\s,]+/).filter(Boolean));
+  const scopes = [...named].filter((item) => /^[\w:/.-]{1,200}$/.test(item)).sort();
+  const rest = named.size - scopes.length;
+  return (
+    <dl className="mb-6">
+      <Fact label="Access granted">
+        <ul className="mt-1 flex flex-wrap gap-1.5">
+          {scopes.map((item) => (
+            <li key={item} className="flex min-w-0">
+              <Badge
+                data-slot="secret-granted"
+                className="shrink font-mono break-all whitespace-normal"
+              >
+                {item}
+              </Badge>
+            </li>
+          ))}
+        </ul>
+        {rest > 0 && (
+          <p data-slot="secret-granted-rest" className="text-muted-foreground mt-1.5 text-xs">
+            {rest} {rest === 1 ? "item" : "items"} left out: not the form of a scope.
+          </p>
+        )}
+      </Fact>
+    </dl>
+  );
 }
 
 function SecretsSection({
@@ -184,13 +218,7 @@ function SecretsSection({
         title={`Which secret is this ${providerLabel(unclaimed.provider)} sign-in for?`}
         description={`This browser has no record of it, which is usual for a sign-in started in the ADI app or in another browser. Enter the same name and scope as there to store it on ${machine}, or first pick another machine at the top of the page. If you did not start this sign-in, cancel: your agents would work with somebody else’s account.`}
       >
-        {unclaimed.scope && (
-          <dl className="mb-6">
-            <Fact label="Access granted">
-              <span className="font-mono text-xs break-all">{unclaimed.scope}</span>
-            </Fact>
-          </dl>
-        )}
+        {unclaimed.scope && <AccessGranted scope={unclaimed.scope} />}
         {query.data ? (
           <NewSecretForm
             source={source}
