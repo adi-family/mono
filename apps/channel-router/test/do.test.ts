@@ -946,7 +946,20 @@ describe("credentials stay in the router", () => {
       thread: String(TELEGRAM_CHAT),
       link: (code) => startUpdate(TELEGRAM_CHAT, code),
       updates: ["message", "edited_message", "channel_post"].flatMap((kind) =>
-        [{ text: "hi" }, { photo }, { photo, caption: "what is this?" }, { document }].map(
+        [
+          { text: "hi" },
+          { photo, caption: "what is this?" },
+          {
+            rich_message: {
+              blocks: [
+                { type: "heading", text: "hi" },
+                { type: "photo", photo },
+              ],
+            },
+          },
+          // An edit is forwarded only if something is written in it.
+          ...(kind === "edited_message" ? [] : [{ photo }, { document }]),
+        ].map(
           (content) => () =>
             webhook({
               update_id: 2,

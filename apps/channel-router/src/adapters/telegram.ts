@@ -6,9 +6,10 @@
  * - `routingKey`: `message.chat.id` -- a DM, group, or channel (Telegram calls all three
  *   "chat").
  * - `normalize`: one `ChannelMessage` per update, and none for a service message (somebody joined,
- *   a message was pinned). A photo or any other file is mentioned in the text and not linked:
- *   Telegram's address for a file has the bot's token in it, and whoever has that can read and
- *   answer every chat on this deployment, not just their own.
+ *   a message was pinned) or for an edit with nothing written in it. What the rich text editor
+ *   sends is passed on as plain text. A photo or any other file is mentioned in the text and not
+ *   linked: Telegram's address for a file has the bot's token in it, and whoever has that can read
+ *   and answer every chat on this deployment, not just their own.
  * - `extractLinkCode`: Telegram's own "link" is just another webhook -- `/start <code>` arrives
  *   as an ordinary `message` update, so there's no separate `GET /link/telegram` route; the
  *   webhook handler asks every adapter this instead. In a group this is `/start@<bot> <code>`
@@ -42,10 +43,12 @@ interface TelegramChat {
 
 /** What a person can send besides text, and what the note about it calls it. An animation is looked
  * for before a document because Telegram fills in `document` for one as well. A venue has no entry
- * because Telegram fills in `location` for it. */
+ * because Telegram fills in `location` for it, and a live photo none because it fills in `photo`.
+ * Inside a rich message a voice message is a `voice_note`. */
 const MEDIA = [
   ["photo", "A photo"],
   ["voice", "A voice message"],
+  ["voice_note", "A voice message"],
   ["audio", "An audio file"],
   ["video", "A video"],
   ["video_note", "A video message"],
@@ -55,19 +58,51 @@ const MEDIA = [
   ["location", "A location"],
   ["contact", "A contact"],
   ["poll", "A poll"],
+  ["checklist", "A checklist"],
   ["dice", "A dice roll"],
   ["story", "A story"],
+  ["paid_media", "Paid media"],
+  ["game", "A game"],
+  ["widget", "A widget"],
+  ["invoice", "An invoice"],
+  ["giveaway", "A giveaway"],
+  ["giveaway_winners", "A list of giveaway winners"],
 ] as const;
 
-type MediaField = (typeof MEDIA)[number][0];
+type Media = Partial<Record<(typeof MEDIA)[number][0], { file_name?: string }>>;
 
-interface TelegramMessage extends Partial<Record<MediaField, { file_name?: string }>> {
+/** Text in a rich message: a string, a list of pieces, or an object around the text it formats. An
+ * emoji and a formula have no `text`, but a field of their own. */
+type RichText =
+  string | RichText[] | { text?: RichText; alternative_text?: string; expression?: string };
+
+/** A block of a rich message, whatever its type: the fields that can hold something written. */
+interface RichBlock extends Media {
+  text?: RichText;
+  expression?: string;
+  summary?: RichText;
+  blocks?: RichBlock[];
+  items?: Array<{
+    label: string;
+    has_checkbox?: boolean;
+    is_checked?: boolean;
+    blocks: RichBlock[];
+  }>;
+  /** The rows of a table. */
+  cells?: RichText[][];
+  caption?: RichText;
+  credit?: RichText;
+}
+
+interface TelegramMessage extends Media {
   message_id: number;
   message_thread_id?: number;
   chat: TelegramChat;
   from?: TelegramUser;
   text?: string;
   caption?: string;
+  /** What Telegram's rich text editor sends, in place of `text`. */
+  rich_message?: { blocks: RichBlock[] };
   reply_to_message?: { message_id: number };
 }
 
@@ -85,24 +120,65 @@ function messageOf(update: TelegramUpdate): { message: TelegramMessage; rawKind:
   return null;
 }
 
-function startCommandArg(text: string | undefined): string | null {
-  if (!text) return null;
+function startCommandArg(text: string): string | null {
   const match = /^\/start(?:@\w+)?(?:\s+(\S+))?/.exec(text.trim());
   if (!match) return null;
   return match[1] ?? "";
 }
 
-/** What was written, and after it a note about what was sent with it. Without a caption the note is
- * all the text: a node drops a message with neither text nor attachments, and the sender would never
- * get an answer. */
-function textOf(message: TelegramMessage): string {
-  const written = message.text ?? message.caption ?? "";
-  const media = MEDIA.find(([field]) => message[field]);
-  if (!media) return written;
+/** Stands in the text for something that is not passed on. With nothing written beside it, it is all
+ * the text: a node drops a message with neither text nor attachments, and the sender would never get
+ * an answer. */
+function note(what: string, name?: string): string {
+  return `[${what} was attached${name ? `: ${name}` : ""}. This channel cannot pass it on.]`;
+}
+
+function noteOn(sent: Media): string {
+  const media = MEDIA.find(([field]) => sent[field]);
+  if (!media) return "";
   const [field, what] = media;
-  const name = message[field]?.file_name;
-  const note = `[${what} was attached${name ? `: ${name}` : ""}. This channel cannot pass it on.]`;
-  return written ? `${written}\n\n${note}` : note;
+  return note(what, sent[field]?.file_name);
+}
+
+function joined(parts: string[], separator: string): string {
+  return parts.filter(Boolean).join(separator);
+}
+
+function plainText(text: RichText | undefined): string {
+  if (!text) return "";
+  if (typeof text === "string") return text;
+  if (Array.isArray(text)) return text.map(plainText).join("");
+  return text.expression ?? text.alternative_text ?? plainText(text.text);
+}
+
+function textOfBlock(block: RichBlock): string {
+  const items = (block.items ?? []).map((item) => {
+    const mark = item.has_checkbox ? (item.is_checked ? "[x]" : "[ ]") : item.label;
+    return `${mark} ${textOfBlocks(item.blocks, "\n").replaceAll("\n", "\n  ")}`;
+  });
+  const rows = (block.cells ?? []).map((row) => row.map(plainText).join(" | "));
+  return joined(
+    [
+      plainText(block.summary),
+      // An expandable quote has its only paragraph in `text` as well.
+      block.blocks ? textOfBlocks(block.blocks) : plainText(block),
+      ...items,
+      ...rows,
+      plainText(block.caption),
+      plainText(block.credit),
+      noteOn(block),
+    ],
+    "\n",
+  );
+}
+
+function textOfBlocks(blocks: RichBlock[], separator = "\n\n"): string {
+  return joined(blocks.map(textOfBlock), separator);
+}
+
+function writtenIn({ text, caption, rich_message }: TelegramMessage): string {
+  if (rich_message) return textOfBlocks(rich_message.blocks) || note("A rich text message");
+  return text ?? caption ?? "";
 }
 
 /** Call a method of the Bot API. The bot's token is part of the address, and what `fetch` throws can
@@ -186,7 +262,7 @@ export const telegramAdapter: ChannelAdapter = {
   extractLinkCode(payload) {
     const found = messageOf(payload as TelegramUpdate);
     if (!found) return null;
-    return startCommandArg(found.message.text);
+    return startCommandArg(writtenIn(found.message));
   },
 
   async normalize(payload, connection) {
@@ -194,21 +270,22 @@ export const telegramAdapter: ChannelAdapter = {
     const found = messageOf(update);
     if (!found) return [];
     const { message, rawKind } = found;
+    const written = writtenIn(message);
 
     // A /start is a link attempt, handled by the webhook route before normalize is ever
     // called on an ordinary message -- but guard here too, since normalize is a pure function
     // of its inputs and shouldn't assume the caller always checked first.
-    if (startCommandArg(message.text) !== null) return [];
+    if (startCommandArg(written) !== null) return [];
 
-    // While a live location is shared, Telegram reports every step of it as an edit, and each
-    // would start a turn.
-    if (rawKind === "edited_message" && message.location) return [];
-
-    // Empty for a service message, and for media that has no entry in `MEDIA`. A node must not get
+    const attached = noteOn(message);
+    // Nothing at all is a service message, or media that has no entry in `MEDIA`. A node must not get
     // one of those: it takes the first sender it hears from for the owner of the chat, and that
     // could be somebody who has only just joined.
-    const text = textOf(message);
-    if (!text) return [];
+    if (!written && !attached) return [];
+
+    // An edit with nothing written in it would start a turn for the same note again. Telegram reports
+    // as an edit what nobody typed, too: every step of a live location, every new score in a game.
+    if (!written && rawKind === "edited_message") return [];
 
     const thread =
       message.message_thread_id != null
@@ -226,7 +303,7 @@ export const telegramAdapter: ChannelAdapter = {
           id: String(message.from?.id ?? message.chat.id),
           name: message.from?.username ?? message.from?.first_name ?? "unknown",
         },
-        text,
+        text: joined([written, attached], "\n\n"),
         attachments: [],
         reply_to: message.reply_to_message
           ? `telegram:${message.reply_to_message.message_id}`

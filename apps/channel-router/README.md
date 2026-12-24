@@ -57,9 +57,10 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   blank line, a newline or a space where there is one; ten at most, and a reply that needs more ends
   with a note that the rest was cut. Only text is forwarded (the only address Telegram has for a
   file contains the bot's token): for a photo, a document, a voice message, a sticker, a location
-  and so on the agent gets the caption, if there is one, and a note of what was attached. A service
-  message (somebody joined, a message was pinned) is not forwarded at all, and a live location only
-  once.
+  and so on the agent gets the caption, if there is one, and a note of what was attached. A message
+  from Telegram's rich text editor arrives as plain text, with such a note for each photo or file in
+  it. A service message (somebody joined, a message was pinned) is not forwarded at all, nor is an
+  edit with nothing written in it, such as every step of a live location.
 - **`slack`** -- `SLACK_CLIENT_ID` + `SLACK_CLIENT_SECRET` + `SLACK_SIGNING_SECRET` enable it
   (ADI-MONO-123, [`src/adapters/slack.ts`](src/adapters/slack.ts)). Unlike Telegram, the bot
   token itself isn't one of these: Slack hands back a different token per workspace at "Add to

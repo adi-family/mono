@@ -83,6 +83,15 @@ describe("telegram extractLinkCode", () => {
     const payload = update({ message_id: 1, chat: { id: 555 }, text: "hello there" });
     expect(telegramAdapter.extractLinkCode!(payload)).toBeNull();
   });
+
+  // Passed on as an ordinary message, the code would let whoever runs that node use it.
+  it("extracts the code of a rich message too, and does not pass it on", async () => {
+    const command = { type: "bot_command", text: "/start@AdiBot", bot_command: "/start@AdiBot" };
+    const blocks = [{ type: "paragraph", text: [command, " abc123"] }];
+    const payload = update({ message_id: 1, chat: { id: 555 }, rich_message: { blocks } });
+    expect(telegramAdapter.extractLinkCode!(payload)).toBe("abc123");
+    expect(await telegramAdapter.normalize(payload, "conn-1")).toEqual([]);
+  });
 });
 
 describe("telegram normalize", () => {
@@ -139,6 +148,8 @@ describe("telegram normalize", () => {
 
   const file = { file_id: "f", file_unique_id: "u" };
   const gif = { ...file, file_name: "cat.mp4" };
+  const groceries = { title: "Groceries", tasks: [{ id: 1, text: "milk" }] };
+  const chess = { title: "Chess", description: "", photo: [file], text: "1. Alice - 10" };
 
   it.each([
     ["a voice message", { voice: file }, "A voice message was attached"],
@@ -155,6 +166,21 @@ describe("telegram normalize", () => {
     ["a poll", { poll: { id: "1", question: "Lunch?" } }, "A poll was attached"],
     ["a dice roll", { dice: { emoji: "🎲", value: 4 } }, "A dice roll was attached"],
     ["a story", { story: { id: 1, chat: { id: 556 } } }, "A story was attached"],
+    ["a checklist", { checklist: groceries }, "A checklist was attached"],
+    ["paid media", { paid_media: { star_count: 5, paid_media: [] } }, "Paid media was attached"],
+    ["a game", { game: chess }, "A game was attached"],
+    ["a widget", { widget: { html: "<p>hi</p>" } }, "A widget was attached"],
+    [
+      "an invoice",
+      { invoice: { title: "T-shirt", total_amount: 1500 } },
+      "An invoice was attached",
+    ],
+    ["a giveaway", { giveaway: { chats: [], winner_count: 3 } }, "A giveaway was attached"],
+    [
+      "the winners of a giveaway",
+      { giveaway_winners: { winner_count: 3, winners: [] } },
+      "A list of giveaway winners was attached",
+    ],
   ])("mentions %s that has no caption", async (_, content, what) => {
     const payload = update({ message_id: 1, chat: { id: 555 }, ...content });
     const messages = await telegramAdapter.normalize(payload, "conn-1");
@@ -186,15 +212,29 @@ describe("telegram normalize", () => {
     expect(await telegramAdapter.normalize(payload, "conn-1")).toEqual([]);
   });
 
-  it("forwards a live location once, and not every step of it", async () => {
-    const message = {
+  it.each([
+    ["a live location", { location: { latitude: 38.7, longitude: -9.1, live_period: 3600 } }],
+    ["a checklist", { checklist: groceries }],
+    ["a game", { game: chess }],
+  ])("forwards %s once, and not every change of it", async (_, content) => {
+    const message = { message_id: 1, chat: { id: 555 }, ...content };
+    expect(await telegramAdapter.normalize(update(message), "conn-1")).toHaveLength(1);
+    const change = { update_id: 2, edited_message: message };
+    expect(await telegramAdapter.normalize(change, "conn-1")).toEqual([]);
+  });
+
+  it("forwards an edit that has something written in it", async () => {
+    const edited_message = {
       message_id: 1,
       chat: { id: 555 },
-      location: { latitude: 38.7, longitude: -9.1, live_period: 3600 },
+      caption: "and this?",
+      photo: [file],
     };
-    expect(await telegramAdapter.normalize(update(message), "conn-1")).toHaveLength(1);
-    const step = { update_id: 2, edited_message: message };
-    expect(await telegramAdapter.normalize(step, "conn-1")).toEqual([]);
+    const messages = await telegramAdapter.normalize({ update_id: 2, edited_message }, "conn-1");
+    expect(messages.map((message) => message.text)).toEqual([
+      "and this?\n\n[A photo was attached. This channel cannot pass it on.]",
+    ]);
+    expect(messages[0].raw_kind).toBe("edited_message");
   });
 
   it("gives a forum topic its own thread id", async () => {
@@ -206,6 +246,120 @@ describe("telegram normalize", () => {
     });
     const messages = await telegramAdapter.normalize(payload, "conn-1");
     expect(messages[0].thread).toBe("555:7");
+  });
+});
+
+/** Telegram gives a message from its rich text editor as nested blocks, and no `text`. */
+describe("telegram normalize -- rich messages", () => {
+  const photo = [{ file_id: "big", width: 800, height: 600 }];
+  const paragraph = (text: unknown) => ({ type: "paragraph", text });
+  const item = (label: string, text: string) => ({ label, blocks: [paragraph(text)] });
+
+  it.each<[string, unknown[], string]>([
+    ["paragraphs", [paragraph("one"), { type: "divider" }, paragraph("two")], "one\n\ntwo"],
+    [
+      "nested formatting",
+      [paragraph(["Is ", { type: "bold", text: ["it ", { type: "italic", text: "up" }] }, "?"])],
+      "Is it up?",
+    ],
+    [
+      "an emoji and a formula in a line",
+      [
+        paragraph([
+          { type: "custom_emoji", custom_emoji_id: "1", alternative_text: "🚀" },
+          " at ",
+          { type: "mathematical_expression", expression: "2^{10}" },
+        ]),
+      ],
+      "🚀 at 2^{10}",
+    ],
+    ["a formula of its own", [{ type: "mathematical_expression", expression: "a^2" }], "a^2"],
+    ["code", [{ type: "pre", text: "make\nmake test", language: "sh" }], "make\nmake test"],
+    [
+      "a list",
+      [{ type: "list", items: [item("1.", "build"), item("2.", "test")] }],
+      "1. build\n2. test",
+    ],
+    [
+      "a list in a list",
+      [
+        {
+          type: "list",
+          items: [
+            {
+              label: "•",
+              blocks: [paragraph("build"), { type: "list", items: [item("•", "macOS")] }],
+            },
+            item("•", "test"),
+          ],
+        },
+      ],
+      "• build\n  • macOS\n• test",
+    ],
+    [
+      "a list with checkboxes",
+      [
+        {
+          type: "list",
+          items: [
+            { ...item("•", "build"), has_checkbox: true, is_checked: true },
+            { ...item("•", "test"), has_checkbox: true },
+          ],
+        },
+      ],
+      "[x] build\n[ ] test",
+    ],
+    [
+      "a table",
+      [
+        {
+          type: "table",
+          cells: [
+            [{ text: "host", is_header: true }, { text: "since" }, { text: "state" }],
+            [{ text: "a" }, { valign: "top" }, { text: { type: "bold", text: "up" } }],
+          ],
+          caption: "Hosts",
+        },
+      ],
+      "host | since | state\na |  | up\nHosts",
+    ],
+    [
+      // Telegram repeats the only paragraph of an expandable quote as the `text` of the quote.
+      "an expandable quote",
+      [
+        {
+          type: "expandable_blockquote",
+          blocks: [paragraph("It works.")],
+          text: "It works.",
+          credit: "Alice",
+        },
+      ],
+      "It works.\nAlice",
+    ],
+    [
+      "a collapsible block",
+      [{ type: "details", summary: "Log", blocks: [paragraph("one"), paragraph("two")] }],
+      "Log\none\n\ntwo",
+    ],
+    [
+      "a question about a photo",
+      [paragraph("What is this?"), { type: "photo", photo, caption: { text: "from today" } }],
+      "What is this?\n\nfrom today\n[A photo was attached. This channel cannot pass it on.]",
+    ],
+    [
+      "a voice message",
+      [{ type: "voice_note", voice_note: { file_id: "f" } }],
+      "[A voice message was attached. This channel cannot pass it on.]",
+    ],
+    [
+      "nothing that can be read",
+      [{ type: "unsupported" }],
+      "[A rich text message was attached. This channel cannot pass it on.]",
+    ],
+  ])("pass on %s", async (_, blocks, text) => {
+    const payload = update({ message_id: 1, chat: { id: 555 }, rich_message: { blocks } });
+    const messages = await telegramAdapter.normalize(payload, "conn-1");
+    expect(messages.map((message) => message.text)).toEqual([text]);
   });
 });
 
