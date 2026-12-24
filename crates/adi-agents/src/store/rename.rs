@@ -39,9 +39,11 @@ pub(super) fn agent(
     for table in [
         "sessions",
         "turns",
+        "turn_events",
         "queue",
         "questions",
         "goals",
+        "task_dispatch",
         "attachments",
     ] {
         tx.execute(
@@ -87,4 +89,145 @@ fn move_path(from: &Path, to: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Res
     std::fs::rename(from, to)?;
     moved.push((from.to_path_buf(), to.to_path_buf()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Backend;
+    use crate::progress::Step;
+    use crate::store::{AskRequest, DispatchRow, Question, QueueMode, SetBy, user_turn_with};
+
+    fn scratch(tag: &str) -> SessionStore {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-rename-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        super::super::db::forget_connections();
+        let _ = std::fs::remove_dir_all(&dir);
+        SessionStore::new(dir)
+    }
+
+    fn event() -> Step {
+        Step::Event {
+            name: "Agent helper started".into(),
+            event_type: "agent.started".into(),
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    fn dispatched(agent: &str, run_id: &str) -> DispatchRow {
+        DispatchRow {
+            task_id: "t1".into(),
+            agent: agent.into(),
+            run_id: run_id.into(),
+            attempts: 1,
+            ..DispatchRow::default()
+        }
+    }
+
+    /// A conversation of `old`'s, opened for a task, that ended on a question with a picture and a
+    /// platform event behind it. The event waits for that question's answer, so nothing about an
+    /// idle agent ever clears it.
+    fn left_on_a_question(store: &SessionStore) -> String {
+        let id = store
+            .create("old", Backend::HarnessAdi, "/tmp", "go")
+            .expect("create")
+            .id;
+        let image = store
+            .put_attachment("image.png", "image/png", b"image bytes")
+            .expect("attachment");
+        store
+            .append_turn("old", &id, user_turn_with("go", vec![image]))
+            .expect("question");
+        store.record_event("old", &id, 0, event()).expect("event");
+        store
+            .save_dispatch_row(&dispatched("old", &id))
+            .expect("dispatch row");
+        id
+    }
+
+    fn rename(store: &SessionStore) -> Result<()> {
+        let manifest = store.dir().join("old.toml");
+        std::fs::write(&manifest, "").expect("manifest");
+        store.rename_agent("old", "new", &manifest, &store.dir().join("new.toml"))
+    }
+
+    #[test]
+    fn a_conversation_left_on_a_question_takes_its_events_and_its_task_along() {
+        let store = scratch("held-event");
+        let id = left_on_a_question(&store);
+
+        rename(&store).expect("rename");
+
+        assert_eq!(store.live_events("new", &id), [(0, event())]);
+        assert!(store.live_events("old", &id).is_empty());
+        assert_eq!(
+            store.dispatch_row("t1").expect("read"),
+            Some(dispatched("new", &id)),
+        );
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// The rename lists its tables by hand, and one missing from the list goes unnoticed until
+    /// somebody renames an agent that has a row in it. So the schema is what says which they are.
+    #[test]
+    fn every_table_with_an_agent_column_follows_the_rename() {
+        let store = scratch("every-table");
+        let id = left_on_a_question(&store);
+        store
+            .enqueue("old", &id, "and then", &[], &[], QueueMode::Regular)
+            .expect("queue");
+        store
+            .create_goal("old", &id, "finish", SetBy::Human)
+            .expect("goal");
+        let ask = AskRequest {
+            questions: vec![Question {
+                header: String::new(),
+                question: "Proceed?".into(),
+                options: Vec::new(),
+                multi_select: false,
+            }],
+            ..AskRequest::default()
+        };
+        store.ask("old", &id, &ask).expect("ask");
+
+        let conn = store.conn().expect("open");
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT t.name FROM sqlite_master AS t JOIN pragma_table_info(t.name) AS c
+                 WHERE t.type = 'table' AND c.name = 'agent'",
+            )
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+            .expect("tables");
+        let rows = |table: &str, agent: &str| -> i64 {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE agent = ?1"),
+                [agent],
+                |row| row.get(0),
+            )
+            .expect("count")
+        };
+        for table in &tables {
+            assert_eq!(
+                rows(table, "old"),
+                1,
+                "{table} needs a row above, or this cannot see the rename skip it",
+            );
+        }
+
+        rename(&store).expect("rename");
+
+        for table in &tables {
+            assert_eq!(
+                (rows(table, "old"), rows(table, "new")),
+                (0, 1),
+                "{table} still names the old agent",
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
 }
