@@ -4,13 +4,13 @@
 
 > Triggers for the adi platform: named code blocks that launch one of two ways — as a webhook, or as a supervised long-lived background process. Each trigger is one TOML file (kind, runtime, code block, enabled flag, settings) under ~/.adi/mono/triggers, prefillable from a preset catalog. Code blocks run as shell or TypeScript, with settings exported as ADI_<KEY> and any event payload handed over via ADI_PAYLOAD_FILE; the optional `supervisor` feature keeps background triggers alive.
 
-13 structs · 3 enums · 3 type aliases across 9 files.
+14 structs · 3 enums · 3 type aliases across 9 files.
 
 ## Index
 
 - [`src/dispatch.rs`](#srcdispatchrs) — `EventObserver`, `EventDispatcher`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
-- [`src/fire.rs`](#srcfirers) — `Firing`, `Launch`
+- [`src/fire.rs`](#srcfirers) — `Firing`, `Launch`, `EventFiles`
 - [`src/hook_secret.rs`](#srchook_secretrs) — `HookSecret`, `Migrated`, `MigrateError`
 - [`src/lib.rs`](#srclibrs) — `Triggers`
 - [`src/presets.rs`](#srcpresetsrs) — `PresetField`, `Preset`
@@ -93,11 +93,25 @@ pub struct Firing {
 A resolved, ready-to-spawn invocation of a trigger's code block: what to execute, where, and with which environment. Runtime-agnostic by construction — the caller only decides *how* to spawn it (detached via `std::process`, or supervised via `tokio::process`).
 
 ```rust
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Launch {
     pub(crate) program: &'static str,
     pub(crate) args: Vec<String>,
     pub(crate) env: Vec<(String, String)>,
+    pub(crate) event_files: EventFiles,
+}
+```
+
+### struct `EventFiles`
+
+The files one launch stages for the event it was fired with — the payload and the request headers — at `logs/<name>.<pid>-<n>.payload` and `.headers`. Removed when this is dropped.
+
+```rust
+#[derive(Debug)]
+pub(crate) struct EventFiles {
+    dir: PathBuf,
+    stem: String,
+    written: Vec<PathBuf>,
 }
 ```
 

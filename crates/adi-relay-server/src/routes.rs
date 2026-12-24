@@ -469,14 +469,44 @@ fn pull_response(records: Vec<PulledRecord>) -> serde_json::Value {
     serde_json::json!({ "records": records, "has_more": false })
 }
 
+/// The wait both pull routes share: `read` the store until it has records or `window` has
+/// passed, parked on `notify` in between. An empty answer means the window ran out.
+///
+/// The wait at the bottom of the loop has to stay the one `.await` in here. The accept loop drops
+/// a pull the moment its caller hangs up (`main.rs`'s `handle`), and `read` deletes what it
+/// returns, so an await between `read` and the `return` would let a hang-up discard records that
+/// are already gone from the store.
+async fn long_poll<T, E>(
+    notify: &tokio::sync::Notify,
+    window: std::time::Duration,
+    mut read: impl FnMut() -> Result<Vec<T>, E>,
+) -> Result<Vec<T>, E> {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        // Created before the read, not in the `select!`: `notify_waiters` banks no permit and
+        // reaches only the `Notified` futures that already exist, so one created after the read
+        // would sleep through a record queued in between.
+        let notified = notify.notified();
+        let records = read()?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !records.is_empty() || remaining.is_zero() {
+            return Ok(records);
+        }
+        tokio::select! {
+            () = notified => {}
+            () = tokio::time::sleep(remaining) => {}
+        }
+    }
+}
+
 /// `GET /v1/pull?batch=<n>` — waits up to `pull_long_poll_secs` for at least one record across
 /// every endpoint the caller's key owns, woken early by [`AppState::notify`] whenever ingress
 /// accepts something.
 ///
 /// The accept loop drops this future the moment the caller hangs up (`main.rs`'s `handle`). That
-/// is only safe while the wait at the bottom of the loop stays its one `.await`: a pull deletes
-/// what it returns, so an await between `store.pull` and the `return` would let a hang-up
-/// discard records that are already gone from the store.
+/// is only safe while the `long_poll` call stays its one `.await`: a pull deletes what it
+/// returns, so an await after that call would let a hang-up discard records that are already
+/// gone from the store.
 pub async fn pull(
     state: &AppState,
     headers: &HashMap<String, String>,
@@ -494,22 +524,14 @@ pub async fn pull(
         .unwrap_or(state.config.limits.pull_batch_max)
         .clamp(1, state.config.limits.pull_batch_max);
 
-    let deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(state.config.limits.pull_long_poll_secs);
-    loop {
-        match state.store.pull(fingerprint.as_str(), batch) {
-            Ok(records) if !records.is_empty() => return ok(200, &pull_response(records)),
-            Ok(_) => {}
-            Err(e) => return err(500, "internal_error", e.to_string()),
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return ok(200, &pull_response(Vec::new()));
-        }
-        tokio::select! {
-            () = state.notify.notified() => {}
-            () = tokio::time::sleep(remaining) => {}
-        }
+    let window = std::time::Duration::from_secs(state.config.limits.pull_long_poll_secs);
+    let pulled = long_poll(&state.notify, window, || {
+        state.store.pull(fingerprint.as_str(), batch)
+    })
+    .await;
+    match pulled {
+        Ok(records) => ok(200, &pull_response(records)),
+        Err(e) => err(500, "internal_error", e.to_string()),
     }
 }
 
@@ -778,22 +800,14 @@ pub async fn callback_pull(
     let fingerprint = Fingerprint::of_key(&key);
     let batch = state.config.callback_limits.pull_batch_max;
 
-    let deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(state.config.callback_limits.pull_long_poll_secs);
-    loop {
-        match state.store.pull_callbacks(fingerprint.as_str(), batch) {
-            Ok(records) if !records.is_empty() => return ok(200, &callback_pull_response(records)),
-            Ok(_) => {}
-            Err(e) => return err(500, "internal_error", e.to_string()),
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return ok(200, &callback_pull_response(Vec::new()));
-        }
-        tokio::select! {
-            () = state.notify.notified() => {}
-            () = tokio::time::sleep(remaining) => {}
-        }
+    let window = std::time::Duration::from_secs(state.config.callback_limits.pull_long_poll_secs);
+    let pulled = long_poll(&state.notify, window, || {
+        state.store.pull_callbacks(fingerprint.as_str(), batch)
+    })
+    .await;
+    match pulled {
+        Ok(records) => ok(200, &callback_pull_response(records)),
+        Err(e) => err(500, "internal_error", e.to_string()),
     }
 }
 
@@ -1246,5 +1260,28 @@ mod tests {
         assert_eq!(resp.status, 200);
         let v: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
         assert_eq!(v["records"].as_array().unwrap().len(), 1);
+    }
+
+    /// Ingress runs on another worker, so it can queue a record and call `notify_waiters` in
+    /// the instant after a poll's store read came back empty and before that poll is parked.
+    /// The closure stands in for the store and puts the two in exactly that order on every run.
+    #[tokio::test]
+    async fn long_poll_is_woken_by_a_record_queued_right_after_its_store_read() {
+        // Far longer than the test runs, so only the wake-up can end the wait.
+        let window = std::time::Duration::from_secs(600);
+        let notify = tokio::sync::Notify::new();
+        let mut reads = 0;
+        let poll = long_poll(&notify, window, || {
+            reads += 1;
+            if reads == 1 {
+                notify.notify_waiters();
+                return Ok::<_, std::convert::Infallible>(Vec::new());
+            }
+            Ok(vec!["queued"])
+        });
+        let records = tokio::time::timeout(std::time::Duration::from_secs(10), poll)
+            .await
+            .expect("a record queued between the store read and the wait must wake the poll");
+        assert_eq!(records, Ok(vec!["queued"]));
     }
 }
