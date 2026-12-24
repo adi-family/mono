@@ -547,7 +547,7 @@ Why `RouterApi::try_send` failed, and what that means for sending the text once 
 ```rust
 #[derive(Debug)]
 pub(crate) struct SendFailure {
-    pub error: Error,
+    pub error: Box<Error>,
     pub maybe_posted: bool,
 }
 ```

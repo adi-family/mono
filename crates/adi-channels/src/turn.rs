@@ -15,9 +15,13 @@
 //! own, from before its thread starts until nothing is owed any more, and [`recover`] takes up
 //! whatever the last process left there. The record goes after the post, so a crash between the two
 //! repeats an answer: the same boundary [`crate::finished`] describes for questions.
+//!
+//! **A chat gets its answers in the order they were given.** Each watch has a thread of its own, and
+//! may find its answer while the watch of an earlier message is still asleep, or is waiting to post
+//! once more. The watches of a process know of each other, and it lets that one go first.
 
 use std::collections::HashSet;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -30,7 +34,7 @@ use tracing::warn;
 
 use crate::connection::{Connections, new_id};
 use crate::error::{Error, Result};
-use crate::router_api::RouterApi;
+use crate::router_api::{RouterApi, SendFailure};
 use crate::token;
 
 /// First poll interval; doubles up to [`MAX_POLL`]. A short agent answer is back in a couple of
@@ -47,9 +51,13 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 /// records its turn, and the run reads exactly like this in between.
 const NO_ANSWER_GRACE: Duration = Duration::from_secs(60);
 /// The waits between attempts to post one answer: enough to outlast a router deploy or a network
-/// that is just coming back. Only a few, because the router cannot tell a repeat from a new message.
-/// When an attempt failed half-way through a long answer, or only its confirmation was lost, the
-/// chat gets the same text again.
+/// that is just coming back.
+///
+/// No more than these when the chat may have the answer all the same. The router cannot tell a
+/// repeat from a new message, so when an attempt failed half-way through a long answer, or only its
+/// confirmation was lost, the chat gets the same text again. While the router can't be reached at
+/// all there is nothing to repeat, and the last wait goes on for up to [`GIVE_UP_AFTER`]: a laptop
+/// can be offline for hours, and nothing else would post the answer before the next start.
 const RETRY_AFTER: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
@@ -78,34 +86,122 @@ pub struct Watch {
     pub since_ms: u64,
 }
 
-/// Assistant turns already posted, as `(run, recorded-at)`. Two messages a queue merged into one
+impl Watch {
+    /// What two messages have in common when their answers go to the same place, from the same run.
+    fn chat(&self) -> (&str, &str, &str) {
+        (&self.run_id, &self.connection, &self.thread)
+    }
+}
+
+/// Assistant turns already posted, as `(run, asked-at)`. Two messages a queue merged into one
 /// turn both find that turn's answer; the first watcher to get here posts it, the other stays
 /// quiet — one turn, one reply.
 static POSTED: Mutex<Option<HashSet<(String, u64)>>> = Mutex::new(None);
 
 /// Claim an answer for posting; `false` if another watcher already did.
-fn claim(run_id: &str, at: u64) -> bool {
+fn claim(run_id: &str, asked_at: u64) -> bool {
     POSTED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get_or_insert_with(HashSet::new)
-        .insert((run_id.to_string(), at))
+        .insert((run_id.to_string(), asked_at))
+}
+
+/// When the last question before the answer at `answer` was recorded. [`claim`] tells answers apart
+/// by it: every message merged into the turn comes to the same one. The answer's own moment is no
+/// use, because an answer can be read before it is recorded and has none until then.
+fn asked_at(turns: &[Turn], answer: usize) -> u64 {
+    turns[..answer]
+        .iter()
+        .rfind(|t| t.role == "user")
+        .map_or(0, |t| t.at)
+}
+
+/// A watch this process is running, and its record.
+struct Watched {
+    watch: Watch,
+    record: ConfigFile<Watch>,
+}
+
+/// Every watch this process is running, from before its thread starts until that ends.
+static WATCHED: Mutex<Vec<Arc<Watched>>> = Mutex::new(Vec::new());
+
+fn watched() -> MutexGuard<'static, Vec<Arc<Watched>>> {
+    WATCHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One watch's entry in [`WATCHED`]. It goes when this is dropped, so a thread that panics doesn't
+/// leave a later answer waiting for it.
+struct Entry(Arc<Watched>);
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        watched().retain(|other| !Arc::ptr_eq(other, &self.0));
+    }
+}
+
+/// The answer one look found, and what it means to the other watches of the same chat.
+struct Answer {
+    text: String,
+    asked_at: u64,
+    /// Those of earlier messages that have an answer of their own to post before this one.
+    before: Vec<Arc<Watched>>,
+    /// Those whose message the same turn has answered.
+    merged: Vec<Arc<Watched>>,
+}
+
+impl Entry {
+    fn new(watch: Watch, record: ConfigFile<Watch>) -> Self {
+        let entry = Arc::new(Watched { watch, record });
+        watched().push(Arc::clone(&entry));
+        Self(entry)
+    }
+
+    /// The answer this watch found at `place`, and what the same look finds for the others.
+    fn answer(&self, state: Option<RunLifecycle>, turns: &[Turn], place: usize) -> Answer {
+        let watch = &self.0.watch;
+        let mut answer = Answer {
+            text: turns[place].text.clone(),
+            asked_at: asked_at(turns, place),
+            before: Vec::new(),
+            merged: Vec::new(),
+        };
+        for other in watched().iter() {
+            if Arc::ptr_eq(other, &self.0) || other.watch.chat() != watch.chat() {
+                continue;
+            }
+            let Step::Done(theirs) = step(state, turns, other.watch.since_ms, &other.watch.text)
+            else {
+                continue;
+            };
+            if theirs == place {
+                answer.merged.push(Arc::clone(other));
+            } else if theirs < place && other.watch.since_ms < watch.since_ms {
+                // Asked earlier as well as answered earlier: no two can wait for each other then.
+                answer.before.push(Arc::clone(other));
+            }
+        }
+        answer
+    }
 }
 
 /// What one look at the run decided.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
+    /// The run wasn't there to look at. It may have been deleted, but it is the same when the store
+    /// can't be read: that lists no runs, and gives a run no turns. So this decides nothing.
+    Unseen,
     Wait,
     /// The message has not been asked yet: it is in the run's queue, behind the answer being
     /// written or held there by a full run cap. However long that lasts it is not a failure, and
     /// nobody else would post its answer — or even start its turn, where nothing else reads the
     /// run: a queue moves only when somebody does.
     Queued,
-    /// The turn is over; post this answer (text, and when it was recorded) if any, and stop.
-    Done(Option<(String, u64)>),
+    /// The turn is over; its answer is at this place among the turns.
+    Done(usize),
 }
 
-/// One look. `state` is `None` when the run is no longer listed at all (deleted under us).
+/// One look. `state` is `None` when the run is not listed.
 ///
 /// The answer is anchored on the message's *own* user turn — the first one recorded since dispatch
 /// carrying its text, or failing that the first one recorded since dispatch at all (a queue that
@@ -119,6 +215,9 @@ enum Step {
 /// tried: one turn takes only so much of a long queue, so another message can be asked and answered
 /// while this one waits.
 fn step(state: Option<RunLifecycle>, turns: &[Turn], since_ms: u64, text: &str) -> Step {
+    if state.is_none() || turns.is_empty() {
+        return Step::Unseen;
+    }
     let mine = |t: &&Turn| t.role == "user" && !t.pending && t.at >= since_ms;
     let said = |t: &Turn| t.text.trim() == text.trim();
     let own = turns.iter().position(|t| mine(&t) && said(t));
@@ -126,23 +225,16 @@ fn step(state: Option<RunLifecycle>, turns: &[Turn], since_ms: u64, text: &str) 
         return Step::Queued;
     }
     let own = own.or_else(|| turns.iter().position(|t| mine(&t)));
-    let answer = own.and_then(|i| {
-        turns[i + 1..]
-            .iter()
-            .find(|t| t.role == "assistant" && !t.pending)
-            .map(|t| (t.text.clone(), t.at))
+    let answer = own.and_then(|own| {
+        (own + 1..turns.len()).find(|&i| turns[i].role == "assistant" && !turns[i].pending)
     });
-    match (answer, state) {
-        (Some(answer), _) => Step::Done(Some(answer)),
-        (None, None) => Step::Done(None),
-        (None, Some(_)) => Step::Wait,
-    }
+    answer.map_or(Step::Wait, Step::Done)
 }
 
 /// Whether the watch ends at this look with nothing to post: the run has sat stopped for all of
 /// [`NO_ANSWER_GRACE`] with the message neither queued nor answered. `stopped_since` is when that
 /// began, carried from one look to the next and cleared by any look that finds the answer still on
-/// its way.
+/// its way, or can't tell.
 fn gives_up(
     step: &Step,
     state: Option<RunLifecycle>,
@@ -183,7 +275,7 @@ fn drop_record(record: &ConfigFile<Watch>) {
 /// The watch is on record by then. One that couldn't be recorded is watched all the same.
 pub fn spawn(config: &Config, agents: Agents, watch: Watch) {
     let record = put_on_record(config, &watch);
-    start(agents, watch, record);
+    start(agents, Entry::new(watch, record));
 }
 
 /// Take up the watches the last process left on record, each on a thread of its own.
@@ -205,21 +297,26 @@ pub fn recover(
     router_url: &str,
 ) -> Result<Vec<JoinHandle<()>>> {
     let records = records(connections.config());
-    let mut watchers = Vec::new();
+    let mut taken_up = Vec::new();
     for path in records.raw_paths_with_ext(adi_config::MANIFEST_EXT)? {
         let Some(id) = path.file_stem().and_then(std::ffi::OsStr::to_str) else {
             continue;
         };
         let record = records.manifest_file(id);
         match resume(&record, connections, secrets, router_url) {
-            Ok(Some(watch)) => watchers.push(start(agents.clone(), watch, record)),
+            Ok(Some(watch)) => taken_up.push(Entry::new(watch, record)),
             Ok(None) => drop_record(&record),
             Err(e) => {
                 warn!(record = %path.display(), error = %e, "couldn't take up a channel turn's watch; skipping it");
             }
         }
     }
-    Ok(watchers)
+    // Not one by one above: the records come in any order, and a watch that found its answer before
+    // an earlier one was even read would not know to wait for it.
+    Ok(taken_up
+        .into_iter()
+        .map(|entry| start(agents.clone(), entry))
+        .collect())
 }
 
 /// The watch in `record`, with the way to the router filled in again, or `None` if it is not to be
@@ -250,17 +347,19 @@ fn resume(
     Ok(Some(watch))
 }
 
-fn start(agents: Agents, watch: Watch, record: ConfigFile<Watch>) -> JoinHandle<()> {
-    std::thread::spawn(move || run(&agents, &watch, &record, std::thread::sleep))
+fn start(agents: Agents, entry: Entry) -> JoinHandle<()> {
+    std::thread::spawn(move || run(&agents, entry, std::thread::sleep))
 }
 
 /// One watch, from its first look to the end of its record. `sleep` is [`std::thread::sleep`], a
 /// parameter only so that a test need not wait.
-fn run(agents: &Agents, watch: &Watch, record: &ConfigFile<Watch>, sleep: impl Fn(Duration)) {
+fn run(agents: &Agents, entry: Entry, sleep: impl Fn(Duration)) {
+    let Watched { watch, record } = &*entry.0;
     let started = Instant::now();
     let mut poll = FIRST_POLL;
     let mut stopped_since: Option<Instant> = None;
-    let answer = loop {
+    let mut unseen = false;
+    let found = loop {
         sleep(poll);
         poll = (poll * 2).min(MAX_POLL);
         if started.elapsed() > GIVE_UP_AFTER {
@@ -286,17 +385,34 @@ fn run(agents: &Agents, watch: &Watch, record: &ConfigFile<Watch>, sleep: impl F
             Vec::new()
         };
         let look = step(state, &turns, watch.since_ms, &watch.text);
-        if let Step::Done(answer) = look {
-            break answer;
+        if let Step::Done(place) = look {
+            break Some(entry.answer(state, &turns, place));
+        }
+        if look == Step::Unseen && !unseen {
+            unseen = true;
+            warn!(run = %watch.run_id, "a channel turn's run was deleted, or the session store can't be read; looking again until it is too late to answer");
         }
         if gives_up(&look, state, &mut stopped_since, Instant::now()) {
             break None;
         }
     };
-    let answer = answer.and_then(|(text, at)| claim(&watch.run_id, at).then_some(text));
-    if post(watch, answer.as_deref(), sleep) {
-        drop_record(record);
+    if let Some(answer) = &found {
+        let still_watched = |other: &Arc<_>| watched().iter().any(|w| Arc::ptr_eq(w, other));
+        while answer.before.iter().any(still_watched) {
+            sleep(FIRST_POLL);
+        }
     }
+    let answer = found.filter(|answer| claim(&watch.run_id, answer.asked_at));
+    if post(watch, answer.as_ref().map(|a| a.text.as_str()), sleep) {
+        drop_record(record);
+        // Their own watches can be asleep for seconds yet. After a restart in that time nobody
+        // would remember that this answer was theirs too.
+        for other in answer.iter().flat_map(|a| &a.merged) {
+            drop_record(&other.record);
+        }
+    }
+    // Whoever has a later answer for this chat may go ahead now.
+    drop(entry);
 }
 
 /// Clear "thinking…" and post the answer. The clear goes first and unconditionally: the turn is
@@ -311,22 +427,43 @@ fn post(watch: &Watch, answer: Option<&str>, sleep: impl Fn(Duration)) -> bool {
     let Some(text) = answer.filter(|t| !t.trim().is_empty()) else {
         return true;
     };
-    let mut waits = RETRY_AFTER.into_iter();
-    loop {
-        let Err(e) = router.send(
+    let send = || {
+        router.try_send(
             &watch.node_token,
             &watch.connection,
             Some(&watch.thread),
             text,
-        ) else {
+        )
+    };
+    deliver(&watch.connection, send, sleep)
+}
+
+/// Call `send` until it succeeds, as often as [`RETRY_AFTER`] allows; `false` if it never did.
+fn deliver(
+    connection: &str,
+    send: impl Fn() -> std::result::Result<(), SendFailure>,
+    sleep: impl Fn(Duration),
+) -> bool {
+    let mut failures = 0;
+    let mut maybe_posted = 0;
+    let mut waited = Duration::ZERO;
+    loop {
+        let Err(failure) = send() else {
             return true;
         };
-        let Some(wait) = waits.next() else {
-            warn!(connection = %watch.connection, error = %e, "couldn't post a channel turn's answer back; the next start will try again");
+        let wait = RETRY_AFTER[failures.min(RETRY_AFTER.len() - 1)];
+        failures += 1;
+        maybe_posted += usize::from(failure.maybe_posted);
+        if maybe_posted > RETRY_AFTER.len() || waited >= GIVE_UP_AFTER {
+            warn!(%connection, error = %failure.error, "couldn't post a channel turn's answer back; leaving it to the next start");
             return false;
-        };
-        warn!(connection = %watch.connection, error = %e, retry_in = ?wait, "couldn't post a channel turn's answer back");
+        }
+        // Being offline is news while the waits still grow, not every two minutes for hours.
+        if failure.maybe_posted || failures <= RETRY_AFTER.len() {
+            warn!(%connection, error = %failure.error, retry_in = ?wait, "couldn't post a channel turn's answer back");
+        }
         sleep(wait);
+        waited += wait;
     }
 }
 
@@ -338,8 +475,8 @@ mod tests {
     use adi_agents::store::QueueMode;
     use adi_agents::{AgentManifest, Backend, Launch, RunLimits, Sent, SimBlock};
     use serde_json::{Value, json};
-    use std::cell::RefCell;
-    use std::sync::mpsc::Receiver;
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc::{Receiver, channel};
 
     fn turn(role: &str, text: &str, at: u64) -> Turn {
         serde_json::from_value(serde_json::json!({ "role": role, "text": text, "at": at })).unwrap()
@@ -353,8 +490,12 @@ mod tests {
         }
     }
 
-    fn done(text: &str, at: u64) -> Step {
-        Step::Done(Some((text.to_string(), at)))
+    /// What a look that ended the watch would post.
+    fn found(look: &Step, turns: &[Turn]) -> Option<String> {
+        match look {
+            Step::Done(place) => Some(turns[*place].text.clone()),
+            _ => None,
+        }
     }
 
     #[test]
@@ -385,14 +526,10 @@ mod tests {
         ];
         // The first message's watcher, dispatched at 28_900, looking only after both turns ended —
         // and while a third turn may already be running.
-        assert_eq!(
-            step(Some(RunLifecycle::Running), &turns, 28_900, "afafa"),
-            done("you said afafa", 30_154)
-        );
-        assert_eq!(
-            step(Some(RunLifecycle::Finished), &turns, 31_050, "afa"),
-            done("you said afa", 32_651)
-        );
+        let first = step(Some(RunLifecycle::Running), &turns, 28_900, "afafa");
+        assert_eq!(found(&first, &turns).as_deref(), Some("you said afafa"));
+        let second = step(Some(RunLifecycle::Finished), &turns, 31_050, "afa");
+        assert_eq!(found(&second, &turns).as_deref(), Some("you said afa"));
     }
 
     /// Dispatched while the first turn is still running: the second message's user turn is only
@@ -447,10 +584,8 @@ mod tests {
             turn("user", "two", 500),
             turn("assistant", "you said two", 600),
         ]);
-        assert_eq!(
-            step(Some(RunLifecycle::Finished), &turns, 200, "two"),
-            done("you said two", 600)
-        );
+        let look = step(Some(RunLifecycle::Finished), &turns, 200, "two");
+        assert_eq!(found(&look, &turns).as_deref(), Some("you said two"));
     }
 
     #[test]
@@ -473,6 +608,7 @@ mod tests {
         );
         assert!(!gave_up(Step::Wait, RunLifecycle::Running));
         assert!(!gave_up(Step::Queued, RunLifecycle::Waiting));
+        assert!(!gave_up(Step::Unseen, RunLifecycle::Finished));
     }
 
     /// Time spent stopped before the message was seen in the queue is no evidence against the turn
@@ -529,16 +665,87 @@ mod tests {
         ];
         let first = step(Some(RunLifecycle::Finished), &turns, 400, "one");
         let second = step(Some(RunLifecycle::Finished), &turns, 450, "two");
-        assert_eq!(first, done("you said both", 600));
+        assert_eq!(found(&first, &turns).as_deref(), Some("you said both"));
         assert_eq!(second, first);
         let run = format!("merged-{}", std::process::id());
-        assert!(claim(&run, 600), "first watcher posts");
-        assert!(!claim(&run, 600), "second watcher stays quiet");
+        assert!(claim(&run, asked_at(&turns, 1)), "first watcher posts");
+        assert!(
+            !claim(&run, asked_at(&turns, 1)),
+            "second watcher stays quiet"
+        );
     }
 
     #[test]
-    fn a_run_that_vanished_ends_the_watch_with_nothing_to_say() {
-        assert_eq!(step(None, &[], 20, "hi"), Step::Done(None));
+    fn an_answer_waits_for_earlier_ones_and_counts_for_every_message_of_its_turn() {
+        let turns = [
+            turn("user", "one", 100),
+            turn("assistant", "you said one", 200),
+            turn("user", "two", 300),
+            turn("user", "three", 301),
+            turn("assistant", "you said two and three", 400),
+            queued("four"),
+        ];
+        let config = Config::with_root(std::env::temp_dir());
+        let entry = |thread: &str, text: &str, since_ms: u64| {
+            let watch = Watch {
+                agent: "solver".into(),
+                run_id: format!("waits-{}", std::process::id()),
+                connection: "conn-1".into(),
+                thread: thread.into(),
+                router_url: String::new(),
+                node_token: String::new(),
+                text: text.into(),
+                since_ms,
+            };
+            Entry::new(watch, records(&config).manifest_file("never-saved"))
+        };
+        let _others = [
+            entry("chat-1", "one", 90),
+            entry("chat-1", "two", 290),
+            entry("chat-1", "four", 350),
+            entry("chat-2", "one", 90),
+            entry("chat-2", "two", 290),
+        ];
+        let three = entry("chat-1", "three", 291);
+
+        let place = 4;
+        let answer = three.answer(Some(RunLifecycle::Running), &turns, place);
+        let texts = |watches: &[Arc<Watched>]| -> Vec<_> {
+            watches.iter().map(|w| w.watch.text.clone()).collect()
+        };
+        assert_eq!(answer.text, "you said two and three");
+        assert_eq!(texts(&answer.before), ["one"]);
+        assert_eq!(texts(&answer.merged), ["two"]);
+    }
+
+    /// An answer can be read before it is on record, and is listed without a moment until then.
+    #[test]
+    fn an_answer_is_the_same_one_once_it_is_recorded() {
+        let mut turns = vec![
+            turn("user", "one", 500),
+            turn("user", "two", 501),
+            turn("assistant", "you said one and two", 0),
+        ];
+        let unrecorded = asked_at(&turns, 2);
+        turns[2].at = 600;
+        assert_eq!(asked_at(&turns, 2), unrecorded);
+
+        turns.extend([
+            turn("user", "three", 700),
+            turn("assistant", "you said three", 0),
+        ]);
+        assert_ne!(asked_at(&turns, 4), unrecorded);
+    }
+
+    /// Both are what a store that can't be read answers. The first is also what a deleted run looks
+    /// like, but nothing here can tell, and only one of the two is over.
+    #[test]
+    fn a_run_that_is_not_there_to_see_decides_nothing() {
+        assert_eq!(step(None, &[], 20, "hi"), Step::Unseen);
+        assert_eq!(
+            step(Some(RunLifecycle::Finished), &[], 20, "hi"),
+            Step::Unseen
+        );
     }
 
     /// Agents in a store of this test's own, removed with it.
@@ -619,6 +826,40 @@ mod tests {
             }
         }
 
+        /// The next message in the chat of `last`, and the watch dispatch makes for it.
+        fn follow_up(&self, last: &Watch, text: &str) -> Watch {
+            // `since_ms` is all that says which came first, and two real messages are never as close
+            // together as these could be.
+            std::thread::sleep(Duration::from_millis(2));
+            let since_ms = now_ms();
+            self.agents
+                .reply_as("solver", &last.run_id, text, &[], &[], QueueMode::Asap)
+                .unwrap();
+            Watch {
+                text: text.into(),
+                since_ms,
+                ..last.clone()
+            }
+        }
+
+        /// Two follow-ups to `opening` that waited out its answer, and were then asked together and
+        /// got one answer between them.
+        fn merged_turn(&self, opening: &Watch) -> [Watch; 2] {
+            let two = self.follow_up(opening, "two");
+            let three = self.follow_up(&two, "three");
+            self.answer("solver", &opening.run_id, "you said one");
+            // A queue moves only when somebody reads the run.
+            let agent = self.agents.get("solver").unwrap().unwrap();
+            let _ = self.agents.transcript(&agent, &opening.run_id);
+            self.answer("solver", &opening.run_id, "you said two and three");
+            [two, three]
+        }
+
+        /// `watch` on record and known to the others, as it is before its thread starts.
+        fn entry(&self, watch: &Watch) -> Entry {
+            Entry::new(watch.clone(), put_on_record(&self.config(), watch))
+        }
+
         /// What the next start of the service does, up to the last of the watches it takes up.
         /// Returns how many there were.
         fn restart(&self, router_url: &str) -> usize {
@@ -685,29 +926,28 @@ mod tests {
             let runs = store.agents.runs(&agent);
             let state = runs.iter().find(|r| r.run_id == run_id).map(|r| r.state);
             let turns = store.agents.transcript(&agent, &run_id);
-            (state, step(state, &turns, since_ms, "two"))
+            let look = step(state, &turns, since_ms, "two");
+            let answer = found(&look, &turns);
+            (state, look, answer)
         };
         let start = Instant::now();
         let mut stopped_since = None;
         for waited in [Duration::ZERO, NO_ANSWER_GRACE * 2] {
-            let (state, found) = look();
+            let (state, look, _) = look();
             assert_eq!(state, Some(RunLifecycle::Waiting));
             assert!(
-                !gives_up(&found, state, &mut stopped_since, start + waited),
+                !gives_up(&look, state, &mut stopped_since, start + waited),
                 "gave up on a message still in the queue after {waited:?}"
             );
         }
 
         // The slot frees, and the watcher's own look is what starts the queued turn.
         store.answer("busy", &busy, "done");
-        assert_eq!(look(), (Some(RunLifecycle::Running), Step::Wait));
+        assert_eq!(look(), (Some(RunLifecycle::Running), Step::Wait, None));
 
         store.answer("solver", &run_id, "you said two");
-        let (_, found) = look();
-        assert!(
-            matches!(&found, Step::Done(Some((text, _))) if text == "you said two"),
-            "got: {found:?}"
-        );
+        let (_, _, answer) = look();
+        assert_eq!(answer.as_deref(), Some("you said two"));
     }
 
     /// Stopping the service stops its watchers. The runs are processes of their own and go on, so
@@ -732,38 +972,128 @@ mod tests {
         assert!(store.on_record().is_empty(), "{:?}", store.on_record());
     }
 
-    /// Follow-ups that waited out the same answer are asked together and get one answer between
-    /// them, which each of their watches finds.
+    /// Each of the two watches finds the one answer.
     #[test]
     fn an_answer_owed_to_two_messages_is_posted_once_after_a_restart() {
         let store = Store::new("restart-merged");
-        let opening = store.ask("one");
-        let run_id = &opening.run_id;
-        for text in ["two", "three"] {
-            let since_ms = now_ms();
-            store
-                .agents
-                .reply_as("solver", run_id, text, &[], &[], QueueMode::Asap)
-                .unwrap();
-            let text = text.to_string();
-            put_on_record(
-                &store.config(),
-                &Watch {
-                    text,
-                    since_ms,
-                    ..opening.clone()
-                },
-            );
+        for watch in store.merged_turn(&store.ask("one")) {
+            put_on_record(&store.config(), &watch);
         }
-        store.answer("solver", run_id, "you said one");
-        // A queue moves only when somebody reads the run.
-        let agent = store.agents.get("solver").unwrap().unwrap();
-        let _ = store.agents.transcript(&agent, run_id);
-        store.answer("solver", run_id, "you said two and three");
 
         let (url, received) = router(vec![200; 8]);
         assert_eq!(store.restart(&url), 2);
         assert_eq!(posted(&received), ["you said two and three"]);
+        assert!(store.on_record().is_empty(), "{:?}", store.on_record());
+    }
+
+    /// The service can stop while the watch of the other message is asleep. The next one would find
+    /// its record, and no trace of the answer having been posted.
+    #[test]
+    fn an_answer_takes_every_message_it_was_for_off_the_record() {
+        let store = Store::new("merged-record");
+        let (url, received) = router(vec![200; 2]);
+        let mut one = store.ask("one");
+        one.router_url = url;
+        let [two, three] = store.merged_turn(&one);
+        let four = store.follow_up(&three, "four");
+        let [two, three, four] = [two, three, four].map(|watch| store.entry(&watch));
+
+        run(&store.agents, two, |_| {});
+        assert_eq!(posted(&received), ["you said two and three"]);
+        assert!(!three.0.record.exists());
+        assert!(four.0.record.exists(), "it has no answer yet");
+    }
+
+    /// The records are read in no particular order, and every watch looks at the same moment.
+    #[test]
+    fn answers_owed_to_one_chat_are_posted_in_order_after_a_restart() {
+        let store = Store::new("restart-order");
+        let mut watch = store.ask("1");
+        for next in ["2", "3", "4", "5"] {
+            store.answer("solver", &watch.run_id, &format!("answer {}", watch.text));
+            put_on_record(&store.config(), &watch);
+            watch = store.follow_up(&watch, next);
+        }
+
+        let (url, received) = router(vec![200; 8]);
+        assert_eq!(store.restart(&url), 4);
+        assert_eq!(
+            posted(&received),
+            ["answer 1", "answer 2", "answer 3", "answer 4"]
+        );
+    }
+
+    #[test]
+    fn an_answer_waiting_to_be_posted_again_is_not_overtaken_by_the_next() {
+        let store = Store::new("overtaken");
+        let (url, received) = router(vec![200, 503, 200, 200, 200]);
+        let mut one = store.ask("one");
+        one.router_url = url;
+        store.answer("solver", &one.run_id, "you said one");
+        let two = store.follow_up(&one, "two");
+        store.answer("solver", &two.run_id, "you said two");
+        let [one, two] = [one, two].map(|watch| store.entry(&watch));
+
+        let (refused, start_two) = channel();
+        let (two_waits, wait_for_two) = channel();
+        let patience = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let agents = &store.agents;
+            scope.spawn(move || {
+                let looked = Cell::new(false);
+                run(agents, two, |_| {
+                    if looked.replace(true) {
+                        two_waits.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else {
+                        start_two.recv_timeout(patience).unwrap();
+                    }
+                });
+            });
+            run(agents, one, |wait| {
+                if wait == RETRY_AFTER[0] {
+                    refused.send(()).unwrap();
+                    // An error if it didn't wait but went ahead, which the order below then shows.
+                    let _ = wait_for_two.recv_timeout(patience);
+                }
+            });
+        });
+        assert_eq!(
+            posted(&received),
+            ["you said one", "you said one", "you said two"]
+        );
+    }
+
+    /// Every watch opens the store for itself, at its first look. One that can't be opened lists no
+    /// runs, just like one from which the run was deleted.
+    #[test]
+    fn an_answer_survives_a_store_that_cannot_be_read_for_a_while() {
+        let store = Store::new("unreadable");
+        let (url, received) = router(vec![200; 2]);
+        let mut watch = store.ask("hi");
+        watch.router_url = url;
+        store.answer("solver", &watch.run_id, "hello");
+        let entry = store.entry(&watch);
+
+        let sessions = store.root.join("sessions");
+        let aside = store.root.join("sessions-aside");
+        std::fs::rename(&sessions, &aside).unwrap();
+        std::fs::write(&sessions, "in the way").unwrap();
+        std::thread::scope(|scope| {
+            // On a thread of its own because this one has the store open already.
+            scope.spawn(|| {
+                let looks = Cell::new(0);
+                run(&store.agents, entry, |_| {
+                    assert!(looks.get() < 10, "still looking");
+                    if looks.replace(looks.get() + 1) == 2 {
+                        assert_eq!(store.on_record().len(), 1);
+                        std::fs::remove_file(&sessions).unwrap();
+                        std::fs::rename(&aside, &sessions).unwrap();
+                    }
+                });
+            });
+        });
+        assert_eq!(posted(&received), ["hello"]);
         assert!(store.on_record().is_empty(), "{:?}", store.on_record());
     }
 
@@ -812,15 +1142,14 @@ mod tests {
         store.answer("solver", &watch.run_id, "hello");
         let (url, received) = router(vec![200, 503, 200]);
         watch.router_url = url;
-        let record = put_on_record(&store.config(), &watch);
 
         let waits = RefCell::new(Vec::new());
-        run(&store.agents, &watch, &record, |wait| {
+        run(&store.agents, store.entry(&watch), |wait| {
             waits.borrow_mut().push(wait);
         });
         assert_eq!(posted(&received), ["hello", "hello"]);
         assert_eq!(waits.into_inner(), [FIRST_POLL, RETRY_AFTER[0]]);
-        assert!(!record.exists());
+        assert!(store.on_record().is_empty(), "{:?}", store.on_record());
     }
 
     #[test]
@@ -830,11 +1159,10 @@ mod tests {
         store.answer("solver", &watch.run_id, "hello");
         let (url, received) = router(vec![200, 503, 503, 503, 503]);
         watch.router_url = url;
-        let record = put_on_record(&store.config(), &watch);
 
-        run(&store.agents, &watch, &record, |_| {});
+        run(&store.agents, store.entry(&watch), |_| {});
         assert_eq!(posted(&received), ["hello"; RETRY_AFTER.len() + 1]);
-        assert!(record.exists());
+        assert_eq!(store.on_record().len(), 1);
 
         // The next start is a new process, where nobody has claimed the answer yet.
         let mut claimed = POSTED.lock().unwrap();
@@ -846,7 +1174,46 @@ mod tests {
         let (url, received) = router(vec![200; 8]);
         assert_eq!(store.restart(&url), 1);
         assert_eq!(posted(&received), ["hello"]);
-        assert!(!record.exists());
+        assert!(store.on_record().is_empty(), "{:?}", store.on_record());
+    }
+
+    /// `deliver` with a router that fails with each of `failures` in turn, by whether the chat may
+    /// have got the answer, and takes it after that. Returns whether it did, and the waits.
+    fn deliver_after(failures: &[bool]) -> (bool, Vec<Duration>) {
+        let failures = RefCell::new(failures.iter());
+        let waits = RefCell::new(Vec::new());
+        let send = || match failures.borrow_mut().next() {
+            Some(&maybe_posted) => Err(SendFailure {
+                error: Box::new(Error::Http("no luck".into())),
+                maybe_posted,
+            }),
+            None => Ok(()),
+        };
+        let delivered = deliver("chat", send, |wait| waits.borrow_mut().push(wait));
+        (delivered, waits.into_inner())
+    }
+
+    /// Nothing can get into the chat twice while nothing gets as far as the router.
+    #[test]
+    fn a_router_that_cannot_be_reached_is_tried_again_for_hours() {
+        let (delivered, waits) = deliver_after(&[false; 100]);
+        assert!(delivered);
+        assert_eq!(waits.len(), 100);
+        assert_eq!(waits[..3], RETRY_AFTER);
+        assert!(waits[3..].iter().all(|wait| *wait == RETRY_AFTER[2]));
+
+        let (delivered, waits) = deliver_after(&[false; 1000]);
+        assert!(!delivered);
+        let waited: Duration = waits.iter().sum();
+        assert!(waited >= GIVE_UP_AFTER && waited < GIVE_UP_AFTER + RETRY_AFTER[2]);
+    }
+
+    #[test]
+    fn only_attempts_that_may_have_got_through_are_counted() {
+        let offline_first = [vec![false; 20], vec![true; RETRY_AFTER.len()]].concat();
+        assert!(deliver_after(&offline_first).0);
+        let once_too_often = [offline_first, vec![true]].concat();
+        assert!(!deliver_after(&once_too_often).0);
     }
 
     #[test]

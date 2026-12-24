@@ -26,13 +26,16 @@ The CLI and `channel-reply` tool keep working with the control panel stopped.
 `/api/health` identifies the service as `adi-channelsd`.
 
 The service restores one router WebSocket per provider from saved connections and tokens.
-Agent answers are posted by the existing turn watchers. A restart does not lose an answer that
-is still owed: each watch is on record in `channels/state/watches/` until its answer is posted,
-and the next start takes it up again unless the message is more than six hours old. Pending
-questions are polled from bound conversations with delivery checkpoints. One that can't be sent
-is tried again after a second, then at growing intervals of up to ten minutes, for as long as it
-is pending; the log mentions it when that starts and when the interval stops growing. The daemon
-does not read the shared event log or compete with the app's trigger dispatcher.
+Agent answers are posted by the existing turn watchers, in each chat in the order they were
+given. A restart does not lose an answer that is still owed: each watch is on record in
+`channels/state/watches/` until its answer is posted, and the next start takes it up again unless
+the message is more than six hours old. While the router can't be reached, an answer is tried
+again every two minutes for up to six hours. After any other failure the chat may have it all the
+same, so then it is sent four times at most and left to the next start. Pending questions are
+polled from bound conversations with delivery checkpoints. One that can't be sent is tried again
+after a second, then at growing intervals of up to ten minutes, for as long as it is pending; the
+log mentions it when that starts and when the interval stops growing. The daemon does not read
+the shared event log or compete with the app's trigger dispatcher.
 
 ## Router configuration
 

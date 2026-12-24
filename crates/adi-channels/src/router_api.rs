@@ -10,6 +10,8 @@
 //! against a fake router (below), per this task's own instructions, but the fake one is shaped to
 //! match the real one's wire contract exactly.
 
+use std::time::Duration;
+
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -25,10 +27,17 @@ fn ensure_provider() {
         .ok();
 }
 
+/// How long one call may take, and how much of that may go into getting a connection. The second is
+/// shorter so that a network which swallows everything ends a call there: [`SendFailure`] then
+/// knows that nothing was sent, which the other timeout cannot tell.
+const TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn client() -> Result<reqwest::blocking::Client> {
     ensure_provider();
     reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|e| Error::Http(e.to_string()))
 }
@@ -80,6 +89,16 @@ struct SetThinkingRequest<'a> {
 #[derive(Debug, Serialize)]
 struct DisconnectRequest<'a> {
     connection: &'a str,
+}
+
+/// Why [`RouterApi::try_send`] failed, and what that means for sending the text once more.
+#[derive(Debug)]
+pub(crate) struct SendFailure {
+    pub error: Box<Error>,
+    /// Whether the chat may have the text all the same, in full or in part: the router's answer can
+    /// get lost, and it posts a long text as several messages. `false` when there was no connection
+    /// to the router to send it over.
+    pub maybe_posted: bool,
 }
 
 /// How [`RouterApi::disconnect`] ended. Either way the router no longer has the connection.
@@ -180,7 +199,24 @@ impl RouterApi {
         thread: Option<&str>,
         text: &str,
     ) -> Result<()> {
-        let response = client()?
+        self.try_send(node_token, connection, thread, text)
+            .map_err(|failure| *failure.error)
+    }
+
+    /// [`Self::send`] for a caller that will try again: the router cannot tell a repeat from a new
+    /// message, so it matters whether the first one got there.
+    pub(crate) fn try_send(
+        &self,
+        node_token: &str,
+        connection: &str,
+        thread: Option<&str>,
+        text: &str,
+    ) -> std::result::Result<(), SendFailure> {
+        let client = client().map_err(|e| SendFailure {
+            error: Box::new(e),
+            maybe_posted: false,
+        })?;
+        let response = client
             .post(format!("{}/send", self.base_url))
             .bearer_auth(node_token)
             .json(&SendRequest {
@@ -189,11 +225,17 @@ impl RouterApi {
                 thread,
             })
             .send()
-            .map_err(|e| Error::Http(e.to_string()))?;
+            .map_err(|e| SendFailure {
+                error: Box::new(Error::Http(e.to_string())),
+                maybe_posted: !e.is_connect(),
+            })?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().unwrap_or_default();
-            return Err(Error::Router(format!("send failed ({status}): {body}")));
+            return Err(SendFailure {
+                error: Box::new(Error::Router(format!("send failed ({status}): {body}"))),
+                maybe_posted: true,
+            });
         }
         Ok(())
     }
@@ -452,6 +494,20 @@ mod tests {
         RouterApi::new(base)
             .send("node-token", "conn-1", Some("C123"), "hello back")
             .expect("send");
+    }
+
+    #[test]
+    fn a_failed_send_tells_whether_the_chat_may_have_the_text() {
+        // Port 1 is privileged, and nothing listens there.
+        let refused = "http://127.0.0.1:1".to_string();
+        let answers_502 = fake_router("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        let hangs_up = fake_router("");
+        for (base, maybe_posted) in [(refused, false), (answers_502, true), (hangs_up, true)] {
+            let failure = RouterApi::new(&base)
+                .try_send("node-token", "conn-1", None, "hello back")
+                .expect_err("should fail");
+            assert_eq!(failure.maybe_posted, maybe_posted, "{base}: {failure:?}");
+        }
     }
 
     #[test]
