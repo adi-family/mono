@@ -4,7 +4,7 @@
 
 > The WORKFLOWS engine (ADI-MONO-141 §E): discovers the TypeScript workflow files under `workflows/` and `projects/<id>/workflows/`, starts a run when their `on: schedule(cron, tz) | event(pattern, where?) | manual()` fires, pours its row + root task + `adi.workflows.run.started` event, and drives it — a fresh `bun` process per attempt, relaying each `ctx` checkpoint (step/task/run/waitFor/sleep/ask) over a line-delimited JSON pipe, journaling every resolution so replay is instant and an unresolved checkpoint just suspends the attempt cleanly — through to `adi.workflows.run.completed/failed`. See the crate docs.
 
-23 structs · 9 enums · 1 type alias across 13 files.
+25 structs · 9 enums · 1 type alias across 14 files.
 
 ## Index
 
@@ -14,8 +14,9 @@
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/event.rs`](#srceventrs) — `WorkflowRunStarted`, `WorkflowRunCompleted`, `WorkflowRunFailed`
 - [`src/lib.rs`](#srclibrs) — `StartedRun`, `Engine`, `RanAttempt`, `WorkflowListing`
+- [`src/pin.rs`](#srcpinrs) — `Version`
 - [`src/pour.rs`](#srcpourrs) — `WorkflowRunPourer`
-- [`src/readiness.rs`](#srcreadinessrs) — `Entry`, `Readiness`, `Signal`
+- [`src/readiness.rs`](#srcreadinessrs) — `Entry`, `Memory`, `Readiness`, `Signal`
 - [`src/rpc.rs`](#srcrpcrs) — `Request`
 - [`src/source.rs`](#srcsourcers) — `WorkflowScheduleSource`
 - [`src/starters.rs`](#srcstartersrs) — `Started`, `EventPattern`
@@ -128,6 +129,7 @@ struct CacheEntry {
     mtime: SystemTime,
     len: u64,
     shape: WorkflowShape,
+    provisional_since: Option<Instant>,
 }
 ```
 
@@ -293,6 +295,22 @@ pub struct WorkflowListing {
 
 ---
 
+## `src/pin.rs`
+
+### struct `Version`
+
+What a run of a workflow file executes if it starts now.
+
+```rust
+#[derive(Debug)]
+pub(crate) struct Version {
+    content: Vec<u8>,
+    is_bundle: bool,
+}
+```
+
+---
+
 ## `src/pour.rs`
 
 ### struct `WorkflowRunPourer`
@@ -321,13 +339,25 @@ What's remembered about one run's last attempt — see the module doc for why th
 #[derive(Debug)]
 enum Entry {
     Attempted {
-        fingerprint: u64,
+        known: Signal,
         last_attempt: Instant,
     },
     Held {
         failures: usize,
         until: Instant,
     },
+}
+```
+
+### struct `Memory`
+
+Everything that is remembered, by run key.
+
+```rust
+#[derive(Debug, Default)]
+struct Memory {
+    entries: HashMap<String, Entry>,
+    found: HashMap<String, Signal>,
 }
 ```
 
@@ -339,17 +369,21 @@ The per-run attempt-worthiness cache — one per `crate::Engine`, shared (behind
 #[derive(Debug)]
 pub(crate) struct Readiness {
     safety_interval: Duration,
-    entries: Mutex<HashMap<String, Entry>>,
+    memory: Mutex<Memory>,
 }
 ```
 
 ### struct `Signal`
 
-What a run looks like right now: a hash of everything `Readiness::due` treats as "changed" (never read back out except to compare against an earlier `Signal`'s own hash, so what's actually hashed only has to be *consistent*, never meaningful on its own), plus the earliest deadline a pending checkpoint has told the host about so far, if any.
+What a run looks like right now: everything `Readiness::due` treats as "changed", plus the earliest deadline a pending checkpoint has told the host about so far, if any.
 
 ```rust
+#[derive(Debug)]
 struct Signal {
-    fingerprint: u64,
+    tasks: HashMap<String, u64>,
+    children: (i64, i64),
+    pending: Vec<(String, serde_json::Value)>,
+    log_head: u64,
     deadline_ms: Option<u64>,
 }
 ```

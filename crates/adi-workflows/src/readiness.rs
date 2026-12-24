@@ -7,11 +7,12 @@
 //!
 //! Every signal [`Readiness::due`] reads — a run's own tasks, the runs it has caused, its pending
 //! checkpoints, the event log's position — comes straight from the real stores, fresh, every time
-//! a decision actually matters. What's remembered here (a fingerprint of those signals, and when a
-//! run was last attempted) only ever answers "is it worth spawning `bun` to find out again right
-//! now" — never "what state is this run in". Losing it (a process restart; it's never persisted)
-//! costs exactly one extra attempt per run on the very next sweep, not a wrong answer: every run
-//! simply looks never-attempted again, which [`Readiness::due`] already treats as due.
+//! a decision actually matters. What's remembered here (those signals as a run's last attempt can
+//! have known them, and when that attempt was) only ever answers "is it worth spawning `bun` to
+//! find out again right now" — never "what state is this run in". Losing it (a process restart;
+//! it's never persisted) costs exactly one extra attempt per run on the very next sweep, not a
+//! wrong answer: every run simply looks never-attempted again, which [`Readiness::due`] already
+//! treats as due.
 //!
 //! The signals a waiting run can change by, and what each becomes here:
 //! - a task with `workflow_run` = this run changed → each task's own `status`/`result`/
@@ -20,23 +21,33 @@
 //!   shows up without a separate case; and it covers "just rewound", since a rewind always
 //!   reopens the root task.
 //! - a child run finished → [`crate::store::WorkflowStore::children_signature`].
-//! - the event log advanced past a pending `ctx.waitFor` → folded in only when a pending
-//!   checkpoint actually recorded a `since_seq` (see `attempt.rs`'s `on_wait_for`).
+//! - the event log advanced past a pending `ctx.waitFor` → how far it goes, read only when a
+//!   pending checkpoint actually recorded a `since_seq` (see `attempt.rs`'s `on_wait_for`).
 //! - a pending sleep/timeout deadline passed → read directly from [`crate::store::StepRecord`]'s
 //!   own pending markers (`until_ms`, or `started_at_ms` + `timeout_ms`) and checked against the
 //!   wall clock on every call, never cached as a fixed instant to later question.
 //! - "just poured" → a `run_key` [`Readiness::due`] has never seen (or whose entry was cleared
-//!   when the run last finished) has no cached fingerprint, so it is due unconditionally.
+//!   when the run last finished) has nothing to be compared with, so it is due unconditionally.
 //!
 //! A safety interval ([`SAFETY_INTERVAL`]) re-attempts a run regardless of all of the above, in
 //! case a signal this cache doesn't model (or a bug in it) silently missed a real change.
 //!
+//! # What an attempt cannot have known
+//!
+//! Nobody else stops while an attempt is under way. A task finished, a child run ended or an event
+//! emitted after the attempt has looked is in the stores by the time it is over, but nothing has
+//! seen it. Remembered along with the rest, it would never look new, and the run would sleep on it
+//! until the safety interval. So what is remembered is what [`Readiness::due`] found before the
+//! attempt, together with what the attempt itself has added ([`Signal::known_to_attempt`]).
+//! Anything else that is different by then has the run attempted once more. If the attempt did see
+//! it after all, that one finds nothing to do.
+//!
 //! # The backoff gate (ADI-MONO-151)
 //!
 //! A run backing off from a transient `bun` crash ([`RunRow::next_attempt_at`] set) is handled
-//! before any of the above, not folded into the fingerprint: while armed, it is due if and only
-//! if that deadline has passed — overriding a fingerprint change, the safety interval, and even
-//! "never attempted before", since the whole point of backing off is pacing retries regardless of
+//! before any of the above, not as one more signal: while armed, it is due if and only if that
+//! deadline has passed — overriding a changed signal, the safety interval, and even "never
+//! attempted before", since the whole point of backing off is pacing retries regardless of
 //! anything else that might also be true. Reading `next_attempt_at` straight off the run row
 //! (rather than anything cached in memory) is also what makes the backoff survive a restart:
 //! there is no "never seen this `run_key`" special case for it to fall through.
@@ -55,7 +66,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use adi_events::Events;
-use adi_tasks::Tasks;
+use adi_tasks::{TaskStatus, Tasks};
 
 use crate::attempt::CRASH_BACKOFF;
 use crate::store::{RunRow, WorkflowStore};
@@ -68,13 +79,21 @@ pub(crate) const SAFETY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// performance cache.
 #[derive(Debug)]
 enum Entry {
-    /// The attempt went as far as the run could go, and these are the signals it left behind.
+    /// The attempt went as far as the run could go, and this is all that it can have known.
     Attempted {
-        fingerprint: u64,
+        known: Signal,
         last_attempt: Instant,
     },
     /// A store failed under it, for the `failures`th time in a row.
     Held { failures: usize, until: Instant },
+}
+
+/// Everything that is remembered, by run key.
+#[derive(Debug, Default)]
+struct Memory {
+    entries: HashMap<String, Entry>,
+    /// What [`Readiness::due`] found of the runs it returned, until their attempts are recorded.
+    found: HashMap<String, Signal>,
 }
 
 /// The per-run attempt-worthiness cache — one per [`crate::Engine`], shared (behind an `Arc`, on
@@ -83,7 +102,7 @@ enum Entry {
 #[derive(Debug)]
 pub(crate) struct Readiness {
     safety_interval: Duration,
-    entries: Mutex<HashMap<String, Entry>>,
+    memory: Mutex<Memory>,
 }
 
 impl Readiness {
@@ -96,7 +115,7 @@ impl Readiness {
     pub(crate) fn with_safety_interval(safety_interval: Duration) -> Self {
         Self {
             safety_interval,
-            entries: Mutex::new(HashMap::new()),
+            memory: Mutex::default(),
         }
     }
 
@@ -113,10 +132,11 @@ impl Readiness {
     ) -> Vec<RunRow> {
         let now = Instant::now();
         let now_ms = crate::now_ms();
-        let entries = self.lock();
-        runs.iter()
+        let mut memory = self.lock();
+        let due: Vec<RunRow> = runs
+            .iter()
             .filter(|run| {
-                let entry = entries.get(&run.run_key);
+                let entry = memory.entries.get(&run.run_key);
                 if let Some(Entry::Held { until, .. }) = entry {
                     return now >= *until;
                 }
@@ -124,29 +144,34 @@ impl Readiness {
                     return now_ms >= at;
                 }
                 let Some(Entry::Attempted {
-                    fingerprint,
+                    known,
                     last_attempt,
                 }) = entry
                 else {
                     return true;
                 };
                 let signal = Signal::of(tasks, store, events, run);
-                signal.fingerprint != *fingerprint
+                signal.has_news_since(known)
                     || signal
                         .deadline_ms
                         .is_some_and(|deadline| now_ms >= deadline)
                     || now.duration_since(*last_attempt) >= self.safety_interval
             })
             .cloned()
-            .collect()
+            .collect();
+        for run in &due {
+            let signal = Signal::of(tasks, store, events, run);
+            memory.found.insert(run.run_key.clone(), signal);
+        }
+        due
     }
 
-    /// Call once right after attempting `run`, whatever the outcome — refreshes this run's cached
-    /// memory to match the state the attempt actually left behind (never the state from before
-    /// it), or drops the entry entirely once the run has reached a terminal state, since a
-    /// finished run is never checked again (and, were it later rewound, ought to look exactly like
-    /// a run `due` has never seen). An attempt with no outcome, because a store failed under it,
-    /// goes to [`hold`](Self::hold) instead.
+    /// Call once right after attempting a `run` that [`due`](Self::due) returned, whatever the
+    /// outcome — refreshes this run's cached memory to what the attempt can have known, or drops
+    /// the entry entirely once the run has reached a terminal state, since a finished run is never
+    /// checked again (and, were it later rewound, ought to look exactly like a run `due` has never
+    /// seen). An attempt with no outcome, because a store failed under it, goes to
+    /// [`hold`](Self::hold) instead.
     pub(crate) fn record_attempt(
         &self,
         tasks: &Tasks,
@@ -155,16 +180,21 @@ impl Readiness {
         run: &RunRow,
         finished: bool,
     ) {
-        let mut entries = self.lock();
+        let mut memory = self.lock();
+        memory.entries.remove(&run.run_key);
+        let before = memory.found.remove(&run.run_key);
         if finished {
-            entries.remove(&run.run_key);
             return;
         }
-        let signal = Signal::of(tasks, store, events, run);
-        entries.insert(
+        // Without it nothing says what the attempt can have known, and the run stays due.
+        let Some(before) = before else {
+            return;
+        };
+        let after = Signal::of(tasks, store, events, run);
+        memory.entries.insert(
             run.run_key.clone(),
             Entry::Attempted {
-                fingerprint: signal.fingerprint,
+                known: after.known_to_attempt(before),
                 last_attempt: Instant::now(),
             },
         );
@@ -174,7 +204,7 @@ impl Readiness {
     /// attempt. Keeps `run_key` from being due for a while, and answers how long: the waits of
     /// [`CRASH_BACKOFF`] in turn, and then its last one for as long as the store keeps failing.
     pub(crate) fn hold(&self, run_key: &str) -> Duration {
-        let mut entries = self.lock();
+        let entries = &mut self.lock().entries;
         let before = match entries.get(run_key) {
             Some(Entry::Held { failures, .. }) => *failures,
             _ => 0,
@@ -190,49 +220,47 @@ impl Readiness {
         wait
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
-        self.entries
+    fn lock(&self) -> std::sync::MutexGuard<'_, Memory> {
+        self.memory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-/// What a run looks like right now: a hash of everything [`Readiness::due`] treats as "changed"
-/// (never read back out except to compare against an earlier `Signal`'s own hash, so what's
-/// actually hashed only has to be *consistent*, never meaningful on its own), plus the earliest
-/// deadline a pending checkpoint has told the host about so far, if any.
+/// What a run looks like right now: everything [`Readiness::due`] treats as "changed", plus the
+/// earliest deadline a pending checkpoint has told the host about so far, if any.
+#[derive(Debug)]
 struct Signal {
-    fingerprint: u64,
+    /// The run's own tasks by id, each as a [`task_state`].
+    tasks: HashMap<String, u64>,
+    /// See [`WorkflowStore::children_signature`].
+    children: (i64, i64),
+    pending: Vec<(String, serde_json::Value)>,
+    /// How far the event log goes, or 0 if no pending checkpoint waits for an event.
+    log_head: u64,
     deadline_ms: Option<u64>,
 }
 
 impl Signal {
     fn of(tasks: &Tasks, store: &WorkflowStore, events: &Events, run: &RunRow) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-
         // A read failure here (store unreachable, mid-migration, …) must never silently wedge a
-        // run — folding in an empty signature just means this sweep compares against "no tasks",
-        // which is wrong at most in the direction of "attempt it", never "skip it forever".
-        for (id, status, result, give_up_reason) in tasks
+        // run — an empty answer just means this sweep compares against "no tasks", which is wrong
+        // at most in the direction of "attempt it", never "skip it forever".
+        let tasks = tasks
             .workflow_run_signature(&run.run_key)
             .unwrap_or_default()
-        {
-            id.hash(&mut hasher);
-            status.as_str().hash(&mut hasher);
-            result.map(|v| v.to_string()).hash(&mut hasher);
-            give_up_reason.hash(&mut hasher);
-        }
-        store
-            .children_signature(&run.run_key)
-            .unwrap_or((0, 0))
-            .hash(&mut hasher);
+            .into_iter()
+            .map(|(id, status, result, give_up_reason)| {
+                let state = task_state(status, result.as_ref(), give_up_reason.as_deref());
+                (id, state)
+            })
+            .collect();
+        let children = store.children_signature(&run.run_key).unwrap_or((0, 0));
+        let pending = store.list_pending(&run.run_key).unwrap_or_default();
 
         let mut deadline_ms = None;
         let mut waiting_on_events = false;
-        for (step_key, state) in store.list_pending(&run.run_key).unwrap_or_default() {
-            step_key.hash(&mut hasher);
-            state.to_string().hash(&mut hasher);
+        for (_, state) in &pending {
             if state.get("since_seq").is_some() {
                 waiting_on_events = true;
             }
@@ -251,17 +279,74 @@ impl Signal {
             };
             deadline_ms = min_deadline(deadline_ms, task_deadline);
         }
-        // Only folded in when something is actually blocked on the log's position — otherwise
-        // every run in the system would look "changed" on every event anyone emits.
-        if waiting_on_events {
-            events.head().unwrap_or(0).hash(&mut hasher);
-        }
+        // Only read when something is actually blocked on the log's position — otherwise every run
+        // in the system would look "changed" on every event anyone emits.
+        let log_head = if waiting_on_events {
+            events.head().unwrap_or(0)
+        } else {
+            0
+        };
 
         Self {
-            fingerprint: hasher.finish(),
+            tasks,
+            children,
+            pending,
+            log_head,
             deadline_ms,
         }
     }
+
+    /// What an attempt can have known that found the run like `before` and left it like this.
+    ///
+    /// Not simply this, which has everything in it that others did behind the attempt's back. And
+    /// not simply `before`, or a run would be attempted again for every task and every marker that
+    /// its own attempt creates.
+    fn known_to_attempt(self, before: Self) -> Self {
+        let mut tasks = before.tasks;
+        for id in self.tasks.into_keys() {
+            // One that is new is the attempt's own, and that is how it created it.
+            tasks
+                .entry(id)
+                .or_insert_with(|| task_state(TaskStatus::Open, None, None));
+        }
+        // A wait reads the log to its end and leaves that position on its marker. If the marker
+        // could not be saved, it is behind from then on, and the run would be due on every sweep.
+        let read_to = self
+            .pending
+            .iter()
+            .filter_map(|(_, state)| state.get("since_seq")?.as_u64())
+            .fold(before.log_head, u64::max);
+        Self {
+            tasks,
+            children: before.children,
+            log_head: read_to,
+            ..self
+        }
+    }
+
+    /// Whether there is anything here that is not in `known`.
+    fn has_news_since(&self, known: &Self) -> bool {
+        self.tasks != known.tasks
+            || self.children != known.children
+            || self.pending != known.pending
+            // A log that has become shorter, because old events were dropped, has nothing new.
+            || self.log_head > known.log_head
+    }
+}
+
+/// A hash of all that [`Readiness::due`] looks at in a task. It is only ever compared with another
+/// one, and a result can be too long to keep a copy of.
+fn task_state(
+    status: TaskStatus,
+    result: Option<&serde_json::Value>,
+    give_up_reason: Option<&str>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    status.as_str().hash(&mut hasher);
+    result.map(ToString::to_string).hash(&mut hasher);
+    give_up_reason.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn min_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -352,7 +437,7 @@ mod tests {
         assert_eq!(waits, [30, 120, 600, 600]);
         assert!(!is_due(), "held, whatever else would make it due");
 
-        readiness.lock().insert(
+        readiness.lock().entries.insert(
             "r@1".to_string(),
             Entry::Held {
                 failures: 4,

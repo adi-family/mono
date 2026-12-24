@@ -1004,6 +1004,7 @@ fn format_duration_ms(ms: u64) -> String {
 mod tests {
     use super::*;
     use crate::Engine;
+    use crate::readiness::Readiness;
     use adi_config::Config;
     use serde_json::json;
 
@@ -2799,14 +2800,8 @@ mod tests {
         std::fs::remove_dir_all(config.root()).ok();
     }
 
-    /// The first marker has to be saved, and any later one is a saving. An attempt that ended over
-    /// one of those would keep the run from being looked at for up to ten minutes.
-    #[test]
-    fn a_wait_whose_marker_cannot_be_moved_still_finds_its_event() {
-        let config = scratch("wait-stays");
-        let (attempt, run) = attempt_with_no_harness(&config);
-        assert_eq!(wait_for_mine(&attempt, &run), json!({"state": "pending"}));
-        rusqlite::Connection::open(attempt.store.dir().join("workflows.db"))
+    fn keep_markers_where_they_are(store: &WorkflowStore) {
+        rusqlite::Connection::open(store.dir().join("workflows.db"))
             .and_then(|db| {
                 db.execute_batch(
                     "CREATE TRIGGER stuck BEFORE UPDATE ON step_pending \
@@ -2814,6 +2809,16 @@ mod tests {
                 )
             })
             .expect("a marker that cannot be moved");
+    }
+
+    /// The first marker has to be saved, and any later one is a saving. An attempt that ended over
+    /// one of those would keep the run from being looked at for up to ten minutes.
+    #[test]
+    fn a_wait_whose_marker_cannot_be_moved_still_finds_its_event() {
+        let config = scratch("wait-stays");
+        let (attempt, run) = attempt_with_no_harness(&config);
+        assert_eq!(wait_for_mine(&attempt, &run), json!({"state": "pending"}));
+        keep_markers_where_they_are(&attempt.store);
 
         finish_others(&attempt.events);
         assert_eq!(wait_for_mine(&attempt, &run), json!({"state": "pending"}));
@@ -2822,6 +2827,139 @@ mod tests {
             wait_for_mine(&attempt, &run),
             json!({"state": "ok", "value": {"id": "mine"}})
         );
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// The sweeps over one run, with the test in the place of its harness.
+    struct Sweeps {
+        readiness: Readiness,
+        attempt: Attempt,
+        run: RunRow,
+    }
+
+    impl Sweeps {
+        fn over_a_new_run(config: &Config) -> Self {
+            let (attempt, run) = attempt_with_no_harness(config);
+            Self {
+                readiness: Readiness::new(),
+                attempt,
+                run,
+            }
+        }
+
+        fn is_due(&self) -> bool {
+            let Self {
+                readiness,
+                attempt,
+                run,
+            } = self;
+            let runs = std::slice::from_ref(run);
+            let due = readiness.due(&attempt.tasks, &attempt.store, &attempt.events, runs);
+            !due.is_empty()
+        }
+
+        /// An attempt that gets as far as `checkpoint`, and the state that is the answer to it.
+        /// `meanwhile` happens between that answer and the end of the attempt.
+        fn attempt(&self, checkpoint: &Value, meanwhile: impl FnOnce(&Attempt)) -> Value {
+            let Self {
+                readiness,
+                attempt,
+                run,
+            } = self;
+            let request = serde_json::from_value(checkpoint.clone()).expect("a request");
+            let reply = attempt.dispatch(run, &request).expect("a reply");
+            meanwhile(attempt);
+            readiness.record_attempt(&attempt.tasks, &attempt.store, &attempt.events, run, false);
+            reply["state"].clone()
+        }
+    }
+
+    /// Nobody waits for an attempt to be over before they finish the task that it has looked at.
+    #[test]
+    fn what_comes_after_an_attempt_has_looked_has_the_run_attempted_again() {
+        let finish_task = |attempt: &Attempt| {
+            let task = attempt.tasks.find_step("r@1", "k").expect("read");
+            let id = task.expect("the step's task").task.id;
+            attempt.tasks.complete(&id, None).expect("complete");
+        };
+        let finish_child = |attempt: &Attempt| {
+            let child = attempt.store.get_run("kid@r@1/k").expect("read");
+            attempt.finalize(&child.expect("a child run"), &Outcome::Completed(json!(1)));
+        };
+        let emit = |attempt: &Attempt| finish_mine(&attempt.events);
+        for (tag, checkpoint, happens) in [
+            (
+                "late-task",
+                json!({"type": "task", "key": "k", "title": "review", "person": "igor"}),
+                &finish_task as &dyn Fn(&Attempt),
+            ),
+            (
+                "late-child",
+                json!({"type": "run", "key": "k", "workflow": "kid"}),
+                &finish_child,
+            ),
+            (
+                "late-event",
+                json!({"type": "waitFor", "key": "k", "event": "test.done"}),
+                &emit,
+            ),
+        ] {
+            let config = scratch(tag);
+            write_workflow(&config, "kid.ts", "export const on = [];\n");
+            let sweeps = Sweeps::over_a_new_run(&config);
+
+            assert!(sweeps.is_due(), "{tag}");
+            assert_eq!(sweeps.attempt(&checkpoint, happens), "pending", "{tag}");
+            assert!(sweeps.is_due(), "{tag}: no attempt has seen it");
+            assert_eq!(sweeps.attempt(&checkpoint, |_| {}), "ok", "{tag}");
+            assert!(!sweeps.is_due(), "{tag}: nothing has happened since");
+            std::fs::remove_dir_all(config.root()).ok();
+        }
+    }
+
+    /// Others may write to the log every second, and then one attempt too many is one a second.
+    #[test]
+    fn a_wait_is_not_attempted_again_for_events_it_has_passed_over() {
+        let config = scratch("wait-passed-over");
+        let sweeps = Sweeps::over_a_new_run(&config);
+        let events = &sweeps.attempt.events;
+        let wait = json!({"type": "waitFor", "key": "k", "event": "test.done"});
+        let look = || assert_eq!(sweeps.attempt(&wait, |_| {}), "pending");
+        let emit = || events.emit("test.other", "{}").expect("emit");
+        assert!(sweeps.is_due());
+        look();
+        assert!(!sweeps.is_due(), "it has only just begun to wait");
+
+        emit();
+        assert!(sweeps.is_due());
+        emit();
+        look();
+        assert!(!sweeps.is_due(), "it has seen the second one as well");
+
+        keep_markers_where_they_are(&sweeps.attempt.store);
+        emit();
+        assert!(sweeps.is_due());
+        look();
+        assert!(!sweeps.is_due(), "it has, though its marker is behind");
+
+        let head = events.head().expect("head");
+        events.ack("reader", head).expect("ack");
+        events.retain(Duration::ZERO).expect("drop what is read");
+        assert_eq!(events.head().expect("head"), 0);
+        assert!(!sweeps.is_due(), "there is nothing left to see");
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// Giving up on the task looks the same whoever does it, so the run is due once more for that.
+    #[test]
+    fn a_timeout_has_the_run_attempted_once_more_and_not_on_every_sweep() {
+        let config = scratch("timeout-settles");
+        let sweeps = Sweeps::over_a_new_run(&config);
+        let task = json!({"type": "task", "key": "k", "title": "review", "timeoutMs": 0});
+        for due in [true, true, false] {
+            assert_eq!(sweeps.is_due(), due);
+            assert_eq!(sweeps.attempt(&task, |_| {}), "timed_out");
+        }
         std::fs::remove_dir_all(config.root()).ok();
     }
 
