@@ -266,7 +266,14 @@ export function EmbedMessanger() {
       if (isProgrammatic) throw new Error("Message cannot be empty.");
       return;
     }
+    // ChatComposer empties its box before `onSend` and restores it only if `onSend` rejects. Ours
+    // never does, or the composer would add an error line of its own to this page's. A draft that
+    // the host page prefilled meanwhile stays.
+    const restoreDraft = () => {
+      if (!isProgrammatic) setDraft((current) => current || draft);
+    };
     if (sendingRef.current) {
+      restoreDraft();
       throw new Error("A message is already being sent.");
     }
     let text = rawText;
@@ -305,6 +312,7 @@ export function EmbedMessanger() {
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
       }
     } catch (err) {
+      restoreDraft();
       setSendError(err instanceof Error ? err.message : "Failed to send message.");
       throw err;
     } finally {

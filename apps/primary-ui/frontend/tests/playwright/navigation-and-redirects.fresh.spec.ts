@@ -78,6 +78,21 @@ test.describe("Navigation, legacy redirects & secondary surfaces — isolated ad
     }
   });
 
+  test("keeps the typed message in the embedded messenger when it cannot be sent", async ({
+    page,
+    freshAdi,
+  }) => {
+    // The address names an agent, which enables the composer, and there is no such agent to start.
+    await page.goto(`${freshAdi.origin}/embed/messenger?agent=nobody`);
+    const composer = page.locator('[data-slot="chat-composer-input"]');
+    await composer.click();
+    await page.keyboard.type("Please check the release notes.");
+    await page.keyboard.press("Enter");
+
+    await expect(page.getByRole("alert")).toHaveText("no such agent: nobody");
+    await expect(composer).toHaveText("Please check the release notes.");
+  });
+
   test("renders the animated ADI hex PageLoader while a lazy route chunk is loading", async ({
     page,
     freshAdi,
