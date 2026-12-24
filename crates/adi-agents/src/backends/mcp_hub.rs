@@ -298,6 +298,12 @@ impl Client {
     ///
     /// A connection that broke under the request is dropped, so the next request starts a new one
     /// instead of failing the same way for the rest of the turn.
+    ///
+    /// A request whose deadline is over by the time it gets here is not sent. That time went on
+    /// waiting for this client, behind another call or an earlier page of the same listing, and
+    /// says nothing about the server. Sending the request could only end in a timeout, and a
+    /// timeout counts as a broken connection: the process every other caller shares would be
+    /// killed for it.
     fn request(
         &mut self,
         method: &str,
@@ -305,6 +311,12 @@ impl Client {
         deadline: Instant,
     ) -> Result<Value, String> {
         let id = self.server.id.clone();
+        if left(deadline).is_err() {
+            return Err(format!(
+                "this call's deadline passed before the MCP server {id} was free, so {method} was \
+                 not sent"
+            ));
+        }
         if self.link.is_none() {
             self.link = Some(
                 self.connect(deadline)
@@ -908,11 +920,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A command that is not on the machine is said in those words.
+    /// A call whose deadline passed before it got to the server is not sent. It could only time
+    /// out, and a request that times out costs everybody the process and what it remembers.
     #[test]
-    fn a_server_that_cannot_be_started_says_so() {
-        let dir = scratch("stdio-missing");
-        let hub = Hub::new(
+    fn a_call_past_its_deadline_is_not_sent_and_leaves_the_server_running() {
+        let dir = scratch("stdio-late");
+        let hub = stdio_hub(&dir);
+        let count = |deadline| hub.call("fake", "count", &json!({}), deadline);
+
+        assert_eq!(count(soon()).expect("count").text, "1");
+        let late = count(Instant::now()).expect_err("there was no time left for it");
+        assert_eq!(
+            count(soon()).expect("count").text,
+            "2",
+            "the process that ran the first call, which never saw the late one"
+        );
+        assert!(late.contains("tools/call was not sent"), "{late}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hub with one server whose command is not on the machine.
+    fn missing_hub(dir: &Path) -> Hub {
+        Hub::new(
             vec![ResolvedMcpServer {
                 id: "gone".to_string(),
                 transport: ResolvedTransport::Stdio {
@@ -921,8 +950,33 @@ mod tests {
                     env: BTreeMap::new(),
                 },
             }],
-            &dir,
-        );
+            dir,
+        )
+    }
+
+    /// Nor is a server started for one, whichever request it is. The command here does not exist,
+    /// so the error would say that had it been tried.
+    #[test]
+    fn a_call_past_its_deadline_does_not_start_a_server() {
+        let dir = scratch("stdio-late-start");
+        let hub = missing_hub(&dir);
+        for late in [
+            hub.list("gone", Instant::now()),
+            hub.list_resources("gone", Instant::now()),
+            hub.read_resource("gone", "ui://a/b", Instant::now()),
+            hub.call_raw("gone", "echo", &json!({}), Instant::now()),
+        ] {
+            let late = late.expect_err("there was no time left for it");
+            assert!(late.contains("was not sent"), "{late}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command that is not on the machine is said in those words.
+    #[test]
+    fn a_server_that_cannot_be_started_says_so() {
+        let dir = scratch("stdio-missing");
+        let hub = missing_hub(&dir);
         let err = hub.list("gone", soon()).expect_err("nothing to start");
         assert!(
             err.contains("couldn't connect to the MCP server gone"),
