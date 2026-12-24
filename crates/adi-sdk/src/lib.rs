@@ -40,9 +40,9 @@ pub fn ensure_client(config: &Config) -> std::io::Result<PathBuf> {
 /// Put `files`, each a name and its contents, into `dir`. One that holds just that already is left
 /// alone.
 ///
-/// A file is replaced by renaming a finished one over it, never written to. Two builds that ship
-/// different clients, such as the panel and an older CLI, replace each other's again and again, and
-/// a script that imports a half-written one does not start.
+/// A file is replaced by renaming a finished one of the same mode over it, never written to. Two
+/// builds that ship different clients, such as the panel and an older CLI, replace each other's
+/// again and again, and a script that imports a half-written one does not start.
 fn seed(dir: &Path, files: &[(&str, &str)]) -> std::io::Result<()> {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -60,7 +60,14 @@ fn seed(dir: &Path, files: &[(&str, &str)]) -> std::io::Result<()> {
             std::process::id(),
             NEXT_TMP.fetch_add(1, Ordering::Relaxed)
         ));
-        let replaced = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path));
+        let replaced = std::fs::write(&tmp, body).and_then(|()| {
+            // The mode of a new file comes from the umask of whoever writes it. Under 077 a service
+            // that runs as somebody else could no longer read the client.
+            if let Ok(current) = std::fs::metadata(&path) {
+                std::fs::set_permissions(&tmp, current.permissions())?;
+            }
+            std::fs::rename(&tmp, &path)
+        });
         if replaced.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -139,6 +146,31 @@ mod tests {
             }
         });
         assert_eq!(names_in(&dir), ["index.ts"], "a temp file was left behind");
+        let _ = std::fs::remove_dir_all(cfg.root());
+    }
+
+    /// Whoever could read the client before still can: a CLI that replaces it may run with any umask.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cfg = scratch("mode");
+        let path = cfg.root().join("index.ts");
+        std::fs::write(&path, "older client").expect("write");
+        // No umask gives a new file an execute bit, so only a copy of this mode has one.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o744)).expect("chmod");
+
+        seed(cfg.root(), &[("index.ts", "newer client")]).expect("seed");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "newer client"
+        );
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o744);
         let _ = std::fs::remove_dir_all(cfg.root());
     }
 
