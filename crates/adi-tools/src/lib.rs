@@ -848,6 +848,20 @@ fn one_line(name: &str) -> String {
     )
 }
 
+/// `name` for the code of a script, where it goes between the double quotes of `sh` or the
+/// backticks of TypeScript. As it is, a quote in it would end the text there, a backslash would
+/// change it, and a `$(…)` would be run.
+fn escaped(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The starter script a freshly created owned tool gets, so ▶ Run does something on the first click.
 ///
 /// It answers `llm help` from the outset, because that answer is what every agent enabling this
@@ -855,7 +869,10 @@ fn one_line(name: &str) -> String {
 /// the tool an edit rather than a thing to remember.
 fn starter(runtime: &str, name: &str) -> String {
     let name = one_line(name);
+    let escaped = escaped(&name);
     match normalize_runtime(runtime) {
+        // The greeting is a single argument, because with a second one bun takes a `%` in the name
+        // for a format.
         RUNTIME_TS => format!(
             "#!/usr/bin/env bun\n\
              // {name} — an adi tool. Arguments arrive in Bun.argv.slice(2).\n\
@@ -864,14 +881,15 @@ fn starter(runtime: &str, name: &str) -> String {
              // What agents are told about this tool: describe what it does, its commands and\n\
              // flags, what it prints, and one example. Keep it short.\n\
              if (args[0] === \"llm\" && args[1] === \"help\") {{\n\
-             \x20 console.log(`{name} — TODO: say what this tool does.\n\
+             \x20 console.log(`{escaped} — TODO: say what this tool does.\n\
              \n\
-             Usage: {name} <args…>`);\n\
+             Usage: {escaped} <args…>`);\n\
              \x20 process.exit(0);\n\
              }}\n\
              \n\
-             console.log(`hello from {name}`, args);\n"
+             console.log(`hello from {escaped} ${{args.join(\" \")}}`);\n"
         ),
+        // `printf`, because in many shells `echo` takes a backslash in the name for an escape.
         _ => format!(
             "#!/bin/sh\n\
              # {name} — an adi tool. Arguments arrive in \"$@\".\n\
@@ -888,7 +906,7 @@ fn starter(runtime: &str, name: &str) -> String {
              \x20 exit 0\n\
              fi\n\
              \n\
-             echo \"hello from {name} $*\"\n"
+             printf '%s\\n' \"hello from {escaped} $*\"\n"
         ),
     }
 }
@@ -1593,14 +1611,18 @@ mod tests {
 
     /// Every shim calls `adi-mono`, and finds it on a PATH that starts with the directory the shims
     /// are in. One of that name would be what they all call, itself included, and no call would end.
+    /// `sh` and `bun`, one of which `adi-mono` then starts, are looked up on a PATH with that
+    /// directory on it as well.
     #[cfg(unix)]
     #[test]
-    fn a_tool_named_adi_mono_does_not_catch_what_the_shims_call() {
-        let (store, ids) = store_with("cli-name", &["adi-mono", "greet"]);
+    fn no_shim_takes_the_place_of_a_program_that_runs_the_tools() {
+        let names = ["adi-mono", "bun", "greet", "sh"];
+        let (store, ids) = store_with("program-names", &names);
         let dir = store.sync_agent_bin("solver", &ids).expect("agent bin");
         // Before anything is called, because with an `adi-mono` in there the calls do not return.
-        assert_eq!(names_in(&dir), ["adi-mono-tool", "greet"]);
-        for (command, id) in [("adi-mono-tool", "adi-mono"), ("greet", "greet")] {
+        let commands = ["adi-mono-tool", "bun-tool", "greet", "sh-tool"];
+        assert_eq!(names_in(&dir), commands);
+        for (command, id) in commands.into_iter().zip(names) {
             let said = call(&store, &dir, command);
             assert_eq!(said, format!("adi-mono tools run {id} hi\n"));
         }
@@ -1631,6 +1653,51 @@ mod tests {
                 let script = starter(runtime, &format!("a{line_break}echo b"));
                 assert_eq!(script, on_one_line, "{runtime}, {line_break:?}");
             }
+        }
+    }
+
+    /// A starter also has the name in the lines that print it. It has to come out of there as it is,
+    /// and not be looked up, run or taken for the end of the text.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_tool_prints_its_name_as_it_is() {
+        let store = scratch("starter-name");
+        let names = [
+            "say \"hi",
+            "cost in $EUR",
+            "a `echo b` c",
+            "a $(echo b) ${c}",
+            "win\\new",
+            "John's 50%off",
+        ];
+        for name in names {
+            let tool = store
+                .create_file(name, None, "sh", None, None)
+                .expect("create");
+            let run = |args: &[&str]| {
+                let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+                let out = store.run(&tool.id, &args, None).expect("run");
+                assert!(out.ok(), "{name:?}: {out:?}");
+                out.output
+            };
+            assert_eq!(run(&["hi"]), format!("hello from {name} hi\n"));
+            let help = run(&["llm", "help"]);
+            assert!(help.starts_with(&format!("{name} — ")), "{help}");
+            assert!(help.contains(&format!("Usage: {name} <")), "{help}");
+        }
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// The same for TypeScript. Running it would need bun, so this goes by what the script says.
+    #[test]
+    fn a_ts_starter_has_the_name_escaped_where_it_prints_it() {
+        let script = starter(RUNTIME_TS, r#"a `b` ${c} "d" \e"#);
+        for line in [
+            r#"  console.log(`a \`b\` \${c} \"d\" \\e — TODO: say what this tool does."#,
+            r#"Usage: a \`b\` \${c} \"d\" \\e <args…>`);"#,
+            r#"console.log(`hello from a \`b\` \${c} \"d\" \\e ${args.join(" ")}`);"#,
+        ] {
+            assert!(script.lines().any(|it| it == line), "{line}\n{script}");
         }
     }
 

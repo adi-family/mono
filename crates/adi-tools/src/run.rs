@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::tool::{RUNTIME_TS, Tool, normalize_runtime};
+use crate::tool::{BUN, RUNTIME_TS, SH, Tool, normalize_runtime};
 
 /// How long a captured run may take. Generous, because a person asked for it and a slow tool is not
 /// a broken one: what this has to end is a tool that was never going to exit, like a watcher, a
@@ -80,11 +80,11 @@ pub(crate) fn command(
 
     let (program, mut argv) = match normalize_runtime(&tool.manifest.runtime) {
         RUNTIME_TS => (
-            "bun",
+            BUN,
             vec!["run".to_string(), script_path.display().to_string()],
         ),
         // `sh` and anything a newer build might have written: run it as a shell script.
-        _ => ("sh", vec![script_path.display().to_string()]),
+        _ => (SH, vec![script_path.display().to_string()]),
     };
     argv.extend(args.iter().cloned());
 
@@ -382,6 +382,22 @@ pub(crate) mod tests {
         let cmd = command(&tool, &script, &[], &dir, &config("ts")).expect("command");
         assert_eq!(cmd.get_program(), "bun");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `PATH` an interpreter is looked up on has the agent's own in it, which starts with the
+    /// agent's commands, and on a Linux node none of the directories ahead of that has `bun`. A
+    /// tool with that for its command would be what runs the script of every TypeScript tool.
+    #[test]
+    fn no_tool_gets_the_name_of_an_interpreter_for_its_command() {
+        // Nothing is run, so any path that exists will do for the script.
+        let here = std::env::temp_dir();
+        for runtime in [RUNTIME_SH, RUNTIME_TS] {
+            let mut tool = owned(runtime);
+            let cmd = command(&tool, &here, &[], &here, &config("interpreter")).expect("command");
+            let interpreter = cmd.get_program().to_str().expect("utf-8");
+            tool.manifest.name = interpreter.to_string();
+            assert_ne!(tool.bin_name(), interpreter);
+        }
     }
 
     #[test]
