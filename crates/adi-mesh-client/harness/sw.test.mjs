@@ -359,3 +359,30 @@ test("a page gets the shim, and a file that a panel opens arrives as it is", asy
   assert.equal(picture.headers.get("content-length"), "6");
   assert.deepEqual(Buffer.from(await picture.arrayBuffer()), FILES["/picture"][1]);
 });
+
+test("a file in a tab of its own arrives as it is", async () => {
+  const browser = new Browser();
+  browser.openTab("tab");
+  const picture = await browser.fetch("/n/box/picture", "", { mode: "navigate", resulting: "new" });
+  assert.equal(picture.headers.get("content-length"), "6");
+  assert.deepEqual(Buffer.from(await picture.arrayBuffer()), FILES["/picture"][1]);
+});
+
+test("a tab that a link opens does not make the worker forget the panel", async () => {
+  const browser = new Browser();
+  browser.openTab("tab");
+  const panel = await browser.openPanel("box");
+  const health = async () => (await browser.fetch("/api/health", panel)).text();
+
+  // The new tab can be what the browser starts the worker for.
+  browser.stopWorker();
+  await browser.fetch("/n/box/picture", "", { mode: "navigate", resulting: "first" });
+  browser.stopWorker();
+  assert.equal(await health(), "tab: GET box /api/health");
+
+  for (let i = 0; i < 100; i++) {
+    await browser.fetch("/n/box/picture", "", { mode: "navigate", resulting: `picture ${i}` });
+    await health();
+  }
+  assert.equal(await health(), "tab: GET box /api/health");
+});

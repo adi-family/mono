@@ -1,4 +1,4 @@
-// Injected as the first thing inside a panel's <head> (see `sw.js`). Two jobs, both of which have
+// Injected as the first thing inside a panel's <head> (see `sw.js`). Three jobs, all of which have
 // to happen before any of the panel's own scripts run.
 //
 // **1. Give the panel back the root.** The iframe is opened at `/n/<petname>/` so the worker can
@@ -14,6 +14,10 @@
 // asks the shell — the tab that holds the iroh endpoint — to open the socket over the mesh and
 // pump its frames back. The panel's live channel (`adi-webapp/src/live.rs`) is the caller that
 // matters; without this it falls back to polling, which works but sends every read twice a second.
+//
+// **3. Name the node in a link to another tab.** A new tab is a client that the worker has not seen,
+// and nothing in `/files?path=a.md` says whose file that is, so the tab would get this client's own
+// page. The link has its prefix back for as long as the browser needs to follow it.
 
 (() => {
   const script = document.currentScript;
@@ -37,6 +41,57 @@
   } catch {
     // A browser that refuses the rewrite leaves the panel on `/n/<node>/`, where its router lands
     // on its home view and everything else still works. Worth degrading to, not worth failing on.
+  }
+
+  // --- links to another tab ----------------------------------------------------------------
+
+  /** `address` with this node in it, or as it is when it leads elsewhere or names one already. */
+  const named = (address) => {
+    let url;
+    try {
+      url = new URL(address, document.baseURI);
+    } catch {
+      return address;
+    }
+    // Compared as text, because this is the `origin` of a `blob:` URL too.
+    const ours = url.href.startsWith(`${location.origin}/`) && !url.pathname.startsWith("/n/");
+    return ours ? `/n/${node}${url.pathname}${url.search}${url.hash}` : address;
+  };
+
+  const open = window.open;
+  window.open = (address, ...rest) => open.call(window, address && named(address), ...rest);
+
+  const opensAnother = ({ button, metaKey, ctrlKey, shiftKey }, { target }) =>
+    button === 1 || metaKey || ctrlKey || shiftKey || !/^(_self|_parent|_top)?$/i.test(target);
+
+  const follow = (event) => {
+    if (event.defaultPrevented || event.button > 1) return;
+    const link = event.composedPath().find((element) => element instanceof HTMLAnchorElement);
+    if (!link || !link.href || link.hasAttribute("download") || !opensAnother(event, link)) return;
+    const address = link.getAttribute("href");
+    const leaving = named(link.href);
+    if (leaving === link.href) return;
+    link.setAttribute("href", leaving);
+    // By then the browser has read it. The panel may have given the link another one, though.
+    setTimeout(() => {
+      if (link.getAttribute("href") === leaving) link.setAttribute("href", address);
+    });
+  };
+
+  for (const type of ["click", "auxclick"]) {
+    // After the panel's own handlers, because they can note the address, change it, or keep the
+    // browser from following it. One that stops the event is the last to have it.
+    window.addEventListener(type, follow);
+    const watch = (event) => {
+      for (const name of ["stopPropagation", "stopImmediatePropagation"]) {
+        const stop = event[name];
+        event[name] = () => {
+          stop.call(event);
+          follow(event);
+        };
+      }
+    };
+    window.addEventListener(type, watch, true);
   }
 
   // --- the websocket -----------------------------------------------------------------------

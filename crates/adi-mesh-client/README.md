@@ -32,7 +32,7 @@ harness/e2e.sh --scan                 # the same, with the invite arriving throu
 | `src/ui.rs` | the shell: the machines, what each runs, and the button that adds one — with the Lucide icons it uses inlined from `adi-ui/icons` at compile time |
 | `src/mark.rs` | the adi mark, with the geometry pinned to the tree's three other copies |
 | `sw.js` | which node *and service* a request belongs to, and how a whole app is served from one |
-| `js/panel-shim.js` | injected into a panel's `<head>`: gives it back `/`, and re-points its sockets |
+| `js/panel-shim.js` | injected into a panel's `<head>`: gives it back `/`, re-points its sockets, and names the node in its links to other tabs |
 | `src/probe.rs` | the measurement the design stands on, kept as a regression test |
 | `styles/app.css` | the shell's own shapes, every value a token from `design/tokens.css` |
 

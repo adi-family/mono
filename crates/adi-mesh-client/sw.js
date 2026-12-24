@@ -94,6 +94,9 @@ const ready = loadMap();
 
 async function rememberMap() {
   try {
+    // A panel can be what the browser started this worker for. The others are still being read
+    // then, and a map written now would be without them.
+    await ready;
     const database = await idb();
     const tx = database.transaction(STORE, "readwrite");
     tx.objectStore(STORE).put(JSON.stringify([...nodeFor]), MAP_KEY);
@@ -103,10 +106,14 @@ async function rememberMap() {
 }
 
 function remember(clientId, node) {
-  if (!clientId || nodeFor.get(clientId) === node) return;
+  if (!clientId) return;
+  const known = nodeFor.get(clientId) === node;
+  nodeFor.delete(clientId);
   nodeFor.set(clientId, node);
-  // Bounded, so a long-lived install does not accumulate every panel ever opened. The oldest
-  // entries are the least likely to still name a live client.
+  if (known) return;
+  // Bounded, so a long-lived install does not accumulate every panel ever opened. The first in the
+  // map have been quiet the longest. One that is in use for days has to stay, though every link that
+  // it opens in another tab adds an entry.
   while (nodeFor.size > 64) nodeFor.delete(nodeFor.keys().next().value);
   rememberMap();
 }
@@ -481,6 +488,7 @@ self.addEventListener("fetch", (event) => {
       // is silent everywhere except in the panel, which is why the reservation is stated here.
       if (node && !typed && !url.pathname.startsWith(RESERVED)) {
         // A panel asking for something on its own origin — which, for a panel, is its node.
+        remember(event.clientId, node);
         if (navigates) remember(event.resultingClientId, node);
         return fromNode(event.request, node, url.pathname + url.search, navigates);
       }
