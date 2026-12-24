@@ -21,6 +21,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use adi_events::access_log::{self, AccessEntry, HttpRecord};
@@ -544,8 +545,27 @@ async fn handle<S: ClientStream>(
     // now, and this is the one form that works for any stream (TLS included).
     let (mut cread, mut cwrite) = tokio::io::split(client);
     let (mut sread, mut swrite) = server.split();
+    // Only the request that opened this connection was stamped. What follows is bytes nobody looks
+    // at: a WebSocket, an event stream, a long download, every later request on a kept-alive
+    // socket. So the open connection has to say that its on-demand service is in use, or the idle
+    // stop cuts off whoever is using it.
+    //
+    // Open means at both ends. A client may hold on to a socket the service has hung up on, and
+    // nobody is using the service through that. A service that is stuck holds on to one its visitor
+    // has left, and counting that would put off the idle stop, which is all that clears a stuck
+    // service, for as long as the process lives.
+    let service_open = AtomicBool::new(true);
     let client_to_server = async {
-        let copied = tokio::io::copy(&mut cread, &mut swrite).await.unwrap_or(0);
+        let copied = if wanted.is_on_demand() {
+            copy_keeping_alive(&mut cread, &mut swrite, || {
+                if service_open.load(Ordering::Relaxed) {
+                    demand.keep_alive(&upstream_label, &wanted);
+                }
+            })
+            .await
+        } else {
+            tokio::io::copy(&mut cread, &mut swrite).await.unwrap_or(0)
+        };
         let _ = swrite.shutdown().await;
         head_len + copied
     };
@@ -594,26 +614,10 @@ async fn handle<S: ClientStream>(
         let _ = cwrite.shutdown().await;
         (status, bytes_out)
     };
-    // Only the request that opened this connection was stamped. What follows is bytes nobody looks
-    // at: a WebSocket, an event stream, a long download, every later request on a kept-alive
-    // socket. So the open connection has to say that its on-demand service is in use, or the idle
-    // stop cuts off whoever is using it.
-    //
-    // Open means the service's half. A client may hold on to a socket the service has hung up on,
-    // and nobody is using the service through that.
-    //
-    // Polled by reference, because `select!` drops the futures it was given once one of them is
-    // done: by value, the first beat would cut the connection.
-    tokio::pin!(server_to_client);
     let server_to_client = async {
-        loop {
-            tokio::select! {
-                ended = &mut server_to_client => break ended,
-                () = tokio::time::sleep(KEEP_ALIVE_BEAT), if wanted.is_on_demand() => {
-                    demand.keep_alive(&upstream_label, &wanted);
-                }
-            }
-        }
+        let ended = server_to_client.await;
+        service_open.store(false, Ordering::Relaxed);
+        ended
     };
     let (bytes_in, (status, bytes_out)) = tokio::join!(client_to_server, server_to_client);
     record_proxy_access(
@@ -630,6 +634,39 @@ async fn handle<S: ClientStream>(
         })),
     );
     Ok(())
+}
+
+/// Copy what the client sends to the service until either of them hangs up, and return how much that
+/// was. While the client is there, `keep_alive` is called every [`KEEP_ALIVE_BEAT`].
+///
+/// The beat is part of this copy because the only sign that a client has gone is the end of what it
+/// sends. That end comes after everything sent before it, so it stays out of sight while the service
+/// does not take those bytes. There is no beat then either: an upload the service has stopped
+/// reading may have nobody behind it any more.
+async fn copy_keeping_alive<C: AsyncRead + Unpin, S: AsyncWrite + Unpin>(
+    client: &mut C,
+    server: &mut S,
+    mut keep_alive: impl FnMut(),
+) -> u64 {
+    let first = tokio::time::Instant::now() + KEEP_ALIVE_BEAT;
+    let mut beat = tokio::time::interval_at(first, KEEP_ALIVE_BEAT);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut chunk = vec![0u8; 8 * 1024];
+    let mut copied: u64 = 0;
+    loop {
+        tokio::select! {
+            // The beat is asked first, so a client that always has more to send cannot delay it.
+            biased;
+            _ = beat.tick() => keep_alive(),
+            read = client.read(&mut chunk) => {
+                let n = read.unwrap_or(0);
+                if n == 0 || server.write_all(&chunk[..n]).await.is_err() {
+                    return copied;
+                }
+                copied += n as u64;
+            }
+        }
+    }
 }
 
 fn record_proxy_access(
@@ -1996,9 +2033,9 @@ mod tests {
         served.await.unwrap().expect("handled");
     }
 
-    /// Only the service's end counts. A client may keep a socket the service has hung up on until it
-    /// next looks at it, which in a connection pool can be never, and such a socket must not keep a
-    /// service running that nobody is using.
+    /// A client may keep a socket the service has hung up on until it next looks at it, which in a
+    /// connection pool can be never, and such a socket must not keep a service running that nobody is
+    /// using.
     #[tokio::test(start_paused = true)]
     async fn a_socket_the_service_has_hung_up_on_does_not_keep_it_in_use() {
         const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: watch.adi\r\n\r\n";
@@ -2018,6 +2055,73 @@ mod tests {
         assert!(supervised.idle_for() >= DEFAULT_IDLE_STOP);
         drop(pooled);
         served.await.unwrap().expect("handled");
+    }
+
+    /// A stuck service does not hang up on a visitor who has given up on it, so its end of the
+    /// connection stays open for as long as the process lives. Counted as use, that would keep off
+    /// the idle stop, and with it the fresh process the next visitor needs.
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_who_has_left_does_not_keep_a_stuck_service_in_use() {
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: watch.adi\r\n\r\n";
+        let (taken, request_taken) = tokio::sync::oneshot::channel();
+        let (mut visitor, mut supervised, served) = visiting(|mut sock| async move {
+            let mut request = vec![0; REQUEST.len()];
+            sock.read_exact(&mut request).await.unwrap();
+            taken.send(()).unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        visitor.write_all(REQUEST).await.unwrap();
+        // No time may pass before this, or the clock could get ahead of the connection.
+        request_taken.await.expect("the service has the request");
+
+        tokio::time::sleep(DEFAULT_IDLE_STOP).await;
+        let idle = supervised.idle_for();
+        assert!(
+            idle < KEEP_ALIVE_BEAT * 2,
+            "idle for {idle:?}, with the visitor still waiting"
+        );
+
+        drop(visitor);
+        tokio::time::sleep(DEFAULT_IDLE_STOP).await;
+        assert!(!served.is_finished(), "the service still has its end open");
+        let idle = supervised.idle_for();
+        assert!(
+            idle >= DEFAULT_IDLE_STOP,
+            "idle for {idle:?}, with nobody there"
+        );
+    }
+
+    /// The same visitor in the middle of an upload cannot be seen to leave, because the service has
+    /// not taken what they sent before that. So an upload is use while some of it goes through,
+    /// however slowly, and not after that.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_is_use_only_while_the_service_takes_it() {
+        use tokio::time::Instant;
+
+        let (mut to_service, mut service) = tokio::io::duplex(1024);
+        let beat = std::cell::Cell::new(Instant::now());
+        let mut upload = tokio::io::repeat(b'x');
+        let uploading = copy_keeping_alive(&mut upload, &mut to_service, || {
+            beat.set(Instant::now());
+        });
+        let serving = async {
+            let started = Instant::now();
+            while started.elapsed() < KEEP_ALIVE_BEAT * 10 {
+                service.read_exact(&mut [0; 1024]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let quiet = beat.get().elapsed();
+            assert!(quiet < KEEP_ALIVE_BEAT * 2, "no beat for {quiet:?}");
+
+            tokio::time::sleep(DEFAULT_IDLE_STOP).await;
+            let quiet = beat.get().elapsed();
+            assert!(quiet >= DEFAULT_IDLE_STOP, "a beat {quiet:?} ago");
+        };
+        tokio::select! {
+            _ = uploading => unreachable!("there is always more to upload"),
+            () = serving => {}
+        }
     }
 
     /// The name a request lands on, which is what the front door wakes. It follows the same
