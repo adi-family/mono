@@ -523,6 +523,13 @@ fn silence_alarm(store: &crate::store::SessionStore, row: &mut DispatchRow, now:
     if !row.silence_ask_id.is_empty() || store.pending_question(&row.agent, &row.run_id).is_some() {
         return;
     }
+    // Until a follow-up's engine is up, the log on disk is still the previous turn's.
+    if store
+        .get(&row.agent, &row.run_id)
+        .is_none_or(|record| record.launching || !Agents::session_is_alive(store, &record))
+    {
+        return;
+    }
     let log = store.log_path(&row.agent, &row.run_id);
     let Some(last_write_ms) = crate::finished_at(&log) else {
         return;
@@ -560,7 +567,7 @@ fn silence_alarm(store: &crate::store::SessionStore, row: &mut DispatchRow, now:
 mod tests {
     use super::*;
     use crate::store::SetBy as StoreSetBy;
-    use crate::{AgentManifest, Backend};
+    use crate::{AgentManifest, Backend, SimBlock};
     use adi_config::Config;
 
     fn scratch(tag: &str) -> (Agents, adi_tasks::Tasks) {
@@ -1401,6 +1408,54 @@ mod tests {
             1,
             "exactly one ask however many ticks pass while it stays silent"
         );
+
+        cleanup(&agents);
+    }
+
+    /// Until a follow-up's engine is up, the log on disk is the turn before it, however long ago
+    /// that was written. Nor is there anything to ask about a run that ended since it was listed.
+    #[test]
+    fn only_a_run_whose_engine_is_up_can_be_silent() {
+        let (agents, tasks) = scratch("silence-starting");
+        worker(&agents, "solver", true);
+        let task_id = assigned(&tasks);
+        let Launch::Process { run_id, .. } = agents.simulate("solver", "work").expect("simulate")
+        else {
+            panic!("a simulated run is not a pane");
+        };
+        agents
+            .simulate_turn("solver", &run_id, &[SimBlock::Text("so far".into())])
+            .expect("end the turn");
+        let store = agents.sessions();
+        let old = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(2 * SILENCE_ALARM_SECS))
+            .expect("a time two hours ago");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(store.log_path("solver", &run_id))
+            .expect("the log of the turn that ended")
+            .set_modified(old)
+            .expect("backdate the log");
+        store.mark_launching("solver", &run_id).expect("mark");
+        store
+            .append_turn("solver", &run_id, crate::store::user_turn("go on"))
+            .expect("the follow-up");
+        let mut row = DispatchRow {
+            task_id: task_id.clone(),
+            agent: "solver".into(),
+            run_id: run_id.clone(),
+            last_attempt_at: now_unix(),
+            ..DispatchRow::default()
+        };
+        store.save_dispatch_row(&row).expect("save row");
+
+        assert!(tick(&agents).is_empty(), "it is running");
+        assert!(store.question_history("solver", &run_id).is_empty());
+
+        store.clear_launching("solver", &run_id).expect("clear");
+        silence_alarm(&store, &mut row, now_unix());
+        assert!(store.question_history("solver", &run_id).is_empty());
+        assert!(row.silence_ask_id.is_empty());
 
         cleanup(&agents);
     }

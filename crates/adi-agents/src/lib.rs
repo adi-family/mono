@@ -183,7 +183,9 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// requests concurrently and an open chat polls *two* endpoints a second — the run list and the
 /// transcript, both of which advance the queue — so without this the check and the send could
 /// interleave and start two children into the same slot, each clobbering the other's log. Turn
-/// starts are rare and take milliseconds, so one gate costs nothing; reads never take it.
+/// starts are rare, so one gate for all conversations is enough, and a read with nothing queued
+/// never takes it. A start can hold it for seconds, though (a tool sync, a token refresh), so what
+/// a caller read before the wait decides nothing after it.
 /// The channels daemon and app now both advance conversations, so the thread mutex is paired
 /// with an OS file lock covering the same critical section in every process using this store.
 static TURN_GATE: Mutex<()> = Mutex::new(());
@@ -1422,6 +1424,9 @@ impl Agents {
 
     /// Whether this session's work is still in flight, asked of whichever runner started it, or it
     /// is still within its grace to get a pid into its state slot at all (ADI-MONO-218).
+    ///
+    /// Whatever starts, ends or interrupts a conversation asks this and never the runner alone,
+    /// which cannot tell an engine that is still coming up from one that is gone.
     ///
     /// The record's own backend, not the agent's current one: re-pointing an agent at another
     /// engine must not make its existing runs unreadable, which is the whole reason the backend is
@@ -2713,24 +2718,12 @@ impl Agents {
             .get(name)?
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
         let store = self.sessions();
-        let record = store
-            .get(name, conv_id)
-            .ok_or_else(|| Error::NotFound(format!("{name}: no conversation {conv_id}")))?;
-        // The conversation's own runner — see `check_deliverable`.
-        let runner =
-            runner_of(&record).ok_or_else(|| Error::NotRunnable(record.backend.to_string()))?;
-        if !answerable(runner.as_ref()) {
-            return Err(Error::Unsupported(format!(
-                "backend {} isn't answerable — only a backend that continues the same thread keeps \
-                 conversations you can reply to",
-                agent.manifest.runtime()
-            )));
-        }
+        Self::answerable_conversation(&store, &agent, conv_id)?;
         let may_start = !self.at_capacity_for(&agent);
 
         let _gate = turn_gate(&self.config)?;
-        let session = store.session(name, conv_id);
-        if !may_start || runner.is_alive(&session) {
+        let (record, runner) = Self::answerable_conversation(&store, &agent, conv_id)?;
+        if !may_start || Self::session_is_alive(&store, &record) {
             let place = store.enqueue(name, conv_id, message, images, markers, mode)?;
             return Ok(Sent::Queued { place });
         }
@@ -2790,6 +2783,33 @@ impl Agents {
             ))
         })?;
         Ok(Sent::Started(launch))
+    }
+
+    /// The conversation a message can be put to, with the runner that answers in it.
+    ///
+    /// Whatever starts a turn asks this twice: ahead of the [turn gate](turn_gate), where a refusal
+    /// is cheap, and again under it. The wait in between is as long as somebody else's start, and
+    /// by the end of it this conversation can be starting, on another backend or deleted, so
+    /// nothing may be decided on the first answer.
+    fn answerable_conversation(
+        store: &SessionStore,
+        agent: &StoredAgent,
+        conv_id: &str,
+    ) -> Result<(SessionRecord, Box<dyn Runner>)> {
+        let record = store
+            .get(&agent.name, conv_id)
+            .ok_or_else(|| Error::NotFound(format!("{}: no conversation {conv_id}", agent.name)))?;
+        // The conversation's own runner — see `check_deliverable`.
+        let runner =
+            runner_of(&record).ok_or_else(|| Error::NotRunnable(record.backend.to_string()))?;
+        if !answerable(runner.as_ref()) {
+            return Err(Error::Unsupported(format!(
+                "backend {} isn't answerable — only a backend that continues the same thread keeps \
+                 conversations you can reply to",
+                agent.manifest.runtime()
+            )));
+        }
+        Ok((record, runner))
     }
 
     /// Record a platform event step onto a conversation's timeline (e.g. `"Agent reviewer started"`).
@@ -3235,13 +3255,9 @@ impl Agents {
         if store.queue_len(&agent.name, conv_id) == 0 {
             return false;
         }
-        let Some(record) = store.get(&agent.name, conv_id) else {
-            return false;
-        };
-        let Some(runner) = runner_of(&record) else {
-            return false;
-        };
-        if !answerable(runner.as_ref()) || self.at_capacity_for(agent) {
+        if Self::answerable_conversation(&store, agent, conv_id).is_err()
+            || self.at_capacity_for(agent)
+        {
             return false;
         }
 
@@ -3253,7 +3269,10 @@ impl Agents {
             }
         };
         // Re-decided here, where only one poller can be holding the gate.
-        if runner.is_alive(&store.session(&agent.name, conv_id)) {
+        let Ok((record, runner)) = Self::answerable_conversation(&store, agent, conv_id) else {
+            return false;
+        };
+        if Self::session_is_alive(&store, &record) {
             return false;
         }
         // Stronger than the unlock check just below, and asked first: a leased session never
@@ -4140,12 +4159,14 @@ impl Agents {
     /// stopped. Skipped here, it is simply looked at again on the next listing, exactly like a run
     /// that is still genuinely mid-turn.
     ///
-    /// A run reaching this loop still marked [`launching`](store::SessionRecord::launching)
-    /// (ADI-MONO-218) is the one case that is not read off its log at all: `!r.running` already
-    /// ruled out [`Self::still_launching`], so a `launching` record here can only mean its grace
-    /// ran out with no pid ever written — nobody is left to report how it ended, because nothing
-    /// ever started, and [`LAUNCH_LOST`] says exactly that instead of whatever an empty log would
-    /// otherwise be read as.
+    /// `runs` is a moment old by now, long enough for another process to start a run's next turn or
+    /// to record its ending, so each one is judged on its record as it is read here.
+    ///
+    /// A run that is over by that record and still marked
+    /// [`launching`](store::SessionRecord::launching) (ADI-MONO-218) is the one case that is not
+    /// read off its log at all: its grace ran out with no pid ever written — nobody is left to
+    /// report how it ended, because nothing ever started, and [`LAUNCH_LOST`] says exactly that
+    /// instead of whatever an empty log would otherwise be read as.
     fn note_finished(&self, agent: &StoredAgent, runs: &mut [RunInfo], pending: &Pending) {
         let store = self.sessions();
         for run in runs
@@ -4155,6 +4176,14 @@ impl Agents {
             let Some(record) = store.get(&agent.name, &run.run_id) else {
                 continue;
             };
+            if record.outcome.is_some() {
+                run.outcome = record.outcome;
+                continue;
+            }
+            if Self::session_is_alive(&store, &record) {
+                run.running = true;
+                continue;
+            }
             if record.launching {
                 let outcome = launch_lost_outcome(record.started_at);
                 self.record_and_announce(&store, &agent.name, &run.run_id, &outcome);
@@ -4439,8 +4468,8 @@ impl Agents {
         // A terminal has no run list, so `peek` hands this an empty id and there is no record to
         // resolve from — fall back to the agent's backend, which is the only thing that can answer
         // for a pane. Everywhere else the record is the authority.
-        let Some(runner) = store
-            .get(&agent.name, run_id)
+        let record = store.get(&agent.name, run_id);
+        let Some(runner) = record
             .as_ref()
             .and_then(runner_of)
             .or_else(|| runner_for(agent.manifest.runtime()))
@@ -4448,8 +4477,8 @@ impl Agents {
             return empty_peek();
         };
         let session = store.session(&agent.name, run_id);
-        let running = runner.is_alive(&session);
         if let Some(terminal) = runner.as_terminal() {
+            let running = runner.is_alive(&session);
             // A pty has no awaits, queue or questions of its own — Await/Ask are served only to a
             // headless engine's MCP connection — so its lifecycle is exactly what `running` says.
             return Peek {
@@ -4464,6 +4493,8 @@ impl Agents {
                 interactive: true,
             };
         }
+        let running =
+            record.as_ref().is_some_and(Self::still_launching) || runner.is_alive(&session);
         let log = session.log_path();
         Peek {
             running,
@@ -5701,6 +5732,149 @@ mod tests {
             Sent::Started(_)
         ));
         std::fs::write(store.config.root().join("reply-completed"), b"").unwrap();
+    }
+
+    /// Make `call` in another process, do `meanwhile` once it waits for the turn gate, let it
+    /// through, and return what it came back with.
+    fn called_across_the_gate(
+        store: &Agents,
+        run: &str,
+        call: &str,
+        meanwhile: impl FnOnce(),
+    ) -> String {
+        let root = store.config.root();
+        // Not through `turn_gate`: its thread half would hold up every other test of this process.
+        let gate = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(store.config.module("sessions").raw_path("turn.lock"))
+            .unwrap();
+        gate.lock().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::turn_gate_waiting_child"])
+            .env("ADI_TEST_TURN_GATE_ROOT", root)
+            .env("ADI_TEST_TURN_GATE_RUN", run)
+            .env("ADI_TEST_TURN_GATE_CALL", call)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut until = |what: &str, done: &mut dyn FnMut(&mut std::process::Child) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !done(&mut child) {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the child never {what}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until("reached the gate", &mut |child| {
+            assert_eq!(child.try_wait().unwrap(), None, "it did not wait");
+            root.join("at-the-gate").exists()
+        });
+        meanwhile();
+        drop(gate);
+        until("finished", &mut |child| child.try_wait().unwrap().is_some());
+        std::fs::read_to_string(root.join("came-back-with")).expect("the call returned")
+    }
+
+    #[test]
+    fn turn_gate_waiting_child() {
+        let Some(call) = std::env::var_os("ADI_TEST_TURN_GATE_CALL") else {
+            return;
+        };
+        let root = std::env::var_os("ADI_TEST_TURN_GATE_ROOT").unwrap();
+        let store = Agents::with_config(Config::with_root(root));
+        let run = std::env::var("ADI_TEST_TURN_GATE_RUN").unwrap();
+        let agent = store.get("solver").unwrap().unwrap();
+        let came_back_with = std::thread::scope(|scope| {
+            let caller = scope.spawn(|| match call.to_str() {
+                Some("reply") => format!("{:?}", store.reply("solver", &run, "second")),
+                Some("advance_queue") => format!("{:?}", store.advance_queue(&agent, &run)),
+                other => panic!("no such call: {other:?}"),
+            });
+            // The thread half of the gate is taken after everything a call reads ahead of the
+            // gate, and kept while it waits for the file half, which the parent holds.
+            while !caller.is_finished() && TURN_GATE.try_lock().is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::fs::write(store.config.root().join("at-the-gate"), b"").unwrap();
+            caller.join().unwrap()
+        });
+        std::fs::write(store.config.root().join("came-back-with"), came_back_with).unwrap();
+    }
+
+    /// A conversation of `solver` with a two-row chain on two different engines, with a person in
+    /// the engine's seat so that a turn which starts spawns nothing.
+    fn seated_chained_chat(store: &Agents) -> String {
+        let (_, pinned) = chained_chat(store, "solver");
+        let sessions = store.sessions();
+        let mut chain = sessions.get("solver", &pinned).unwrap().chain.unwrap();
+        chain.entries[1].runtime = Backend::HarnessClaudeSdk;
+        let conv = sessions
+            .create_as(
+                "solver",
+                Backend::HarnessAdi,
+                Some(HumanRunner::new().kind()),
+                std::env::temp_dir(),
+                "first",
+                launcher::HUMAN,
+            )
+            .unwrap()
+            .id;
+        sessions.pin_chain("solver", &conv, &chain).unwrap();
+        conv
+    }
+
+    /// The wait for the gate lasts as long as somebody else's start, and a failover does not take
+    /// the gate at all. A reply decided on what it read before the wait would run on the backend
+    /// the conversation has just left.
+    #[test]
+    fn a_reply_that_waited_for_the_gate_starts_on_the_backend_the_conversation_moved_to() {
+        let store = scratch("gate-moved");
+        let conv = seated_chained_chat(&store);
+        let sessions = store.sessions();
+
+        let sent = called_across_the_gate(&store, &conv, "reply", || {
+            sessions.move_chain_to("solver", &conv, 1).unwrap();
+            sessions
+                .set_backend("solver", &conv, &Backend::HarnessClaudeSdk)
+                .unwrap();
+        });
+
+        assert!(
+            sent.starts_with("Ok(Started(") && sent.contains("command: \"harness:claude-sdk\""),
+            "{sent}"
+        );
+        std::fs::remove_dir_all(store.config.root()).unwrap();
+    }
+
+    /// The same wait on the way to a queued message. The turn another process started meanwhile has
+    /// no engine to find alive yet, only its mark.
+    #[test]
+    fn a_queue_advance_that_waited_for_the_gate_sees_the_turn_started_meanwhile() {
+        let store = scratch("gate-started");
+        let conv = seated_chained_chat(&store);
+        let sessions = store.sessions();
+        sessions
+            .enqueue("solver", &conv, "second", &[], &[], QueueMode::Regular)
+            .unwrap();
+
+        let started = called_across_the_gate(&store, &conv, "advance_queue", || {
+            sessions.mark_launching("solver", &conv).unwrap();
+            sessions
+                .append_turn("solver", &conv, user_turn("typed elsewhere"))
+                .unwrap();
+        });
+
+        assert_eq!(started, "false");
+        assert_eq!(texts(sessions.queued("solver", &conv)), ["second"]);
+        assert_eq!(sessions.turn_count("solver", &conv), 1);
+        std::fs::remove_dir_all(store.config.root()).unwrap();
     }
 
     #[test]
@@ -11272,6 +11446,137 @@ mod tests {
             assert_eq!(sessions.turn_count("codex", &record.id), 2);
             let _ = std::fs::remove_dir_all(store.config.root());
         }
+    }
+
+    /// While an engine is coming up, the launch mark is all there is to say so. A message that
+    /// starts a turn in that time puts a second engine into the same session and the same log.
+    #[test]
+    fn a_message_during_a_launch_waits_for_the_engine_that_is_starting() {
+        let store = scratch("reply-mid-launch");
+        store.save("chatty", spec("harness:adi")).expect("save");
+        let agent = store.get("chatty").expect("get").expect("present");
+        let sessions = store.sessions();
+        // A person's seat stands in for the engine, so a turn that does start spawns nothing.
+        let conv = sessions
+            .create_as(
+                "chatty",
+                Backend::HarnessAdi,
+                Some(HumanRunner::new().kind()),
+                std::env::temp_dir(),
+                "first",
+                launcher::HUMAN,
+            )
+            .expect("open a conversation")
+            .id;
+        sessions.mark_launching("chatty", &conv).expect("mark");
+        sessions
+            .append_turn("chatty", &conv, user_turn("first"))
+            .expect("the question");
+
+        assert_eq!(
+            store.reply("chatty", &conv, "second").expect("reply"),
+            Sent::Queued { place: 1 },
+        );
+        // Reading the conversation and listing the agent's runs each start what is queued.
+        let turns = store.transcript(&agent, &conv);
+        assert!(store.runs(&agent)[0].running);
+        assert_eq!(texts(sessions.queued("chatty", &conv)), ["second"]);
+        assert_eq!(sessions.turn_count("chatty", &conv), 1);
+        let last = turns.last().expect("turns");
+        assert_eq!((last.text.as_str(), last.queued), ("second", true));
+        let peek = store.peek_run(&agent, &conv);
+        assert!(peek.running);
+        assert_eq!(peek.state, RunLifecycle::Running);
+
+        // The engine came up, answered and is gone.
+        let mut log = std::fs::File::create(sessions.log_path("chatty", &conv)).expect("the log");
+        turn_events::answer(&mut log, "done with the first");
+        sessions.clear_launching("chatty", &conv).expect("clear");
+        assert!(store.runs(&agent)[0].running, "the next look starts it");
+        let said: Vec<_> = sessions
+            .turns("chatty", &conv)
+            .into_iter()
+            .map(|turn| turn.text)
+            .collect();
+        assert_eq!(said, ["first", "done with the first", "second"]);
+        assert_eq!(sessions.queue_len("chatty", &conv), 0);
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// A listing is a moment old by the time it writes endings down, long enough for somebody else
+    /// to start the run's next turn or to record the ending first.
+    #[test]
+    fn a_stale_listing_ends_only_what_is_still_over() {
+        let store = scratch("stale-listing");
+        store.save("watcher", spec("harness:adi")).expect("save");
+        let agent = store.get("watcher").expect("get").expect("present");
+        let sessions = store.sessions();
+        let conv = sessions
+            .create("watcher", Backend::HarnessAdi, "/tmp", "first")
+            .expect("create")
+            .id;
+        sessions
+            .append_turn("watcher", &conv, user_turn("first"))
+            .expect("the question");
+        let mut log = std::fs::File::create(sessions.log_path("watcher", &conv)).expect("the log");
+        turn_events::answer(&mut log, "read off the log");
+        turn_events::metrics(&mut log, &TurnMetrics::default());
+        let runner = runner_for(&Backend::HarnessAdi).expect("runner");
+        let stale = Agents::list_runs(&sessions, &agent, runner.as_ref());
+        let pending = Pending::of(&store.config, &sessions, "watcher");
+        assert!(!stale[0].running && !pending.blocks(&conv));
+        let noticed = || {
+            let mut runs = stale.clone();
+            store.note_finished(&agent, &mut runs, &pending);
+            runs.remove(0)
+        };
+        let recorded = || sessions.get("watcher", &conv).expect("record").outcome;
+
+        // A reply has been asked, and its engine is still coming up.
+        sessions.mark_launching("watcher", &conv).expect("mark");
+        sessions
+            .append_turn("watcher", &conv, user_turn("second"))
+            .expect("the reply");
+        let run = noticed();
+        assert!(run.running && run.outcome.is_none(), "{run:?}");
+        assert_eq!(recorded(), None);
+
+        // The engine is up.
+        sessions
+            .set_runner_state("watcher", &conv, live_state())
+            .expect("a live pid");
+        sessions.clear_launching("watcher", &conv).expect("clear");
+        let run = noticed();
+        assert!(run.running && run.outcome.is_none(), "{run:?}");
+        assert_eq!(recorded(), None);
+
+        // It is gone, and another look has already said how it ended.
+        sessions
+            .set_runner_state("watcher", &conv, serde_json::json!({}))
+            .expect("no pid");
+        let ending = store::RunOutcome {
+            result_head: "recorded by the other look".into(),
+            terminal_reason: Some("completed".into()),
+            ..store::RunOutcome::default()
+        };
+        assert!(
+            sessions
+                .record_outcome("watcher", &conv, &ending)
+                .expect("record")
+        );
+        let run = noticed();
+        assert!(!run.running);
+        assert_eq!(run.outcome, Some(ending));
+
+        assert!(
+            adi_events::Events::with_config(store.config().clone())
+                .catch_up("test", 100)
+                .expect("catch up")
+                .iter()
+                .all(|e| e.record.name != AgentRunFinished::NAME),
+            "none of these looks had an ending to announce"
+        );
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// ADI-MONO-129 (1): the launcher's blind spot `adi.agents.run.idle` exists to close. Published

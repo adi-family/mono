@@ -222,7 +222,8 @@ fn give_up_all(agents: &Agents, goals: &[Goal], why: &str) {
 /// Every clause is a different way of *not* being finished, and each one exists because asking
 /// through it would be wrong rather than merely noisy:
 ///
-/// * a turn is in flight — the run is answering; the goal is what it is answering about;
+/// * a turn is in flight or starting — the run is answering; the goal is what it is answering
+///   about;
 /// * something is queued — somebody is already mid-sentence with this conversation, and a nudge
 ///   would jump the line;
 /// * a question is pending — the run stopped to ask a *person* something, and the answer to "is
@@ -259,7 +260,7 @@ fn quiet(
     if !answerable(runner.as_ref()) {
         return false;
     }
-    if runner.is_alive(&store.session(agent, conv)) {
+    if Agents::session_is_alive(&store, record) {
         return false;
     }
     if store.queue_len(agent, conv) > 0 {
@@ -588,6 +589,28 @@ mod tests {
             tick(&agents).is_empty(),
             "none of these four has fallen quiet"
         );
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    /// An engine that is still coming up is not there for its runner to find, so only the launch
+    /// mark says that the conversation is busy.
+    #[test]
+    fn a_conversation_whose_turn_is_still_starting_is_not_asked() {
+        let agents = scratch("starting");
+        let store = agents.sessions();
+        let conv = quiet_conversation(&agents, "worker");
+        create(&agents, "worker", &conv, "finish", SetBy::Human).expect("create");
+        store.mark_launching("worker", &conv).expect("mark");
+        store
+            .append_turn("worker", &conv, crate::store::user_turn("one more thing"))
+            .expect("the question");
+
+        assert!(tick(&agents).is_empty());
+        assert_eq!(store.queue_len("worker", &conv), 0, "nor asked later");
+
+        store.clear_launching("worker", &conv).expect("clear");
+        assert_eq!(tick(&agents).len(), 1, "it has fallen quiet now");
 
         let _ = std::fs::remove_dir_all(agents.config().root());
     }
