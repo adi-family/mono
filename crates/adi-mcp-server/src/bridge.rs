@@ -539,7 +539,6 @@ impl BridgeClient {
                 _ = stop.changed() => break Ok(()),
                 _ = heartbeat.tick() => {
                     if last_activity.elapsed() >= LIVENESS_TIMEOUT {
-                        warn!(router = %self.router_url, "mcp-router websocket heartbeat timed out; reconnecting");
                         break Err(Error::Protocol("mcp-router websocket heartbeat timed out".into()));
                     }
                     // Send both an RFC 6455 control ping and an application-level JSON ping
@@ -576,14 +575,10 @@ impl BridgeClient {
             }
         };
 
+        // Ahead of anything that logs the end: a warning can wait on the disk for minutes.
         self.connected.store(false, Ordering::Relaxed);
         drop(text_tx);
         drop(tx);
-        // Only a stop leaves a router to take the answers still being worked out. After any other
-        // end, waiting for them would just put off the reconnect.
-        if !*stop.borrow() {
-            forwarder.abort();
-        }
         wind_down(forwarder, writer_task).await;
         ended
     }
@@ -730,9 +725,10 @@ async fn first_to_connect<T>(
 }
 
 /// Let the tasks behind an ended connection finish: `forwarder` once the calls in flight have
-/// answered, `writer` once it has sent what is queued and a close frame. Neither is sure to — a
-/// call can take longer than anyone will wait, and a peer that stopped reading blocks the write —
-/// so both are cut off after [`CLOSE_GRACE`].
+/// answered, `writer` once it has sent what is queued and a close frame. The router takes answers
+/// until that close frame, even over a socket it has closed itself, and then fails the calls that
+/// are still open. Neither task is sure to finish — a call can take longer than anyone will wait,
+/// and a peer that stopped reading blocks the write — so both are cut off after [`CLOSE_GRACE`].
 async fn wind_down(
     mut forwarder: tokio::task::JoinHandle<()>,
     mut writer: tokio::task::JoinHandle<()>,
@@ -1032,6 +1028,57 @@ mod tests {
         }
     }
 
+    /// Notes what the status says whenever this thread logs a warning.
+    struct StatusAtWarnings {
+        connected: Arc<AtomicBool>,
+        seen: std::sync::mpsc::Sender<bool>,
+    }
+
+    impl tracing::Subscriber for StatusAtWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {
+            let _ = self.seen.send(self.connected.load(Ordering::Relaxed));
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Storing a warning takes as long as the disk does, and all that time the status would go on
+    /// claiming a connection.
+    #[tokio::test(start_paused = true)]
+    async fn the_status_says_disconnected_before_a_silent_router_is_logged() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_url = format!("ws://{}", listener.local_addr().unwrap());
+        let (_dir, client) = bridge(&router_url, "http://app.invalid");
+        let (seen, status_at_warnings) = std::sync::mpsc::channel();
+        // A second dispatcher, which hears nothing. With only one registered, `tracing` settles
+        // whether a line is wanted by asking the thread that reaches it first, so a test on
+        // another thread, with no subscriber, could switch the line off for this one too.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let _logging = tracing::subscriber::set_default(StatusAtWarnings {
+            connected: Arc::clone(&client.connected),
+            seen,
+        });
+        let (_stop, stopped) = watch::channel(false);
+        tokio::spawn(client.run(stopped));
+
+        let dialled = real_io(accept_served(&listener)).await;
+        let (mut socket, _) = dialled.expect("nobody dialled");
+        tokio::time::advance(LIVENESS_TIMEOUT).await;
+        // The bridge drops the socket and logs why in one step, so once the stream has ended the
+        // warning has been logged.
+        let closed = real_io(socket.read_to_end(&mut Vec::new())).await;
+        closed.expect("the socket is still open").unwrap();
+        assert_eq!(status_at_warnings.try_iter().collect::<Vec<_>>(), [false]);
+    }
+
     #[test]
     fn a_dial_that_failed_or_did_not_last_keeps_the_backoff() {
         let grown = Duration::from_secs(16);
@@ -1137,6 +1184,8 @@ mod tests {
             .await
             .unwrap();
         let (app, _) = accept_opening(&listener).await;
+        // A call in flight freezes a paused clock, so a slow machine cannot use up the grace.
+        tokio::time::pause();
         Serving {
             router,
             app,
@@ -1147,68 +1196,62 @@ mod tests {
         }
     }
 
-    /// End the connection with `last_bytes` from the router while a call is in flight. Nobody is
-    /// left to take the answer, so the socket is closed without it.
-    async fn end_during_a_call(last_bytes: &[u8]) -> Result<()> {
-        let mut serving = serving_a_call().await;
-        // A call in flight freezes a paused clock, so whatever happens here took no wait.
-        tokio::time::pause();
-        serving.router.write_all(last_bytes).await.unwrap();
-        settle().await;
-        assert!(
-            serving.pump.is_finished(),
-            "the teardown waits for the call"
-        );
-        let mut sent = Vec::new();
-        tokio::select! {
-            biased;
-            read = serving.router.read_to_end(&mut sent) => { read.unwrap(); }
-            () = std::future::ready(()) => panic!("the socket is still open"),
+    impl Serving {
+        /// Let the call finish now that the connection has ended. The router is still there to
+        /// take the answer, and one lost to it is a tool the model runs again.
+        async fn answer_late(mut self) -> Result<()> {
+            settle().await;
+            assert!(
+                !self.connected.load(Ordering::Relaxed),
+                "still claims to be connected"
+            );
+
+            self.app
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"bases\":[]}")
+                .await
+                .unwrap();
+            let mut frames = ws::Reader::new(Vec::new());
+            let answer = frames.next(&mut self.router).await.unwrap();
+            assert!(
+                matches!(&answer, Some(ws::Frame::Text(text)) if text.contains("rpc_response")),
+                "{answer:?}"
+            );
+            let farewell = frames.next(&mut self.router).await.unwrap();
+            assert_eq!(farewell, Some(ws::Frame::Close));
+            self.pump.await.unwrap()
         }
-        let farewell = ws::Reader::new(sent).next(&mut tokio::io::empty()).await;
-        assert_eq!(farewell.unwrap(), Some(ws::Frame::Close));
-        serving.pump.await.unwrap()
     }
 
     #[tokio::test]
-    async fn a_close_frame_ends_the_connection_despite_a_call_in_flight() {
-        end_during_a_call(CLOSE_FRAME).await.unwrap();
+    async fn a_stop_lets_the_call_in_flight_answer() {
+        let serving = serving_a_call().await;
+        serving.stop.send(true).unwrap();
+        serving.answer_late().await.unwrap();
     }
 
     #[tokio::test]
-    async fn a_broken_frame_ends_the_connection_despite_a_call_in_flight() {
-        let ended = end_during_a_call(BROKEN_FRAME).await;
+    async fn a_close_frame_lets_the_call_in_flight_answer() {
+        let mut serving = serving_a_call().await;
+        serving.router.write_all(CLOSE_FRAME).await.unwrap();
+        serving.answer_late().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_broken_frame_lets_the_call_in_flight_answer() {
+        let mut serving = serving_a_call().await;
+        serving.router.write_all(BROKEN_FRAME).await.unwrap();
+        let ended = serving.answer_late().await;
         assert!(matches!(ended, Err(Error::Protocol(_))), "{ended:?}");
     }
 
-    /// On a stop the router is still there, and an answer lost to it is a tool the model runs
-    /// again.
     #[tokio::test]
-    async fn a_stop_lets_the_call_in_flight_answer() {
+    async fn a_call_that_never_answers_cannot_hold_the_teardown() {
         let mut serving = serving_a_call().await;
-        // A call in flight freezes a paused clock, so a slow machine cannot use up the grace.
-        tokio::time::pause();
-        serving.stop.send(true).unwrap();
+        serving.router.write_all(CLOSE_FRAME).await.unwrap();
         settle().await;
-        assert!(
-            !serving.connected.load(Ordering::Relaxed),
-            "still claims to be connected"
-        );
-
-        serving
-            .app
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"bases\":[]}")
-            .await
-            .unwrap();
-        let mut frames = ws::Reader::new(Vec::new());
-        let answer = frames.next(&mut serving.router).await.unwrap();
-        assert!(
-            matches!(&answer, Some(ws::Frame::Text(text)) if text.contains("rpc_response")),
-            "{answer:?}"
-        );
-        let farewell = frames.next(&mut serving.router).await.unwrap();
-        assert_eq!(farewell, Some(ws::Frame::Close));
-        serving.pump.await.unwrap().unwrap();
+        tokio::time::advance(2 * CLOSE_GRACE).await;
+        settle().await;
+        assert!(serving.pump.is_finished(), "still waiting for the call");
     }
 
     #[test]
