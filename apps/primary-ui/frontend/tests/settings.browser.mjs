@@ -1118,14 +1118,21 @@ try {
       await until(() => evaluate(`${q('[data-slot="secret-authorize"]')}?.disabled===true`), "Authorize is unavailable in the showcase");
       return;
     }
+    // A sign-in is parked under an id of its own, and the address it returns to carries that id.
+    const parkedFor = async (login) => {
+      const returnTo = new URL(login.searchParams.get("redirect"));
+      const { parkedAt, ...pending } = JSON.parse(await evaluate(`localStorage.getItem('adi.oauth.pending.${returnTo.searchParams.get("signin")}')`));
+      assert.equal(typeof parkedAt, "number");
+      return [returnTo.origin + returnTo.pathname, pending];
+    };
     // Re-authorize asks for the access the secret already holds, in a new tab, and parks which secret it is for.
     await evaluate("window.openedTabs=[]; window.open=(...args)=>{window.openedTabs.push(args);return null;}");
     await click('[data-slot="secret-reauthorize"]');
     await until(() => evaluate("window.openedTabs.length===1"), "the sign-in opens");
     const reauth = new URL(await evaluate("window.openedTabs[0][0]"));
-    assert.deepEqual([reauth.origin, reauth.pathname, reauth.searchParams.get("redirect"), reauth.searchParams.get("scope")], ["https://oauth-router.withadi.dev", "/login/google", `${origin}/settings/secrets`, "https://www.googleapis.com/auth/gmail.readonly email"]);
+    assert.deepEqual([reauth.origin, reauth.pathname, reauth.searchParams.get("scope")], ["https://oauth-router.withadi.dev", "/login/google", "https://www.googleapis.com/auth/gmail.readonly email"]);
     assert.deepEqual(await evaluate("[window.openedTabs[0][1], window.openedTabs[0][2]]"), ["_blank", "noopener"]);
-    assert.deepEqual(JSON.parse(await evaluate("localStorage.getItem('adi.oauth.pending')")), { name: "GMAIL_TOKEN", project: null, description: "Inbox, read only.", provider: "google" });
+    assert.deepEqual(await parkedFor(reauth), [`${origin}/settings/secrets`, { name: "GMAIL_TOKEN", project: null, description: "Inbox, read only.", provider: "google" }]);
     // A new secret from a sign-in: the access is chosen, and nothing is stored until the provider answers.
     await navigate("/settings/secrets?new=1&project=project-one", secretField("name"));
     await evaluate("window.openedTabs=[]; window.open=(...args)=>{window.openedTabs.push(args);return null;}");
@@ -1141,8 +1148,8 @@ try {
     await click('[data-slot="secret-authorize"]');
     await until(() => evaluate("window.openedTabs.length===1"), "the sign-in opens");
     const login = new URL(await evaluate("window.openedTabs[0][0]"));
-    assert.deepEqual([login.pathname, login.searchParams.get("redirect"), login.searchParams.get("scope")], ["/login/google", `${origin}/settings/secrets`, "email https://www.googleapis.com/auth/gmail.send"]);
-    assert.deepEqual(JSON.parse(await evaluate("localStorage.getItem('adi.oauth.pending')")), { name: "CALENDAR_TOKEN", project: "project-one", description: null, provider: "google" });
+    assert.deepEqual([login.pathname, login.searchParams.get("scope")], ["/login/google", "email https://www.googleapis.com/auth/gmail.send"]);
+    assert.deepEqual(await parkedFor(login), [`${origin}/settings/secrets`, { name: "CALENDAR_TOKEN", project: "project-one", description: null, provider: "google" }]);
     assert.match(await text('[data-slot="secret-oauth-opened"]'), /The Google sign-in opened in a new tab/);
     assert.equal(mutations.length, before, "nothing is stored when the sign-in starts");
     // GitHub has no access list: its default access is asked for.
@@ -1152,16 +1159,17 @@ try {
   });
 
   if (primary) {
+    // A return from the provider is a fresh document load, arriving from another site; an
+    // address that differs only in its fragment would not reload anything.
+    const arrive = async (fragment, address = `${origin}/settings/secrets`) => {
+      await send("Page.navigate", { url: "about:blank" });
+      await until(() => evaluate("location.href==='about:blank'"), "the tab left the app");
+      await send("Page.navigate", { url: `${address}#${fragment}` });
+      await until(() => evaluate(`location.origin===${JSON.stringify(origin)} && !!${q('main[aria-label="Settings"]')}`), "the tab returns to Secrets");
+    };
     await check("a returning sign-in stores its token once, and its fragment never stays in the address", async () => {
-      // A return from the provider is a fresh document load, arriving from another site; an
-      // address that differs only in its fragment would not reload anything.
-      const arrive = async (fragment) => {
-        await send("Page.navigate", { url: "about:blank" });
-        await until(() => evaluate("location.href==='about:blank'"), "the tab left the app");
-        await send("Page.navigate", { url: `${origin}/settings/secrets#${fragment}` });
-        await until(() => evaluate(`location.origin===${JSON.stringify(origin)} && !!${q('main[aria-label="Settings"]')}`), "the tab returns to Secrets");
-      };
-      // The new tab comes back with the token in the fragment and finds the parked intent.
+      // The address names no sign-in, as when a page from before they had ids started it. That page
+      // parked the intent in a slot without an id, where the new tab finds it.
       await evaluate(`localStorage.setItem('adi.oauth.pending', JSON.stringify({name:'CALENDAR_TOKEN',project:'project-one',description:'Calendar',provider:'google'}))`);
       const before = mutations.length;
       await arrive("access_token=ya29.returned&refresh_token=1//refresh&expires_in=3599&scope=email+openid&provider=google");
@@ -1176,16 +1184,53 @@ try {
       assert(!body.includes("ya29.returned") && !body.includes("1//refresh"), "neither token is on the page");
       await reload(secretRow("CALENDAR_TOKEN", "project-one"));
       assert.equal(mutations.length, before + 1, "a reload stores nothing again");
+      // On a development server StrictMode runs the section's effects twice, and the second run clears
+      // what the first one reported (SecretsSettings.tsx). Only a build shows the message.
+      const development = await evaluate(`!!${q('script[src="/@vite/client"]')}`);
+      if (development) console.log("NOT CHECKED on a development server: the messages of a refused and of a stray sign-in");
+      const refused = (message, description) => until(async () => development
+        ? await evaluate(`location.hash==='' && !!${q(secretRow("OPENAI_API_KEY"))}`)
+        : message.test(await text('[data-slot="secret-error"]') ?? ""), description);
       // A provider that says no, and a token nobody asked for.
       await evaluate(`localStorage.setItem('adi.oauth.pending', JSON.stringify({name:'DENIED_TOKEN',provider:'github'}))`);
       await arrive("error=access_denied&error_description=The+user+denied+access");
-      await until(async () => (await text('[data-slot="secret-error"]')) === "The sign-in did not finish: The user denied access", "the provider's refusal is shown");
+      await refused(/^The sign-in did not finish: The user denied access$/, "the provider's refusal is shown");
       assert.equal(await evaluate("location.hash"), "");
       assert.equal(await evaluate("localStorage.getItem('adi.oauth.pending')"), null);
       await arrive("access_token=stray-token");
-      await until(async () => /no record of which secret it was for/.test(await text('[data-slot="secret-error"]') ?? ""), "a token with no parked intent is refused");
+      await refused(/no record of which secret it was for/, "a token with no parked intent is refused");
       assert.equal(await evaluate("location.hash"), "", "and still taken out of the address");
       assert.equal(mutations.length, before + 1, "neither stored anything");
+    });
+
+    await check("two sign-ins that are open at once each store their token under their own secret", async () => {
+      /** Presses the button that starts a sign-in, and answers the address that it is to return to. */
+      const start = async (button) => {
+        await evaluate("window.openedTabs=[]; window.open=(...args)=>{window.openedTabs.push(args);return null;}");
+        await click(button);
+        await until(() => evaluate("window.openedTabs.length===1"), "the sign-in opens");
+        return new URL(await evaluate("window.openedTabs[0][0]")).searchParams.get("redirect");
+      };
+      const parked = () => evaluate("Object.keys(localStorage).filter(key=>key.startsWith('adi.oauth.pending')).sort()");
+      const before = mutations.length;
+      const parkedBefore = await parked();
+      await navigate("/settings/secrets?new=1", secretField("name"));
+      await click('[data-slot="secret-form"] [data-kind="oauth"]');
+      await value(secretField("provider"), "github");
+      await value(secretField("name"), "GITHUB_TOKEN");
+      const github = await start('[data-slot="secret-authorize"]');
+      await navigate("/settings/secrets?secret=GMAIL_TOKEN", '[data-slot="secret-reauthorize"]');
+      const google = await start('[data-slot="secret-reauthorize"]');
+      const returned = async (address, fragment) => {
+        await arrive(fragment, address);
+        await until(() => evaluate(`!!${q('[data-slot="secret-notice"]')}`), "the returned token is stored");
+        return [await text('[data-slot="secret-notice"]'), lastMutation()];
+      };
+      // The first one returns while the second is still open.
+      assert.deepEqual(await returned(github, "access_token=gho_first&scope=repo&provider=github"), ["Stored GITHUB_TOKEN from GitHub.", { path: "/api/secrets/set-oauth", body: { name: "GITHUB_TOKEN", project: null, description: null, provider: "github", access_token: "gho_first", refresh_token: null, expires_in: null, scope: "repo" } }]);
+      assert.deepEqual(await returned(google, "access_token=ya29.second&refresh_token=1//second&expires_in=3599&scope=email&provider=google"), ["Stored GMAIL_TOKEN from Google.", { path: "/api/secrets/set-oauth", body: { name: "GMAIL_TOKEN", project: null, description: "Inbox, read only.", provider: "google", access_token: "ya29.second", refresh_token: "1//second", expires_in: 3599, scope: "email" } }]);
+      assert.equal(mutations.length, before + 2, "each is stored once");
+      assert.deepEqual(await parked(), parkedBefore, "neither is left parked");
     });
   }
 
