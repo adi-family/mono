@@ -409,6 +409,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Two tabs, or a person and an agent, saving the same file through one adi-app.
+    #[test]
+    fn threads_writing_one_file_at_once_all_succeed_and_only_whole_versions_are_read() {
+        let (base, jail) = scratch("threads");
+        // Each a letter and a length of its own, so that any mix of two shows.
+        let versions: Vec<Vec<u8>> = (0..8)
+            .map(|n| vec![b'a' + n; 10_000 + 1_000 * usize::from(n)])
+            .collect();
+        jail.write("sub/notes.md", &versions[0]).unwrap();
+
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = versions
+                .iter()
+                .map(|bytes| {
+                    scope.spawn(|| {
+                        for _ in 0..300 {
+                            jail.write("sub/notes.md", bytes).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            while writers.iter().any(|writer| !writer.is_finished()) {
+                let read = jail.read("sub/notes.md").unwrap();
+                assert!(
+                    versions.contains(&read),
+                    "read {} bytes that are not one whole version",
+                    read.len()
+                );
+            }
+        });
+        let left: Vec<_> = jail
+            .list("sub")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(left, ["notes.md"], "a temp file was left behind");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_temp_file() {
+        let (base, jail) = scratch("failed");
+        fsutil::atomic_write(&base.join("sub"), b"x").expect_err("sub is a directory");
+        let left: Vec<_> = jail.list("").unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(left, [".adi", "sub", "config.toml"]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn creates_files_and_dirs_without_clobbering() {
         let (base, jail) = scratch("create");

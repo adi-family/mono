@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -338,16 +339,26 @@ impl Workspaces {
     /// Atomic save: write a tmp sibling, then rename over the registry. Two simultaneous
     /// creates are last-write-wins — acceptable for a single-user tool.
     fn save(&self, registry: &Registry) -> Result<()> {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
         let path = self.registry_path();
         fs::create_dir_all(
             path.parent()
                 .expect("registry path has the .adi dir as parent"),
         )?;
         let text = toml::to_string_pretty(registry).map_err(|e| Error::Registry(e.to_string()))?;
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        // A name no other save has, in this process or another. Under a shared one, the second of
+        // two saves truncates what the first is about to rename, then finds nothing to rename.
+        let tmp = path.with_extension(format!(
+            "toml.{}.{}.tmp",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let saved = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, &path));
+        if saved.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(saved?)
     }
 }
 
@@ -488,6 +499,53 @@ mod tests {
             ws.create("second", None, false, &env()),
             Err(Error::PrimaryMissing)
         ));
+    }
+
+    /// Of creates at the same moment the last save wins, but none may fail and what is left has to
+    /// parse: every later change begins by reading the registry, so nothing here would repair it.
+    #[test]
+    fn creates_at_the_same_moment_all_succeed_and_leave_a_registry_that_parses() {
+        let dir = scratch_dir("ws-together");
+        let ws = Workspaces::new(&dir);
+        std::thread::scope(|scope| {
+            let creators: Vec<_> = (0..8)
+                .map(|n| {
+                    let (ws, dir) = (&ws, &dir);
+                    scope.spawn(move || {
+                        for round in 0..50 {
+                            // Never the same name twice: a save that lost can bring one back.
+                            let name = format!("{}-{round}", "copy".repeat(n + 1));
+                            ws.create(&name, Some(dir), true, &env()).expect("create");
+                            ws.remove(&name).expect("remove");
+                        }
+                    })
+                })
+                .collect();
+            while creators.iter().any(|creator| !creator.is_finished()) {
+                ws.list().expect("the registry parses");
+            }
+        });
+        ws.list().expect("the registry that is left parses");
+        assert_eq!(names_in_adi_dir(&dir), [REGISTRY_FILE]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_no_temp_file() {
+        let dir = scratch_dir("ws-failed-save");
+        let ws = Workspaces::new(&dir);
+        fs::create_dir_all(ws.registry_path()).unwrap();
+        ws.save(&Registry::default())
+            .expect_err("a file cannot replace a directory");
+        assert_eq!(names_in_adi_dir(&dir), [REGISTRY_FILE]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn names_in_adi_dir(project_dir: &Path) -> Vec<String> {
+        fs::read_dir(project_dir.join(ADI_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
     }
 
     #[test]

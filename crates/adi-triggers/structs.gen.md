@@ -40,6 +40,7 @@ pub struct EventDispatcher {
     triggers: Triggers,
     events: Events,
     observer: Option<EventObserver>,
+    told: Mutex<BTreeSet<String>>,
     shutdown: watch::Sender<bool>,
     done: watch::Sender<bool>,
 }

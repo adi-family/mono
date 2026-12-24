@@ -48,10 +48,12 @@
 //! per-user profile directory.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Write `bytes` to `path` atomically: create parents, write a per-pid temp file,
-/// then rename it into place so a reader never observes a half-written file.
+/// Write `bytes` to `path` atomically: create parents, write a temp file of this call's own,
+/// then rename it into place so a reader never observes a half-written file. When that fails,
+/// the temp file is removed: no later write takes its name, so nothing else would.
 ///
 /// The result is `0600`, and it is `0600` from the moment the temp file exists — see this
 /// module's header.
@@ -65,16 +67,32 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         harden_dir(parent);
     }
 
-    // Per-pid temp name keeps concurrent writers from clobbering each other's temp file.
+    let tmp = temp_path(path);
+    let written = write_private(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Where one write of `path` puts its bytes before they get that name.
+///
+/// Different on every call, because the pid alone does not tell apart two threads of one process,
+/// and adi-app saves from many. In a shared temp file the second truncates what the first is about
+/// to rename into place, and then finds nothing left to rename: its save fails, and the file can
+/// hold a mix of the two until the next save.
+fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     let file_name = path.file_name().map_or_else(
         || "config".to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
-
-    write_private(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    path.with_file_name(format!(
+        "{file_name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 /// Write `bytes` to `path`, owner-only from the instant the file exists.
@@ -166,6 +184,13 @@ mod tests {
             & 0o7777
     }
 
+    fn names_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().display().to_string())
+            .collect()
+    }
+
     #[test]
     fn a_written_config_file_is_owner_only() {
         let dir = scratch("write");
@@ -201,6 +226,55 @@ mod tests {
             "0o{:o} — group could read the temp file",
             mode(&tmp)
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What adi-app does whenever two of its threads save the same file.
+    #[test]
+    fn threads_saving_one_file_at_once_all_succeed_and_only_whole_saves_are_read() {
+        let dir = scratch("threads");
+        let path = dir.join("fleet.toml");
+        // Each a letter and a length of its own, so that any mix of two saves shows.
+        let saves: Vec<Vec<u8>> = (0..8)
+            .map(|n| vec![b'a' + n; 10_000 + 1_000 * usize::from(n)])
+            .collect();
+        atomic_write(&path, &saves[0]).expect("first save");
+
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = saves
+                .iter()
+                .map(|save| {
+                    scope.spawn(|| {
+                        for _ in 0..300 {
+                            atomic_write(&path, save).expect("save");
+                        }
+                    })
+                })
+                .collect();
+            while writers.iter().any(|writer| !writer.is_finished()) {
+                let read = std::fs::read(&path).expect("read");
+                assert!(
+                    saves.contains(&read),
+                    "read {} bytes that are not one whole save",
+                    read.len()
+                );
+            }
+        });
+        assert_eq!(
+            names_in(&dir),
+            ["fleet.toml"],
+            "a temp file was left behind"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_no_temp_file() {
+        let dir = scratch("failed");
+        let taken = dir.join("taken");
+        std::fs::create_dir(&taken).expect("mkdir");
+        atomic_write(&taken, b"x").expect_err("a file cannot replace a directory");
+        assert_eq!(names_in(&dir), ["taken"], "a temp file was left behind");
         std::fs::remove_dir_all(&dir).ok();
     }
 
