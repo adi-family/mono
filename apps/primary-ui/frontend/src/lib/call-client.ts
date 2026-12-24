@@ -243,6 +243,8 @@ export class CallClient {
 
   private videoToggleGen = 0;
   private videoStream: MediaStream | null = null;
+  /** The device behind `videoStream`. The snapshot has the one that was asked for last. */
+  private videoDeviceId = "";
   private videoTimerId: number | null = null;
   private videoBusy = false;
   private videoEl: HTMLVideoElement | null = null;
@@ -1003,7 +1005,8 @@ export class CallClient {
   async setVideoInputDevice(deviceId: string) {
     if (this.closed) return;
     this.emit({ videoInputDeviceId: deviceId });
-    if (this.snapshot.video) {
+    // `snapshot.video` is not set yet for a camera that is still starting.
+    if (this.videoStream) {
       await this.setVideo(true);
     }
   }
@@ -1640,12 +1643,11 @@ export class CallClient {
     this.onBufferStats?.(stats);
   }
 
+  /** Follows the rules of `setScreen`. The camera in use is the one in `videoStream`. */
   async setVideo(enabled: boolean) {
     const gen = ++this.videoToggleGen;
     if (!enabled) {
-      this.stopVideo();
-      this.emit({ video: false, localVideoStream: null });
-      this.pushState();
+      this.endVideo();
       return;
     }
     if (this.captureSuspended) return;
@@ -1671,14 +1673,17 @@ export class CallClient {
       this.videoStream = stream;
       this.videoController.reset();
       const track = stream.getVideoTracks()[0];
-      const activeDeviceId = track?.getSettings?.().deviceId ?? this.snapshot.videoInputDeviceId;
+      this.videoDeviceId = track?.getSettings?.().deviceId ?? this.snapshot.videoInputDeviceId;
+      // Set now and not when the camera is live: by then the menu may show a later choice, or the
+      // page the reason why that one failed.
+      this.emit({ videoInputDeviceId: this.videoDeviceId, error: null });
       if (track) {
         if ("contentHint" in track) {
           track.contentHint = "motion";
         }
         track.addEventListener("ended", () => {
           if (this.videoStream === stream) {
-            void this.setVideo(false);
+            this.endVideo();
           }
         });
       }
@@ -1688,23 +1693,14 @@ export class CallClient {
       video.playsInline = true;
       video.srcObject = stream;
       await video.play().catch(() => {});
-      if (this.closed || this.videoToggleGen !== gen) {
+      if (this.videoStream !== stream) {
         video.srcObject = null;
-        stream.getTracks().forEach((t) => t.stop());
-        if (this.videoStream === stream) {
-          this.videoStream = null;
-        }
         return;
       }
       this.videoEl = video;
       this.videoCanvas = document.createElement("canvas");
 
-      this.emit({
-        video: true,
-        localVideoStream: stream,
-        videoInputDeviceId: activeDeviceId,
-        error: null,
-      });
+      this.emit({ video: true, localVideoStream: stream });
       this.pushState();
 
       this.videoTimerId = this.ensureTicker().start(VIDEO_TICK_MS, () => {
@@ -1712,8 +1708,19 @@ export class CallClient {
       });
     } catch (err) {
       if (this.closed || this.videoToggleGen !== gen) return;
-      this.emit({ error: describeCameraError(err) });
+      this.emit({
+        error: describeCameraError(err),
+        // Another camera is still on, and the menu has to name that one.
+        ...(this.videoStream ? { videoInputDeviceId: this.videoDeviceId } : {}),
+      });
     }
+  }
+
+  /** The camera is off. Unlike `setVideo(false)`, this does not cancel a request that is open. */
+  private endVideo() {
+    this.stopVideo();
+    this.emit({ video: false, localVideoStream: null });
+    this.pushState();
   }
 
   private stopVideo() {

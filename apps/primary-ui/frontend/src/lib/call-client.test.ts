@@ -874,3 +874,94 @@ test("a picker stays open when the share before it ends, but not after Stop shar
   assert.deepEqual(call.open(), ["built-in"]);
   assert.deepEqual([call.snapshot.screen, call.told().screen], [false, false]);
 });
+
+test("a camera that cannot be opened leaves the one in use on, and the menu shows that one", async (context) => {
+  const call = await joinCall(context, { withVideo: true });
+  await call.requests[1]!.grant();
+  assert.equal(call.snapshot.videoInputDeviceId, "camera");
+  void call.client.setVideoInputDevice("webcam");
+  assert.equal(call.requests[2]!.deviceId, "webcam");
+  await call.requests[2]!.refuse();
+  assert.equal(call.snapshot.videoInputDeviceId, "camera");
+  assert.match(call.snapshot.error ?? "", /^Camera is currently in use by another application/);
+  assert.deepEqual(call.open(), ["built-in", "camera"]);
+  assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
+
+  void call.client.setVideoInputDevice("capture card");
+  await call.requests[3]!.grant();
+  assert.equal(call.snapshot.videoInputDeviceId, "capture card");
+  assert.equal(call.snapshot.error, null);
+  assert.deepEqual(call.open(), ["built-in", "capture card"]);
+
+  // With the camera off, a choice opens nothing. It is what Camera asks for next, and it stays when
+  // that fails, because there is no other camera to go back to.
+  void call.client.setVideo(false);
+  void call.client.setVideoInputDevice("webcam");
+  assert.equal(call.requests.length, 4);
+  void call.client.setVideo(true);
+  await call.requests[4]!.refuse();
+  assert.equal(call.snapshot.videoInputDeviceId, "webcam");
+  assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
+});
+
+for (const answer of ["grant", "refuse"] as const) {
+  for (const order of ["before", "after"] as const) {
+    test(`the page shows the camera that is on after another was chosen while it started (${answer} ${order} its first picture)`, async (context) => {
+      const call = await joinCall(context, { withVideo: true });
+      await call.requests[1]!.grant();
+      const startPicture = call.holdPicture();
+      void call.client.setVideoInputDevice("webcam");
+      await call.requests[2]!.grant();
+      void call.client.setVideoInputDevice("capture card");
+      if (order === "after") {
+        await startPicture();
+        assert.deepEqual(call.open(), ["built-in", "webcam"]);
+        assert.equal(call.snapshot.videoInputDeviceId, "capture card");
+      }
+      await call.requests[3]![answer]();
+      if (order === "before") await startPicture();
+
+      const camera = answer === "grant" ? "capture card" : "webcam";
+      assert.deepEqual(call.open(), ["built-in", camera]);
+      assert.equal(call.snapshot.videoInputDeviceId, camera);
+      const shown = call.snapshot.localVideoStream?.getVideoTracks()[0];
+      assert.equal(shown?.getSettings().deviceId, camera);
+      assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
+      // The reason stays when the camera in use starts only after the refusal.
+      assert.equal(call.snapshot.error === null, answer === "grant");
+      // The timers of the playout and of one camera.
+      assert.equal(call.ticking.size, 2);
+    });
+  }
+}
+
+test("a camera chosen while the first one starts is asked for", async (context) => {
+  const call = await joinCall(context);
+  const startPicture = call.holdPicture();
+  void call.client.setVideo(true);
+  await call.requests[1]!.grant();
+  void call.client.setVideoInputDevice("webcam");
+  assert.equal(call.requests.length, 3);
+  assert.equal(call.requests[2]!.deviceId, "webcam");
+  await startPicture();
+  await call.requests[2]!.grant();
+  assert.deepEqual(call.open(), ["built-in", "webcam"]);
+  assert.equal(call.snapshot.videoInputDeviceId, "webcam");
+});
+
+test("the camera chosen last comes on when the one before it is unplugged, but not after it was switched off", async (context) => {
+  const call = await joinCall(context, { withVideo: true });
+  await call.requests[1]!.grant();
+  void call.client.setVideoInputDevice("webcam");
+  call.unplug("camera");
+  assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
+  await call.requests[2]!.grant();
+  assert.deepEqual(call.open(), ["built-in", "webcam"]);
+  assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
+
+  void call.client.setVideoInputDevice("capture card");
+  void call.client.setVideo(false);
+  await call.requests[3]!.grant();
+  assert.deepEqual(call.open(), ["built-in"]);
+  assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
+});
