@@ -13,10 +13,12 @@
 //! needs it) — the router's own entry and the D1 routing row are the authoritative record of
 //! whether a chat/workspace still reaches this node, so they go first.
 
+use tracing::info;
+
 use crate::connection::{Allowlist, Connection, Connections, Target};
 use crate::error::{Error, Result};
 use crate::node_id;
-use crate::router_api::RouterApi;
+use crate::router_api::{Disconnected, RouterApi};
 use crate::token;
 
 /// What a successful connect hands back: the new (unlinked) connection row, mirrored locally
@@ -90,7 +92,8 @@ pub fn connect(
 /// [`RouterApi::disconnect`], [`Connections::remove`]/[`list`](Connections::list), or
 /// [`token::remove`] return. A router failure aborts before any local state is touched — the
 /// alternative (dropping it locally regardless) would desync this node's mirror from the
-/// router's own record of whether the chat/workspace still reaches here.
+/// router's own record of whether the chat/workspace still reaches here. A connection the router
+/// has already dropped is no failure: an earlier attempt got that far, and this one does the rest.
 pub fn disconnect(
     connections: &Connections,
     secrets: &adi_secrets::Secrets,
@@ -101,7 +104,13 @@ pub fn disconnect(
         .get(id)?
         .ok_or_else(|| Error::NotFound(id.to_string()))?;
     if let Some(token) = token::load(secrets, &connection.manifest.provider)? {
-        RouterApi::new(router_url).disconnect(&token, id)?;
+        let outcome = RouterApi::new(router_url).disconnect(&token, id)?;
+        if outcome == Disconnected::AlreadyGone {
+            info!(
+                connection = id,
+                "the router had already dropped this connection"
+            );
+        }
     }
     connections.remove(id)?;
     let provider_still_used = connections
@@ -117,7 +126,7 @@ pub fn disconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write as _};
+    use std::io::{BufRead, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
 
     fn scratch(tag: &str) -> adi_config::Config {
@@ -160,30 +169,37 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// A fake router that answers every request it gets with a bare `200 {}` — for a test that
-    /// calls `disconnect` (and therefore `POST /disconnect`) more than once against the same
-    /// `router_url`.
-    fn fake_router_ok_forever() -> String {
+    /// A fake router that takes one request for each of `answers`, in turn. An answer is a status
+    /// line and a body, or `None` to hang up without one, which is what a lost answer looks like
+    /// from here.
+    fn fake_router_answering(answers: Vec<Option<(&'static str, &'static str)>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { break };
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                let mut content_length = 0;
                 loop {
-                    let mut h = String::new();
-                    reader.read_line(&mut h).unwrap();
-                    if h == "\r\n" {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim_end().is_empty() {
                         break;
                     }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    }
                 }
-                stream
-                    .try_clone()
-                    .unwrap()
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-                    .unwrap();
+                // Closing a socket with the request's body still unread resets it, which can cost
+                // the client the answer.
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                if let Some((status, body)) = answer {
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
             }
         });
         format!("http://{addr}")
@@ -275,7 +291,7 @@ mod tests {
         let cfg = scratch("disconnect");
         let connections = Connections::with_config(cfg.clone());
         let secrets = adi_secrets::Secrets::with_config(cfg);
-        let router_url = fake_router_ok_forever();
+        let router_url = fake_router_answering(vec![Some(("200 OK", "{}")); 2]);
         token::save(&secrets, "telegram", "tok_1").unwrap();
         let a = connections
             .create("telegram", Target::Agent { agent: "a".into() })
@@ -341,5 +357,71 @@ mod tests {
             token::load(&secrets, "telegram").unwrap(),
             Some("tok_1".into())
         );
+    }
+
+    /// The router drops the connection, but its answer never gets here. Asked again, it can only
+    /// refuse: with a 404, or with a 401 once the last connection has taken the token with it.
+    #[test]
+    fn disconnect_can_be_finished_after_the_routers_answer_was_lost() {
+        let cfg = scratch("disconnect-lost-answer");
+        let connections = Connections::with_config(cfg.clone());
+        let secrets = adi_secrets::Secrets::with_config(cfg);
+        token::save(&secrets, "telegram", "tok_1").unwrap();
+        let a = connections
+            .create("telegram", Target::Agent { agent: "a".into() })
+            .unwrap();
+        let b = connections
+            .create("telegram", Target::Agent { agent: "b".into() })
+            .unwrap();
+        let router_url = fake_router_answering(vec![
+            None,
+            Some(("404 Not Found", "unknown connection\n")),
+            None,
+            Some(("401 Unauthorized", "node token no longer valid\n")),
+        ]);
+
+        for (id, token_after) in [(&a.id, Some("tok_1".to_string())), (&b.id, None)] {
+            let err = disconnect(&connections, &secrets, &router_url, id).unwrap_err();
+            assert!(matches!(err, Error::Http(_)), "{err}");
+            assert!(
+                connections.get(id).unwrap().is_some(),
+                "not known to be gone"
+            );
+
+            disconnect(&connections, &secrets, &router_url, id).unwrap();
+            assert!(connections.get(id).unwrap().is_none());
+            assert_eq!(token::load(&secrets, "telegram").unwrap(), token_after);
+        }
+        let _ = std::fs::remove_dir_all(connections.config().root());
+    }
+
+    /// None of these says that the connection is gone, so the router may still route the chat here:
+    /// it broke down, it is some other server, or it doesn't take this token's signature.
+    #[test]
+    fn disconnect_keeps_local_state_when_the_router_may_still_have_the_connection() {
+        let cfg = scratch("disconnect-refused");
+        let connections = Connections::with_config(cfg.clone());
+        let secrets = adi_secrets::Secrets::with_config(cfg);
+        token::save(&secrets, "telegram", "tok_1").unwrap();
+        let a = connections
+            .create("telegram", Target::Agent { agent: "a".into() })
+            .unwrap();
+
+        for answer in [
+            ("500 Internal Server Error", "internal error\n"),
+            ("404 Not Found", "not found\n"),
+            ("401 Unauthorized", "invalid node token\n"),
+        ] {
+            let router_url = fake_router_answering(vec![Some(answer)]);
+            let err = disconnect(&connections, &secrets, &router_url, &a.id).unwrap_err();
+            assert!(matches!(err, Error::Router(_)), "{answer:?}: {err}");
+            assert!(connections.get(&a.id).unwrap().is_some(), "{answer:?}");
+            assert_eq!(
+                token::load(&secrets, "telegram").unwrap(),
+                Some("tok_1".into()),
+                "{answer:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(connections.config().root());
     }
 }

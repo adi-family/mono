@@ -10,6 +10,7 @@
 //! against a fake router (below), per this task's own instructions, but the fake one is shaped to
 //! match the real one's wire contract exactly.
 
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::connection::{Allowlist, Target};
@@ -79,6 +80,29 @@ struct SetThinkingRequest<'a> {
 #[derive(Debug, Serialize)]
 struct DisconnectRequest<'a> {
     connection: &'a str,
+}
+
+/// How [`RouterApi::disconnect`] ended. Either way the router no longer has the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disconnected {
+    /// This call dropped it.
+    Dropped,
+    /// An earlier call did, and this node never got to finish its own half.
+    AlreadyGone,
+}
+
+/// Whether a refused `/disconnect` means there is nothing left at the router to drop: it says so,
+/// or it has revoked the token, which it does only when the last connection using it goes.
+///
+/// The texts are `handleDisconnect`'s own (`apps/channel-router/src/router.ts`). The status alone
+/// would not do: a mistyped router URL answers 404 as well, and a token whose signature doesn't
+/// verify gets a 401 from a router that may still route the chat here.
+fn already_gone(status: StatusCode, body: &str) -> bool {
+    match status {
+        StatusCode::NOT_FOUND => body.contains("unknown connection"),
+        StatusCode::UNAUTHORIZED => body.contains("node token no longer valid"),
+        _ => false,
+    }
 }
 
 /// A thin client over the router's own two node-facing HTTP routes.
@@ -213,9 +237,12 @@ impl RouterApi {
     /// Bearer `node_token` is this provider's own node token, not
     /// `admin_secret` — the same credential [`Self::send`] uses.
     ///
+    /// Safe to call again after a failure: a connection the router no longer has is not an error
+    /// but [`Disconnected::AlreadyGone`].
+    ///
     /// # Errors
-    /// [`Error::Http`] if the request can't be sent; [`Error::Router`] on a non-2xx status.
-    pub fn disconnect(&self, node_token: &str, connection: &str) -> Result<()> {
+    /// [`Error::Http`] if the request can't be sent; [`Error::Router`] on any other non-2xx status.
+    pub fn disconnect(&self, node_token: &str, connection: &str) -> Result<Disconnected> {
         let response = client()?
             .post(format!("{}/disconnect", self.base_url))
             .bearer_auth(node_token)
@@ -225,11 +252,14 @@ impl RouterApi {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().unwrap_or_default();
+            if already_gone(status, &body) {
+                return Ok(Disconnected::AlreadyGone);
+            }
             return Err(Error::Router(format!(
                 "disconnect failed ({status}): {body}"
             )));
         }
-        Ok(())
+        Ok(Disconnected::Dropped)
     }
 }
 
@@ -444,9 +474,41 @@ mod tests {
     #[test]
     fn disconnect_succeeds_on_a_bare_200() {
         let base = fake_router("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
-        RouterApi::new(base)
+        let outcome = RouterApi::new(base)
             .disconnect("node-token", "conn-1")
             .expect("disconnect");
+        assert_eq!(outcome, Disconnected::Dropped);
+    }
+
+    /// The answers that don't count: the router's 404 for a path it doesn't know, its 401s for a
+    /// token that doesn't verify (the second from before it took expired ones), and a failure in
+    /// front of it.
+    #[test]
+    fn disconnect_tells_a_connection_already_gone_from_every_other_refusal() {
+        for (status, body, gone) in [
+            ("404 Not Found", "unknown connection\n", true),
+            ("401 Unauthorized", "node token no longer valid\n", true),
+            ("404 Not Found", "not found\n", false),
+            ("401 Unauthorized", "invalid node token\n", false),
+            ("401 Unauthorized", "invalid or expired node token\n", false),
+            ("502 Bad Gateway", "unknown connection\n", false),
+        ] {
+            let base = fake_router(format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+            match RouterApi::new(base).disconnect("node-token", "conn-1") {
+                Ok(outcome) => {
+                    assert!(gone, "{status}: {body}");
+                    assert_eq!(outcome, Disconnected::AlreadyGone);
+                }
+                Err(Error::Router(message)) => {
+                    assert!(!gone, "{message}");
+                    assert!(message.contains(body), "{message}");
+                }
+                Err(e) => panic!("{status}: {e}"),
+            }
+        }
     }
 
     #[test]

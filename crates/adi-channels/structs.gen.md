@@ -4,7 +4,7 @@
 
 > The node side of Channels: the outbound WebSocket client to the channel-router, the adi.channels.message event, the connection store (provider + routing key -> agent/trigger/app-route target), dispatch to an agent with thread->conversation mapping, and the automatic post-back of a run's answer.
 
-30 structs · 8 enums · 2 type aliases across 11 files.
+30 structs · 9 enums · 2 type aliases across 11 files.
 
 ## Index
 
@@ -16,7 +16,7 @@
 - [`src/message.rs`](#srcmessagers) — `Sender`, `AttachmentKind`, `Attachment`, `ChannelMessage`
 - [`src/node_api.rs`](#srcnode_apirs) — `ConnectionView`, `ConnectionsView`, `ConnectResponse`, `ConnectBody`, `RefBody`, `RouteBody`, `PauseBody`, `AllowBody`, `NodeApi`
 - [`src/protocol.rs`](#srcprotocolrs) — `RouterFrame`, `NodeFrame`
-- [`src/router_api.rs`](#srcrouter_apirs) — `RegisterRequest`, `Registered`, `SendRequest`, `SetThinkingRequest`, `DisconnectRequest`, `RouterApi`
+- [`src/router_api.rs`](#srcrouter_apirs) — `RegisterRequest`, `Registered`, `SendRequest`, `SetThinkingRequest`, `DisconnectRequest`, `Disconnected`, `RouterApi`
 - [`src/turn.rs`](#srcturnrs) — `Watch`, `Step`
 - [`src/ws.rs`](#srcwsrs) — `Frame`, `Reader`
 
@@ -537,6 +537,18 @@ struct SetThinkingRequest<'a> {
 #[derive(Debug, Serialize)]
 struct DisconnectRequest<'a> {
     connection: &'a str,
+}
+```
+
+### enum `Disconnected`
+
+How `RouterApi::disconnect` ended. Either way the router no longer has the connection.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disconnected {
+    Dropped,
+    AlreadyGone,
 }
 ```
 
