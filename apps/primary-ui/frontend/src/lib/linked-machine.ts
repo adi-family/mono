@@ -19,9 +19,8 @@ export function useLinkedMachine(
   const [searchParams] = useSearchParams();
   const linked = searchParams.get("node")?.trim() || undefined;
   const [chosen, choose] = useChoice();
-  // Whenever the two differ, and not once per link: a ⌘-click on a reference to another machine
-  // sets the choice for the tab it opens, and this page would move there once its address drops
-  // `node`.
+  // Whenever the two differ, and not once per link: a click on a reference sets the choice before
+  // the router leaves this address, and one that names no machine means the machine shown here.
   useEffect(() => {
     if (linked && chosen !== linked && address !== leaving) choose(linked);
   }, [linked, chosen, choose, address]);

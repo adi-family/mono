@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act } from "react";
+import { act, type MouseEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
   createPath,
@@ -201,10 +201,15 @@ test("a link's machine stays the page's choice until a pick or another link", as
   assert.equal(readTasksSource(), "studio");
 });
 
+/** Clicks a link to a task of `source`. Whether an address opens then, and where, is up to the test. */
+function clickTaskLink(href: string, source?: string, keys: { metaKey?: boolean } = {}) {
+  const click = { button: 0, currentTarget: { href, target: "" }, ...keys };
+  setTasksSource.linkHandlers(source).onClick(click as MouseEvent<HTMLAnchorElement>);
+}
+
 test("a reference opened in another tab leaves a linked page on its machine", async (context) => {
   const { page, picker } = await openPage(context, "/tasks/T-1?node=studio", useTasksSource);
-  // What a ⌘-click on a task of another machine does in this tab.
-  await act(async () => setTasksSource("server"));
+  await act(async () => clickTaskLink("/tasks/T-9?node=server", "server", { metaKey: true }));
   assert.equal(page.source, "studio");
   assert.equal(picker.label(), "studio");
   await act(async () => page.navigate("/tasks"));
@@ -219,7 +224,7 @@ for (const { named, href, shown } of [
   test(`a click on a reference that names ${named ?? "no machine"} leads a linked page to ${shown}`, async (context) => {
     const { page, picker } = await openPage(context, "/tasks/T-1?node=studio", useTasksSource);
     await act(async () => {
-      setTasksSource(named);
+      clickTaskLink(href, named);
       page.navigate(href);
     });
     assert.equal(page.address, href);
