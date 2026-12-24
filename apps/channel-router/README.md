@@ -37,7 +37,7 @@ happen before a node is even known.
 | `POST /webhook/<provider>` | POST | the service | Verify the service's signature, resolve the routing key to a node via the `routing_keys` D1 table, forward the event to that node's `NodeConnection` Durable Object. A `/start <code>` (Telegram) is a link attempt, not an ordinary message -- consumed here, never reaches `normalize`. Always `200`s once the signature checks out: delivery to the node isn't on this request's critical path. |
 | `GET /link/<provider>` | GET | the service's own install flow | A real redirect-based link hop. Telegram links through its webhook instead, so this 404s for it; Slack's "Add to Slack" OAuth callback is the one real user -- it verifies the signed `state`, exchanges `code` for that workspace's bot token, and binds the routing key. |
 | `POST /subscribe` | POST | a node | Upgrade to WebSocket. `Authorization: Bearer <node-token>` (or `?token=`) identifies the `(node, provider)` Durable Object this socket belongs to. |
-| `POST /send` | POST | a node | `{ connection, text }` or `{ connection, thread, status }`. Resolves the connection's chat/team id from its Durable Object and posts through the provider's own adapter with this deployment's credential (Telegram: a Worker secret; Slack: the connection's own encrypted bot token) -- the only path a reply takes; a bot token never reaches a node. `status` instead of `text` is an ephemeral provider-side indicator (Slack's `assistant.threads.setStatus`, "thinking…") rather than a message; a no-op for a provider with no such concept. |
+| `POST /send` | POST | a node | `{ connection, thread, text }` or `{ connection, thread, status }`. Resolves the connection's chat/team id from its Durable Object and posts through the provider's own adapter with this deployment's credential (Telegram: a Worker secret; Slack: the connection's own encrypted bot token) -- the only path a reply takes; a bot token never reaches a node. `thread` is the one the message being answered came with: the Slack channel or thread, or the Telegram topic, to answer in. Slack needs it; without it a Telegram answer goes to the chat itself. `status` instead of `text` is an ephemeral provider-side indicator (Slack's `assistant.threads.setStatus`, "thinking…") rather than a message; a no-op for a provider with no such concept. |
 | `POST /register` | POST | any node | Mint a node token (first call for a `(node, provider)` pair only -- later calls reuse it, renewed as `/token/refresh` would) plus a fresh pending connection, a signed link code, and the install/link URL(s). Open to any node (ADI-MONO-125), rate-limited per IP and capped per node on pending connections; `ROUTER_ADMIN_SECRET` is an optional bearer that skips both. |
 | `POST /token/refresh` | POST | a node | `Authorization: Bearer <node-token>`, no body. Answers `{ token }`, the one to hold from now on: the same token for its first 200 days, after that a new one good for another 400. Optional -- the old token isn't revoked, and works until its own 400 days are up. `401` once the token has expired or been revoked; `/register` is the way back. |
 | `POST /disconnect` | POST | a node | `{ connection }`. Drops the connection from its Durable Object and the D1 routing row, and revokes the node token too once nothing else on this `(node, provider)` still needs it (ADI-MONO-122, closing the gap flagged below). Takes an expired token as well, though not a revoked one, so a node can always let go of a chat. |
@@ -51,13 +51,15 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   `TELEGRAM_BOT_USERNAME` (public) builds `t.me/<bot>?start=<code>` install links. One bot token,
   a Worker secret, shared by every workspace -- sorry, every chat. `setThinking` is
   `sendChatAction` with `action: "typing"` -- there's no cancel call, so clearing (`status: ""`)
-  is a no-op. Telegram refuses a message over 4096 characters, so a longer reply goes out as
-  several, each ending at a blank line, a newline or a space where there is one; ten at most, and
-  a reply that needs more ends with a note that the rest was cut. Only text is forwarded (the only
-  address Telegram has for a file contains the bot's token): for a photo, a document, a voice
-  message, a sticker, a location and so on the agent gets the caption, if there is one, and a note
-  of what was attached. A service message (somebody joined, a message was pinned) is not forwarded
-  at all, and a live location only once.
+  is a no-op. In a group with topics a reply goes to the topic the question was asked in, or to the
+  group itself if Telegram refuses that, as it does once the topic is closed or deleted. Telegram
+  refuses a message over 4096 characters, so a longer reply goes out as several, each ending at a
+  blank line, a newline or a space where there is one; ten at most, and a reply that needs more ends
+  with a note that the rest was cut. Only text is forwarded (the only address Telegram has for a
+  file contains the bot's token): for a photo, a document, a voice message, a sticker, a location
+  and so on the agent gets the caption, if there is one, and a note of what was attached. A service
+  message (somebody joined, a message was pinned) is not forwarded at all, and a live location only
+  once.
 - **`slack`** -- `SLACK_CLIENT_ID` + `SLACK_CLIENT_SECRET` + `SLACK_SIGNING_SECRET` enable it
   (ADI-MONO-123, [`src/adapters/slack.ts`](src/adapters/slack.ts)). Unlike Telegram, the bot
   token itself isn't one of these: Slack hands back a different token per workspace at "Add to
@@ -158,9 +160,10 @@ What the first live test found, none of it reachable by the local suite:
   only gives access up.
 - **Token scopes.** A node token is scoped to exactly `(node id, provider)` -- it cannot read or
   send on a different node's connections, and a Telegram token cannot open a Slack socket. The
-  `thread` a node sends with a `status` does not lead out of its connection either: one Telegram bot
-  is in everybody's chats, so a thread in any other chat is refused, and a Slack connection's bot
-  token opens its own workspace alone.
+  `thread` a node sends does not lead out of its connection either. One Telegram bot is in
+  everybody's chats, so a `status` for a thread in any other chat is refused, and a `text` goes to
+  the connection's own chat whatever the thread says, which only picks a topic in it. A Slack
+  connection's bot token opens its own workspace alone.
 - **`POST /register` is open, not admin-gated** (ADI-MONO-125) -- rate-limited per IP and capped
   per node on pending connections instead, since registering grants nothing by itself; the actual
   access-control boundary is linking, which still needs Start/Allow from the chat/workspace

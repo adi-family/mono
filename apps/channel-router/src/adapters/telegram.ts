@@ -14,7 +14,8 @@
  *   webhook handler asks every adapter this instead. In a group this is `/start@<bot> <code>`
  *   (the regex below already strips the optional `@<bot>` mention), whether a human typed it or
  *   Telegram sent it automatically after a `?startgroup=<code>` link added the bot (ADI-MONO-125).
- * - `send`: `POST .../sendMessage` with the one bot token this deployment holds. A reply too long
+ * - `send`: `POST .../sendMessage` with the one bot token this deployment holds, to the topic the
+ *   reply's thread names or, once Telegram refuses that, to the chat without one. A reply too long
  *   for one Telegram message goes out as several, in order; a refusal part-way throws like any
  *   other, which leaves the messages before it in the chat.
  * - `setThinking`: `sendChatAction` with `action: "typing"` -- Telegram's own "thinking…"
@@ -233,9 +234,27 @@ export const telegramAdapter: ChannelAdapter = {
 
   async send(reply: OutboundReply, credential: unknown) {
     const { botToken } = credential as TelegramCredential;
+    const post = (text: string, topic?: number) =>
+      callBotApi(botToken, "sendMessage", {
+        chat_id: reply.routingKey,
+        message_thread_id: topic,
+        text,
+      });
+    // The thread is whatever the node sent, and a topic of another chat means nothing in this one.
+    const [chatId, messageThreadId] = (reply.thread ?? "").split(":");
+    let topic = chatId === reply.routingKey ? Number(messageThreadId) || undefined : undefined;
+
     const messages = splitReply(reply.text);
     for (const [index, text] of messages.entries()) {
-      const res = await callBotApi(botToken, "sendMessage", { chat_id: reply.routingKey, text });
+      let res = await post(text, topic);
+      if (res.status === 400 && topic !== undefined) {
+        // Telegram refuses a topic that was closed or deleted since the question, and a chain of
+        // replies in a group without topics, which has a `message_thread_id` as well. It says so in
+        // words alone, so any 400 gets one try without the topic. Any other cause fails again.
+        topic = undefined;
+        await res.body?.cancel();
+        res = await post(text);
+      }
       if (!res.ok) {
         throw new Error(
           `telegram sendMessage failed: http ${res.status} (message ${index + 1} of ${messages.length})`,

@@ -765,6 +765,46 @@ describe("POST /send", () => {
     );
   });
 
+  it("answers a question in the telegram topic it was asked in", async () => {
+    const chatId = -1_009_003;
+    const { token, connection, link_code } = await register(`node-topic-${Math.random()}`);
+    await startUpdate(chatId, link_code, 1);
+    const ws = await subscribe(token);
+    await nextFrame(ws); // the "linked" frame, queued at link time
+
+    const next = nextFrame(ws);
+    await webhook({
+      update_id: 2,
+      message: {
+        message_id: 8,
+        message_thread_id: 7,
+        is_topic_message: true,
+        chat: { id: chatId, is_forum: true },
+        from: { id: 1, username: "alice" },
+        text: "what is new?",
+      },
+    });
+    // A node sends the thread of a message back with the answer, as it came.
+    const { thread } = (await next).message as { thread: string };
+    fetchMock.mockClear();
+    const res = await handle(
+      new Request("https://router.example/send", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ connection, thread, text: "reply from the agent" }),
+      }),
+      env,
+      NOW,
+    );
+    expect(await res.json()).toEqual({ ok: true });
+    const sent = fetchMock.mock.calls.map(([, init]) =>
+      JSON.parse((init as RequestInit).body as string),
+    );
+    expect(sent).toEqual([
+      { chat_id: String(chatId), message_thread_id: 7, text: "reply from the agent" },
+    ]);
+  });
+
   it("shows typing in the connection's own chat, and refuses to in another node's", async () => {
     const { token, connection, link_code } = await register(`node-typing-${Math.random()}`);
     await startUpdate(9001, link_code, 1);

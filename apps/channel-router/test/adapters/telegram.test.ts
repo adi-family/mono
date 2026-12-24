@@ -334,6 +334,111 @@ describe("telegram send -- replies over the 4096-character limit", () => {
   });
 });
 
+describe("telegram send -- topics", () => {
+  const GROUP = "-1001234567890";
+  const TOPIC = `${GROUP}:7`;
+  const LONG = "x".repeat(9000); // three messages
+
+  interface SendMessage {
+    chat_id: string;
+    message_thread_id?: number;
+    text: string;
+  }
+
+  /** Answers `sendMessage` with the status `statusFor` gives, and returns what it was sent and the
+   * responses, in order. */
+  function stubTelegram(statusFor: (message: SendMessage, index: number) => number = () => 200) {
+    const sent: SendMessage[] = [];
+    const responses: Response[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const message = JSON.parse(init?.body as string) as SendMessage;
+        const status = statusFor(message, sent.length);
+        sent.push(message);
+        const res = new Response("{}", { status });
+        responses.push(res);
+        return res;
+      }),
+    );
+    return { sent, responses };
+  }
+
+  function send(thread: string | undefined, text: string): Promise<void> {
+    return telegramAdapter.send({ routingKey: GROUP, thread, text }, { botToken: "bot-token" });
+  }
+
+  /** Which topic each message was sent to, and how much of the text it held. */
+  function places(sent: SendMessage[]): Array<[number | undefined, number]> {
+    return sent.map((message) => [message.message_thread_id, message.text.length]);
+  }
+
+  it("answers in the topic the thread names", async () => {
+    const { sent } = stubTelegram();
+    await send(TOPIC, "hi there");
+    expect(sent).toEqual([{ chat_id: GROUP, message_thread_id: 7, text: "hi there" }]);
+  });
+
+  it("sends every message of a long reply to that topic", async () => {
+    const { sent } = stubTelegram();
+    await send(TOPIC, LONG);
+    expect(places(sent)).toEqual([
+      [7, 4096],
+      [7, 4096],
+      [7, 808],
+    ]);
+  });
+
+  it.each([
+    ["no thread, as from an older node", undefined],
+    ["the thread of a chat without topics", GROUP],
+    ["a topic of another chat", "-1009876543210:7"],
+    ["a topic that is not a number", `${GROUP}:general`],
+  ])("names no topic for %s", async (_, thread) => {
+    const { sent } = stubTelegram();
+    await send(thread, "hi there");
+    expect(sent).toEqual([{ chat_id: GROUP, text: "hi there" }]);
+  });
+
+  it("answers in the chat itself when telegram refuses the topic", async () => {
+    const { sent, responses } = stubTelegram((message) => (message.message_thread_id ? 400 : 200));
+    await send(TOPIC, LONG);
+    expect(places(sent)).toEqual([
+      [7, 4096],
+      [undefined, 4096],
+      [undefined, 4096],
+      [undefined, 808],
+    ]);
+    expect(responses.map((res) => res.bodyUsed)).toEqual([true, true, true, true]);
+  });
+
+  it("sends the rest to the chat itself when the topic is closed half-way", async () => {
+    const { sent } = stubTelegram((_message, index) => (index === 1 ? 400 : 200));
+    await send(TOPIC, LONG);
+    expect(places(sent)).toEqual([
+      [7, 4096],
+      [7, 4096],
+      [undefined, 4096],
+      [undefined, 808],
+    ]);
+  });
+
+  it("throws when telegram refuses the message without the topic too", async () => {
+    const { sent } = stubTelegram(() => 400);
+    await expect(send(TOPIC, LONG)).rejects.toThrow("http 400 (message 1 of 3)");
+    expect(places(sent)).toEqual([
+      [7, 4096],
+      [undefined, 4096],
+    ]);
+  });
+
+  it.each([403, 429, 500])("does not leave the topic over http %i", async (status) => {
+    const { sent } = stubTelegram(() => status);
+    await expect(send(TOPIC, "hi there")).rejects.toThrow(`http ${status}`);
+    expect(places(sent)).toEqual([[7, 8]]);
+  });
+});
+
 describe("telegram setThinking", () => {
   const chat = { routingKey: "555", thread: "555" };
 
