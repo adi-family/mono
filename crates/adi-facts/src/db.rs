@@ -57,7 +57,7 @@ impl Db {
         let mut conn = Connection::open(path)?;
         conn.execute_batch(PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
-        migrate(&conn)?;
+        migrate(&mut conn)?;
         // Every transaction on this connection writes, and most of them read before they do.
         // Take the write lock at `begin`, where SQLite still waits out `busy_timeout` for it: a
         // deferred transaction that has already read gets BUSY at once when another connection
@@ -271,7 +271,7 @@ impl Db {
         )?;
         for (seq, fact) in facts.iter().enumerate() {
             tx.execute(
-                "insert into staged (tx, seq, fact) values (?1, ?2, ?3)",
+                "insert into staged (tx, seq, fact, original) values (?1, ?2, ?3, ?3)",
                 params![tx_id, i64::try_from(seq).unwrap_or(0), fact],
             )?;
         }
@@ -385,14 +385,10 @@ impl Db {
         Ok(self.pending(tx_id)?.into_iter().find(|p| p.pair == pair))
     }
 
-    /// Write a verdict, and apply what it does to the staged batch.
+    /// Write a verdict, and bring the staged batch in line with it.
     ///
-    /// **`merge` and `supersede` are one mechanism**: the losing fact is replaced, never left
-    /// beside the winner. Which row that is depends on whether the other side is already in the
-    /// base or is another fact in this same batch — and getting that wrong is where two of the
-    /// prototype's three silent bugs lived. `merge` used to rewrite only the incoming fact and
-    /// leave the base one alive, and when both sides were staged neither `merge` nor `supersede`
-    /// retired anything at all, so both landed.
+    /// A pair can be ruled on again for as long as the transaction is open. The new ruling takes
+    /// the place of the old one, along with everything that one did to the batch.
     pub(crate) fn resolve(
         &self,
         tx_id: &str,
@@ -406,46 +402,27 @@ impl Db {
         let tx = conn.transaction()?;
         require_open(&tx, tx_id)?;
         let confirmer_id = actor(&tx, confirmer)?;
+        let last: i64 = tx.query_row(
+            "select coalesce(max(resolved_at), 0) from pending where tx = ?1",
+            params![tx_id],
+            |r| r.get(0),
+        )?;
         tx.execute(
-            "update pending set verdict = ?1, keep = ?2, confirmer = ?3, resolved_at = ?4
-             where tx = ?5 and pair = ?6",
+            "update pending set verdict = ?1, keep = ?2, confirmer = ?3, resolved_at = ?4,
+                    fact = ?5, fact_at = ?4
+             where tx = ?6 and pair = ?7",
             params![
                 verdict.as_str(),
                 keep,
                 confirmer_id,
-                now_ms(),
+                // `apply_rulings` goes by this order, and two rulings can share a millisecond.
+                now_ms().max(last + 1),
+                fact,
                 tx_id,
                 pair.pair
             ],
         )?;
-
-        let drop = |seq: i64| -> Result<()> {
-            tx.execute(
-                "update staged set dropped = 1 where tx = ?1 and seq = ?2",
-                params![tx_id, seq],
-            )?;
-            Ok(())
-        };
-        match verdict {
-            Verdict::Coexist => {}
-            Verdict::Drop => drop(pair.new_seq)?,
-            Verdict::Merge => {
-                tx.execute(
-                    "update staged set fact = ?1 where tx = ?2 and seq = ?3",
-                    params![fact.unwrap_or_default(), tx_id, pair.new_seq],
-                )?;
-                if let Some(seq) = pair.base_seq {
-                    drop(seq)?;
-                }
-            }
-            Verdict::Supersede => {
-                if keep == Some(pair.theirs().as_str()) {
-                    drop(pair.new_seq)?;
-                } else if let Some(seq) = pair.base_seq {
-                    drop(seq)?;
-                }
-            }
-        }
+        apply_rulings(&tx, tx_id)?;
 
         let left: i64 = tx.query_row(
             "select count(*) from pending where tx = ?1 and verdict is null",
@@ -507,6 +484,10 @@ impl Db {
         // (which supplies the sentence), and for `supersede` only when the winner was the
         // incoming side. Never a second row — an extra row is what would leave the base holding
         // both the merged sentence and the original it was meant to replace.
+        //
+        // An incoming fact that another pair dropped still rewrites the one it won against. Each
+        // ruling is about its own pair, and `drop` only keeps the incoming fact from getting a
+        // row, which a rewrite does not give it either.
         let rewrites: Vec<(i64, String, String, Option<i64>)> = {
             let mut stmt = tx.prepare(
                 "select new_seq, base_id, verdict, confirmer from pending
@@ -814,6 +795,76 @@ fn require_open(conn: &Connection, tx_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Make the staged batch what the rulings on record add up to.
+///
+/// From the start every time: each sentence as it was sent and nothing dropped, then every ruled
+/// pair in the order the rulings were given. Applying only the newest ruling, on top of what is
+/// there, would leave the effect of the one it replaces: `coexist` after `drop` would keep the
+/// fact out of the base under a log that says both stand.
+///
+/// **`merge` and `supersede` are one mechanism**: the losing fact is replaced, never left beside
+/// the winner. Which row that is depends on whether the other side is already in the base or is
+/// another fact in this same batch — and getting that wrong is where two of the prototype's three
+/// silent bugs lived. `merge` used to rewrite only the incoming fact and leave the base one alive,
+/// and when both sides were staged neither `merge` nor `supersede` retired anything at all, so
+/// both landed.
+fn apply_rulings(tx: &Transaction<'_>, tx_id: &str) -> Result<()> {
+    // An older build writes the sentence of a merge into the staged row and nowhere else, so it
+    // has to be taken from there before the row is put back to what was sent.
+    tx.execute(
+        "update pending set fact_at = resolved_at,
+                fact = (select s.fact from staged s
+                        where s.tx = pending.tx and s.seq = pending.new_seq)
+         where tx = ?1 and verdict = 'merge' and fact_at is not resolved_at",
+        params![tx_id],
+    )?;
+    tx.execute(
+        "update staged set dropped = 0,
+                original = coalesce(original, fact), fact = coalesce(original, fact)
+         where tx = ?1",
+        params![tx_id],
+    )?;
+
+    let drop = |seq: i64| -> Result<()> {
+        tx.execute(
+            "update staged set dropped = 1 where tx = ?1 and seq = ?2",
+            params![tx_id, seq],
+        )?;
+        Ok(())
+    };
+    let mut stmt = tx.prepare(
+        "select new_seq, base_seq, verdict, keep, fact from pending
+         where tx = ?1 and verdict is not null order by resolved_at, pair",
+    )?;
+    let mut rulings = stmt.query(params![tx_id])?;
+    while let Some(ruling) = rulings.next()? {
+        let new_seq: i64 = ruling.get(0)?;
+        let base_seq: Option<i64> = ruling.get(1)?;
+        match ruling.get::<_, String>(2)?.parse::<Verdict>()? {
+            Verdict::Coexist => {}
+            Verdict::Drop => drop(new_seq)?,
+            Verdict::Merge => {
+                tx.execute(
+                    "update staged set fact = ?1 where tx = ?2 and seq = ?3",
+                    params![ruling.get::<_, String>(4)?, tx_id, new_seq],
+                )?;
+                if let Some(seq) = base_seq {
+                    drop(seq)?;
+                }
+            }
+            Verdict::Supersede => {
+                let keep: Option<String> = ruling.get(3)?;
+                if keep != Some(format!("#{new_seq}")) {
+                    drop(new_seq)?;
+                } else if let Some(seq) = base_seq {
+                    drop(seq)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Intern an identity. Everything that writes a name goes through here, so `actors` is the only
 /// place a name is spelled out.
 fn actor(tx: &Transaction<'_>, name: &str) -> Result<i64> {
@@ -879,22 +930,48 @@ fn resolve_source(
         .ok_or_else(|| Error::SourceDropped(source.to_string()))
 }
 
+/// Columns `graph.sql` has gained since bases were first created: table, name, definition.
+///
+/// Each one is nullable or has a default. Builds of different ages work on one base, and an older
+/// one goes on inserting rows without naming a column it has never heard of.
+const ADDED_COLUMNS: [(&str, &str, &str); 4] = [
+    ("transactions", "kind", "text not null default 'fact'"),
+    ("staged", "original", "text"),
+    ("pending", "fact", "text"),
+    ("pending", "fact_at", "integer"),
+];
+
 /// Add what `create table if not exists` cannot.
 ///
-/// A base created before `--from` existed has a `transactions` table with no `kind` column, and
-/// the schema script will not add one — every later `add` would fail with `no such column` and
+/// A base created before one of [`ADDED_COLUMNS`] existed has the table without it, and the schema
+/// script will not add it — every later write that names it would fail with `no such column` and
 /// no hint about why.
-fn migrate(conn: &Connection) -> Result<()> {
-    let has_kind = conn
-        .prepare("select 1 from pragma_table_info('transactions') where name = 'kind'")?
-        .exists([])?;
-    if !has_kind {
-        conn.execute(
-            "alter table transactions add column kind text not null default 'fact'",
-            [],
-        )?;
+fn migrate(conn: &mut Connection) -> Result<()> {
+    if missing_columns(conn)?.is_empty() {
+        return Ok(());
     }
+    // Every command opens the base, so after an upgrade several processes get here at once. The
+    // ones that had to wait for the write lock look again: the columns are there by then, and
+    // adding one twice is an error.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for (table, column, definition) in missing_columns(&tx)? {
+        tx.execute_batch(&format!(
+            "alter table {table} add column {column} {definition}"
+        ))?;
+    }
+    tx.commit()?;
     Ok(())
+}
+
+fn missing_columns(conn: &Connection) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
+    let mut stmt = conn.prepare("select 1 from pragma_table_info(?1) where name = ?2")?;
+    let mut missing = Vec::new();
+    for added in ADDED_COLUMNS {
+        if !stmt.exists(params![added.0, added.1])? {
+            missing.push(added);
+        }
+    }
+    Ok(missing)
 }
 
 fn node_version(tx: &Transaction<'_>, id: &str) -> Result<Option<i64>> {
@@ -995,14 +1072,14 @@ pub(crate) fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
-    /// Hold the write lock on another connection until `db` next asks for it, then let go and run
-    /// `meanwhile` before `db` gets its turn.
+    /// Hold the write lock on another connection until `conn` next asks for it, then let go and run
+    /// `meanwhile` before `conn` gets its turn.
     ///
     /// The handler stands in for `busy_timeout`, which SQLite consults at the same point: only on
     /// behalf of a transaction that has not read anything yet. It fixes the order of events
     /// without a thread or a sleep.
     fn behind_another_writer(
-        db: &Db,
+        conn: &mut Connection,
         path: &Path,
         meanwhile: impl FnOnce() -> Result<()> + Send + 'static,
     ) {
@@ -1011,14 +1088,12 @@ mod tests {
             .execute_batch("begin immediate")
             .expect("hold the write lock");
         let mut other = Some((holder, meanwhile));
-        db.conn()
-            .expect("conn")
-            .busy_handler(Some(move |_| {
-                other.take().is_some_and(|(holder, meanwhile)| {
-                    holder.execute_batch("commit").is_ok() && meanwhile().is_ok()
-                })
-            }))
-            .expect("busy handler");
+        conn.busy_handler(Some(move |_| {
+            other.take().is_some_and(|(holder, meanwhile)| {
+                holder.execute_batch("commit").is_ok() && meanwhile().is_ok()
+            })
+        }))
+        .expect("busy handler");
     }
 
     /// `facts add` on a base that another process is in the middle of writing. This passes only
@@ -1029,7 +1104,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(DB_FILE);
         let db = Db::open(&path).expect("open");
-        behind_another_writer(&db, &path, || Ok(()));
+        behind_another_writer(&mut db.conn().expect("conn"), &path, || Ok(()));
 
         let fact = "The office is in Lisbon.".to_string();
         db.stage(
@@ -1052,22 +1127,35 @@ mod tests {
             .map(drop)
     }
 
-    /// A base with `tx_1` staged in it: two facts and the pair they make, ruled on, so that all
-    /// it needs is a commit.
-    fn ready_to_land(path: &Path) -> Db {
+    const SENT: [&str; 3] = [
+        "The office is in Lisbon.",
+        "The office is in Porto.",
+        "The office is by the sea.",
+    ];
+
+    /// A base with `facts` staged in it as `tx_1`, the first of them in a pair with each other one.
+    fn in_review(path: &Path, facts: &[&str]) -> Db {
         let db = Db::open(path).expect("open");
-        let facts = ["The office is in Lisbon.", "The office is in Porto."].map(String::from);
+        let facts: Vec<String> = facts.iter().map(ToString::to_string).collect();
         db.stage("tx_1", "igor", "agent:chat@1", None, &facts, &[], "fact")
             .expect("stage");
-        let pair = Candidate {
-            new_seq: 0,
-            base_id: None,
-            base_seq: Some(1),
-            strength: 0.9,
-            kind: "controversy".to_string(),
-            why: String::new(),
-        };
-        db.record_pending("tx_1", &[pair]).expect("pending");
+        let pairs: Vec<Candidate> = (1..facts.len() as i64)
+            .map(|seq| Candidate {
+                new_seq: 0,
+                base_id: None,
+                base_seq: Some(seq),
+                strength: 0.9,
+                kind: "controversy".to_string(),
+                why: String::new(),
+            })
+            .collect();
+        db.record_pending("tx_1", &pairs).expect("pending");
+        db
+    }
+
+    /// The same with two facts, and the pair they make ruled on, so that all it needs is a commit.
+    fn ready_to_land(path: &Path) -> Db {
+        let db = in_review(path, &SENT[..2]);
         resolve(&db).expect("rule on the pair");
         db
     }
@@ -1088,7 +1176,7 @@ mod tests {
                 let path = dir.path().join(DB_FILE);
                 let db = ready_to_land(&path);
                 let other = Db::open(&path).expect("the other caller");
-                behind_another_writer(&db, &path, move || close(&other));
+                behind_another_writer(&mut db.conn().expect("conn"), &path, move || close(&other));
 
                 let told = late(&db).expect_err(&case);
                 assert!(
@@ -1100,5 +1188,125 @@ mod tests {
                 assert_eq!(db.nodes().expect("nodes").len(), landed, "{case}");
             }
         }
+    }
+
+    /// Rule on a pair of `tx_1`, and say what is due to land after that.
+    fn rule(db: &Db, pair: i64, verdict: Verdict, fact: Option<&str>) -> Vec<String> {
+        let pair = db.pair("tx_1", pair).expect("pair").expect("the pair");
+        db.resolve("tx_1", &pair, verdict, None, fact, "igor")
+            .expect("resolve");
+        db.staged("tx_1").expect("staged")
+    }
+
+    /// Two rulings can fall into one millisecond, and a clock can be set back. Neither may turn an
+    /// earlier ruling into the last one.
+    #[test]
+    fn the_last_ruling_is_the_last_one_given_whatever_the_clock_says() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = in_review(&dir.path().join(DB_FILE), &SENT);
+        rule(&db, 1, Verdict::Merge, Some("Ruled first."));
+        db.conn()
+            .expect("conn")
+            .execute_batch(
+                "update pending set resolved_at = resolved_at + 3600000,
+                        fact_at = fact_at + 3600000
+                 where verdict is not null",
+            )
+            .expect("put the first ruling an hour ahead");
+        assert_eq!(
+            rule(&db, 0, Verdict::Merge, Some("Ruled second.")),
+            ["Ruled second."]
+        );
+    }
+
+    /// Run what a build from before [`ADDED_COLUMNS`] would, word for word as it has it.
+    fn as_an_older_build(path: &Path, statements: &str) {
+        Connection::open(path)
+            .and_then(|conn| conn.execute_batch(statements))
+            .expect("an older build must still be able to use the base");
+    }
+
+    /// Give the base the shape an older build creates it in.
+    fn before_the_upgrade(path: &Path) {
+        for (table, column, _) in ADDED_COLUMNS {
+            as_an_older_build(path, &format!("alter table {table} drop column {column}"));
+        }
+    }
+
+    /// A batch an older build staged, whether that was before this one first opened the base or
+    /// after. Only the staged row says what was sent, and a merge writes over it.
+    #[test]
+    fn a_batch_an_older_build_staged_can_be_ruled_on_twice() {
+        for upgraded in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(DB_FILE);
+            drop(Db::open(&path).expect("create"));
+            if !upgraded {
+                before_the_upgrade(&path);
+            }
+            as_an_older_build(
+                &path,
+                "insert into actors (name, kind) values ('igor', 'human');
+                 insert into transactions (id, state, author, creator, note_id, created_at)
+                     values ('tx_1', 'needs_review', 1, 1, null, 1);
+                 insert into staged (tx, seq, fact) values ('tx_1', 0, 'The office is in Lisbon.');
+                 insert into staged (tx, seq, fact) values ('tx_1', 1, 'The office is in Porto.');
+                 insert into pending (tx, pair, new_seq, base_id, base_seq, strength, kind, why)
+                     values ('tx_1', 0, 0, null, 1, 0.9, 'controversy', '');",
+            );
+
+            let db = Db::open(&path).expect("open");
+            let merged = "The office is in Portugal.";
+            assert_eq!(rule(&db, 0, Verdict::Merge, Some(merged)), [merged]);
+            assert_eq!(rule(&db, 0, Verdict::Coexist, None), SENT[..2]);
+        }
+    }
+
+    /// Builds of different ages can take turns on one batch. An older one writes the sentence of a
+    /// merge into the staged row only, and leaves standing what was recorded here for the ruling it
+    /// replaces. A later ruling here must neither lose the one nor bring back the other.
+    #[test]
+    fn a_merge_an_older_build_ruled_counts_like_one_ruled_here() {
+        for ruled_here_first in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(DB_FILE);
+            let db = in_review(&path, &SENT);
+            if ruled_here_first {
+                rule(&db, 0, Verdict::Merge, Some("The office is in Iberia."));
+            }
+            as_an_older_build(
+                &path,
+                &format!(
+                    "update pending set verdict = 'merge', keep = null, confirmer = 1,
+                            resolved_at = {a_second_later}
+                     where tx = 'tx_1' and pair = 0;
+                     update staged set fact = 'The office is in Portugal.'
+                     where tx = 'tx_1' and seq = 0;
+                     update staged set dropped = 1 where tx = 'tx_1' and seq = 1;",
+                    a_second_later = now_ms() + 1000
+                ),
+            );
+
+            let case = format!("ruled here first: {ruled_here_first}");
+            let merged = ["The office is in Portugal.", SENT[2]];
+            assert_eq!(rule(&db, 1, Verdict::Coexist, None), merged, "{case}");
+            assert_eq!(rule(&db, 0, Verdict::Coexist, None), SENT, "{case}");
+        }
+    }
+
+    /// Every command opens the base, so after an upgrade several of them find the old shape at
+    /// once. The one that waits for the write lock gets it with the columns already added.
+    #[test]
+    fn two_processes_can_upgrade_one_base_at_the_same_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(DB_FILE);
+        drop(Db::open(&path).expect("create"));
+        before_the_upgrade(&path);
+
+        let mut conn = Connection::open(&path).expect("open");
+        let same_base = path.clone();
+        behind_another_writer(&mut conn, &path, move || Db::open(&same_base).map(drop));
+        migrate(&mut conn).expect("the other process has added the columns");
+        assert!(missing_columns(&conn).expect("columns").is_empty());
     }
 }

@@ -135,14 +135,24 @@ create table if not exists tx_sources (
     src text not null,
     primary key (tx, src));
 
+-- `fact` and `dropped` are what the rulings in `pending` have made of the batch so far. Every
+-- ruling works them out again from `original`, the sentence as it was sent, so that a second
+-- ruling on a pair takes back what the first one did. An older build stages a row without it.
 create table if not exists staged (
     tx text not null references transactions(id) on delete cascade,
     seq integer not null, fact text not null,
     dropped integer not null default 0,
+    original text,
     primary key (tx, seq));
 
 -- One row per pair a human or an agent must rule on. `verdict` stays NULL until it does, and
 -- `confirmer` records who did — a verdict with no owner is not a verdict.
+--
+-- `fact` is the sentence that came with the ruling, which a `merge` puts in the place of both
+-- sides. It is kept per pair because one staged fact can be merged on several, and any of those
+-- rulings can be replaced. `fact_at` is the `resolved_at` of the ruling it came with: an older
+-- build rules on a pair without writing either, so a `fact` whose `fact_at` is not the pair's
+-- `resolved_at` is left over from a ruling that no longer stands.
 create table if not exists pending (
     tx text not null references transactions(id) on delete cascade,
     pair integer not null,
@@ -153,6 +163,7 @@ create table if not exists pending (
     kind     text not null,                   -- controversy | duplicate | narrows | unclassified
     why      text not null default '',
     verdict  text, keep text, confirmer integer references actors(id), resolved_at integer,
+    fact     text, fact_at integer,
     primary key (tx, pair));
 
 -- Cached so a fact is embedded exactly once.

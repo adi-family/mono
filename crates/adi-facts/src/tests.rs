@@ -14,7 +14,7 @@ use adi_config::Config;
 use adi_knowledge::HashEmbedder;
 
 use crate::judge::{Judge, JudgeError, Judgement, Relation, Side};
-use crate::{BaseId, Error, FactStore, Incoming, Reader, Verdict};
+use crate::{BaseId, Error, FactStore, Incoming, Reader, Staging, Verdict};
 
 /// A classifier that calls every pair the same thing, and counts what it was asked.
 #[derive(Debug)]
@@ -595,6 +595,239 @@ fn a_verdict_records_who_made_it() {
         Some("agent:verifier@3")
     );
     assert_eq!(after.state, "ready");
+}
+
+// ------------------------------------------------------------- ruling again
+
+/// A ruling is corrected by giving another one, and a batch is often confirmed in a loop over all
+/// of its pair numbers. If what the first ruling did stayed behind, the log would say `coexist`
+/// about a fact that never landed, or that landed saying somebody else's sentence.
+#[test]
+fn a_fact_ruled_out_and_then_ruled_coexist_lands_as_it_was_sent() {
+    for first in [Verdict::Drop, Verdict::Merge, Verdict::Supersede] {
+        let (_dir, store) = store(Relation::Duplicate);
+        let id = base("global/default");
+        store.ensure_base(&id).expect("ensure");
+        let known = seed(&store, &id, &["We do not support the CIS."])[0].clone();
+        let staging = store
+            .add(&id, &writer(), vec!["The CIS is not supported.".into()])
+            .expect("add");
+        let pair = staging.open()[0].pair;
+        for verdict in [first, Verdict::Coexist] {
+            store
+                .resolve(
+                    &id,
+                    &staging.tx,
+                    pair,
+                    verdict,
+                    Some(&known),
+                    Some("No CIS country is supported."),
+                    "igor",
+                )
+                .expect("resolve");
+        }
+        let done = store.commit(&id, &staging.tx).expect("commit");
+
+        let landed: Vec<&str> = done.added.iter().map(|(_, fact)| fact.as_str()).collect();
+        assert_eq!(landed, ["The CIS is not supported."], "after {first}");
+        assert_eq!(done.dropped, 0, "after {first}");
+        assert!(done.rewritten.is_empty(), "after {first}");
+        let kept = store.fact(&id, &known).expect("fact").expect("there");
+        assert_eq!(
+            (kept.fact.as_str(), kept.version),
+            ("We do not support the CIS.", 1),
+            "after {first}"
+        );
+    }
+}
+
+/// Every ruling a pair can be given: the verdict, and whether `--keep` names the incoming side.
+const RULINGS: [(Verdict, bool); 5] = [
+    (Verdict::Coexist, true),
+    (Verdict::Drop, true),
+    (Verdict::Merge, true),
+    (Verdict::Supersede, true),
+    (Verdict::Supersede, false),
+];
+
+/// What the base holds, and what `commit` counted as added, rewritten and dropped, once the one
+/// pair of a batch was given `rulings` in that order.
+fn landed_after(
+    rulings: &[(Verdict, bool)],
+    other_is_staged: bool,
+) -> (Vec<(String, i64)>, [usize; 3]) {
+    let (_dir, store) = store(Relation::Duplicate);
+    let id = base("global/default");
+    store.ensure_base(&id).expect("ensure");
+    let mut batch = vec!["China is a great market.".to_string()];
+    let other = "China is one of the main target markets.";
+    if other_is_staged {
+        batch.push(other.to_string());
+    } else {
+        seed(&store, &id, &[other]);
+    }
+    let staging = store.add(&id, &writer(), batch).expect("add");
+    let pair = staging.open()[0].clone();
+    for (nth, (verdict, keep_new)) in rulings.iter().enumerate() {
+        let keep = if *keep_new {
+            pair.mine()
+        } else {
+            pair.theirs()
+        };
+        let sentence = if nth + 1 == rulings.len() {
+            "The last ruling's sentence."
+        } else {
+            "An earlier ruling's sentence."
+        };
+        store
+            .resolve(
+                &id,
+                &staging.tx,
+                pair.pair,
+                *verdict,
+                Some(&keep),
+                Some(sentence),
+                "igor",
+            )
+            .expect("resolve");
+    }
+    let done = store.commit(&id, &staging.tx).expect("commit");
+    let mut facts: Vec<(String, i64)> = store
+        .list(&id, 10)
+        .expect("list")
+        .into_iter()
+        .map(|f| (f.fact, f.version))
+        .collect();
+    facts.sort();
+    (
+        facts,
+        [done.added.len(), done.rewritten.len(), done.dropped],
+    )
+}
+
+/// Whatever was ruled first, the batch ends as the last ruling alone would have left it.
+#[test]
+fn only_the_last_ruling_on_a_pair_counts() {
+    for other_is_staged in [false, true] {
+        for last in RULINGS {
+            let once = landed_after(&[last], other_is_staged);
+            for first in RULINGS {
+                assert_eq!(
+                    landed_after(&[first, last], other_is_staged),
+                    once,
+                    "{first:?}, then {last:?}; the other side is staged too: {other_is_staged}"
+                );
+            }
+        }
+    }
+}
+
+/// One staged fact, and the pair it makes with each of two facts already in the base.
+fn one_fact_in_two_pairs() -> (tempfile::TempDir, FactStore, BaseId, Staging) {
+    let (dir, store) = store(Relation::Duplicate);
+    let id = base("global/default");
+    store.ensure_base(&id).expect("ensure");
+    seed(
+        &store,
+        &id,
+        &["China is a market.", "China is a main target market."],
+    );
+    let staging = store
+        .add(&id, &writer(), vec!["China is our market.".into()])
+        .expect("add");
+    assert_eq!(staging.open().len(), 2);
+    (dir, store, id, staging)
+}
+
+/// `drop` and `coexist` on two pairs of one fact do not contradict each other: it is already known
+/// from the one, and the other is true beside it. Confirming a pair must not bring back what a
+/// different pair ruled out.
+#[test]
+fn a_fact_dropped_on_one_pair_stays_dropped_when_another_pair_is_confirmed() {
+    for order in [
+        [Verdict::Drop, Verdict::Coexist],
+        [Verdict::Coexist, Verdict::Drop],
+    ] {
+        let (_dir, store, id, staging) = one_fact_in_two_pairs();
+        for (pair, verdict) in staging.pending.iter().zip(order) {
+            store
+                .resolve(&id, &staging.tx, pair.pair, verdict, None, None, "igor")
+                .expect("resolve");
+        }
+        let done = store.commit(&id, &staging.tx).expect("commit");
+        assert!(done.added.is_empty(), "{order:?}");
+        assert_eq!(done.dropped, 1, "{order:?}");
+    }
+}
+
+/// Each merge has a sentence of its own, so withdrawing one leaves the other as it was ruled.
+#[test]
+fn withdrawing_one_merge_brings_back_the_sentence_of_another() {
+    let (_dir, store, id, staging) = one_fact_in_two_pairs();
+    let (kept, withdrawn) = (&staging.pending[0], &staging.pending[1]);
+    for (pair, verdict, sentence) in [
+        (kept, Verdict::Merge, Some("China is a market of ours.")),
+        (withdrawn, Verdict::Merge, Some("China is our main market.")),
+        (withdrawn, Verdict::Coexist, None),
+    ] {
+        store
+            .resolve(&id, &staging.tx, pair.pair, verdict, None, sentence, "igor")
+            .expect("resolve");
+    }
+    let done = store.commit(&id, &staging.tx).expect("commit");
+
+    let merged = kept.base_id.clone().expect("a base fact");
+    assert_eq!(done.rewritten, vec![merged.clone()]);
+    let merged = store.fact(&id, &merged).expect("fact").expect("there");
+    assert_eq!(merged.fact, "China is a market of ours.");
+}
+
+/// Each ruling is about its own pair. `drop` keeps the new fact from landing and says that *its*
+/// base fact was right; it takes nothing back from the pair where the other base fact lost. Neither
+/// `merge` nor `supersede` would have landed the new fact as a row either, so the two agree.
+#[test]
+fn a_base_fact_is_rewritten_even_when_another_pair_drops_the_new_one() {
+    let sentence = "China is a market of ours.";
+    for (verdict, now_says) in [
+        (Verdict::Merge, sentence),
+        (Verdict::Supersede, "China is our market."),
+    ] {
+        for drop_first in [false, true] {
+            let case = format!("{verdict}, drop first: {drop_first}");
+            let (_dir, store, id, staging) = one_fact_in_two_pairs();
+            let (lost, right) = (&staging.pending[0], &staging.pending[1]);
+            let mut rulings = [(lost, verdict), (right, Verdict::Drop)];
+            if drop_first {
+                rulings.reverse();
+            }
+            for (pair, verdict) in rulings {
+                store
+                    .resolve(
+                        &id,
+                        &staging.tx,
+                        pair.pair,
+                        verdict,
+                        Some(&pair.mine()),
+                        Some(sentence),
+                        "igor",
+                    )
+                    .expect("resolve");
+            }
+            let done = store.commit(&id, &staging.tx).expect("commit");
+
+            assert!(done.added.is_empty(), "{case}: no row of its own");
+            assert_eq!(done.dropped, 1, "{case}");
+            for (pair, says, version) in [(lost, now_says, 2), (right, &*right.other_text, 1)] {
+                let id_of = pair.base_id.as_deref().expect("a base fact");
+                let fact = store.fact(&id, id_of).expect("fact").expect("there");
+                assert_eq!(
+                    (fact.fact.as_str(), fact.version),
+                    (says, version),
+                    "{case}"
+                );
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------- the graph

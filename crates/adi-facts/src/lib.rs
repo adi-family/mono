@@ -753,6 +753,9 @@ impl FactStore {
 
     /// Rule on one pair, and apply what that verdict does to the staged batch.
     ///
+    /// A pair can be ruled on again for as long as the transaction is open. The last ruling is the
+    /// one that counts: the batch ends as if the earlier ones had never been given.
+    ///
     /// # Errors
     /// [`Error::TransactionClosed`], as for [`commit`](Self::commit);
     /// [`Error::NoSuchPair`]; [`Error::MergeNeedsFact`] when `merge` arrives without a sentence;
