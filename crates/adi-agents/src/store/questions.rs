@@ -42,6 +42,7 @@ use crate::error::{Error, Result};
 use crate::marker::{Marker, Settled};
 
 use super::db::{now_ms, sql_err};
+use super::queue::QueuedMessage;
 
 /// The most questions one ask may carry. Four is what fits in a glance — past that a person is
 /// filling in a form rather than making a decision, and a turn that needs a form is a turn that
@@ -205,6 +206,15 @@ impl Ask {
              deciding.",
         );
         text
+    }
+
+    /// [`render`](Self::render) with its [`marker`](Self::marker), as the message that goes into the
+    /// conversation's queue.
+    pub(crate) fn as_message(&self, answer: &Answer) -> QueuedMessage {
+        QueuedMessage {
+            markers: vec![self.marker(answer)],
+            ..QueuedMessage::text(self.render(answer))
+        }
     }
 
     /// The answer to fall back on when the deadline passes, or `None` if there is nothing to fall

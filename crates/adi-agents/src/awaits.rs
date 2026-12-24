@@ -32,10 +32,14 @@
 //! note, and leave whoever it was actually asked of with nothing left to answer. A wake goes
 //! through the delivery half alone.
 //!
-//! **An await fires once.** It is claimed by deleting its record before the reply goes out, so two
-//! callers racing on the same await (the event side and the timer side both live in the app) can
-//! only wake it between them once. A run that wants to keep watching registers again from the turn
-//! it wakes into.
+//! **An await fires once.** Whoever deletes its record has claimed it, so of two callers racing on
+//! the same await (the event side and the timer side both live in the app) only one wakes the run. A
+//! run that wants to keep watching registers again from the turn it wakes into.
+//!
+//! **Its message is queued before the record goes.** The record is all that says that the run will go
+//! on, and from then on the message says it. The other way round there would be a moment with
+//! neither, in which a look takes the run for finished and a crash loses the wake. A crash between
+//! the two wakes the run twice instead.
 //!
 //! # An action can register one for you
 //!
@@ -428,9 +432,10 @@ impl Cause<'_> {
     }
 }
 
-/// One await that woke its conversation, reported back so the app can log it. `error` is set when
-/// the await was claimed but the reply itself failed — the wake is gone either way, which is why it
-/// is worth saying out loud.
+/// One await that fired, reported back so the app can log it. `error` is set when no turn comes of
+/// it: because its conversation can take no message, because the turn could not start, which the chat
+/// says as well, or because the message could not be queued. In the last case the await is still
+/// registered, and fires again at the next [`tick`].
 #[derive(Debug, Clone)]
 pub struct Woken {
     pub id: String,
@@ -631,10 +636,8 @@ impl Awaits {
         Ok(())
     }
 
-    /// Take an await out of the store, returning whether this call is the one that removed it.
-    ///
-    /// This is how a wake is *claimed*: the event side and the timer side both live in the app and
-    /// can reach the same await at the same moment, and exactly one of them gets `true`.
+    /// Take an await out of the store, returning whether this call is the one that removed it: of
+    /// several callers that reach the same await at the same moment, exactly one gets `true`.
     #[must_use]
     pub fn claim(&self, id: &str) -> bool {
         let Ok(_guard) = self.mutation_lock() else {
@@ -646,12 +649,17 @@ impl Awaits {
             .unwrap_or(false)
     }
 
+    /// Whether `expected` is still registered, just as the caller read it.
+    fn is_current(&self, expected: &Await) -> bool {
+        self.get(&expected.id).as_ref() == Some(expected)
+    }
+
     /// Replace or remove exactly the record a caller observed. Comparing and changing share the
     /// lock: checking for existence before a separate save would still resurrect a cancellation,
     /// and claiming by id alone would let an old check consume a newly edited await.
     fn replace_current(&self, expected: &Await, replacement: Option<&Await>) -> Result<bool> {
         let _guard = self.mutation_lock()?;
-        if self.get(&expected.id).as_ref() != Some(expected) {
+        if !self.is_current(expected) {
             return Ok(false);
         }
         if let Some(record) = replacement {
@@ -1527,8 +1535,8 @@ fn consider(agents: &Agents, store: &Awaits, a: &Await, cause: Cause<'_>) -> Opt
     }
 }
 
-/// Claim the await and deliver its wake into the conversation. `None` when someone else claimed it
-/// first, which is the whole point of claiming before replying.
+/// Deliver an await's wake into its conversation, and claim the await once the message is safe there.
+/// `None` when somebody else has claimed it, or it was changed since `a` was read.
 fn wake(
     agents: &Agents,
     store: &Awaits,
@@ -1536,24 +1544,69 @@ fn wake(
     cause: Cause<'_>,
     check_output: Option<&str>,
 ) -> Option<Woken> {
-    if !store.claim_current(a) {
-        return None;
-    }
-    let message = wake_message(a, cause, check_output);
-    // `deliver`, not `reply`: a reply is a *person* speaking, and a person speaking into a
-    // conversation that is waiting on them settles the question it is waiting on. A wake is the
-    // platform speaking. Sent through `reply` it would answer the run's own question with this
-    // wake note — leaving the person it was actually asked of with nothing to answer.
+    // Not `reply`: a reply is a *person* speaking, and a person speaking into a conversation that
+    // is waiting on them settles the question it is waiting on. A wake is the platform speaking.
+    // Sent through `reply` it would answer the run's own question with this wake note — leaving the
+    // person it was actually asked of with nothing to answer.
     let error = agents
-        .deliver(&a.agent, &a.conv, &[wake_marker(a, cause)], &message)
+        .deliver_claimed(
+            &a.agent,
+            &a.conv,
+            &[wake_marker(a, cause)],
+            &wake_message(a, cause, check_output),
+            || store.is_current(a),
+            || store.replace_current(a, None),
+        )?
         .err()
         .map(|e| e.to_string());
+    if error.is_some()
+        && let Cause::Event { name, payload } = cause
+        && let Some(owed) = owed(a, name, payload, check_output)
+    {
+        // Changes nothing when the await is spent all the same.
+        let _ = store.replace_current(a, Some(&owed));
+    }
     Some(Woken {
         id: a.id.clone(),
         agent: a.agent.clone(),
         conv: a.conv.clone(),
         cause: cause.tag().to_string(),
         error,
+    })
+}
+
+/// What `a` has to become when an event has fired it and the wake could not be queued. A timer is
+/// still due at the next [`tick`], but an event does not come a second time. So the await comes due by
+/// itself, with what the event said in its note.
+///
+/// What it waited for has happened, so it neither expires nor has a button for anybody to press, and
+/// its check has agreed already: asked again, it might look for an event that is not there. `None`
+/// when the next tick wakes the run as it is, which is so from the second attempt on.
+fn owed(a: &Await, name: &str, payload: &str, check_output: Option<&str>) -> Option<Await> {
+    let now = now_unix();
+    if a.check.is_none() && a.at.is_some_and(|at| at <= now) {
+        return None;
+    }
+    let mut note = a.note.clone();
+    let _ = write!(
+        note,
+        "\n\n{name} fired, and this wake could not be delivered then."
+    );
+    if !payload.trim().is_empty() {
+        let _ = write!(note, "\n\nThe event's payload:\n\n{}", truncate(payload));
+    }
+    if let Some(output) = check_output.map(str::trim).filter(|o| !o.is_empty()) {
+        let _ = write!(note, "\n\nWhat your check printed:\n\n{output}");
+    }
+    Some(Await {
+        note: note.trim().to_string(),
+        at: Some(now),
+        every: None,
+        check: None,
+        expires_at: None,
+        mcp_auth: None,
+        adi_report: None,
+        ..a.clone()
     })
 }
 

@@ -1411,8 +1411,49 @@ impl SessionStore {
             markers: markers.to_vec(),
             mode,
         };
+        self.enqueue_row(agent, id, &message)
+            .map(|(_, place)| place)
+    }
+
+    /// [`enqueue`](Self::enqueue), for a caller that may have to take the message back: returns the
+    /// `seq` to give [`drop_queue_row`](Self::drop_queue_row) as well as the place in line.
+    ///
+    /// # Errors
+    /// As [`enqueue`](Self::enqueue).
+    pub(crate) fn enqueue_row(
+        &self,
+        agent: &str,
+        id: &str,
+        message: &QueuedMessage,
+    ) -> Result<(i64, usize)> {
         let conn = self.conn()?;
-        queue::enqueue(&conn, agent, id, &message)
+        queue::enqueue(&conn, agent, id, message)
+    }
+
+    /// Take back the message that [`enqueue_row`](Self::enqueue_row) has put at `seq`, `text`. Nothing
+    /// happens when it has left the queue since.
+    ///
+    /// # Errors
+    /// Returns database errors, with the message still queued.
+    pub(crate) fn drop_queue_row(&self, agent: &str, id: &str, seq: i64, text: &str) -> Result<()> {
+        let conn = self.conn()?;
+        queue::take_back(&conn, agent, id, seq, text)
+    }
+
+    /// [`enqueue`](Self::enqueue) inside a transaction that is open already, for a closure given to
+    /// [`with_outbox`](Self::with_outbox) or one of its siblings. It has none of its own.
+    ///
+    /// # Errors
+    /// Returns database errors. The closure has to pass them on, or whatever the message stands in
+    /// for is committed without it.
+    pub(crate) fn queue_row(
+        &self,
+        agent: &str,
+        id: &str,
+        message: &QueuedMessage,
+    ) -> Result<usize> {
+        let conn = self.conn()?;
+        queue::insert(&conn, agent, id, message).map(|(_, place)| place)
     }
 
     /// Take the head of the queue, or `None` when nothing is waiting. The removal is committed
@@ -3230,6 +3271,32 @@ mod tests {
 
         drop(conn);
         db::forget_connections();
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// The numbers start over with an empty queue. So what somebody types after a Stop can have the
+    /// number of a message that is about to be taken back.
+    #[test]
+    fn only_the_message_that_was_queued_is_taken_back() {
+        let store = scratch("take-back");
+        let conv = store
+            .create("chat", Backend::HarnessAdi, "/tmp", "a chat")
+            .expect("create")
+            .id;
+        let queue = |text: &str| {
+            store
+                .enqueue_row("chat", &conv, &QueuedMessage::text(text))
+                .expect("enqueue")
+        };
+        let (seq, _) = queue("time is up");
+        store.clear_queue("chat", &conv).expect("clear");
+        assert_eq!(queue("never mind"), (seq, 1));
+
+        let take_back = |text| store.drop_queue_row("chat", &conv, seq, text);
+        take_back("time is up").expect("take back");
+        assert_eq!(texts(store.queued("chat", &conv)), ["never mind"]);
+        take_back("never mind").expect("take back");
+        assert_eq!(store.queue_len("chat", &conv), 0);
         let _ = std::fs::remove_dir_all(store.dir());
     }
 

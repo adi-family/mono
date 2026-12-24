@@ -102,7 +102,8 @@ impl QueuedMessage {
     }
 }
 
-/// Put `message` at the back of the line, returning its **1-based** place in it.
+/// Put `message` at the back of the line, returning the `seq` of its row and its **1-based** place
+/// in the line.
 ///
 /// One-based because the number is shown to the person who typed it: the message just queued is
 /// "1st in line", and an empty queue that now holds one entry answers `1`.
@@ -115,17 +116,16 @@ pub(super) fn enqueue(
     agent: &str,
     id: &str,
     message: &QueuedMessage,
-) -> Result<usize> {
+) -> Result<(i64, usize)> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| sql_err("queue a message in", e))?;
-    let (_, place) = insert(&tx, agent, id, message)?;
+    let row = insert(&tx, agent, id, message)?;
     tx.commit().map_err(|e| sql_err("queue a message in", e))?;
-    Ok(place)
+    Ok(row)
 }
 
-/// The body of [`enqueue`], inside a transaction the caller owns and commits. Returns the `seq` of
-/// the new row beside its place in the line.
+/// The body of [`enqueue`], inside a transaction the caller owns and commits.
 ///
 /// # Errors
 /// Returns the database error.
@@ -385,6 +385,28 @@ fn remove(tx: &Connection, agent: &str, id: &str, seq: i64) -> Result<()> {
         rusqlite::params![agent, id, seq],
     )
     .map_err(|e| sql_err("take from the queue of", e))?;
+    Ok(())
+}
+
+/// Take back the row that [`enqueue`] put at `seq`, unless it has left the queue already.
+///
+/// The numbering starts over once a queue is empty, so by now the same `seq` can be what somebody
+/// typed after a Stop. That is why the row has to have the same words as well.
+///
+/// # Errors
+/// Returns the database error.
+pub(super) fn take_back(
+    conn: &Connection,
+    agent: &str,
+    id: &str,
+    seq: i64,
+    text: &str,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM queue WHERE agent = ?1 AND session = ?2 AND seq = ?3 AND message = ?4",
+        rusqlite::params![agent, id, seq, text],
+    )
+    .map_err(|e| sql_err("drop a queued message from", e))?;
     Ok(())
 }
 

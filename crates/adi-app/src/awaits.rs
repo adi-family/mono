@@ -201,7 +201,8 @@ impl Isolated<'_> {
     }
 }
 
-/// A failed wake still spends the await, so delivery failures need a warning.
+/// A wake that no turn comes of is a run that sits there as if nothing had happened, so it needs a
+/// warning.
 fn report(woken: &[awaits::Woken]) {
     for w in woken {
         match w.error.as_deref() {
@@ -211,7 +212,7 @@ fn report(woken: &[awaits::Woken]) {
             ),
             Some(error) => warn!(
                 await_id = %w.id, agent = %w.agent, conversation = %w.conv, cause = %w.cause, %error,
-                "await fired but its wake could not be delivered"
+                "await fired but no turn came of it"
             ),
         }
     }
@@ -227,7 +228,7 @@ fn report_settled(settled: &[questions::Settled]) {
             ),
             Some(error) => warn!(
                 ask = %s.id, agent = %s.agent, conversation = %s.conv, question = %s.question, %error,
-                "a question's deadline passed but its default could not be delivered"
+                "a question's deadline passed but no turn came of its default"
             ),
         }
     }

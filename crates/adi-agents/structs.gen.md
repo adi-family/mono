@@ -857,7 +857,7 @@ pub enum Cause<'a> {
 
 ### struct `Woken`
 
-One await that woke its conversation, reported back so the app can log it. `error` is set when the await was claimed but the reply itself failed — the wake is gone either way, which is why it is worth saying out loud.
+One await that fired, reported back so the app can log it. `error` is set when no turn comes of it: because its conversation can take no message, because the turn could not start, which the chat says as well, or because the message could not be queued. In the last case the await is still registered, and fires again at the next `tick`.
 
 ```rust
 #[derive(Debug, Clone)]
@@ -3432,7 +3432,7 @@ pub struct BackendCapabilities {
 
 ### struct `Settled`
 
-One ask the deadline settled, reported back so the app can log it. `error` is set when the ask was claimed but the message could not be delivered — the default is taken either way, which is why it is worth saying out loud.
+One ask the deadline settled, reported back so the app can log it. `error` is set when no turn comes of it, because the conversation can take no message or because the turn could not start. The ask is settled either way, which is why it is worth saying out loud.
 
 ```rust
 #[derive(Debug, Clone)]
@@ -3787,8 +3787,8 @@ struct AuthFileFingerprint {
 ### struct `ChatgptIdClaims`
 
 ```rust
-pub(crate) struct ChatgptIdClaims {
-    pub(crate) user: String,
+struct ChatgptIdClaims {
+    user: String,
     plan: Option<String>,
 }
 ```

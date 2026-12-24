@@ -18,23 +18,20 @@
 //! once a second with a store handle, and this rides on it. The reuse is three lines at the call
 //! site rather than a field nobody else understands.
 //!
-//! # Settle first, deliver second
+//! # Settled and queued in one commit
 //!
-//! [`tick`] claims the ask before it says anything, exactly as a wake does. The claim is a
-//! conditional `UPDATE`, so a person answering in the same instant either wins (and the sweep finds
-//! nothing to do) or loses (and their answer is refused rather than becoming a second turn on a
-//! question that has already moved on). Delivery is then [`Agents::deliver`], which settles nothing
-//! — the ask is already settled, and going back through `reply` would look for a second question to
-//! answer.
+//! [`tick`] settles the ask and puts its default into the conversation's queue together, exactly as
+//! a person's answer is handed over. The settling is a conditional `UPDATE`, so a person answering
+//! in the same instant either wins (and the sweep finds nothing to do) or loses (and their answer is
+//! refused rather than becoming a second turn on a question that has already moved on). The turn
+//! comes after that: it can take a while to start, and it can fail to.
 
-use adi_events::Event as _;
-
-use crate::store::{AnsweredBy, now_ms};
+use crate::store::now_ms;
 use crate::{Agents, Sent};
 
-/// One ask the deadline settled, reported back so the app can log it. `error` is set when the ask
-/// was claimed but the message could not be delivered — the default is taken either way, which is
-/// why it is worth saying out loud.
+/// One ask the deadline settled, reported back so the app can log it. `error` is set when no turn
+/// comes of it, because the conversation can take no message or because the turn could not start.
+/// The ask is settled either way, which is why it is worth saying out loud.
 #[derive(Debug, Clone)]
 pub struct Settled {
     pub id: String,
@@ -58,42 +55,25 @@ pub fn tick(agents: &Agents) -> Vec<Settled> {
     let now = now_ms();
     let mut settled = Vec::new();
     for (ask, default) in store.overdue_questions(now) {
-        // Claimed before anything is said, so a person answering this instant either wins outright
-        // or is refused — never both. The claim and the event it announces are made atomic here
-        // (ADI-MONO-149): `resolve_question` already opens its own transaction, so this goes
-        // through `resolve_question_with_outbox` rather than `agents.with_event` — see
-        // `SessionStore::ask_with_outbox`'s doc comment for why.
-        let claimed = store
-            .resolve_question_with_outbox(
-                &ask.agent,
-                &ask.conv,
-                Some(&ask.id),
-                &default,
-                |settled| {
-                    settled
-                        .map(|_| Agents::answered_event(&ask, AnsweredBy::Default).to_record())
-                        .transpose()
-                        .map_err(|e| {
-                            crate::Error::Session(format!("couldn't build an event record: {e}"))
-                        })
-                },
-            )
-            .map(|settled| settled.is_some())
-            .unwrap_or(false);
-        let _ = agents.sessions().relay_pending_events(agents.config());
-        if !claimed {
+        let Ok(refused) = agents.refusal(&ask.agent, &ask.conv) else {
+            continue;
+        };
+        // Settled even when its conversation can take no message, or it would be overdue for good.
+        let claimed =
+            agents.settle_question(&ask.agent, &ask.conv, Some(&ask.id), &default, |ask| {
+                refused.is_none().then(|| ask.as_message(&default))
+            });
+        let Ok(Some(place)) = claimed else {
             // Either somebody answered between the query and here (nothing to do, and nothing to
             // report: the conversation is moving again by the route it should have), or the store
-            // would not take the claim — which it will not take on the next tick either, so
+            // would not take the answer — which it will not take on the next tick either, so
             // reporting it as a settlement would be a lie and it is left overdue and visible.
             continue;
-        }
-        let sent = agents.deliver(
-            &ask.agent,
-            &ask.conv,
-            &[ask.marker(&default)],
-            &ask.render(&default),
-        );
+        };
+        let sent = match refused {
+            Some(error) => Err(error),
+            None => agents.start_settled(&ask.agent, &ask.conv, place),
+        };
         settled.push(Settled {
             id: ask.id.clone(),
             agent: ask.agent.clone(),

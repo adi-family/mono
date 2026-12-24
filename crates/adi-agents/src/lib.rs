@@ -1045,9 +1045,7 @@ impl Agents {
         });
     }
 
-    /// The payload [`AgentQuestionAnswered`] carries for `ask`, settled `by` whoever claimed it —
-    /// shared by every caller that bundles it with the [`resolve_question`](SessionStore)
-    /// claim that settled the ask, inside the same [`with_event`](Self::with_event) transaction.
+    /// The payload [`AgentQuestionAnswered`] carries for `ask`, settled `by` whoever claimed it.
     fn answered_event(ask: &Ask, by: AnsweredBy) -> AgentQuestionAnswered {
         AgentQuestionAnswered {
             agent: ask.agent.clone(),
@@ -2553,45 +2551,26 @@ impl Agents {
             }
         }
         let images = self.sessions().resolve_attachments(image_ids);
-        // The claim and the event it announces are made atomic here (ADI-MONO-149):
-        // `resolve_question` already opens its own transaction (see
-        // `SessionStore::ask_with_outbox`'s doc comment for why), so this goes through
-        // `resolve_question_with_outbox` rather than `with_event`. `settled` is `None` either
-        // because nothing was pending or because the store couldn't be reached, and neither case
-        // has anything to announce.
-        let settled = self
-            .sessions()
-            .resolve_question_with_outbox(
-                name,
-                conv_id,
-                None,
-                &Answer {
-                    at: now_ms(),
-                    by: AnsweredBy::Human,
-                    replies: vec![message.to_string()],
-                },
-                |ask| {
-                    ask.map(|ask| Self::answered_event(ask, AnsweredBy::Human).to_record())
-                        .transpose()
-                        .map_err(|e| Error::Session(format!("couldn't build an event record: {e}")))
-                },
-            )
-            .ok()
-            .flatten();
-        let _ = self.sessions().relay_pending_events(&self.config);
+        let answer = Answer {
+            at: now_ms(),
+            by: AnsweredBy::Human,
+            replies: vec![message.to_string()],
+        };
+        let settled = self.settle_question(name, conv_id, None, &answer, |ask| {
+            // Both tags: which ask this closes, and — on a machine with more than one voice — who
+            // closed it. Neither is recoverable from the other, and the person who answered is
+            // exactly what a transcript read later cannot work out.
+            let mut markers = markers.to_vec();
+            markers.push(ask.marker(&answer));
+            Some(store::QueuedMessage {
+                text: message.to_string(),
+                images: images.clone(),
+                markers,
+                mode,
+            })
+        })?;
         match settled {
-            Some(ask) => {
-                // Both tags: which ask this closes, and — on a machine with more than one voice —
-                // who closed it. Neither is recoverable from the other, and the person who
-                // answered is exactly what a transcript read later cannot work out.
-                let mut markers = markers.to_vec();
-                markers.push(ask.marker(&Answer {
-                    at: now_ms(),
-                    by: AnsweredBy::Human,
-                    replies: Vec::new(),
-                }));
-                self.deliver_with(name, conv_id, &markers, message, &images, mode)
-            }
+            Some(place) => self.start_settled(name, conv_id, place),
             None => self.deliver_with(name, conv_id, markers, message, &images, mode),
         }
     }
@@ -2665,7 +2644,9 @@ impl Agents {
     ///
     /// # Errors
     /// [`Error::NotFound`] for an unknown agent, or when there was no such question left to answer.
-    /// [`Error::Unsupported`] for a backend that keeps no conversation, plus launch errors.
+    /// [`Error::Unsupported`] for a backend that keeps no conversation. Database errors, which leave
+    /// the question open. Launch errors, by which time it is settled, and the answer is in the chat
+    /// with the reason why nobody took it up.
     pub fn answer(
         &self,
         name: &str,
@@ -2673,23 +2654,16 @@ impl Agents {
         ask_id: Option<&str>,
         replies: &[String],
     ) -> Result<Sent> {
-        // Before the claim, for the reason `reply` gives: settling is one-way.
+        // Ahead of the settling, which is one-way.
         self.check_deliverable(name, conv_id)?;
         let answer = Answer {
             at: now_ms(),
             by: AnsweredBy::Human,
             replies: replies.to_vec(),
         };
-        // The claim and the event it announces are made atomic here (ADI-MONO-149):
-        // `resolve_question` already opens its own transaction, so this goes through
-        // `resolve_question_with_outbox` rather than `with_event` — see
-        // `SessionStore::ask_with_outbox`'s doc comment for why.
-        let ask = self
-            .sessions()
-            .resolve_question_with_outbox(name, conv_id, ask_id, &answer, |ask| {
-                ask.map(|ask| Self::answered_event(ask, AnsweredBy::Human).to_record())
-                    .transpose()
-                    .map_err(|e| Error::Session(format!("couldn't build an event record: {e}")))
+        let place = self
+            .settle_question(name, conv_id, ask_id, &answer, |ask| {
+                Some(ask.as_message(&answer))
             })?
             .ok_or_else(|| {
                 Error::NotFound(format!(
@@ -2697,8 +2671,45 @@ impl Agents {
                      deadline took its default"
                 ))
             })?;
-        let _ = self.sessions().relay_pending_events(&self.config);
-        self.deliver(name, conv_id, &[ask.marker(&answer)], &ask.render(&answer))
+        self.start_settled(name, conv_id, place)
+    }
+
+    /// Settle a question of `conv_id` with `answer`: `ask_id`, or whichever is open. What `told`
+    /// makes of it is put into the conversation's queue. Returns the place it has there (0 when it
+    /// is nothing), or `None` when there was no such question left to settle.
+    ///
+    /// The answer, the message and the event that announces the answer are one commit. The open
+    /// question is what says that the run will go on, and from then on the message says it: without
+    /// either, a look would take the run for finished, and a crash would lose the answer. See
+    /// `SessionStore::ask_with_outbox` for why this can't go through
+    /// [`with_event`](Self::with_event).
+    ///
+    /// # Errors
+    /// Returns database errors, with the question still open.
+    pub(crate) fn settle_question(
+        &self,
+        name: &str,
+        conv_id: &str,
+        ask_id: Option<&str>,
+        answer: &Answer,
+        told: impl FnOnce(&Ask) -> Option<store::QueuedMessage>,
+    ) -> Result<Option<usize>> {
+        let store = self.sessions();
+        let mut place = 0;
+        let settled = store.resolve_question_with_outbox(name, conv_id, ask_id, answer, |ask| {
+            let Some(ask) = ask else {
+                return Ok(None);
+            };
+            if let Some(message) = told(ask) {
+                place = store.queue_row(name, conv_id, &message)?;
+            }
+            Self::answered_event(ask, answer.by)
+                .to_record()
+                .map(Some)
+                .map_err(|e| Error::Session(format!("couldn't build an event record: {e}")))
+        })?;
+        let _ = store.relay_pending_events(&self.config);
+        Ok(settled.map(|_| place))
     }
 
     #[must_use]
@@ -2722,11 +2733,11 @@ impl Agents {
     /// Whether a message could be delivered into this conversation at all — the agent is
     /// registered, its backend keeps a thread, and the conversation exists.
     ///
-    /// Everything [`deliver`](Self::deliver) checks before it can *fail*, asked ahead of a claim so
-    /// that settling a question and refusing its answer cannot happen in the same call. What is
-    /// deliberately not covered is the launch itself: a spawn can fail after the claim, and that
-    /// window is the same one an [await](crate::awaits) lives with — the alternative, un-settling a
-    /// question somebody has already answered, would ask them to answer it twice.
+    /// Everything [`deliver`](Self::deliver) checks before it can *refuse*, asked ahead of settling
+    /// a question or claiming an [await](crate::awaits), because neither can be undone. The launch
+    /// itself is deliberately not covered: it can fail afterwards, and by then what was to be said is
+    /// in the chat, with the reason. Opening the question again instead would ask somebody to answer
+    /// it twice.
     fn check_deliverable(&self, name: &str, conv_id: &str) -> Result<()> {
         let agent = self
             .get(name)?
@@ -2757,12 +2768,25 @@ impl Agents {
         Ok(())
     }
 
+    /// Why [`check_deliverable`](Self::check_deliverable) refuses a conversation, for a caller that
+    /// gives up on one that is refused. That check finds no conversation in a store that can't be
+    /// read either. Here that is an error, because nothing has been refused.
+    pub(crate) fn refusal(&self, name: &str, conv_id: &str) -> Result<Option<Error>> {
+        let Err(refused) = self.check_deliverable(name, conv_id) else {
+            return Ok(None);
+        };
+        self.sessions().exists(name, conv_id)?;
+        Ok(Some(refused))
+    }
+
     /// Say `message` into a conversation without settling anything it may be waiting on.
     ///
-    /// The delivery half of [`reply`](Self::reply), split out because two callers must *not* count
-    /// as an answer: an [await](crate::awaits) firing, and the deadline sweep delivering a question's
-    /// own default (which has settled it already, by a different route). Both are the platform
-    /// speaking, and a person's question stays open until a person answers it.
+    /// The delivery half of [`reply`](Self::reply), split out because the platform speaking must
+    /// *not* count as an answer: a person's question stays open until a person answers it. A message
+    /// that can't be delivered is gone, so this is for one that is sent again in any case, as a goal
+    /// check is. An [await](crate::awaits) that fires has
+    /// [`deliver_claimed`](Self::deliver_claimed).
+    ///
     /// `markers` is what the platform is stamping on it — never empty here, because everything that
     /// reaches this is the platform speaking and every one of those says which thing it is.
     ///
@@ -2803,34 +2827,9 @@ impl Agents {
 
         let gate = turn_gate(&self.config)?;
         let (record, runner) = Self::answerable_conversation(&store, &agent, conv_id)?;
-        if !may_start || Self::session_is_alive(&store, &record) {
-            let place = store.enqueue(name, conv_id, message, images, markers, mode)?;
-            return Ok(Sent::Queued { place });
-        }
-        // The unlock check runs ahead of the start/queue decision below
-        // (ADI-MONO-181 P2.7): a session waiting on unlock answers
-        // "not startable", exactly like one that is still busy. `wait` and `fail` are not told
-        // apart here — both queue this message rather than start it — because [`advance_queue`]
-        // re-asks the same question when their turn comes, in the order messages were actually
-        // typed: writing the `fail` refusal straight into the transcript from here, ahead of
-        // whatever this session already had queued, would answer a message typed second before
-        // one typed first.
-        //
-        // Stronger than that check, and asked first: a leased session never starts outside
-        // `adi-app`'s own `Agents` at all, whatever `missing` would otherwise say
-        // (ADI-MONO-182 P3.4) — `lease_values().is_none()` here
-        // does not mean "server values are fine", it means "this process is not the one allowed
-        // to decide that".
-        if (record.lease.is_some() && self.lease_values().is_none())
-            || !matches!(
-                lease::readiness(
-                    record.lease.as_ref(),
-                    &self.config,
-                    &agent.manifest.secrets,
-                    self.lease_values(),
-                ),
-                lease::Readiness::Ready
-            )
+        if !may_start
+            || Self::session_is_alive(&store, &record)
+            || !self.lease_lets_start(&agent, &record)
         {
             let place = store.enqueue(name, conv_id, message, images, markers, mode)?;
             return Ok(Sent::Queued { place });
@@ -2840,14 +2839,7 @@ impl Agents {
         // one turn is handed everything waiting, this one is answered with them rather than after.
         if store.queue_len(name, conv_id) > 0 {
             let place = store.enqueue(name, conv_id, message, images, markers, mode)?;
-            return match self.start_from_queue(&gate, &agent, &store, runner.as_ref(), &record) {
-                Started::Launched(launch, asked) => {
-                    self.announce_start(name, &asked, &launch);
-                    Ok(Sent::Started(launch))
-                }
-                Started::Nothing => Ok(Sent::Queued { place }),
-                Started::Failed(error) => Err(error),
-            };
+            return self.start_queued(&gate, name, conv_id, place);
         }
         // Alone, it is written down only once its turn could be prepared: whoever typed it is
         // still here to be told why not.
@@ -2862,6 +2854,154 @@ impl Agents {
         let launch = self.send_turn(&agent, &store, runner.as_ref(), &record, spec, &asked)?;
         self.announce_start(name, &asked, &launch);
         Ok(Sent::Started(launch))
+    }
+
+    /// Deliver the wake of an await, and claim the await once the message is in the queue. `None`
+    /// when the await is not there any more, or not as the caller read it.
+    ///
+    /// The two are not in one database, so one of them has to come first, and in this order a crash
+    /// in between repeats the message instead of losing it. `still_current` says whether the await
+    /// is as it was read, and `claim` removes it if so, or answers `false`. The turn gate is held
+    /// for both, so the second of two that deliver the same await queues nothing.
+    ///
+    /// An error means that no turn comes of it now. The await is spent when its conversation can
+    /// take no message, or it would be refused again at every tick, and when the turn could not
+    /// start, with the message in the chat and the reason beside it. Otherwise it is still there,
+    /// and nothing is queued.
+    pub(crate) fn deliver_claimed(
+        &self,
+        name: &str,
+        conv_id: &str,
+        markers: &[Marker],
+        message: &str,
+        still_current: impl FnOnce() -> bool,
+        claim: impl FnOnce() -> Result<bool>,
+    ) -> Option<Result<Sent>> {
+        match self.refusal(name, conv_id) {
+            Ok(None) => {}
+            Ok(Some(refused)) => {
+                return match claim() {
+                    Ok(false) => None,
+                    Ok(true) | Err(_) => Some(Err(refused)),
+                };
+            }
+            Err(unread) => return Some(Err(unread)),
+        }
+        let store = self.sessions();
+        let gate = self.gate_if_it_opens();
+        if !still_current() {
+            return None;
+        }
+        let wake = store::QueuedMessage {
+            markers: markers.to_vec(),
+            ..store::QueuedMessage::text(message)
+        };
+        let (seq, place) = match store.enqueue_row(name, conv_id, &wake) {
+            Ok(row) => row,
+            Err(error) => return Some(Err(error)),
+        };
+        let claimed = claim();
+        if !matches!(claimed, Ok(true)) {
+            if let Err(error) = store.drop_queue_row(name, conv_id, seq, message) {
+                tracing::warn!(
+                    agent = name, conv = conv_id, %error,
+                    "couldn't take back a wake whose await was not claimed"
+                );
+            }
+            return claimed.err().map(Err);
+        }
+        Some(match gate {
+            Some(gate) => self.start_queued(&gate, name, conv_id, place),
+            None => Ok(Sent::Queued { place }),
+        })
+    }
+
+    /// The turn gate, to start what is in a queue or about to be. `None` when it can't be had at
+    /// all, and then the message waits there.
+    fn gate_if_it_opens(&self) -> Option<TurnGuard> {
+        turn_gate(&self.config)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    %error,
+                    "couldn't lock the agent turn queue; leaving a message queued"
+                );
+            })
+            .ok()
+    }
+
+    /// Start a conversation on the answer that [`settle_question`](Self::settle_question) has put
+    /// at `place` in its queue. As [`start_queued`](Self::start_queued), once the turn gate is free.
+    pub(crate) fn start_settled(&self, name: &str, conv_id: &str, place: usize) -> Result<Sent> {
+        match self.gate_if_it_opens() {
+            Some(gate) => self.start_queued(&gate, name, conv_id, place),
+            None => Ok(Sent::Queued { place }),
+        }
+    }
+
+    /// Start a conversation on its queue, for whoever has just put a message at `place` in it. That
+    /// message is accepted, so whatever keeps a turn from starting now is no error: it stays
+    /// [`Queued`](Sent::Queued) for a later [look](Self::advance_queue).
+    ///
+    /// Agent and conversation are read here, because the wait for the gate is as long as somebody
+    /// else's start.
+    ///
+    /// # Errors
+    /// Returns why the turn could not start. The message is in the chat by then, with the reason.
+    fn start_queued(
+        &self,
+        gate: &TurnGuard,
+        name: &str,
+        conv_id: &str,
+        place: usize,
+    ) -> Result<Sent> {
+        let store = self.sessions();
+        let Ok(Some(agent)) = self.get(name) else {
+            return Ok(Sent::Queued { place });
+        };
+        let Ok((record, runner)) = Self::answerable_conversation(&store, &agent, conv_id) else {
+            return Ok(Sent::Queued { place });
+        };
+        if Self::session_is_alive(&store, &record)
+            || self.at_capacity_for(&agent)
+            || !self.lease_lets_start(&agent, &record)
+        {
+            return Ok(Sent::Queued { place });
+        }
+        match self.start_from_queue(gate, &agent, &store, runner.as_ref(), &record) {
+            Started::Launched(launch, asked) => {
+                self.announce_start(name, &asked, &launch);
+                Ok(Sent::Started(launch))
+            }
+            Started::Nothing => Ok(Sent::Queued { place }),
+            Started::Failed(error) => Err(error),
+        }
+    }
+
+    /// Whether a turn of this conversation may start here as far as its lease goes, asked ahead of
+    /// the decision to start or to queue (ADI-MONO-181 P2.7): a session waiting on unlock is "not
+    /// startable", exactly like one that is still busy.
+    ///
+    /// `wait` and `fail` are not told apart — both leave the message in the queue — because
+    /// [`advance_queue`](Self::advance_queue) re-asks the same question when their turn comes, in the
+    /// order messages were actually typed: writing the `fail` refusal straight into the transcript,
+    /// ahead of whatever this session already had queued, would answer a message typed second before
+    /// one typed first.
+    ///
+    /// Stronger than that check, and asked first: a leased session never starts outside `adi-app`'s
+    /// own `Agents` at all, whatever `missing` would otherwise say (ADI-MONO-182 P3.4) —
+    /// `lease_values().is_none()` does not mean "server values are fine", it means "this process is
+    /// not the one allowed to decide that".
+    fn lease_lets_start(&self, agent: &StoredAgent, record: &SessionRecord) -> bool {
+        (record.lease.is_none() || self.lease_values().is_some())
+            && matches!(
+                lease::readiness(
+                    record.lease.as_ref(),
+                    &self.config,
+                    &agent.manifest.secrets,
+                    self.lease_values(),
+                ),
+                lease::Readiness::Ready
+            )
     }
 
     /// Announce the turn that has just started on `asked`.
@@ -3364,9 +3504,8 @@ impl Agents {
             return Advanced::Nothing;
         }
         // Stronger than the unlock check just below, and asked first: a leased session never
-        // starts outside `adi-app`'s own `Agents` (ADI-MONO-182
-        // P3.4) — see `deliver_with`'s own copy of this comment for why `lease_values().is_none()`
-        // is not read as "server values are fine" here.
+        // starts outside `adi-app`'s own `Agents` (ADI-MONO-182 P3.4) — see `lease_lets_start` for
+        // why `lease_values().is_none()` is not read as "server values are fine" here.
         if record.lease.is_some() && self.lease_values().is_none() {
             return Advanced::Nothing;
         }
@@ -5963,7 +6102,7 @@ mod tests {
         let came_back_with = std::thread::scope(|scope| {
             let caller = scope.spawn(|| match call.to_str() {
                 Some("reply") => format!("{:?}", store.reply("solver", &run, "second")),
-                other => panic!("no such call: {other:?}"),
+                way => format!("{:?}", bring(&store, way.unwrap(), &run)),
             });
             // The thread half of the gate is taken after everything a call reads ahead of the
             // gate, and kept while it waits for the file half, which the parent holds.
@@ -11926,6 +12065,27 @@ mod tests {
             .expect("install the guard");
     }
 
+    /// Refuse, in the same way, a commit that settles a question without a word of the answer in the
+    /// queue. One question to a conversation.
+    fn guard_the_questions(sessions: &SessionStore) {
+        let _ = sessions.agents();
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(
+                    "CREATE TABLE told (agent, id, PRIMARY KEY (agent, id));
+                     CREATE TABLE settled (agent, id,
+                         FOREIGN KEY (agent, id) REFERENCES told DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TRIGGER telling AFTER INSERT ON queue BEGIN
+                         INSERT OR IGNORE INTO told VALUES (NEW.agent, NEW.session);
+                     END;
+                     CREATE TRIGGER settling AFTER UPDATE OF answer ON questions BEGIN
+                         INSERT INTO settled VALUES (NEW.agent, NEW.session);
+                     END;",
+                )
+            })
+            .expect("install the guard");
+    }
+
     /// Whichever way a queue is handed to a turn, and whatever becomes of that turn.
     #[test]
     fn what_leaves_the_queue_is_a_question_in_the_same_commit() {
@@ -12985,10 +13145,461 @@ mod tests {
         assert!(spec.tools.is_empty(), "{:?}", spec.tools);
     }
 
+    /// The ways a waiting conversation is brought what it waits for, with words of what it is told.
+    const BROUGHT: [(&str, &str); 4] = [
+        ("answer", "> yes"),
+        ("typed answer", "yes, ship it"),
+        ("default", "> no"),
+        ("wake", "look at the build"),
+    ];
+
+    /// Have `conv` of `solver` wait for what `way` brings: an answer whose deadline has passed, or a
+    /// time that has come.
+    fn have_wait(store: &Agents, way: &str, conv: &str) {
+        let sessions = store.sessions();
+        if way == "wake" {
+            let pending = awaits::Awaits::with_config(store.config().clone());
+            let mut due = awaits::register(
+                &pending,
+                "solver",
+                conv,
+                &awaits::Request {
+                    note: "look at the build".into(),
+                    after_seconds: Some(1),
+                    ..awaits::Request::default()
+                },
+            )
+            .expect("register");
+            due.at = Some(1);
+            pending.save(&due).expect("long ago");
+            return;
+        }
+        sessions
+            .ask(
+                "solver",
+                conv,
+                &store::AskRequest {
+                    questions: vec![store::Question {
+                        header: String::new(),
+                        question: "ship it?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    }],
+                    after_seconds: Some(1),
+                    defaults: vec!["no".into()],
+                    ..store::AskRequest::default()
+                },
+            )
+            .expect("ask");
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| sql.execute("UPDATE questions SET deadline = 1", []))
+            .expect("long ago");
+    }
+
+    /// Whether `conv` of `solver` still has an open question or an await of its own.
+    fn still_waits(store: &Agents, conv: &str) -> bool {
+        let pending = awaits::Awaits::with_config(store.config().clone());
+        store.pending_question("solver", conv).is_some()
+            || !pending.for_conversation("solver", conv).is_empty()
+    }
+
+    /// Bring `conv` of `solver` what it waits for. Returns whether it was queued rather than
+    /// started, or the error that somebody gets to read.
+    fn bring(store: &Agents, way: &str, conv: &str) -> std::result::Result<bool, String> {
+        let queued = |sent: Result<Sent>| {
+            sent.map(|sent| matches!(sent, Sent::Queued { .. }))
+                .map_err(|error| error.to_string())
+        };
+        match way {
+            "answer" => queued(store.answer("solver", conv, None, &["yes".into()])),
+            "typed answer" => queued(store.reply("solver", conv, "yes, ship it")),
+            "default" => match questions::tick(store).pop() {
+                Some(settled) => settled.error.map_or(Ok(settled.queued), Err),
+                None => Err("nothing was settled".into()),
+            },
+            "wake" => match awaits::tick(store).pop() {
+                Some(woken) => woken
+                    .error
+                    .map_or(Ok(store.sessions().queue_len("solver", conv) > 0), Err),
+                None => Err("nobody was woken".into()),
+            },
+            _ => panic!("no such way: {way}"),
+        }
+    }
+
+    /// The gate and the preparation of a turn are between what brings a conversation on and the turn
+    /// that comes of it, and that takes seconds. To a look in that time a run with nothing left to
+    /// wait for is finished, and whoever launched it is told so once and for all.
+    #[test]
+    fn a_run_that_is_being_answered_or_woken_is_not_over() {
+        for (way, _) in BROUGHT {
+            let store = scratch(&format!("brought-{}", way.replace(' ', "-")));
+            store.save("solver", spec("harness:adi")).unwrap();
+            let agent = store.get("solver").unwrap().unwrap();
+            let conv = seated_chat(&store, "solver");
+            have_wait(&store, way, &conv);
+
+            let mut seen = None;
+            let brought = called_across_the_gate(&store, &conv, way, || {
+                let run = store.runs(&agent).remove(0);
+                seen = Some((run.state, run.outcome));
+            });
+            assert_eq!(seen, Some((RunLifecycle::Waiting, None)), "{way}");
+            assert_eq!(brought, "Ok(false)", "{way}");
+            assert!(store.runs(&agent)[0].running, "{way}");
+            let announced = run_events(&store);
+            let finished = AgentRunFinished::NAME.to_string();
+            assert!(!announced.contains(&finished), "{way}: {announced:?}");
+            std::fs::remove_dir_all(store.config.root()).unwrap();
+        }
+    }
+
+    /// The run may cancel or change its await for as long as the wake waits for the gate, and is told
+    /// that it did.
+    #[test]
+    fn a_wake_that_waited_for_the_gate_leaves_an_await_that_was_changed_alone() {
+        let store = scratch("wake-changed");
+        store.save("solver", spec("harness:adi")).unwrap();
+        let conv = seated_chat(&store, "solver");
+        have_wait(&store, "wake", &conv);
+        let pending = awaits::Awaits::with_config(store.config().clone());
+        let due = pending.for_conversation("solver", &conv).remove(0);
+
+        let mut changed = None;
+        let brought = called_across_the_gate(&store, &conv, "wake", || {
+            let later = awaits::Change {
+                after_seconds: Some(3_600),
+                ..awaits::Change::default()
+            };
+            changed = awaits::update(&pending, "solver", &conv, &due.id, &later).ok();
+        });
+
+        assert!(changed.is_some(), "it was there to be changed");
+        assert_eq!(pending.get(&due.id), changed);
+        assert_eq!(brought, "Err(\"nobody was woken\")");
+        assert_eq!(store.sessions().queue_len("solver", &conv), 0);
+        assert_eq!(store.sessions().turn_count("solver", &conv), 0);
+        std::fs::remove_dir_all(store.config.root()).unwrap();
+    }
+
+    /// Whatever becomes of the claim, there is no moment with neither the await nor the message, and
+    /// no wake for an await that somebody else has taken.
+    #[test]
+    fn a_wake_is_queued_ahead_of_its_claim_and_taken_back_without_it() {
+        let store = scratch("wake-claim");
+        store.save("solver", spec("harness:adi")).expect("save");
+        let agent = store.get("solver").expect("get").expect("present");
+        let sessions = store.sessions();
+        let conv = seated_chat(&store, "solver");
+        let wake = |claimed: Result<bool>| {
+            let claim = || {
+                assert_eq!(texts(sessions.queued("solver", &conv)), ["time is up"]);
+                assert_eq!(store.advance_queue(&agent, &conv), Advanced::Busy);
+                claimed
+            };
+            store.deliver_claimed("solver", &conv, &[], "time is up", || true, claim)
+        };
+
+        let unclaimed = || panic!("not there to be claimed");
+        let gone = store.deliver_claimed("solver", &conv, &[], "time is up", || false, unclaimed);
+        assert!(gone.is_none());
+        assert!(wake(Ok(false)).is_none());
+        assert_eq!(sessions.queue_len("solver", &conv), 0);
+        let refused = wake(Err(Error::Session("read-only".into())));
+        assert!(matches!(refused, Some(Err(Error::Session(why))) if why == "read-only"));
+        assert_eq!(sessions.queue_len("solver", &conv), 0);
+        assert_eq!(sessions.turn_count("solver", &conv), 0);
+
+        let sent = wake(Ok(true));
+        assert!(matches!(sent, Some(Ok(Sent::Started(_)))), "{sent:?}");
+        assert_eq!(
+            said_in_chat(&store, "solver", &conv),
+            [(store::ROLE_USER.to_string(), "time is up".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Killed between the two, it leaves both behind. Better a wake that comes twice than none.
+    #[test]
+    fn a_wake_outlives_a_waker_that_dies_before_its_claim() {
+        let store = scratch("wake-killed");
+        store.save("solver", spec("harness:adi")).expect("save");
+        let agent = store.get("solver").expect("get").expect("present");
+        let conv = seated_chat(&store, "solver");
+        have_wait(&store, "wake", &conv);
+
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let claim = || panic!("killed");
+            store.deliver_claimed("solver", &conv, &[], "time is up", || true, claim)
+        }));
+        assert!(killed.is_err());
+        assert!(store.runs(&agent)[0].running, "the next look starts it");
+        assert_eq!(
+            said_in_chat(&store, "solver", &conv),
+            [(store::ROLE_USER.to_string(), "time is up".to_string())]
+        );
+        assert_eq!(
+            bring(&store, "wake", &conv),
+            Ok(true),
+            "and the await fires"
+        );
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// The question or the await is spent by then, so the chat is the last place that can still say
+    /// what it was told.
+    #[test]
+    fn what_a_run_is_told_is_in_the_chat_when_its_turn_cannot_start() {
+        let store = scratch("told-not-started");
+        // It names no provider, which its runner refuses before anything is sent.
+        store.save("solver", spec("harness:adi")).expect("save");
+        let sessions = store.sessions();
+        guard_the_queue(&sessions);
+        guard_the_questions(&sessions);
+        let why = Error::NotRunnable("harness:adi".to_string()).to_string();
+
+        for (way, words) in BROUGHT {
+            let conv = seed_conversation(&store, "solver", "harness:adi", "/tmp");
+            have_wait(&store, way, &conv);
+            assert_eq!(bring(&store, way, &conv), Err(why.clone()), "{way}");
+
+            let said = said_in_chat(&store, "solver", &conv);
+            assert_eq!(said.len(), 2, "{way}: {said:?}");
+            assert_eq!(said[0].0, store::ROLE_USER, "{way}");
+            assert!(said[0].1.contains(words), "{way}: {said:?}");
+            assert_eq!(said[1].0, store::ROLE_ASSISTANT, "{way}");
+            assert_eq!(said[1].1, format!("The run could not start: {why}"));
+            assert_eq!(sessions.queue_len("solver", &conv), 0, "{way}");
+            assert!(!still_waits(&store, &conv), "{way}");
+        }
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Whatever keeps a turn from starting now: a full cap, a gate that can't even be opened, or a
+    /// lease that only the app may start it with.
+    #[test]
+    fn what_a_run_is_told_waits_in_the_queue_while_its_turn_cannot_start() {
+        for obstacle in ["cap", "gate", "lease"] {
+            let store = scratch(&format!("told-behind-the-{obstacle}"));
+            store.save("solver", spec("harness:adi")).expect("save");
+            let agent = store.get("solver").expect("get").expect("present");
+            let sessions = store.sessions();
+            guard_the_questions(&sessions);
+            if obstacle == "cap" {
+                store
+                    .set_limits(RunLimits {
+                        max_concurrent_runs: 1,
+                        ..RunLimits::default()
+                    })
+                    .expect("set the limit");
+                seed_live_run(&store, "process:claude", "other");
+            }
+            if obstacle == "gate" {
+                std::fs::create_dir(store.config.module("sessions").raw_path("turn.lock"))
+                    .expect("where the lock file goes");
+            }
+
+            for (way, words) in BROUGHT {
+                let conv = seated_chat(&store, "solver");
+                if obstacle == "lease" {
+                    let lease = LeaseRef {
+                        user: "u-aaa".into(),
+                        names: vec!["K".into()],
+                    };
+                    sessions
+                        .set_lease("solver", &conv, &lease)
+                        .expect("set lease");
+                }
+                have_wait(&store, way, &conv);
+                assert_eq!(bring(&store, way, &conv), Ok(true), "{obstacle}: {way}");
+
+                assert!(!still_waits(&store, &conv), "{obstacle}: {way}");
+                let runs = store.runs(&agent);
+                let run = runs.iter().find(|run| run.run_id == conv).expect("listed");
+                assert_eq!(run.state, RunLifecycle::Waiting, "{obstacle}: {way}");
+                assert_eq!(run.outcome, None, "{obstacle}: {way}");
+                let queued = texts(sessions.queued("solver", &conv));
+                assert_eq!(queued.len(), 1, "{obstacle}: {way}: {queued:?}");
+                assert!(queued[0].contains(words), "{obstacle}: {way}: {queued:?}");
+            }
+            let _ = std::fs::remove_dir_all(store.config.root());
+        }
+    }
+
+    /// Keep anything more from being queued, as a full disk or a database that somebody else keeps
+    /// locked does.
+    fn fill_the_queue(sessions: &SessionStore) -> rusqlite::Connection {
+        let sql = rusqlite::Connection::open(sessions.db_path()).expect("open");
+        sql.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON queue BEGIN
+                 SELECT RAISE(ABORT, 'no room for it');
+             END;",
+        )
+        .expect("fill the disk");
+        sql
+    }
+
+    /// It is not handed over until it is in the queue, so it stays what it was: a question for
+    /// somebody to answer again, or an await that fires at the next tick. Nor is it announced.
+    #[test]
+    fn what_cannot_be_queued_is_still_waited_for() {
+        let answers = |store: &Agents| {
+            adi_events::Events::with_config(store.config().clone())
+                .catch_up("answers", 100)
+                .expect("catch up")
+                .iter()
+                .filter(|event| event.record.name == AgentQuestionAnswered::NAME)
+                .count()
+        };
+        for (way, words) in BROUGHT {
+            let store = scratch(&format!("no-room-{}", way.replace(' ', "-")));
+            store.save("solver", spec("harness:adi")).expect("save");
+            let sessions = store.sessions();
+            let conv = seated_chat(&store, "solver");
+            have_wait(&store, way, &conv);
+            // Somebody else's turn is coming up in it.
+            sessions.mark_launching("solver", &conv).expect("mark");
+            let sql = fill_the_queue(&sessions);
+
+            let refused = bring(&store, way, &conv).expect_err(way);
+            if way != "default" {
+                assert!(refused.contains("no room for it"), "{way}: {refused}");
+            }
+            assert!(still_waits(&store, &conv), "{way}");
+            assert_eq!(answers(&store), 0, "{way}");
+
+            sql.execute_batch("DROP TRIGGER full;").expect("room again");
+            assert_eq!(bring(&store, way, &conv), Ok(true), "{way}");
+            assert!(!still_waits(&store, &conv), "{way}");
+            assert_eq!(answers(&store), usize::from(way != "wake"), "{way}");
+            let queued = texts(sessions.queued("solver", &conv));
+            assert_eq!(queued.len(), 1, "{way}: {queued:?}");
+            assert!(queued[0].contains(words), "{way}: {queued:?}");
+            let _ = std::fs::remove_dir_all(store.config.root());
+        }
+    }
+
+    /// It would set the run going again with its question still open.
+    #[test]
+    fn a_reply_is_refused_while_the_question_cannot_be_settled() {
+        let store = scratch("reply-unsettled");
+        store.save("solver", spec("harness:adi")).expect("save");
+        let sessions = store.sessions();
+        let conv = seated_chat(&store, "solver");
+        have_wait(&store, "typed answer", &conv);
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(
+                    "CREATE TRIGGER held BEFORE UPDATE ON questions BEGIN
+                         SELECT RAISE(ABORT, 'not now');
+                     END;",
+                )
+            })
+            .expect("hold the questions");
+
+        let refused = bring(&store, "typed answer", &conv).expect_err("not settled");
+        assert!(refused.contains("not now"), "{refused}");
+        assert!(still_waits(&store, &conv));
+        assert_eq!(sessions.queue_len("solver", &conv), 0);
+        assert_eq!(sessions.turn_count("solver", &conv), 0);
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// No event is published twice, so one whose wake could not be queued has to be remembered by
+    /// the await itself, together with the verdict of a check that can't be asked without it.
+    #[test]
+    #[cfg(unix)]
+    fn an_event_whose_wake_cannot_be_queued_wakes_the_run_at_the_next_tick() {
+        let store = scratch("event-no-room");
+        store.save("solver", spec("harness:adi")).expect("save");
+        let sessions = store.sessions();
+        let conv = seated_chat(&store, "solver");
+        let pending = awaits::Awaits::with_config(store.config().clone());
+        let mut waiting = awaits::register(
+            &pending,
+            "solver",
+            &conv,
+            &awaits::Request {
+                note: "the task".into(),
+                events: vec!["adi.tasks.*".into()],
+                check: Some("echo it is done; test \"$ADI_EVENT\" = adi.tasks.closed".into()),
+                every_seconds: Some(600),
+                expires_in_seconds: Some(600),
+                ..awaits::Request::default()
+            },
+        )
+        .expect("register");
+        // Too old for its events to be looked up in the log.
+        waiting.created_at = 1;
+        pending.save(&waiting).expect("save");
+        let sql = fill_the_queue(&sessions);
+
+        // The second is what a disk that stays full does at every tick.
+        for _ in 0..2 {
+            let mut woken = awaits::on_event(&store, "adi.tasks.closed", r#"{"id":"t-7"}"#);
+            woken.append(&mut awaits::tick(&store));
+            assert!(!woken.is_empty());
+            for woken in woken {
+                let refused = woken.error.expect("not delivered");
+                assert!(refused.contains("no room for it"), "{refused}");
+            }
+        }
+        let kept = pending.get(&waiting.id).expect("still pending");
+        for words in [
+            "the task",
+            "adi.tasks.closed",
+            r#"{"id":"t-7"}"#,
+            "it is done",
+        ] {
+            assert_eq!(
+                kept.note.matches(words).count(),
+                1,
+                "{words}: {}",
+                kept.note
+            );
+        }
+
+        sql.execute_batch("DROP TRIGGER full;").expect("room again");
+        assert_eq!(bring(&store, "wake", &conv), Ok(false));
+        assert!(pending.get(&waiting.id).is_none());
+        let said = said_in_chat(&store, "solver", &conv);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].1.contains(&kept.note), "{said:?}");
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Kept, it would be refused once a second for good. A store that can't be read has no
+    /// conversations either, but has refused nothing.
+    #[test]
+    fn only_what_a_conversation_can_never_be_told_is_given_up() {
+        for way in ["default", "wake"] {
+            let store = scratch(&format!("{way}-refused"));
+            store.save("solver", spec("harness:adi")).expect("save");
+            let sessions = store.sessions();
+            let terminal = seed_conversation(&store, "solver", "pty:claude", "/tmp");
+            have_wait(&store, way, &terminal);
+            let refused = bring(&store, way, &terminal).expect_err("nowhere to say it");
+            assert!(refused.contains("isn't answerable"), "{way}: {refused}");
+            assert!(!still_waits(&store, &terminal), "{way}");
+            assert_eq!(sessions.queue_len("solver", &terminal), 0, "{way}");
+
+            let conv = seated_chat(&store, "solver");
+            have_wait(&store, way, &conv);
+            let sql = rusqlite::Connection::open(sessions.db_path()).expect("open");
+            sql.execute_batch("ALTER TABLE sessions RENAME TO out_of_reach")
+                .expect("out of reach");
+            assert!(bring(&store, way, &conv).is_err(), "{way}");
+            assert!(still_waits(&store, &conv), "{way}");
+            sql.execute_batch("ALTER TABLE out_of_reach RENAME TO sessions")
+                .expect("back again");
+            assert_eq!(bring(&store, way, &conv), Ok(false), "{way}");
+            assert!(!still_waits(&store, &conv), "{way}");
+            let _ = std::fs::remove_dir_all(store.config.root());
+        }
+    }
+
     // What is exercised here is the *claiming*: which caller settles a question, and what happens
-    // to the ones that do not. Delivering the answer spawns an engine, so these stop at the point
-    // the turn would start — the store's own tests cover the row, and the tool's cover what a
-    // model may write.
+    // to the ones that do not. What becomes of the answer is above.
 
     /// A conversation must exist to be answered into, and the check has to come *before* the
     /// claim: settling is one-way, so a call that consumed the question and then refused the
