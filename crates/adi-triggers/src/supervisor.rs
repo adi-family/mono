@@ -296,7 +296,7 @@ impl Supervisor {
             match tokio::task::spawn_blocking(move || supervisor.wanted()).await {
                 Ok(Ok((wanted, broken))) => {
                     for b in newly_broken(&broken, &mut told) {
-                        warn!(trigger = %b.name, error = %b.reason(), "this trigger's manifest does not load; leaving it as it is, running or not, until the file is fixed or deleted");
+                        warn!(trigger = %b.name, error = %b.error.reason(), "this trigger's manifest does not load; leaving it as it is, running or not, until the file is fixed or deleted");
                     }
                     self.reconcile(wanted, &broken, &mut running, &mut stopping);
                 }
@@ -425,6 +425,8 @@ async fn supervise(
 
     let mut backoff = INITIAL_BACKOFF;
     let mut restarts = 0u32;
+    // Why it cannot be launched, as the log has been told: a manifest can stay broken for days.
+    let mut told = None;
 
     loop {
         if *rx.borrow_and_update() {
@@ -435,7 +437,11 @@ async fn supervise(
         let (mut child, command) = match spawn(&store, &spec).await {
             Ok(launched) => launched,
             Err(e) => {
-                warn!(trigger = %spec.name, error = %e, "couldn't launch; will retry");
+                let reason = e.reason();
+                if told.as_ref() != Some(&reason) {
+                    warn!(trigger = %spec.name, error = %reason, "couldn't launch; will retry");
+                    told = Some(reason);
+                }
                 if sleep_or_stop(backoff, &mut rx).await {
                     break;
                 }
@@ -445,6 +451,7 @@ async fn supervise(
             }
         };
 
+        told = None;
         let pid = child.id().unwrap_or_default();
         info!(trigger = %spec.name, pid, "background trigger up");
         let mut state = launched_state(pid, restarts, command);
@@ -682,6 +689,7 @@ mod tests {
     use super::*;
 
     use crate::TriggerManifest;
+    use crate::testlog::Captured;
     use crate::trigger::{KIND_BACKGROUND, KIND_WEBHOOK, RUNTIME_SH};
 
     /// A store of the test's own, removed when the test is through with it.
@@ -995,6 +1003,46 @@ mod tests {
         assert_eq!(published()["svc"], pid);
 
         sup.stop(Duration::from_secs(10)).await;
+    }
+
+    /// The process of a trigger can also end while its manifest is broken, and then every attempt to
+    /// start it again fails until the file is fixed. That takes one line of the log, and none of
+    /// what stands in the file.
+    #[tokio::test]
+    async fn a_trigger_that_its_manifest_keeps_down_is_logged_once_and_the_file_never_quoted() {
+        let store = scratch("broken-relaunch");
+        save(&store, "svc", KIND_BACKGROUND, "sleep 300", true);
+        let spec = Spec::of(&store.get("svc").expect("get").expect("saved"), 0);
+        let manifest = store.dir().join("svc.toml");
+        let intact = std::fs::read(&manifest).expect("read the manifest");
+        let broken = "kind = \"background\"\n[extra]\ntoken = \"hunter2\n";
+        std::fs::write(&manifest, broken).expect("break the manifest");
+
+        let log = Captured::start();
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(store.clone(), spec, None, rx));
+        tokio::time::sleep(INITIAL_BACKOFF * 4).await;
+        std::fs::write(&manifest, intact).expect("mend the manifest");
+        assert!(
+            wait_until(|| store.status("svc").is_some()).await,
+            "a mended manifest should bring it up"
+        );
+        let failed = store.status("svc").expect("running").restarts;
+        assert!(failed > 1, "only {failed} attempts failed before that");
+        stop.send(true).expect("still supervised");
+        task.await.expect("supervise");
+
+        let lines = log.lines();
+        let told: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("couldn't launch"))
+            .collect();
+        assert_eq!(told.len(), 1, "{lines:#?}");
+        assert!(told[0].contains("svc.toml"), "{lines:#?}");
+        assert!(
+            lines.iter().all(|line| !line.contains("hunter2")),
+            "{lines:#?}"
+        );
     }
 
     /// Two apps open on one store: a build under development beside the installed panel, each on a

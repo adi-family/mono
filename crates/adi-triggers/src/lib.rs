@@ -48,6 +48,8 @@ pub mod presets;
 mod run;
 #[cfg(feature = "supervisor")]
 mod supervisor;
+#[cfg(all(test, feature = "supervisor"))]
+mod testlog;
 mod trigger;
 
 use std::collections::HashMap;

@@ -4,7 +4,7 @@
 
 > Triggers for the adi platform: named code blocks that launch one of two ways — as a webhook, or as a supervised long-lived background process. Each trigger is one TOML file (kind, runtime, code block, enabled flag, settings) under ~/.adi/mono/triggers, prefillable from a preset catalog. Code blocks run as shell or TypeScript, with settings exported as ADI_<KEY> and any event payload handed over via ADI_PAYLOAD_FILE; the optional `supervisor` feature keeps background triggers alive.
 
-17 structs · 4 enums · 3 type aliases across 10 files.
+20 structs · 4 enums · 3 type aliases across 11 files.
 
 ## Index
 
@@ -17,6 +17,7 @@
 - [`src/presets.rs`](#srcpresetsrs) — `PresetField`, `Preset`
 - [`src/run.rs`](#srcrunrs) — `RunState`, `Status`
 - [`src/supervisor.rs`](#srcsupervisorrs) — `Spec`, `Running`, `Supervisor`
+- [`src/testlog.rs`](#srctestlogrs) — `Captured`, `Lines`, `Line`
 - [`src/trigger.rs`](#srctriggerrs) — `TriggerManifest`, `Trigger`
 
 ---
@@ -346,6 +347,34 @@ pub struct Supervisor {
     shutdown: watch::Sender<bool>,
     done: watch::Sender<bool>,
 }
+```
+
+---
+
+## `src/testlog.rs`
+
+### struct `Captured`
+
+Keeps the lines this thread logs, until it is dropped.
+
+```rust
+pub(crate) struct Captured {
+    lines: Arc<Mutex<Vec<String>>>,
+    _this_thread: DefaultGuard,
+    _second: Dispatch,
+}
+```
+
+### struct `Lines`
+
+```rust
+struct Lines(Arc<Mutex<Vec<String>>>);
+```
+
+### struct `Line`
+
+```rust
+struct Line(String);
 ```
 
 ---

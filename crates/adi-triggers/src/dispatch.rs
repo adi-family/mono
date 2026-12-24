@@ -261,7 +261,7 @@ impl EventDispatcher {
         {
             let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
             for b in newly_broken(&listing.broken, &mut told) {
-                warn!(trigger = %b.name, error = %b.reason(), "this trigger's manifest does not load; events will pass it by until the file is fixed");
+                warn!(trigger = %b.name, error = %b.error.reason(), "this trigger's manifest does not load; events will pass it by until the file is fixed");
             }
         }
         let subscribers: Vec<Trigger> = listing
@@ -343,7 +343,7 @@ impl EventDispatcher {
                 }
                 Err(NotFired::Trigger(e)) => {
                     begun.settled.insert(t.name.clone());
-                    warn!(trigger = %t.name, event = %event, error = %e, "event trigger failed to fire");
+                    warn!(trigger = %t.name, event = %event, error = %e.reason(), "event trigger failed to fire");
                 }
                 Err(NotFired::Machine(e)) => {
                     refused.push(&t.name);
@@ -392,6 +392,7 @@ mod tests {
     use adi_events::Event;
     use serde::Serialize;
 
+    use crate::testlog::Captured;
     use crate::trigger::{KIND_EVENT, RUNTIME_SH};
     use crate::{Error, TriggerManifest};
 
@@ -843,6 +844,27 @@ mod tests {
         assert_eq!(*rig.fired.borrow(), ["notify e1", "notify e1", "notify e2"]);
     }
 
+    /// A manifest can break after all of them were read for this pass and before its trigger is
+    /// fired. What the log is told of it then must not quote the file either.
+    #[test]
+    fn a_fire_that_a_manifest_stops_is_logged_without_quoting_the_file() {
+        let rig = Rig::new("broken-since", &["notify"]);
+        let store = rig.store.clone();
+        rig.fail("notify", move || {
+            let broken = "kind = \"event\"\n[extra]\ntoken = \"hunter2\n";
+            std::fs::write(store.dir().join("notify.toml"), broken).expect("break the manifest");
+            store.get("notify").expect_err("it should not load")
+        });
+        rig.emit("e1");
+
+        let log = Captured::start();
+        rig.pass(Instant::now());
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("notify.toml"), "{lines:#?}");
+        assert!(!lines[0].contains("hunter2"), "{lines:#?}");
+    }
+
     /// A disk that stays full does not hold up for good what is behind the event, least of all what
     /// has no use for the trigger.
     #[test]
@@ -943,44 +965,6 @@ mod tests {
         assert_eq!(rig.pass(start + SECOND * 330), TICK);
     }
 
-    /// What this thread logs while `f` runs: each line's level, message and fields.
-    fn logged(f: impl FnOnce()) -> Vec<String> {
-        struct Line(String);
-        impl tracing::field::Visit for Line {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                use std::fmt::Write as _;
-                let _ = write!(self.0, " {}={value:?}", field.name());
-            }
-        }
-
-        struct Lines(Arc<Mutex<Vec<String>>>);
-        impl tracing::Subscriber for Lines {
-            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-                metadata.is_event()
-            }
-            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _span: &tracing::span::Id, _of: &tracing::span::Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                let mut line = Line(event.metadata().level().to_string());
-                event.record(&mut line);
-                self.0.lock().expect("lines").push(line.0);
-            }
-            fn enter(&self, _span: &tracing::span::Id) {}
-            fn exit(&self, _span: &tracing::span::Id) {}
-        }
-
-        // A second dispatcher, which hears nothing. With only one registered, `tracing` settles
-        // whether a line is wanted by asking the thread that reaches it first, so a test on
-        // another thread, with no subscriber, could switch the line off for this one too.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Lines(Arc::clone(&lines)), f);
-        lines.lock().expect("lines").clone()
-    }
-
     /// An event can be tried for ten minutes, and the log is told twice: when that starts, and how
     /// it ended.
     #[test]
@@ -991,16 +975,16 @@ mod tests {
             rig.fail("notify", disk_full);
             rig.fail("sync", disk_full);
             let start = Instant::now();
-            let mut lines = logged(|| {
-                for seconds in 0..5 {
-                    rig.pass(start + SECOND * seconds);
-                }
-                if outcome == "delivered" {
-                    rig.mend("notify");
-                    rig.mend("sync");
-                }
-                rig.pass(start + HOLD_FOR);
-            });
+            let log = Captured::start();
+            for seconds in 0..5 {
+                rig.pass(start + SECOND * seconds);
+            }
+            if outcome == "delivered" {
+                rig.mend("notify");
+                rig.mend("sync");
+            }
+            rig.pass(start + HOLD_FOR);
+            let mut lines = log.lines();
             lines.retain(|line| !line.contains("event trigger fired"));
 
             assert_eq!(lines.len(), 2, "{lines:#?}");

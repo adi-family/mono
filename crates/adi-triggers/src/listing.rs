@@ -23,19 +23,8 @@ pub struct Listing {
 pub struct BrokenTrigger {
     /// The trigger name, which is the manifest's file stem.
     pub name: String,
-    /// What is wrong with the manifest. Its text quotes the file: see [`reason`](Self::reason).
+    /// What is wrong with the manifest. Its text quotes the file: see [`Error::reason`].
     pub error: Error,
-}
-
-impl BrokenTrigger {
-    /// What is wrong, in one line that is safe to log. Of TOML that does not parse it gives the file
-    /// and the place in it. The rest of [`error`](Self::error)'s text quotes that place, and what
-    /// stands there can be a token or a hook secret.
-    #[must_use]
-    pub fn reason(&self) -> String {
-        let text = self.error.to_string();
-        text.lines().next().unwrap_or_default().to_string()
-    }
 }
 
 impl Listing {
@@ -133,7 +122,7 @@ mod tests {
             std::fs::write(store.dir().join("hook.toml"), code).expect("write");
             let broken = store.list_tolerant().expect("list").broken;
             assert!(broken[0].error.to_string().contains("hunter2"));
-            let reason = broken[0].reason();
+            let reason = broken[0].error.reason();
             assert!(reason.contains("hook.toml"), "{reason}");
             assert!(reason.contains(&format!("line {line}")), "{reason}");
             assert!(!reason.contains("hunter2"), "{reason}");

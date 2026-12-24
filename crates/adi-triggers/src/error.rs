@@ -24,6 +24,17 @@ pub enum Error {
     Launch(String),
 }
 
+impl Error {
+    /// What went wrong, in one line that is safe to log. Of a manifest that does not parse it gives
+    /// the file and the place in it. The rest of the error's text quotes that place, and what
+    /// stands there can be a token or a hook secret.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        let text = self.to_string();
+        text.lines().next().unwrap_or_default().to_string()
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
