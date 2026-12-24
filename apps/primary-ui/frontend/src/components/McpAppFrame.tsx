@@ -828,11 +828,17 @@ export function SandboxedUiFrame({
       onFocusCapture={() => {
         frameInteractedRef.current = true;
       }}
+      role={isFullscreen ? "dialog" : undefined}
+      aria-modal={isFullscreen || undefined}
+      aria-label={isFullscreen ? label : undefined}
       className={cn(
         "overflow-hidden rounded-xl bg-card/70 dark:bg-card/60",
         prefersBorder && "border border-border/70",
-        isFullscreen ? "flex h-full w-full flex-col bg-card" : "my-2 w-full",
+        !isFullscreen && "my-2 w-full",
         className,
+        // After `className`: a caller's inline margin would undo the centring.
+        isFullscreen &&
+          "fixed inset-4 z-50 m-auto flex max-h-[90vh] max-w-5xl flex-col bg-card sm:inset-6",
       )}
     >
       <div className="flex items-center justify-between gap-2 border-b border-border/50 bg-muted/20 px-3 py-1.5 text-xs">
@@ -963,25 +969,21 @@ export function SandboxedUiFrame({
     </div>
   );
 
-  if (isFullscreen) {
-    return (
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={label}
-        onClick={(event) => {
-          if (event.target === event.currentTarget) {
-            setDisplayMode("inline");
-          }
-        }}
-        className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-sm sm:p-6"
-      >
-        <div className="h-full max-h-[90vh] w-full max-w-5xl">{frameBody}</div>
-      </div>
-    );
-  }
-
-  return frameBody;
+  // An iframe that is re-created or moved in the DOM loads again, and the app in it loses its state.
+  // So the frame stays the second child here in both modes, and fullscreen only restyles it.
+  return (
+    <>
+      {isFullscreen && (
+        <div
+          aria-hidden="true"
+          // `m-0`: a parent's `space-y-*` would leave a strip of the page uncovered.
+          className="fixed inset-0 z-50 m-0 bg-background/80 backdrop-blur-sm"
+          onClick={() => setDisplayMode("inline")}
+        />
+      )}
+      {frameBody}
+    </>
+  );
 }
 
 export interface McpAppFrameProps {

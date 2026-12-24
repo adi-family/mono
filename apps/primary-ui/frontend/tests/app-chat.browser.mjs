@@ -892,6 +892,54 @@ try {
     await open(main, "Mock main answer");
   });
 
+  await check("expanding and closing an embedded view keeps its document", async () => {
+    const saved = copy(snapshots.get(idOf(other)));
+    const next = copy(saved);
+    next.turns.push(
+      user("Mock form request", 2),
+      assistant('```adi-ui title="Order form"\n<form style="height:200px"><input name="item"></form>\n```', 3),
+    );
+    next.total_turns = next.turns.length;
+    snapshots.set(idOf(other), next);
+    await open(other, "Order form");
+
+    const frame = `${chat} [data-slot="mcp-app-frame"]`;
+    const app = q(`${frame} iframe`);
+    // Until the view reports its height the page may still reload it, as it does with a blank one.
+    await until(() => evaluate(`${app}.style.height !== "84px"`), "the embedded view reports its height");
+    // A new iframe has no marker, and one that was moved in the DOM has another window.
+    await evaluate(`void (${app}.keptWindow = ${app}.contentWindow)`);
+    const kept = () => evaluate(`!!${app}.keptWindow && ${app}.keptWindow === ${app}.contentWindow`);
+    const showsAs = (role, description) => until(() => evaluate(`${q(frame)}.getAttribute("role") === ${JSON.stringify(role)}`), description);
+    async function expand() {
+      await click(`${frame} [aria-label="Expand view"]`);
+      await showsAs("dialog", "the view expands");
+      assert.equal(await kept(), true, "expanding keeps the document");
+    }
+
+    await expand();
+    const gaps = await evaluate(`(() => { const r = ${q(frame)}.getBoundingClientRect(), page = document.documentElement; return { left: r.left, right: page.clientWidth - r.right, top: r.top, bottom: page.clientHeight - r.bottom }; })()`);
+    assert.ok(Math.abs(gaps.left - gaps.right) <= 1 && Math.abs(gaps.top - gaps.bottom) <= 1, `the expanded view is centred (${JSON.stringify(gaps)})`);
+    await key("Escape");
+    await showsAs(null, "Escape closes the expanded view");
+    assert.equal(await kept(), true, "Escape keeps the document");
+
+    await expand();
+    await click(`${frame} [aria-label="Exit fullscreen"]`);
+    await showsAs(null, "the button closes the expanded view");
+    assert.equal(await kept(), true, "the button keeps the document");
+
+    await expand();
+    const beside = await evaluate(`({ x: innerWidth - ${q(frame)}.getBoundingClientRect().left / 2, y: innerHeight / 2 })`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...beside });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...beside });
+    await showsAs(null, "a click beside the expanded view closes it");
+    assert.equal(await kept(), true, "a click beside it keeps the document");
+
+    snapshots.set(idOf(other), saved);
+    await open(main, "Mock main answer");
+  });
+
   await check("drafts remain attached to their own conversation", async () => {
     await type(composer, "Main draft retained");
     await open(other, "Mock other answer");
