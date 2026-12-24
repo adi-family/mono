@@ -97,6 +97,19 @@ pub struct FlowRegistry {
     poller_started: AtomicBool,
 }
 
+/// The poller task's hold on [`FlowRegistry::poller_started`], given back when the task's
+/// future is dropped. The loop never returns, so a drop means a panic unwound it or the runtime
+/// it was spawned on went away, and clearing the flag is what lets the next
+/// [`FlowRegistry::start`] spawn a replacement. A flag left set with no task behind it keeps
+/// every later flow `Pending`, with nothing pulling for it or sweeping its timeout.
+struct PollerSlot(Arc<FlowRegistry>);
+
+impl Drop for PollerSlot {
+    fn drop(&mut self) {
+        self.0.poller_started.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The `adi-secrets` scope a flow's target secret lives in, rendered into the callback's own
 /// registration `name` — stable per (node, project, secret name), which is what makes
 /// registering the same secret's callback twice always answer with the same URL (point 4 of the
@@ -270,7 +283,8 @@ impl FlowRegistry {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            tokio::spawn(Arc::clone(self).run());
+            let slot = PollerSlot(Arc::clone(self));
+            tokio::spawn(async move { slot.0.run().await });
         }
     }
 
@@ -285,7 +299,7 @@ impl FlowRegistry {
             .any(Flow::is_active)
     }
 
-    async fn run(self: Arc<Self>) {
+    async fn run(&self) {
         loop {
             self.sweep_timeouts_and_finished();
             if !self.has_active_flows() {
@@ -605,8 +619,12 @@ mod tests {
     }
 
     /// A browser's `GET /<id>?code=…&state=…`, sent unauthenticated exactly the way a provider
-    /// redirect would, against the real in-process relay.
-    async fn browser_hits_callback(relay_addr: SocketAddr, callback_url: &str, query: &str) {
+    /// redirect would, against the real in-process relay. Returns the relay's raw response.
+    async fn browser_hits_callback(
+        relay_addr: SocketAddr,
+        callback_url: &str,
+        query: &str,
+    ) -> String {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let id = callback_url.rsplit('/').next().unwrap();
         let mut stream = TcpStream::connect(relay_addr).await.unwrap();
@@ -616,6 +634,7 @@ mod tests {
             .unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     /// Poll `registry.status(flow_id)` until it stops being `Pending`/`Exchanging`, or panic
@@ -634,6 +653,49 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A registry against the relay at `relay_addr` that already holds the client credentials
+    /// an X-shaped flow needs.
+    fn registry_with_x_client(tag: &str, relay_addr: SocketAddr) -> Arc<FlowRegistry> {
+        let secrets = scratch_secrets(tag);
+        secrets.set(None, "X_CLIENT_ID", "cid", None).unwrap();
+        secrets
+            .set(None, "X_CLIENT_SECRET", "csecret", None)
+            .unwrap();
+        FlowRegistry::with_identity(
+            secrets,
+            scratch_identity(tag),
+            format!("http://{relay_addr}"),
+        )
+    }
+
+    /// One whole sign-in for `X_TOKEN`: start the flow, play the provider's redirect back with
+    /// that flow's own `state`, and wait for the poller to be done with it.
+    async fn sign_in(
+        registry: &Arc<FlowRegistry>,
+        relay_addr: SocketAddr,
+        provider: &'static ProviderDef,
+    ) -> FlowStatus {
+        let started = registry
+            .start_with_provider(provider, None, "X_TOKEN", vec![], None)
+            .await
+            .expect("starts");
+        let state = started
+            .authorize_url
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        browser_hits_callback(
+            relay_addr,
+            &started.callback_url,
+            &format!("code=auth-code-1&state={state}"),
+        )
+        .await;
+        wait_for_terminal(registry, &started.flow_id).await
     }
 
     /// The whole thing end to end (ADI-MONO-248): `start` registers a callback against a real
@@ -742,6 +804,74 @@ mod tests {
             status,
             FlowStatus::Error {
                 message: "user said no".to_string()
+            }
+        );
+    }
+
+    /// A stray hit on one of this node's callback URLs must not cost the node its sign-ins. The
+    /// record is already waiting on the relay when the flow starts, so the poller meets it
+    /// first, and still has to pull, match and exchange the real redirect behind it.
+    #[tokio::test]
+    async fn a_malformed_callback_query_does_not_stop_the_poller() {
+        let relay_addr = start_relay().await;
+        let (token_addr, _rx) = fake_token_endpoint(r#"{"access_token":"at-1"}"#).await;
+        let registry = registry_with_x_client("malformed-query", relay_addr);
+
+        // Sent to a second callback of the same node: the relay holds at most one undelivered
+        // record per callback id, so on the flow's own it would refuse the real redirect that
+        // has to follow.
+        let other_callback = registry
+            .register_callback_url(None, "OTHER_TOKEN")
+            .await
+            .expect("registers");
+        let answer = browser_hits_callback(relay_addr, &other_callback, "state=%€").await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+        let status = sign_in(&registry, relay_addr, pkce_provider_at(token_addr)).await;
+        assert_eq!(
+            status,
+            FlowStatus::Done {
+                name: "X_TOKEN".to_string()
+            }
+        );
+    }
+
+    /// The registry has one poller, so one that dies has to give its slot back: the next
+    /// `start` must be able to spawn a replacement, or every later flow stays `Pending` with
+    /// nothing pulling for it or timing it out. The first poller here dies of a real panic —
+    /// tokio's `sleep` panics on a runtime built without a time driver, and that sleep is the
+    /// first thing an idle poller reaches.
+    #[test]
+    fn a_sign_in_started_after_the_poller_panicked_still_completes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (relay_addr, provider) = runtime.block_on(async {
+            let relay_addr = start_relay().await;
+            let (token_addr, _rx) = fake_token_endpoint(r#"{"access_token":"at-1"}"#).await;
+            (relay_addr, pkce_provider_at(token_addr))
+        });
+        let registry = registry_with_x_client("poller-respawn", relay_addr);
+
+        let no_timers = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        no_timers.block_on(async {
+            registry.ensure_poller_started();
+            assert!(registry.poller_started.load(Ordering::SeqCst));
+            tokio::task::yield_now().await;
+            assert!(
+                !registry.poller_started.load(Ordering::SeqCst),
+                "a poller that panicked must not keep the registry's one poller slot"
+            );
+        });
+
+        let status = runtime.block_on(sign_in(&registry, relay_addr, provider));
+        assert_eq!(
+            status,
+            FlowStatus::Done {
+                name: "X_TOKEN".to_string()
             }
         );
     }

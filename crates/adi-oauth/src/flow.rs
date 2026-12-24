@@ -293,7 +293,11 @@ fn percent_decode(s: &str) -> String {
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
-                if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                // Read from the bytes, never sliced out of `s`: the two bytes after a `%` need
+                // not end on a char boundary (`%€`), and slicing a `str` there panics.
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(byte) = u8::from_str_radix(hex, 16)
+                {
                     out.push(byte);
                     i += 3;
                 } else {
@@ -364,6 +368,19 @@ mod tests {
             q.get("error_description"),
             Some(&"user said no".to_string())
         );
+    }
+
+    /// The query is whatever hit the relay's unauthenticated callback URL, so a `%` can be
+    /// followed by anything — including two bytes that stop partway through a multi-byte
+    /// character. Such a `%` is no escape at all and has to come out literal, like `%zz` does.
+    #[test]
+    fn parse_query_keeps_a_percent_literal_when_a_multi_byte_character_follows() {
+        let q = parse_query("state=%€&a=%a€&b=%41%2B&c=%zz&%\u{FFFD}=d");
+        assert_eq!(q.get("state"), Some(&"%€".to_string()));
+        assert_eq!(q.get("a"), Some(&"%a€".to_string()));
+        assert_eq!(q.get("b"), Some(&"A+".to_string()));
+        assert_eq!(q.get("c"), Some(&"%zz".to_string()));
+        assert_eq!(q.get("%\u{FFFD}"), Some(&"d".to_string()));
     }
 
     /// A tiny in-process HTTP/1.1 server standing in for a provider's token endpoint: reads one
