@@ -395,11 +395,22 @@ pub fn store_version(agents: &crate::Agents) -> Result<u32> {
 /// this binary is still refused rather than rewritten. A boot that changes nothing — every store
 /// that is already current — returns an empty [`Applied`] and should not be logged as an event.
 ///
+/// The session store gets its own pass first: the copies of a run's environment that killed
+/// commands left there are deleted. That is no step of the chain, so it is logged here rather than
+/// reported in [`Applied`], and it happens whether or not the definitions can be read.
+///
 /// # Errors
 /// As [`apply`]. A caller on the boot path should log the failure and carry on: an unmigrated store
 /// is a store that reads oddly, and a panel that refuses to start is one that cannot be used to fix
 /// it.
 pub fn on_boot(agents: &crate::Agents) -> Result<Applied> {
+    let swept = crate::backends::shell::sweep(agents.sessions().dir());
+    if swept > 0 {
+        tracing::info!(
+            files = swept,
+            "deleted environment files that ended commands left behind"
+        );
+    }
     let registry = LlmBackends::with_config(agents.config().clone());
     apply(agents, &registry)
 }
@@ -857,6 +868,29 @@ mod tests {
             MANIFEST_VERSION
         );
         assert_eq!(on_boot(&agents).expect("second boot").agents, 0);
+    }
+
+    /// A definition nobody can read fails the migration, and must not also be the reason copies of
+    /// a run's environment stay on disk.
+    #[test]
+    fn booting_deletes_leftover_shell_environments_even_when_the_migration_fails() {
+        let agents = scratch("booting_deletes_leftover_shell_environments");
+        let sessions = agents.sessions().agent_dir("solver");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        std::fs::create_dir_all(agents.dir()).expect("agents");
+        // Above any pid a kernel hands out, so no process can be the one that wrote it.
+        let left = sessions.join(format!("1750000000000-0001.shell-env.{}.base", i32::MAX));
+
+        std::fs::write(&left, "").expect("seed");
+        assert_eq!(on_boot(&agents).expect("boot"), Applied::default());
+        assert!(!left.exists(), "gone, and no migration to report");
+
+        std::fs::write(&left, "").expect("seed again");
+        std::fs::write(agents.dir().join("broken.toml"), "version = [").expect("break one");
+        on_boot(&agents).expect_err("an unreadable definition");
+        assert!(!left.exists(), "gone all the same");
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
     }
 
     #[test]
