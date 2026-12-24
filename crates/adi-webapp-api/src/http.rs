@@ -200,6 +200,10 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 /// second well-formed copy is refused too, rather than settled by keeping the first or the last:
 /// the gateway sends one, and where a copy stands does not prove who wrote it.
 ///
+/// Any other name keeps its last value, so [`body_length`] cannot see that there was another one.
+/// Two `Content-Length` lines that disagree are therefore refused here (RFC 9112 §6.3): either may
+/// be the wrong one, and a wrong length cuts the body short or loses it whole.
+///
 /// # Errors
 /// Says what is malformed, in a fixed text: the head holds credentials, and this reaches a log.
 fn parse_head(head: &[u8]) -> Result<(String, String, HashMap<String, String>), &'static str> {
@@ -212,16 +216,22 @@ fn parse_head(head: &[u8]) -> Result<(String, String, HashMap<String, String>), 
     let method = request_line.next().unwrap_or_default().to_string();
     let path = request_line.next().unwrap_or("/").to_string();
 
-    let mut headers = HashMap::new();
+    let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':').filter(|(name, _)| is_token(name)) else {
             return Err("a request header line is not a valid name directly followed by a colon");
         };
         let name = name.to_ascii_lowercase();
-        if GATEWAY_IDENTITY.contains(&name.as_bytes()) && headers.contains_key(&name) {
-            return Err("the request repeats a mesh identity header");
+        let value = value.trim();
+        if let Some(earlier) = headers.get(&name) {
+            if GATEWAY_IDENTITY.contains(&name.as_bytes()) {
+                return Err("the request repeats a mesh identity header");
+            }
+            if name == "content-length" && earlier != value {
+                return Err("the request has two Content-Length headers that disagree");
+            }
         }
-        headers.insert(name, value.trim().to_string());
+        headers.insert(name, value.to_string());
     }
     Ok((method, path, headers))
 }
@@ -687,6 +697,12 @@ mod tests {
         let (read, _) = exchange(raw).await;
         let req = read.expect("a legal head").expect("a request");
         assert_eq!(req.header("x-note"), Some("caf\u{fffd}"));
+
+        // Two equal lengths leave no doubt where the body ends, and a recipient may accept them.
+        let raw = b"POST / HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\nhello";
+        let (read, _) = exchange(raw).await;
+        let req = read.expect("one length, given twice").expect("a request");
+        assert_eq!(req.body, b"hello");
     }
 
     #[tokio::test]
@@ -721,6 +737,8 @@ mod tests {
             ("Content-Length: five", "400 Bad Request"),
             ("Content-Length: 5, 5", "400 Bad Request"),
             ("Content-Length: -5", "400 Bad Request"),
+            ("Content-Length: 5\r\nContent-Length: 0", "400 Bad Request"),
+            ("Content-Length: 0\r\ncontent-length: 5", "400 Bad Request"),
         ];
         for (framing, status) in refusals {
             let raw = format!(
