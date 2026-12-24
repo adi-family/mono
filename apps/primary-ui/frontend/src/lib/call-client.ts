@@ -152,6 +152,15 @@ function describeCameraError(err: unknown): string {
   return "Could not access camera.";
 }
 
+/**
+ * Whether the camera asked for is not there. The device is all that a request insists on, so it is
+ * the only reason for an OverconstrainedError, which is not a DOMException in every browser.
+ */
+function isCameraMissing(err: unknown): boolean {
+  const name = (err as { name?: string } | undefined)?.name;
+  return name === "OverconstrainedError" || name === "NotFoundError";
+}
+
 function describeScreenError(err: unknown): string | null {
   if (err instanceof DOMException) {
     if (err.name === "AbortError") {
@@ -254,6 +263,8 @@ export class CallClient {
   private videoController = new AdaptiveVideoController();
 
   private screenToggleGen = 0;
+  /** The request behind the last pick, or the last stop. Answers to earlier requests do not count. */
+  private screenSettledGen = 0;
   private screenStream: MediaStream | null = null;
   private screenTimerId: number | null = null;
   private screenBusy = false;
@@ -1646,7 +1657,10 @@ export class CallClient {
     this.onBufferStats?.(stats);
   }
 
-  /** Follows the rules of `setScreen`. The camera in use is the one in `videoStream`. */
+  /**
+   * Follows the rules of `setScreen`, but people choose a camera before the request, so only the
+   * answer to the latest one counts. The camera in use is the one in `videoStream`.
+   */
   async setVideo(enabled: boolean) {
     const gen = ++this.videoToggleGen;
     if (!enabled) {
@@ -1688,8 +1702,12 @@ export class CallClient {
           track.contentHint = "motion";
         }
         track.addEventListener("ended", () => {
-          if (this.videoStream === stream) {
-            this.endVideo();
+          if (this.videoStream !== stream) return;
+          this.endVideo();
+          // The next request asks for exactly the camera in the menu, and this one is gone. A later
+          // choice stays.
+          if (this.snapshot.videoInputDeviceId === this.videoDeviceId) {
+            this.emit({ videoInputDeviceId: "" });
           }
         });
       }
@@ -1715,11 +1733,15 @@ export class CallClient {
     } catch (err) {
       if (this.closed || this.videoToggleGen !== gen) return;
       this.videoOpening = false;
-      this.emit({
-        error: describeCameraError(err),
+      let { videoInputDeviceId } = this.snapshot;
+      if (this.videoStream) {
         // Another camera is still on, and the menu has to name that one.
-        ...(this.videoStream ? { videoInputDeviceId: this.videoDeviceId } : {}),
-      });
+        videoInputDeviceId = this.videoDeviceId;
+      } else if (isCameraMissing(err)) {
+        // It was unplugged while it was off, when it had no track that could end.
+        videoInputDeviceId = "";
+      }
+      this.emit({ error: describeCameraError(err), videoInputDeviceId });
     }
   }
 
@@ -1747,13 +1769,16 @@ export class CallClient {
   }
 
   /**
-   * The number of a request counts until the browser answers it. From then on the share in use is the
-   * one in `screenStream`, even while a later picker is open. Whatever replaces or ends a share has
-   * already stopped it, so one that finds itself out of use must stop nothing: the next may be live.
+   * A double click leaves two requests open. The pick for the first counts as well, because people
+   * choose in the picker and not with the request, unless there is a pick for the second already.
+   * From the pick on, the share in use is the one in `screenStream`, even while a later picker is
+   * open. Whatever replaces or ends a share has already stopped it, so one that finds itself out of
+   * use must stop nothing: the next may be live.
    */
   async setScreen(enabled: boolean) {
     const gen = ++this.screenToggleGen;
     if (!enabled) {
+      this.screenSettledGen = gen;
       this.endScreen();
       return;
     }
@@ -1795,10 +1820,11 @@ export class CallClient {
           audio: false,
         });
       }
-      if (this.closed || this.screenToggleGen !== gen) {
+      if (this.closed || gen < this.screenSettledGen) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
+      this.screenSettledGen = gen;
       this.stopScreen();
       this.screenStream = stream;
       this.screenDetector.reset();
@@ -1845,7 +1871,7 @@ export class CallClient {
         void this.captureAndSendVisual("screen");
       });
     } catch (err) {
-      if (this.closed || this.screenToggleGen !== gen) return;
+      if (this.closed || gen < this.screenSettledGen) return;
       const message = describeScreenError(err);
       if (message) {
         this.emit({ error: message });
@@ -1963,7 +1989,7 @@ export class CallClient {
     this.micOpening = false;
     this.videoToggleGen += 1;
     this.videoOpening = false;
-    this.screenToggleGen += 1;
+    this.screenSettledGen = ++this.screenToggleGen;
     this.stopVideo();
     this.stopScreen();
     this.detachMicrophone();

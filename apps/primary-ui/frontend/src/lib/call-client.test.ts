@@ -74,7 +74,8 @@ interface DeviceRequest {
   exact: boolean;
   /** `surface` is the tab or window that somebody picks to share. */
   grant: (surface?: string) => Promise<void>;
-  refuse: () => Promise<void>;
+  /** `reason` is the name of the browser's error. By default, another program uses the device. */
+  refuse: (reason?: string) => Promise<void>;
 }
 
 /** Lets everything run that an answer has set in motion. The client itself waits only for answers. */
@@ -155,8 +156,8 @@ function openPage(context: TestContext) {
           resolve(stream);
           return settled();
         },
-        refuse: () => {
-          reject(new DOMException("Device in use", "NotReadableError"));
+        refuse: (reason = "NotReadableError") => {
+          reject(new DOMException("Refused", reason));
           return settled();
         },
       });
@@ -876,6 +877,74 @@ test("a picker stays open when the share before it ends, but not after Stop shar
   assert.deepEqual([call.snapshot.screen, call.told().screen], [false, false]);
 });
 
+test("what is picked in the first of two pickers is shared, also after the second is closed", async (context) => {
+  const call = await joinCall(context);
+  // A double click on Share screen.
+  void call.client.setScreen(true);
+  void call.client.setScreen(true);
+  await call.requests[1]!.grant("tab");
+  assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
+  assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+
+  await call.requests[2]!.refuse("NotAllowedError");
+  assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
+  assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+  assert.equal(call.snapshot.error, null);
+});
+
+test("what is picked in the first of two pickers is shared although the second request has failed", async (context) => {
+  const call = await joinCall(context);
+  void call.client.setScreen(true);
+  void call.client.setScreen(true);
+  await call.requests[2]!.refuse();
+  await call.requests[1]!.grant("tab");
+  assert.deepEqual(call.open(), ["built-in", "tab", "tab's sound"]);
+  assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+  assert.equal(call.snapshot.error, null);
+});
+
+test("a pick in each of three pickers replaces the one before it", async (context) => {
+  const call = await joinCall(context);
+  for (let click = 0; click < 3; click += 1) void call.client.setScreen(true);
+  for (const [picker, surface] of ["tab", "window", "monitor"].entries()) {
+    await call.requests[picker + 1]!.grant(surface);
+    assert.deepEqual(call.open(), ["built-in", surface, `${surface}'s sound`]);
+  }
+});
+
+for (const answer of ["grant", "refuse"] as const) {
+  test(`the first of two pickers changes nothing after a pick in the second (${answer})`, async (context) => {
+    const call = await joinCall(context);
+    void call.client.setScreen(true);
+    void call.client.setScreen(true);
+    await call.requests[2]!.grant("window");
+    await call.requests[1]![answer]();
+    assert.deepEqual(call.open(), ["built-in", "window", "window's sound"]);
+    assert.deepEqual([call.snapshot.screen, call.told().screen], [true, true]);
+    assert.equal(call.snapshot.error, null);
+  });
+}
+
+test("the page says why a pick in the first of two pickers could not be shared", async (context) => {
+  const call = await joinCall(context);
+  void call.client.setScreen(true);
+  void call.client.setScreen(true);
+  await call.requests[1]!.refuse();
+  assert.match(call.snapshot.error ?? "", /^Could not capture the selected screen/);
+  await call.requests[2]!.refuse("NotAllowedError");
+  assert.match(call.snapshot.error ?? "", /^Could not capture the selected screen/);
+});
+
+test("a share that fails only after the pick says why", async (context) => {
+  const call = await joinCall(context);
+  call.document.createElement = () => {
+    throw new Error("No element for the picture");
+  };
+  void call.client.setScreen(true);
+  await call.requests[1]!.grant();
+  assert.equal(call.snapshot.error, "No element for the picture");
+});
+
 test("a camera that cannot be opened leaves the one in use on, and the menu shows that one", async (context) => {
   const call = await joinCall(context, { withVideo: true });
   await call.requests[1]!.grant();
@@ -1023,6 +1092,7 @@ test("the camera chosen last comes on when the one before it is unplugged, but n
   void call.client.setVideoInputDevice("webcam");
   call.unplug("camera");
   assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
+  assert.equal(call.snapshot.videoInputDeviceId, "webcam");
   await call.requests[2]!.grant();
   assert.deepEqual(call.open(), ["built-in", "webcam"]);
   assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
@@ -1033,3 +1103,45 @@ test("the camera chosen last comes on when the one before it is unplugged, but n
   assert.deepEqual(call.open(), ["built-in"]);
   assert.deepEqual([call.snapshot.video, call.told().video], [false, false]);
 });
+
+test("Camera asks for the default one after the camera in use was unplugged", async (context) => {
+  const call = await joinCall(context, { withVideo: true });
+  await call.requests[1]!.grant();
+  void call.client.setVideoInputDevice("webcam");
+  await call.requests[2]!.grant();
+  call.unplug("webcam");
+  // The menu has no option for a camera that is gone. It would show the default one instead, which
+  // nobody can choose while it looks selected.
+  assert.equal(call.snapshot.videoInputDeviceId, "");
+
+  void call.client.setVideo(true);
+  assert.equal(call.requests[3]!.deviceId, undefined);
+  await call.requests[3]!.grant();
+  assert.deepEqual(call.open(), ["built-in", "camera"]);
+  assert.equal(call.snapshot.videoInputDeviceId, "camera");
+  assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
+});
+
+for (const reason of ["OverconstrainedError", "NotFoundError"]) {
+  test(`a camera that is not there is not asked for twice (${reason})`, async (context) => {
+    const call = await joinCall(context, { withVideo: true });
+    await call.requests[1]!.grant();
+    void call.client.setVideoInputDevice("webcam");
+    await call.requests[2]!.refuse(reason);
+    assert.equal(call.snapshot.videoInputDeviceId, "camera");
+
+    // Somebody unplugs the camera while it is off, so no track ends.
+    void call.client.setVideo(false);
+    void call.client.setVideo(true);
+    assert.equal(call.requests[3]!.deviceId, "camera");
+    await call.requests[3]!.refuse(reason);
+    assert.ok(call.snapshot.error);
+    assert.equal(call.snapshot.videoInputDeviceId, "");
+
+    void call.client.setVideo(true);
+    assert.equal(call.requests[4]!.deviceId, undefined);
+    await call.requests[4]!.grant();
+    assert.deepEqual(call.open(), ["built-in", "camera"]);
+    assert.equal(call.snapshot.error, null);
+  });
+}
