@@ -4,11 +4,12 @@
 
 > ADI.exe — the Windows launcher: the one thing a person opens. A tray app that brings the stack up, watches it, and opens the control panel. The counterpart of ADI.app on macOS, which holds the same binaries out of sight and does the same three things.
 
-5 structs across 2 files.
+8 structs · 1 enum across 3 files.
 
 ## Index
 
-- [`src/cli.rs`](#srcclirs) — `Report`, `Service`, `Setup`
+- [`src/cli.rs`](#srcclirs) — `Report`, `Service`, `Setup`, `Running`
+- [`src/poll.rs`](#srcpollrs) — `Call`, `Latest`, `StatusPoll`
 - [`src/supervise.rs`](#srcsupervisers) — `Args`, `Job`
 
 ---
@@ -57,6 +58,62 @@ pub struct Setup {
 }
 ```
 
+### struct `Running`
+
+A command that is stopped when this is dropped.
+
+```rust
+struct Running {
+    child: Child,
+    output: Receiver<Vec<u8>>,
+    #[cfg(windows)]
+    tree: Option<Job>,
+}
+```
+
+---
+
+## `src/poll.rs`
+
+### struct `Call`
+
+A status call, by its place in the order in which they were made.
+
+```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Call(u64);
+```
+
+### enum `Latest`
+
+What has become of the latest call.
+
+```rust
+#[derive(Debug, Clone, Copy, Default)]
+enum Latest {
+    #[default]
+    Void,
+    Asked(Instant),
+    Answered(Instant),
+}
+```
+
+### struct `StatusPoll`
+
+What the tray knows, and when it should ask again.
+
+```rust
+#[derive(Debug, Default)]
+pub struct StatusPoll {
+    known: Report,
+    made: Call,
+    latest: Latest,
+    outdated: Call,
+    wanted: bool,
+    settled: Option<Instant>,
+}
+```
+
 ---
 
 ## `src/supervise.rs`
@@ -80,6 +137,6 @@ A Windows job object that kills what it contains when the last handle to it clos
 
 ```rust
 #[cfg(windows)]
-struct Job(windows_sys::Win32::Foundation::HANDLE);
+pub struct Job(windows_sys::Win32::Foundation::HANDLE);
 ```
 

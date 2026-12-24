@@ -31,7 +31,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use std::{ptr, thread};
 
@@ -50,10 +50,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LR_LOADFROMFILE, LR_SHARED, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::cli::{self, Report};
+use crate::poll::{Call, PATIENCE, StatusPoll};
 
 // MARK: the messages this window answers to
 
@@ -87,13 +88,15 @@ const MUTEX_NAME: &str = "Local\\ADI.Launcher.Single";
 /// the same reason the macOS app's is: a cold start binds ports, reads the store, and on a fresh
 /// machine registers four scheduled tasks first.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often to ask the core what is true. The macOS window polls at the same rate.
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a click waits to hear what is true now. After that it goes by what was true up to a
+/// minute ago, because a click that does nothing looks like a hung app.
+const CLICK_PATIENCE: Duration = Duration::from_secs(3);
 
 // MARK: process-wide state
 //
 // A window procedure is a bare `extern "system" fn`, so anything it reads has to be reachable
-// without a receiver. Three statics and one mutex is the whole of it.
+// without a receiver. Three atomics, and one mutex with the bell that goes with it, is the whole
+// of it.
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static ICON: AtomicIsize = AtomicIsize::new(0);
@@ -101,18 +104,18 @@ static ICON: AtomicIsize = AtomicIsize::new(0);
 /// simply gone for the rest of the session — the app looks like it quit.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
-/// The last good status report. Never cleared by a failed poll: one CLI invocation that could not
-/// run is not the same as ADI being off, and blinking between the two would make the tooltip a
-/// liar twice a second.
-fn state() -> MutexGuard<'static, Report> {
-    static STATE: OnceLock<Mutex<Report>> = OnceLock::new();
-    let mutex = STATE.get_or_init(|| Mutex::new(Report::default()));
+/// What is known of the stack and when to ask again. Never held while the CLI runs, because the
+/// message loop takes it for every step of the pointer.
+fn status() -> MutexGuard<'static, StatusPoll> {
+    static STATUS: OnceLock<Mutex<StatusPoll>> = OnceLock::new();
+    let mutex = STATUS.get_or_init(Mutex::default);
     // A panicking worker must not take the tray down with it: the report is plain data, so the
     // worst a poisoned lock holds is a slightly stale one.
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// Rung when an answer is in or a call is due earlier than it was, for those who sleep until then.
+static BELL: Condvar = Condvar::new();
 
 /// `adi-mono --version`, read once. Shown at the top of the menu, which is the only place a
 /// person can find out what they are running without opening a terminal.
@@ -222,6 +225,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_TRAY => {
             match lparam as u32 {
+                WM_MOUSEMOVE => attend(),
                 // Clicking the icon means "take me to ADI", the same as clicking the app.
                 WM_LBUTTONUP => open_panel(),
                 WM_RBUTTONUP => unsafe { show_menu(hwnd) },
@@ -280,9 +284,16 @@ fn command(hwnd: HWND, id: usize) {
 /// Run `adi-mono <args>` off the message loop, then republish the status.
 fn perform(hwnd: isize, args: &'static [&'static str]) {
     thread::spawn(move || {
-        let _ = cli::run(args);
+        change(args);
         refresh(hwnd);
     });
+}
+
+/// Run a command that changes what is true. The caller asks for the new state right after it,
+/// since nothing that was asked before it ended counts any more.
+fn change(args: &[&str]) {
+    let _ = cli::run(args);
+    status().commanded(Instant::now());
 }
 
 /// Bring the stack up and go to the panel — what opening the app means.
@@ -292,19 +303,19 @@ fn perform(hwnd: isize, args: &'static [&'static str]) {
 /// install.
 fn start_stack(hwnd: isize) {
     thread::spawn(move || {
-        let _ = cli::run(&["up"]);
+        change(&["up"]);
         let deadline = Instant::now() + START_TIMEOUT;
         // Waiting for something to actually answer, rather than opening the moment `up` returns:
         // Task Scheduler accepting a task is not the same as the front door serving, and a
         // browser tab that fails to load looks like ADI is broken.
         loop {
             refresh(hwnd);
-            if state().any_running || Instant::now() >= deadline {
+            if status().known().any_running || Instant::now() >= deadline {
                 break;
             }
             thread::sleep(Duration::from_millis(400));
         }
-        let report = state().clone();
+        let report = status().known().clone();
         if report.any_running {
             open_url(&report.dashboard_url());
             if !report.setup.dns_route {
@@ -316,22 +327,65 @@ fn start_stack(hwnd: isize) {
     });
 }
 
-/// Ask the core what is true, twice a second-ish, forever.
+/// Ask the core what is true for as long as the tray is there, whenever [`StatusPoll`] says a
+/// call is due.
 fn poll_forever(hwnd: isize) {
     thread::spawn(move || {
+        let mut poll = status();
         loop {
-            thread::sleep(POLL_INTERVAL);
-            refresh(hwnd);
+            let now = Instant::now();
+            let wait = poll.wait(now);
+            if wait.is_zero() {
+                let call = poll.call(now);
+                // A thread of its own, and one that may be refused: neither a CLI that hangs nor
+                // a machine short of memory for a moment is to end the polling.
+                let asked = thread::Builder::new().spawn(move || ask(hwnd, call));
+                if asked.is_err() {
+                    poll.answered(call, None, now);
+                }
+            } else {
+                (poll, _) = BELL
+                    .wait_timeout(poll, wait)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
     });
 }
 
 /// One status read, published to the tray.
 fn refresh(hwnd: isize) {
-    if let Some(report) = cli::report() {
-        *state() = report;
+    let call = status().call(Instant::now());
+    ask(hwnd, call);
+}
+
+/// Make `call`, and publish the answer if it is news.
+fn ask(hwnd: isize, call: Call) {
+    let answer = cli::report(PATIENCE);
+    let news = status().answered(call, answer, Instant::now());
+    BELL.notify_all();
+    if news {
         post(hwnd, WM_REFRESH, 0);
     }
+}
+
+/// Somebody may be about to read the tooltip or the menu, so make sure that what they say is not
+/// old for long.
+fn attend() {
+    if status().attend(Instant::now()) {
+        BELL.notify_all();
+    }
+}
+
+/// What is true now, for a click to act on: what is known, after waiting for the call that is due
+/// or under way. Blocks, so never on the message loop.
+fn up_to_date() -> Report {
+    attend();
+    let (poll, _) = BELL
+        .wait_timeout_while(status(), CLICK_PATIENCE, |poll| {
+            poll.expecting(Instant::now())
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+    poll.known().clone()
 }
 
 fn post(hwnd: isize, msg: u32, wparam: usize) {
@@ -347,17 +401,17 @@ fn post(hwnd: isize, msg: u32, wparam: usize) {
 fn open_panel() {
     let hwnd = WINDOW.load(Ordering::SeqCst);
     thread::spawn(move || {
-        if !state().any_running {
-            let _ = cli::run(&["enable"]);
+        if !up_to_date().any_running {
+            change(&["enable"]);
             let deadline = Instant::now() + START_TIMEOUT;
             while {
                 refresh(hwnd);
-                !state().any_running && Instant::now() < deadline
+                !status().known().any_running && Instant::now() < deadline
             } {
                 thread::sleep(Duration::from_millis(400));
             }
         }
-        let url = state().dashboard_url();
+        let url = status().known().dashboard_url();
         open_url(&url);
     });
 }
@@ -488,7 +542,8 @@ unsafe fn balloon(hwnd: HWND, which: usize) {
 
 /// What hovering the icon says.
 fn tip() -> String {
-    let report = state();
+    let poll = status();
+    let report = poll.known();
     let what = if report.any_running {
         "Running"
     } else if report.any_enabled() {
@@ -500,7 +555,9 @@ fn tip() -> String {
 }
 
 unsafe fn show_menu(hwnd: HWND) {
-    let report = state().clone();
+    // Too late for this menu, which opens at once with what is known, but not for the next one.
+    attend();
+    let report = status().known().clone();
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return;

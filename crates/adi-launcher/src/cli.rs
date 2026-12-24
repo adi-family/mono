@@ -5,10 +5,17 @@
 //! state is the JSON of `adi-mono status --json`. One definition of "running", in Rust, in
 //! `adi-core`; nothing here can drift from it.
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Duration;
 
 use serde::Deserialize;
+
+#[cfg(windows)]
+use crate::supervise::Job;
 
 /// The CLI's file name. Slated to be renamed to `adi`; this constant and
 /// `crates/adi-cli/Cargo.toml`'s `[[bin]] name` are the two places that decide it.
@@ -113,22 +120,78 @@ pub fn run(args: &[&str]) -> (i32, String) {
     }
 }
 
-/// `adi-mono status --json`, decoded. `None` when the CLI could not be run or said something
-/// this build does not understand — the caller keeps the last good report rather than blinking
-/// the tray to "Off" on one failed poll.
-pub fn report() -> Option<Report> {
-    let (status, output) = run(&["status", "--json"]);
-    if status != 0 {
-        return None;
+/// `adi-mono status --json`, decoded. `None` when the CLI could not be run, took longer than
+/// `limit` or said something this build does not understand — the caller keeps the last good
+/// report rather than blinking the tray to "Off" on one failed poll.
+pub fn report(limit: Duration) -> Option<Report> {
+    let mut command = Command::new(binary_path());
+    command.args(["status", "--json"]);
+    no_console(&mut command);
+    let output = Running::start(&mut command)?.output(limit)?;
+    serde_json::from_slice(&output).ok()
+}
+
+/// A command that is stopped when this is dropped.
+///
+/// On Windows together with everything it has started: a status call that hangs is most likely
+/// one waiting for its `schtasks` or `tasklist`, which would stay behind if only the CLI went.
+struct Running {
+    child: Child,
+    output: Receiver<Vec<u8>>,
+    #[cfg(windows)]
+    tree: Option<Job>,
+}
+
+impl Running {
+    fn start(command: &mut Command) -> Option<Self> {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        #[cfg(windows)]
+        let tree = Job::create().inspect(|job| {
+            use std::os::windows::io::AsRawHandle;
+            job.adopt(child.as_raw_handle());
+        });
+        let mut stdout = child.stdout.take()?;
+        let (done, output) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if stdout.read_to_end(&mut bytes).is_ok() {
+                let _ = done.send(bytes);
+            }
+        });
+        Some(Self {
+            child,
+            output,
+            #[cfg(windows)]
+            tree,
+        })
     }
-    serde_json::from_str(&output).ok()
+
+    /// What it has printed, once it has ended. `None` if it failed or is not done within `limit`.
+    fn output(mut self, limit: Duration) -> Option<Vec<u8>> {
+        let output = self.output.recv_timeout(limit).ok()?;
+        self.child.wait().ok()?.success().then_some(output)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.tree.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Keep a spawned CLI from flashing a console window on screen.
 ///
 /// This process has no console of its own (`windows_subsystem = "windows"`), so a child that
 /// wants one gets a brand new window — a black rectangle that appears and vanishes on every
-/// two-second status poll.
+/// status poll.
 #[cfg(windows)]
 fn no_console(command: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -141,10 +204,82 @@ fn no_console(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::io::{ErrorKind, Write};
+    use std::net::{TcpListener, TcpStream};
+
     use super::*;
+
+    /// Set for the copy of this test binary that stands in for a CLI that hangs: the address of
+    /// the test that has started it.
+    const HANG: &str = "ADI_LAUNCHER_TEST_HANG";
+
+    /// More than any healthy machine needs, so that running out of it is a failure and not a race.
+    const AGES: Duration = Duration::from_secs(60);
 
     fn report_from(json: &str) -> Report {
         serde_json::from_str(json).expect("status json")
+    }
+
+    fn this_binary() -> Command {
+        Command::new(env::current_exe().expect("the test binary"))
+    }
+
+    /// Nothing at all in an ordinary run. In the copy with [`HANG`] set it sits there until it is
+    /// stopped or the test that has started it is gone, and says so if neither happens in ages.
+    #[test]
+    fn stands_in_for_a_cli_that_hangs() {
+        let Ok(address) = env::var(HANG) else { return };
+        let mut line = TcpStream::connect(address).expect("the test is listening");
+        line.set_read_timeout(Some(AGES)).expect("a read timeout");
+        let _ = line.read(&mut [0]);
+        let _ = line.write(&[0]);
+    }
+
+    #[test]
+    fn a_call_that_hangs_is_stopped_at_the_limit() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = listener.local_addr().expect("its address");
+        let call = Running::start(
+            this_binary()
+                .args(["--exact", "cli::tests::stands_in_for_a_cli_that_hangs"])
+                .env(HANG, address.to_string()),
+        )
+        .expect("the stand-in starts");
+        let (accepted, line) = mpsc::channel();
+        thread::spawn(move || accepted.send(listener.accept()));
+        let (mut line, _) = line
+            .recv_timeout(AGES)
+            .expect("the stand-in gets as far as hanging")
+            .expect("a connection");
+
+        assert_eq!(call.output(Duration::ZERO), None);
+
+        // Its end of the line closes with it, and with nothing else.
+        line.set_read_timeout(Some(AGES)).expect("a read timeout");
+        match line.read(&mut [0]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+            still_there => panic!("the call goes on after its limit: {still_there:?}"),
+        }
+    }
+
+    #[test]
+    fn a_call_that_ends_in_time_gives_what_it_printed() {
+        let call = Running::start(this_binary().arg("--list")).expect("starts");
+        let output = call.output(AGES).expect("ends");
+        let output = String::from_utf8_lossy(&output);
+        assert!(
+            output.contains("a_call_that_ends_in_time_gives_what_it_printed"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn a_call_that_fails_gives_nothing() {
+        let call = Running::start(this_binary().arg("--no-such-flag")).expect("starts");
+        assert_eq!(call.output(AGES), None);
+        assert!(Running::start(&mut Command::new("adi-no-such-program")).is_none());
     }
 
     #[test]

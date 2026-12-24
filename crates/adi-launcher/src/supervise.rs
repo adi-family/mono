@@ -146,11 +146,11 @@ pub fn main() -> i32 {
 /// The one Win32 primitive that makes a process tree die with its parent — the thing launchd
 /// gives us for free on macOS and cgroups give systemd on Linux.
 #[cfg(windows)]
-struct Job(windows_sys::Win32::Foundation::HANDLE);
+pub struct Job(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 impl Job {
-    fn create() -> Option<Self> {
+    pub fn create() -> Option<Self> {
         use std::ptr;
 
         use windows_sys::Win32::System::JobObjects::{
@@ -181,9 +181,9 @@ impl Job {
     }
 
     /// Put a freshly spawned process into the job. Assigned after the spawn rather than before:
-    /// `std::process::Command` gives no suspended start, and the services started here spawn
-    /// nothing of their own in the microseconds between.
-    fn adopt(&self, process: std::os::windows::io::RawHandle) {
+    /// `std::process::Command` gives no suspended start, and the services and the CLI started
+    /// here spawn nothing of their own in the microseconds between.
+    pub fn adopt(&self, process: std::os::windows::io::RawHandle) {
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
         // SAFETY: both handles are live — ours from `create`, the child's owned by the `Child`

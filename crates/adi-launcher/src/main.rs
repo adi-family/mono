@@ -26,6 +26,9 @@
 mod cli;
 
 #[cfg_attr(not(windows), allow(dead_code))]
+mod poll;
+
+#[cfg_attr(not(windows), allow(dead_code))]
 mod supervise;
 
 #[cfg(windows)]
