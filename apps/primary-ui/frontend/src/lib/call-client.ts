@@ -212,7 +212,9 @@ export class CallClient {
   private micStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micGain: GainNode | null = null;
-  private micRecovering = false;
+  private micGen = 0;
+  /** The latest request for a microphone has not been answered yet. */
+  private micOpening = false;
 
   private screenAudioSource: MediaStreamAudioSourceNode | null = null;
   private screenAudioGain: GainNode | null = null;
@@ -593,7 +595,7 @@ export class CallClient {
 
     if (!this.onDeviceChangeBound && navigator.mediaDevices?.addEventListener) {
       this.onDeviceChangeBound = () => {
-        if (this.closed || this.micRecovering) return;
+        if (this.closed || this.micOpening) return;
         const activeMicTrack = this.micStream?.getAudioTracks()[0];
         if (
           (activeMicTrack && activeMicTrack.readyState === "ended") ||
@@ -818,6 +820,7 @@ export class CallClient {
   }
 
   private async startMicrophone(deviceId?: string) {
+    const gen = ++this.micGen;
     if (!navigator.mediaDevices?.getUserMedia) {
       this.emit({
         muted: true,
@@ -827,6 +830,7 @@ export class CallClient {
       return;
     }
     const targetDeviceId = deviceId ?? this.snapshot.audioInputDeviceId;
+    this.micOpening = true;
     try {
       const audioConstraints: MediaTrackConstraints = {
         echoCancellation: true,
@@ -836,10 +840,11 @@ export class CallClient {
         ...(targetDeviceId ? { deviceId: { exact: targetDeviceId } } : {}),
       };
       const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
-      if (this.closed) {
+      if (this.closed || this.micGen !== gen) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
+      this.micOpening = false;
       this.detachMicrophone();
       this.micStream = stream;
       const track = stream.getAudioTracks()[0];
@@ -855,7 +860,7 @@ export class CallClient {
 
       const bus = await this.ensureCaptureGraph();
       const ctx = this.audioCtx;
-      if (!ctx || !bus || this.closed) return;
+      if (!ctx || !bus || this.closed || this.micStream !== stream) return;
 
       const source = ctx.createMediaStreamSource(stream);
       const gain = ctx.createGain();
@@ -870,9 +875,18 @@ export class CallClient {
         audioInputDeviceId: activeDeviceId,
       });
     } catch {
+      if (this.closed || this.micGen !== gen) return;
+      this.micOpening = false;
+      // The microphone in use until now is still open: with a shared tab's sound it would be heard
+      // behind a page that shows muted, and Unmute only asks for a device when there is none.
+      this.detachMicrophone();
       this.emit({
         muted: true,
-        micNotice: "Microphone access denied — joined muted (you can still listen & share screen).",
+        speaking: false,
+        audioInputDeviceId: "",
+        micNotice: this.hasConnectedOnce
+          ? "Could not open the microphone — you are muted. Unmute to try again."
+          : "Microphone access denied — joined muted (you can still listen & share screen).",
       });
       this.pushState();
     }
@@ -896,15 +910,12 @@ export class CallClient {
   }
 
   private async recoverMicrophone() {
-    if (this.closed || this.micRecovering) return;
-    this.micRecovering = true;
-    try {
-      this.emit({ micNotice: "Audio device changed — reconnecting microphone…" });
-      // Fall back to default device if a previously pinned device was unplugged.
-      await this.startMicrophone("");
-    } finally {
-      this.micRecovering = false;
-    }
+    // A request on its way decides: a device that somebody has just chosen must not lose to the
+    // default one.
+    if (this.closed || this.micOpening) return;
+    this.emit({ micNotice: "Audio device changed — reconnecting microphone…" });
+    // Fall back to default device if a previously pinned device was unplugged.
+    await this.startMicrophone("");
   }
 
   async setAudioInputDevice(deviceId: string) {
@@ -1527,8 +1538,8 @@ export class CallClient {
     this.emit({ muted, speaking: muted ? false : this.snapshot.speaking });
     this.pushState();
 
-    // If initial mic acquisition failed (micStream === null), retry when the user unmutes.
-    if (!muted && !this.micStream && !this.micRecovering) {
+    // No microphone is open after a request for one failed: ask again when the user unmutes.
+    if (!muted && !this.micStream) {
       void this.startMicrophone();
     }
     if (!muted && this.audioCtx?.state === "suspended") {
@@ -1847,6 +1858,7 @@ export class CallClient {
 
   disconnect() {
     this.closed = true;
+    this.micGen += 1;
     this.videoToggleGen += 1;
     this.screenToggleGen += 1;
     this.removeLifecycleListeners();
