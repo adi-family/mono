@@ -743,7 +743,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["Bash", "Await", "Ask", "McpAuth"],
+            ["Bash", "Await", "Ask", "McpAuth", "ReportToAdi"],
             "the file tools stay the CLI's own, and a code tool nobody switched on is not there"
         );
 
