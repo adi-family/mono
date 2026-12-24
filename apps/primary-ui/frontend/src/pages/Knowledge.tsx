@@ -136,7 +136,8 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   const globalResultsSearchRef = useRef<HTMLInputElement>(null);
 
   const actions = useKnowledgeActions(source);
-  // Not among `actions`, whose error a dialog shows as its own: one can open while a re-embed runs.
+  // Not among `actions`, whose progress and error a dialog shows as its own: one can open while a
+  // re-embed runs.
   const reembeds = useKnowledgeActions(source);
   const busy = actions.busy || reembeds.busy;
   const data = useKnowledgeData({
@@ -531,7 +532,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         agents={data.agents}
         providers={data.providers}
         similarityScope={similarityScope}
-        busy={busy}
+        busy={actions.busy}
         error={actions.error}
         labelForBase={labelForBase}
         onChangeSimilarityScope={setSimilarityScope}

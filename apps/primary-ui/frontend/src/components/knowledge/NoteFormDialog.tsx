@@ -207,6 +207,7 @@ export function NoteFormDialog({
           body={watchedBody}
           tags={watchedTags}
           scope={similarityScope}
+          busy={busy}
           baseById={baseById}
           labelForBase={labelForBase}
           onChangeScope={onChangeSimilarityScope}

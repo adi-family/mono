@@ -21,6 +21,8 @@ class FakeNode {
   style = {};
   dataset = {};
   value = "";
+  /** React gives an input its name as a property, not as an attribute. */
+  name?: string;
   attributes: Record<string, string> = {};
   parentNode?: FakeNode;
   childNodes: FakeNode[] = [];
@@ -98,6 +100,7 @@ const deploy = {
   chunks: 0,
   ...times,
 };
+const restore = { ...deploy, id: "restore", title: "Restore" };
 /** What every machine holds, by the GraphQL field that reads it. */
 const stored = (embedded: boolean): Record<string, object> => ({
   knowledge: { bases: [team], providers: [], model: null },
@@ -106,7 +109,7 @@ const stored = (embedded: boolean): Record<string, object> => ({
     query: "deploy",
     semantic: true,
     bases: [team.id],
-    hits: [{ ...deploy, embedded, score: 0.5, chunk: 0 }],
+    hits: [deploy, restore].map((note) => ({ ...note, embedded, score: 0.5, chunk: 0 })),
   },
 });
 /** The same fields by their REST routes, for a machine from before GraphQL. */
@@ -116,10 +119,10 @@ const restRoutes: Record<string, string> = {
   "/knowledge/reembed": "reembedKnowledge",
 };
 
-/** Opens the page on machines of one version, which end a re-embed when a test tells them to. */
+/** Opens the page on machines of one version, which end a change when a test tells them to. */
 async function openKnowledge(context: TestContext, address: string, version = "1.59.0") {
   let running: { overGraphql: boolean; answer: (response: Response) => void } | undefined;
-  let pressed = "";
+  let busyButton = "";
   let embedded = false;
 
   async function fetch(url: string, init?: RequestInit) {
@@ -129,7 +132,7 @@ async function openKnowledge(context: TestContext, address: string, version = "1
     const overGraphql = path === "/graphql";
     const operation = /(?:query|mutation) (\w)(\w+)/.exec(String(init?.body));
     const field = operation ? operation[1].toLowerCase() + operation[2] : restRoutes[path];
-    if (field === "reembedKnowledge")
+    if (field === "reembedKnowledge" || field === "editKnowledgeNote")
       return new Promise<Response>((answer) => {
         running = { overGraphql, answer };
       });
@@ -199,14 +202,24 @@ async function openKnowledge(context: TestContext, address: string, version = "1
     await until(() => button(label) !== undefined);
     await act(async () => button(label)!.fire("click"));
   }
-  // A note that is embedded has no button for it any more.
-  const isBusy = () => "disabled" in (button(pressed)?.attributes ?? {});
-  /** Ends the re-embed that is running, and waits until the page has read again what it changed. */
+  /** Starts a change, which has the button `label` turned off for as long as it runs. */
+  async function start(label: string, press: () => Promise<void>) {
+    running = undefined;
+    busyButton = label;
+    await press();
+    await until(() => running !== undefined);
+  }
+  // The button is gone once there is nothing left to embed, or once a save has ended.
+  const isBusy = () => "disabled" in (button(busyButton)?.attributes ?? {});
+  /** Ends the change that is running, and waits until the page has read again what it changed. */
   async function answer(reply: object, status = 200) {
-    assert.ok(isBusy(), "a second re-embed cannot be started while one runs");
+    assert.ok(isBusy(), "a change cannot be started again while it runs");
     running!.answer(Response.json(reply, { status }));
     await until(() => !isBusy() && cache.isFetching() === 0);
   }
+  const dialog = () => page.findAll((node) => node.tagName === "dialog")[0];
+  const form = () => dialog().findAll((node) => node.tagName === "form")[0];
+  const field = (name: string) => form().findAll((node) => node.name === name)[0];
 
   await act(async () =>
     root.render(
@@ -225,13 +238,16 @@ async function openKnowledge(context: TestContext, address: string, version = "1
       body
         .findAll((node) => ["alert", "status"].includes(node.attributes.role))
         .map((node) => `${node.attributes.role}: ${node.textContent}`),
-    dialog: () => page.findAll((node) => node.tagName === "dialog")[0].textContent,
-    async reembed(label = "Re-embed") {
-      running = undefined;
-      pressed = label;
-      await click(label);
-      await until(() => running !== undefined);
+    /** What the open dialog says, and nothing while none is open. */
+    dialog: () => dialog()?.textContent ?? "",
+    typed: (name: string) => field(name).value,
+    /** A form also takes what a field holds when it is left, which React hears without a real DOM. */
+    async type(name: string, value: string) {
+      field(name).value = value;
+      await act(async () => field(name).fire("focusout"));
     },
+    save: () => start("Saving…", () => act(async () => form().fire("submit"))),
+    reembed: (label = "Re-embed") => start(label, () => click(label)),
     finish(report: Partial<KnowledgeReembedResponse>) {
       const { failed = [], ...counts } = report;
       embedded = Boolean(report.embedded);
@@ -313,4 +329,35 @@ test("a dialog does not take the error of a re-embed for its own", async (contex
   await page.refuse(500, "embedding failed: no model on disk");
   assert.doesNotMatch(page.dialog(), /no model on disk/);
   assert.match(page.messages().join(), /no model on disk/);
+});
+
+test("a dialog opened during a re-embed does not wait for it", async (context) => {
+  const page = await openKnowledge(context, `/knowledge?base=${team.id}`);
+  await page.reembed();
+  for (const clicks of [
+    ["New note"],
+    ["New knowledge base"],
+    ["More actions", "Delete note"],
+    ["Base actions", "Delete base"],
+  ]) {
+    for (const label of clicks) await page.click(label);
+    assert.doesNotMatch(page.dialog(), /Saving|Creating|Working/, clicks.join(" > "));
+    await page.click("Cancel");
+    assert.equal(page.dialog(), "", clicks.join(" > "));
+  }
+});
+
+test("a note that is being saved cannot be left, and a failed save keeps what was typed", async (context) => {
+  const page = await openKnowledge(context, `/knowledge?base=${team.id}`);
+  await page.click("Edit note");
+  await page.type("title", "Deploy on Fridays");
+  await page.save();
+  await page.click("Open");
+  assert.match(page.dialog(), /Saving…/, "a similar note cannot be opened yet");
+  await page.refuse(500, "disk full");
+  assert.match(page.dialog(), /disk full/);
+  assert.equal(page.typed("title"), "Deploy on Fridays");
+
+  await page.click("Open");
+  assert.equal(page.dialog(), "", "a similar note can be opened again");
 });

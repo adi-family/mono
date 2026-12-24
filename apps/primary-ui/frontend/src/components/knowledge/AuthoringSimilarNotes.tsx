@@ -32,6 +32,7 @@ export const AuthoringSimilarNotes = memo(function AuthoringSimilarNotes({
   body,
   tags,
   scope,
+  busy,
   baseById,
   labelForBase,
   onChangeScope,
@@ -44,6 +45,8 @@ export const AuthoringSimilarNotes = memo(function AuthoringSimilarNotes({
   body: string;
   tags: string;
   scope: SimilarityScope;
+  /** The draft is being saved: leaving it now would lose the text and the error if that fails. */
+  busy: boolean;
   baseById: ReadonlyMap<string, KnowledgeBaseDto>;
   labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
   onChangeScope: (next: SimilarityScope) => void;
@@ -160,9 +163,10 @@ export const AuthoringSimilarNotes = memo(function AuthoringSimilarNotes({
                 {onOpenExistingNote && (
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => onOpenExistingNote(hit.base, hit.id)}
-                    className="text-muted-foreground hover:text-foreground inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors"
-                    title="Open existing note"
+                    className="text-muted-foreground hover:text-foreground inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50"
+                    title={busy ? "Wait for the note to finish saving." : "Open existing note"}
                   >
                     Open
                     <ArrowUpRight aria-hidden="true" className="size-3" />
