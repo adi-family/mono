@@ -2200,23 +2200,26 @@ mod tests {
         let store = scratch("finished-unread");
         mk(&store, "root", None);
         mk(&store, "child", Some("t1"));
-        store.complete("t2", None).expect("complete");
-        store
-            .conn()
-            .expect("open")
-            .execute("UPDATE tasks SET title = x'00' WHERE id = 't2'", [])
-            .expect("spoil the finished task");
+        let conn = store.conn().expect("open");
+        conn.execute("UPDATE tasks SET title = x'00' WHERE id = 't2'", [])
+            .expect("spoil the child");
         assert!(store.list(None, None, None, None).is_err());
 
-        for (status, effective, expected) in [
-            (Some(TaskStatus::Open), None, 1),
-            (None, Some(EffectiveStatus::Ready), 1),
-            (None, Some(EffectiveStatus::Blocked), 0),
-        ] {
-            let listed = store.list(None, None, status, effective).expect("list");
-            assert_eq!(listed.len(), expected, "{status:?}, {effective:?}");
+        // Not a loop over `TaskStatus::NOT_OPEN`: a label dropped from there would go unchecked.
+        for label in ["done", "archived", "cancelled"] {
+            conn.execute("UPDATE tasks SET status = ?1 WHERE id = 't2'", [label])
+                .expect("finish the child");
+            for (status, effective, expected) in [
+                (Some(TaskStatus::Open), None, 1),
+                (None, Some(EffectiveStatus::Ready), 1),
+                (None, Some(EffectiveStatus::Blocked), 0),
+            ] {
+                let listed = store.list(None, None, status, effective).expect(label);
+                assert_eq!(listed.len(), expected, "{label}, {status:?}, {effective:?}");
+            }
         }
 
+        drop(conn);
         discard(&[&store]);
     }
 
