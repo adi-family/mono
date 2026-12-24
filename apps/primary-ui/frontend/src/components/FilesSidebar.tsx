@@ -30,6 +30,8 @@ import {
   type FsEntry,
 } from "../lib/files";
 import { useFilesSource } from "../lib/files-source";
+// For the Files page, which is loaded too late to listen before the router does.
+import "./files/popstate-guard";
 import { NodeSelector } from "./NodeSelector";
 
 function useActiveFilePath(): string {

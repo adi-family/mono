@@ -8,6 +8,7 @@ import {
 } from "react-router-dom";
 
 import { readFilesSource, setFilesSource } from "../../lib/files-source";
+import { guardPopState } from "./popstate-guard";
 import { requestedPath } from "./useRequestedPath";
 
 /**
@@ -43,14 +44,19 @@ export function useUnsavedGuard({
     if (!dirty) return;
     const { state } = window.history;
     const { href } = window.location;
+    const entry = window.navigation?.currentEntry;
     const wait = (goOn: () => void) =>
       setWaiting({
         goOn,
         goBack() {
+          if (window.location.href === href) return;
           const steps = state?.idx - window.history.state?.idx;
-          if (steps) window.history.go(steps);
-          // The router numbers only the entries that it makes, not those of links within the page.
-          else if (window.location.href !== href) window.history.pushState(state, "", href);
+          // The index is -1 once a new entry has cut this one off.
+          if (entry && entry.index >= 0) window.navigation.traverseTo(entry.key);
+          // An older browser has only the router's numbers. The router leaves out the entries of
+          // links within the page and starts over after them, so a way past one can be wrong.
+          else if (!entry && steps) window.history.go(steps);
+          else window.history.pushState(state, "", href);
         },
       });
 
@@ -75,21 +81,20 @@ export function useUnsavedGuard({
     router.replace = guarded(replace);
 
     // The browser is there already when it reports Back or Forward. Only the router can wait.
-    const onPopState = (event: Event) => {
+    guardPopState((event) => {
       if (!leavesFile(window.location)) {
         setWaiting(null);
         return;
       }
       event.stopImmediatePropagation();
       wait(() => window.dispatchEvent(new Event("popstate")));
-    };
+    });
     const onBeforeUnload = (event: Event) => event.preventDefault();
-    window.addEventListener("popstate", onPopState, { capture: true });
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
       router.push = push;
       router.replace = replace;
-      window.removeEventListener("popstate", onPopState, { capture: true });
+      guardPopState();
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
   }, [dirty, router, path, source, address]);

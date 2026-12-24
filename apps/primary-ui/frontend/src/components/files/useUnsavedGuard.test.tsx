@@ -1,5 +1,6 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -21,6 +22,7 @@ import { setFilesSource } from "../../lib/files-source";
 import { Files } from "../../pages/Files";
 import { FilesSidebar } from "../FilesSidebar";
 import { NodeSelector } from "../NodeSelector";
+import { listenBeforeRouter } from "./popstate-guard";
 
 type Listener = (event: object) => void;
 
@@ -120,6 +122,8 @@ function openTab(address: string) {
       entries.splice((at += 1), Infinity, { state: null, url: new URL(hash, entries[at - 1].url) });
       window.dispatchEvent(new Event("popstate"));
     },
+    /** Makes the browser an older one, which cannot go to an entry of the history by its key. */
+    age: () => Reflect.deleteProperty(window, "navigation"),
   };
   class Window extends EventTarget {
     innerWidth = 1280;
@@ -131,6 +135,18 @@ function openTab(address: string) {
     get location() {
       return entries[at].url;
     }
+    navigation = {
+      get currentEntry() {
+        const key = entries[at];
+        return {
+          key,
+          get index() {
+            return entries.indexOf(key);
+          },
+        };
+      },
+      traverseTo: (key: (typeof entries)[number]) => window.history.go(entries.indexOf(key) - at),
+    };
     history = {
       get state() {
         return entries[at].state;
@@ -139,7 +155,8 @@ function openTab(address: string) {
         entries.splice((at += 1), Infinity, { state, url: new URL(url, entries[at - 1].url) });
       },
       replaceState(state: unknown, _title: string, url = "") {
-        entries[at] = { state, url: url ? new URL(url, entries[at].url) : entries[at].url };
+        const entry = entries[at];
+        Object.assign(entry, { state, url: url ? new URL(url, entry.url) : entry.url });
       },
       go(steps: number) {
         assert.ok(steps, "a history that goes nowhere loads the page again");
@@ -152,16 +169,20 @@ function openTab(address: string) {
         });
       },
     };
-    addEventListener(...args: Parameters<EventTarget["addEventListener"]>) {
-      if (args[0] === "beforeunload") unloadListeners.add(args[1]);
-      super.addEventListener(...args);
+    // Without the options, as Chromium calls the listeners of a window in the order in which they
+    // were added. Bun would call those with `capture` first, as Safari and Firefox do.
+    addEventListener(type: string, listener: EventListener) {
+      if (type === "beforeunload") unloadListeners.add(listener);
+      super.addEventListener(type, listener);
     }
-    removeEventListener(...args: Parameters<EventTarget["removeEventListener"]>) {
-      if (args[0] === "beforeunload") unloadListeners.delete(args[1]);
-      super.removeEventListener(...args);
+    removeEventListener(type: string, listener: EventListener) {
+      if (type === "beforeunload") unloadListeners.delete(listener);
+      super.removeEventListener(type, listener);
     }
   }
   const window = new Window();
+  // As the app does when it is loaded.
+  listenBeforeRouter(window);
   return { tab, window };
 }
 
@@ -485,6 +506,51 @@ test("Undo in the question leaves the edits alone", async (context) => {
   assert.equal(app.editor(), "edited");
 });
 
+test("the app listens for Back and Forward from the moment it is loaded", () => {
+  // In a process of its own, as this one has loaded the app's modules without a window.
+  const load = `
+    globalThis.document = { documentElement: { classList: { toggle() {} } } };
+    globalThis.window = { matchMedia: () => ({}), addEventListener: (type) => console.log(type) };
+    await import("./src/App");
+    process.exit();
+  `;
+  const frontend = new URL("../../..", import.meta.url);
+  const types = execFileSync(process.execPath, ["-e", load], { cwd: frontend, encoding: "utf8" });
+  assert.match(types, /^popstate$/m);
+});
+
+for (const older of [false, true]) {
+  test(`Cancel returns from anywhere in the history${older ? ", in an older browser" : ""}`, async (context) => {
+    const app = await openApp(context, "/files", "/files?path=a.txt");
+    // An older browser goes by the router's numbers, which start over after such an entry.
+    if (older) app.tab.age();
+    else await app.jump("#page-content");
+    await app.navigate("/files?path=b.txt");
+    const entries = app.tab.entries();
+    const goTo = (address: string) =>
+      app.go(entries.indexOf(address) - entries.indexOf(app.tab.address()));
+
+    for (const file of entries.slice(2)) {
+      await goTo(file);
+      const saved = app.editor()!;
+      await app.edit("edited");
+      const others = entries.filter((address) => !address.includes(saved));
+      // The question about a link comes up before the tab has gone anywhere.
+      for (const leave of [() => app.click("Chats"), ...others.map((to) => () => goTo(to))]) {
+        await leave();
+        const from = app.tab.address();
+        assert.match(app.question() ?? "", new RegExp(saved));
+        await app.click("Cancel");
+        assert.equal(app.question(), undefined, `from ${from} to ${file}`);
+        assert.equal(app.tab.address(), file);
+        assert.deepEqual(app.tab.entries(), entries);
+        assert.equal(app.editor(), "edited");
+      }
+      await app.edit(saved);
+    }
+  });
+}
+
 test("Back twice is one question, and Cancel returns all the way", async (context) => {
   const app = await openApp(context, "/files?path=b.txt", "/files?path=a.txt");
   await app.edit("edited");
@@ -508,8 +574,22 @@ test("the question goes away when the tab comes back to the file by itself", asy
   assert.equal(app.editor(), "edited");
 });
 
-test("Cancel finds the way back to an entry that a link within the page made", async (context) => {
+test("Cancel makes the entry again when a new one has cut it off", async (context) => {
+  const app = await openApp(context, "/files", "/files?path=a.txt");
+  await app.edit("edited");
+  await app.go(-2);
+  // The address bar can still do it while the question is open.
+  await app.jump("#typed");
+  await app.go(-1);
+  await app.click("Cancel");
+  assert.equal(app.question(), undefined);
+  assert.deepEqual(app.tab.entries(), ["/chats", "/files?path=a.txt"]);
+  assert.equal(app.editor(), "edited");
+});
+
+test("Cancel makes the entry again when an older browser cannot tell the way back", async (context) => {
   const app = await openApp(context, "/files?path=a.txt");
+  app.tab.age();
   await app.jump("#page-content");
   await app.edit("edited");
   await app.go(-2);
