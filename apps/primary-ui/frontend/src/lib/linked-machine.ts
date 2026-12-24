@@ -1,5 +1,11 @@
 import { useEffect } from "react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams, type Location } from "react-router-dom";
+
+/**
+ * The address a pick is leaving. The router renders the next one in a transition, so the pick is
+ * rendered first with this one, which still names the link's machine.
+ */
+let leaving: Location | undefined;
 
 /**
  * The machine a page shows: the one its address names in `node`, as a link from a chat or an app
@@ -9,26 +15,29 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 export function useLinkedMachine(
   useChoice: () => [string | undefined, (source?: string) => void],
 ): string | undefined {
+  const address = useLocation();
   const [searchParams] = useSearchParams();
   const linked = searchParams.get("node")?.trim() || undefined;
   const [chosen, choose] = useChoice();
-  // Once per link, and not whenever the two differ: the router updates in a transition, so a pick
-  // is rendered while the address still names the link's machine, which would then undo the pick.
+  // Whenever the two differ, and not once per link: a ⌘-click on a reference to another machine
+  // sets the choice for the tab it opens, and this page would move there once its address drops
+  // `node`.
   useEffect(() => {
-    if (linked) choose(linked);
-  }, [linked, choose]);
+    if (linked && chosen !== linked && address !== leaving) choose(linked);
+  }, [linked, chosen, choose, address]);
   return linked ?? chosen;
 }
 
 /** Takes `node` out of the address, so that a machine picked on a linked page is the one it shows. */
 export function useDropLinkedMachine(): () => void {
-  const { search, hash } = useLocation();
+  const address = useLocation();
   const navigate = useNavigate();
   return () => {
-    const params = new URLSearchParams(search);
+    const params = new URLSearchParams(address.search);
     if (!params.has("node")) return;
     params.delete("node");
+    leaving = address;
     // Not `setSearchParams`, which would lose the line a file link points at.
-    navigate({ search: params.toString(), hash }, { replace: true });
+    navigate({ search: params.toString(), hash: address.hash }, { replace: true });
   };
 }
