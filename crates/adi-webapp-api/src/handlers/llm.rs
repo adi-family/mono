@@ -15,6 +15,10 @@
 //! the gateway keeps the wire bytes, so a number read back out of them cannot drift from what the
 //! provider actually said.
 
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
 use adi_db::{Connection, Db, Error as DbStoreError};
 use serde_json::Value;
 
@@ -79,6 +83,8 @@ pub fn llm_summary(store: &Db, body: &[u8]) -> Response {
         (Err(e), _) | (_, Err(e)) => return Response::from(&e),
     };
 
+    let (known_providers, known_models) = menus(store, &conn).unwrap_or_default();
+
     let refs: Vec<&LlmCallDto> = calls.iter().collect();
     ok_json(&LlmSummary {
         window,
@@ -88,8 +94,8 @@ pub fn llm_summary(store: &Db, body: &[u8]) -> Response {
         models: rollup(&calls, |c| c.model.clone()),
         clients: rollup(&calls, |c| c.agent.clone()),
         buckets: histogram(&calls, since, until),
-        known_providers: distinct(&conn, "provider").unwrap_or_default(),
-        known_models: distinct(&conn, "model").unwrap_or_default(),
+        known_providers,
+        known_models,
         total_rows,
         read: as_i64(calls.len()),
         matched,
@@ -135,7 +141,7 @@ pub fn llm_call(store: &Db, body: &[u8]) -> Response {
     let sql = format!(
         "select id, started_at, duration_ms, provider, method, target, status, model, streamed,
                 client, json_extract(request_headers, '$.\"user-agent\"'),
-                coalesce(length(request_body), 0), response_bytes, error,
+                coalesce(octet_length(request_body), 0), response_bytes, error,
                 upstream, request_headers, response_headers, request_body, response_body
            from {TABLE} where id = ?1"
     );
@@ -182,6 +188,9 @@ pub fn llm_call(store: &Db, body: &[u8]) -> Response {
 
 /// A `where` clause and its bound parameters, shared by the list, the summary and the counts.
 struct Filter {
+    /// The bounds of the window, inclusive. `sql` has a clause for each that is set.
+    since: Option<i64>,
+    until: Option<i64>,
     sql: String,
     params: Vec<Value>,
 }
@@ -223,6 +232,8 @@ impl Filter {
         }
 
         Self {
+            since,
+            until,
             sql: if clauses.is_empty() {
                 String::new()
             } else {
@@ -235,6 +246,8 @@ impl Filter {
     /// The unfiltered whole journal — what `total_rows` counts.
     fn everything() -> Self {
         Self {
+            since: None,
+            until: None,
             sql: String::new(),
             params: Vec::new(),
         }
@@ -323,11 +336,14 @@ fn empty_summary(window: String, since: Option<i64>) -> LlmSummary {
 // -------------------------------------------------------------------- rows
 
 /// The list projection, in the order [`call_row`] reads it.
+///
+/// `octet_length` takes the size of a body from the row's header, where `length` would load the
+/// whole body to count its characters.
 fn list_columns() -> String {
     format!(
         "select id, started_at, duration_ms, provider, method, target, status, model, streamed,
                 client, json_extract(request_headers, '$.\"user-agent\"'),
-                coalesce(length(request_body), 0), response_bytes, error,
+                coalesce(octet_length(request_body), 0), response_bytes, error,
                 substr(response_body, 1, {HEAD}) || substr(response_body, -{TAIL})
            from {TABLE}"
     )
@@ -339,13 +355,40 @@ fn read_calls(
     filter: &Filter,
     limit: usize,
 ) -> Result<Vec<LlmCallDto>, DbStoreError> {
+    let mut params = filter.params.clone();
+    let bounds = match window_ids(conn, filter)? {
+        Some(ids) => {
+            params.extend(ids);
+            "and id between ? and ?"
+        }
+        None => "",
+    };
     let sql = format!(
-        "{} {} order by id desc limit {limit}",
+        "{} {} {bounds} order by id desc limit {limit}",
         list_columns(),
         filter.sql
     );
-    let result = adi_db::query_on_json(conn, &sql, &filter.params)?;
+    let result = adi_db::query_on_json(conn, &sql, &params)?;
     Ok(result.rows.iter().map(|row| call_row(row)).collect())
+}
+
+/// The smallest and the largest id in the filter's window, or `None` when the window has no bounds.
+/// Both are null when no call started in it, and no id lies between two nulls.
+///
+/// The list is walked by id, and nothing tells SQLite where in that order a window begins or ends.
+/// Left to find out, it reads rows from the newest down until it has `limit` of them, which for a
+/// window that holds fewer means the whole journal. The same bounds would do [`count`] harm: it is
+/// answered from the `started_at` index alone, and they would send it to the rows.
+fn window_ids(conn: &Connection, filter: &Filter) -> Result<Option<Vec<Value>>, DbStoreError> {
+    if filter.since.is_none() && filter.until.is_none() {
+        return Ok(None);
+    }
+    let sql = format!("select min(id), max(id) from {TABLE} where started_at between ? and ?");
+    let window = [
+        Value::from(filter.since.unwrap_or(i64::MIN)),
+        Value::from(filter.until.unwrap_or(i64::MAX)),
+    ];
+    Ok(adi_db::query_on_json(conn, &sql, &window)?.rows.pop())
 }
 
 /// How many rows the filter matches, whatever the read limit was.
@@ -355,18 +398,83 @@ fn count(conn: &Connection, filter: &Filter) -> Result<i64, DbStoreError> {
     Ok(result.rows.first().and_then(|r| int(r, 0)).unwrap_or(0))
 }
 
-/// Every distinct value of one column, for the filter menus — including providers and models
-/// that have been quiet all day, which is exactly when you go looking for them.
-fn distinct(conn: &Connection, column: &str) -> Result<Vec<String>, DbStoreError> {
-    let sql =
-        format!("select distinct {column} from {TABLE} where {column} is not null order by 1");
-    let result = adi_db::query_on_json(conn, &sql, &[])?;
-    Ok(result
-        .rows
-        .iter()
-        .filter_map(|row| text(row, 0))
-        .filter(|v| !v.is_empty())
-        .collect())
+/// What the filter menus offer: every provider and every model in the journal, in order — including
+/// those that have been quiet all day, which is exactly when you go looking for them.
+///
+/// Each journal is locked while it is caught up with. The first reading of a large one takes
+/// seconds, and a request that arrives in the middle of it does better to wait than to start
+/// another.
+fn menus(store: &Db, conn: &Connection) -> Result<(Vec<String>, Vec<String>), DbStoreError> {
+    static JOURNALS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<Known>>>>> =
+        LazyLock::new(Mutex::default);
+
+    let journal = Arc::clone(
+        JOURNALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(store.path(None)?)
+            .or_default(),
+    );
+    let mut known = journal.lock().unwrap_or_else(PoisonError::into_inner);
+    known.catch_up(conn)?;
+    Ok((
+        known.providers.keys().cloned().collect(),
+        known.models.keys().cloned().collect(),
+    ))
+}
+
+/// The providers and models of one journal, remembered between summaries.
+///
+/// No index covers either column, so finding them takes a read of every row. That is done once per
+/// process, and after it only the rows written since are read.
+#[derive(Default)]
+struct Known {
+    /// The newest row read, as its id and when it started. The id alone does not name a row for
+    /// good: the gateway retires old rows, and a journal it has emptied counts from 1 again.
+    newest: (i64, i64),
+    /// Each name, with the newest id it was seen on.
+    providers: BTreeMap<String, i64>,
+    models: BTreeMap<String, i64>,
+}
+
+impl Known {
+    /// Add what was written since the last call, and drop what has been retired.
+    fn catch_up(&mut self, conn: &Connection) -> Result<(), DbStoreError> {
+        let (id, started_at) = self.newest;
+        let sql = format!("select 1 from {TABLE} where id = ? and started_at = ?");
+        let still_there =
+            adi_db::query_on_json(conn, &sql, &[Value::from(id), Value::from(started_at)])?;
+        // Rows are retired oldest first, so once this one is gone hardly any that were read before
+        // it are left, and starting over costs no more than carrying on would.
+        if still_there.is_empty() {
+            *self = Self::default();
+        }
+
+        // Beside a lone `max(id)`, SQLite answers `started_at` from the row that has the maximum.
+        let sql = format!(
+            "select provider, model, max(id), started_at from {TABLE}
+              where id > ? group by provider, model"
+        );
+        let written = adi_db::query_on_json(conn, &sql, &[Value::from(self.newest.0)])?;
+        let sql = format!("select min(id) from {TABLE}");
+        let oldest = adi_db::query_on_json(conn, &sql, &[])?;
+        let oldest = oldest.rows.first().and_then(|row| int(row, 0));
+
+        for row in &written.rows {
+            let id = int(row, 2).unwrap_or_default();
+            self.newest = self.newest.max((id, int(row, 3).unwrap_or_default()));
+            for (names, column) in [(&mut self.providers, 0), (&mut self.models, 1)] {
+                if let Some(name) = text(row, column).filter(|name| !name.is_empty()) {
+                    let seen = names.entry(name).or_default();
+                    *seen = id.max(*seen);
+                }
+            }
+        }
+        for names in [&mut self.providers, &mut self.models] {
+            names.retain(|_, seen| oldest.is_some_and(|oldest| *seen >= oldest));
+        }
+        Ok(())
+    }
 }
 
 /// One journal row as a list entry. The 15th column, when the projection carries it, is the
@@ -1082,8 +1190,8 @@ mod tests {
         Db::with_config(adi_config::Config::with_root(root))
     }
 
-    /// The journal as the gateway creates it, plus one call.
-    fn seed(store: &Db) {
+    /// The journal as the gateway creates it.
+    fn create_journal(store: &Db) {
         store
             .exec(
                 None,
@@ -1105,10 +1213,17 @@ mod tests {
                      response_body text,
                      response_bytes integer,
                      error text
-                 )",
+                 );
+                 create index llm_gateway_requests_started_at
+                     on llm_gateway_requests (started_at desc);",
                 &[],
             )
             .unwrap();
+    }
+
+    /// A journal holding one call, with everything in it the gateway records.
+    fn seed(store: &Db) {
+        create_journal(store);
 
         let request = json!({
             "model": "claude-opus-5",
@@ -1366,5 +1481,262 @@ mod tests {
         assert_eq!(percentile(&sorted, 50), Some(30));
         assert_eq!(percentile(&sorted, 95), Some(100));
         assert_eq!(percentile(&[], 50), None);
+    }
+
+    /// An empty journal in a directory that goes when the test does.
+    fn empty_journal() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Db::with_config(adi_config::Config::with_root(dir.path()));
+        create_journal(&store);
+        (dir, store)
+    }
+
+    /// Journal one call under the next free id, as the gateway does. The body is of a size that
+    /// leaves no room for a second row on the same page.
+    fn record(store: &Db, started_at: i64, provider: &str, model: &str) {
+        store
+            .exec_json(
+                None,
+                "insert into llm_gateway_requests
+                   (started_at, provider, method, target, upstream, status, model,
+                    request_headers, request_body)
+                 values (?1, ?2, 'POST', '/v1/messages', 'https://upstream.test', 200, ?3,
+                         '{}', ?4)",
+                &[
+                    json!(started_at),
+                    json!(provider),
+                    json!(model),
+                    json!("x".repeat(3000)),
+                ],
+            )
+            .unwrap();
+    }
+
+    /// Overwrite the pages `provider`'s calls are on. Reading one of them from here on is a corrupt
+    /// database, so a query that visits rows it has no use for fails instead of only being slow.
+    fn make_unreadable(store: &Db, provider: &str) {
+        /// What a page of rows starts with. The pages above those are left alone: one can have the
+        /// remains of a row in its unused space, and every query needs them.
+        const TABLE_LEAF: u8 = 13;
+
+        let path = store.path(None).unwrap();
+        let mut file = std::fs::read(&path).unwrap();
+        let page_size = usize::from(u16::from_be_bytes([file[16], file[17]]));
+        let mut wiped = 0;
+        for page in file.chunks_mut(page_size) {
+            let mut words = page.windows(provider.len());
+            if page[0] == TABLE_LEAF && words.any(|word| word == provider.as_bytes()) {
+                page.fill(0);
+                wiped += 1;
+            }
+        }
+        assert!(wiped > 0, "{provider} is nowhere in the file");
+        std::fs::write(&path, file).unwrap();
+    }
+
+    #[track_caller]
+    fn ask(endpoint: fn(&Db, &[u8]) -> Response, store: &Db, query: &Value) -> Value {
+        let Response { status, body } = endpoint(store, query.to_string().as_bytes());
+        assert_eq!(status, 200, "{query}: {body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn listed_ids(calls: &Value) -> Vec<i64> {
+        calls["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_window_is_read_without_visiting_the_calls_outside_it() {
+        const DAY: i64 = 86_400_000;
+        let now = now_ms();
+        let (early, middle, late) = (now - 20 * DAY, now - 10 * DAY, now - 60_000);
+
+        for (query, inside, ids) in [
+            (json!({"window": "24h"}), "late", vec![10, 9]),
+            (json!({"until": early}), "early", vec![2, 1]),
+            (
+                json!({"since": middle, "until": middle}),
+                "middle",
+                vec![6, 5],
+            ),
+            (
+                json!({"window": "24h", "provider": "late"}),
+                "late",
+                vec![10, 9],
+            ),
+            (json!({"window": "24h", "errors": true}), "late", vec![]),
+            (json!({"since": now + DAY}), "", vec![]),
+        ] {
+            let (_dir, store) = empty_journal();
+            // A walk along the ids stops at the first one past the window, so the row on either
+            // side of each window stays readable.
+            for (provider, started_at) in [
+                ("early", early),
+                ("early", early),
+                ("between", early + DAY),
+                ("between", middle - DAY),
+                ("middle", middle),
+                ("middle", middle),
+                ("between", middle + DAY),
+                ("between", late - 2 * DAY),
+                ("late", late),
+                ("late", late),
+            ] {
+                record(&store, started_at, provider, "opus");
+            }
+            for provider in ["early", "middle", "late"] {
+                if provider != inside {
+                    make_unreadable(&store, provider);
+                }
+            }
+
+            let calls = ask(llm_calls, &store, &query);
+            assert_eq!(listed_ids(&calls), ids, "{query}");
+            assert_eq!(calls["matched"], ids.len(), "{query}");
+
+            let summary = ask(llm_summary, &store, &query);
+            assert_eq!(summary["read"], ids.len(), "{query}");
+            assert_eq!(summary["matched"], ids.len(), "{query}");
+            assert_eq!(summary["total_rows"], 10, "{query}");
+        }
+    }
+
+    /// A call is journaled when it ends, so one that ran for a long time has a higher id than calls
+    /// that started after it.
+    #[test]
+    fn a_window_holds_every_call_that_started_in_it_whatever_order_they_ended_in() {
+        let (_dir, store) = empty_journal();
+        let starts = [30, 10, 50, 20, 20, 60, 40];
+        for started_at in starts {
+            record(&store, started_at, "anthropic", "opus");
+        }
+
+        let bounds = [None, Some(5), Some(20), Some(35), Some(60), Some(65)];
+        for since in bounds {
+            for until in bounds {
+                let mut ids: Vec<i64> = (1..)
+                    .zip(starts)
+                    .filter(|(_, at)| since.is_none_or(|s| *at >= s))
+                    .filter(|(_, at)| until.is_none_or(|u| *at <= u))
+                    .map(|(id, _)| id)
+                    .collect();
+                ids.reverse();
+
+                let query = json!({"window": "all", "since": since, "until": until, "limit": 3});
+                let calls = ask(llm_calls, &store, &query);
+                assert_eq!(calls["matched"], ids.len(), "{query}");
+                ids.truncate(3);
+                assert_eq!(listed_ids(&calls), ids, "{query}");
+            }
+        }
+    }
+
+    /// The provider menu and the model menu, as the summary of the last hour offers them.
+    fn offered(store: &Db) -> (Value, Value) {
+        let mut summary = ask(llm_summary, store, &json!({"window": "1h"}));
+        (
+            summary["known_providers"].take(),
+            summary["known_models"].take(),
+        )
+    }
+
+    #[test]
+    fn a_new_provider_joins_the_menus_without_the_journal_being_read_again() {
+        let (_dir, store) = empty_journal();
+        for (provider, model) in [
+            ("anthropic", "opus"),
+            ("openai", "gpt"),
+            ("anthropic", "opus"),
+        ] {
+            record(&store, 1, provider, model);
+        }
+        assert_eq!(
+            offered(&store),
+            (json!(["anthropic", "openai"]), json!(["gpt", "opus"]))
+        );
+
+        make_unreadable(&store, "openai");
+        record(&store, 2, "mistral", "large");
+        assert_eq!(
+            offered(&store),
+            (
+                json!(["anthropic", "mistral", "openai"]),
+                json!(["gpt", "large", "opus"])
+            )
+        );
+    }
+
+    /// The gateway retires the oldest rows, and a journal it has emptied hands out its ids again
+    /// from 1.
+    #[test]
+    fn the_menus_offer_only_what_a_pruned_journal_still_holds() {
+        let (_dir, store) = empty_journal();
+        record(&store, 1, "openai", "gpt");
+        record(&store, 2, "anthropic", "opus");
+        record(&store, 3, "anthropic", "haiku");
+        assert_eq!(
+            offered(&store),
+            (
+                json!(["anthropic", "openai"]),
+                json!(["gpt", "haiku", "opus"])
+            )
+        );
+
+        let retire = |ids: &str| {
+            let sql = format!("delete from llm_gateway_requests where id in ({ids})");
+            store.exec(None, &sql, &[]).unwrap();
+        };
+        retire("1, 2");
+        assert_eq!(offered(&store), (json!(["anthropic"]), json!(["haiku"])));
+
+        // Nobody looks while the journal is empty, and by the time somebody does there is another
+        // call under each id that was read before.
+        retire("3");
+        for (provider, model) in [
+            ("groq", "llama"),
+            ("mistral", "large"),
+            ("mistral", "small"),
+            ("xai", "grok"),
+        ] {
+            record(&store, 4, provider, model);
+        }
+        assert_eq!(
+            offered(&store),
+            (
+                json!(["groq", "mistral", "xai"]),
+                json!(["grok", "large", "llama", "small"])
+            )
+        );
+
+        retire("1, 2, 3, 4");
+        assert_eq!(offered(&store), (json!([]), json!([])));
+    }
+
+    #[test]
+    fn a_request_is_measured_in_bytes_in_the_list_and_in_the_detail() {
+        let (_dir, store) = empty_journal();
+        record(&store, 1, "anthropic", "opus");
+        store
+            .exec(
+                None,
+                "update llm_gateway_requests set request_body = 'naïve'",
+                &[],
+            )
+            .unwrap();
+
+        let all = json!({"window": "all"});
+        let calls = ask(llm_calls, &store, &all);
+        assert_eq!(calls["calls"][0]["request_bytes"], 6);
+        let summary = ask(llm_summary, &store, &all);
+        assert_eq!(summary["totals"]["request_bytes"], 6);
+
+        let detail = ask(llm_call, &store, &json!({"id": 1}));
+        assert_eq!(detail["call"]["request_bytes"], 6);
+        assert_eq!(detail["request_chars"], 5);
     }
 }
