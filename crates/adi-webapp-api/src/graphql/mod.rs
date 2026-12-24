@@ -10,6 +10,7 @@ mod knowledge;
 use std::fmt;
 use std::time::Instant;
 
+use adi_acl::RouteRequirement;
 use adi_agents::Agents;
 use adi_events::Events;
 use adi_knowledge::KnowledgeStore;
@@ -17,7 +18,7 @@ use adi_projects::Projects;
 use adi_tasks::{NewTask as StoreNewTask, TaskPatch, Tasks};
 use async_graphql::{
     Context, EmptySubscription, Error as GqlError, InputObject, Json, MergedObject, Object,
-    Request as GqlRequest, Schema, SimpleObject, Variables,
+    Request as GqlRequest, Schema, SimpleObject, Value as GqlValue, Variables,
     http::GraphiQLSource,
     parser::{parse_query, types as ast},
 };
@@ -189,49 +190,100 @@ pub fn classify_live_query(body: &[u8]) -> Option<LiveQueryCadence> {
     })
 }
 
-/// Extract the top-level query field names from a GraphQL JSON request body, for live WS ACL
-/// gating. Returns `None` if the body is invalid or contains a non-query operation.
+/// What a caller must hold to watch `body` over `/api/ws`: the requirement each root field's
+/// resolver would check.
+///
+/// The live hub runs a query without the identity of whoever watches it, so the resolvers refuse
+/// nothing there and only a check of these stands before the answer. Whatever cannot be read off
+/// the root fields is [`RouteRequirement::Unmapped`], which only an unrestricted caller meets: a
+/// fragment at the root, a scoped field that leaves out its resource, anything but a query.
 #[must_use]
-pub fn query_field_names(body: &[u8]) -> Option<Vec<String>> {
-    let payload: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let query = payload.get("query")?.as_str()?;
-    let op_name = payload
-        .get("operationName")
-        .and_then(serde_json::Value::as_str);
-    let doc = parse_query(query).ok()?;
-    let mut fields = Vec::new();
-    match &doc.operations {
-        ast::DocumentOperations::Single(op) => {
-            if op.node.ty != ast::OperationType::Query {
-                return None;
-            }
-            collect_selection_fields(&op.node.selection_set.node, &mut fields);
-        }
-        ast::DocumentOperations::Multiple(ops) => {
-            for (name, op) in ops {
-                if let Some(target) = op_name
-                    && name.as_str() != target
-                {
-                    continue;
-                }
-                if op.node.ty != ast::OperationType::Query {
-                    return None;
-                }
-                collect_selection_fields(&op.node.selection_set.node, &mut fields);
-            }
-        }
-    }
-    (!fields.is_empty()).then_some(fields)
+pub fn live_query_requirements(body: &[u8]) -> Vec<RouteRequirement> {
+    root_field_requirements(body).unwrap_or_else(|| vec![RouteRequirement::Unmapped])
 }
 
-fn collect_selection_fields(set: &ast::SelectionSet, out: &mut Vec<String>) {
-    for item in &set.items {
-        if let ast::Selection::Field(field) = &item.node {
-            let name = field.node.name.node.as_str();
-            if !name.starts_with("__") {
-                out.push(name.to_string());
-            }
+fn root_field_requirements(body: &[u8]) -> Option<Vec<RouteRequirement>> {
+    // Read as `execute_http` reads it, so that this judges the request the executor will run.
+    let request: GqlRequest = serde_json::from_slice(body).ok()?;
+    let doc = parse_query(&request.query).ok()?;
+    let mut requirements = Vec::new();
+    for (name, op) in doc.operations.iter() {
+        if let (Some(name), Some(target)) = (name, request.operation_name.as_deref())
+            && name != target
+        {
+            continue;
         }
+        if op.node.ty != ast::OperationType::Query {
+            return None;
+        }
+        for selection in &op.node.selection_set.node.items {
+            let ast::Selection::Field(field) = &selection.node else {
+                return None;
+            };
+            let name = field.node.name.node.as_str();
+            if name.starts_with("__") {
+                continue;
+            }
+            let resource = match scope_argument(name) {
+                Some(path) => Some(argument_text(
+                    path,
+                    &field.node,
+                    &op.node,
+                    &request.variables,
+                )?),
+                None => None,
+            };
+            requirements.push(field_requirement(false, name, resource.as_deref()));
+        }
+    }
+    Some(requirements)
+}
+
+/// Where a root query field names the resource its resolver hands [`require_acl`]: an argument,
+/// then a field of that input object. `None` for a field whose resolver names no resource.
+fn scope_argument(field: &str) -> Option<&'static [&'static str]> {
+    match field {
+        "project" => Some(&["id"]),
+        "agent" => Some(&["name"]),
+        "messageSteps" => Some(&["agent"]),
+        "conversation" => Some(&["input", "agent"]),
+        "knowledgeNotes" | "knowledgeNote" => Some(&["base"]),
+        "similarKnowledgeNotes" => Some(&["input", "base"]),
+        _ => None,
+    }
+}
+
+/// The string at `path` in the arguments of `field`, with variables filled in as the executor
+/// fills them in.
+fn argument_text(
+    path: &[&str],
+    field: &ast::Field,
+    op: &ast::OperationDefinition,
+    variables: &Variables,
+) -> Option<String> {
+    let (argument, inner) = path.split_first()?;
+    let mut value = field
+        .get_argument(argument)?
+        .node
+        .clone()
+        .into_const_with(|name| {
+            op.variable_definitions
+                .iter()
+                .find(|def| def.node.name.node == name)
+                .and_then(|def| variables.get(&name).or_else(|| def.node.default_value()))
+                .cloned()
+                .ok_or(())
+        })
+        .ok()?;
+    for key in inner {
+        let GqlValue::Object(mut fields) = value else {
+            return None;
+        };
+        value = fields.swap_remove(*key)?;
+    }
+    match value {
+        GqlValue::String(text) => Some(text),
+        _ => None,
     }
 }
 
@@ -335,15 +387,22 @@ pub(crate) fn require_acl(
     let app = app_ctx(ctx)?;
     let acl =
         crate::handlers::resolve_caller_acl(app.projects.config(), Some(caller.as_fleet_sender()));
-    let req = adi_acl::graphql_requirement(
+    field_requirement(is_mutation, field, resource)
+        .check(&acl)
+        .map_err(GqlError::new)
+}
+
+/// The ACL requirement of one root field. The resource is trimmed because the lookups behind the
+/// fields trim it too, so a rule about `x` has to hold for `" x"`.
+fn field_requirement(is_mutation: bool, field: &str, resource: Option<&str>) -> RouteRequirement {
+    adi_acl::graphql_requirement(
         is_mutation,
         field,
         resource
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
-    );
-    req.check(&acl).map_err(GqlError::new)
+    )
 }
 
 pub(crate) async fn run_blocking<T, E, F>(work: F) -> async_graphql::Result<T>
@@ -1091,6 +1150,13 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use adi_acl::AclPolicy;
+    use adi_config::Config;
+    use adi_mesh::fleet::{FleetRegistry, NodeRecord, Role};
+    use async_graphql::{Positioned, parser::parse_schema};
+
     use super::test_support::test_schema;
     use super::*;
 
@@ -1246,6 +1312,126 @@ mod tests {
         assert_eq!(get_resp.status, 200);
         let json: serde_json::Value = serde_json::from_str(&get_resp.body).expect("json");
         assert_eq!(json["data"]["health"]["ok"], true);
+    }
+
+    type Types = HashMap<String, ast::TypeKind>;
+
+    fn arguments(takes: &[Positioned<ast::InputValueDefinition>], types: &Types) -> String {
+        let given: Vec<String> = takes
+            .iter()
+            .map(|takes| {
+                let value = literal(&takes.node.ty.node.base, types);
+                format!("{}: {value}", takes.node.name.node)
+            })
+            .collect();
+        given.join(", ")
+    }
+
+    fn literal(ty: &ast::BaseType, types: &Types) -> String {
+        let name = match ty {
+            ast::BaseType::List(item) => return format!("[{}]", literal(&item.base, types)),
+            ast::BaseType::Named(name) => name.as_str(),
+        };
+        match (name, types.get(name)) {
+            ("Int" | "Float", _) => "1".to_string(),
+            ("Boolean", _) => "true".to_string(),
+            (_, Some(ast::TypeKind::InputObject(input))) => {
+                format!("{{ {} }}", arguments(&input.fields, types))
+            }
+            _ => "\"secret\"".to_string(),
+        }
+    }
+
+    /// A query for each root field the schema has, with every argument given and every string in
+    /// them `secret`, which is then the name of whatever resource a resolver checks.
+    fn one_query_per_root_field() -> Vec<String> {
+        let schema = parse_schema(schema_sdl()).expect("the exported schema");
+        let types: Types = schema
+            .definitions
+            .into_iter()
+            .filter_map(|definition| match definition {
+                ast::TypeSystemDefinition::Type(def) => {
+                    Some((def.node.name.node.to_string(), def.node.kind))
+                }
+                _ => None,
+            })
+            .collect();
+        let ast::TypeKind::Object(root) = &types["QueryRoot"] else {
+            panic!("the query root is an object");
+        };
+        root.fields
+            .iter()
+            .map(|field| {
+                let field = &field.node;
+                let given = match arguments(&field.arguments, &types) {
+                    none if none.is_empty() => none,
+                    given => format!("({given})"),
+                };
+                let mut ty = &field.ty.node.base;
+                while let ast::BaseType::List(item) = ty {
+                    ty = &item.base;
+                }
+                let selected = match types.get(&ty.to_string()) {
+                    Some(ast::TypeKind::Object(_)) => " { __typename }",
+                    _ => "",
+                };
+                format!("{{ {}{given}{selected} }}", field.name.node)
+            })
+            .collect()
+    }
+
+    /// The live hub checks [`live_query_requirements`] and the resolvers check for themselves, so
+    /// a field the two disagree on is one a peer can watch but not query, or the reverse.
+    #[tokio::test]
+    async fn a_live_query_is_refused_exactly_when_its_resolver_refuses_it() {
+        let (dir, schema) = test_schema();
+        let store = Config::with_root(dir.path().to_path_buf());
+        let caller = GraphqlCaller {
+            petname: "laptop-b".to_string(),
+            nickname: "laptop-b".to_string(),
+            user: "igor".to_string(),
+            user_scope: None,
+        };
+        let queries = one_query_per_root_field();
+        let secret = || vec!["*@secret".to_string()];
+        for (preset, allow, deny) in [
+            ("minimal", Vec::new(), Vec::new()),
+            ("minimal", secret(), Vec::new()),
+            ("viewer", Vec::new(), secret()),
+            ("viewer", Vec::new(), Vec::new()),
+        ] {
+            let mut registry = FleetRegistry::default();
+            registry.nodes.insert(
+                caller.petname.clone(),
+                NodeRecord {
+                    key: "a".repeat(52),
+                    nickname: caller.nickname.clone(),
+                    role: Role::Member,
+                    acl: AclPolicy {
+                        preset: Some(preset.to_string()),
+                        allow: allow.clone(),
+                        deny: deny.clone(),
+                    },
+                    ..NodeRecord::default()
+                },
+            );
+            registry.save_to(&store).expect("save");
+            let acl = crate::handlers::resolve_caller_acl(&store, Some(caller.as_fleet_sender()));
+
+            for query in &queries {
+                let body = serde_json::json!({ "query": query }).to_string();
+                let answer = execute_http(&schema, body.as_bytes(), Some(caller.clone())).await;
+                let refused = live_query_requirements(body.as_bytes())
+                    .iter()
+                    .any(|needed| needed.check(&acl).is_err());
+                assert_eq!(
+                    refused,
+                    answer.body.contains("access denied"),
+                    "{query} for {preset} +{allow:?} -{deny:?}: {}",
+                    answer.body
+                );
+            }
+        }
     }
 
     #[tokio::test]

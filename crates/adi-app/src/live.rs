@@ -171,6 +171,9 @@ impl ConnSender {
 
 /// Check whether `sender` is allowed to watch `watch` over `/api/ws`.
 /// Returns `Some((status, json_body))` when denied.
+///
+/// [`compute`] runs the read as this machine's owner, not as the sender, so nothing past this
+/// point refuses it.
 fn watch_acl_refusal(
     store: &adi_config::Config,
     sender: Option<&ConnSender>,
@@ -188,10 +191,9 @@ fn watch_acl_refusal(
         return Some((refusal.status, refusal.body));
     }
     if watch.method == "POST" && route_path == "/api/graphql" {
-        let fields = adi_webapp_api::graphql::query_field_names(watch.body.as_bytes())?;
         let acl = crate::handlers::resolve_caller_acl(store, Some(sender.as_fleet_sender()));
-        for field in fields {
-            if let Err(msg) = adi_acl::graphql_requirement(false, &field, None).check(&acl) {
+        for needed in adi_webapp_api::graphql::live_query_requirements(watch.body.as_bytes()) {
+            if let Err(msg) = needed.check(&acl) {
                 let refusal = crate::handlers::error(403, &msg);
                 return Some((refusal.status, refusal.body));
             }
@@ -600,7 +602,12 @@ async fn take_subscription<W: tokio::io::AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    use adi_acl::AclPolicy;
+    use adi_mesh::fleet::{FleetRegistry, NodeRecord, Role};
+    use serde_json::json;
+
     use super::*;
+    use crate::node::fake::Store;
 
     fn watch(method: &str, path: &str, body: &str) -> Watch {
         Watch {
@@ -608,6 +615,244 @@ mod tests {
             path: path.into(),
             body: body.into(),
         }
+    }
+
+    fn graphql(query: &str, variables: &Value) -> Watch {
+        let body = json!({ "query": query, "variables": variables }).to_string();
+        watch("POST", "/api/graphql", &body)
+    }
+
+    /// A store whose fleet registry holds one peer, filed with this role and these ACL rules.
+    fn paired(tag: &str, role: Role, preset: &str, allow: &[&str], deny: &[&str]) -> Store {
+        let store = Store::new(tag);
+        let rules = |rules: &[&str]| rules.iter().map(ToString::to_string).collect();
+        let mut registry = FleetRegistry::default();
+        registry.nodes.insert(
+            "laptop-b".to_string(),
+            NodeRecord {
+                key: "a".repeat(52),
+                nickname: "laptop-b".to_string(),
+                role,
+                acl: AclPolicy {
+                    preset: Some(preset.to_string()),
+                    allow: rules(allow),
+                    deny: rules(deny),
+                },
+                ..NodeRecord::default()
+            },
+        );
+        registry.save_to(&store.0).expect("save");
+        store
+    }
+
+    /// Whether the peer in `store` is refused a query that the hub would otherwise run for it.
+    fn refuses(store: &Store, query: &str, variables: &Value) -> bool {
+        let watch = graphql(query, variables);
+        assert!(
+            watchable(&watch.method, &watch.path, &watch.body).is_some(),
+            "the hub does not watch {query}"
+        );
+        let peer = ConnSender {
+            petname: "laptop-b".to_string(),
+            nickname: "laptop-b".to_string(),
+            user: "igor".to_string(),
+        };
+        let refusal = watch_acl_refusal(&store.0, Some(&peer), &watch);
+        if let Some((status, body)) = &refusal {
+            assert_eq!(*status, 403, "{body}");
+        }
+        assert_eq!(
+            watch_acl_refusal(&store.0, None, &watch),
+            None,
+            "a local connection is never refused"
+        );
+        refusal.is_some()
+    }
+
+    #[test]
+    fn a_fragment_at_the_root_does_not_carry_a_query_past_the_acl() {
+        let queries = [
+            "{ ... { agentsState { agents { name } } } }",
+            "{ ... on QueryRoot { agentsState { agents { name } } } }",
+            "{ ...All } fragment All on QueryRoot { agentsState { agents { name } } }",
+            "{ health { ok } ... { agentsState { agents { name } } } }",
+        ];
+        let minimal = paired("live-fragment", Role::Member, "minimal", &[], &[]);
+        for query in queries {
+            assert!(refuses(&minimal, query, &json!({})), "{query}");
+        }
+        assert!(!refuses(&minimal, "{ health { ok } }", &json!({})));
+
+        let admin = paired("live-fragment-admin", Role::Admin, "admin", &[], &[]);
+        for query in queries {
+            assert!(
+                !refuses(&admin, query, &json!({})),
+                "a peer that may read everything has nothing to be refused: {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_scoped_to_one_resource_holds_for_a_watch_of_it() {
+        let store = paired(
+            "live-scoped-deny",
+            Role::Member,
+            "member",
+            &[],
+            &[
+                "agents:read@secret",
+                "knowledge:read@secret",
+                "projects:read@secret",
+            ],
+        );
+        for (query, variables) in [
+            (r#"{ agent(name: "NAME") { name } }"#, json!({})),
+            (r#"{ project(id: " NAME ") { id } }"#, json!({})),
+            (r#"{ knowledgeNotes(base: "NAME") { base } }"#, json!({})),
+            (
+                r#"{ knowledgeNote(base: "NAME", id: "n") { id } }"#,
+                json!({}),
+            ),
+            (
+                r#"{ similarKnowledgeNotes(input: { base: "NAME", id: "n" }) { id } }"#,
+                json!({}),
+            ),
+            (
+                r#"{ messageSteps(agent: "NAME", runId: "r", turn: 0, from: 0, to: 1) }"#,
+                json!({}),
+            ),
+            (
+                r#"{ health { ok } chat: conversation(input: { agent: "NAME", runId: "r" }) { id } }"#,
+                json!({}),
+            ),
+            (
+                "query($input: ConversationViewInput!) { conversation(input: $input) { id } }",
+                json!({ "input": { "agent": "NAME", "runId": "r" } }),
+            ),
+            (
+                "query($agent: String!, $limit: Int) {
+                    conversation(input: { agent: $agent, runId: \"r\", limit: $limit }) { id }
+                }",
+                json!({ "agent": "NAME" }),
+            ),
+            (
+                r#"query($name: String! = "NAME") { agent(name: $name) { name } }"#,
+                json!({}),
+            ),
+        ] {
+            let named = |name: &str| {
+                let variables = variables.to_string().replace("NAME", name);
+                (
+                    query.replace("NAME", name),
+                    serde_json::from_str(&variables).expect("variables"),
+                )
+            };
+            let (secret, variables) = named("secret");
+            assert!(refuses(&store, &secret, &variables), "{secret} {variables}");
+            let (other, variables) = named("writer");
+            assert!(!refuses(&store, &other, &variables), "{other} {variables}");
+        }
+        assert!(!refuses(&store, "{ tasks { id } }", &json!({})));
+    }
+
+    /// Every query the panel ships, by name, each with all the shipped fragments behind it.
+    fn stock_queries() -> Vec<(String, String)> {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/primary-ui/frontend/src/graphql/operations"
+        );
+        let (mut queries, mut fragments) = (Vec::new(), String::new());
+        for entry in std::fs::read_dir(dir).expect("the panel's operations") {
+            let text = std::fs::read_to_string(entry.expect("entry").path()).expect("operations");
+            // Prettier leaves a brace in the first column only where a definition ends.
+            for definition in text.split_inclusive("\n}\n") {
+                let opening = definition
+                    .lines()
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
+                    .expect("a definition");
+                let mut words = opening.split(|c: char| !c.is_alphanumeric());
+                match (words.next(), words.next()) {
+                    (Some("query"), Some(name)) => {
+                        queries.push((name.to_string(), definition.to_string()));
+                    }
+                    (Some("fragment"), _) => fragments.push_str(definition),
+                    (Some("mutation"), _) => {}
+                    _ => panic!("not an operation: {opening}"),
+                }
+            }
+        }
+        queries.sort();
+        for (_, query) in &mut queries {
+            query.push_str(&fragments);
+        }
+        queries
+    }
+
+    /// What the panel sends along with a stock query.
+    fn stock_variables(query: &str) -> Value {
+        match query {
+            "Agent" => json!({ "name": "writer" }),
+            "Conversations" => json!({ "agents": ["writer"], "hidden": false, "chatLimit": 5 }),
+            "ActiveThreads" => json!({ "recentMs": 43_200_000, "hidden": false }),
+            "Conversation" => json!({
+                "input": { "agent": "writer", "runId": "r1", "limit": 40, "hiddenEvents": ["tool"] }
+            }),
+            "MessageSteps" => {
+                json!({ "agent": "writer", "runId": "r1", "turn": 2, "from": 0, "to": 9 })
+            }
+            "Project" => json!({ "id": "site" }),
+            "TaskDetail" | "TaskComments" => json!({ "id": "7" }),
+            "KnowledgeNotes" => json!({ "base": "global/notes", "limit": 50 }),
+            "KnowledgeNote" => json!({ "base": "global/notes", "id": "n1" }),
+            "SearchKnowledge" => json!({ "input": { "query": "mesh", "limit": 10 } }),
+            "SimilarKnowledgeNotes" => json!({ "input": { "base": "global/notes", "id": "n1" } }),
+            "SimilarKnowledgePairs" | "KnowledgeSimilarityMap" => {
+                json!({ "input": { "bases": ["global/notes"], "minScore": 0.8 } })
+            }
+            _ => json!({}),
+        }
+    }
+
+    /// The panel stops polling what it watches and does not react to a refused watch, so a stock
+    /// query refused by mistake is a list that silently stops updating.
+    #[test]
+    fn no_stock_query_is_refused_to_a_peer_that_may_read_it() {
+        let queries = stock_queries();
+        let viewer = paired("live-stock-viewer", Role::Member, "viewer", &[], &[]);
+        for (name, query) in &queries {
+            assert!(!refuses(&viewer, query, &stock_variables(name)), "{name}");
+        }
+
+        let scoped = paired(
+            "live-stock-scoped",
+            Role::Member,
+            "minimal",
+            &[
+                "agents:read@writer",
+                "knowledge:read@global/notes",
+                "projects:read@site",
+            ],
+            &[],
+        );
+        let allowed: Vec<&str> = queries
+            .iter()
+            .filter(|(name, query)| !refuses(&scoped, query, &stock_variables(name)))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            allowed,
+            [
+                "Agent",
+                "Conversation",
+                "Health",
+                "KnowledgeNote",
+                "KnowledgeNotes",
+                "MessageSteps",
+                "Project",
+                "SimilarKnowledgeNotes",
+            ],
+            "a peer granted one agent, one base and one project reads those and nothing wider"
+        );
     }
 
     #[test]
