@@ -760,6 +760,21 @@ impl Agents {
     /// # Errors
     /// Returns name validation or manifest decoding errors.
     pub fn get(&self, name: &str) -> Result<Option<StoredAgent>> {
+        self.get_sharing_catalog(name, &mut None)
+    }
+
+    /// [`Self::get`] for a caller reading several definitions in one pass: the backend registry
+    /// is read at most once between them — the first time a definition needs it — rather than
+    /// once per definition, which is the sharing [`Self::list`] already does for itself.
+    /// `catalog` starts as `None` and is the caller's to keep for as long as the pass lasts.
+    ///
+    /// # Errors
+    /// Returns name validation or manifest decoding errors.
+    pub(crate) fn get_sharing_catalog(
+        &self,
+        name: &str,
+        catalog: &mut Option<BTreeMap<String, llm::LlmBackendManifest>>,
+    ) -> Result<Option<StoredAgent>> {
         validate_name(name)?;
         let file = self.agent_file(name);
         if !file.exists() {
@@ -770,7 +785,11 @@ impl Agents {
         // the chain, and this is where a definition gets it. Only when it is missing *and* there is
         // a chain to get it from, so an unmigrated definition costs nothing extra to read.
         if needs_runtime(&manifest) {
-            hydrate_runtime(&mut manifest, &self.backend_catalog()?);
+            let catalog = match catalog.as_ref() {
+                Some(catalog) => catalog,
+                None => catalog.insert(self.backend_catalog()?),
+            };
+            hydrate_runtime(&mut manifest, catalog);
         }
         Ok(Some(Agent {
             name: name.to_string(),

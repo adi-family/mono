@@ -50,7 +50,7 @@
 //! pending. A `Running` task whose log has gone silent for an hour gets its own, separate ask
 //! ([`SILENCE_ALARM_SECS`]) and is never auto-relaunched.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use adi_config::now_unix;
 
@@ -104,11 +104,22 @@ pub fn tick(agents: &Agents) -> Vec<Dispatched> {
     // One `Agents::runs` per agent per tick, however many of its tasks are being considered — the
     // same listing the panel already pays for, shared rather than repeated.
     let mut runs_cache: HashMap<String, Vec<RunInfo>> = HashMap::new();
+    // The same sharing for the definition itself, and for the backend registry behind it. Read
+    // per task instead, a store with a few hundred ready tasks spread over a handful of agents
+    // re-parsed each agent's manifest — and every backend's, to hydrate its runtime — once per
+    // task, every second: measured at 225 ms of CPU a tick on a live control panel.
+    let mut assignees: HashMap<String, Option<StoredAgent>> = HashMap::new();
+    let mut catalog = None;
     ready_tasks(&tasks)
         .into_iter()
         .filter_map(|task| {
-            let agent = assigned_opted_in_agent(agents, &task)?;
-            process_one(agents, &tasks, &task, &agent, &mut runs_cache, now)
+            let assignee = task.assignee.as_deref()?;
+            if !assignees.contains_key(assignee) {
+                let agent = opted_in_agent(agents, assignee, &mut catalog);
+                assignees.insert(assignee.to_string(), agent);
+            }
+            let agent = assignees.get(assignee)?.as_ref()?;
+            process_one(agents, &tasks, &task, agent, &mut runs_cache, now)
         })
         .collect()
 }
@@ -123,12 +134,19 @@ fn ready_tasks(tasks: &adi_tasks::Tasks) -> Vec<adi_tasks::Task> {
         .collect()
 }
 
-/// The agent `task` is assigned to, if it is one this build may dispatch to at all: a known
+/// The agent a task's `assignee` names, if it is one this build may dispatch to at all: a known
 /// agent (not a person), opted in, and on a backend that can be sent a task (never an interactive
-/// pty — there is no run to track a message into).
-fn assigned_opted_in_agent(agents: &Agents, task: &adi_tasks::Task) -> Option<StoredAgent> {
-    let assignee = task.assignee.as_deref()?;
-    let agent = agents.get(assignee).ok().flatten()?;
+/// pty — there is no run to track a message into). `catalog` is the tick's shared read of the
+/// backend registry (see [`tick`]).
+fn opted_in_agent(
+    agents: &Agents,
+    assignee: &str,
+    catalog: &mut Option<BTreeMap<String, crate::llm::LlmBackendManifest>>,
+) -> Option<StoredAgent> {
+    let agent = agents
+        .get_sharing_catalog(assignee, catalog)
+        .ok()
+        .flatten()?;
     if !agent.manifest.dispatch || !capabilities(agent.manifest.runtime()).answerable {
         return None;
     }
@@ -590,6 +608,53 @@ mod tests {
         assert_eq!(goals.len(), 1);
         assert_eq!(goals[0].text, format!("task {} is done", task.id));
         assert_eq!(goals[0].set_by, StoreSetBy::Automation);
+
+        cleanup(&agents);
+    }
+
+    /// A definition is read once per assignee per tick rather than once per task, so what the
+    /// first task learned about its assignee is what every later one is told. That must not
+    /// change any decision: each task of an opted-in agent is still considered, a person's task
+    /// between them is still left alone, and an agent that has not opted in is turned away for
+    /// every one of its tasks, not just the first.
+    #[test]
+    fn every_ready_task_of_one_assignee_is_decided_the_same_way_in_one_tick() {
+        let (agents, tasks) = scratch("shared-assignee");
+        worker(&agents, "solver", true);
+        worker(&agents, "bystander", false);
+        let assign = |title: &str, assignee: &str| {
+            let task = tasks
+                .create(title.into(), None, None, None, None, Some("/tmp".into()))
+                .expect("create")
+                .task;
+            tasks
+                .update(
+                    &task.id,
+                    adi_tasks::TaskPatch {
+                        assignee: Some(assignee.into()),
+                        ..adi_tasks::TaskPatch::default()
+                    },
+                )
+                .expect("assign");
+            task.id
+        };
+        let first = assign("ship it", "solver");
+        assign("file the report", "igor");
+        assign("not theirs to take", "bystander");
+        assign("nor is this one", "bystander");
+        let second = assign("ship the other one", "solver");
+
+        let mut dispatched: Vec<String> = tick(&agents)
+            .into_iter()
+            .map(|d| {
+                assert_eq!(d.agent, "solver");
+                d.task_id
+            })
+            .collect();
+        dispatched.sort();
+        let mut expected = vec![first, second];
+        expected.sort();
+        assert_eq!(dispatched, expected);
 
         cleanup(&agents);
     }
