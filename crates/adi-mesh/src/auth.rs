@@ -324,6 +324,11 @@ fn sanitize_realm(realm: &str) -> String {
 /// [`parse_basic_credentials`] does: past it is body, where a line that looks like a header is
 /// just bytes.
 ///
+/// It relies on `head` being well-formed, as every head is by the time the gateway strips one. That
+/// leaves the header itself to remove, in any case and however often it is repeated. A malformed
+/// line that only resembles the header is copied like any other, and a service that repairs such a
+/// line would read the header after all.
+///
 /// `name` is matched case-insensitively and must be given in lowercase.
 #[must_use]
 pub fn strip_header(head: &[u8], name: &[u8]) -> Vec<u8> {
@@ -351,6 +356,9 @@ pub fn strip_header(head: &[u8], name: &[u8]) -> Vec<u8> {
 
 /// Whether a header line names `name`, by the same rules [`parse_basic_credentials_in`] matches
 /// by — so a line it would have read is a line this removes.
+///
+/// Exact but for case, so a padded or folded name is not a match. That is enough only in a
+/// well-formed head, which has none — see [`strip_header`].
 fn is_header_named(line: &[u8], name: &[u8]) -> bool {
     let Some(colon) = line.iter().position(|&b| b == b':') else {
         return false;

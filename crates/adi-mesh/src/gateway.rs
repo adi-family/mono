@@ -26,7 +26,8 @@
 //! node strips it again before the service sees it — along with `Authorization`, but only in the
 //! case where *that* header is what verified as the mesh credential, so a fronted app's own
 //! `Bearer` token still arrives untouched ([`authenticated`]). A head with no end can have nothing
-//! added to it, so it is answered here and goes no further ([`HeadProblem`]).
+//! added to it, and in a malformed one a service may find a header the gateway did not. Both are
+//! answered here and go no further ([`HeadProblem`]).
 //!
 //! **Authorization comes before resolution.** [`admit`] asks "may this peer have `nosh`?" before
 //! it asks "do we serve `nosh`?", so an unpaired peer learns nothing about which services exist
@@ -1146,7 +1147,7 @@ async fn handle_client(mut tcp: TcpStream, gateway: &Arc<Gateway>) -> anyhow::Re
     if head.is_empty() {
         return Ok(()); // The client hung up before sending anything.
     }
-    // The stored password cannot be attached to it, and the node would refuse it anyway.
+    // The node would refuse it too, and an older one might pass it on to its service.
     if let Some(problem) = HeadProblem::of(&head) {
         debug!(?problem, "gateway: request head refused");
         refuse_head(&mut tcp, problem).await?;
@@ -1677,34 +1678,68 @@ async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Vec<u8>> 
     Ok(buf)
 }
 
-/// Has the head's terminating blank line arrived? Searched over the whole buffer so a `\r\n\r\n`
-/// split across two reads still counts.
+/// Has the head's terminating blank line arrived?
 fn head_complete(buf: &[u8]) -> bool {
-    buf.windows(4).any(|w| w == b"\r\n\r\n")
+    head_end(buf).is_some()
+}
+
+/// Where the `\r\n\r\n` that ends the head stands. Searched over the whole buffer so one split
+/// across two reads still counts.
+fn head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// Whether a service finds the same headers in `head` as the gateway does. `head` is given without
+/// the blank line that ends it: past that is body, which may hold anything.
+///
+/// Readers differ over a line that is not a name directly followed by a colon, and over a bare CR,
+/// a bare LF and a NUL: one skips the line, another repairs it into the header it resembles. The
+/// gateway takes a sender's headers out by their exact names ([`auth::strip_header`]), so a
+/// repaired one would get past it. RFC 9112 (§2.2, §5.1, §5.2) requires or allows refusing every
+/// such head, and browsers and HTTP libraries do not write them.
+fn well_formed(head: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(head);
+    let lines = text.split("\r\n");
+    !lines
+        .clone()
+        .any(|line| line.contains(['\r', '\n', '\0']))
+        // `skip(1)`: the request line is not a header.
+        && lines
+            .skip(1)
+            .all(|line| line.split_once(':').is_some_and(|(name, _)| is_token(name)))
+}
+
+/// Whether `name` is an RFC 9110 §5.6.2 `token`, the only form a header's name can take.
+fn is_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// Why the gateway answers a request itself instead of passing it on: its head cannot carry what
 /// has to be added to it — the sender's identity on the node side, the stored password on the
-/// calling side.
+/// calling side — or would not mean the same to the service as it does here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeadProblem {
     /// No blank line within [`MAX_HEAD`].
     TooLarge,
     /// The sender stopped before the blank line.
     CutShort,
+    /// It arrived whole, and is not [`well_formed`].
+    Malformed,
     /// It arrived whole, and still would not take the sender's identity ([`with_identity`]).
     Unattributable,
 }
 
 impl HeadProblem {
-    /// What is wrong with `head` as [`read_head`] returned it; `None` when it has its end.
+    /// What is wrong with `head` as [`read_head`] returned it; `None` when it can go on.
     fn of(head: &[u8]) -> Option<Self> {
-        if head_complete(head) {
-            None
-        } else if head.len() >= MAX_HEAD {
-            Some(Self::TooLarge)
-        } else {
-            Some(Self::CutShort)
+        match head_end(head) {
+            Some(end) if well_formed(&head[..end]) => None,
+            Some(_) => Some(Self::Malformed),
+            None if head.len() >= MAX_HEAD => Some(Self::TooLarge),
+            None => Some(Self::CutShort),
         }
     }
 
@@ -1720,6 +1755,11 @@ impl HeadProblem {
             Self::CutShort => (
                 "400 Bad Request",
                 "the request stopped before its headers ended.",
+            ),
+            Self::Malformed => (
+                "400 Bad Request",
+                "a line in the request's headers is not a header name directly followed by a \
+                 colon, or holds a stray line break or a NUL.",
             ),
             Self::Unattributable => (
                 "400 Bad Request",
@@ -1857,8 +1897,7 @@ fn truthy(raw: Option<&str>) -> bool {
 /// rather than the head as it came, because nothing downstream can tell that a header is missing.
 ///
 /// Everything else is copied byte for byte — the request line, the other headers in their order,
-/// and any body bytes that arrived with the head. Directly below the request line, so that no line
-/// of the sender's comes first and ends the head early for a service that reads bare LFs.
+/// and any body bytes that arrived with the head.
 fn with_header(head: &[u8], name: &str, value: &str) -> Option<Vec<u8>> {
     if !head_complete(head) || value.contains(['\r', '\n', '\0']) {
         return None;
@@ -2708,22 +2747,133 @@ mod tests {
         }
     }
 
+    /// The gateway takes a sender's identity headers out by their exact names. A service that
+    /// repairs a malformed line into the header it resembles would read a petname from it that the
+    /// gateway never vouched for, so a head with one goes no further.
+    #[tokio::test]
+    async fn a_malformed_head_is_answered_and_not_forwarded() {
+        let credential = mesh_basic("igor", "hunter2");
+        // Everything `str::trim` takes off either end of a name. A CR or an LF among them is a bare
+        // one, and a leading space or tab continues the line above it.
+        let padded = ('\0'..=char::MAX)
+            .filter(|c| c.is_whitespace())
+            .flat_map(|c| {
+                [
+                    format!("X-Adi-Fleet-Petname{c}: other"),
+                    format!("{c}X-Adi-Fleet-Petname: other"),
+                ]
+            });
+        let lines = [
+            // JavaScript's `trim` takes this one off too, and C ends a string at the next.
+            "X-Adi-Fleet-Petname\u{feff}: other",
+            "X-Adi-Fleet-Petname\0: other",
+            "X-Adi-Fleet Petname: other",
+            "X-Adi-Fleet-Petname",
+            ": other",
+            "X-Note: a\nX-Adi-Fleet-Petname: other",
+            "X-Note: a\rX-Adi-Fleet-Petname: other",
+            "X-Note: a\0",
+        ];
+        let heads = padded
+            .chain(lines.map(str::to_string))
+            .map(|line| {
+                let extra = format!("{credential}{line}\r\n");
+                get_head("app.laptop-b.n.adi", "/", &extra)
+            })
+            .chain([
+                // Continues the last header the gateway writes, which is the petname.
+                format!("GET / HTTP/1.1\r\n -2\r\nHost: app.laptop-b.n.adi\r\n{credential}\r\n"),
+                format!("GET / HTTP/1.1\nHost: app.laptop-b.n.adi\r\n{credential}\r\n"),
+                format!("GET /\0 HTTP/1.1\r\nHost: app.laptop-b.n.adi\r\n{credential}\r\n"),
+                // Taking the credential out would take the end of this head with it.
+                format!("GET / HTTP/1.1\r\nHost: app.laptop-b.n.adi\n{credential}\r\n"),
+            ]);
+        for head in heads {
+            assert_refused(
+                &format!("{head:?}"),
+                "400 Bad Request",
+                answered_and_forwarded(paired_peer(), &head).await,
+            );
+        }
+    }
+
+    /// What refusing malformed heads must not cost anybody: these arrive byte for byte.
+    #[tokio::test]
+    async fn a_well_formed_head_arrives_whole_with_the_senders_identity() {
+        let credential = mesh_basic("igor", "hunter2");
+        for (what, headers, body) in [
+            (
+                "a browser loading a page",
+                "Connection: keep-alive\r\nCache-Control: max-age=0\r\n\
+                 sec-ch-ua: \"Chromium\";v=\"142\", \"Not_A Brand\";v=\"99\"\r\n\
+                 sec-ch-ua-mobile: ?0\r\nUpgrade-Insecure-Requests: 1\r\n\
+                 User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/142.0.0.0\r\n\
+                 Accept: text/html,application/xhtml+xml;q=0.9,*/*;q=0.8\r\n\
+                 Accept-Language: uk-UA,uk;q=0.9\r\nCookie: a=1; b=\"x: y\"\r\n",
+                "",
+            ),
+            (
+                "a WebSocket handshake",
+                "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Origin: http://app.laptop-b.n.adi\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
+                "",
+            ),
+            (
+                "UTF-8 in a value",
+                "X-Adi-Filename: \u{437}\u{432}\u{456}\u{442}\u{a0}\u{2014} caf\u{e9}.pdf\r\n",
+                "",
+            ),
+            (
+                "an empty value, and a name made of every kind of token character",
+                "X-Empty:\r\n!#$%&'*+-.^_`|~09AZaz:1\r\n",
+                "",
+            ),
+            (
+                "a body with everything a head may not have",
+                "Content-Length: 52\r\n",
+                "\n\0\r X-Adi-Fleet-Petname : a\r\n\r\nno colon\r\n: no name\r\n",
+            ),
+        ] {
+            let extra = format!("{credential}{headers}");
+            let request = get_head("app.laptop-b.n.adi", "/", &extra) + body;
+            let (answer, forwarded) = answered_and_forwarded(paired_peer(), &request).await;
+            assert_eq!(answer, "", "{what}: forwarded, not answered");
+            assert_eq!(
+                forwarded,
+                with_fleet_headers(&request.replace(&credential, ""), "laptop-a", "igor"),
+                "{what}"
+            );
+        }
+    }
+
+    /// Naming a header twice is well-formed, so these are for the strip to take out: every copy,
+    /// in any case, wherever it stands.
+    #[tokio::test]
+    async fn every_copy_of_an_identity_header_gives_way_to_the_gateways_own() {
+        let copies = "X-Adi-Fleet-Petname: other\r\nx-adi-fleet-petname:other\r\n\
+                      X-ADI-FLEET-PETNAME:\tother\r\nx-adi-fleet-node: other\r\n\
+                      X-Adi-Fleet-Node:other\r\nX-Adi-Fleet-User: other\r\n\
+                      x-Adi-fleet-User: other\r\n";
+        let request = |credential: &str, copies: &str| {
+            format!(
+                "GET / HTTP/1.1\r\n{copies}Host: app.laptop-b.n.adi\r\n{credential}{copies}\r\n"
+            )
+        };
+        let sent = request(&mesh_basic("igor", "hunter2"), copies);
+        let (answer, forwarded) = answered_and_forwarded(paired_peer(), &sent).await;
+        assert_eq!(answer, "", "forwarded, not answered");
+        assert_eq!(
+            forwarded,
+            with_fleet_headers(&request("", ""), "laptop-a", "igor")
+        );
+    }
+
     /// A head that arrived whole can still fail to take the identity, and failing has to mean the
     /// request is refused: a service cannot tell "not attached" from "nobody to attach".
     #[tokio::test]
     async fn a_request_the_identity_cannot_be_attached_to_is_not_forwarded() {
-        // The credential's line is the last one, and the line above it ends in a bare LF — so
-        // taking the credential out takes the end of the head with it.
-        let unended_by_the_strip = format!(
-            "GET / HTTP/1.1\r\nHost: app.laptop-b.n.adi\n{}\r\n",
-            mesh_basic("igor", "hunter2")
-        );
-        assert_refused(
-            "a head the strip leaves without an end",
-            "400 Bad Request",
-            answered_and_forwarded(paired_peer(), &unended_by_the_strip).await,
-        );
-
         // A nickname is whatever the peer declared at pairing and a username whatever the minting
         // side chose, and neither is held to being a label. A line break in one would end the head
         // above the petname.
@@ -3793,6 +3943,20 @@ mod tests {
         let answer = browse(&gateway, unending).await;
         assert!(
             answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "{answer:.200}"
+        );
+        assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+    }
+
+    /// The node may be one that does not check yet, so a malformed head does not leave this machine.
+    #[tokio::test]
+    async fn the_calling_side_refuses_a_malformed_head_itself() {
+        // As above: any answer but the calling side's own is a failure to dial, a `502`.
+        let gateway = calling_side(iroh::EndpointAddr::new(some_key())).await;
+        let padded = "X-Adi-Fleet-Petname : other\r\n";
+        let answer = browse(&gateway, &get_head("app.laptop-b.n.adi", "/", padded)).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
             "{answer:.200}"
         );
         assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
