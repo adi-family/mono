@@ -645,14 +645,12 @@ async fn handle(mut stream: TcpStream, app: &Arc<App>) -> anyhow::Result<()> {
         return serve_embedded(&mut stream, req.route_path(), req.header("accept-encoding")).await;
     }
 
-    let is_mutation = req.method != "GET"
-        && (req.route_path() != "/api/graphql"
-            || adi_webapp_api::graphql::classify_live_query(&req.body).is_none());
+    let nudges = nudges_hub(&req.method, req.route_path(), &req.body);
     let log_method = req.method.clone();
     let log_path = req.path.clone();
     let log_host = req.header("host").map(str::to_owned);
     let response = answer(app, req).await;
-    if is_mutation && response.status < 400 {
+    if nudges && response.status < 400 {
         app.live.nudge();
     }
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -940,6 +938,37 @@ fn shared_read_key(req: &http::Request) -> Option<String> {
         req.path,
         String::from_utf8_lossy(&req.body)
     ))
+}
+
+/// Read-only POST routes that are answered one by one rather than coalesced, listed for
+/// [`nudges_hub`].
+const UNSHARED_READ_POSTS: &[&str] = &[
+    "/api/agents/run/trace",
+    "/api/fs/git-base",
+    "/api/fs/git-log",
+    "/api/fs/list",
+    "/api/fs/read",
+    "/api/fs/read-binary",
+];
+
+/// Whether a request that succeeds may have changed something a live topic shows. `route` is the
+/// path without its query; a paired node's is judged by the route it asks that node for.
+///
+/// Anything not known to be a read counts as a mutation, because the two mistakes are not equal: a
+/// nudge too few leaves other tabs on stale data, a nudge too many only costs a recompute.
+fn nudges_hub(method: &str, route: &str, body: &[u8]) -> bool {
+    let route = viewer::split_node_path(route).map_or(route, |(_, inner)| inner);
+    let read = match method {
+        "GET" => true,
+        "POST" => {
+            SHARED_POSTS.contains(&route)
+                || UNSHARED_READ_POSTS.contains(&route)
+                || std::str::from_utf8(body)
+                    .is_ok_and(|body| live::watchable(method, route, body).is_some())
+        }
+        _ => false,
+    };
+    !read
 }
 
 /// Identity attached by the mesh gateway; absent on local panel requests.
@@ -2884,6 +2913,75 @@ mod tests {
             shared_read_key(&request("GET", "/api/nope", "")).is_none(),
             "an unrouted path is never shared"
         );
+    }
+
+    /// Whether `POST route` nudges the live hub, which must not depend on whether this machine or
+    /// a paired node answers it.
+    fn post_nudges(route: &str, body: &[u8]) -> bool {
+        let here = nudges_hub("POST", route, body);
+        let on_a_node = nudges_hub("POST", &format!("/api/node/laptop-b{route}"), body);
+        assert_eq!(here, on_a_node, "{route} is judged differently on a node");
+        here
+    }
+
+    #[test]
+    fn polling_graphql_does_not_nudge_the_live_hub_but_a_mutation_does() {
+        let query = br#"{"query":"query ChatAgents { agents { ...Info } } fragment Info on Agent { name running }"}"#;
+        assert!(!post_nudges("/api/graphql", query));
+
+        let mutation = br#"{"query":"mutation DeleteTask($id: String!) { deleteTask(id: $id) { id } }","variables":{"id":"t"}}"#;
+        assert!(post_nudges("/api/graphql", mutation));
+
+        for unreadable in [&b""[..], b"{}", br#"{"query":"query {"}"#, b"\xff\xfe"] {
+            assert!(
+                post_nudges("/api/graphql", unreadable),
+                "a body that cannot be classified counts as a mutation: {unreadable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_does_not_nudge_the_live_hub() {
+        for route in [
+            "/api/agents/run/peek",
+            "/api/agents/run/trace",
+            "/api/diagnostics/query",
+            "/api/fs/git-base",
+            "/api/fs/git-log",
+            "/api/fs/list",
+            "/api/fs/read",
+            "/api/fs/read-binary",
+            "/api/mcp/app/agent-catalog",
+            "/api/projects/workspaces/terminal/peek",
+            "/api/triggers/log",
+        ] {
+            assert!(!post_nudges(route, b"{}"), "{route} only reads");
+        }
+        assert!(!nudges_hub("GET", "/api/agents", b""));
+        assert!(!nudges_hub("GET", "/api/node/laptop-b/api/agents", b""));
+    }
+
+    #[test]
+    fn whatever_is_not_known_to_be_a_read_nudges_the_live_hub() {
+        for route in [
+            "/api/agents/run",
+            "/api/agents/run/reply",
+            // Writes what `/api/diagnostics/query` watches.
+            "/api/diagnostics/report",
+            "/api/fs/create",
+            "/api/fs/sqlite/exec",
+            "/api/fs/write",
+            "/api/fs/write-binary",
+            "/api/mcp/app/call",
+            "/api/projects/workspaces/terminal/send",
+            "/api/tasks/create",
+            "/api/triggers/fire",
+            "/api/a-route-added-later",
+        ] {
+            assert!(post_nudges(route, b"{}"), "{route} may change something");
+        }
+        assert!(nudges_hub("DELETE", "/api/dashboards/board/icon", b""));
+        assert!(nudges_hub("PUT", "/api/user/profile", b"{}"));
     }
 
     #[test]

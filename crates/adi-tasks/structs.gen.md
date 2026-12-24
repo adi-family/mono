@@ -187,7 +187,7 @@ pub enum EffectiveStatus {
 One tracked unit of work (a node in the task tree).
 
 ```rust
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Task {
     pub id: String,
     pub title: String,
@@ -277,10 +277,10 @@ pub struct TaskCommentDeleted {
 
 ### struct `TasksDoc`
 
-The id counters plus the task list — the whole-table working set `crate::db` loads from SQLite and saves back inside one transaction, and (via `Deserialize`) the shape a legacy `tasks.json` is parsed into on a one-time migration. `next_id` numbers project-less tasks (the legacy `t<n>` scheme); `seq` holds a per-project-key high-water mark so project-scoped tasks get stable, never-reused Jira-style `<KEY>-<n>` ids (a deleted top task's number is not handed out again).
+The id counters plus the task list — the whole-table working set `crate::db` loads from SQLite and saves the changes to inside one transaction, and (via `Deserialize`) the shape a legacy `tasks.json` is parsed into on a one-time migration. `next_id` numbers project-less tasks (the legacy `t<n>` scheme); `seq` holds a per-project-key high-water mark so project-scoped tasks get stable, never-reused Jira-style `<KEY>-<n>` ids (a deleted top task's number is not handed out again).
 
 ```rust
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct TasksDoc {
     #[serde(default)]
     pub(crate) next_id: u64,

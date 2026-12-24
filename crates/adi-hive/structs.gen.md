@@ -456,6 +456,7 @@ Owns the supervised runner tasks, keyed by service name.
 #[derive(Debug, Default)]
 pub struct Supervisor {
     running: BTreeMap<String, Running>,
+    retiring: BTreeMap<String, JoinHandle<()>>,
     demand: Arc<Demand>,
 }
 ```
@@ -467,7 +468,9 @@ What ended a running on-demand process.
 ```rust
 enum Awake {
     Shutdown,
-    Exited,
+    Exited {
+        cleanly: bool,
+    },
     Idle,
 }
 ```
@@ -503,7 +506,7 @@ What interrupted an idle stop's grace window.
 
 ```rust
 enum Woke {
-    Exited,
+    Gone,
     Shutdown,
     Request,
     GraceOver,

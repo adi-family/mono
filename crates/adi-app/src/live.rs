@@ -45,7 +45,10 @@ const STALE: Duration = Duration::from_secs(60);
 
 /// Read-only allowlist: subscriptions dispatch through the same routing as HTTP requests.
 /// Match the route without its query; topic keys still include the full path.
-fn watchable(method: &str, path: &str, body: &str) -> Option<Duration> {
+///
+/// A POST listed here also stops nudging the hub when it arrives over HTTP: [`crate::nudges_hub`]
+/// takes it for a read.
+pub(crate) fn watchable(method: &str, path: &str, body: &str) -> Option<Duration> {
     let path = path.split('?').next().unwrap_or(path);
     // Forwarded reads use the same allowlist, with a slower interval for mesh round trips.
     if let Some((_, inner)) = crate::viewer::split_node_path(path) {

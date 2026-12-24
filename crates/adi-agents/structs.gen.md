@@ -3966,6 +3966,7 @@ pub struct DispatchRow {
     pub counted_run_id: String,
     pub attempts: u32,
     pub launch_failures: u32,
+    pub uncounted_streak: u32,
     pub last_attempt_at: u64,
     pub stuck_ask_id: String,
     pub silence_ask_id: String,
