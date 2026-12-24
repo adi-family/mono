@@ -9,6 +9,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use adi_config::Config;
 use adi_mcp_server::{
@@ -775,9 +776,53 @@ async fn serve(mut stream: TcpStream, service: Arc<Service>) -> anyhow::Result<(
     }
 }
 
+/// How long the accept loop waits after a failed `accept`. The usual cause is a process out of
+/// descriptors, and what a loop that went straight back would do then depends on the system. Linux
+/// leaves the connection queued, so it would fail on the same one over and over at full speed.
+/// macOS throws the connection away, so it would lose every client in the queue within a moment.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Pass each connection `accept` yields to `hand_off`, until `shutdown` resolves.
+///
+/// A failed `accept` is logged and waited out, never returned: it says something about one client
+/// or one moment, and leaving the loop over it would end every bridge session in the process.
+///
+/// `shutdown` is one future for the life of the loop rather than something to call on each pass.
+/// Tokio drops a signal that arrives while nothing is subscribed to it, so a subscription renewed
+/// every pass loses a SIGTERM that lands between two of them, or in the pause.
+///
+/// `accept` is a parameter because a test has no other way to make it fail.
+async fn accept_until<T>(
+    shutdown: impl Future<Output = ()>,
+    accept: impl AsyncFn() -> std::io::Result<T>,
+    hand_off: impl Fn(T),
+) {
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            // The shutdown first: while every `accept` fails at once, a random pick could leave it
+            // unread for several pauses in a row.
+            biased;
+            () = &mut shutdown => return,
+            accepted = accept() => match accepted {
+                Ok(connection) => hand_off(connection),
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                }
+            },
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     use tracing_subscriber::prelude::*;
+
+    // launchd starts a service with 256 descriptors, and here sockets and SQLite files both come
+    // out of them. First thing, because an agent launched from here inherits the limit in force.
+    let fd_limit = adi_osext::raise_fd_limit();
+
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -797,22 +842,109 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let service = Arc::new(Service::new(Config::open()));
     service.reconcile_bridge().await;
-    info!(%addr, url = %service::url(), node_id = %service.server.node_id(), "MCP bridge service listening");
+    info!(
+        %addr,
+        url = %service::url(),
+        node_id = %service.server.node_id(),
+        fd_limit,
+        "MCP bridge service listening"
+    );
 
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                let svc = Arc::clone(&service);
-                tokio::spawn(async move {
-                    if let Err(error) = serve(stream, svc).await {
-                        warn!(%error, "mcpd HTTP connection failed");
-                    }
-                });
-            }
-            () = adi_osext::shutdown_signal() => break,
-        }
-    }
+    accept_until(
+        adi_osext::shutdown_signal(),
+        || listener.accept(),
+        |(stream, _)| {
+            let svc = Arc::clone(&service);
+            tokio::spawn(async move {
+                if let Err(error) = serve(stream, svc).await {
+                    warn!(%error, "mcpd HTTP connection failed");
+                }
+            });
+        },
+    )
+    .await;
     service.bridge.stop().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io;
+    use std::time::Instant;
+
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// Ends a test whose loop never stops. One that works takes a fraction of a second.
+    const GIVE_UP: Duration = Duration::from_secs(10);
+
+    fn out_of_descriptors() -> io::Error {
+        io::Error::other("too many open files")
+    }
+
+    #[tokio::test]
+    async fn a_failed_accept_costs_a_pause_and_the_next_connection_is_served() {
+        let (calls, served) = (Cell::new(0), Cell::new(0));
+        let stop = Notify::new();
+        let began = Instant::now();
+
+        let serving = accept_until(
+            stop.notified(),
+            async || {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1 | 2 => Err(out_of_descriptors()),
+                    3 => Ok(()),
+                    _ => std::future::pending().await,
+                }
+            },
+            |()| {
+                served.set(served.get() + 1);
+                stop.notify_one();
+            },
+        );
+        timeout(GIVE_UP, serving)
+            .await
+            .expect("the loop never stopped");
+
+        assert_eq!(
+            served.get(),
+            1,
+            "two failures must not cost the next client"
+        );
+        assert!(
+            began.elapsed() >= 2 * ACCEPT_ERROR_BACKOFF,
+            "each failure is followed by a pause"
+        );
+    }
+
+    /// `notify_waiters` plays the signal: like tokio's, it reaches whoever is subscribed at that
+    /// moment and nobody who subscribes afterwards.
+    #[tokio::test]
+    async fn a_sigterm_that_lands_in_the_pause_still_stops_the_loop() {
+        let calls = Cell::new(0);
+        let sigterm = Notify::new();
+
+        let serving = accept_until(
+            sigterm.notified(),
+            async || {
+                calls.set(calls.get() + 1);
+                Err::<(), _>(out_of_descriptors())
+            },
+            |()| {},
+        );
+        // Polled second, so it runs once the loop has first come to a wait.
+        let signal = async {
+            assert_eq!(calls.get(), 1, "the loop is in the pause after a failure");
+            sigterm.notify_waiters();
+        };
+        timeout(GIVE_UP, async { tokio::join!(biased; serving, signal) })
+            .await
+            .expect("the SIGTERM was lost");
+
+        assert_eq!(calls.get(), 1, "the loop stops when that pause is over");
+    }
 }
