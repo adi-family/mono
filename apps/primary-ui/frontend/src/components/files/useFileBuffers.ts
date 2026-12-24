@@ -41,8 +41,8 @@ export function useFileBuffers(params: {
   fileQueryDataUpdatedAt: number;
   binaryQueryData: FsBinaryContent | undefined;
   binaryQueryDataUpdatedAt: number;
-  refetchText: () => Promise<{ data?: FsContent }>;
-  refetchBinary: () => Promise<unknown>;
+  refetchText: () => Promise<{ data?: FsContent; isError: boolean }>;
+  refetchBinary: () => Promise<{ isError: boolean }>;
   refetchGit: () => Promise<void>;
 }) {
   const {
@@ -74,12 +74,10 @@ export function useFileBuffers(params: {
   const xlsxHistory = useUndoState<WorkbookData | null>(null);
   const xlsxWorkbook = xlsxHistory.value;
   const setXlsxWorkbook = xlsxHistory.set;
-  const [xlsxBaseline, setXlsxBaseline] = useState<string | null>(null);
 
   const docxHistory = useUndoState<string>("");
   const docxHtml = docxHistory.value;
   const setDocxHtml = docxHistory.set;
-  const [docxBaseline, setDocxBaseline] = useState<string | null>(null);
   const [docxDecoding, setDocxDecoding] = useState(false);
   const [docxDecodeError, setDocxDecodeError] = useState<string | null>(null);
   const [docResetCounter, setDocResetCounter] = useState(0);
@@ -87,9 +85,18 @@ export function useFileBuffers(params: {
   const pptxHistory = useUndoState<PresentationData | null>(null);
   const pptxDeck = pptxHistory.value;
   const setPptxDeck = pptxHistory.set;
-  const [pptxBaseline, setPptxBaseline] = useState<string | null>(null);
   const [pptxDecoding, setPptxDecoding] = useState(false);
   const [pptxDecodeError, setPptxDecodeError] = useState<string | null>(null);
+
+  // The version an office editor was loaded from or last saved as: its bytes on disk, and the
+  // content that `dirty` compares with. The editors above keep their content while the next file
+  // loads, so `key` says whose it is.
+  const [officeBaseline, setOfficeBaseline] = useState<{
+    key: string;
+    base64: string;
+    content: string;
+  } | null>(null);
+  const held = officeBaseline?.key === fileIdentity ? officeBaseline : null;
 
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -98,7 +105,10 @@ export function useFileBuffers(params: {
   useEffect(() => {
     if (!isTextKind || !fileQueryData) return;
     setBaseline((current) => {
-      if (current && current.key === fileIdentity && buffer !== current.content) {
+      if (
+        current?.key === fileIdentity &&
+        (buffer !== current.content || fileQueryData.content === current.content)
+      ) {
         return current;
       }
       textHistory.reset(fileQueryData.content);
@@ -110,17 +120,25 @@ export function useFileBuffers(params: {
 
   // Sync loaded binary content (XLSX, DOCX, or PPTX).
   useEffect(() => {
-    if (!isBinaryKind || !binaryQueryData) return;
+    if (!isBinaryKind) {
+      setOfficeBaseline(null);
+      return;
+    }
+    if (!binaryQueryData) return;
     const base64 = binaryQueryData.base64;
     setSaveError(null);
+    // A save and a reconnect bring back the bytes the editor already has. Decoding those again, or a
+    // newer version over unsaved edits, would throw the edits and the undo history away.
+    if (held && (held.base64 === base64 || dirty)) return;
 
     if (fileKind === "xlsx") {
       try {
         const parsed = parseXlsxBase64(base64);
-        const snap = JSON.stringify(parsed);
         xlsxHistory.reset(parsed);
-        setXlsxBaseline(snap);
+        setOfficeBaseline({ key: fileIdentity, base64, content: JSON.stringify(parsed) });
       } catch (err) {
+        xlsxHistory.reset(null);
+        setOfficeBaseline(null);
         setSaveError(err instanceof Error ? err.message : "Could not parse XLSX workbook.");
       }
       return;
@@ -134,7 +152,7 @@ export function useFileBuffers(params: {
         .then((html) => {
           if (cancelled) return;
           docxHistory.reset(html);
-          setDocxBaseline(html);
+          setOfficeBaseline({ key: fileIdentity, base64, content: html });
           setDocResetCounter((c) => c + 1);
         })
         .catch((err) => {
@@ -146,6 +164,9 @@ export function useFileBuffers(params: {
         });
       return () => {
         cancelled = true;
+        // The next run may have nothing to decode, and the page shows a loader while this is set.
+        setDocxDecoding(false);
+        setDocxDecodeError(null);
       };
     }
 
@@ -157,7 +178,7 @@ export function useFileBuffers(params: {
         .then((deck) => {
           if (cancelled) return;
           pptxHistory.reset(deck);
-          setPptxBaseline(JSON.stringify(deck));
+          setOfficeBaseline({ key: fileIdentity, base64, content: JSON.stringify(deck) });
         })
         .catch((err) => {
           if (cancelled) return;
@@ -168,9 +189,18 @@ export function useFileBuffers(params: {
         });
       return () => {
         cancelled = true;
+        setPptxDecoding(false);
+        setPptxDecodeError(null);
       };
     }
-  }, [isBinaryKind, fileKind, fileIdentity, binaryQueryData, binaryQueryDataUpdatedAt]);
+  }, [
+    isBinaryKind,
+    fileKind,
+    fileIdentity,
+    binaryQueryData,
+    binaryQueryDataUpdatedAt,
+    officeBaseline === null,
+  ]);
 
   // Clear local state when navigating away from a file.
   useEffect(() => {
@@ -178,11 +208,9 @@ export function useFileBuffers(params: {
       setBaseline(null);
       textHistory.reset("");
       xlsxHistory.reset(null);
-      setXlsxBaseline(null);
       docxHistory.reset("");
-      setDocxBaseline(null);
       pptxHistory.reset(null);
-      setPptxBaseline(null);
+      setOfficeBaseline(null);
       setSaveError(null);
     }
   }, [activePath]);
@@ -192,32 +220,14 @@ export function useFileBuffers(params: {
 
   const dirty = useMemo(() => {
     if (isTextKind) return Boolean(textLoaded) && buffer !== baseline?.content;
+    if (!held) return false;
     if (fileKind === "xlsx") {
-      return (
-        Boolean(xlsxWorkbook && xlsxBaseline !== null) &&
-        JSON.stringify(xlsxWorkbook) !== xlsxBaseline
-      );
+      return Boolean(xlsxWorkbook) && JSON.stringify(xlsxWorkbook) !== held.content;
     }
-    if (fileKind === "docx") return docxBaseline !== null && docxHtml !== docxBaseline;
-    if (fileKind === "pptx") {
-      return (
-        Boolean(pptxDeck && pptxBaseline !== null) && JSON.stringify(pptxDeck) !== pptxBaseline
-      );
-    }
+    if (fileKind === "docx") return docxHtml !== held.content;
+    if (fileKind === "pptx") return Boolean(pptxDeck) && JSON.stringify(pptxDeck) !== held.content;
     return false;
-  }, [
-    isTextKind,
-    textLoaded,
-    buffer,
-    baseline,
-    fileKind,
-    xlsxWorkbook,
-    xlsxBaseline,
-    docxHtml,
-    docxBaseline,
-    pptxDeck,
-    pptxBaseline,
-  ]);
+  }, [isTextKind, textLoaded, buffer, baseline, held, fileKind, xlsxWorkbook, docxHtml, pptxDeck]);
 
   const loadedSize = textLoaded?.size ?? binaryLoaded?.size ?? null;
 
@@ -230,22 +240,22 @@ export function useFileBuffers(params: {
   }, [fileKind, buffer, activePath]);
 
   const parsedXlsxBaseline = useMemo<WorkbookData | null>(() => {
-    if (fileKind !== "xlsx" || activeMode !== "diff" || !xlsxBaseline) return null;
+    if (fileKind !== "xlsx" || activeMode !== "diff" || !held) return null;
     try {
-      return JSON.parse(xlsxBaseline) as WorkbookData;
+      return JSON.parse(held.content) as WorkbookData;
     } catch {
       return null;
     }
-  }, [fileKind, activeMode, xlsxBaseline]);
+  }, [fileKind, activeMode, held]);
 
   const parsedPptxBaseline = useMemo<PresentationData | null>(() => {
-    if (fileKind !== "pptx" || activeMode !== "diff" || !pptxBaseline) return null;
+    if (fileKind !== "pptx" || activeMode !== "diff" || !held) return null;
     try {
-      return JSON.parse(pptxBaseline) as PresentationData;
+      return JSON.parse(held.content) as PresentationData;
     } catch {
       return null;
     }
-  }, [fileKind, activeMode, pptxBaseline]);
+  }, [fileKind, activeMode, held]);
 
   const activeHistory = isTextKind
     ? textHistory
@@ -271,31 +281,43 @@ export function useFileBuffers(params: {
     else if (fileKind === "pptx") pptxHistory.redo();
   }
 
+  // By the time a save or a reload answers, another file may be open, or this one may have been
+  // loaded again. Only a baseline that is still the one it started from may take its answer.
+  async function saveText() {
+    const saved = await writeStoreFile(source, activePath, buffer);
+    setBaseline((current) =>
+      current === baseline ? { key: fileIdentity, content: buffer } : current,
+    );
+    await cacheSaved(fsFileKey(source, activePath), saved);
+  }
+
+  async function saveOffice(base64: string, content: string) {
+    const saved = await writeStoreFileBinary(source, activePath, base64);
+    setOfficeBaseline((current) =>
+      current === officeBaseline ? { key: fileIdentity, base64: saved.base64, content } : current,
+    );
+    await cacheSaved(fsBinaryKey(source, activePath), saved);
+  }
+
+  async function cacheSaved(queryKey: readonly unknown[], saved: FsContent | FsBinaryContent) {
+    // A read that began before the write may still answer, with the version just replaced.
+    await queryClient.cancelQueries({ queryKey });
+    queryClient.setQueryData(queryKey, saved);
+  }
+
   async function handleSave() {
     if (!activePath || !dirty || saving || isSqliteKind) return;
     setSaving(true);
     setSaveError(null);
     try {
       if (isTextKind) {
-        const saved: FsContent = await writeStoreFile(source, activePath, buffer);
-        queryClient.setQueryData(fsFileKey(source, activePath), saved);
-        setBaseline({ key: fileIdentity, content: saved.content });
-        if (saved.content !== buffer) textHistory.reset(saved.content);
+        await saveText();
       } else if (fileKind === "xlsx" && xlsxWorkbook) {
-        const base64 = serializeXlsxBase64(xlsxWorkbook);
-        const saved: FsBinaryContent = await writeStoreFileBinary(source, activePath, base64);
-        queryClient.setQueryData(fsBinaryKey(source, activePath), saved);
-        setXlsxBaseline(JSON.stringify(xlsxWorkbook));
+        await saveOffice(serializeXlsxBase64(xlsxWorkbook), JSON.stringify(xlsxWorkbook));
       } else if (fileKind === "docx") {
-        const base64 = await encodeHtmlToDocxBase64(docxHtml);
-        const saved: FsBinaryContent = await writeStoreFileBinary(source, activePath, base64);
-        queryClient.setQueryData(fsBinaryKey(source, activePath), saved);
-        setDocxBaseline(docxHtml);
+        await saveOffice(await encodeHtmlToDocxBase64(docxHtml), docxHtml);
       } else if (fileKind === "pptx" && pptxDeck) {
-        const base64 = await encodePresentationToPptxBase64(pptxDeck);
-        const saved: FsBinaryContent = await writeStoreFileBinary(source, activePath, base64);
-        queryClient.setQueryData(fsBinaryKey(source, activePath), saved);
-        setPptxBaseline(JSON.stringify(pptxDeck));
+        await saveOffice(await encodePresentationToPptxBase64(pptxDeck), JSON.stringify(pptxDeck));
       }
     } catch (cause) {
       setSaveError(cause instanceof Error ? cause.message : "Could not save file. Try again.");
@@ -318,14 +340,19 @@ export function useFileBuffers(params: {
       return;
     }
     if (isBinaryKind) {
-      await refetchBinary();
+      const { isError } = await refetchBinary();
+      // With no baseline the file counts as not loaded, and what was read replaces any edits.
+      if (!isError) setOfficeBaseline((current) => (current === officeBaseline ? null : current));
       return;
     }
-    const result = await refetchText();
-    if (result.data) {
-      setBaseline({ key: fileIdentity, content: result.data.content });
-      textHistory.reset(result.data.content);
-      setDocResetCounter((c) => c + 1);
+    const { data, isError } = await refetchText();
+    if (data && !isError) {
+      setBaseline((current) => {
+        if (current !== baseline) return current;
+        textHistory.reset(data.content);
+        setDocResetCounter((c) => c + 1);
+        return { key: fileIdentity, content: data.content };
+      });
     }
     await refetchGit();
   }
@@ -342,7 +369,7 @@ export function useFileBuffers(params: {
     docxHtml,
     setDocxHtml,
     docxRevision: docxHistory.revision,
-    docxBaseline,
+    docxBaseline: fileKind === "docx" && held ? held.content : null,
     docxDecoding,
     docxDecodeError,
     docResetCounter,
