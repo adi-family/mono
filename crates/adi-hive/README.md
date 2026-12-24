@@ -97,6 +97,9 @@ supervises it, so the port it proxies to is actually serving — no manual `bun 
 - Each runner runs in its own process group, so on SIGTERM adi-hive tears down the
   whole tree (the shell, the dev server, and anything it forked) — no orphans holding
   a port.
+- A runner inherits adi-hive's limit on open files. launchd would leave that at 256, so
+  adi-hive raises it at start to 10,240, or to the hard limit if that is lower, and logs
+  it as `fd_limit`.
 
 ## Docker runners
 

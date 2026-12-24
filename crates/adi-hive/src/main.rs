@@ -22,6 +22,9 @@ use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // launchd starts a service with 256 descriptors, and here every open connection holds two.
+    // First thing, because every service launched from here inherits the limit in force.
+    let fd_limit = adi_osext::raise_fd_limit();
     adi_hive::logging::init_tracing();
 
     // A missing config is not fatal: fall back to built-in defaults so the daemon still runs.
@@ -78,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(gateway) = resolved.mesh_gateway {
         info!(%gateway, "routing *.n.adi to the local mesh gateway");
     }
-    info!(binds = ?resolved.binds, routes = resolved.routes.len(), "starting adi-hive");
+    info!(binds = ?resolved.binds, routes = resolved.routes.len(), fd_limit, "starting adi-hive");
     // Serve the routing table through a watch channel so the reloader can hot-swap it — a service
     // added on disk with a `proxy.host` starts routing without a front-door restart (which would
     // drop `app.adi` and every other proxied host).
