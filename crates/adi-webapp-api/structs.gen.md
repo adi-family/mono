@@ -4,7 +4,7 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-523 structs · 28 enums · 3 type aliases across 20 files.
+524 structs · 28 enums · 3 type aliases across 21 files.
 
 ## Index
 
@@ -14,6 +14,7 @@
 - [`src/handlers/agents.rs`](#srchandlersagentsrs) — `FleetSender`, `RunCaps`, `Counted`, `RunFilter`, `RunGroupKind`, `ProjectGrouping`, `Waiting`, `Awaiting`
 - [`src/handlers/custom_chats.rs`](#srchandlerscustom_chatsrs) — `CustomChatPendingQuestion`, `CustomChatRoomViewEnvelope`
 - [`src/handlers/embedding_backends.rs`](#srchandlersembedding_backendsrs) — `InFlightGuard`
+- [`src/handlers/files.rs`](#srchandlersfilesrs) — `Saved`
 - [`src/handlers/fleet.rs`](#srchandlersfleetrs) — `DroppedSources`, `DroppedSource`
 - [`src/handlers/guides.rs`](#srchandlersguidesrs) — `Guide`, `Shipped`
 - [`src/handlers/knowledge.rs`](#srchandlersknowledgers) — `EditNote`
@@ -1074,6 +1075,22 @@ One run's claim on its consumer, given up when dropped.
 
 ```rust
 struct InFlightGuard(String);
+```
+
+---
+
+## `src/handlers/files.rs`
+
+### struct `Saved`
+
+What a `save` left on disk.
+
+```rust
+#[derive(Debug)]
+pub(super) struct Saved {
+    pub(super) meta: Metadata,
+    pub(super) version: String,
+}
 ```
 
 ---
@@ -5853,6 +5870,8 @@ pub struct FileContent {
     pub size: u64,
     #[serde(default)]
     pub modified: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 ```
 
@@ -5866,6 +5885,8 @@ pub struct WriteFile {
     pub id: String,
     pub path: String,
     pub content: String,
+    #[serde(default)]
+    pub base_version: Option<String>,
 }
 ```
 
@@ -5907,6 +5928,8 @@ pub struct FsContent {
     pub size: u64,
     #[serde(default)]
     pub modified: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 ```
 
@@ -5993,6 +6016,8 @@ Request body for saving a file in the store — `POST /api/fs/write`. Writes are
 pub struct FsWrite {
     pub path: String,
     pub content: String,
+    #[serde(default)]
+    pub base_version: Option<String>,
 }
 ```
 
@@ -6020,6 +6045,8 @@ pub struct FsBinaryContent {
     pub size: u64,
     #[serde(default)]
     pub modified: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 ```
 
@@ -6032,6 +6059,8 @@ Request body for `POST /api/fs/write-binary` — atomically save base64-encoded 
 pub struct FsWriteBinary {
     pub path: String,
     pub base64: String,
+    #[serde(default)]
+    pub base_version: Option<String>,
 }
 ```
 

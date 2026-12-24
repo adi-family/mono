@@ -611,8 +611,12 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
         } => {
             let backend = clean(backend);
             // Read first: everything below either states a field or leaves the stored one alone,
-            // and both need what is already there.
-            let stored = store.get(&name).ok().flatten().map(|a| a.manifest);
+            // and both need what is already there. A read that fails ends the save: taken for "no
+            // such agent", it would have every field without a flag written as its default.
+            let stored = store
+                .get(&name)
+                .map_err(|e| e.to_string())?
+                .map(|a| a.manifest);
             // The engine's arguments are *overlaid* on what the agent already had, not swapped for
             // them. They are one map holding unrelated things — the system prompt beside the model
             // beside a max-turns cap — so a save that states the model and says nothing else means
@@ -2248,6 +2252,70 @@ mod tests {
         );
         // Nothing stated and nothing stored is empty, not a panic.
         assert!(kept::<Vec<String>>(false, stated(vec![], clean_tags), None).is_empty());
+    }
+
+    /// Whether the test called `name` may run its body here: in a process with a home of its own.
+    ///
+    /// A command opens the store under `$HOME`, which belongs to the whole process, and a test must
+    /// not reach the developer's. So the test is started again, alone and with a new home, and the
+    /// answer is `true` there. Here it is `false`, once that run has passed.
+    fn in_a_home_of_its_own(name: &str) -> bool {
+        const ALONE: &str = "ADI_CLI_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let home = std::env::temp_dir().join(format!(
+            "adi-cli-home-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("a temp home");
+        let ran = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", name])
+            .env(ALONE, "1")
+            .env("HOME", &home)
+            // An absolute one, from the developer's shell, would lead out of that home.
+            .env("ADI_DIR", ".adi")
+            .output();
+        let _ = std::fs::remove_dir_all(&home);
+        let ran = ran.expect("the test starts again");
+        let said = String::from_utf8_lossy(&ran.stdout);
+        // The count too: a name that matches no test is a success with none run.
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        false
+    }
+
+    /// An agent that cannot be read is not an agent that is not there. A save that takes the one
+    /// for the other writes every field it was given no flag for as its default, the prompt
+    /// included.
+    #[test]
+    fn a_save_is_refused_while_the_agent_cannot_be_read() {
+        if !in_a_home_of_its_own("agents::tests::a_save_is_refused_while_the_agent_cannot_be_read")
+        {
+            return;
+        }
+        let save =
+            |flags: &[&str]| run_agents(Adi, parse(&[&["save", "solver"][..], flags].concat()));
+        let store = Adi.agents();
+        let backends = LlmBackends::with_config(store.config().clone());
+        let zai = adi_core::llm::LlmBackendManifest {
+            runtime: Backend::HarnessAdi,
+            ..Default::default()
+        };
+        backends.save("zai", zai).expect("save a backend");
+        save(&["--llm", "zai", "--system-prompt", "Solve it."]).expect("a new agent");
+        let definition =
+            || std::fs::read_to_string(store.dir().join("solver.toml")).expect("its definition");
+        let written = definition();
+
+        // Not in the backend it runs on: the read of an agent that has a chain goes through all of
+        // them.
+        std::fs::write(backends.dir().join("spare.toml"), "runtime = harness:adi\n")
+            .expect("leave a typo");
+        let refused = save(&["--llm", "zai", "--tool", "sys-tasks"]).expect_err("unreadable");
+        assert!(refused.contains("spare.toml"), "{refused}");
+        assert_eq!(definition(), written);
     }
 
     /// A project decides which database, secrets, and knowledge an agent's runs reach. Dropping it

@@ -172,18 +172,20 @@ pub fn save_llm_backend(store: &Agents, body: &[u8]) -> Response {
 /// the group case too, as a `400`, the backstop for a caller that skips this check — the CLI's own
 /// delete does). A dangling reference is not an error a run reports — the chain simply skips it —
 /// so deleting out from under one would take an agent's model (or a group's member) away and say
-/// nothing until it next tried to answer.
+/// nothing until it next tried to answer. That is also why agents that cannot be listed are a
+/// refusal here, while [`llm_backends`] shows the page without them: any of them may name it.
 #[must_use]
 pub fn delete_llm_backend(store: &Agents, body: &[u8]) -> Response {
     let req = require!(body, LlmBackendRef);
     let id = req.id.trim();
-    let users: Vec<String> = store
-        .list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|agent| agent.manifest.backends.iter().any(|row| row.backend == id))
-        .map(|agent| agent.name)
-        .collect();
+    let users: Vec<String> = match store.list() {
+        Ok(agents) => agents
+            .into_iter()
+            .filter(|agent| agent.manifest.backends.iter().any(|row| row.backend == id))
+            .map(|agent| agent.name)
+            .collect(),
+        Err(e) => return Response::from(&e),
+    };
     if !users.is_empty() {
         return error(
             409,
@@ -704,6 +706,31 @@ mod tests {
         agent_with_rows(&store, "reviewer", &[]);
         assert_eq!(delete_llm_backend(&store, br#"{"id":"glm"}"#).status, 200);
         assert_eq!(delete_llm_backend(&store, br#"{"id":"glm"}"#).status, 404);
+    }
+
+    /// One definition that does not parse fails the listing of them all, and a listing that failed
+    /// says nothing about who uses a backend. It is not "nobody".
+    #[test]
+    fn a_backend_is_not_deleted_while_the_agents_cannot_be_listed() {
+        let store = scratch();
+        save(&store, "glm", "glm-4.6", "~/.claude/glm.json");
+        agent_with_rows(&store, "reviewer", &["glm"]);
+        let broken = store.dir().join("scout.toml");
+        std::fs::write(&broken, "tags = [\n").unwrap();
+
+        let Response { status, body } = delete_llm_backend(&store, br#"{"id":"glm"}"#);
+        assert_eq!(status, 500, "{body}");
+        assert!(body.contains("scout.toml"), "{body}");
+        let registry = LlmBackends::with_config(store.config().clone());
+        assert!(registry.get("glm").unwrap().is_some());
+
+        // Once they can be listed, the answer names the agent that uses it.
+        std::fs::remove_file(&broken).unwrap();
+        let Response { status, body } = delete_llm_backend(&store, br#"{"id":"glm"}"#);
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("reviewer"), "{body}");
+
+        let _ = std::fs::remove_dir_all(store.config().root());
     }
 
     #[test]

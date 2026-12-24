@@ -2467,7 +2467,13 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
     // being refused the rest of the edit.
     let rename_from = clean(req.rename_from).filter(|from| *from != name);
     let existing_name = rename_from.clone().unwrap_or_else(|| name.clone());
-    let existing = store.get(&existing_name).ok().flatten().map(|a| a.manifest);
+    let existing = match store.get(&existing_name) {
+        Ok(existing) => existing.map(|a| a.manifest),
+        // Not "no such agent": what the request leaves out would then be written as its default,
+        // over a definition that may have nothing wrong with it. One backend file that does not
+        // parse fails this read for every agent that has a chain.
+        Err(e) => return Response::from(&e),
+    };
     if let Some(refusal) = member_agent_refusal(store, &existing_name, existing.as_ref(), sender) {
         return refusal;
     }
@@ -2482,7 +2488,10 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
     // `path` and `env` are edited by the full agent form alone. Read the stored agent (post-rename,
     // so an edit that renames still finds it) and carry them over when this request left them out —
     // otherwise saving from a form that never offered them would quietly wipe an agent's toolchain.
-    let stored = store.get(&name).ok().flatten().map(|a| a.manifest);
+    let stored = match store.get(&name) {
+        Ok(stored) => stored.map(|a| a.manifest),
+        Err(e) => return Response::from(&e),
+    };
     let manifest = AgentManifest {
         // Omit-to-keep like the fields below, and not the form's to state at all: a save is an
         // edit, not a migration, so an agent keeps the shape it was written in until
@@ -2698,7 +2707,19 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
 pub fn delete_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) -> Response {
     let req = require!(body, AgentRef);
     let name = req.name.trim();
-    let existing = store.get(name).ok().flatten().map(|a| a.manifest);
+    let existing = match store.get(name) {
+        Ok(existing) => existing.map(|a| a.manifest),
+        // The definition is what says who created the agent, so a caller held to their own cannot
+        // go on without it. One who may delete any agent can, and has to: deleting does not read
+        // the file, and is the way to get rid of one that no longer parses.
+        Err(e) => {
+            let acl = super::acl::resolve_caller_acl(store.config(), sender);
+            if !acl.can(adi_acl::perm::AGENTS_MANAGE_ANY, Some(name)) {
+                return Response::from(&e);
+            }
+            None
+        }
+    };
     if let Some(refusal) = member_agent_refusal(store, name, existing.as_ref(), sender) {
         return refusal;
     }
@@ -4913,6 +4934,117 @@ mod tests {
         assert_eq!(arguments_of("planner"), fewer);
         save(serde_json::json!({ "name": "planner", "arguments": {} }));
         assert_eq!(arguments_of("planner"), serde_json::json!({}));
+
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// A store in which `solver` cannot be read although nothing is wrong with its definition, nor
+    /// with the backend it runs on: somebody left a typo in the file of another backend, and the
+    /// read of an agent that has a chain goes through all of them. With it come the paths of the
+    /// definition and of the file with the typo.
+    fn with_a_typo_in_a_backend(tag: &str) -> (Agents, std::path::PathBuf, std::path::PathBuf) {
+        let store = scratch(tag);
+        let backends = adi_agents::llm::LlmBackends::with_config(store.config().clone());
+        let zai = adi_agents::llm::LlmBackendManifest {
+            runtime: Backend::HarnessAdi,
+            ..Default::default()
+        };
+        backends.save("zai", zai).expect("save a backend");
+        let solver = serde_json::json!({
+            "name": "solver", "backends": [{ "backend": "zai" }],
+            "arguments": { "system_prompt": "Solve it." },
+        });
+        let answer = save_agent(&store, solver.to_string().as_bytes(), None);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+
+        let typo = backends.dir().join("spare.toml");
+        std::fs::write(&typo, "runtime = harness:adi\n").expect("leave a typo");
+        let definition = store.dir().join("solver.toml");
+        (store, definition, typo)
+    }
+
+    /// A peer this machine has no record of, which leaves it a member: it may manage the agents it
+    /// created and nobody else's.
+    const MEMBER: Option<FleetSender<'static>> = Some(FleetSender {
+        petname: "laptop-b",
+        nickname: "laptop-b",
+        user: "igor",
+    });
+
+    /// An agent that cannot be read is not an agent that is not there. A save that takes the one
+    /// for the other writes every field it was not told about as its default, over a definition a
+    /// person wrote.
+    #[test]
+    fn a_save_is_refused_while_the_agent_cannot_be_read() {
+        let (store, definition, typo) = with_a_typo_in_a_backend("save-unreadable");
+        let on_disk = || std::fs::read_to_string(&definition).expect("its definition");
+        let written = on_disk();
+        let refused = |request: &serde_json::Value, sender, broken: &std::path::Path| {
+            let answer = save_agent(&store, request.to_string().as_bytes(), sender);
+            assert_eq!(answer.status, 500, "{request}: {}", answer.body);
+            let named = broken.file_name().and_then(|name| name.to_str());
+            assert!(
+                answer.body.contains(named.expect("a name")),
+                "it names the file to mend: {}",
+                answer.body
+            );
+        };
+
+        let a_tool = serde_json::json!({ "name": "solver", "bin_tools": ["sys-tasks"] });
+        let a_rename = serde_json::json!({ "name": "planner", "rename_from": "solver" });
+        for request in [&a_tool, &a_rename] {
+            refused(request, None, &typo);
+            refused(request, MEMBER, &typo);
+        }
+        assert_eq!(on_disk(), written);
+        assert!(!store.dir().join("planner.toml").exists());
+
+        // With the typo gone the same save is an ordinary edit.
+        std::fs::remove_file(&typo).expect("mend it");
+        let answer = save_agent(&store, a_tool.to_string().as_bytes(), None);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let now = saved(&store);
+        assert_eq!(now.bin_tools, ["sys-tasks"]);
+        assert_eq!(now.backends[0].backend, "zai");
+        assert_eq!(now.arguments["system_prompt"], "Solve it.");
+
+        // The definition can also be the file that does not parse, and is then all there is of it.
+        let by_hand = "tags = [\n[arguments]\nsystem_prompt = \"Hours of work.\"\n";
+        std::fs::write(&definition, by_hand).expect("leave a typo");
+        refused(&a_tool, None, &definition);
+        assert_eq!(on_disk(), by_hand);
+
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// The definition is what says who created an agent, so a member's own cannot be told from
+    /// somebody else's while it cannot be read. Whoever may delete any agent has nothing to be
+    /// told, and has no other way to get rid of a definition that no longer parses.
+    #[test]
+    fn only_who_may_delete_any_agent_deletes_one_that_cannot_be_read() {
+        let (store, definition, typo) = with_a_typo_in_a_backend("delete-unreadable");
+        let delete = |sender| delete_agent(&store, br#"{"name":"solver"}"#, sender);
+
+        let refused = delete(MEMBER);
+        assert_eq!(refused.status, 500, "{}", refused.body);
+        assert!(refused.body.contains("spare.toml"), "{}", refused.body);
+        assert!(definition.exists());
+
+        std::fs::remove_file(&typo).expect("mend it");
+        let refused = delete(MEMBER);
+        assert_eq!(
+            refused.status, 403,
+            "it is somebody else's: {}",
+            refused.body
+        );
+        assert!(definition.exists());
+
+        std::fs::write(&definition, "tags = [\n").expect("leave a typo");
+        assert_eq!(delete(MEMBER).status, 500);
+        assert!(definition.exists());
+        let answer = delete(None);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert!(!definition.exists());
 
         let _ = std::fs::remove_dir_all(store.config().root());
     }
