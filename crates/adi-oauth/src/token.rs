@@ -8,7 +8,11 @@
 //! (`POST /api/secrets/reveal`, `adi-mono secrets read`/`get --reveal`); [`read_access_token`]
 //! is its OAuth-only half. [`refresh_relay_secrets_sync`]/[`relay_secrets_in_scope`] are the
 //! sync-world bridge `adi-agents`/`adi-triggers` call right before injecting a run's
-//! environment, so a secret `resolve`/`reveal`s there is never a token already dead at launch.
+//! environment, so a secret `resolve`/`reveal`s there is not a token already dead at launch,
+//! unless the provider would not renew it in time.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use adi_secrets::Secrets;
 
@@ -18,6 +22,19 @@ use crate::provider::{self, ProviderDef};
 /// treated as already expired, so a caller that immediately uses the token it gets back doesn't
 /// race the provider's own clock.
 const EXPIRY_SKEW_SECS: u64 = 60;
+
+/// How long after a run asked for it a refresh may still be sent. Its turn can be a while in
+/// coming, because another process may be refreshing the same secret. Sent any later it could
+/// outlast [`REFRESH_WAIT`], and the runs started while a provider doesn't answer would queue up
+/// one request each behind that secret's lock.
+const SEND_WITHIN: Duration = Duration::from_secs(4);
+
+/// How long a run waits for its refreshes, all of them together: [`SEND_WITHIN`], the 20 s
+/// [`crate::flow`] allows a request, and a second to store the answer. So every request is over
+/// when the wait is, which matters to `adi-mono agents run` and `adi-mono triggers fire`: they exit
+/// once the run is launched, and an answer lost with the process can be the only copy of the
+/// refresh token that replaced the stored one.
+const REFRESH_WAIT: Duration = Duration::from_secs(25);
 
 /// The local client id/secret for `provider`, read from the same scope the target secret lives
 /// in (falling back to global — `Secrets::resolve`'s own merge) under the
@@ -93,7 +110,7 @@ pub async fn read_access_token(
             oauth.provider
         )
     })?;
-    refresh_and_store(secrets, project, name, provider).await
+    refresh_and_store(secrets, project, name, provider, None).await
 }
 
 /// [`read_access_token`]'s own refresh-and-store, taking an already-resolved provider — split
@@ -102,12 +119,15 @@ pub async fn read_access_token(
 /// test's own substitute needs the same lifetime, the same trade [`registry::FlowRegistry`]'s
 /// own `start_with_provider` makes).
 ///
+/// Nothing is sent after `send_by`: the secret then stays as it is, and that is an error.
+///
 /// [`registry::FlowRegistry`]: crate::registry::FlowRegistry
 async fn refresh_and_store(
     secrets: &Secrets,
     project: Option<&str>,
     name: &str,
     provider: &'static ProviderDef,
+    send_by: Option<Instant>,
 ) -> Result<String, String> {
     // Hold the cross-process lock for the whole refresh-and-store, then re-check: a concurrent
     // reader that was waiting on this lock may have refreshed it already while we waited.
@@ -144,6 +164,11 @@ async fn refresh_and_store(
     if !oauth.has_refresh {
         return Err(format!(
             "{name}'s access token has expired and no refresh token is stored — re-authorize"
+        ));
+    }
+    if send_by.is_some_and(|by| Instant::now() >= by) {
+        return Err(format!(
+            "{name}'s turn to be refreshed came too late for the run that asked for it"
         ));
     }
 
@@ -202,48 +227,143 @@ pub async fn reveal_or_refresh(
 /// Best-effort, synchronous: refresh whichever of `targets` is a callback-relay OAuth secret due
 /// for a new access token, before a sync caller (an agent or trigger about to inject its run
 /// environment) reads it by value through `adi_secrets::Secrets::reveal`/`resolve` — so the
-/// value it gets is never a token already dead at the moment of injection. A long-running agent
+/// value it gets is not a token already dead at the moment of injection. A long-running agent
 /// can still outlive the token it launched with; this only covers injection time.
 ///
-/// A plain secret, or an OAuth secret obtained through `oauth-router`, is left exactly as it is
-/// — [`read_access_token`] itself no-ops on both, this just swallows the resulting "nothing to
-/// refresh" error rather than surfacing it, since `targets` is typically an unfiltered
-/// attachment list that mixes every kind.
+/// `targets` is typically an unfiltered attachment list that mixes every kind. A secret that is
+/// not due, or that this module can't renew, is left exactly as it is, and when that is all of
+/// them no thread is started either.
+///
+/// The caller may hold a lock every other run is waiting for, so the refreshes go side by side
+/// and `REFRESH_WAIT` is the limit for all of them together. A secret without a new token by
+/// then, whatever the reason, is named in a warning, and the run starts with the token already
+/// stored.
 ///
 /// Spins a dedicated OS thread with its own throwaway single-threaded runtime and blocks on it
-/// with a plain [`std::thread::JoinHandle`], never `Handle::block_on` on the calling thread —
+/// with a plain [`std::sync::mpsc`] channel, never `Handle::block_on` on the calling thread —
 /// the caller may be a bare CLI process with no runtime at all, a `tokio::task::spawn_blocking`
-/// pool thread, or a genuine async worker thread already driving other tasks, and a plain thread
-/// join is correct from every one of those, where a nested `block_on` would risk Tokio's own
+/// pool thread, or a genuine async worker thread already driving other tasks, and a plain
+/// channel is correct from every one of those, where a nested `block_on` would risk Tokio's own
 /// "already inside a runtime" panic in the last.
 pub fn refresh_relay_secrets_sync<I>(secrets: &Secrets, targets: I)
 where
     I: IntoIterator<Item = (Option<String>, String)>,
 {
-    let targets: Vec<_> = targets.into_iter().collect();
-    if targets.is_empty() {
+    let due: Vec<DueSecret> = targets
+        .into_iter()
+        .filter_map(|(project, name)| DueSecret::find(secrets, project, name))
+        .collect();
+    if due.is_empty() {
         return;
     }
-    let secrets = secrets.clone();
-    let joined = std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-            tracing::warn!("could not start the scratch runtime to refresh OAuth secrets before injecting them");
-            return;
-        };
-        rt.block_on(async {
-            for (project, name) in targets {
-                if let Err(error) = read_access_token(&secrets, project.as_deref(), &name).await {
-                    tracing::debug!(name, %error, "skipped refreshing a secret before injecting it into a run's environment");
-                }
-            }
-        });
-    })
-    .join();
-    if joined.is_err() {
+    let now = Instant::now();
+    let stale = refresh_side_by_side(secrets, due, now + SEND_WITHIN, now + REFRESH_WAIT);
+    if !stale.is_empty() {
         tracing::warn!(
-            "the OAuth-secret refresh thread panicked; the run starts with whatever is already stored"
+            secrets = %stale.join(", "),
+            "OAuth secrets due for a new access token did not get one; the run starts with the tokens already stored"
         );
     }
+}
+
+/// A callback-relay OAuth secret due for a new access token, and the provider to get it from.
+struct DueSecret {
+    project: Option<String>,
+    name: String,
+    provider: &'static ProviderDef,
+}
+
+impl DueSecret {
+    /// `None` for every other secret, and for one there is no renewing: it holds no refresh token,
+    /// can't be read, or names a provider this build doesn't know.
+    fn find(secrets: &Secrets, project: Option<String>, name: String) -> Option<Self> {
+        let oauth = secrets.get(project.as_deref(), &name).ok()??.oauth?;
+        if !(oauth.via_relay && oauth.has_refresh && is_due(&oauth)) {
+            return None;
+        }
+        let provider = provider::resolve(&oauth.provider)?;
+        Some(Self {
+            project,
+            name,
+            provider,
+        })
+    }
+
+    /// The name to log: a project's secret can share its own with a global one.
+    fn label(&self) -> String {
+        match &self.project {
+            Some(project) => format!("{project}/{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// Refresh it, and send its [label](Self::label) to `refreshed` once the new token is stored.
+    async fn refresh(self, secrets: Secrets, send_by: Instant, refreshed: mpsc::Sender<String>) {
+        let project = self.project.as_deref();
+        match refresh_and_store(&secrets, project, &self.name, self.provider, Some(send_by)).await {
+            Ok(_) => {
+                let _ = refreshed.send(self.label());
+            }
+            // No higher than debug: the error can quote a provider's whole answer, tokens included.
+            Err(error) => {
+                tracing::debug!(name = self.label(), %error, "skipped refreshing a secret before injecting it into a run's environment");
+            }
+        }
+    }
+}
+
+/// Refresh `due` side by side, and wait for that until `wait_until` at the latest. Returns the
+/// [labels](DueSecret::label) of those that have no new token by then.
+///
+/// Only the waiting ends there. A request that has been sent is left to finish, and its answer is
+/// stored, because the provider may have dropped the old refresh token in return for it.
+fn refresh_side_by_side(
+    secrets: &Secrets,
+    due: Vec<DueSecret>,
+    send_by: Instant,
+    wait_until: Instant,
+) -> Vec<String> {
+    let mut stale: Vec<String> = due.iter().map(DueSecret::label).collect();
+    let (report, refreshed) = mpsc::channel();
+    let secrets = secrets.clone();
+    let started = std::thread::Builder::new()
+        .name("adi-oauth-refresh".into())
+        .spawn(move || {
+            // Built on this thread, not handed to it: when no thread can be started, a runtime
+            // would be dropped by the caller, and dropping one on an async worker panics.
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the scratch runtime to refresh OAuth secrets before injecting them");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                // A task each, so that a panic ends only the refresh it happens in. Tokio panics
+                // when it can't start a thread to wait for a secret's lock on.
+                let tasks: Vec<_> = due
+                    .into_iter()
+                    .map(|due| tokio::spawn(due.refresh(secrets.clone(), send_by, report.clone())))
+                    .collect();
+                for task in tasks {
+                    let _ = task.await;
+                }
+            });
+        });
+    if let Err(error) = started {
+        tracing::warn!(%error, "could not start a thread to refresh OAuth secrets before injecting them");
+    }
+    // Fails without waiting once every sender is gone, which is when nothing is under way any more.
+    while !stale.is_empty()
+        && let Ok(done) =
+            refreshed.recv_timeout(wait_until.saturating_duration_since(Instant::now()))
+    {
+        stale.retain(|label| *label != done);
+    }
+    stale
 }
 
 /// Every callback-relay OAuth secret in `project`'s scope (global, then `project` if given) —
@@ -312,6 +432,7 @@ pub fn store_token(
 mod tests {
     use super::*;
     use crate::provider::X;
+    use tokio::sync::Barrier;
 
     fn scratch_secrets(tag: &str) -> Secrets {
         let root = std::env::temp_dir().join(format!(
@@ -510,6 +631,18 @@ mod tests {
         std::net::SocketAddr,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        fake_token_endpoint_answering_at(response_body, Barrier::new(1).into()).await
+    }
+
+    /// [`fake_token_endpoint_counting`], but a request is answered only once it has met the
+    /// others at `answer`: as many requests as the barrier is for, or the test itself.
+    async fn fake_token_endpoint_answering_at(
+        response_body: &'static str,
+        answer: std::sync::Arc<Barrier>,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -520,7 +653,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let counted = counted.clone();
+                let (counted, answer) = (counted.clone(), answer.clone());
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let mut received = Vec::new();
@@ -548,6 +681,7 @@ mod tests {
                             continue;
                         }
                         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        answer.wait().await;
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
                             response_body.len(),
@@ -592,7 +726,7 @@ mod tests {
         };
         secrets.set_oauth(None, "X_TOKEN", &initial, None).unwrap();
 
-        let access = refresh_and_store(&secrets, None, "X_TOKEN", provider_at(addr))
+        let access = refresh_and_store(&secrets, None, "X_TOKEN", provider_at(addr), None)
             .await
             .unwrap();
         assert_eq!(access, "at-fresh");
@@ -644,8 +778,8 @@ mod tests {
         let provider = provider_at(addr);
 
         let (a, b) = tokio::join!(
-            refresh_and_store(&secrets, None, "X_TOKEN", provider),
-            refresh_and_store(&secrets, None, "X_TOKEN", provider),
+            refresh_and_store(&secrets, None, "X_TOKEN", provider, None),
+            refresh_and_store(&secrets, None, "X_TOKEN", provider, None),
         );
         assert_eq!(a.unwrap(), "at-fresh");
         assert_eq!(b.unwrap(), "at-fresh");
@@ -657,6 +791,228 @@ mod tests {
         assert_eq!(
             secrets.reveal_refresh(None, "X_TOKEN").unwrap().unwrap(),
             "rt-rotated"
+        );
+    }
+
+    fn secrets_in(dir: &tempfile::TempDir) -> Secrets {
+        Secrets::with_config(adi_config::Config::with_root(dir.path()))
+    }
+
+    /// What a callback-relay secret holds once its access token has run out.
+    fn expired() -> adi_secrets::OAuthToken {
+        adi_secrets::OAuthToken {
+            provider: "x".to_string(),
+            access_token: "at-stale".to_string(),
+            refresh_token: Some("rt-old".to_string()),
+            expires_at: Some(adi_config::now_unix().saturating_sub(10)),
+            scope: None,
+            via_relay: true,
+        }
+    }
+
+    /// An expired secret in the store, to be refreshed at `addr`.
+    fn due_at(
+        addr: std::net::SocketAddr,
+        secrets: &Secrets,
+        project: Option<&str>,
+        name: &str,
+    ) -> DueSecret {
+        secrets.set_oauth(project, name, &expired(), None).unwrap();
+        DueSecret {
+            project: project.map(str::to_string),
+            name: name.to_string(),
+            provider: provider_at(addr),
+        }
+    }
+
+    fn set_client(secrets: &Secrets) {
+        secrets.set(None, "X_CLIENT_ID", "cid", None).unwrap();
+        secrets
+            .set(None, "X_CLIENT_SECRET", "csecret", None)
+            .unwrap();
+    }
+
+    fn in_a_minute() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    const ROTATED: &str =
+        r#"{"access_token":"at-fresh","refresh_token":"rt-rotated","expires_in":3600}"#;
+
+    #[test]
+    fn only_an_expired_relay_secret_that_can_be_renewed_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = secrets_in(&dir);
+        let find = |name: &str, token: adi_secrets::OAuthToken| {
+            secrets.set_oauth(Some("proj"), name, &token, None).unwrap();
+            DueSecret::find(&secrets, Some("proj".to_string()), name.to_string())
+                .map(|due| (due.label(), due.provider.id))
+        };
+        assert_eq!(
+            find("EXPIRED", expired()),
+            Some(("proj/EXPIRED".to_string(), "x"))
+        );
+        let mut live = expired();
+        live.expires_at = Some(adi_config::now_unix() + 3600);
+        assert_eq!(find("LIVE", live), None);
+        let mut endless = expired();
+        endless.expires_at = None;
+        assert_eq!(find("ENDLESS", endless), None);
+        let mut routed = expired();
+        routed.via_relay = false;
+        assert_eq!(find("ROUTED", routed), None);
+        let mut final_token = expired();
+        final_token.refresh_token = None;
+        assert_eq!(find("NO_REFRESH_TOKEN", final_token), None);
+        let mut foreign = expired();
+        foreign.provider = "nobody-knows".to_string();
+        assert_eq!(find("UNKNOWN_PROVIDER", foreign), None);
+
+        secrets.set(None, "PLAIN", "value", None).unwrap();
+        assert!(DueSecret::find(&secrets, None, "PLAIN".to_string()).is_none());
+        assert!(DueSecret::find(&secrets, None, "MISSING".to_string()).is_none());
+    }
+
+    /// No request is answered before all three have come in, so refreshes that waited for one
+    /// another would never be answered at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn due_secrets_are_refreshed_side_by_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = secrets_in(&dir);
+        set_client(&secrets);
+        let (addr, hits) = fake_token_endpoint_answering_at(ROTATED, Barrier::new(3).into()).await;
+        let targets = [(None, "A"), (None, "B"), (Some("proj"), "A")];
+        let due = targets
+            .map(|(project, name)| due_at(addr, &secrets, project, name))
+            .into();
+        let stale = refresh_side_by_side(&secrets, due, in_a_minute(), in_a_minute());
+        assert!(stale.is_empty(), "not refreshed: {stale:?}");
+        for (project, name) in targets {
+            assert_eq!(secrets.reveal(project, name).unwrap().unwrap(), "at-fresh");
+            assert_eq!(
+                secrets.reveal_refresh(project, name).unwrap().unwrap(),
+                "rt-rotated"
+            );
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// The provider answers only once this test comes to the barrier, after the wait has ended. So
+    /// the wait can't have lasted until the answer, and nobody is waiting when it is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn an_answer_that_comes_after_the_wait_is_still_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = secrets_in(&dir);
+        set_client(&secrets);
+        let answer = std::sync::Arc::new(Barrier::new(2));
+        let (addr, _) = fake_token_endpoint_answering_at(ROTATED, answer.clone()).await;
+        let due = vec![due_at(addr, &secrets, None, "X_TOKEN")];
+        let stale = refresh_side_by_side(&secrets, due, in_a_minute(), Instant::now());
+        assert_eq!(stale, ["X_TOKEN"]);
+        assert_eq!(
+            secrets.reveal(None, "X_TOKEN").unwrap().unwrap(),
+            "at-stale"
+        );
+
+        tokio::time::timeout(Duration::from_secs(60), answer.wait())
+            .await
+            .expect("the request goes out even though nobody waits for it");
+        // The refresh has held this lock since before its request, and gives it up once the
+        // answer is stored.
+        let _refreshed = secrets.lock(None, "X_TOKEN").unwrap();
+        assert_eq!(
+            secrets.reveal(None, "X_TOKEN").unwrap().unwrap(),
+            "at-fresh"
+        );
+        assert_eq!(
+            secrets.reveal_refresh(None, "X_TOKEN").unwrap().unwrap(),
+            "rt-rotated"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_whose_turn_comes_too_late_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = secrets_in(&dir);
+        set_client(&secrets);
+        let (addr, hits) = fake_token_endpoint_counting(ROTATED).await;
+        let due = due_at(addr, &secrets, None, "X_TOKEN");
+        let send_by = Some(Instant::now());
+        let refreshed = refresh_and_store(&secrets, None, "X_TOKEN", due.provider, send_by).await;
+        assert!(refreshed.is_err(), "{refreshed:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            secrets.reveal_refresh(None, "X_TOKEN").unwrap().unwrap(),
+            "rt-old"
+        );
+    }
+
+    /// With nothing left under way there is nothing to wait for: a run must not start late each
+    /// time because one of its secrets can't be refreshed.
+    #[test]
+    fn the_wait_ends_once_every_refresh_has_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = secrets_in(&dir);
+        // No client credentials are stored, which fails a refresh before anything is sent.
+        let nowhere = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+        let due = vec![
+            due_at(nowhere, &secrets, None, "X_TOKEN"),
+            due_at(nowhere, &secrets, Some("proj"), "X_TOKEN"),
+        ];
+        let wait_until = in_a_minute();
+        let stale = refresh_side_by_side(&secrets, due, wait_until, wait_until);
+        assert_eq!(stale, ["X_TOKEN", "proj/X_TOKEN"]);
+        assert!(Instant::now() < wait_until);
+    }
+
+    /// A system refuses threads to a whole process, not to one call, so this test runs itself
+    /// again in a process where every thread asks for more stack than there are addresses.
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_that_gets_no_thread_leaves_the_secret_as_it_is() {
+        const CHILD: &str = "ADI_TEST_OAUTH_NO_THREADS";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "token::tests::a_refresh_that_gets_no_thread_leaves_the_secret_as_it_is",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("RUST_MIN_STACK", (1_u64 << 50).to_string())
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(
+                child.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
+
+        assert!(
+            std::thread::Builder::new().spawn(|| ()).is_err(),
+            "this process was meant to get no threads"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = secrets_in(&dir);
+        // Without client credentials nothing is ever sent, whatever becomes of the thread.
+        secrets
+            .set_oauth(None, "X_TOKEN", &expired(), None)
+            .unwrap();
+        let asked = Instant::now();
+        refresh_relay_secrets_sync(&secrets, [(None, "X_TOKEN".to_string())]);
+        assert!(
+            asked.elapsed() < REFRESH_WAIT,
+            "there was nothing to wait for"
+        );
+        assert_eq!(
+            secrets.reveal(None, "X_TOKEN").unwrap().unwrap(),
+            "at-stale"
         );
     }
 }

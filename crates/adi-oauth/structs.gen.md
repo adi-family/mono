@@ -4,13 +4,14 @@
 
 > Generic node-side OAuth 2.0 client (ADI-MONO-248): a provider registry of public facts (authorize/token URL, default scopes, PKCE, token-endpoint auth), the authorization-code+PKCE flow run against the OAuth callback relay (adi-relay's callback module), and the orchestration that stores the result in adi-secrets and refreshes it on demand. Client id/secret stay local in adi-secrets; the code is never exchanged anywhere but this node.
 
-7 structs · 2 enums across 3 files.
+8 structs · 2 enums across 4 files.
 
 ## Index
 
 - [`src/flow.rs`](#srcflowrs) — `PendingAuth`, `TokenResponse`
 - [`src/provider.rs`](#srcproviderrs) — `TokenAuth`, `ProviderDef`
 - [`src/registry.rs`](#srcregistryrs) — `StartedFlow`, `FlowStatus`, `Flow`, `FlowRegistry`, `PollerSlot`
+- [`src/token.rs`](#srctokenrs) — `DueSecret`
 
 ---
 
@@ -146,5 +147,21 @@ The poller task's hold on `FlowRegistry::poller_started`, given back when the ta
 
 ```rust
 struct PollerSlot(Arc<FlowRegistry>);
+```
+
+---
+
+## `src/token.rs`
+
+### struct `DueSecret`
+
+A callback-relay OAuth secret due for a new access token, and the provider to get it from.
+
+```rust
+struct DueSecret {
+    project: Option<String>,
+    name: String,
+    provider: &'static ProviderDef,
+}
 ```
 
