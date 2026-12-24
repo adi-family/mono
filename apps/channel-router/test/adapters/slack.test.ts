@@ -140,6 +140,8 @@ function eventCallback(event: unknown, eventId = "Ev1", teamId = "T0123"): unkno
   return { type: "event_callback", event_id: eventId, team_id: teamId, event };
 }
 
+const png = { url_private: "https://files.slack.com/a.png", name: "a.png", mimetype: "image/png" };
+
 describe("slack normalize", () => {
   it("normalizes app_mention into one ChannelMessage", async () => {
     const payload = eventCallback({
@@ -219,13 +221,19 @@ describe("slack normalize", () => {
     expect(await slackAdapter.normalize(payload, "conn-1")).toEqual([]);
   });
 
-  it("never normalizes a subtype event (edit, delete, channel_join, …)", async () => {
+  it.each([
+    ["an edit", { subtype: "message_changed" }],
+    ["a deletion", { subtype: "message_deleted" }],
+    ["a join", { subtype: "channel_join" }],
+    ["a file from a bot", { subtype: "file_share", bot_id: "B999", files: [png] }],
+  ])("never normalizes %s", async (_, event) => {
     const payload = eventCallback({
       type: "message",
       channel_type: "im",
-      subtype: "message_changed",
-      channel: "D333",
       user: "U111",
+      text: "not said to the agent",
+      channel: "D333",
+      ...event,
     });
     expect(await slackAdapter.normalize(payload, "conn-1")).toEqual([]);
   });
@@ -236,17 +244,55 @@ describe("slack normalize", () => {
     ).toEqual([]);
   });
 
-  it("carries an image attachment straight through, no round trip needed", async () => {
+  it.each([
+    ["words", "why does this fail?", "why does this fail?\n\n"],
+    ["no words", "", ""],
+  ])("normalizes a direct message with a file and %s", async (_, text, before) => {
+    const payload = eventCallback({
+      type: "message",
+      subtype: "file_share",
+      channel_type: "im",
+      user: "U111",
+      text,
+      channel: "D333",
+      files: [png],
+    });
+    const messages = await slackAdapter.normalize(payload, "conn-1");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      thread: "D333",
+      text: `${before}[Attached: a.png. This channel cannot pass files on.]`,
+      attachments: [{ kind: "image", url: "https://files.slack.com/a.png", name: "a.png" }],
+    });
+  });
+
+  it("normalizes a thread reply that was also sent to the channel", async () => {
+    const payload = eventCallback({
+      type: "message",
+      subtype: "thread_broadcast",
+      channel_type: "im",
+      user: "U111",
+      text: "for everybody",
+      channel: "D333",
+      thread_ts: "1699999999.000100",
+    });
+    const messages = await slackAdapter.normalize(payload, "conn-1");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ thread: "D333:1699999999.000100", text: "for everybody" });
+  });
+
+  it("names every file of a mention, and links those that have an address", async () => {
     const payload = eventCallback({
       type: "app_mention",
       user: "U111",
-      text: "look at this",
+      text: "look at these",
       channel: "C222",
-      files: [
-        { url_private: "https://files.slack.com/a.png", name: "a.png", mimetype: "image/png" },
-      ],
+      files: [png, { name: "b.pdf" }, {}],
     });
     const messages = await slackAdapter.normalize(payload, "conn-1");
+    expect(messages[0].text).toBe(
+      "look at these\n\n[Attached: a.png, b.pdf, file. This channel cannot pass files on.]",
+    );
     expect(messages[0].attachments).toEqual([
       { kind: "image", url: "https://files.slack.com/a.png", name: "a.png" },
     ]);

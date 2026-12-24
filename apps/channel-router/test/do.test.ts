@@ -858,6 +858,7 @@ describe("credentials stay in the router", () => {
   const files = [
     { url_private: "https://files.slack.com/a.png", name: "a.png", mimetype: "image/png" },
   ];
+  const im = { channel_type: "im", user: "U1", text: "hi", channel: "D1" };
 
   const CHATS: Record<string, Chat> = {
     telegram: {
@@ -884,7 +885,9 @@ describe("credentials stay in the router", () => {
           type: "assistant_thread_started",
           assistant_thread: { user_id: "U1", channel_id: "D1", thread_ts: "1700000000.000100" },
         },
-        { type: "message", channel_type: "im", user: "U1", text: "hi", channel: "D1", files },
+        { type: "message", ...im },
+        { type: "message", subtype: "file_share", ...im, files },
+        { type: "message", subtype: "thread_broadcast", ...im, thread_ts: "1700000000.000100" },
         { type: "app_mention", user: "U1", text: "hi", channel: "C1", files },
       ].map(
         (event) => () =>

@@ -75,11 +75,15 @@ interface SlackEventBase {
    * `message.im`. Never normalized: without this check, `send`'s own `chat.postMessage` would
    * re-trigger the webhook it was answering, forever. */
   bot_id?: string;
-  /** Present on anything that isn't a plain user message (`bot_message`, `message_changed`,
-   * `channel_join`, …) -- skipped the same way a `bot_id` message is, for the same reason. */
+  /** Absent on a plain message. The ones in {@link USER_SUBTYPES} are a person's message as well;
+   * anything else (`message_changed`, `message_deleted`, `channel_join`, …) is skipped. */
   subtype?: string;
   files?: Array<{ url_private?: string; name?: string; mimetype?: string }>;
 }
+
+/** What Slack calls a message that was sent with files, and a reply in a thread that was sent to
+ * the channel as well. */
+const USER_SUBTYPES = ["file_share", "thread_broadcast"];
 
 interface SlackAssistantThreadEvent {
   type: "assistant_thread_started";
@@ -117,10 +121,21 @@ function threadKey(channel: string, threadTs?: string): string {
   return threadTs ? `${channel}:${threadTs}` : channel;
 }
 
-/** Whether `event` is something worth forwarding -- not this bot's own echo, and not a subtype
- * (edit, delete, channel-join, …) with no human text to react to. */
+/** Whether `event` is something worth forwarding -- what a person has just written, and not this
+ * bot's own echo. */
 function isOrdinaryUserEvent(event: SlackEventBase): boolean {
-  return !event.bot_id && !event.subtype;
+  return !event.bot_id && (!event.subtype || USER_SUBTYPES.includes(event.subtype));
+}
+
+/** What was written, and after it the names of the files sent along. A node hands its agent the
+ * text and nothing else: a file sent without words would start an empty turn, and one sent with
+ * words would look as if there were none. */
+function textOf(event: SlackEventBase): string {
+  const written = event.text ?? "";
+  if (!event.files?.length) return written;
+  const names = event.files.map((file) => file.name || "file").join(", ");
+  const note = `[Attached: ${names}. This channel cannot pass files on.]`;
+  return written ? `${written}\n\n${note}` : note;
 }
 
 async function hmacSha256Hex(secret: string, message: string): Promise<string> {
@@ -224,7 +239,7 @@ export const slackAdapter: ChannelAdapter = {
         connection,
         thread: threadKey(base.channel, base.thread_ts),
         sender: { id: base.user, name: base.user },
-        text: base.text ?? "",
+        text: textOf(base),
         attachments,
         raw_kind: base.type,
         received_at: Date.now(),

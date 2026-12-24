@@ -64,7 +64,9 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   is the app manifest -- paste it at `api.slack.com/apps` to create the real app in one step
   (ADI-MONO-124, Igor's call). `resolveSenderName` (a follow-up to ADI-MONO-123) calls
   `users.info` to turn a sender id into a display name, cached in-memory for ten minutes --
-  `users:read` is the scope it needs, now in both the bot scope list and the manifest.
+  `users:read` is the scope it needs, now in both the bot scope list and the manifest. Files sent
+  with a message are named at the end of its text, with a note that they are not passed on: a node
+  hands its agent nothing but the text, and has no token to open the address Slack gives for a file.
 
 ## Configuration
 
