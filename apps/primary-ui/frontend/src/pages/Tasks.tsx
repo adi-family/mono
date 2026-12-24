@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 
 import { TasksBoardPane } from "../components/tasks/TasksBoardPane";
 import { TasksDetailColumn } from "../components/tasks/TasksDetailColumn";
@@ -11,6 +11,7 @@ import { TasksToolbar } from "../components/tasks/TasksToolbar";
 import { useTaskActions } from "../components/tasks/useTaskActions";
 import { TaskDetailDocument, TasksWorkspaceDocument } from "../graphql/generated/graphql";
 import { sourceName } from "../lib/app-chat-sources";
+import { useLinkedMachine } from "../lib/linked-machine";
 import { useLiveGraphql } from "../lib/live-ws";
 import { useTasksSource } from "../lib/tasks-source";
 import {
@@ -46,17 +47,9 @@ import {
 const PAGE_SIZE = 100;
 
 export function Tasks() {
-  const [source, setSource] = useTasksSource();
-  const [searchParams] = useSearchParams();
-  const urlNode = searchParams.get("node")?.trim() || undefined;
-  useEffect(() => {
-    if (urlNode && urlNode !== source) {
-      setSource(urlNode);
-    }
-  }, [urlNode, source, setSource]);
-  const effectiveSource = urlNode ?? source;
+  const source = useLinkedMachine(useTasksSource);
   // Another machine has its own task tree: start afresh when switching machines.
-  return <TasksWorkspace key={effectiveSource ?? ""} source={effectiveSource} />;
+  return <TasksWorkspace key={source ?? ""} source={source} />;
 }
 
 function TasksWorkspace({ source }: { source?: string }) {

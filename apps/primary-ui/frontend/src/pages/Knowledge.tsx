@@ -37,21 +37,14 @@ import {
   type SimilarityTab,
 } from "../lib/knowledge-similarity";
 import { useKnowledgeSource } from "../lib/knowledge-source";
+import { useLinkedMachine } from "../lib/linked-machine";
 
 const NOTES_PAGE_SIZE = 200;
 
 export function Knowledge() {
-  const [source, setSource] = useKnowledgeSource();
-  const [searchParams] = useSearchParams();
-  const urlNode = searchParams.get("node")?.trim() || undefined;
-  useEffect(() => {
-    if (urlNode && urlNode !== source) {
-      setSource(urlNode);
-    }
-  }, [urlNode, source, setSource]);
-  const effectiveSource = urlNode ?? source;
+  const source = useLinkedMachine(useKnowledgeSource);
   // Another machine has its own knowledge bases: reset local selection when switching machines.
-  return <KnowledgeWorkspace key={effectiveSource ?? ""} source={effectiveSource} />;
+  return <KnowledgeWorkspace key={source ?? ""} source={source} />;
 }
 
 function KnowledgeWorkspace({ source }: { source?: string }) {

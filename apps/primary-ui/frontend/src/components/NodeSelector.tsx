@@ -11,6 +11,7 @@ import { hasSource, selectedSources, sourceName } from "../lib/app-chat-sources"
 import { useEventsSource } from "../lib/events-source";
 import { useFilesSource } from "../lib/files-source";
 import { useKnowledgeSource } from "../lib/knowledge-source";
+import { useDropLinkedMachine } from "../lib/linked-machine";
 import { useMarketplaceSource } from "../lib/marketplace-source";
 import { useSettingsSource } from "../lib/settings-source";
 import { useTasksSource } from "../lib/tasks-source";
@@ -26,6 +27,9 @@ export type NodeSelection = {
   heading: string;
   label: string;
   multiple: boolean;
+  /** The page shows the machine that `node` in its address names, so a pick has to take it out. A
+   * chat's `node` says whose conversation is open instead, and stays. */
+  followsAddress?: boolean;
   chosen: (string | undefined)[];
   isChosen: (source?: string) => boolean;
   choose: (source?: string) => void;
@@ -40,11 +44,13 @@ function singleMachineSelection(
   label: string,
   source: string | undefined,
   choose: (source?: string) => void,
+  followsAddress?: boolean,
 ): NodeSelection {
   return {
     heading,
     label,
     multiple: false,
+    followsAddress,
     chosen: [source],
     isChosen: (candidate) => candidate === source,
     choose,
@@ -67,6 +73,7 @@ function useSelection(pathname: string): NodeSelection {
     label: string;
     source: string | undefined;
     choose: (source?: string) => void;
+    followsAddress?: boolean;
   }> = [
     {
       prefix: "/analytics",
@@ -95,6 +102,7 @@ function useSelection(pathname: string): NodeSelection {
       label: "Files machine",
       source: filesSource,
       choose: setFilesSource,
+      followsAddress: true,
     },
     {
       prefix: "/knowledge",
@@ -102,6 +110,7 @@ function useSelection(pathname: string): NodeSelection {
       label: "Knowledge machine",
       source: knowledgeSource,
       choose: setKnowledgeSource,
+      followsAddress: true,
     },
     {
       prefix: "/tasks",
@@ -109,6 +118,7 @@ function useSelection(pathname: string): NodeSelection {
       label: "Tasks machine",
       source: tasksSource,
       choose: setTasksSource,
+      followsAddress: true,
     },
     {
       prefix: "/settings",
@@ -128,7 +138,13 @@ function useSelection(pathname: string): NodeSelection {
 
   const matched = singleRoutes.find((route) => matchesRoute(pathname, route.prefix));
   if (matched) {
-    return singleMachineSelection(matched.heading, matched.label, matched.source, matched.choose);
+    return singleMachineSelection(
+      matched.heading,
+      matched.label,
+      matched.source,
+      matched.choose,
+      matched.followsAddress,
+    );
   }
 
   return {
@@ -153,6 +169,7 @@ function NodeSelectorMenu({
   owner?: string;
 }) {
   const { fleetNodes, fleetLoading, fleetError } = useChatFleet();
+  const dropLinkedMachine = useDropLinkedMachine();
   const element = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: 0, top: 0 });
   const role = selection.multiple ? "menuitemcheckbox" : "menuitemradio";
@@ -163,6 +180,7 @@ function NodeSelectorMenu({
   );
   const pick = (source?: string) => {
     selection.choose(source);
+    if (selection.followsAddress) dropLinkedMachine();
     if (!selection.multiple) onClose();
   };
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import { Button } from "@design-system/ui";
 
@@ -36,17 +36,10 @@ import {
   type FileViewMode,
 } from "../lib/files";
 import { useFilesSource } from "../lib/files-source";
+import { useLinkedMachine } from "../lib/linked-machine";
 
 export function Files() {
-  const [storedSource, setStoredSource] = useFilesSource();
-  const [searchParams] = useSearchParams();
-  const urlNode = searchParams.get("node")?.trim() || undefined;
-  useEffect(() => {
-    if (urlNode && urlNode !== storedSource) {
-      setStoredSource(urlNode);
-    }
-  }, [urlNode, storedSource, setStoredSource]);
-  const source = urlNode ?? storedSource;
+  const source = useLinkedMachine(useFilesSource);
   const { path: activePath, comparePath, gitRef, invalid, requestedMode } = useRequestedPath();
   const [diffTargets, setDiffTargets] = useState<{
     key: string;
