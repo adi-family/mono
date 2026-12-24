@@ -19,6 +19,12 @@
 //! since the JSON parser ignores Content-Type and CORS does not prevent simple POST effects.
 //! WebSocket handshakes bypass CORS, so their browser-supplied Origin must also be checked.
 //!
+//! A webhook, `/api/hooks/<name>`, may carry a body of any type. Its senders are servers, and the
+//! type is theirs to choose: GitHub posts a form unless told otherwise. The other rules hold for it
+//! too, and a browser sends `Origin` with every cross-site POST, so a page on another site is still
+//! kept from posting to one. A GET launches the same hook and never had a body rule to pass. What
+//! gates a hook is its secret.
+//!
 //! This blocks browser-driven requests; it does not authenticate local processes.
 
 use adi_config::Flavor;
@@ -39,6 +45,9 @@ const CORS_SIMPLE_TYPES: [&str; 3] = [
 ];
 
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+/// Where webhooks come in, the one route whose POST body may be of any type.
+const HOOK_ROUTE: &str = "/api/hooks/";
 
 /// Heuristic for `cdn-when-remote`: loopback and non-fleet names in this install look local.
 /// Missing hosts default to local. This selects an asset source, not a security boundary.
@@ -89,6 +98,7 @@ fn check_in_zone(req: &Request, domain: &str) -> Result<(), Refusal> {
     }
 
     if req.method.eq_ignore_ascii_case("POST")
+        && !req.route_path().starts_with(HOOK_ROUTE)
         && let Some(body) = preflight_free_body(req)
     {
         return Err(Refusal {
@@ -579,6 +589,57 @@ mod tests {
             check(&with_body("GET", "/api/hive", &[("host", "app.adi")], b"x")),
             Ok(())
         );
+    }
+
+    /// The headers of a call to a hook, by what it says its body is. Servers send all of these.
+    fn hook_calls() -> [Vec<(&'static str, &'static str)>; 4] {
+        let host = ("host", "127.0.0.1:8000");
+        [
+            vec![host, ("content-type", "application/x-www-form-urlencoded")],
+            vec![host, ("content-type", "multipart/form-data; boundary=x")],
+            vec![host, ("content-type", "text/plain;charset=UTF-8")],
+            vec![host],
+        ]
+    }
+
+    #[test]
+    fn a_webhook_may_carry_a_body_of_any_type() {
+        for headers in hook_calls() {
+            let call = with_body("POST", "/api/hooks/github?x=1", &headers, b"payload=%7B%7D");
+            assert_eq!(check(&call), Ok(()), "{headers:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_on_another_site_may_not_post_to_a_hook_either() {
+        for headers in hook_calls() {
+            for foreign in [
+                ("origin", "https://evil.example"),
+                ("origin", "null"),
+                ("sec-fetch-site", "cross-site"),
+                ("host", "evil.example"),
+            ] {
+                let mut headers = headers.clone();
+                headers.push(foreign);
+                let call = with_body("POST", "/api/hooks/github", &headers, b"payload=%7B%7D");
+                assert_eq!(check(&call).unwrap_err().status, 403, "{headers:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_route_but_a_hook_takes_a_body_of_any_type() {
+        for path in [
+            "/api/triggers/save",
+            "/api/fs/write?next=/api/hooks/github",
+            "/api/node/studio/api/hooks/github",
+            "/api/hooks",
+        ] {
+            for headers in hook_calls() {
+                let call = with_body("POST", path, &headers, b"payload=%7B%7D");
+                assert_eq!(check(&call).unwrap_err().status, 415, "{path} {headers:?}");
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 > The wire contract and server handlers for the adi webapp: serde DTO types (compiled everywhere, incl. wasm) plus the /api/* logic over adi-ports-manager behind the `server` feature.
 
-522 structs · 28 enums · 3 type aliases across 20 files.
+523 structs · 28 enums · 3 type aliases across 20 files.
 
 ## Index
 
@@ -17,7 +17,7 @@
 - [`src/handlers/fleet.rs`](#srchandlersfleetrs) — `DroppedSources`, `DroppedSource`
 - [`src/handlers/guides.rs`](#srchandlersguidesrs) — `Guide`, `Shipped`
 - [`src/handlers/knowledge.rs`](#srchandlersknowledgers) — `EditNote`
-- [`src/handlers/llm.rs`](#srchandlersllmrs) — `Filter`, `RequestAnalysis`, `ResponseAnalysis`
+- [`src/handlers/llm.rs`](#srchandlersllmrs) — `Filter`, `Known`, `RequestAnalysis`, `ResponseAnalysis`
 - [`src/handlers/response.rs`](#srchandlersresponsers) — `Response`
 - [`src/handlers/services.rs`](#srchandlersservicesrs) — `HiveDoc`, `YamlService`, `HiveProxy`, `HiveRollout`, `HiveRecreate`, `HiveRunner`, `HiveScript`, `HiveDocker`, `DemandPhases`
 - [`src/handlers/shared_assets.rs`](#srchandlersshared_assetsrs) — `Settings`
@@ -1160,8 +1160,23 @@ A `where` clause and its bound parameters, shared by the list, the summary and t
 
 ```rust
 struct Filter {
+    since: Option<i64>,
+    until: Option<i64>,
     sql: String,
     params: Vec<Value>,
+}
+```
+
+### struct `Known`
+
+The providers and models of one journal, remembered between summaries.
+
+```rust
+#[derive(Default)]
+struct Known {
+    newest: (i64, i64),
+    providers: BTreeMap<String, i64>,
+    models: BTreeMap<String, i64>,
 }
 ```
 

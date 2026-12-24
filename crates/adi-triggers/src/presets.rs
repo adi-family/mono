@@ -239,7 +239,9 @@ cat "$ADI_PAYLOAD_FILE"
         code: r#"// Handle a GitHub webhook delivery. Point the repo's webhook at this trigger's URL,
 // set its secret to match, and pick the events you care about.
 const raw = await Bun.file(process.env.ADI_PAYLOAD_FILE!).text();
-const payload = JSON.parse(raw);
+// By default GitHub posts a form, with the JSON in its `payload` field.
+const json = raw.startsWith("payload=") ? new URLSearchParams(raw).get("payload")! : raw;
+const payload = JSON.parse(json);
 
 const branch = payload.ref?.replace("refs/heads/", "");
 if (!branch) {
@@ -279,7 +281,8 @@ console.log(JSON.stringify(payload, null, 2));
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trigger::{normalize_kind, normalize_runtime};
+    use crate::fire::launch;
+    use crate::trigger::{Trigger, TriggerManifest, normalize_kind, normalize_runtime};
 
     #[test]
     fn every_preset_is_coherent() {
@@ -361,6 +364,50 @@ mod tests {
         assert_eq!(fields_for(Some("telegram-bot")).len(), 2);
         assert!(fields_for(None).is_empty());
         assert!(fields_for(Some("no-such-preset")).is_empty());
+    }
+
+    /// GitHub posts a delivery as a form unless its webhook is set to JSON, and the preset has to
+    /// report the same push for both.
+    #[test]
+    fn the_github_preset_reads_both_of_githubs_content_types() {
+        let preset = get("github-push").expect("the preset exists");
+        let trigger = Trigger {
+            name: "push".to_string(),
+            manifest: TriggerManifest {
+                kind: preset.kind.into(),
+                runtime: preset.runtime.into(),
+                code: preset.code.into(),
+                ..TriggerManifest::default()
+            },
+        };
+        let json = r#"{"ref":"refs/heads/main","repository":{"full_name":"acme/site"},
+            "pusher":{"name":"олена"},"commits":[{"id":"0123456789","message":"a + b & 5% = c"}]}"#;
+        let field: String = json
+            .bytes()
+            .map(|b| match b {
+                b' ' => "+".to_string(),
+                b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+                b => format!("%{b:02X}"),
+            })
+            .collect();
+
+        let dir = std::env::temp_dir().join(format!("adi-triggers-github-{}", std::process::id()));
+        for body in [json.to_string(), format!("payload={field}")] {
+            let spec =
+                launch(&dir, &trigger, Some(body.as_bytes()), None, None, &[]).expect("launch");
+            let out = std::process::Command::new(spec.program)
+                .args(&spec.args)
+                .envs(spec.env.iter().map(|(key, value)| (key, value)))
+                .output()
+                .expect("bun run");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "push to acme/site@main by олена\n  0123456 a + b & 5% = c\n",
+                "{body}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     /// The event preset is the only one that ships subscription patterns, and only event presets

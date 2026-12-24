@@ -781,6 +781,18 @@ mod tests {
                     ("sec-fetch-site", "none"),
                 ],
             ),
+            // A form on a page of another site.
+            (
+                "POST",
+                vec![
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("host", "eu.webhooks.withadi.dev"),
+                    ("origin", "https://shop.example"),
+                    ("sec-fetch-dest", "document"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+            ),
             // An image on a page of another site.
             (
                 "GET",
