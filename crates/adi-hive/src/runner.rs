@@ -15,11 +15,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+// Not std's: this is the clock a test can pause, and what is measured on it takes minutes.
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::config::{RestartPolicy, RunnerSpec};
@@ -32,6 +34,7 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// A process that ran at least this long before exiting is treated as healthy, so its backoff resets.
+/// On demand only the time from its port's first answer counts: see [`supervise_on_demand`].
 const STABLE_RUNTIME: Duration = Duration::from_secs(10);
 
 /// How long to wait after `SIGTERM` before escalating to `SIGKILL` at shutdown. Unix-only: on
@@ -306,7 +309,9 @@ fn how_it_ended(status: std::process::ExitStatus) -> String {
 /// A start that fails holds the next one back, by the same growing backoff a relaunch gets. The
 /// holding page asks again every time it reloads, so one open tab would otherwise keep a service
 /// that cannot run spawning for as long as it stays open. Failed means that nothing could be
-/// spawned, or that what was spawned exited within [`STABLE_RUNTIME`], cleanly or not.
+/// spawned, or that what was spawned exited, cleanly or not, before it had been answering for
+/// [`STABLE_RUNTIME`]. How long it took to get there earns it nothing: a build that breaks after a
+/// minute would otherwise be repeated without a pause.
 async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mut handle: Handle) {
     // Set by a stop that a request interrupted too late to rescue: the visitor is already waiting,
     // so the next process starts without waiting to be asked again.
@@ -355,21 +360,29 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
         let pid = child.id();
         info!(service = %spec.name, pid = ?pid, cmd = %spec.run,
               dir = %spec.working_dir.display(), "on-demand runner started");
+        // When its port first answered. It belongs to the process, so it outlasts a rescued stop.
+        let mut up_since: Option<Instant> = None;
 
         // Run, drain, and — when a request rescues it mid-drain — go on running the same process.
         let ended = loop {
-            match run_until_idle(&spec, &mut child, &mut rx, &mut handle).await {
+            match run_until_idle(&spec, &mut child, &mut up_since, &mut rx, &mut handle).await {
                 Awake::Shutdown => break Ended::Shutdown,
                 Awake::Exited { cleanly, reason } => {
                     // Read before the leftovers are stopped, which can take as long as a stable run.
                     let ran_for = started.elapsed();
+                    let up_for = up_since.map_or(Duration::ZERO, |since| since.elapsed());
                     // What is left of a crash has to be out of the way before the next request
                     // starts another instance. What a command that ended well left running may be
                     // all it was for, so that stays.
                     if !cleanly {
                         stop_leftovers(&spec, &mut child, pid).await;
                     }
-                    break Ended::Died { reason, ran_for };
+                    break Ended::Died {
+                        cleanly,
+                        reason,
+                        ran_for,
+                        up_for,
+                    };
                 }
                 Awake::Idle => match drain(&spec, &mut child, pid, &mut rx, &mut handle).await {
                     // Rescued: round the loop again and go on watching the same process.
@@ -386,10 +399,28 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
                 stop_child(&mut child, pid).await;
                 return;
             }
-            Ended::Died { reason, ran_for } if ran_for < STABLE_RUNTIME => {
-                warn!(service = %spec.name, reason = %reason, ran_for = ?ran_for, delay = ?backoff,
-                      "on-demand runner exited soon after it started; holding the next start back");
+            Ended::Died {
+                reason,
+                ran_for,
+                up_for,
+                ..
+            } if up_for < STABLE_RUNTIME => {
+                warn!(service = %spec.name, reason = %reason, ran_for = ?ran_for, up_for = ?up_for,
+                      delay = ?backoff,
+                      "on-demand runner did not stay up; holding the next start back");
                 Some(backoff)
+            }
+            // Nothing is held back, but a crash is a warning here as it is for `supervise`: that is
+            // the level the diagnostics store keeps.
+            Ended::Died {
+                cleanly: false,
+                reason,
+                ran_for,
+                ..
+            } => {
+                warn!(service = %spec.name, reason = %reason, ran_for = ?ran_for,
+                      "on-demand runner went down; the next request starts it again");
+                None
             }
             Ended::Restart => {
                 wanted_now = true;
@@ -427,10 +458,13 @@ enum Ended {
     Shutdown,
     /// It was stopped for being idle.
     Stopped,
-    /// It exited on its own, `ran_for` after it was started.
+    /// It exited on its own, `ran_for` after it was started and `up_for` after its port first
+    /// answered — zero if it never did.
     Died {
+        cleanly: bool,
         reason: String,
         ran_for: Duration,
+        up_for: Duration,
     },
     Restart,
 }
@@ -440,16 +474,16 @@ enum Ended {
 ///
 /// The tick does double duty: while the service is still coming up it probes the port, so the phase
 /// flips to [`Phase::Running`] — and the holding page turns into the real service — as soon as
-/// something is listening.
+/// something is listening. `up_since` is where it notes when that was.
 async fn run_until_idle(
     spec: &RunnerSpec,
     child: &mut Child,
+    up_since: &mut Option<Instant>,
     rx: &mut watch::Receiver<bool>,
     handle: &mut Handle,
 ) -> Awake {
     let mut ticker = tokio::time::interval(DEMAND_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut answering = false;
     loop {
         tokio::select! {
             status = child.wait() => {
@@ -467,8 +501,8 @@ async fn run_until_idle(
             }
             _ = rx.changed() => return Awake::Shutdown,
             _ = ticker.tick() => {
-                if !answering && listening(spec.http_port).await {
-                    answering = true;
+                if up_since.is_none() && listening(spec.http_port).await {
+                    *up_since = Some(Instant::now());
                     handle.set_phase(Phase::Running);
                 }
                 // Reading the idle time also marks every request so far as accounted for, which is
@@ -563,13 +597,20 @@ async fn still_serving(child: &mut Child, port: Option<u16>) -> bool {
 /// Whether something answers on this loopback port. A service that declares no port is taken to be
 /// answering: the supervisor has no way to check, and refusing to believe it would leave such a
 /// service reading as "starting" for its whole life.
+///
+/// No reply within a tick is a no. On loopback it comes at once or not at all: macOS stays silent
+/// for a port that is bound but not listened on yet, Linux for a hung server whose queue is full.
+/// The connection is then retried for over a minute, and all that time the supervisor would miss
+/// the process exiting and a reload or a shutdown asking for it to stop.
 async fn listening(port: Option<u16>) -> bool {
     let Some(port) = port else {
         return true;
     };
-    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-        .await
-        .is_ok()
+    let connecting = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+    matches!(
+        tokio::time::timeout(DEMAND_TICK, connecting).await,
+        Ok(Ok(_))
+    )
 }
 
 /// Ask a runner's process group to finish, without waiting for it — the first half of an idle stop.
@@ -787,6 +828,9 @@ async fn sleep_or_shutdown(dur: Duration, rx: &mut watch::Receiver<bool>) -> boo
 
 #[cfg(test)]
 mod tests {
+    // What a test waits for is done by processes, and those know nothing of a paused clock.
+    use std::time::Instant;
+
     use super::*;
     use crate::config::StartPolicy;
 
@@ -1089,6 +1133,8 @@ mod tests {
     mod groups {
         use std::path::{Path, PathBuf};
 
+        use tokio::net::{TcpListener, TcpSocket};
+
         use super::*;
 
         /// A service that takes a moment to close. An instance started inside that moment shows up
@@ -1134,6 +1180,27 @@ sleep 20 & wait
             }
         }
 
+        /// A command that runs until the test writes down the exit code it is to end with.
+        const UNTIL_TOLD: &str =
+            "printf x >> starts; until [ -s code ]; do sleep 0.02; done; exit $(cat code)";
+
+        /// A port on which the test does the answering, by listening on it when it wants to. Bound
+        /// from the start, so that nobody else is handed the same one.
+        fn closed_port() -> (TcpSocket, u16) {
+            let socket = TcpSocket::new_v4().expect("a socket");
+            socket
+                .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+                .expect("a free port");
+            let port = socket.local_addr().expect("its address").port();
+            (socket, port)
+        }
+
+        /// Answer on such a port. The queue has room to spare: nobody takes what gets into it, and
+        /// once it is full the port is as good as closed.
+        fn answer_on(socket: TcpSocket) -> TcpListener {
+            socket.listen(64).expect("the port")
+        }
+
         /// The pid a command wrote down for the process it leaves behind, once it is all there.
         fn survivor(dir: &Path) -> Option<u32> {
             let written = std::fs::read_to_string(dir.join("survivor")).ok()?;
@@ -1142,14 +1209,20 @@ sleep 20 & wait
 
         /// Poll for something a real process has to do first. The budget only decides how long a
         /// broken test takes to say so.
+        ///
+        /// A paused clock keeps to real time in here, or minutes would pass on it while a process
+        /// does the work of a moment. It gets ahead only where a test sleeps.
         async fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+            let pause = Duration::from_millis(10);
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if let Some(found) = look() {
                     return found;
                 }
-                assert!(Instant::now() < deadline, "never happened: {what}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                let looked = Instant::now();
+                assert!(looked < deadline, "never happened: {what}");
+                tokio::time::sleep(pause).await;
+                std::thread::sleep(pause.saturating_sub(looked.elapsed()));
             }
         }
 
@@ -1424,16 +1497,22 @@ sleep 20 & wait
             (log, (second, tracing::subscriber::set_default(subscriber)))
         }
 
-        /// The failed starts of `service` in that log: the warnings that say how long the next one
-        /// has to wait. A crash can log others.
-        fn failed_starts(log: &Path, service: &str) -> Vec<String> {
+        /// The warnings about `service` in that log.
+        fn warnings(log: &Path, service: &str) -> Vec<String> {
             let service = format!(" service={service} ");
             std::fs::read_to_string(log)
                 .expect("the log")
                 .lines()
-                .filter(|line| line.contains(&service) && line.contains(" delay="))
+                .filter(|line| line.contains(&service))
                 .map(String::from)
                 .collect()
+        }
+
+        /// The failed starts among them, which say how long the next one has to wait.
+        fn failed_starts(log: &Path, service: &str) -> Vec<String> {
+            let mut warnings = warnings(log, service);
+            warnings.retain(|line| line.contains(" delay="));
+            warnings
         }
 
         /// A failed start is a warning, the level the diagnostics store keeps, and names its cause.
@@ -1473,6 +1552,66 @@ sleep 20 & wait
             }
             sup.shutdown().await;
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A start is a success once the service has answered for a while. That its command ran for a
+        /// while is none: it may have been building. A crash is a warning in any case.
+        #[tokio::test(start_paused = true)]
+        async fn a_start_has_failed_unless_the_service_stayed_up() {
+            let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+            for (what, boot, up, code, warned, held_back) in [
+                ("breaks while it builds", minute, None, 1, true, true),
+                ("ends before it answers", minute, None, 0, true, true),
+                (
+                    "dies as soon as it is up",
+                    minute,
+                    Some(second),
+                    1,
+                    true,
+                    true,
+                ),
+                ("crashes later", second, Some(minute), 1, true, false),
+                ("ends well later", second, Some(minute), 0, false, false),
+            ] {
+                let dir = scratch("stays-up");
+                let (socket, port) = closed_port();
+                let hour = Duration::from_hours(1);
+                let web = RunnerSpec {
+                    http_port: Some(port),
+                    ..on_demand("web", UNTIL_TOLD, hour, hour)
+                };
+                let (log, _logging) = log_warnings(&dir);
+                let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
+                let is = |phase| (demand.phase("web") == Some(phase)).then_some(());
+                demand.touch("web");
+                wait_for("the start", || dir.join("starts").exists().then_some(())).await;
+
+                tokio::time::sleep(boot).await;
+                let mut _listener = None;
+                if let Some(up) = up {
+                    _listener = Some(answer_on(socket));
+                    wait_for("an answer", || is(Phase::Running)).await;
+                    tokio::time::sleep(up).await;
+                }
+                std::fs::write(dir.join("code"), code.to_string()).expect("the exit code");
+                wait_for("the end", || is(Phase::IdleStopped)).await;
+                std::fs::remove_file(dir.join("code")).expect("the exit code");
+                let said = warnings(&log, "web");
+                assert_eq!(!said.is_empty(), warned, "{what}: {said:?}");
+                let failed = failed_starts(&log, "web");
+                assert_eq!(!failed.is_empty(), held_back, "{what}: {said:?}");
+
+                demand.touch("web");
+                tokio::time::sleep(INITIAL_BACKOFF / 2).await;
+                assert_eq!(is(Phase::IdleStopped).is_some(), held_back, "{what}: held");
+                tokio::time::sleep(INITIAL_BACKOFF).await;
+                assert_eq!(is(Phase::IdleStopped), None, "{what}: started again");
+
+                tokio::time::resume();
+                sup.shutdown().await;
+                tokio::time::pause();
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
 
         /// Being stopped for quiet is the policy at work and not a failed start: it is no warning,

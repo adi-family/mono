@@ -499,8 +499,10 @@ enum Ended {
     Shutdown,
     Stopped,
     Died {
+        cleanly: bool,
         reason: String,
         ran_for: Duration,
+        up_for: Duration,
     },
     Restart,
 }
