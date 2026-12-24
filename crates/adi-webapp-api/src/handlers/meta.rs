@@ -5,11 +5,9 @@
 //! and the tools to enable on it).
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use adi_agents::Agents;
 use adi_config::Config;
-use adi_config::software::SoftwareRegistry;
 use adi_tools::Tools;
 use base64::Engine as _;
 
@@ -18,6 +16,7 @@ use crate::types::{DetectedAccountDto, DetectedMigrationSourceDto, MetaState};
 use super::agents::agents_state;
 use super::guides::{ensure_guides, prompt_section, render};
 use super::response::{Response, ok_json};
+use super::software::last_agy_login;
 
 /// The well-known name of the default ADI agent the Meta page manages. Creating the agent is an
 /// ordinary `/api/agents/save` under this name; this handler just decides which stored agent is
@@ -213,19 +212,7 @@ fn detect_gemini_account(home: &Path) -> Option<DetectedAccountDto> {
 }
 
 fn detect_antigravity_account(config: &Config) -> Option<DetectedAccountDto> {
-    let install = SoftwareRegistry::with_config(config.clone()).resolve("antigravity")?;
-    let mut cmd = Command::new(&install.path);
-    cmd.args(&install.args)
-        .args(["login", "--status"])
-        .env("PATH", adi_config::augmented_path())
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for (k, v) in &install.env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().ok()?;
+    let out = last_agy_login(config)?;
     if !out.status.success() {
         return None;
     }
@@ -715,6 +702,24 @@ mod tests {
         assert_eq!(parse_agy_login_status("Not signed in."), None);
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `agy` takes seconds to say who is signed in, or that nobody is, and most pages that load
+    /// `/api/meta` have no use for the answer.
+    #[cfg(unix)]
+    #[test]
+    fn agy_is_not_asked_about_its_login_by_every_request() {
+        use crate::handlers::software::agy_login_tests::FakeAgy;
+
+        for (tag, signed_in) in [("nobody", None), ("somebody", Some("maya@example.com"))] {
+            let agy = FakeAgy::new(tag);
+            agy.write("account", signed_in.unwrap_or_default());
+            for _ in 0..2 {
+                let account = detect_antigravity_account(&agy.config);
+                assert_eq!(account.and_then(|a| a.email).as_deref(), signed_in);
+            }
+            assert_eq!(agy.times_asked(), 1, "{tag}");
+        }
     }
 
     #[test]

@@ -4,16 +4,17 @@
 //! directly (`resolve("claude-code")`, `snapshot()`, …).
 
 use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::process::{Command, Output, Stdio};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use adi_config::Config;
 use adi_config::software::{
     CustomCategory, InstallOrigin, ManualSoftware, ProbeResult, SoftwareCategory, SoftwareError,
-    SoftwareInstall, SoftwareRegistry, SoftwareSnapshot,
+    SoftwareInstall, SoftwareRegistry, SoftwareSnapshot, normalize_slug,
 };
 use adi_secrets::Secrets;
 
@@ -45,6 +46,8 @@ pub fn software(config: &Config) -> Response {
 /// categories, auto-detected installations, manual entries, and resolved defaults.
 #[must_use]
 pub fn rescan_software(config: &Config) -> Response {
+    // "Check again" on the setup page is a rescan, and it may follow a sign-in made in a terminal.
+    forget_agy_login(config, "antigravity");
     let registry = SoftwareRegistry::with_config(config.clone());
     snapshot_response(&registry)
 }
@@ -77,8 +80,9 @@ pub fn save_software(config: &Config, body: &[u8]) -> Response {
         created_at: 0,
         updated_at: 0,
     };
-    if let Err(err) = registry.save_manual(entry, custom_category, req.set_default) {
-        return software_error(&err);
+    match registry.save_manual(entry, custom_category, req.set_default) {
+        Ok(saved) => forget_agy_login(config, &saved.category),
+        Err(err) => return software_error(&err),
     }
     cached_snapshot_response(&registry)
 }
@@ -89,8 +93,17 @@ pub fn save_software(config: &Config, body: &[u8]) -> Response {
 pub fn delete_software(config: &Config, body: &[u8]) -> Response {
     let req = require!(body, SoftwareRef);
     let registry = SoftwareRegistry::with_config(config.clone());
+    let manual = registry
+        .load_config()
+        .map(|cfg| cfg.manual)
+        .unwrap_or_default();
     match registry.delete_manual(&req.id) {
-        Ok(true) => cached_snapshot_response(&registry),
+        Ok(true) => {
+            for deleted in manual.iter().filter(|entry| entry.id == req.id.trim()) {
+                forget_agy_login(config, &deleted.category);
+            }
+            cached_snapshot_response(&registry)
+        }
         Ok(false) => error(
             404,
             &format!("no manual installation named {}", req.id.trim()),
@@ -108,6 +121,7 @@ pub fn set_software_default(config: &Config, body: &[u8]) -> Response {
     if let Err(err) = registry.set_default(&req.category, req.id.as_deref()) {
         return software_error(&err);
     }
+    forget_agy_login(config, &req.category);
     cached_snapshot_response(&registry)
 }
 
@@ -138,6 +152,7 @@ pub fn install_software(config: &Config, body: &[u8]) -> Response {
     }
 
     let (install_ok, raw_output, install_err) = run_software_installer(&category);
+    forget_agy_login(config, &category);
     let registry = SoftwareRegistry::with_config(config.clone());
     let snap = match registry.snapshot() {
         Ok(snap) => snap,
@@ -475,6 +490,7 @@ fn inspect_auth_session(config: &Config, secrets: &Secrets, category: &str) -> A
     }
 
     if category == "antigravity" && antigravity_login_ready(config) {
+        forget_agy_login(config, category);
         let _ = adi_pty::stop(&session_name);
         state.status = "completed".to_string();
         state.needs_code = false;
@@ -502,6 +518,7 @@ fn inspect_auth_session(config: &Config, secrets: &Secrets, category: &str) -> A
         if (category == "codex" && codex_login_ready())
             || (category == "antigravity" && antigravity_login_ready(config))
         {
+            forget_agy_login(config, category);
             state.status = "completed".to_string();
             state.needs_code = false;
             state.error = None;
@@ -728,22 +745,191 @@ fn codex_login_ready() -> bool {
     has_token("id_token") || has_token("access_token")
 }
 
+/// Whether `agy` is signed in, asked now and by every poll for itself.
+///
+/// What is kept may be from before the sign-in. And a poll cannot leave the question to another one
+/// that is already asking it: once the session has ended, [`inspect_auth_session`] takes `false`
+/// for a sign-in that failed.
 fn antigravity_login_ready(config: &Config) -> bool {
-    let Some(install) = SoftwareRegistry::with_config(config.clone()).resolve("antigravity") else {
-        return false;
+    SoftwareRegistry::with_config(config.clone())
+        .resolve("antigravity")
+        .and_then(|install| agy_login_status(&install, LOGIN_STATUS_LIMIT))
+        .is_some_and(|said| said.status.success())
+}
+
+// ---- What `agy` says about its login --------------------------------------------------------
+
+/// How long `agy login --status` may take. Two seconds is usual, and about six have been seen.
+const LOGIN_STATUS_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long the end of its output is waited for once `agy` has exited. It takes that long only if
+/// another process still holds the pipe, as [`read_aside`] explains.
+const LOGIN_STATUS_GRACE: Duration = Duration::from_secs(1);
+
+/// The most that is kept of its output, which is one line.
+const MAX_LOGIN_STATUS: usize = 64 * 1024;
+
+/// How old the kept answer may get before a request has `agy` asked again.
+const LOGIN_FRESH_FOR: Duration = Duration::from_secs(60);
+
+/// What `agy` last said about its login, by store. A process serves one store, its tests many.
+static AGY_LOGINS: Mutex<BTreeMap<PathBuf, AgyLogin>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct AgyLogin {
+    /// How often this has been forgotten. An answer is kept only if that has not happened since the
+    /// question was asked, or a "not signed in" from just before a sign-in could still come back.
+    generation: u64,
+    kept: Option<KeptAnswer>,
+}
+
+struct KeptAnswer {
+    asked_of: SoftwareInstall,
+    asked_at: Instant,
+    /// `None` if it has never answered.
+    said: Option<Output>,
+}
+
+impl KeptAnswer {
+    /// Whether this is what `install` said. Another command can be signed in to another account.
+    fn is_from(&self, install: &SoftwareInstall) -> bool {
+        let asked = &self.asked_of;
+        (&asked.path, &asked.args, &asked.env) == (&install.path, &install.args, &install.env)
+    }
+}
+
+/// What `agy` last said about its login, or `None` if it is not installed or has never answered.
+///
+/// It takes about two seconds to answer, and only a request that finds nothing kept waits for that.
+/// An answer older than [`LOGIN_FRESH_FOR`] is given out at once as well, while `agy` is asked
+/// again for the requests to come.
+pub(super) fn last_agy_login(config: &Config) -> Option<Output> {
+    let install = SoftwareRegistry::with_config(config.clone()).resolve("antigravity")?;
+    let mut logins = AGY_LOGINS.lock().unwrap();
+    let login = logins.entry(config.root().to_path_buf()).or_default();
+    login.kept.take_if(|kept| !kept.is_from(&install));
+    let generation = login.generation;
+    let Some(kept) = &mut login.kept else {
+        drop(logins);
+        return ask_agy(config, install, generation);
     };
-    let mut cmd = Command::new(&install.path);
-    cmd.args(&install.args)
+    let said = kept.said.clone();
+    if kept.asked_at.elapsed() >= LOGIN_FRESH_FOR {
+        // Before the answer is in, or every request until then would have `agy` asked as well.
+        kept.asked_at = Instant::now();
+        drop(logins);
+        let config = config.clone();
+        let _ = thread::Builder::new()
+            .name("adi-agy-login".into())
+            .spawn(move || ask_agy(&config, install, generation));
+    }
+    said
+}
+
+/// Ask `install` about its login, and keep the answer unless the login has been forgotten since
+/// `generation`.
+fn ask_agy(config: &Config, install: SoftwareInstall, generation: u64) -> Option<Output> {
+    let asked_at = Instant::now();
+    let said = agy_login_status(&install, LOGIN_STATUS_LIMIT);
+    let mut logins = AGY_LOGINS.lock().unwrap();
+    let login = logins.entry(config.root().to_path_buf()).or_default();
+    // No answer says nothing about the login, so it does not replace one.
+    if login.generation == generation && (said.is_some() || login.kept.is_none()) {
+        login.kept = Some(KeptAnswer {
+            asked_of: install,
+            asked_at,
+            said: said.clone(),
+        });
+    }
+    said
+}
+
+/// Have the next request ask `agy` about its login, if it is `agy` that `category` is for.
+fn forget_agy_login(config: &Config, category: &str) {
+    if normalize_slug(category) == "antigravity" {
+        let mut logins = AGY_LOGINS.lock().unwrap();
+        let login = logins.entry(config.root().to_path_buf()).or_default();
+        login.generation += 1;
+        login.kept = None;
+    }
+}
+
+/// Run `agy login --status` for no longer than `limit`. `None` is no answer: it could not be
+/// started, or it was still running and has been killed.
+///
+/// A request is waiting for this, along with every identical one that has joined it, so nothing in
+/// here may wait for a process to end by itself.
+fn agy_login_status(install: &SoftwareInstall, limit: Duration) -> Option<Output> {
+    let mut child = Command::new(&install.path)
+        .args(&install.args)
         .args(["login", "--status"])
         .env("PATH", adi_config::augmented_path())
         .env("NO_COLOR", "1")
+        .envs(&install.env)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for (k, v) in &install.env {
-        cmd.env(k, v);
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let printed = read_aside(child.stdout.take()?);
+
+    let began = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if began.elapsed() < limit => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                // By its parent links, not as a process group of its own: outside the panel's group
+                // it would outlive a panel that is stopped while it runs.
+                adi_osext::kill_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            // Not ours to wait for, so its pid may be another process by now: nothing is killed.
+            Err(_) => return None,
+        }
+    };
+
+    let until = Instant::now() + LOGIN_STATUS_GRACE;
+    let mut stdout = Vec::new();
+    while let Ok(chunk) = printed.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        stdout.extend(chunk);
     }
-    cmd.status().is_ok_and(|s| s.success())
+    Some(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+/// Read `stream` on a thread of its own and hand over what arrives, up to [`MAX_LOGIN_STATUS`].
+///
+/// The thread must not be joined: it lasts for as long as any process holds the other end. That can
+/// be one that `agy` has left running, and the thread goes on emptying the pipe for it, because it
+/// would block on a full one and die on a closed one. On macOS it can also be any other child that
+/// was being started when the pipe was made, and that has inherited it.
+fn read_aside(mut stream: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (hand_over, chunks) = mpsc::channel();
+    thread::spawn(move || {
+        let mut room = MAX_LOGIN_STATUS;
+        let mut chunk = [0; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let kept = read.min(room);
+                    room -= kept;
+                    if kept > 0 {
+                        let _ = hand_over.send(chunk[..kept].to_vec());
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+    chunks
 }
 
 /// Extract an uppercase device verification code like `ABCD-1234` / `WXYZ-12345` / `ABCD-EFGH` if present.
@@ -1204,5 +1390,285 @@ Store this token securely.";
             extract_device_code("Enter one-time code ABCD-EFGHI in your browser").as_deref(),
             Some("ABCD-EFGHI")
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+pub(super) mod agy_login_tests {
+    use super::*;
+
+    /// A store whose Antigravity CLI is a script. For every `login --status` it adds a line to the
+    /// file `asked`, waits for as long as there is a file `hold`, and answers with the account that
+    /// the file `account` named when it was asked. A file `later` becomes `account` after that.
+    pub(crate) struct FakeAgy {
+        pub(crate) config: Config,
+    }
+
+    impl FakeAgy {
+        const SCRIPT: &str = r#"
+here=$(dirname "$0")
+[ "$1 $2" = "login --status" ] || exit 0
+account=$(cat "$here/account" 2>/dev/null)
+mv "$here/later" "$here/account" 2>/dev/null
+echo asked >> "$here/asked"
+while [ -e "$here/hold" ]; do sleep 0.01; done
+[ -n "$account" ] || { echo "Not signed in."; exit 1; }
+echo "Signed in as $account (Google OAuth)."
+"#;
+
+        pub(crate) fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("adi-agy-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let agy = Self {
+                config: Config::with_root(root),
+            };
+            agy.write("agy.sh", Self::SCRIPT);
+            SoftwareRegistry::with_config(agy.config.clone())
+                .save_manual(agy.entry(), None, false)
+                .unwrap();
+            agy
+        }
+
+        /// The manual entry for the script. It names the shell and not the file, because a file
+        /// that was only just written cannot be run while a process that another test has forked
+        /// still has it open.
+        fn entry(&self) -> ManualSoftware {
+            ManualSoftware {
+                category: "antigravity".into(),
+                path: "/bin/sh".into(),
+                args: vec![self.file("agy.sh").display().to_string()],
+                ..ManualSoftware::default()
+            }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.config.root().join(name)
+        }
+
+        pub(crate) fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.file(name), text).unwrap();
+        }
+
+        pub(crate) fn times_asked(&self) -> usize {
+            let asked = std::fs::read_to_string(self.file("asked")).unwrap_or_default();
+            asked.lines().count()
+        }
+
+        fn install(&self) -> SoftwareInstall {
+            let registry = SoftwareRegistry::with_config(self.config.clone());
+            registry.resolve("antigravity").unwrap()
+        }
+
+        /// The account that a request is told about.
+        fn account(&self) -> Option<String> {
+            let said = String::from_utf8(last_agy_login(&self.config)?.stdout).unwrap();
+            let account = said.split_whitespace().find(|word| word.contains('@'))?;
+            Some(account.to_string())
+        }
+
+        fn login<T>(&self, look: impl FnOnce(&mut AgyLogin) -> T) -> T {
+            let mut logins = AGY_LOGINS.lock().unwrap();
+            look(logins.get_mut(self.config.root()).unwrap())
+        }
+    }
+
+    impl Drop for FakeAgy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.config.root());
+        }
+    }
+
+    fn wait_until(what: &str, holds: impl Fn() -> bool) {
+        let give_up = Instant::now() + Duration::from_secs(30);
+        while !holds() {
+            assert!(Instant::now() < give_up, "still waiting until {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn an_old_answer_is_given_out_while_agy_is_asked_again() {
+        let agy = FakeAgy::new("old-answer");
+        agy.write("account", "maya@example.com");
+        assert_eq!(agy.account().as_deref(), Some("maya@example.com"));
+
+        agy.login(|login| {
+            let kept = login.kept.as_mut().unwrap();
+            kept.asked_at = kept.asked_at.checked_sub(LOGIN_FRESH_FOR).unwrap();
+        });
+        agy.write("account", "ana@example.com");
+        // It cannot answer yet, so a request that is answered has not waited for it.
+        agy.write("hold", "");
+        let now = Instant::now();
+        assert_eq!(agy.account().as_deref(), Some("maya@example.com"));
+        let asked_at = agy.login(|login| login.kept.as_ref().unwrap().asked_at);
+        assert!(asked_at >= now, "the next request would have it asked too");
+        std::fs::remove_file(agy.file("hold")).unwrap();
+        wait_until("the new answer is given out", || {
+            agy.account().as_deref() == Some("ana@example.com")
+        });
+        assert_eq!(agy.times_asked(), 2);
+    }
+
+    /// `agy` can still be busy with an earlier question when a sign-in completes. If that answer
+    /// were kept, the account would show as signed out until the answer has got old.
+    #[test]
+    fn an_answer_from_before_a_sign_in_is_not_kept() {
+        let agy = FakeAgy::new("before-sign-in");
+        agy.write("hold", "");
+        thread::scope(|scope| {
+            let early = scope.spawn(|| agy.account());
+            wait_until("agy is asked", || agy.times_asked() == 1);
+            agy.write("account", "maya@example.com");
+            forget_agy_login(&agy.config, "antigravity");
+            std::fs::remove_file(agy.file("hold")).unwrap();
+            assert_eq!(early.join().unwrap(), None);
+        });
+        assert_eq!(agy.account().as_deref(), Some("maya@example.com"));
+    }
+
+    #[test]
+    fn no_answer_does_not_replace_what_is_known() {
+        let agy = FakeAgy::new("no-answer");
+        agy.write("account", "maya@example.com");
+        assert_eq!(agy.account().as_deref(), Some("maya@example.com"));
+
+        let gone = SoftwareInstall {
+            path: agy.file("gone").display().to_string(),
+            ..agy.install()
+        };
+        let generation = agy.login(|login| login.generation);
+        assert!(ask_agy(&agy.config, gone, generation).is_none());
+        assert_eq!(agy.account().as_deref(), Some("maya@example.com"));
+        assert_eq!(agy.times_asked(), 1);
+    }
+
+    /// Two programs can be signed in to two accounts, and the store can come to name the other one
+    /// without a handler here having been told.
+    #[test]
+    fn another_program_is_asked_for_itself() {
+        let (agy, other) = (FakeAgy::new("one"), FakeAgy::new("the-other"));
+        agy.write("account", "maya@example.com");
+        other.write("account", "ana@example.com");
+        assert_eq!(agy.account().as_deref(), Some("maya@example.com"));
+
+        SoftwareRegistry::with_config(agy.config.clone())
+            .save_manual(other.entry(), None, true)
+            .unwrap();
+        assert_eq!(agy.account().as_deref(), Some("ana@example.com"));
+    }
+
+    /// Somebody who changes this software or has ADI look again wants to see what is so now, even
+    /// if it is the same program that is asked.
+    #[test]
+    fn a_change_to_the_software_has_agy_asked_again() {
+        let agy = FakeAgy::new("changed-software");
+        let cfg = &agy.config;
+        // Only the rescan below is to look at the programs of this machine.
+        let registry = SoftwareRegistry::with_config(cfg.clone()).with_search_dirs(Vec::new());
+        registry.snapshot().unwrap();
+        let id = agy.install().id;
+        let args = agy.entry().args;
+        let spare = serde_json::json!({
+            "id": "spare", "category": "antigravity", "path": "/bin/sh", "args": args,
+        });
+        let choose = |category: &str| {
+            let body = serde_json::json!({ "category": category, "id": id }).to_string();
+            set_software_default(cfg, body.as_bytes())
+        };
+
+        agy.account();
+        let mut asked = 1;
+        let changes: [(&str, bool, &dyn Fn() -> Response); 5] = [
+            ("other software", false, &|| choose("codex")),
+            ("saved", true, &|| {
+                save_software(cfg, spare.to_string().as_bytes())
+            }),
+            ("chosen", true, &|| choose("antigravity")),
+            ("deleted", true, &|| {
+                delete_software(cfg, br#"{"id":"spare"}"#)
+            }),
+            ("rescanned", true, &|| rescan_software(cfg)),
+        ];
+        for (change, asks, make) in changes {
+            let response = make();
+            assert_eq!(response.status, 200, "{change}: {}", response.body);
+            agy.account();
+            asked += usize::from(asks);
+            assert_eq!(agy.times_asked(), asked, "{change}");
+        }
+    }
+
+    /// Both places where a sign-in is found to be complete, in one test because every sign-in of a
+    /// category is the same session.
+    #[test]
+    fn a_completed_sign_in_is_seen_by_the_next_request() {
+        let body = br#"{"category":"antigravity"}"#;
+        let completed = r#""status":"completed""#;
+
+        // As soon as `agy` says so, whether or not the sign-in command is still there.
+        let agy = FakeAgy::new("sign-in");
+        let secrets = Secrets::with_config(agy.config.clone());
+        assert_eq!(agy.account(), None);
+        agy.write("account", "maya@example.com");
+        let started = start_software_auth(&agy.config, &secrets, body);
+        assert!(started.body.contains(completed), "{}", started.body);
+        assert_eq!(agy.account().as_deref(), Some("maya@example.com"));
+        let _ = cancel_software_auth(body);
+
+        // Asked once more because the command has ended, after `agy` has said no.
+        let agy = FakeAgy::new("late-sign-in");
+        assert_eq!(agy.account(), None);
+        let session = auth_session_name("antigravity");
+        adi_pty::launch(&session, &["true".into()], agy.config.root(), &[], &[]).unwrap();
+        wait_until("the command has ended", || !adi_pty::is_running(&session));
+        agy.write("later", "ana@example.com");
+        let ended = software_auth_status(&agy.config, &secrets, "antigravity");
+        assert!(ended.body.contains(completed), "{}", ended.body);
+        assert_eq!(agy.account().as_deref(), Some("ana@example.com"));
+        let _ = cancel_software_auth(body);
+    }
+
+    #[test]
+    fn an_agy_that_does_not_answer_is_killed_with_what_it_started() {
+        let agy = FakeAgy::new("hangs");
+        agy.write("agy.sh", r#"sleep 60 & echo $$ $! > "$0.pids"; wait"#);
+        let (install, pids) = (agy.install(), agy.file("agy.sh.pids"));
+        // How soon the stub has forked is up to the machine, so the limit doubles until that was
+        // well inside it: `kill_tree` can miss a process that is forked while it is at work.
+        let mut limit = Duration::from_millis(200);
+        loop {
+            let _ = std::fs::remove_file(&pids);
+            let started = std::time::SystemTime::now();
+            assert!(agy_login_status(&install, limit).is_none());
+            let forked = std::fs::metadata(&pids).and_then(|file| file.modified());
+            if forked.is_ok_and(|at| at < started + limit / 2) {
+                break;
+            }
+            limit *= 2;
+            assert!(limit < Duration::from_secs(10), "the stub never forked");
+        }
+        for pid in std::fs::read_to_string(&pids).unwrap().split_whitespace() {
+            // Killed is not yet gone: pid 1 has to reap the orphan first.
+            let pid = pid.parse().unwrap();
+            wait_until("the process is gone", || !adi_osext::pid_alive(pid));
+        }
+    }
+
+    /// A process that `agy` leaves running can hold its output open for as long as it likes.
+    #[test]
+    fn what_agy_leaves_running_does_not_hold_up_its_answer() {
+        let agy = FakeAgy::new("leaves-one");
+        agy.write("agy.sh", "sleep 60 & echo $!");
+        let said = agy_login_status(&agy.install(), Duration::from_secs(60)).unwrap();
+        let left = String::from_utf8(said.stdout).unwrap();
+        let left = left.trim();
+        assert!(
+            adi_osext::pid_alive(left.parse().unwrap()),
+            "the answer waited for it"
+        );
+        let _ = Command::new("kill").arg(left).status();
     }
 }
