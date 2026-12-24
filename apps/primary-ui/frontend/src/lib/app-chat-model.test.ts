@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Agent, AgentPeek, AgentTurn, Conversation, ConversationIndex } from "./app-chat";
 import {
   buildSourceRows,
@@ -12,6 +12,7 @@ import {
   latestTurnSeq,
   mergeAgentsInfo,
   newChatHref,
+  patchAnswers,
   patchIndex,
   preferredAgentName,
   previewText,
@@ -216,6 +217,32 @@ test("merging agents replaces and adds, keeps the ones left out, and skips a wri
     agent("beta", { running: true }),
     agent("gamma"),
   ]);
+});
+
+test("an accepted edit changes the cached answers and nothing else about their queries", async () => {
+  const client = await failingCatalog([agent("alpha"), agent("beta")]);
+  const before = client.getQueryState(catalogKey);
+  const unread = chatQueryKeys.agents("laptop");
+  void client.prefetchQuery({ queryKey: unread, queryFn: () => new Promise(() => {}) });
+  patchAnswers<Agent[]>(client, chatQueryKeys.all, (agents) => agents.slice(1));
+  assert.deepEqual(client.getQueryState(catalogKey), { ...before, data: [agent("beta")] });
+  assert.equal(client.getQueryData(unread), undefined);
+});
+
+test("an edit accepted during a read outlives that read being cancelled", () => {
+  const client = new QueryClient();
+  client.setQueryData(catalogKey, [agent("alpha"), agent("beta")]);
+  const view = new QueryObserver(client, {
+    queryKey: catalogKey,
+    // React Query cancels a read whose signal is in use, and puts back what the query had before it.
+    queryFn: ({ signal }) => new Promise(() => signal.aborted),
+  });
+  const close = view.subscribe(() => {});
+  assert.equal(client.isFetching(), 1);
+  patchAnswers<Agent[]>(client, catalogKey, (agents) => agents.slice(1));
+  close();
+  assert.equal(client.isFetching(), 0);
+  assert.deepEqual(client.getQueryData(catalogKey), [agent("beta")]);
 });
 
 test("merging agents never makes a failing catalog look recovered", async () => {

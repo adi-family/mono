@@ -2,17 +2,25 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
-import { QueryClient, QueryClientProvider, useQueries } from "@tanstack/react-query";
+import {
+  environmentManager,
+  QueryClient,
+  QueryClientProvider,
+  useQueries,
+} from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 
 import { updateUserConfig } from "./app-chat";
 import { useChatComposer } from "./app-chat-composer";
+import { useChatList } from "./app-chat-list";
 import { chatQueryKeys } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
 import { AppChatProvider } from "./app-chat-state";
 import { useChatThread } from "./app-chat-thread";
+
+const nextTask = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
 
 /**
  * Opens one conversation in the real chat providers, on a server that refuses to cancel a wait and
@@ -26,8 +34,12 @@ async function openConversation(
   const page = {} as {
     selection: ReturnType<typeof useChatSelection>;
     thread: ReturnType<typeof useChatThread>;
+    list: ReturnType<typeof useChatList>;
     composer: ReturnType<typeof useChatComposer>;
   };
+  const polls = new Set<{ run: () => void }>();
+  /** What the page filed in the event log about its lists. */
+  const reports: string[] = [];
   const cache = new QueryClient();
   const read = new Set<unknown>();
   cache.getQueryCache().subscribe((event) => {
@@ -43,22 +55,40 @@ async function openConversation(
       matchMedia: () => ({ matches: true }),
       HTMLIFrameElement: class {},
     },
-    // A poll that came due during an action would be taken for one of the action's own reads.
-    setInterval: () => 0,
-    fetch: async (url: string, init?: RequestInit) =>
-      answer?.(url, init) ??
-      (url.endsWith("/agents/await/ignore")
-        ? Response.json({ ok: false, error: "no such await" }, { status: 400 })
-        : Response.json({ name: "designer", run_id: "run-1", nodes: [], agents: [] })),
+    // Polls come due in `poll` only. During an action one would be taken for the action's own read.
+    setInterval: (run: () => void) => {
+      const timer = { run };
+      polls.add(timer);
+      return timer;
+    },
+    clearInterval: (timer: { run: () => void }) => polls.delete(timer),
+    fetch: async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/diagnostics/report")) {
+        const { area, level, message } = JSON.parse(String(init?.body));
+        if (area === "Chats") reports.push(`${level}: ${message}`);
+      }
+      // Longer than the page needs to show that a read is out, as it is with a real server.
+      for (let task = 0; task < 3; task++) await new Promise((resolve) => setTimeout(resolve, 0));
+      return (
+        answer?.(url, init) ??
+        (url.endsWith("/agents/await/ignore")
+          ? Response.json({ ok: false, error: "no such await" }, { status: 400 })
+          : Response.json({ name: "designer", run_id: "run-1", nodes: [], agents: [] }))
+      );
+    },
   };
   const originals = Object.keys(globals).map(
     (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
   );
   Object.assign(globalThis, globals);
+  // React Query was imported before there was a `window`, and on a server it never polls.
+  const wasServer = environmentManager.isServer();
+  environmentManager.setIsServer(() => false);
 
   function Page() {
     page.selection = useChatSelection();
     page.thread = useChatThread();
+    page.list = useChatList();
     page.composer = useChatComposer();
     // What the sidebar, the new-chat page and the microphone read. Mounting those takes a DOM.
     useQueries({
@@ -80,21 +110,29 @@ async function openConversation(
   context.after(async () => {
     await act(async () => root.unmount());
     cache.clear();
+    environmentManager.setIsServer(() => wasServer);
     for (const [name, original] of originals) {
       if (original) Object.defineProperty(globalThis, name, original);
       else Reflect.deleteProperty(globalThis, name);
     }
   });
 
-  const nextTask = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
   /** Which chat queries `step` makes the page read, once everything it started has settled. */
   async function readBy(step: () => unknown) {
     read.clear();
-    await act(async () => void (await step()));
-    while (page.composer.pendingSend || cache.isFetching()) await nextTask();
+    let running: Promise<unknown> | undefined;
+    // Not awaited in here, because React would then draw nothing until the whole step is over.
+    await act(async () => {
+      running = Promise.resolve(step()).finally(() => (running = undefined));
+    });
+    while (running || page.composer.pendingSend || cache.isFetching()) await nextTask();
     // React Query gives the page an answer one task after the query has it.
     await nextTask();
     return [...read].sort();
+  }
+  /** Every poll of the page comes due at once, `times` times. */
+  async function poll(times = 1) {
+    for (let n = 0; n < times; n++) await readBy(() => [...polls].forEach(({ run }) => run()));
   }
   const opening = await readBy(() =>
     root.render(
@@ -107,7 +145,7 @@ async function openConversation(
       </QueryClientProvider>,
     ),
   );
-  return { page, opening, readBy };
+  return { page, opening, readBy, poll, reports };
 }
 
 test("an action re-reads conversations, their lists and the user config, and Retry the whole chat", async (context) => {
@@ -174,4 +212,72 @@ test("a star click does what its label said, also when no user config has been r
   // A menu that has been open since then still offers to unstar the designer.
   await click(asOpened.slice(0, 1));
   assert.deepEqual(featured, ["planner", "writer"]);
+});
+
+/** What the page asks a paired machine for: its list of chats, and its agents. */
+const machineReads = ["/agents/runs/all", "/agents"];
+const responding = "info: Responding again.";
+const failureOf = (read: string) => `error: reaching studio: ${read}`;
+
+/** Opens the chat with a second machine, `studio`, whose reads named in `failing` fail. */
+async function openWithStudio(context: TestContext, failing: readonly string[] = []) {
+  const studio = { failing };
+  const chat = await openConversation(context, (url) => {
+    const [, machine, path] = /^\/api\/app(\/node\/studio\/api)?([^?]*)/.exec(url)!;
+    // The text names the request, as the server's does, so the two reads fail differently.
+    if (machine && studio.failing.includes(path!))
+      return Response.json({ ok: false, error: `reaching studio: ${path}` }, { status: 502 });
+    const agents = [{ name: "designer", starred: true, runs: [{ run_id: "run-1", title: "Old" }] }];
+    return machineReads.includes(path!) ? Response.json({ agents }) : undefined;
+  });
+  await chat.readBy(() => chat.page.selection.toggleSource("studio"));
+  return { ...chat, studio };
+}
+
+for (const failing of [machineReads, ...machineReads.map((read) => [read])])
+  test(`a machine that never answered ${failing.join(" or ")} is one error until it does`, async (context) => {
+    const { poll, reports, studio } = await openWithStudio(context, failing);
+    await poll(10);
+    assert.deepEqual(reports, [failureOf(failing[0]!)]);
+
+    studio.failing = [];
+    await poll(10);
+    assert.deepEqual(reports.slice(1), [responding]);
+  });
+
+test("an edit does not make a machine whose list is failing look back", async (context) => {
+  const { page, readBy, poll, reports, studio } = await openWithStudio(context);
+  await readBy(() => page.selection.setFilter("all"));
+  const titles = () => page.list.sourceStates[1].conversations.map((row) => row.title);
+  assert.deepEqual(titles(), ["Old"]);
+  studio.failing = ["/agents/runs/all"];
+  await poll();
+  assert.deepEqual(reports, [failureOf("/agents/runs/all")]);
+
+  for (const source of [undefined, "studio"]) {
+    const ref = { agent: "designer", runId: "run-1", ...(source ? { source } : {}) };
+    await readBy(() => page.list.renameChat(ref, "New"));
+    assert.equal(page.list.mutationError, null);
+  }
+  await poll();
+  assert.deepEqual(reports.slice(1), []);
+  // The machine took the edit, so its row shows it although the list cannot be read again.
+  assert.deepEqual(titles(), ["New"]);
+});
+
+test("rows from before an outage are not an answer", async (context) => {
+  const { page, readBy, poll, reports, studio } = await openWithStudio(context);
+  await readBy(() => page.selection.setFilter("mine"));
+  studio.failing = ["/agents/runs/all"];
+  await poll();
+  assert.deepEqual(reports, [failureOf("/agents/runs/all")]);
+
+  // This view still holds the rows that it was opened with.
+  await readBy(() => page.selection.setFilter("all"));
+  assert.deepEqual(reports.slice(1), []);
+
+  // So does this one, and what the machine now answers is the same again.
+  studio.failing = [];
+  await readBy(() => page.selection.setFilter("mine"));
+  assert.deepEqual(reports.slice(1), [responding]);
 });

@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 
 import { ActiveThreadsDocument, ConversationsDocument } from "../graphql/generated/graphql";
 import {
@@ -35,7 +35,9 @@ import {
   buildSourceRows,
   clearOverlayField,
   indexRows,
+  machineFailure,
   mergeAgentsInfo,
+  patchAnswers,
   patchIndex,
   previewText,
   rememberRows,
@@ -81,6 +83,15 @@ function featuredAgentsForSource(featured: readonly string[], source?: string): 
     .filter((entry) => entry.startsWith(prefix))
     .map((entry) => entry.slice(prefix.length));
 }
+
+/** `queryOutcomes`, and whether the view has been read since it was opened. */
+const indexOutcomes = (results: UseQueryResult<ConversationIndex>[]) =>
+  results.map(({ data, error, isPending, isFetchedAfterMount }) => ({
+    data,
+    error,
+    isPending,
+    isFetchedAfterMount,
+  }));
 
 function useListState() {
   const {
@@ -237,7 +248,7 @@ function useListState() {
       initialData: () => savedConversationIndex(spec.source, spec.indexOptions)?.data,
       initialDataUpdatedAt: () => savedConversationIndex(spec.source, spec.indexOptions)?.savedAt,
     })),
-    combine: queryOutcomes<ConversationIndex>,
+    combine: indexOutcomes,
   });
 
   useEffect(() => {
@@ -357,16 +368,21 @@ function useListState() {
   // the page: once when it starts, and a note when the machine answers again. The signature is
   // a string so that steady failure across polls reports nothing new.
   const errorSignature = JSON.stringify(
-    sourceStates.map((state) => [sourceKey(state.source), state.error]),
+    sourceList.map((source, position) => ({
+      key: sourceKey(source),
+      error: machineFailure(indexResults[position], agentResults[position]),
+    })),
   );
   const previousErrors = useRef<ReadonlyMap<string, string | null>>(new Map());
   useEffect(() => {
-    const entries = JSON.parse(errorSignature) as [string, string | null][];
-    for (const [key, error] of entries) {
+    const entries = JSON.parse(errorSignature) as { key: string; error?: string | null }[];
+    const errors = new Map<string, string | null>();
+    for (const { key, error } of entries) {
       const before = previousErrors.current.get(key) ?? null;
+      errors.set(key, error === undefined ? before : error);
       if (error && error !== before)
         reportEvent({ level: "error", area: "Chats", source: key || undefined, message: error });
-      else if (!error && before)
+      else if (error === null && before)
         reportEvent({
           level: "info",
           area: "Chats",
@@ -374,7 +390,7 @@ function useListState() {
           message: "Responding again.",
         });
     }
-    previousErrors.current = new Map(entries);
+    previousErrors.current = errors;
   }, [errorSignature]);
 
   function loadMore(source?: string, groupKey?: string) {
@@ -424,27 +440,22 @@ function useListState() {
       onAccepted?.();
       // Update inactive filter/group caches too. A failed follow-up read must not
       // roll back a write the server has already accepted.
-      client.setQueriesData<ConversationIndex>(
-        { queryKey: chatQueryKeys.allIndexes },
-        (index) => index && patchIndex(index, key, overlay),
+      patchAnswers<ConversationIndex>(client, chatQueryKeys.allIndexes, (index) =>
+        patchIndex(index, key, overlay),
       );
-      client.setQueriesData<AgentConversationsPage>(
-        { queryKey: chatQueryKeys.allAgentThreads },
-        (page) =>
-          page && {
-            ...page,
-            conversations: page.conversations
-              .map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
-              .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
-          },
-      );
+      patchAnswers<AgentConversationsPage>(client, chatQueryKeys.allAgentThreads, (page) => ({
+        ...page,
+        conversations: page.conversations
+          .map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
+          .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
+      }));
       activeThreadsStore.patchAllViews(key, (row) => {
         const next = { ...row, ...overlay };
         return includeHidden || !next.hidden || next.pendingQuestion ? next : null;
       });
-      client.setQueriesData<Conversation[]>({ queryKey: chatQueryKeys.allActiveThreads }, (rows) =>
+      patchAnswers<Conversation[]>(client, chatQueryKeys.allActiveThreads, (rows) =>
         rows
-          ?.map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
+          .map((row) => (conversationKey(row) === key ? { ...row, ...overlay } : row))
           .filter((row) => includeHidden || !row.hidden || row.pendingQuestion),
       );
       const refPosition = sourceList.indexOf(ref.source);

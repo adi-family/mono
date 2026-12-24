@@ -1,4 +1,9 @@
-import { replaceEqualDeep, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  notifyManager,
+  replaceEqualDeep,
+  type QueryClient,
+  type QueryKey,
+} from "@tanstack/react-query";
 
 import type {
   Agent,
@@ -7,6 +12,7 @@ import type {
   ConversationIndex,
   ConversationRef,
 } from "./app-chat";
+import { errorText } from "./app-chat-errors";
 import { matchesConversationFilter } from "./app-chat-sidebar";
 import {
   conversationKey,
@@ -161,6 +167,51 @@ export function mergeAgentsInfo(client: QueryClient, key: QueryKey, agentsInfo: 
     if (!existingNames.has(a.name)) merged.push(a);
   }
   if (replaceEqualDeep(existing, merged) !== existing) client.setQueryData<Agent[]>(key, merged);
+}
+
+/**
+ * Applies an edit that a machine accepted to the cached answers under `queryKey`.
+ *
+ * `setQueryData` counts as an answer from the machine: it clears the error of a query that is
+ * failing. An edit says nothing about that, so everything but the data is put back. `setState` alone
+ * is not enough, because a read that is cancelled later would put the old data back.
+ */
+export function patchAnswers<T>(
+  client: QueryClient,
+  queryKey: QueryKey,
+  patch: (data: T) => T,
+): void {
+  notifyManager.batch(() => {
+    for (const query of client.getQueryCache().findAll({ queryKey })) {
+      const before = query.state;
+      if (!before.data) continue;
+      const data = client.setQueryData(query.queryKey, patch(before.data as T));
+      query.setState({ ...before, data });
+    }
+  });
+}
+
+interface PollOutcome {
+  error: unknown;
+  isPending: boolean;
+}
+
+/**
+ * How a machine's polls last went: the error, `null` if it answered, `undefined` if that is not
+ * known. No error is not an answer yet. React Query drops the error of a query that never had data
+ * each time it tries again, and a view that is opened again starts with the result it had before.
+ *
+ * The catalog of agents counts only once the list has answered. If it stood in for a list that is
+ * still being read, two errors with different texts would take turns on every poll.
+ */
+export function machineFailure(
+  index: PollOutcome & { isFetchedAfterMount: boolean },
+  agents: PollOutcome,
+): string | null | undefined {
+  if (index.isPending || !index.isFetchedAfterMount) return undefined;
+  if (index.error) return errorText(index.error);
+  if (agents.isPending) return undefined;
+  return agents.error ? errorText(agents.error) : null;
 }
 
 function activeRowFrom(
