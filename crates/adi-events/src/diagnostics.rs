@@ -14,7 +14,7 @@ use tracing_subscriber::{Layer, layer::Context};
 
 use crate::{Events, Result};
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS diagnostics (
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS diagnostics (
  id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at INTEGER NOT NULL,
  level TEXT NOT NULL, source TEXT NOT NULL, area TEXT NOT NULL, message TEXT NOT NULL,
  context TEXT NOT NULL, event_key TEXT UNIQUE);
@@ -98,8 +98,7 @@ impl Events {
                 "records must be at most 64 KiB".into(),
             ));
         }
-        let conn = self.connect()?;
-        conn.execute_batch(SCHEMA)?;
+        let conn = self.lock()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -131,8 +130,7 @@ impl Events {
 
     /// Newest first, with a stable id cursor. Search is literal, never SQL or a wildcard expression.
     pub fn diagnostics(&self, query: &Query) -> Result<Vec<Record>> {
-        let conn = self.connect()?;
-        conn.execute_batch(SCHEMA)?;
+        let conn = self.lock()?;
         let mut stmt = conn.prepare("SELECT id,recorded_at,level,source,area,message,context,event_key
             FROM diagnostics WHERE (?1 IS NULL OR id < ?1)
             AND (?2 IS NULL OR source = ?2) AND (?3 IS NULL OR level = ?3)
@@ -421,9 +419,8 @@ mod tests {
     #[test]
     fn independent_writers_replay_filter_and_page() {
         let dir = std::env::temp_dir().join(format!("adi-diagnostics-{}", std::process::id()));
-        let config = adi_config::Config::with_root(&dir);
-        let a = Events::with_config(config.clone());
-        let b = Events::with_config(config);
+        let a = Events::with_config(adi_config::Config::with_root(&dir));
+        let b = a.in_another_process();
         let mut error = Diagnostic {
             level: Level::Error,
             source: "worker".into(),
@@ -687,22 +684,23 @@ mod tests {
             std::env::temp_dir().join(format!("adi-diagnostics-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
-        let conn = store.connect().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.execute(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-            INSERT INTO diagnostics (recorded_at, level, source, area, message, context)
-            SELECT strftime('%s', 'now') * 1000, 'info', 'seed', 'test', 'seeded', 'null' FROM n",
-            [rows],
-        )
-        .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                INSERT INTO diagnostics (recorded_at, level, source, area, message, context)
+                SELECT strftime('%s', 'now') * 1000, 'info', 'seed', 'test', 'seeded', 'null' FROM n",
+                [rows],
+            )
+            .unwrap();
         (store, dir)
     }
 
     /// How many records the store holds, then the oldest and the newest id among them.
     fn extent(store: &Events) -> (i64, i64, i64) {
         store
-            .connect()
+            .lock()
             .unwrap()
             .query_row(
                 "SELECT count(*), min(id), max(id) FROM diagnostics",
@@ -773,7 +771,7 @@ mod tests {
             .report(&failure("reported over and over", Some("once")))
             .unwrap();
         store
-            .connect()
+            .lock()
             .unwrap()
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100300)
@@ -794,9 +792,12 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-concurrent-{}", std::process::id()));
         let store = Events::with_config(adi_config::Config::with_root(&dir));
+        // Made before the producers arrive. When several connections create one log at the same
+        // moment, SQLite can refuse some of them with `database is locked`, `busy_timeout` or not.
+        assert!(store.diagnostics(&Query::default()).unwrap().is_empty());
         let workers: Vec<_> = (0..4)
             .map(|i| {
-                let store = store.clone();
+                let store = store.in_another_process();
                 std::thread::spawn(move || {
                     for n in 0..10 {
                         store
@@ -818,7 +819,7 @@ mod tests {
         }
         assert_eq!(store.diagnostics(&Query::default()).unwrap().len(), 40);
         store
-            .connect()
+            .lock()
             .unwrap()
             .execute("UPDATE diagnostics SET recorded_at = 1", [])
             .unwrap();
