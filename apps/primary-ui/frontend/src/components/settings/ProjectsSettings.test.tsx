@@ -141,10 +141,21 @@ async function openProject(context: TestContext, kind: keyof typeof editors) {
   const body = (document.body = new FakeNode(document, "body"));
   /** How many requests the page still waits for, apart from those that are held back. */
   let unanswered = 0;
+  /** The page's messages hide themselves by a clock that moves only with `pass`. */
+  const timers = new Map<number, { run: () => void; due: number }>();
+  let now = 0;
+  let lastTimer = 0;
   const globals: Record<string, unknown> = {
     IS_REACT_ACT_ENVIRONMENT: true,
     document,
-    window: { HTMLIFrameElement: class {}, setTimeout: () => 0, clearTimeout() {} },
+    window: {
+      HTMLIFrameElement: class {},
+      setTimeout(run: () => void, ms: number) {
+        timers.set((lastTimer += 1), { run, due: now + ms });
+        return lastTimer;
+      },
+      clearTimeout: (timer: number) => timers.delete(timer),
+    },
     HTMLElement: FakeNode,
     async fetch(url: string, init?: RequestInit) {
       const request = url.slice(appApiBase().length);
@@ -232,6 +243,15 @@ async function openProject(context: TestContext, kind: keyof typeof editors) {
     },
     notice: () => body.slot("project-detail-notice")?.textContent,
     error: () => body.slot("project-detail-error")?.textContent,
+    dismissError: () =>
+      step(() =>
+        body.find((node) => node.attributes["aria-label"] === "Dismiss error")!.send("onClick", {}),
+      ),
+    pass: (ms: number) =>
+      step(() => {
+        now += ms;
+        for (const [timer, { run, due }] of timers) if (due <= now && timers.delete(timer)) run();
+      }),
   };
   const machine = {
     disk: (name: string) => disk.get(path(name)),
@@ -447,3 +467,43 @@ for (const kind of ["file", "hook"] as const) {
         assert.equal(page.error(), error && `Failed to save “${path("one")}”: ${error}`);
       });
 }
+
+test("an error that was dismissed is shown again when the same thing fails again", async (context) => {
+  const { page, machine, startSaving } = await openProject(context, "file");
+  const message = `Failed to save “one.txt”: ${diskFull}`;
+  const answer = await startSaving();
+  await answer(diskFull);
+  assert.equal(page.error(), message);
+  await page.dismissError();
+  assert.equal(page.error(), undefined);
+
+  const answerAgain = machine.hold("write", "one");
+  await page.click("Save");
+  await answerAgain(diskFull);
+  assert.equal(page.error(), message);
+});
+
+test("a file that is saved again is announced again", async (context) => {
+  const { page } = await openProject(context, "file");
+  await page.open("one");
+  for (const text of ["one, edited", "one, edited twice"]) {
+    await page.type(text);
+    await page.click("Save");
+    assert.equal(page.notice(), "Saved “one.txt”.");
+    await page.pass(5000);
+    assert.equal(page.notice(), undefined);
+  }
+});
+
+test("a notice that hides itself leaves the error beside it", async (context) => {
+  const { page, startSaving } = await openProject(context, "file");
+  const answer = await startSaving();
+  await page.openInstead("two");
+  await answer(diskFull);
+  await page.type("two, edited");
+  await page.click("Save");
+  assert.equal(page.notice(), "Saved “two.txt”.");
+  await page.pass(5000);
+  assert.equal(page.notice(), undefined);
+  assert.equal(page.error(), `Failed to save “one.txt”: ${diskFull}`);
+});

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertCircle, Check, X } from "lucide-react";
 
@@ -15,9 +15,12 @@ export interface NotificationPopoverProps {
   noticeSlot?: string;
   /** Optional `data-slot` applied to the error toast element. */
   errorSlot?: string;
-  /** Optional callback invoked when the user or timer dismisses the notice. */
+  /**
+   * Optional callback invoked when the user or timer dismisses the notice. The owner has to clear
+   * `notice` in it: as long as the same text is passed in, that text stays hidden.
+   */
   onDismissNotice?: () => void;
-  /** Optional callback invoked when the user dismisses the error. */
+  /** Optional callback invoked when the user dismisses the error. The same goes for `error`. */
   onDismissError?: () => void;
   /** Auto-hide delay for notices in ms (`0` disables auto-hide). Defaults to 5000ms. */
   autoHideMs?: number;
@@ -56,14 +59,14 @@ export function NotificationPopover({
   const visibleNotice = notice && notice !== dismissedNotice ? notice : null;
   const visibleError = error && error !== dismissedError ? error : null;
 
+  // An owner may pass a new callback every time it is drawn, which must not start the delay again.
+  const hideNotice = useEffectEvent(dismissNotice);
+
   useEffect(() => {
     if (!visibleNotice || autoHideMs <= 0 || paused) return;
-    const timer = window.setTimeout(() => {
-      setDismissedNotice(visibleNotice);
-      onDismissNotice?.();
-    }, autoHideMs);
+    const timer = window.setTimeout(hideNotice, autoHideMs);
     return () => window.clearTimeout(timer);
-  }, [visibleNotice, autoHideMs, paused, onDismissNotice]);
+  }, [visibleNotice, autoHideMs, paused]);
 
   if (!visibleNotice && !visibleError) return null;
 

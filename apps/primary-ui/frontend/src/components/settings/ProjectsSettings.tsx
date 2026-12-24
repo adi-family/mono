@@ -2188,7 +2188,14 @@ function ProjectDetailView({
         )
       }
     >
-      <Messages actions={{ notice, error }} slotPrefix="project-detail" />
+      <Messages
+        actions={{
+          notice,
+          error,
+          clear: (message) => (message === "notice" ? setNotice(null) : setError(null)),
+        }}
+        slotPrefix="project-detail"
+      />
 
       {/* Tab strip */}
       <nav
@@ -2498,7 +2505,14 @@ function ProjectsSection({ source }: { source?: string }) {
         </Button>
       }
     >
-      <Messages actions={{ notice, error }} slotPrefix="projects" />
+      <Messages
+        actions={{
+          notice,
+          error,
+          clear: (message) => (message === "notice" ? setNotice(null) : setError(null)),
+        }}
+        slotPrefix="projects"
+      />
 
       {/* Create project form */}
       {showCreate && (

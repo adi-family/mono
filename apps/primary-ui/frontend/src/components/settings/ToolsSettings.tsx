@@ -450,7 +450,14 @@ function ToolsSection({ source }: { source?: string }) {
           </Button>
         }
       >
-        <Messages actions={{ notice, error }} slotPrefix="tools" />
+        <Messages
+          actions={{
+            notice,
+            error,
+            clear: (message) => (message === "notice" ? setNotice(null) : setError(null)),
+          }}
+          slotPrefix="tools"
+        />
 
         {/* PATH / bin_dir info */}
         {query.data?.bin_dir && (

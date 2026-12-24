@@ -53,7 +53,11 @@ export interface ActionMessagesState {
   notice: string | null;
   error: string | null;
   saveError?: string | null;
-  clear?: () => void;
+  /**
+   * Forgets the message that was dismissed or has hidden itself. If it were kept, the same message
+   * would not be shown the next time. When both can be there at once, the other one has to stay.
+   */
+  clear: (message: "notice" | "error") => void;
 }
 
 export interface MessagesProps {
@@ -74,8 +78,8 @@ export function Messages({ actions, quiet = false, slotPrefix }: MessagesProps) 
       error={error}
       noticeSlot={`${slotPrefix}-notice`}
       errorSlot={`${slotPrefix}-error`}
-      onDismissNotice={actions.clear}
-      onDismissError={actions.clear}
+      onDismissNotice={() => actions.clear("notice")}
+      onDismissError={() => actions.clear("error")}
     />
   );
 }
