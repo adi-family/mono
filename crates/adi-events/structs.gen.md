@@ -4,12 +4,13 @@
 
 > The adi platform's reliable event log: publishers `emit(name, payload)` a named event (e.g. `adi.tasks.created`) as one row in an append-only SQLite log under ~/.adi/mono/events/log.db, under a monotonic seq. A consumer picks a stable subscriber name and `catch_up`/`ack`s its own cursor, so it replays exactly what it missed after downtime, at-least-once. The `outbox` module is the other half: a producer with its own database writes an event in the same transaction as the state change it describes, then relays it into the log. Event names are dotted topics matched with segment-aware glob patterns (`*` = one segment, `**` = the tail).
 
-17 structs · 2 enums · 1 type alias across 5 files.
+19 structs · 2 enums · 1 type alias across 6 files.
 
 ## Index
 
 - [`src/access_log.rs`](#srcaccess_logrs) — `AccessEntry`, `HttpRecord`, `AccessLog`
 - [`src/catalog.rs`](#srccatalogrs) — `EventType`
+- [`src/connection.rs`](#srcconnectionrs) — `Shared`, `Guard`
 - [`src/diagnostics.rs`](#srcdiagnosticsrs) — `Level`, `Diagnostic`, `Record`, `Query`, `Window`, `RepeatLimiter`, `DiagnosticLayer`, `Fields`
 - [`src/lib.rs`](#srclibrs) — `Result`, `Error`, `EventRecord`, `LoggedEvent`, `Lag`, `Events`
 - [`src/supervise.rs`](#srcsupervisers) — `Incident`, `Caught`
@@ -96,6 +97,30 @@ pub struct EventType {
     pub schema: Value,
     pub example: Value,
 }
+```
+
+---
+
+## `src/connection.rs`
+
+### struct `Shared`
+
+A store's connection, and where to open it.
+
+```rust
+#[derive(Debug)]
+pub(crate) struct Shared {
+    module: Module,
+    conn: Mutex<Option<Connection>>,
+}
+```
+
+### struct `Guard`
+
+The connection while a caller holds it. The module's header says what must not happen then.
+
+```rust
+pub(crate) struct Guard<'a>(MutexGuard<'a, Option<Connection>>);
 ```
 
 ---
@@ -273,12 +298,13 @@ pub struct Lag {
 
 ### struct `Events`
 
-The event log: appends and reads rows of the shared `events`/`log.db` database. Cheap to clone; all state is on disk.
+The event log: appends and reads rows of the shared `events`/`log.db` database.
 
 ```rust
 #[derive(Debug, Clone)]
 pub struct Events {
     config: Config,
+    log: Arc<connection::Shared>,
 }
 ```
 

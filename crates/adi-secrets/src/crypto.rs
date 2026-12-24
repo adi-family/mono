@@ -10,10 +10,12 @@
 //! accidental commits, and casual reads — not a full-store backup that captures the key too.
 //! Set `ADI_SECRETS_KEY_FILE` to relocate the key outside the store (e.g. off a synced dir).
 
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use chacha20poly1305::aead::rand_core::RngCore as _;
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 
@@ -35,18 +37,24 @@ pub(crate) fn key_path(secrets_dir: &Path) -> PathBuf {
 
 /// Load the master key, generating and persisting a fresh one (`0600`) on first use. A
 /// present-but-unreadable or wrong-length key file is an error, never silently rotated —
-/// rotating would strand every existing ciphertext.
+/// rotating would strand every existing ciphertext. First use keeps to that as well: however
+/// many callers find no key at once, in this process or another, they all return the same one.
 pub(crate) fn load_or_create_key(secrets_dir: &Path) -> Result<[u8; KEY_LEN]> {
-    let path = key_path(secrets_dir);
-    match std::fs::read_to_string(&path) {
-        Ok(encoded) => decode_key(encoded.trim()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = generate_key();
-            write_key(&path, &key)?;
-            Ok(key)
+    load_or_create_key_at(&key_path(secrets_dir))
+}
+
+/// [`load_or_create_key`] for the key file at `path`, once [`key_path`] has chosen it.
+fn load_or_create_key_at(path: &Path) -> Result<[u8; KEY_LEN]> {
+    let encoded = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            create_key_file(path, &generate_key())?;
+            // Not the key generated above: another first user may have created the file since the
+            // read, and then the store's key is theirs.
+            std::fs::read_to_string(path)?
         }
-        Err(e) => Err(Error::Io(e)),
-    }
+        read => read?,
+    };
+    decode_key(encoded.trim())
 }
 
 /// Encrypt `plaintext` for the secret at `aad` (its `"<scope>/<name>"`), returning
@@ -112,15 +120,97 @@ fn decode_key(encoded: &str) -> Result<[u8; KEY_LEN]> {
         .map_err(|_| Error::Crypto("master key file has the wrong length".to_string()))
 }
 
-/// Write the base64 key with `0700` on its dir and `0600` on the file.
-fn write_key(path: &Path, key: &[u8; KEY_LEN]) -> Result<()> {
+/// Persist `key`, base64, as a new `0600` file in a `0700` dir. A file that is already there is
+/// left as it is, and that is not an error: the caller reads back whose key it holds.
+fn create_key_file(path: &Path, key: &[u8; KEY_LEN]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         crate::harden_dir(parent)?;
     }
-    std::fs::write(path, B64.encode(key))?;
-    crate::harden_file(path)?;
-    Ok(())
+    let created = publish_new(
+        &follow_links(path),
+        B64.encode(key).as_bytes(),
+        |from, to| std::fs::hard_link(from, to),
+    );
+    match created {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(Error::Io(e)),
+        _ => Ok(()),
+    }
+}
+
+/// The file at the end of `path`'s symlinks. A key can be relocated by linking `.master-key` to a
+/// file that does not exist yet, and that file has to be created by its own name: an exclusive
+/// create never goes through a link, it answers `AlreadyExists`.
+fn follow_links(path: &Path) -> PathBuf {
+    let mut file = path.to_path_buf();
+    // As many as Linux follows in one lookup. A chain that is a loop has no end to find.
+    for _ in 0..40 {
+        let Ok(link) = std::fs::read_link(&file) else {
+            break;
+        };
+        file.pop();
+        file.push(link);
+    }
+    file
+}
+
+/// Create `path` holding `contents`, or fail with `AlreadyExists` and leave what is there alone.
+///
+/// The name is a hard link to a finished temp file, so it never exists without its contents. A
+/// rename would not do: it replaces a file that is already there. Neither would writing under the
+/// name itself: when the disk is full or the process dies before the write, that leaves an empty
+/// key file, and every later call fails on it until somebody deletes it by hand.
+///
+/// `hard_link` is [`std::fs::hard_link`], a parameter only so a test can be the filesystem that
+/// has none.
+fn publish_new(
+    path: &Path,
+    contents: &[u8],
+    hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // Random rather than the pid: two containers sharing a store can both be pid 1.
+    let tmp = path.with_file_name(format!("{KEY_FILE}.{:016x}.tmp", OsRng.next_u64()));
+    write_new(&tmp, |file| file.write_all(contents))?;
+    let linked = hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        // No hard links here, as on exFAT and many network shares. Systems differ in how they say
+        // so and std has no `ErrorKind` for most of it, so every other error counts; a real one
+        // comes back from this create. It is as exclusive as the link, but a caller that reads
+        // the file before the write lands gets an error (never another key), and has to retry.
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+            write_new(path, |file| file.write_all(contents))
+        }
+        linked => linked,
+    }
+}
+
+/// Create `path`, `0600` from the moment it exists, and have `write` fill it. The file is synced,
+/// or a power loss could still empty it, and is removed again if anything fails.
+///
+/// `write` is a parameter only so a test can be the disk that is full.
+fn write_new(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let written = write(&mut file).and_then(|()| match file.sync_all() {
+        // `ENOTSUP`, what macOS answers to a full sync on an SMB share. std has no `ErrorKind`
+        // for it, and such a share can hold a key all the same.
+        Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(45) => Ok(()),
+        synced => synced,
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -184,5 +274,158 @@ mod tests {
             Err(Error::Crypto(_))
         ));
         assert!(decode_key(&B64.encode([7u8; 32])).is_ok());
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-secrets-crypto-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().display().to_string())
+            .collect()
+    }
+
+    fn key_on_disk(path: &Path) -> [u8; KEY_LEN] {
+        decode_key(std::fs::read_to_string(path).expect("read key file").trim())
+            .expect("decode key file")
+    }
+
+    #[test]
+    fn a_first_user_that_comes_second_leaves_the_key_file_alone() {
+        // Where two first users stand once both have read `NotFound`.
+        let dir = scratch("second");
+        let path = dir.join(KEY_FILE);
+        create_key_file(&path, &[1; KEY_LEN]).expect("first");
+        create_key_file(&path, &[2; KEY_LEN]).expect("second");
+        assert!(
+            key_on_disk(&path) == [1; KEY_LEN],
+            "the first creator's key was replaced"
+        );
+        assert_eq!(names_in(&dir), [KEY_FILE], "a temp file was left behind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_first_users_agree_on_one_key() {
+        const USERS: usize = 16;
+        let root = scratch("first-use");
+        for round in 0..10 {
+            let path = root.join(round.to_string()).join(KEY_FILE);
+            let start = std::sync::Barrier::new(USERS);
+            let keys: Vec<[u8; KEY_LEN]> = std::thread::scope(|scope| {
+                let users: Vec<_> = (0..USERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            load_or_create_key_at(&path).expect("load or create")
+                        })
+                    })
+                    .collect();
+                users
+                    .into_iter()
+                    .map(|user| user.join().expect("first user"))
+                    .collect()
+            });
+            let on_disk = key_on_disk(&path);
+            let strays = keys.iter().filter(|key| **key != on_disk).count();
+            assert_eq!(
+                strays, 0,
+                "round {round}: {strays} of {USERS} first users hold a key the store does not"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_key_file_that_holds_no_key_is_an_error_and_stays_as_it_is() {
+        let dir = scratch("no-key");
+        let path = dir.join(KEY_FILE);
+        for contents in ["", "not-base64!!"] {
+            std::fs::write(&path, contents).expect("write");
+            assert!(matches!(
+                load_or_create_key_at(&path),
+                Err(Error::Crypto(_))
+            ));
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), contents);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_whose_write_fails_is_not_left_behind() {
+        let dir = scratch("full-disk");
+        let written = write_new(&dir.join(KEY_FILE), |file| {
+            file.write_all(b"half a k")?;
+            Err(ErrorKind::StorageFull.into())
+        });
+        assert!(
+            matches!(&written, Err(e) if e.kind() == ErrorKind::StorageFull),
+            "{written:?}"
+        );
+        assert!(names_in(&dir).is_empty(), "an unfinished key file remains");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_filesystem_without_hard_links_still_creates_the_key_file_once() {
+        let dir = scratch("no-links");
+        let path = dir.join(KEY_FILE);
+        let no_links = |_: &Path, _: &Path| Err(ErrorKind::Unsupported.into());
+        publish_new(&path, b"first", no_links).expect("create");
+        let second = publish_new(&path, b"second", no_links);
+        assert!(
+            matches!(&second, Err(e) if e.kind() == ErrorKind::AlreadyExists),
+            "{second:?}"
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), b"first");
+        assert_eq!(names_in(&dir), [KEY_FILE], "a temp file was left behind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_is_private_before_anything_is_written_to_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("private");
+        write_new(&dir.join(KEY_FILE), |file| {
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+            Ok(())
+        })
+        .expect("create");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_path_linked_to_a_missing_file_gets_its_key_at_the_end_of_the_link() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("dangling-link");
+        symlink("chained.key", dir.join("chained.link")).expect("second link of the chain");
+        for (name, link) in [
+            ("absolute", dir.join("absolute.key")),
+            ("relative", PathBuf::from("../relative.key")),
+            ("chained", PathBuf::from("../chained.link")),
+        ] {
+            let path = dir.join(name).join(KEY_FILE);
+            std::fs::create_dir_all(dir.join(name)).expect("store dir");
+            symlink(link, &path).expect("link the key path");
+
+            let key = load_or_create_key_at(&path).expect("create through the link");
+            assert!(
+                key_on_disk(&dir.join(format!("{name}.key"))) == key,
+                "{name}: the linked file does not hold the key that was handed out"
+            );
+            assert!(path.is_symlink(), "{name}: the key took the link's place");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
