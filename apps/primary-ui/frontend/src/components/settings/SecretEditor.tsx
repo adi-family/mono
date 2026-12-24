@@ -91,7 +91,7 @@ const oauthOnlyHere = "Sign-in returns to the ADI app itself. Open this page the
 const relayBusyReason = "A sign-in is already in progress.";
 
 type NewSecretValues = {
-  kind: "typed" | "oauth" | "relay";
+  kind: "typed" | "oauth" | "relay" | "returned";
   name: string;
   project: string;
   description: string;
@@ -108,8 +108,10 @@ export function NewSecretForm({
   initialProject,
   busy,
   error,
+  returned = false,
   onSave,
   onAuthorize,
+  onCancel,
 }: {
   source?: string;
   /** The secrets already on the machine, to say when a save would replace one. */
@@ -117,9 +119,15 @@ export function NewSecretForm({
   initialProject: string | null;
   busy: boolean;
   error: string | null;
+  /**
+   * The value is that of a sign-in which is already back. The form then asks only where to store it,
+   * and `onSave` gets no value: the page that holds the token adds it.
+   */
+  returned?: boolean;
   onSave: (body: SetSecret) => Promise<boolean>;
   /** Park the intent and open the provider's sign-in in a new tab. */
   onAuthorize: (pending: PendingOAuth, scope: string | null) => void;
+  onCancel?: () => void;
 }) {
   const {
     control,
@@ -131,7 +139,7 @@ export function NewSecretForm({
     formState: { errors },
   } = useForm<NewSecretValues>({
     defaultValues: {
-      kind: "typed",
+      kind: returned ? "returned" : "typed",
       name: "",
       project: initialProject ?? "",
       description: "",
@@ -319,7 +327,7 @@ export function NewSecretForm({
       className="space-y-6"
       onSubmit={handleSubmit(async (values) => {
         const trimmedName = values.name.trim();
-        if (values.kind === "typed") {
+        if (values.kind === "typed" || values.kind === "returned") {
           await onSave({
             name: trimmedName,
             project: values.project || null,
@@ -345,28 +353,30 @@ export function NewSecretForm({
         setOpened(values.provider);
       })}
     >
-      <div role="group" aria-label="Where the value comes from" className="flex flex-wrap gap-1">
-        {(
-          [
-            ["typed", "Typed value"],
-            ["oauth", "OAuth sign-in"],
-            ["relay", "Callback relay"],
-          ] as const
-        ).map(([id, label]) => (
-          <Button
-            key={id}
-            type="button"
-            variant="ghost"
-            size="sm"
-            data-kind={id}
-            aria-pressed={kind === id}
-            className={cn(kind === id && "bg-muted text-foreground")}
-            onClick={() => setValue("kind", id)}
-          >
-            {label}
-          </Button>
-        ))}
-      </div>
+      {!returned && (
+        <div role="group" aria-label="Where the value comes from" className="flex flex-wrap gap-1">
+          {(
+            [
+              ["typed", "Typed value"],
+              ["oauth", "OAuth sign-in"],
+              ["relay", "Callback relay"],
+            ] as const
+          ).map(([id, label]) => (
+            <Button
+              key={id}
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-kind={id}
+              aria-pressed={kind === id}
+              className={cn(kind === id && "bg-muted text-foreground")}
+              onClick={() => setValue("kind", id)}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+      )}
 
       <div className="grid gap-x-5 gap-y-5 sm:grid-cols-2">
         <Field
@@ -522,7 +532,7 @@ export function NewSecretForm({
               provider — it stays the same across logins.
             </p>
           </>
-        ) : (
+        ) : kind === "oauth" ? (
           <>
             <Field label="Provider">
               {(controlProps) => (
@@ -581,7 +591,7 @@ export function NewSecretForm({
               </fieldset>
             )}
           </>
-        )}
+        ) : null}
       </div>
 
       {existing && (
@@ -610,12 +620,13 @@ export function NewSecretForm({
         >
           The {providerLabel(opened)} sign-in opened in a new tab. When it finishes, that tab
           returns here with <span className="font-mono">{trimmed}</span> stored, and this list picks
-          it up.
+          it up. From the ADI app it opens in your browser instead, and the page it returns to there
+          asks which secret it is for.
         </p>
       )}
 
       <div className="flex flex-wrap items-center gap-3 border-t pt-5">
-        {kind === "typed" ? (
+        {kind === "typed" || kind === "returned" ? (
           <Button
             type="submit"
             data-slot="secret-save"
@@ -639,7 +650,9 @@ export function NewSecretForm({
           </Button>
         ) : null}
         <Button asChild variant="ghost">
-          <Link to={secretHref()}>Cancel</Link>
+          <Link to={secretHref()} onClick={onCancel}>
+            Cancel
+          </Link>
         </Button>
         {(problem ?? error) && (
           <p

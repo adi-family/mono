@@ -24,13 +24,14 @@ const github: PendingOAuth = { ...gmail, name: "GITHUB_TOKEN", provider: "github
 const granted = "access_token=at-1&refresh_token=rt-1&expires_in=3599&scope=email&provider=google";
 const grantedByGithub = "access_token=at-2&scope=repo&provider=github";
 
-/** As much of a DOM node as React draws the page with and a test reads back. */
+/** As much of a DOM node as React draws the page with and a test reads back and fills in. */
 class FakeNode {
   nodeType = 1;
   namespaceURI = "http://www.w3.org/1999/xhtml";
   style = {};
   options = [];
   slot?: string;
+  name?: string;
   parent?: FakeNode;
   children: FakeNode[] = [];
   constructor(
@@ -41,6 +42,7 @@ class FakeNode {
   addEventListener() {}
   setAttribute(name: string, value: string) {
     if (name === "data-slot") this.slot = value;
+    if (name === "name") this.name = value;
   }
   removeAttribute() {}
   appendChild(child: FakeNode) {
@@ -67,6 +69,33 @@ class FakeNode {
     return this.children.flatMap((child) =>
       child.slot === slot ? [child.textContent] : child.texts(slot),
     );
+  }
+  private find(what: string, matches: (node: FakeNode) => boolean): FakeNode {
+    const all = (node: FakeNode): FakeNode[] => [node, ...node.children.flatMap(all)];
+    const found = all(this).find(matches);
+    assert.ok(found, `the page has ${what}`);
+    return found;
+  }
+  /** React hears of these events only from a real DOM, so this calls what it drew the node with. */
+  private send(handler: "onChange" | "onClick" | "onSubmit", event: object) {
+    const [, props] = Object.entries(this).find(([key]) => key.startsWith("__reactProps$"))!;
+    return props[handler]({ preventDefault() {}, ...event });
+  }
+  fill(name: string, value: string) {
+    const field = { name, value };
+    this.find(`a field ${name}`, (node) => node.name === name).send("onChange", {
+      target: field,
+      currentTarget: field,
+    });
+  }
+  save() {
+    return this.find("a form", ({ slot }) => slot === "secret-form").send("onSubmit", {});
+  }
+  follow(label: string) {
+    this.find(
+      `a link ${label}`,
+      ({ tagName, textContent }) => tagName === "a" && textContent === label,
+    ).send("onClick", { button: 0 });
   }
 }
 
@@ -115,8 +144,11 @@ function startBrowser(context: TestContext, picked?: string) {
   }
 
   const browser = {
+    step,
     /** What the machines were asked to change, in order. */
     writes: [] as { machine: string; path: string; name: string }[],
+    /** The sign-in that a machine was sent last. */
+    sent: undefined as SetOAuthSecret | undefined,
     /** What every machine answers a change with, instead of making it. */
     refusal: undefined as string | undefined,
     address: () => window.location.pathname + window.location.search + window.location.hash,
@@ -132,12 +164,16 @@ function startBrowser(context: TestContext, picked?: string) {
       window.location = new URL(address, window.location);
       const document = {
         nodeType: 9,
+        body: undefined as FakeNode | undefined,
         addEventListener() {},
+        removeEventListener() {},
         createElement: (tag: string) => new FakeNode(document, tag),
         createElementNS: (_namespace: string, tag: string) => new FakeNode(document, tag),
         createTextNode: (text: string) => new FakeNode(document, "", text),
       };
-      const tab = new FakeNode(document, "DIV");
+      // The page's messages go to the body, the rest to the root. Here both are the tab.
+      const tab = (document.body = new FakeNode(document, "DIV"));
+      Object.assign(globalThis, { document });
       const root = createRoot(tab as unknown as Element);
       roots.push(root);
       await step(() =>
@@ -153,9 +189,10 @@ function startBrowser(context: TestContext, picked?: string) {
     },
   };
 
-  const stored: Record<string, Secret[]> = {};
+  const stored: Record<string, Map<string, Secret>> = {};
   const globals: Record<string, unknown> = {
     IS_REACT_ACT_ENVIRONMENT: true,
+    document: undefined,
     window,
     localStorage,
     fetch: async (url: string, init?: RequestInit) => {
@@ -163,20 +200,23 @@ function startBrowser(context: TestContext, picked?: string) {
       const node = /\/node\/([^/]+)\/api\//.exec(url)?.[1];
       const machine = node ?? here;
       const path = url.slice(appApiBase(node).length);
-      const secrets = (stored[machine] ??= []);
+      const secrets = (stored[machine] ??= new Map());
       let error: string | undefined;
       if (init?.body) {
-        const { name } = JSON.parse(String(init.body)) as SetOAuthSecret;
+        const body = JSON.parse(String(init.body)) as SetOAuthSecret;
+        const { name, project, description } = body;
         browser.writes.push({ machine, path, name });
         error = browser.refusal;
-        if (!error && path === "/secrets/set-oauth")
-          secrets.push({ name, created_at: 1, updated_at: 2 });
+        if (!error && path === "/secrets/set-oauth") {
+          browser.sent = body;
+          secrets.set(name, { name, project, description, created_at: 1, updated_at: 2 });
+        }
       }
       return {
         ok: !error,
         json: async () => {
           answered += 1;
-          return error ? { error } : { secrets: [...secrets], projects: [] };
+          return error ? { error } : { secrets: [...secrets.values()], projects: [] };
         },
       };
     },
@@ -269,7 +309,7 @@ for (const first of ["GitHub", "Google"])
     assert.equal(browser.writes.length, 2);
   });
 
-test("a sign-in another one replaced in the old single slot is refused, and the other one is stored", async (context) => {
+test("a sign-in another one replaced in the old single slot is not stored under the other one's name", async (context) => {
   const browser = startBrowser(context);
   // What a page loaded before every sign-in had a record of its own leaves for two of them.
   localStorage.setItem("adi.oauth.pending", JSON.stringify(github));
@@ -278,15 +318,13 @@ test("a sign-in another one replaced in the old single slot is refused, and the 
   let tab = await browser.open(`/settings/secrets#${grantedByGithub}`);
   assert.deepEqual(browser.writes, []);
   assert.deepEqual(tab.texts("secret-notice"), []);
-  assert.deepEqual(tab.texts("secret-error"), [
-    "A sign-in with GitHub returned here, but this browser has no record of which secret it was for. Nothing was stored. Start it again from New secret.",
-  ]);
+  assert.match(tab.textContent, /Which secret is this GitHub sign-in for\?/);
 
   tab = await browser.open(`/settings/secrets#${granted}`);
   assert.deepEqual(tab.texts("secret-notice"), ["Stored GMAIL_TOKEN from Google."]);
 });
 
-test("a sign-in given up in the old single slot is refused an hour after Secrets was opened", async (context) => {
+test("a sign-in given up in the old single slot names no secret an hour after Secrets was opened", async (context) => {
   const browser = startBrowser(context);
   localStorage.setItem("adi.oauth.pending", JSON.stringify(gmail));
   await browser.open("/settings/secrets");
@@ -296,10 +334,130 @@ test("a sign-in given up in the old single slot is refused an hour after Secrets
   Date.now = () => now() + 60 * 60_000;
   const tab = await browser.open(`/settings/secrets#${granted}`);
   assert.deepEqual(browser.writes, []);
-  assert.match(tab.texts("secret-error").join(), /has no record of which secret it was for/);
+  assert.match(tab.textContent, /Which secret is this Google sign-in for\?/);
 });
 
-test("Secrets opens in a browser that keeps nothing", async (context) => {
+/** Where a sign-in returns to that was started in another browser, such as the Mac app's window. */
+const startedElsewhere = `/settings/secrets?signin=${"0a".repeat(16)}#${granted}`;
+
+for (const machine of [undefined, "studio"])
+  test(`a sign-in started elsewhere is stored on ${machine ?? here} once the person has named it`, async (context) => {
+    const browser = startBrowser(context, machine);
+    const tab = await browser.open(startedElsewhere, { Mode: StrictMode });
+    assert.deepEqual(browser.writes, []);
+    assert.equal(browser.address(), "/settings/secrets");
+    assert.match(tab.textContent, /Which secret is this Google sign-in for\?/);
+    assert.match(tab.textContent, /If you did not start this sign-in, cancel/);
+    assert.match(tab.textContent, /Access grantedemail/);
+
+    await browser.step(() => tab.save());
+    assert.deepEqual(tab.texts("secret-form-error"), ["A secret name is required."]);
+    assert.deepEqual(browser.writes, []);
+
+    await browser.step(() => {
+      tab.fill("name", "GMAIL_TOKEN");
+      tab.fill("description", "Inbox");
+    });
+    await browser.step(() => tab.save());
+    assert.deepEqual(browser.writes, [
+      { machine: machine ?? here, path: "/secrets/set-oauth", name: "GMAIL_TOKEN" },
+    ]);
+    assert.deepEqual(browser.sent, {
+      name: "GMAIL_TOKEN",
+      project: null,
+      description: "Inbox",
+      provider: "google",
+      access_token: "at-1",
+      refresh_token: "rt-1",
+      expires_in: 3599,
+      scope: "email",
+    });
+    assert.deepEqual(tab.texts("secret-notice"), [
+      `Stored GMAIL_TOKEN from Google on ${machine ?? here}.`,
+    ]);
+    assert.match(tab.texts("secret-row").join(), /^GMAIL_TOKEN/);
+
+    await browser.pick("server");
+    assert.deepEqual(tab.texts("secret-form"), [], "the token is gone from the page");
+    assert.equal(browser.writes.length, 1);
+  });
+
+test("a link that somebody made up names no secret, and nothing is left of it after Cancel", async (context) => {
+  const browser = startBrowser(context);
+  const tab = await browser.open(
+    "/settings/secrets?new=1&secret=GMAIL_TOKEN&name=GMAIL_TOKEN#access_token=theirs&provider=google&name=GMAIL_TOKEN",
+  );
+  await browser.step(() => tab.save());
+  assert.deepEqual(tab.texts("secret-form-error"), ["A secret name is required."]);
+
+  await browser.step(() => tab.follow("Cancel"));
+  assert.deepEqual(tab.texts("secret-form"), []);
+  assert.equal(tab.texts("settings-secrets").length, 1, "the list is back");
+  await browser.pick("studio");
+  assert.deepEqual(tab.texts("secret-form"), []);
+  assert.deepEqual(browser.writes, []);
+});
+
+for (const from of ["", "&provider=elsewhere"])
+  test(`a token from ${from ? "a provider ADI does not sign in to" : "no provider"} is refused`, async (context) => {
+    const browser = startBrowser(context);
+    const tab = await browser.open(`/settings/secrets#access_token=at-3${from}`);
+    assert.match(tab.texts("secret-error").join(), /no record of which secret it was for/);
+    assert.deepEqual(tab.texts("secret-form"), []);
+    assert.deepEqual(browser.writes, []);
+  });
+
+test("a sign-in started elsewhere waits while another machine is picked, and after a refusal", async (context) => {
+  const browser = startBrowser(context);
+  const tab = await browser.open(startedElsewhere);
+  await browser.pick("studio");
+  await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
+  browser.refusal = "encryption failed: key unavailable";
+  await browser.step(() => tab.save());
+  assert.deepEqual(tab.texts("secret-form-error"), [browser.refusal]);
+
+  browser.refusal = undefined;
+  await browser.step(() => tab.save());
+  assert.deepEqual(tab.texts("secret-notice"), ["Stored GMAIL_TOKEN from Google on studio."]);
+  assert.deepEqual(
+    browser.writes.map(({ machine }) => machine),
+    ["studio", "studio"],
+  );
+});
+
+test("a sign-in started elsewhere can renew a secret, which keeps its description", async (context) => {
+  const browser = startBrowser(context);
+  await browser.open(`${parkOAuth({ ...gmail, description: "Inbox" })}#${granted}`);
+  const tab = await browser.open(startedElsewhere);
+  await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
+  assert.match(
+    tab.texts("secret-exists").join(),
+    /GMAIL_TOKEN already exists in the global scope\. Saving replaces its value\./,
+  );
+  await browser.step(() => tab.save());
+  assert.equal(browser.writes.length, 2);
+  assert.equal(browser.sent?.description, "Inbox");
+});
+
+test("a token expires no later for having waited until its secret was named", async (context) => {
+  const browser = startBrowser(context);
+  const { now } = Date;
+  const opened = now();
+  context.after(() => void (Date.now = now));
+  for (const [minutes, left] of [
+    [10, 2999],
+    [90, 0],
+  ]) {
+    Date.now = () => opened;
+    const tab = await browser.open(startedElsewhere);
+    await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
+    Date.now = () => opened + minutes * 60_000;
+    await browser.step(() => tab.save());
+    assert.equal(browser.sent?.expires_in, left);
+  }
+});
+
+test("Secrets opens in a browser that keeps nothing, and a sign-in started elsewhere can return there", async (context) => {
   const browser = startBrowser(context);
   for (const owner of [globalThis, window])
     Object.defineProperty(owner, "localStorage", {
@@ -308,8 +466,10 @@ test("Secrets opens in a browser that keeps nothing", async (context) => {
         throw new Error("The operation is insecure.");
       },
     });
-  const tab = await browser.open("/settings/secrets");
+  let tab = await browser.open("/settings/secrets");
   assert.equal(tab.texts("settings-secrets").length, 1);
+  tab = await browser.open(startedElsewhere);
+  assert.match(tab.textContent, /Which secret is this Google sign-in for\?/);
 });
 
 test("a secret is saved, refreshed and removed on the page's machine, and a sign-in on its own", async (context) => {
