@@ -119,8 +119,8 @@ use runner::{
     ImageDelivery, RunEvent, RunSpec, Runner, Session, human::HumanRunner, runner_for, runner_of,
 };
 use store::{
-    Answer, AnsweredBy, Ask, QueueMode, SessionRecord, SessionRef, SessionStore, assistant_turn,
-    now_ms, user_turn,
+    Answer, AnsweredBy, Ask, Opening, QueueMode, SessionRecord, SessionRef, SessionStore,
+    assistant_turn, now_ms, user_turn,
 };
 use workspace::CONV_ENV;
 
@@ -128,8 +128,8 @@ const AGENTS_MODULE: &str = "agents";
 const SESSIONS_MODULE: &str = "sessions";
 const MANIFEST_EXT: &str = "toml";
 
-/// The `terminal_reason` of a run whose engine never started
-/// ([`send_or_note_failure`](Agents::send_or_note_failure)).
+/// The `terminal_reason` of a run that ended with an engine which could not be started, for its
+/// first turn or a later one ([`note_launch_failure`](Agents::note_launch_failure)).
 ///
 /// Deliberately not a word any engine uses: every other value in that field is the engine's own
 /// verdict (`completed`, `api_error`, …), and a reader must be able to tell "the model stopped for
@@ -184,25 +184,73 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// requests concurrently and an open chat polls *two* endpoints a second — the run list and the
 /// transcript, both of which advance the queue — so without this the check and the send could
 /// interleave and start two children into the same slot, each clobbering the other's log. Turn
-/// starts are rare, so one gate for all conversations is enough, and a read with nothing queued
-/// never takes it. A start can hold it for seconds, though (a tool sync, a token refresh), so what
-/// a caller read before the wait decides nothing after it.
+/// starts are rare, so one gate for all conversations is enough. A start can hold it for seconds,
+/// though (a tool sync, a token refresh), so a read never waits for it ([`try_turn_gate`]), and
+/// what anybody else read before the wait decides nothing after it.
 /// The channels daemon and app now both advance conversations, so the thread mutex is paired
 /// with an OS file lock covering the same critical section in every process using this store.
 static TURN_GATE: Mutex<()> = Mutex::new(());
 
 struct TurnGuard {
-    // Drop the file first, releasing the OS lock before letting the next local thread enter.
-    _file: std::fs::File,
-    _thread: MutexGuard<'static, ()>,
+    file: std::fs::File,
+    /// `None` when the gate was only [tried](try_turn_gate) for.
+    _thread: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for TurnGuard {
+    /// Unlocked, not merely closed: a child that another thread is spawning right now has a copy of
+    /// the descriptor until it execs, and that copy would keep the gate taken with nobody behind
+    /// it. Ahead of the thread half, so that the next local thread finds the file free.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Hold the turn gate. A previous panic while holding it says nothing about what is on disk, so a
 /// poisoned lock is taken anyway rather than propagating that panic into every later turn.
-/// The lock file is permanent: replacing/removing it could give two processes different inodes
-/// to lock. Closing the handle (including process exit) releases ownership without stale files.
 fn turn_gate(config: &Config) -> Result<TurnGuard> {
     let thread = TURN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = turn_lock(config)?;
+    file.lock()?;
+    Ok(TurnGuard {
+        file,
+        _thread: Some(thread),
+    })
+}
+
+/// Hold the turn gate, or `None` at once when somebody else does — for a look, which has the rest
+/// of its answer to give and comes round again.
+///
+/// The file half alone, because it belongs to the open file and so keeps the threads of one process
+/// apart as well. The thread half is one for every store this process has open, and a look at one
+/// of them has no reason to stop for a start in another.
+fn try_turn_gate(config: &Config) -> Option<TurnGuard> {
+    // What can't be locked now can't be at the next look either, and that is half a second away.
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let tried = turn_lock(config).and_then(|file| match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    });
+    match tried {
+        Ok(file) => file.map(|file| TurnGuard {
+            file,
+            _thread: None,
+        }),
+        Err(error) => {
+            WARNED.call_once(|| {
+                tracing::warn!(%error, "couldn't lock the agent turn queue; leaving messages queued");
+            });
+            None
+        }
+    }
+}
+
+/// The file half of the [turn gate](TURN_GATE), open and not yet locked.
+///
+/// The lock file is permanent: replacing/removing it could give two processes different inodes
+/// to lock. Closing the handle (including process exit) releases ownership without stale files.
+fn turn_lock(config: &Config) -> Result<std::fs::File> {
     let sessions = config.module("sessions");
     sessions.ensure_dir()?;
     let mut options = std::fs::OpenOptions::new();
@@ -212,12 +260,29 @@ fn turn_gate(config: &Config) -> Result<TurnGuard> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let file = options.open(sessions.raw_path("turn.lock"))?;
-    file.lock()?;
-    Ok(TurnGuard {
-        _file: file,
-        _thread: thread,
-    })
+    Ok(options.open(sessions.raw_path("turn.lock"))?)
+}
+
+/// What became of the messages that waited, when a turn was to be [started from
+/// them](Agents::start_from_queue).
+enum Started {
+    /// An engine is answering these.
+    Launched(Launch, Vec<store::QueuedMessage>),
+    /// No turn was begun, and whatever is in the queue is still there.
+    Nothing,
+    /// They are in the transcript, with the reason why nobody will answer them.
+    Failed(Error),
+}
+
+/// What a look did about a conversation's queue ([`Agents::advance_queue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Advanced {
+    /// The messages are in the transcript now, whether or not an engine came up to answer them.
+    Started,
+    /// Nothing waits, or what waits may not start yet.
+    Nothing,
+    /// Something waits, and somebody else has the turn gate. The next look tries again.
+    Busy,
 }
 
 /// An on-disk agent registry.
@@ -2736,7 +2801,7 @@ impl Agents {
         Self::answerable_conversation(&store, &agent, conv_id)?;
         let may_start = !self.at_capacity_for(&agent);
 
-        let _gate = turn_gate(&self.config)?;
+        let gate = turn_gate(&self.config)?;
         let (record, runner) = Self::answerable_conversation(&store, &agent, conv_id)?;
         if !may_start || Self::session_is_alive(&store, &record) {
             let place = store.enqueue(name, conv_id, message, images, markers, mode)?;
@@ -2746,7 +2811,7 @@ impl Agents {
         // (ADI-MONO-181 P2.7): a session waiting on unlock answers
         // "not startable", exactly like one that is still busy. `wait` and `fail` are not told
         // apart here — both queue this message rather than start it — because [`advance_queue`]
-        // re-asks the same question on its own *dequeue*, in the order messages were actually
+        // re-asks the same question when their turn comes, in the order messages were actually
         // typed: writing the `fail` refusal straight into the transcript from here, ahead of
         // whatever this session already had queued, would answer a message typed second before
         // one typed first.
@@ -2773,31 +2838,43 @@ impl Agents {
         // Idle, but with a queue no read has drained yet: join the back of the line and start the
         // line instead, so messages are always answered in the order they were typed — and, since
         // one turn is handed everything waiting, this one is answered with them rather than after.
-        let own = || store::QueuedMessage {
+        if store.queue_len(name, conv_id) > 0 {
+            let place = store.enqueue(name, conv_id, message, images, markers, mode)?;
+            return match self.start_from_queue(&gate, &agent, &store, runner.as_ref(), &record) {
+                Started::Launched(launch, asked) => {
+                    self.announce_start(name, &asked, &launch);
+                    Ok(Sent::Started(launch))
+                }
+                Started::Nothing => Ok(Sent::Queued { place }),
+                Started::Failed(error) => Err(error),
+            };
+        }
+        // Alone, it is written down only once its turn could be prepared: whoever typed it is
+        // still here to be told why not.
+        let spec = self.prepare_turn(&agent, &store, runner.as_ref(), &record)?;
+        let own = store::QueuedMessage {
             text: message.to_string(),
             images: images.to_vec(),
             markers: markers.to_vec(),
             mode,
         };
-        let next = if store.queue_len(name, conv_id) > 0 {
-            store.enqueue(name, conv_id, message, images, markers, mode)?;
-            let batch = store.dequeue_batch(name, conv_id)?;
-            if batch.is_empty() { vec![own()] } else { batch }
-        } else {
-            vec![own()]
-        };
+        let asked = store.begin_turn(name, conv_id, Opening::Own(&own))?;
+        let launch = self.send_turn(&agent, &store, runner.as_ref(), &record, spec, &asked)?;
+        self.announce_start(name, &asked, &launch);
+        Ok(Sent::Started(launch))
+    }
 
-        let launch = self.start_turn(&agent, &store, runner.as_ref(), &record, &next)?;
-        // No sessions.db write left to bundle this with — `start_turn` already made its own and
-        // returned — so this is `f: || Ok(())`, same durability `with_event` gives every event
-        // (ADI-MONO-149), just with nothing else to make atomic with it.
-        self.with_event(|| {
+    /// Announce the turn that has just started on `asked`.
+    ///
+    /// Not an error of the start when it cannot be written: the engine is running, and a caller
+    /// that heard of a failure would send the message again.
+    fn announce_start(&self, agent: &str, asked: &[store::QueuedMessage], launch: &Launch) {
+        let _ = self.with_event(|| {
             Ok((
                 (),
-                Some(AgentRunStarted::of(name, &said_in(&next), &launch)),
+                Some(AgentRunStarted::of(agent, &said_in(asked), launch)),
             ))
-        })?;
-        Ok(Sent::Started(launch))
+        });
     }
 
     /// The conversation a message can be put to, with the runner that answers in it.
@@ -3251,57 +3328,53 @@ impl Agents {
         Ok(target)
     }
 
-    /// Start a conversation's next turn from its queue, if it is idle and anything is waiting;
-    /// reports whether a turn started. The cheap gate comes first so an idle poll — which is nearly
-    /// every poll — costs one `exists` rather than the tool sync a launch context pays for.
+    /// Start a conversation's next turn from its queue, if it is idle and anything is waiting. The
+    /// cheap gate comes first so an idle poll — which is nearly every poll — costs one `exists`
+    /// rather than the tool sync a launch context pays for.
     ///
     /// **The turn is handed everything that was waiting, not the head alone**
-    /// ([`SessionStore::dequeue_batch`]). Three messages typed while an answer was being written
-    /// used to be three turns, each started only when the one before it had finished — so the agent
-    /// acted on the first without having read the correction in the third. Now they are one turn:
-    /// each still its own message in the transcript, all of them read before anything is done.
+    /// ([`Opening::Queue`]). Three messages typed while an answer was being written used to be
+    /// three turns, each started only when the one before it had finished — so the agent acted on
+    /// the first without having read the correction in the third. Now they are one turn: each still
+    /// its own message in the transcript, all of them read before anything is done.
     ///
     /// This is the platform starting a run by itself, so the [run cap](RunLimits) binds absolutely:
     /// at capacity the message stays at the head of its queue and the next poll asks again.
-    fn advance_queue(&self, agent: &StoredAgent, conv_id: &str) -> bool {
+    fn advance_queue(&self, agent: &StoredAgent, conv_id: &str) -> Advanced {
         let store = self.sessions();
         // The cheap gate, taken without the lock and re-taken under it: nothing waiting is nearly
         // every poll, and it must not cost the tool sync a launch spec pays for.
         if store.queue_len(&agent.name, conv_id) == 0 {
-            return false;
+            return Advanced::Nothing;
         }
         if Self::answerable_conversation(&store, agent, conv_id).is_err()
             || self.at_capacity_for(agent)
         {
-            return false;
+            return Advanced::Nothing;
         }
 
-        let _gate = match turn_gate(&self.config) {
-            Ok(gate) => gate,
-            Err(error) => {
-                tracing::warn!(%error, "couldn't lock the agent turn queue; leaving messages queued");
-                return false;
-            }
+        let Some(gate) = try_turn_gate(&self.config) else {
+            return Advanced::Busy;
         };
         // Re-decided here, where only one poller can be holding the gate.
         let Ok((record, runner)) = Self::answerable_conversation(&store, agent, conv_id) else {
-            return false;
+            return Advanced::Nothing;
         };
         if Self::session_is_alive(&store, &record) {
-            return false;
+            return Advanced::Nothing;
         }
         // Stronger than the unlock check just below, and asked first: a leased session never
         // starts outside `adi-app`'s own `Agents` (ADI-MONO-182
         // P3.4) — see `deliver_with`'s own copy of this comment for why `lease_values().is_none()`
         // is not read as "server values are fine" here.
         if record.lease.is_some() && self.lease_values().is_none() {
-            return false;
+            return Advanced::Nothing;
         }
-        // The unlock check runs ahead of the dequeue below
+        // The unlock check runs ahead of the start below
         // (ADI-MONO-181 P2.7): a parked turn must not be one of the ones a failed launch already
         // drops from the queue, so a session waiting on unlock is read here, before anything is
-        // popped. `missing = "fail"` dequeues on purpose — the queued message *has* had its turn,
-        // the same as any other failed launch, and the refusal is written where the failure
+        // popped. `missing = "fail"` takes the messages on purpose — they *have* had their turn,
+        // the same as at any other failed launch, and the refusal is written where the failure
         // already goes.
         match lease::readiness(
             record.lease.as_ref(),
@@ -3312,80 +3385,87 @@ impl Agents {
             lease::Readiness::Ready => {}
             lease::Readiness::Wait { user, names } => {
                 self.note_waiting_on_unlock(&store, &agent.name, conv_id, &user, &names);
-                return false;
+                return Advanced::Nothing;
             }
             lease::Readiness::Fail { names, .. } => {
-                let messages = store
-                    .dequeue_batch(&agent.name, conv_id)
-                    .unwrap_or_default();
-                if messages.is_empty() {
-                    return false;
-                }
-                let _ = self.fail_turn_for_missing_lease(
-                    &store,
-                    &agent.name,
-                    conv_id,
-                    &messages,
-                    &names,
-                );
-                return true;
+                return self.fail_turn_for_missing_lease(&store, runner.as_ref(), &record, &names);
             }
         }
-        // Dropped from the queue *before* the turn starts: a message that fails to launch has still
-        // had its turn, and leaving it at the head would retry it on every poll for ever.
-        let messages = store
-            .dequeue_batch(&agent.name, conv_id)
-            .unwrap_or_default();
-        if messages.is_empty() {
-            return false;
+        match self.start_from_queue(&gate, agent, &store, runner.as_ref(), &record) {
+            Started::Launched(launch, asked) => {
+                self.announce_start(&agent.name, &asked, &launch);
+                Advanced::Started
+            }
+            Started::Nothing => Advanced::Nothing,
+            Started::Failed(_) => Advanced::Started,
         }
-        let Ok(launch) = self.start_turn(agent, &store, runner.as_ref(), &record, &messages) else {
-            return false;
-        };
-        let _ = self.with_event(|| {
-            Ok((
-                (),
-                Some(AgentRunStarted::of(
-                    &agent.name,
-                    &said_in(&messages),
-                    &launch,
-                )),
-            ))
-        });
-        true
     }
 
-    /// Ask `messages` in an existing session, as one turn: settle whatever the last turn left
-    /// behind, record each message as the question it is, and send them together.
+    /// Start the next turn of an idle conversation on what waits in its queue. The caller has found
+    /// `record` idle since it took the gate.
     ///
-    /// One message is the ordinary case and goes out exactly as it always has. More than one is a
-    /// queue being handed over whole: **the transcript still gets a turn per message** — each was
-    /// said separately, by whoever said it, with its own attachments — and only the engine-facing
-    /// copy is one piece ([`for_engine_batch`]). `messages` is never empty; every caller has
-    /// either built it from a message in hand or checked what the queue gave back.
+    /// The messages stay in the queue while the turn is prepared, which takes seconds: until they
+    /// are [recorded as its questions](SessionStore::begin_turn), nothing else says that they were
+    /// ever sent. They leave it for a turn that cannot be prepared as well. Kept, they would fail
+    /// the same way at every look, and nobody would hear why.
+    fn start_from_queue(
+        &self,
+        _gate: &TurnGuard,
+        agent: &StoredAgent,
+        store: &SessionStore,
+        runner: &dyn Runner,
+        record: &SessionRecord,
+    ) -> Started {
+        let conv = &record.id;
+        let prepared = self.prepare_turn(agent, store, runner, record);
+        let asked = match store.begin_turn(&agent.name, conv, Opening::Queue) {
+            Ok(asked) => asked,
+            Err(error) => {
+                tracing::warn!(
+                    agent = %agent.name, conv = %conv, %error,
+                    "couldn't record the queued messages as a turn; leaving them queued"
+                );
+                return Started::Nothing;
+            }
+        };
+        // Whoever stopped the run meanwhile has emptied it.
+        if asked.is_empty() {
+            return Started::Nothing;
+        }
+        let sent = match prepared {
+            Ok(spec) => self.send_turn(agent, store, runner, record, spec, &asked),
+            Err(error) => {
+                self.note_launch_failure(store, &agent.name, conv, &error);
+                Err(error)
+            }
+        };
+        match sent {
+            Ok(launch) => Started::Launched(launch, asked),
+            Err(error) => {
+                tracing::warn!(
+                    agent = %agent.name, conv = %conv, %error,
+                    "the turn of the queued messages could not start"
+                );
+                Started::Failed(error)
+            }
+        }
+    }
+
+    /// Get an idle conversation ready for its next turn: settle whatever the last one left behind,
+    /// and put together what the engine is started with. Nothing about the new turn is written yet,
+    /// so an error here leaves no trace of it.
     ///
     /// The session's own directory is re-used verbatim — an engine's session store is keyed by the
     /// directory it ran in, so re-resolving on turn five would make the thread unresumable and put
     /// the files earlier turns wrote out of reach.
-    fn start_turn(
+    fn prepare_turn(
         &self,
         agent: &StoredAgent,
         store: &SessionStore,
         runner: &dyn Runner,
         record: &SessionRecord,
-        messages: &[store::QueuedMessage],
-    ) -> Result<Launch> {
-        let session = store.session(&agent.name, &record.id);
-        // Commit the previous turn's answer before the next question goes in, so the transcript
-        // never files that answer under a question it was not given. Nothing is in
-        // flight here — every caller has taken the turn gate and found the session idle — so that
-        // answer is whole.
-        settle(
-            store,
-            &agent.name,
-            &record.id,
-            &live_content(&self.config, runner, &session, false),
-        );
+    ) -> Result<RunSpec> {
+        self.settle_idle(store, runner, record);
 
         // The agent as *this conversation* runs it: the definition is re-read every turn, so a run
         // launched on another model would drift back onto the agent's own from message two.
@@ -3415,21 +3495,27 @@ impl Agents {
         pin_owner_instructions(store, &agent.name, &record.id, &mut spec);
         name_conversation(&mut spec, &record.id);
         self.apply_lease_capability(&mut spec, store, &agent.name, &record.id);
-        // Checked before the question is written down, so a spec this engine cannot run leaves no
-        // dangling unanswered turn in the transcript.
         runner.check(&spec)?;
-        // Mark this turn launching before its question is recorded, so that the window from here
-        // until the engine's state is written reads as running, as a fresh launch does from its
-        // first commit on. Without it the gap between recording the question and the child being
-        // found alive reads as idle, and a once-a-second poll landing in it lets the lazy clock
-        // `settle` the previous turn's answer onto this one (ADI-MONO-218). After `runner.check`,
-        // so an unrunnable spec still leaves nothing dangling.
-        store.mark_launching(&agent.name, &record.id)?;
-        for message in messages {
-            let mut turn = store::user_turn_with(&message.text, message.images.clone());
-            turn.markers.clone_from(&message.markers);
-            store.append_turn(&agent.name, &record.id, turn)?;
-        }
+        Ok(spec)
+    }
+
+    /// Put `messages`, which are [recorded](SessionStore::begin_turn) already, to the engine as one
+    /// turn. Never none: every caller has either begun the turn with a message in hand or checked
+    /// what the queue gave.
+    ///
+    /// One message is the ordinary case and goes out exactly as it always has. More than one is a
+    /// queue being handed over whole: **the transcript still has a turn per message** — each was
+    /// said separately, by whoever said it, with its own attachments — and only the engine-facing
+    /// copy is one piece ([`for_engine_batch`]).
+    fn send_turn(
+        &self,
+        agent: &StoredAgent,
+        store: &SessionStore,
+        runner: &dyn Runner,
+        record: &SessionRecord,
+        mut spec: RunSpec,
+        messages: &[store::QueuedMessage],
+    ) -> Result<Launch> {
         spec.image_paths = messages
             .iter()
             .flat_map(|m| m.images.iter())
@@ -3438,7 +3524,24 @@ impl Agents {
             .collect();
         let sent = for_engine_batch(runner, store, messages);
         self.send_or_note_failure(runner, &spec, store, &agent.name, &record.id, &sent)?;
-        Ok(launch_of(agent, runner, &session))
+        Ok(launch_of(
+            &as_run(agent, record),
+            runner,
+            &store.session(&agent.name, &record.id),
+        ))
+    }
+
+    /// Commit the last turn's answer before the next question goes in, so the transcript never
+    /// files that answer under a question it was not given. For a caller that holds the turn gate
+    /// and has found the session idle, which is what makes the answer whole.
+    fn settle_idle(&self, store: &SessionStore, runner: &dyn Runner, record: &SessionRecord) {
+        let session = store.session(&record.agent, &record.id);
+        settle(
+            store,
+            &record.agent,
+            &record.id,
+            &live_content(&self.config, runner, &session, false),
+        );
     }
 
     /// Send a turn's message, and when the engine could not be started, say so **in the run** before
@@ -3557,25 +3660,31 @@ impl Agents {
 
     /// Refuse a turn whose lease has no live value for a name it needs, under `missing = "fail"`
     /// (ADI-MONO-181 P2.7) — written into the transcript the way
-    /// [`send_or_note_failure`](Self::send_or_note_failure) writes a real launch failure, since
-    /// nothing here ever reaches a runner to fail on its own: the user's own messages are recorded
-    /// first (nothing else ever will, since this never reaches `start_turn`), then the refusal as
-    /// the answer, then the same `is_error` outcome a dead launch gets. Every message that was
-    /// waiting, because that is what the turn it refuses would have been handed — one refusal
-    /// answers them all, rather than one per poll until the queue runs dry. Always returns `Err` —
-    /// there is no `Ok` shape for "refused before it ever started".
+    /// [`note_launch_failure`](Self::note_launch_failure) writes a real launch failure, since
+    /// nothing here ever reaches a runner to fail on its own: the user's own messages leave the
+    /// queue as the questions of a turn like any other, then comes the refusal as the answer, then
+    /// the same `is_error` outcome a dead launch gets. Every message that was waiting, because that
+    /// is what the turn it refuses would have been handed — one refusal answers them all, rather
+    /// than one per poll until the queue runs dry.
     fn fail_turn_for_missing_lease(
         &self,
         store: &SessionStore,
-        agent: &str,
-        run_id: &str,
-        messages: &[store::QueuedMessage],
+        runner: &dyn Runner,
+        record: &SessionRecord,
         names: &[String],
-    ) -> Result<()> {
-        for message in messages {
-            let mut turn = store::user_turn_with(&message.text, message.images.clone());
-            turn.markers.clone_from(&message.markers);
-            store.append_turn(agent, run_id, turn)?;
+    ) -> Advanced {
+        let (agent, run_id) = (record.agent.as_str(), record.id.as_str());
+        self.settle_idle(store, runner, record);
+        match store.begin_turn(agent, run_id, Opening::Queue) {
+            Ok(asked) if !asked.is_empty() => {}
+            Ok(_) => return Advanced::Nothing,
+            Err(error) => {
+                tracing::warn!(
+                    agent, conv = run_id, %error,
+                    "couldn't record the queued messages as a turn; leaving them queued"
+                );
+                return Advanced::Nothing;
+            }
         }
 
         let failure = format!("{} isn't unlocked on this server", names.join(", "));
@@ -3593,9 +3702,8 @@ impl Agents {
         outcome.terminal_reason = Some(LEASE_MISSING_FAILED.to_string());
         outcome.is_error = true;
         let _ = self.with_event(|| {
-            let recorded = store
-                .record_outcome(agent, run_id, &outcome)
-                .unwrap_or(false);
+            let recorded = store.record_outcome(agent, run_id, &outcome)?;
+            store.clear_launching(agent, run_id)?;
             let event = recorded.then(|| AgentRunFinished {
                 agent: agent.to_string(),
                 run_id: run_id.to_string(),
@@ -3608,7 +3716,7 @@ impl Agents {
             });
             Ok(((), event))
         });
-        Err(Error::Unsupported(failure))
+        Advanced::Started
     }
 
     /// Run one turn of a `harness:adi` conversation: read its transcript, call the configured model
@@ -4104,17 +4212,25 @@ impl Agents {
             .filter(|r| !r.running && pending.queued.contains(&r.run_id))
             .map(|r| r.run_id.clone())
             .collect();
-        let advanced = idle.iter().fold(false, |any, conv_id| {
-            self.advance_queue(agent, conv_id) || any
-        });
-        if advanced {
+        let mut started = false;
+        let mut busy = std::collections::HashSet::new();
+        for conv_id in idle {
+            match self.advance_queue(agent, &conv_id) {
+                Advanced::Started => started = true,
+                Advanced::Nothing => {}
+                Advanced::Busy => {
+                    busy.insert(conv_id);
+                }
+            }
+        }
+        if started {
             runs = Self::list_runs(&store, agent, runner.as_ref());
             pending = Pending::of(&self.config, &store, &agent.name);
         }
         for run in &mut runs {
             run.state = pending.state_of(run.running, &run.run_id);
         }
-        self.note_idle_runs(agent, &store, &runs);
+        self.note_idle_runs(agent, &store, &runs, &busy);
         runs
     }
 
@@ -4290,9 +4406,21 @@ impl Agents {
     /// Gated through [`SessionStore::note_idle`] rather than fired for every `Waiting` row on every
     /// listing: the app polls this twice a second, and a run can sit waiting on a 10-minute poll for
     /// a long time without anything about it having changed.
-    fn note_idle_runs(&self, agent: &StoredAgent, store: &SessionStore, runs: &[RunInfo]) {
+    ///
+    /// `busy` are the runs whose queue this look [could not get to](Advanced::Busy). Their message
+    /// is about to be asked, and the turn it starts is what a launcher wants to hear about.
+    fn note_idle_runs(
+        &self,
+        agent: &StoredAgent,
+        store: &SessionStore,
+        runs: &[RunInfo],
+        busy: &std::collections::HashSet<String>,
+    ) {
         let pending = awaits::Awaits::with_config(self.config.clone());
-        for run in runs.iter().filter(|r| r.state == RunLifecycle::Waiting) {
+        for run in runs
+            .iter()
+            .filter(|r| r.state == RunLifecycle::Waiting && !busy.contains(&r.run_id))
+        {
             let turn = store.turn_count(&agent.name, &run.run_id);
             // Read eagerly, whether or not this call turns out to be the one that wins the gate
             // below — the same tradeoff `note_finished`'s `outcome` already makes, so the event can
@@ -4335,8 +4463,9 @@ impl Agents {
     /// question back on the queue — and the ordinary [`advance_queue`](Self::advance_queue) starts
     /// it, on the next poll, milliseconds later. Everything requirement 2 asks for ("same prompt,
     /// tools, folder, history — the user reconfigures nothing") is then true by construction rather
-    /// than by a second copy of the launch path: `start_turn` re-uses the session's own directory,
-    /// and [`as_run`] re-applies whichever row the pin now names. The run cap and the turn gate keep
+    /// than by a second copy of the launch path: [`prepare_turn`](Self::prepare_turn) re-uses the
+    /// session's own directory, and [`as_run`] re-applies whichever row the pin now names. The run
+    /// cap and the turn gate keep
     /// applying too, which a hand-rolled re-send would have quietly escaped.
     fn fail_over(
         &self,
@@ -5196,8 +5325,9 @@ fn answerable(runner: &dyn Runner) -> bool {
 /// # Why the transcript does not get this
 ///
 /// What is recorded is the message a person wrote plus what they attached — see
-/// [`start_turn`](Agents::start_turn), which appends the turn *before* calling this. The paths are
-/// an instruction to one engine about how to reach them, not part of what was said: put them in the
+/// [`begin_turn`](SessionStore::begin_turn), which has committed the turn *before* this is called.
+/// The paths are an instruction to one engine about how to reach them, not part of what was said:
+/// put them in the
 /// transcript and every reader would show a wall of `/Users/…/attachments/…` under a screenshot it
 /// is already displaying, and a later turn replayed to a *different* engine would carry directions
 /// that mean nothing to it.
@@ -5768,6 +5898,20 @@ mod tests {
         std::fs::write(store.config.root().join("reply-completed"), b"").unwrap();
     }
 
+    /// Take the turn gate as another process does. Not through [`turn_gate`], whose thread half
+    /// would hold up every other test of this process.
+    fn gate_held_elsewhere(store: &Agents) -> std::fs::File {
+        let gate = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(store.config.module("sessions").raw_path("turn.lock"))
+            .unwrap();
+        gate.lock().unwrap();
+        gate
+    }
+
     /// Make `call` in another process, do `meanwhile` once it waits for the turn gate, let it
     /// through, and return what it came back with.
     fn called_across_the_gate(
@@ -5777,15 +5921,7 @@ mod tests {
         meanwhile: impl FnOnce(),
     ) -> String {
         let root = store.config.root();
-        // Not through `turn_gate`: its thread half would hold up every other test of this process.
-        let gate = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(store.config.module("sessions").raw_path("turn.lock"))
-            .unwrap();
-        gate.lock().unwrap();
+        let gate = gate_held_elsewhere(store);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::turn_gate_waiting_child"])
             .env("ADI_TEST_TURN_GATE_ROOT", root)
@@ -5824,11 +5960,9 @@ mod tests {
         let root = std::env::var_os("ADI_TEST_TURN_GATE_ROOT").unwrap();
         let store = Agents::with_config(Config::with_root(root));
         let run = std::env::var("ADI_TEST_TURN_GATE_RUN").unwrap();
-        let agent = store.get("solver").unwrap().unwrap();
         let came_back_with = std::thread::scope(|scope| {
             let caller = scope.spawn(|| match call.to_str() {
                 Some("reply") => format!("{:?}", store.reply("solver", &run, "second")),
-                Some("advance_queue") => format!("{:?}", store.advance_queue(&agent, &run)),
                 other => panic!("no such call: {other:?}"),
             });
             // The thread half of the gate is taken after everything a call reads ahead of the
@@ -5887,27 +6021,46 @@ mod tests {
         std::fs::remove_dir_all(store.config.root()).unwrap();
     }
 
-    /// The same wait on the way to a queued message. The turn another process started meanwhile has
-    /// no engine to find alive yet, only its mark.
+    /// A look goes past the gate instead. The turn that was being started behind it has no engine
+    /// to find alive yet when the next look comes round, only its mark.
     #[test]
-    fn a_queue_advance_that_waited_for_the_gate_sees_the_turn_started_meanwhile() {
+    fn a_queue_advance_leaves_the_queue_to_whoever_has_the_gate() {
         let store = scratch("gate-started");
         let conv = seated_chained_chat(&store);
+        let agent = store.get("solver").unwrap().unwrap();
         let sessions = store.sessions();
         sessions
             .enqueue("solver", &conv, "second", &[], &[], QueueMode::Regular)
             .unwrap();
 
-        let started = called_across_the_gate(&store, &conv, "advance_queue", || {
-            sessions.mark_launching("solver", &conv).unwrap();
-            sessions
-                .append_turn("solver", &conv, user_turn("typed elsewhere"))
-                .unwrap();
-        });
+        let gate = gate_held_elsewhere(&store);
+        assert_eq!(store.advance_queue(&agent, &conv), Advanced::Busy);
+        sessions
+            .begin_turn(
+                "solver",
+                &conv,
+                Opening::Own(&store::QueuedMessage::text("typed elsewhere")),
+            )
+            .unwrap();
+        gate.unlock().unwrap();
 
-        assert_eq!(started, "false");
+        assert_eq!(store.advance_queue(&agent, &conv), Advanced::Nothing);
         assert_eq!(texts(sessions.queued("solver", &conv)), ["second"]);
         assert_eq!(sessions.turn_count("solver", &conv), 1);
+        std::fs::remove_dir_all(store.config.root()).unwrap();
+    }
+
+    /// Another thread may be spawning a child at the moment a guard goes, and the child has a copy
+    /// of the lock's descriptor until it execs.
+    #[test]
+    fn a_gate_that_was_let_go_can_be_tried_for_while_a_copy_of_its_file_is_open() {
+        let store = scratch("gate-copy");
+        let guard = turn_gate(&store.config).unwrap();
+        let copy = guard.file.try_clone().unwrap();
+        assert!(try_turn_gate(&store.config).is_none(), "it is held");
+        drop(guard);
+        assert!(try_turn_gate(&store.config).is_some(), "nobody holds it");
+        drop(copy);
         std::fs::remove_dir_all(store.config.root()).unwrap();
     }
 
@@ -7993,7 +8146,7 @@ mod tests {
     }
 
     /// A lease'd session with a queued message, `missing = "wait"`, and no live value: the message
-    /// stays in the queue — `advance_queue` never reaches its own `dequeue` — and
+    /// stays in the queue — `advance_queue` begins no turn with it — and
     /// `adi.agents.run.waiting_on_unlock` is published exactly once, with the names that are
     /// actually missing.
     #[test]
@@ -8150,7 +8303,7 @@ mod tests {
     /// `deliver_with` (a reply, through `Agents::reply`) gates the same way for a *fresh* message
     /// that has never been queued: a session whose lease isn't live right now answers `Queued`,
     /// not `Started`, whether the effective `missing` is `"wait"` or `"fail"` — the two are told
-    /// apart only once `advance_queue` dequeues it, in order (the test above covers `fail`'s own
+    /// apart only once `advance_queue` gets to it, in order (the test above covers `fail`'s own
     /// write-out at that point).
     #[test]
     fn reply_queues_rather_than_starts_when_the_lease_isnt_live() {
@@ -8698,7 +8851,7 @@ mod tests {
             names: vec!["NAME".into()],
         };
 
-        // Spawn a real child with exactly the environment `start_turn`/`launch_run` would build
+        // Spawn a real child with exactly the environment `prepare_turn`/`launch_run` would build
         // for this lease, and read back what it actually saw.
         let spawn_with_env = |label: &str, extra_sleep: bool| -> (String, u32, u64) {
             let record = sessions
@@ -10932,8 +11085,9 @@ mod tests {
             ["and then?"],
             "the queued message is otherwise ready to start"
         );
-        assert!(
-            !store.advance_queue(&agent, &conv),
+        assert_eq!(
+            store.advance_queue(&agent, &conv),
+            Advanced::Nothing,
             "an automatic start waits for a free slot"
         );
         assert_eq!(
@@ -11659,6 +11813,383 @@ mod tests {
             .collect();
         assert_eq!(said, ["first", "done with the first", "second"]);
         assert_eq!(sessions.queue_len("chatty", &conv), 0);
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// A conversation of `agent` with a person in the engine's seat, so that a turn which starts
+    /// spawns nothing.
+    fn seated_chat(store: &Agents, agent: &str) -> String {
+        store
+            .sessions()
+            .create_as(
+                agent,
+                Backend::HarnessAdi,
+                Some(HumanRunner::new().kind()),
+                std::env::temp_dir(),
+                "go",
+                launcher::HUMAN,
+            )
+            .expect("open a conversation")
+            .id
+    }
+
+    /// Type `texts` ahead of the answer, so that they wait in the queue of `conv`.
+    fn typed_ahead(store: &Agents, agent: &str, conv: &str, texts: &[&str]) {
+        for text in texts {
+            store
+                .sessions()
+                .enqueue(agent, conv, text, &[], &[], QueueMode::Regular)
+                .expect("enqueue");
+        }
+    }
+
+    /// Who said what in a conversation, as far as it is recorded.
+    fn said_in_chat(store: &Agents, agent: &str, conv: &str) -> Vec<(String, String)> {
+        store
+            .sessions()
+            .turns(agent, conv)
+            .into_iter()
+            .map(|turn| (turn.role, turn.text))
+            .collect()
+    }
+
+    /// What has been announced about runs, oldest first.
+    fn run_events(store: &Agents) -> Vec<String> {
+        adi_events::Events::with_config(store.config().clone())
+            .catch_up("test", 100)
+            .expect("catch up")
+            .into_iter()
+            .map(|event| event.record.name)
+            .filter(|name| name.starts_with("adi.agents.run."))
+            .collect()
+    }
+
+    /// A conversation of `solver` that needs a secret nobody has unlocked, in a store that refuses
+    /// such a turn rather than letting it wait.
+    fn refused_chat(tag: &str) -> (Agents, StoredAgent, String) {
+        let store = scratch(tag).with_lease_values(std::sync::Arc::new(FakeLease::default()));
+        let mut manifest = spec("harness:adi");
+        manifest.secrets = vec![SecretAttachment {
+            project: None,
+            name: "K".into(),
+        }];
+        store.save("solver", manifest).expect("save");
+        adi_secrets::UserSecretsPolicy {
+            enabled: true,
+            overridable: vec!["K".to_string()],
+            missing: adi_secrets::Missing::Fail,
+            ..adi_secrets::UserSecretsPolicy::default()
+        }
+        .save(&store.config)
+        .expect("save policy");
+        let conv = seed_conversation(&store, "solver", "harness:adi", "/tmp");
+        let lease = LeaseRef {
+            user: "u-aaa".into(),
+            names: vec!["K".into()],
+        };
+        store
+            .sessions()
+            .set_lease("solver", &conv, &lease)
+            .expect("set lease");
+        let agent = store.get("solver").expect("get").expect("present");
+        (store, agent, conv)
+    }
+
+    /// Refuse, from inside the database, a commit in which a message leaves the queue without being
+    /// a question by the end of it, or while nothing says that its conversation is starting. After
+    /// such a commit the launcher can be killed, and the message is nowhere.
+    fn guard_the_queue(sessions: &SessionStore) {
+        let _ = sessions.agents();
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(
+                    // A deferred key is looked up when the transaction that wrote it commits.
+                    "CREATE TABLE marked (agent, id, PRIMARY KEY (agent, id));
+                     CREATE TABLE asked (agent, id, text, PRIMARY KEY (agent, id, text));
+                     CREATE TABLE taken (agent, id, text,
+                         FOREIGN KEY (agent, id) REFERENCES marked DEFERRABLE INITIALLY DEFERRED,
+                         FOREIGN KEY (agent, id, text) REFERENCES asked
+                             DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TRIGGER marking AFTER UPDATE OF launching ON sessions
+                     WHEN NEW.launching = 1 BEGIN
+                         INSERT OR IGNORE INTO marked VALUES (NEW.agent, NEW.id);
+                     END;
+                     CREATE TRIGGER asking AFTER INSERT ON turns WHEN NEW.role = 'user' BEGIN
+                         INSERT OR IGNORE INTO asked
+                         VALUES (NEW.agent, NEW.session, json_extract(NEW.json, '$.text'));
+                     END;
+                     CREATE TRIGGER taking AFTER DELETE ON queue BEGIN
+                         INSERT INTO taken VALUES (OLD.agent, OLD.session, OLD.message);
+                     END;",
+                )
+            })
+            .expect("install the guard");
+    }
+
+    /// Whichever way a queue is handed to a turn, and whatever becomes of that turn.
+    #[test]
+    fn what_leaves_the_queue_is_a_question_in_the_same_commit() {
+        let (store, agent, refused) = refused_chat("queue-commits");
+        // The agent names no provider, so that only the person in the seat can start.
+        let failing = seed_conversation(&store, "solver", "harness:adi", "/tmp");
+        let (looked_at, replied_to) =
+            (seated_chat(&store, "solver"), seated_chat(&store, "solver"));
+        let all = [&refused, &failing, &looked_at, &replied_to];
+        for conv in all {
+            typed_ahead(&store, "solver", conv, &["one", "two"]);
+        }
+        let sessions = store.sessions();
+        guard_the_queue(&sessions);
+
+        let sent = store.reply("solver", &replied_to, "three").expect("reply");
+        assert!(matches!(sent, Sent::Started(_)), "{sent:?}");
+        let runs = store.runs(&agent);
+
+        for conv in all {
+            assert_eq!(sessions.queue_len("solver", conv), 0);
+            let asked: Vec<_> = said_in_chat(&store, "solver", conv)
+                .into_iter()
+                .filter(|(role, _)| role == store::ROLE_USER)
+                .map(|(_, text)| text)
+                .collect();
+            let line = ["one", "two", "three"];
+            assert_eq!(asked, line[..if conv == &replied_to { 3 } else { 2 }]);
+            let run = runs.iter().find(|run| &run.run_id == conv).expect("listed");
+            assert_eq!(run.running, conv == &looked_at || conv == &replied_to);
+        }
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// Whoever typed ahead hears that nobody will answer, and why. Kept in the queue instead, the
+    /// message would fail the same way at every look.
+    #[test]
+    fn a_queued_message_whose_turn_cannot_start_is_in_the_chat_with_the_reason() {
+        let store = scratch("queue-start-fails");
+        // It names no provider, which its runner refuses before anything is sent.
+        store.save("worker", spec("harness:adi")).expect("save");
+        let agent = store.get("worker").expect("get").expect("present");
+        let sessions = store.sessions();
+        let reason = format!(
+            "The run could not start: {}",
+            Error::NotRunnable("harness:adi".to_string())
+        );
+        let not_started = |conv: &str| {
+            let said = said_in_chat(&store, "worker", conv);
+            let said: Vec<_> = said
+                .iter()
+                .map(|(role, text)| (role.as_str(), text.as_str()))
+                .collect();
+            assert_eq!(
+                said,
+                [
+                    (store::ROLE_USER, "one"),
+                    (store::ROLE_USER, "two"),
+                    (store::ROLE_ASSISTANT, reason.as_str()),
+                ]
+            );
+            let record = sessions.get("worker", conv).expect("record");
+            assert!(!record.launching);
+            assert_eq!(
+                record.outcome.and_then(|outcome| outcome.terminal_reason),
+                Some(LAUNCH_FAILED.to_string())
+            );
+            assert_eq!(sessions.queue_len("worker", conv), 0);
+        };
+
+        let looked_at = seed_conversation(&store, "worker", "harness:adi", "/tmp");
+        typed_ahead(&store, "worker", &looked_at, &["one", "two"]);
+        let run = store.runs(&agent).remove(0);
+        assert_eq!(run.state, RunLifecycle::Finished);
+        assert!(run.outcome.is_some_and(|outcome| outcome.is_error));
+        not_started(&looked_at);
+        let _ = store.runs(&agent);
+        let _ = store.transcript(&agent, &looked_at);
+        not_started(&looked_at);
+        assert_eq!(run_events(&store), [AgentRunFinished::NAME]);
+
+        let replied_to = seed_conversation(&store, "worker", "harness:adi", "/tmp");
+        typed_ahead(&store, "worker", &replied_to, &["one"]);
+        let refused = store.reply("worker", &replied_to, "two");
+        assert!(refused.is_err(), "{refused:?}");
+        not_started(&replied_to);
+
+        // Nothing waited, so the error itself is all there is to say, to whoever has just typed.
+        let alone = seed_conversation(&store, "worker", "harness:adi", "/tmp");
+        let refused = store.reply("worker", &alone, "one");
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(said_in_chat(&store, "worker", &alone).is_empty());
+        let record = sessions.get("worker", &alone).expect("record");
+        assert!(!record.launching && record.outcome.is_none());
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// The queue may hold the only copy there is, so a turn that cannot be written down, for a disk
+    /// that is full or a database somebody else keeps, leaves it there.
+    #[test]
+    fn a_message_that_cannot_be_recorded_is_not_taken_from_the_queue() {
+        let store = scratch("turn-not-recorded");
+        store.save("chatty", spec("harness:adi")).expect("save");
+        let agent = store.get("chatty").expect("get").expect("present");
+        let sessions = store.sessions();
+        let (waiting, empty) = (seated_chat(&store, "chatty"), seated_chat(&store, "chatty"));
+        typed_ahead(&store, "chatty", &waiting, &["one"]);
+        let sql = rusqlite::Connection::open(sessions.db_path()).expect("open");
+        sql.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON turns BEGIN
+                 SELECT RAISE(ABORT, 'no room for it');
+             END;",
+        )
+        .expect("fill the disk");
+
+        let listed = |conv: &str| {
+            let mut runs = store.runs(&agent);
+            runs.remove(runs.iter().position(|run| run.run_id == conv).unwrap())
+        };
+        let run = listed(&waiting);
+        assert_eq!(run.state, RunLifecycle::Waiting);
+        assert_eq!(run.outcome, None);
+        assert_eq!(
+            store.reply("chatty", &waiting, "two").expect("kept"),
+            Sent::Queued { place: 2 }
+        );
+        let refused = store
+            .reply("chatty", &empty, "three")
+            .expect_err("not kept");
+        assert!(refused.to_string().contains("no room for it"), "{refused}");
+        for conv in [&waiting, &empty] {
+            let record = sessions.get("chatty", conv).expect("record");
+            assert!(!record.launching, "{record:?}");
+        }
+
+        sql.execute_batch("DROP TRIGGER full;").expect("room again");
+        assert!(listed(&waiting).running);
+        assert_eq!(
+            said_in_chat(&store, "chatty", &waiting),
+            ["one", "two"].map(|text| ("user".to_string(), text.to_string()))
+        );
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// A Stop empties the queue without waiting for the gate, so it can come while the turn that was
+    /// to take the messages is still being prepared, and may turn out to be one that can't start.
+    #[test]
+    fn a_queue_that_is_emptied_while_its_turn_is_prepared_starts_nothing() {
+        let store = scratch("queue-emptied");
+        store.save("chatty", spec("harness:adi")).expect("save");
+        let agent = store.get("chatty").expect("get").expect("present");
+        let sessions = store.sessions();
+        let ready = seated_chat(&store, "chatty");
+        let failing = seed_conversation(&store, "chatty", "harness:adi", "/tmp");
+        for conv in [&ready, &failing] {
+            sessions
+                .append_turn("chatty", conv, user_turn("go"))
+                .expect("the question");
+            typed_ahead(&store, "chatty", conv, &["one"]);
+        }
+        // The first thing a turn is prepared with is the answer of the one before it.
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute_batch(
+                    "CREATE TRIGGER stopping AFTER INSERT ON turns WHEN NEW.role = 'assistant'
+                     BEGIN DELETE FROM queue WHERE session = NEW.session; END;",
+                )
+            })
+            .expect("stop it then");
+
+        for conv in [&ready, &failing] {
+            assert_eq!(store.advance_queue(&agent, conv), Advanced::Nothing);
+            let said = said_in_chat(&store, "chatty", conv);
+            let who: Vec<_> = said.iter().map(|(role, _)| role.as_str()).collect();
+            assert_eq!(who, [store::ROLE_USER, store::ROLE_ASSISTANT], "{said:?}");
+            let record = sessions.get("chatty", conv).expect("record");
+            assert!(!record.launching && record.outcome.is_none(), "{record:?}");
+        }
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// The gate is held for as long as somebody else's engine takes to come up. A page that polls
+    /// has the rest of its answer to give meanwhile, and what is queued starts a look later, which
+    /// is no idle run.
+    #[test]
+    fn a_look_does_not_wait_for_somebody_elses_start() {
+        let store = scratch("look-no-wait");
+        store.save("chatty", spec("harness:adi")).expect("save");
+        let agent = store.get("chatty").expect("get").expect("present");
+        let sessions = store.sessions();
+        let conv = seated_chat(&store, "chatty");
+        typed_ahead(&store, "chatty", &conv, &["one"]);
+        let gate = gate_held_elsewhere(&store);
+
+        let (back, looks) = std::sync::mpsc::channel();
+        let looked = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let runs = store.runs(&agent);
+                let turns = store.transcript(&agent, &conv);
+                let page = store.transcript_page(&agent, &conv, None, 20);
+                let _ = back.send((runs, turns, page.total));
+            });
+            let looked = looks.recv_timeout(Duration::from_secs(60));
+            let _ = gate.unlock();
+            looked
+        });
+        let (runs, turns, on_the_page) = looked.expect("the look waited for the gate");
+        assert_eq!(runs[0].state, RunLifecycle::Waiting);
+        assert!(turns.len() == 1 && turns[0].queued, "{turns:?}");
+        assert_eq!(on_the_page, 1);
+        assert_eq!(run_events(&store), [""; 0], "nothing to say about it yet");
+
+        assert!(store.runs(&agent)[0].running, "the gate is free again");
+        assert_eq!(sessions.queue_len("chatty", &conv), 0);
+        assert_eq!(run_events(&store), [AgentRunStarted::NAME]);
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// The answer of the turn before is only in its log until somebody settles it, and nobody can
+    /// once a later question is recorded.
+    #[test]
+    fn a_refused_turn_comes_after_the_answer_before_it() {
+        let (store, agent, conv) = refused_chat("refusal-settles");
+        let sessions = store.sessions();
+        sessions
+            .append_turn("solver", &conv, user_turn("first"))
+            .expect("the question");
+        let mut log = std::fs::File::create(sessions.log_path("solver", &conv)).expect("the log");
+        turn_events::answer(&mut log, "done with the first");
+        typed_ahead(&store, "solver", &conv, &["second"]);
+
+        let _ = store.runs(&agent);
+        let said = said_in_chat(&store, "solver", &conv);
+        let said: Vec<_> = said.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(said[..3], ["first", "done with the first", "second"]);
+        assert!(said[3].contains("K isn't unlocked"), "{said:?}");
+        assert_eq!(said.len(), 4);
+        let record = sessions.get("solver", &conv).expect("record");
+        assert!(!record.launching, "nothing is coming up: {record:?}");
+        let _ = std::fs::remove_dir_all(store.config.root());
+    }
+
+    /// How long a launch has been silent is measured from the last thing said, so in a conversation
+    /// that has been quiet for hours a mark without its question reads as a launch that was lost.
+    #[test]
+    fn a_turn_in_an_old_conversation_is_under_way_from_its_first_commit() {
+        let store = scratch("begin-old");
+        store.save("chatty", spec("harness:adi")).expect("save");
+        let sessions = store.sessions();
+        let conv = seated_chat(&store, "chatty");
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|sql| {
+                sql.execute(
+                    "UPDATE sessions SET started_at = ?1, last_activity = ?1",
+                    [now_ms() - 2 * 60 * 60 * 1_000],
+                )
+            })
+            .expect("two hours ago");
+
+        let own = store::QueuedMessage::text("still there?");
+        let asked = sessions.begin_turn("chatty", &conv, Opening::Own(&own));
+        assert_eq!(texts(asked.expect("begin")), ["still there?"]);
+        let record = sessions.get("chatty", &conv).expect("record");
+        assert!(Agents::still_launching(&record), "{record:?}");
         let _ = std::fs::remove_dir_all(store.config.root());
     }
 

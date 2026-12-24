@@ -76,6 +76,15 @@ pub(crate) use transcript::splice_events;
 /// oldest finished ones.
 pub const MAX_SESSIONS: usize = 50;
 
+/// What the turn that is about to start is asked — see [`SessionStore::begin_turn`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Opening<'a> {
+    /// Everything that waits in the queue, as far as one turn takes it.
+    Queue,
+    /// A message that never waited.
+    Own(&'a QueuedMessage),
+}
+
 const DB_FILE: &str = "sessions.db";
 
 /// The name under which `sessions.db`'s own outbox rows are relayed — see [`adi_events::outbox`].
@@ -1093,9 +1102,10 @@ impl SessionStore {
     /// — which is the whole point: a child that has not been spawned yet, or a pid not yet
     /// written, must not be mistaken for a run that already finished.
     ///
-    /// Called in the commit that files a launch, and ahead of the question of every later turn. A
-    /// session opened directly through [`create`](Self::create)/[`create_as`](Self::create_as) by
-    /// anything else is never marked, and reads exactly as it always has.
+    /// Called in the commit that files a launch, and in the one that records the question of every
+    /// later turn ([`begin_turn`](Self::begin_turn)). A session opened directly through
+    /// [`create`](Self::create)/[`create_as`](Self::create_as) by anything else is never marked,
+    /// and reads exactly as it always has.
     ///
     /// # Errors
     /// Returns database errors.
@@ -1395,15 +1405,21 @@ impl SessionStore {
         markers: &[crate::marker::Marker],
         mode: QueueMode,
     ) -> Result<usize> {
+        let message = QueuedMessage {
+            text: message.to_string(),
+            images: images.to_vec(),
+            markers: markers.to_vec(),
+            mode,
+        };
         let conn = self.conn()?;
-        queue::enqueue(&conn, agent, id, message, images, markers, mode)
+        queue::enqueue(&conn, agent, id, &message)
     }
 
     /// Take the head of the queue, or `None` when nothing is waiting. The removal is committed
-    /// before the message is handed back, so a message that fails to launch is not retried for ever.
+    /// before the message is handed back, so the caller holds the only copy there is. A turn is
+    /// started with `begin_turn` instead, which never leaves the message to a caller's memory.
     ///
-    /// The plain head regardless of [`QueueMode`] — a turn has just ended, so whatever is oldest is
-    /// due, asap or not.
+    /// The plain head regardless of [`QueueMode`], asap or not.
     ///
     /// # Errors
     /// Returns database errors, with the queue left as it was.
@@ -1412,8 +1428,8 @@ impl SessionStore {
         queue::dequeue(&conn, agent, id)
     }
 
-    /// Take everything waiting, oldest first — what a turn that has just ended is asked next, as
-    /// one turn rather than one per message. Empty when nothing is waiting.
+    /// Take everything waiting, oldest first. Empty when nothing is waiting. As with
+    /// [`dequeue`](Self::dequeue), the caller then holds the only copies there are.
     ///
     /// Bounded by [`queue::BATCH_BYTES`]: what does not fit stays queued, in order, and is the
     /// batch after this one. The head is taken whatever it weighs, so this is empty only for an
@@ -1428,12 +1444,11 @@ impl SessionStore {
 
     /// Take the oldest **asap** message and record it as a question, or `None` when the queue holds
     /// no asap message — how a turn that is still running hears something said to it since it
-    /// began. A regular message is left exactly where it is: it means "when the chat ends", and
-    /// [`dequeue`](Self::dequeue) is what eventually gets to it.
+    /// began. A regular message is left exactly where it is: it means "when the chat ends", and the
+    /// turn after this one is what eventually gets to it.
     ///
-    /// The difference from [`dequeue`](Self::dequeue) is who writes the message down. A dequeued
-    /// message is written down by the launch that follows it; there is no launch here, so this
-    /// writes it itself, in the same transaction as the removal.
+    /// Taken and recorded in one commit, as at the start of a turn (`begin_turn`), but without the
+    /// mark of a launch: the engine that will read it is already there.
     ///
     /// # Errors
     /// Returns database errors and [`Error::NotFound`] for a session deleted mid-turn. The message
@@ -1441,6 +1456,43 @@ impl SessionStore {
     pub fn take_queued_as_turn(&self, agent: &str, id: &str) -> Result<Option<QueuedMessage>> {
         let conn = self.conn()?;
         queue::take_as_turn(&conn, agent, id)
+    }
+
+    /// Take what the next turn is asked, record it as that turn's questions and
+    /// [mark the session as launching](Self::mark_launching), in one commit. Returns the questions,
+    /// or nothing when the opening is a queue that holds nothing, and then nothing is written.
+    ///
+    /// **Every start of a conversation that exists goes through here**, with the turn gate held and
+    /// no turn seen in flight since. The engine takes seconds to come up and its launcher can die
+    /// at any moment of them. Before this commit the messages still wait, and the next look starts
+    /// them; after it they are questions in the transcript of a session that says it is starting.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] when the session is gone, and database errors. Everything is
+    /// left as it was in either case.
+    pub(crate) fn begin_turn(
+        &self,
+        agent: &str,
+        id: &str,
+        opening: Opening<'_>,
+    ) -> Result<Vec<QueuedMessage>> {
+        let conn = self.conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| db::sql_err("begin a turn in", e))?;
+        let messages = match opening {
+            Opening::Queue => queue::take_batch(&tx, agent, id, queue::BATCH_BYTES)?,
+            Opening::Own(message) => vec![message.clone()],
+        };
+        if messages.is_empty() {
+            return Ok(messages);
+        }
+        self.mark_launching(agent, id)?;
+        for message in &messages {
+            queue::record_as_turn(&tx, agent, id, message)?;
+        }
+        tx.commit().map_err(|e| db::sql_err("begin a turn in", e))?;
+        Ok(messages)
     }
 
     /// How many messages are waiting.
@@ -3343,6 +3395,64 @@ mod tests {
             ["after", "last"]
         );
         assert_eq!(store.queue_len("chat", id), 0);
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// Half of it would be a message that is nowhere, or a question which nobody is about to answer.
+    #[test]
+    fn a_turn_begins_with_everything_that_waited_or_not_at_all() {
+        let store = scratch("begin-turn");
+        let session = store
+            .create("chat", Backend::HarnessAdi, "/tmp", "start")
+            .expect("create");
+        let id = &session.id;
+        let begin = |opening: Opening<'_>| store.begin_turn("chat", id, opening);
+        let marked = || store.get("chat", id).expect("there").launching;
+        assert!(begin(Opening::Queue).expect("nothing waits").is_empty());
+        assert!(!marked());
+
+        let stamp = [crate::marker::Marker::GoalCheck { open: 1 }];
+        store
+            .enqueue("chat", id, "one", &[], &stamp, QueueMode::Regular)
+            .expect("enqueue");
+        store
+            .enqueue("chat", id, "two", &[], &[], QueueMode::Asap)
+            .expect("enqueue");
+        let sql = rusqlite::Connection::open(store.db_path()).expect("open");
+        // Room for the first of the two, so that there is something to take back.
+        sql.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON turns WHEN NEW.seq = 1 BEGIN
+                 SELECT RAISE(ABORT, 'no room for it');
+             END;",
+        )
+        .expect("fill the disk");
+        let refused = begin(Opening::Queue).expect_err("not recorded");
+        assert!(refused.to_string().contains("no room for it"), "{refused}");
+        assert_eq!(texts(store.queued("chat", id)), ["one", "two"]);
+        assert_eq!(store.turn_count("chat", id), 0);
+        assert!(!marked());
+
+        sql.execute_batch("DROP TRIGGER full;").expect("room again");
+        let asked = begin(Opening::Queue).expect("begin");
+        assert_eq!(texts(asked), ["one", "two"]);
+        assert_eq!(store.queue_len("chat", id), 0);
+        assert!(marked());
+        let turns = store.turns("chat", id);
+        let recorded: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.role.as_str(), turn.text.as_str(), &turn.markers[..]))
+            .collect();
+        assert_eq!(
+            recorded,
+            [(ROLE_USER, "one", &stamp[..]), (ROLE_USER, "two", &[])]
+        );
+
+        let own = QueuedMessage::text("three");
+        assert!(matches!(
+            store.begin_turn("chat", "nobody", Opening::Own(&own)),
+            Err(Error::NotFound(_))
+        ));
 
         let _ = std::fs::remove_dir_all(store.dir());
     }

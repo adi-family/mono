@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-209 structs · 60 enums · 8 type aliases across 74 files.
+209 structs · 63 enums · 8 type aliases across 74 files.
 
 ## Index
 
@@ -40,7 +40,7 @@
 - [`src/goals.rs`](#srcgoalsrs) — `Nudged`
 - [`src/knowledge.rs`](#srcknowledgers) — `RunKnowledge`
 - [`src/lease.rs`](#srcleasers) — `LeaseRef`, `LeaseCapability`, `Readiness`
-- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `SimBlock`, `SimResult`, `SimTurn`
+- [`src/lib.rs`](#srclibrs) — `TurnGuard`, `Started`, `Advanced`, `Agents`, `AgentsStatusSnapshot`, `Pending`, `TaskSessionSummary`, `SimBlock`, `SimResult`, `SimTurn`
 - [`src/limits.rs`](#srclimitsrs) — `RunLimits`, `SpawnPolicy`, `RunLoad`
 - [`src/llm/backend.rs`](#srcllmbackendrs) — `LimitClass`, `HoldScope`, `Resume`, `LimitRule`, `Probe`, `BackendKind`, `LlmBackendManifest`, `LlmBackend`, `LlmBackends`
 - [`src/llm/chain.rs`](#srcllmchainrs) — `AgentBackendEntry`, `StartAt`, `ResolvedBackend`, `ResolvedChain`, `PinnedChain`
@@ -74,7 +74,7 @@
 - [`src/store/attachments.rs`](#srcstoreattachmentsrs) — `Attachment`
 - [`src/store/dispatch.rs`](#srcstoredispatchrs) — `DispatchRow`
 - [`src/store/goals.rs`](#srcstoregoalsrs) — `GoalState`, `SetBy`, `Goal`, `Closed`
-- [`src/store/mod.rs`](#srcstoremodrs) — `SessionStore`
+- [`src/store/mod.rs`](#srcstoremodrs) — `Opening`, `SessionStore`
 - [`src/store/prompts.rs`](#srcstorepromptsrs) — `RecentPrompt`
 - [`src/store/questions.rs`](#srcstorequestionsrs) — `Question`, `Choice`, `AnsweredBy`, `Answer`, `Ask`, `Request`
 - [`src/store/queue.rs`](#srcstorequeuers) — `QueueMode`, `QueuedMessage`
@@ -2204,8 +2204,33 @@ pub(crate) enum Readiness {
 
 ```rust
 struct TurnGuard {
-    _file: std::fs::File,
-    _thread: MutexGuard<'static, ()>,
+    file: std::fs::File,
+    _thread: Option<MutexGuard<'static, ()>>,
+}
+```
+
+### enum `Started`
+
+What became of the messages that waited, when a turn was to be started from them.
+
+```rust
+enum Started {
+    Launched(Launch, Vec<store::QueuedMessage>),
+    Nothing,
+    Failed(Error),
+}
+```
+
+### enum `Advanced`
+
+What a look did about a conversation's queue (`Agents::advance_queue`).
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Advanced {
+    Started,
+    Nothing,
+    Busy,
 }
 ```
 
@@ -4109,6 +4134,18 @@ pub enum Closed {
 ---
 
 ## `src/store/mod.rs`
+
+### enum `Opening`
+
+What the turn that is about to start is asked — see `SessionStore::begin_turn`.
+
+```rust
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Opening<'a> {
+    Queue,
+    Own(&'a QueuedMessage),
+}
+```
 
 ### struct `SessionStore`
 

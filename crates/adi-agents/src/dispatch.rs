@@ -409,9 +409,10 @@ fn fold_outcome(row: &mut DispatchRow, info: &RunInfo) {
             row.uncounted_streak += 1;
             return;
         }
-        // Neither ever reached an engine: `launch_failed` is the launcher saying why, `launch_lost`
-        // a launcher that died before it could. Both are the platform failing to start the task
-        // rather than the task itself failing, so both are weighed against the tighter budget.
+        // Neither reached an engine: `launch_failed` is the launcher saying why, `launch_lost`
+        // a launcher that died before it could. Both are the platform failing to start the task,
+        // or a later turn of it, rather than the task itself failing, so both are weighed against
+        // the tighter budget.
         Some(Some(crate::LAUNCH_FAILED | crate::LAUNCH_LOST)) => row.launch_failures += 1,
         Some(_) => {}
     }

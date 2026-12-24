@@ -22,7 +22,8 @@
 //! conversation exists.
 //!
 //! "As long as its conversation exists" is the load-bearing clause.
-//! [`crate::store::RunOutcome::terminal_reason`] of [`LAUNCH_FAILED`](crate::LAUNCH_FAILED) means
+//! [`crate::store::RunOutcome::terminal_reason`] of [`LAUNCH_FAILED`](crate::LAUNCH_FAILED), on a
+//! run no engine has ever left a [state](crate::store::SessionRecord::runner_state) in, means
 //! the engine never started at all — there is no
 //! conversation to re-ask, and never was one, and retrying `send` is not patience, it is asking a
 //! phone that was never plugged in to pick up. [`tick`] gives up such a goal itself, the moment it
@@ -79,9 +80,9 @@ pub const NUDGE_FLOOR_MS: u64 = 30_000;
 ///
 /// Scoped to failures specifically because a goal nudged a hundred times with no answer is exactly
 /// what the module doc says is fine; a goal that cannot even be *delivered* a hundred times in a row
-/// is not "not met yet", it is a conversation nothing will ever reach. Five is generous: a
-/// `launch_failed` run is caught on the very first attempt by [`dead_beyond_resume`] and never gets
-/// here at all — this cap is the net under failures that outcome doesn't already name.
+/// is not "not met yet", it is a conversation nothing will ever reach. Five is generous: a run
+/// whose engine never came up at all is caught ahead of the first attempt by
+/// [`dead_beyond_resume`] and never gets here — this cap is the net under every other failure.
 pub(crate) const DELIVERY_FAILURE_CAP: u64 = 5;
 
 /// One conversation that was asked about its goals.
@@ -192,11 +193,16 @@ pub fn tick(agents: &Agents) -> Vec<Nudged> {
 /// Why this conversation's own run can never be nudged back to life, or `None` if it still can be
 /// — the one case [`tick`] gives up on outright rather than ever attempting delivery.
 ///
-/// [`LAUNCH_FAILED`](crate::LAUNCH_FAILED) is written once, the first time anybody notices a run's
-/// engine never started (`Agents::send_or_note_failure`), and never revised — so this is a durable
-/// fact about the run, not a guess from one failed attempt. Nothing else sets it, including a
-/// retry of the same *task* on a fresh run: that is a different conversation, with its own record.
+/// [`LAUNCH_FAILED`](crate::LAUNCH_FAILED) is written once, the first time an engine could not be
+/// started for a run (`Agents::note_launch_failure`), and never revised. Which turn that was is not
+/// in it, so the runner's state is asked as well: an engine that has come up here once leaves one,
+/// and a conversation that has already been answered can be again. Nothing else sets the reason,
+/// including a retry of the same *task* on a fresh run: that is a different conversation, with its
+/// own record.
 fn dead_beyond_resume(record: &SessionRecord) -> Option<String> {
+    if record.runner_state.is_some() {
+        return None;
+    }
     let outcome = record.outcome.as_ref()?;
     (outcome.terminal_reason.as_deref() == Some(crate::LAUNCH_FAILED)).then(|| {
         let said = outcome.result_head.trim();
@@ -746,6 +752,32 @@ mod tests {
         assert_eq!(
             closed.nudges, 0,
             "never stamped a nudge it was never going to deliver"
+        );
+
+        let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    /// A later turn that could not start is recorded as the same ending, but an engine has answered
+    /// here before, and the next message can bring it back.
+    #[test]
+    fn a_goal_outlives_a_failed_start_of_a_conversation_that_has_already_run() {
+        let agents = scratch("failed-follow-up");
+        let conv = quiet_conversation(&agents, "worker");
+        let goal = create(&agents, "worker", &conv, "ship it", SetBy::Human).expect("create");
+        let outcome = RunOutcome {
+            terminal_reason: Some(crate::LAUNCH_FAILED.to_string()),
+            is_error: true,
+            ..RunOutcome::default()
+        };
+        let recorded = agents.sessions().record_outcome("worker", &conv, &outcome);
+        assert!(recorded.expect("record"), "the first ending");
+
+        assert_eq!(tick(&agents).len(), 1, "it is asked like any other");
+        assert!(
+            by_id(&agents, &goal.id)
+                .expect("read")
+                .expect("there")
+                .open()
         );
 
         let _ = std::fs::remove_dir_all(agents.config().root());

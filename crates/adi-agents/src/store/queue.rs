@@ -7,26 +7,29 @@
 //! Nothing here knows whether a turn is running — that is the runner's question. The store only
 //! keeps the line and hands out its head when asked.
 //!
-//! # Two things ask for the head, and one of them is a live turn
+//! # Two things take from it, and one of them is a live turn
 //!
 //! Waiting for the answer to land is the floor, not the rule. An engine that drives its own loop
-//! can take the next message *while it is still working* — [`take_as_turn`] is that door, and it is
-//! why the pop and the transcript write share one transaction: a message that has left the queue
-//! but never reached the transcript is a message nobody will ever answer.
+//! can take the next message *while it is still working* — [`take_as_turn`] is that door. The other
+//! is the start of the turn after it, [`begin_turn`](super::SessionStore::begin_turn). Both remove
+//! the message and write it into the transcript in one transaction: a message that has left the
+//! queue but never reached the transcript is a message nobody will ever answer.
 //!
-//! It is also a door only [`QueueMode::Asap`] gets to use. A [`Regular`](QueueMode::Regular)
-//! message means "when the chat ends", so [`take_as_turn`] answers only from the asap messages and
-//! leaves every regular one exactly where it was — [`dequeue_batch`], what a *finished* turn reads
-//! next, is what eventually gets to them, in the same `seq` order they were typed in.
+//! The first is also a door only [`QueueMode::Asap`] gets to use. A
+//! [`Regular`](QueueMode::Regular) message means "when the chat ends", so [`take_as_turn`] answers
+//! only from the asap messages and leaves every regular one exactly where it was — the next turn is
+//! what eventually gets to them, in the same `seq` order they were typed in.
 //!
 //! # A finished turn takes the whole line, not its head
 //!
 //! Three things typed while an answer was being written are three parts of one thought, and a
 //! queue that handed them out one per turn had the agent act on the first before it had read the
 //! third — then answer the second against work the third was about to withdraw. So the turn that
-//! starts when one ends is given everything that was waiting ([`dequeue_batch`]), up to a size an
-//! engine can be handed in one piece ([`BATCH_BYTES`]). [`dequeue`] is still the single head, for
-//! the callers that mean exactly one message.
+//! starts when one ends is given everything that was waiting ([`take_batch`]), up to a size an
+//! engine can be handed in one piece ([`BATCH_BYTES`]).
+//!
+//! [`dequeue`] and [`dequeue_batch`] remove and nothing more. They are for a caller that does
+//! something else with a message than ask it.
 //!
 //! # The lock is the database's now
 //!
@@ -111,14 +114,27 @@ pub(super) fn enqueue(
     conn: &Connection,
     agent: &str,
     id: &str,
-    message: &str,
-    images: &[Attachment],
-    markers: &[Marker],
-    mode: QueueMode,
+    message: &QueuedMessage,
 ) -> Result<usize> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| sql_err("queue a message in", e))?;
+    let (_, place) = insert(&tx, agent, id, message)?;
+    tx.commit().map_err(|e| sql_err("queue a message in", e))?;
+    Ok(place)
+}
+
+/// The body of [`enqueue`], inside a transaction the caller owns and commits. Returns the `seq` of
+/// the new row beside its place in the line.
+///
+/// # Errors
+/// Returns the database error.
+pub(super) fn insert(
+    tx: &Connection,
+    agent: &str,
+    id: &str,
+    message: &QueuedMessage,
+) -> Result<(i64, usize)> {
     let seq: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(seq), -1) + 1 FROM queue WHERE agent = ?1 AND session = ?2",
@@ -133,10 +149,10 @@ pub(super) fn enqueue(
             agent,
             id,
             seq,
-            message,
-            encode(images),
-            encode_markers(markers),
-            encode_mode(mode),
+            message.text,
+            encode(&message.images),
+            encode_markers(&message.markers),
+            encode_mode(message.mode),
         ],
     )
     .map_err(|e| sql_err("queue a message in", e))?;
@@ -147,18 +163,17 @@ pub(super) fn enqueue(
             |row| row.get(0),
         )
         .map_err(|e| sql_err("queue a message in", e))?;
-    tx.commit().map_err(|e| sql_err("queue a message in", e))?;
-    Ok(usize::try_from(place).unwrap_or(0))
+    Ok((seq, usize::try_from(place).unwrap_or(0)))
 }
 
 /// Take the head of the line, or `None` when nothing is waiting.
 ///
-/// The removal is committed *before* the message is handed back, so a message that fails to launch
-/// has still had its turn. Leaving it at the head would retry it on every poll for ever.
+/// The removal is committed *before* the message is handed back, so the caller holds the only copy
+/// there is. To ask it, start a turn with [`begin_turn`](super::SessionStore::begin_turn) instead.
 ///
 /// # Errors
-/// Returns the database error, with the queue left as it was — the caller must not start a turn
-/// whose removal was not recorded, or the same thing is asked twice.
+/// Returns the database error, with the queue left as it was — the caller must not act on a
+/// message whose removal was not recorded, or somebody else acts on it too.
 pub(super) fn dequeue(conn: &Connection, agent: &str, id: &str) -> Result<Option<QueuedMessage>> {
     let tx = conn
         .unchecked_transaction()
@@ -197,21 +212,11 @@ fn weight(message: &QueuedMessage) -> usize {
         + MESSAGE_WEIGHT
 }
 
-/// Take everything waiting, oldest first, as far as `budget` bytes go — what a turn that has just
-/// ended is asked next. Empty when nothing is waiting.
-///
-/// **The head is always taken**, whatever it weighs: a message too big for the budget on its own
-/// was going to be sent alone anyway, and a budget that could refuse it would leave it at the head
-/// of its queue for ever. Past the head, the batch stops at the first message that would not fit —
-/// never skipping over it to a smaller one behind, because the order they were typed in is the
-/// order they have to be read in.
-///
-/// One transaction, for the reason [`dequeue`] commits before it returns: either every message
-/// handed back has left the queue, or none has.
+/// [`take_batch`], in a transaction of its own: either every message handed back has left the
+/// queue, or none has. As with [`dequeue`], the caller then holds the only copies there are.
 ///
 /// # Errors
-/// Returns the database error, with the queue left as it was — the caller must not start a turn
-/// whose removals were not recorded, or the same things are asked twice.
+/// Returns the database error, with the queue left as it was.
 pub(super) fn dequeue_batch(
     conn: &Connection,
     agent: &str,
@@ -221,22 +226,44 @@ pub(super) fn dequeue_batch(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| sql_err("take from the queue of", e))?;
-    let mut taken: Vec<QueuedMessage> = Vec::new();
-    let mut spent = 0_usize;
-    while let Some((seq, message)) = peek_head(&tx, agent, id, false)? {
-        let cost = weight(&message);
-        if !taken.is_empty() && spent.saturating_add(cost) > budget {
-            break;
-        }
-        remove(&tx, agent, id, seq)?;
-        spent = spent.saturating_add(cost);
-        taken.push(message);
-    }
+    let taken = take_batch(&tx, agent, id, budget)?;
     if taken.is_empty() {
         return Ok(taken);
     }
     tx.commit()
         .map_err(|e| sql_err("take from the queue of", e))?;
+    Ok(taken)
+}
+
+/// Remove everything waiting, oldest first, as far as `budget` bytes go, and hand it back — what a
+/// turn that has just ended is asked next — inside a transaction the caller owns and commits. Empty
+/// when nothing is waiting.
+///
+/// **The head is always taken**, whatever it weighs: a message too big for the budget on its own
+/// was going to be sent alone anyway, and a budget that could refuse it would leave it at the head
+/// of its queue for ever. Past the head, the batch stops at the first message that would not fit —
+/// never skipping over it to a smaller one behind, because the order they were typed in is the
+/// order they have to be read in.
+///
+/// # Errors
+/// Returns the database error.
+pub(super) fn take_batch(
+    tx: &Connection,
+    agent: &str,
+    id: &str,
+    budget: usize,
+) -> Result<Vec<QueuedMessage>> {
+    let mut taken: Vec<QueuedMessage> = Vec::new();
+    let mut spent = 0_usize;
+    while let Some((seq, message)) = peek_head(tx, agent, id, false)? {
+        let cost = weight(&message);
+        if !taken.is_empty() && spent.saturating_add(cost) > budget {
+            break;
+        }
+        remove(tx, agent, id, seq)?;
+        spent = spent.saturating_add(cost);
+        taken.push(message);
+    }
     Ok(taken)
 }
 
@@ -265,12 +292,27 @@ pub(super) fn take_as_turn(
     let Some(message) = take_head(&tx, agent, id, true)? else {
         return Ok(None);
     };
-    let mut turn = super::transcript::user_turn_with(&message.text, message.images.clone());
-    turn.markers.clone_from(&message.markers);
-    super::transcript::insert(&tx, agent, id, turn)?;
+    record_as_turn(&tx, agent, id, &message)?;
     tx.commit()
         .map_err(|e| sql_err("take from the queue of", e))?;
     Ok(Some(message))
+}
+
+/// Write `message` into the transcript as the question it is, inside a transaction the caller owns
+/// and commits.
+///
+/// # Errors
+/// Returns the database error, and [`Error::NotFound`](crate::error::Error::NotFound) when the
+/// session is gone.
+pub(super) fn record_as_turn(
+    tx: &Connection,
+    agent: &str,
+    id: &str,
+    message: &QueuedMessage,
+) -> Result<()> {
+    let mut turn = super::transcript::user_turn_with(&message.text, message.images.clone());
+    turn.markers.clone_from(&message.markers);
+    super::transcript::insert(tx, agent, id, turn)
 }
 
 /// Remove the oldest message and hand it back, inside a transaction the caller owns and commits —

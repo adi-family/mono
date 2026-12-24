@@ -42,9 +42,9 @@ const MAX_POLL: Duration = Duration::from_secs(5);
 /// take up a watch for a message older than this.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a run may sit stopped with the message neither queued nor answered before that is taken
-/// as the answer (a launch that failed without writing anything) rather than a turn that hasn't
-/// started yet — a message leaves the queue a moment before its turn is recorded, and reads exactly
-/// like this in between.
+/// as the answer (somebody stopped it, which empties its queue) rather than a turn that hasn't
+/// started yet — a process on an older build takes a message from the queue a moment before it
+/// records its turn, and the run reads exactly like this in between.
 const NO_ANSWER_GRACE: Duration = Duration::from_secs(60);
 /// The waits between attempts to post one answer: enough to outlast a router deploy or a network
 /// that is just coming back. Only a few, because the router cannot tell a repeat from a new message.
@@ -411,8 +411,7 @@ mod tests {
     }
 
     /// `Waiting` covers both a run holding this message in its queue and one stopped on something
-    /// else after the message was dropped, by a person or by a launch that failed. Only the first
-    /// will ever answer it.
+    /// else after somebody dropped the message. Only the first will ever answer it.
     #[test]
     fn a_message_still_in_the_queue_is_told_apart_from_one_that_left_it() {
         let turns = [

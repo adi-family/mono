@@ -189,9 +189,10 @@ pub(super) fn append(conn: &Connection, agent: &str, id: &str, turn: Turn) -> Re
 
 /// The body of [`append`], inside a transaction the caller owns and commits.
 ///
-/// Split out for the one caller that must record a turn and do something else in the *same* commit:
-/// [`super::queue::take_as_turn`], which moves a message from the queue into the transcript. Two
-/// transactions there would leave a window where a crash loses the message from both.
+/// Split out for the callers that must record a turn and do something else in the *same* commit:
+/// [`super::queue::take_as_turn`] and [`begin_turn`](super::SessionStore::begin_turn), which move
+/// messages from the queue into the transcript. Two transactions there would leave a window where
+/// a crash loses them from both.
 ///
 /// # Errors
 /// Returns [`Error::NotFound`] when the session is gone, and database errors. The caller's

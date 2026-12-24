@@ -131,7 +131,7 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::LeaseRef>,
     /// Whether an engine is being started for this session: from the commit that files a launch, or
-    /// from just before a later question is recorded, up to the runner's first write into
+    /// the one that records a later question, up to the runner's first write into
     /// [`runner_state`](Self::runner_state) — set by `mark_launching` and gone with that write
     /// (`LaunchSession`), or, when none comes, by `clear_launching` (ADI-MONO-218).
     ///
