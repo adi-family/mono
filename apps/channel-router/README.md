@@ -61,7 +61,8 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   and so on the agent gets the caption, if there is one, and a note of what was attached. A message
   from Telegram's rich text editor arrives as plain text, with such a note for each photo or file in
   it. A service message (somebody joined, a message was pinned) is not forwarded at all, nor is an
-  edit with nothing written in it, such as every step of a live location.
+  edit: a node cannot change a message it already has, and its agent would answer the edit as one
+  more question. Only a link code is read from an edit, so that a mistyped one can be corrected.
 - **`slack`** -- `SLACK_CLIENT_ID` + `SLACK_CLIENT_SECRET` + `SLACK_SIGNING_SECRET` enable it
   (ADI-MONO-123, [`src/adapters/slack.ts`](src/adapters/slack.ts)). Unlike Telegram, the bot
   token itself isn't one of these: Slack hands back a different token per workspace at "Add to

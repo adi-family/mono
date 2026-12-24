@@ -166,6 +166,23 @@ describe("link-code flow", () => {
     expect(row).toBeNull();
   });
 
+  it("takes a code that was mistyped at first and corrected by an edit", async () => {
+    const node = `node-edited-code-${Math.random()}`;
+    const { link_code } = await register(node);
+    await startUpdate(4245, `${link_code}x`, 1);
+    await webhook({
+      update_id: 2,
+      edited_message: { message_id: 1, chat: { id: 4245 }, text: `/start ${link_code}` },
+    });
+
+    const row = await env.ROUTING_KEYS.prepare(
+      "SELECT node_id FROM routing_keys WHERE provider = ? AND routing_key = ?",
+    )
+      .bind("telegram", "4245")
+      .first<{ node_id: string }>();
+    expect(row?.node_id).toBe(node);
+  });
+
   it("refuses to relink an already-linked connection (replay safety)", async () => {
     const node = `node-replay-${Math.random()}`;
     const { link_code } = await register(node);
@@ -342,6 +359,30 @@ describe("routing", () => {
     expect(frame.type).toBe("event");
     expect((frame.message as { text: string; provider: string }).text).toBe("hello agent");
     expect((frame.message as { provider: string }).provider).toBe("telegram");
+  });
+
+  it("gives the node a message once, and not again when it is edited", async () => {
+    const { token, link_code } = await register(`node-edit-${Math.random()}`);
+    await startUpdate(7001, link_code, 1);
+    await messageUpdate(7001, "is the bild green?", 2);
+    const edit = await webhook({
+      update_id: 3,
+      edited_message: {
+        message_id: 2,
+        chat: { id: 7001 },
+        from: { id: 1, username: "alice" },
+        text: "is the build green?",
+      },
+    });
+    expect(edit.status).toBe(200);
+    await messageUpdate(7001, "and the tests?", 4);
+
+    const ws = await subscribe(token);
+    expect((await nextFrame(ws)).type).toBe("linked");
+    // Queued in the order they came, so an edit that was kept would be between these two.
+    for (const text of ["is the bild green?", "and the tests?"]) {
+      expect((await nextFrame(ws)).message).toMatchObject({ text });
+    }
   });
 });
 
@@ -975,7 +1016,7 @@ describe("credentials stay in the router", () => {
       credential: env.TELEGRAM_BOT_TOKEN!,
       thread: String(TELEGRAM_CHAT),
       link: (code) => startUpdate(TELEGRAM_CHAT, code),
-      updates: ["message", "edited_message", "channel_post"].flatMap((kind) =>
+      updates: ["message", "channel_post"].flatMap((kind) =>
         [
           { text: "hi" },
           { photo, caption: "what is this?" },
@@ -987,8 +1028,8 @@ describe("credentials stay in the router", () => {
               ],
             },
           },
-          // An edit is forwarded only if something is written in it.
-          ...(kind === "edited_message" ? [] : [{ photo }, { document }]),
+          { photo },
+          { document },
         ].map(
           (content) => () =>
             webhook({

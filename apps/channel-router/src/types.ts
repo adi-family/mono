@@ -57,7 +57,7 @@ export interface ChannelMessage {
   }>;
   /** This message's id, if it quoted/replied to an earlier one. */
   reply_to?: string;
-  /** What the provider actually called it ("message", "edited_message", "app_mention", ...). */
+  /** What the provider actually called it ("message", "channel_post", "app_mention", ...). */
   raw_kind: string;
   /** Epoch ms, router's clock. */
   received_at: number;

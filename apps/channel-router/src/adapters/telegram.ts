@@ -5,16 +5,17 @@
  *   `X-Telegram-Bot-Api-Secret-Token`.
  * - `routingKey`: `message.chat.id` -- a DM, group, or channel (Telegram calls all three
  *   "chat").
- * - `normalize`: one `ChannelMessage` per update, and none for a service message (somebody joined,
- *   a message was pinned) or for an edit with nothing written in it. What the rich text editor
- *   sends is passed on as plain text. A photo or any other file is mentioned in the text and not
- *   linked: Telegram's address for a file has the bot's token in it, and whoever has that can read
- *   and answer every chat on this deployment, not just their own.
+ * - `normalize`: one `ChannelMessage` per update, and none for an edit or for a service message
+ *   (somebody joined, a message was pinned). What the rich text editor sends is passed on as plain
+ *   text. A photo or any other file is mentioned in the text and not linked: Telegram's address for
+ *   a file has the bot's token in it, and whoever has that can read and answer every chat on this
+ *   deployment, not just their own.
  * - `extractLinkCode`: Telegram's own "link" is just another webhook -- `/start <code>` arrives
  *   as an ordinary `message` update, so there's no separate `GET /link/telegram` route; the
  *   webhook handler asks every adapter this instead. In a group this is `/start@<bot> <code>`
  *   (the regex below already strips the optional `@<bot>` mention), whether a human typed it or
  *   Telegram sent it automatically after a `?startgroup=<code>` link added the bot (ADI-MONO-125).
+ *   An edit is read here, unlike in `normalize`: a code that was mistyped can be corrected.
  * - `send`: `POST .../sendMessage` with the one bot token this deployment holds, to the topic the
  *   reply's thread names or, once Telegram refuses that, to the chat without one. A reply too long
  *   for one Telegram message goes out as several, in order; a refusal part-way throws like any
@@ -288,6 +289,10 @@ export const telegramAdapter: ChannelAdapter = {
     const found = messageOf(update);
     if (!found) return [];
     const { message, rawKind } = found;
+    // A node cannot change a message it already has, so its agent would answer the edit as one more
+    // question. Telegram also reports as an edit what nobody typed: every step of a live location,
+    // every new score in a game.
+    if (rawKind === "edited_message") return [];
     const written = writtenIn(message);
 
     // A /start is a link attempt, handled by the webhook route before normalize is ever
@@ -300,10 +305,6 @@ export const telegramAdapter: ChannelAdapter = {
     // one of those: it takes the first sender it hears from for the owner of the chat, and that
     // could be somebody who has only just joined.
     if (!written && !attached) return [];
-
-    // An edit with nothing written in it would start a turn for the same note again. Telegram reports
-    // as an edit what nobody typed, too: every step of a live location, every new score in a game.
-    if (!written && rawKind === "edited_message") return [];
 
     return [
       {

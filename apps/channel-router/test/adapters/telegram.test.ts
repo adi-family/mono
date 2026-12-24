@@ -219,28 +219,16 @@ describe("telegram normalize", () => {
   });
 
   it.each([
+    ["a text", { text: "what is new?" }],
+    ["a photo with a caption", { caption: "what is this?", photo: [file] }],
     ["a live location", { location: { latitude: 38.7, longitude: -9.1, live_period: 3600 } }],
     ["a checklist", { checklist: groceries }],
     ["a game", { game: chess }],
-  ])("forwards %s once, and not every change of it", async (_, content) => {
+  ])("forwards %s once, and no change of it", async (_, content) => {
     const message = { message_id: 1, chat: { id: 555 }, ...content };
     expect(await telegramAdapter.normalize(update(message), "conn-1")).toHaveLength(1);
     const change = { update_id: 2, edited_message: message };
     expect(await telegramAdapter.normalize(change, "conn-1")).toEqual([]);
-  });
-
-  it("forwards an edit that has something written in it", async () => {
-    const edited_message = {
-      message_id: 1,
-      chat: { id: 555 },
-      caption: "and this?",
-      photo: [file],
-    };
-    const messages = await telegramAdapter.normalize({ update_id: 2, edited_message }, "conn-1");
-    expect(messages.map((message) => message.text)).toEqual([
-      "and this?\n\n[A photo was attached. This channel cannot pass it on.]",
-    ]);
-    expect(messages[0].raw_kind).toBe("edited_message");
   });
 
   it("gives a forum topic its own thread id", async () => {
