@@ -21,10 +21,20 @@ use crate::task::{Task, TaskComment, TasksDoc};
 /// Applied to every connection, in this order. `busy_timeout` must lead — switching journal mode
 /// takes a lock of its own, and would otherwise fail outright against a store another process is
 /// mid-write on. The adi-agents `sessions.db` docs work through this the same way.
+///
+/// `journal_size_limit` is what brings `tasks.db-wal` back down after a backlog. SQLite never
+/// shortens that file by itself — once a checkpoint has emptied the log, it overwrites the file
+/// from its start — and deletes it only when the last connection closes, which never happens while
+/// the app is up. Without a limit the file therefore stays as large as the largest backlog it ever
+/// held; with one, the first commit after the log starts over truncates the file to it. 16 MiB is
+/// more than the log holds in ordinary use (a checkpoint is due every 4 MB, and [`save`] rewriting
+/// the whole table is one transaction the table's size: 9 MB on the largest store measured), so
+/// only a backlog is cut back and an ordinary write still overwrites the file in place.
 const PRAGMAS: &str = "\
     pragma busy_timeout = 5000;\n\
     pragma journal_mode = WAL;\n\
-    pragma synchronous = NORMAL;\n";
+    pragma synchronous = NORMAL;\n\
+    pragma journal_size_limit = 16777216;\n";
 
 /// The schema. `IF NOT EXISTS` throughout, so any process may be the one that creates it.
 ///

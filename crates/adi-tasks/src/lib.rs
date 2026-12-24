@@ -1613,6 +1613,56 @@ mod tests {
         );
     }
 
+    /// How large the store's write-ahead log is on disk.
+    fn wal_len(store: &Tasks) -> u64 {
+        std::fs::metadata(store.dir().join(format!("{DB_FILE}-wal")))
+            .expect("stat the WAL file")
+            .len()
+    }
+
+    /// Left alone, SQLite only ever overwrites a checkpointed WAL file from its start, so the file
+    /// keeps the size of the largest backlog it has held: one run of saves that a reader kept from
+    /// being checkpointed costs that much disk until every process has closed the store.
+    #[test]
+    fn the_wal_file_shrinks_back_after_a_backlog() {
+        let store = scratch("wal-limit");
+        let conn = store.conn().expect("open");
+        // SQLite reports "no limit" as -1, which does not read as a `u64`.
+        let limit: u64 = conn
+            .query_row("pragma journal_size_limit", [], |row| row.get(0))
+            .expect("a limit on the size of the WAL file");
+
+        // One transaction, so the log has to hold all of it. Its commit leaves the log past the
+        // auto-checkpoint threshold, and SQLite checkpoints it before `execute` returns.
+        conn.execute_batch("CREATE TABLE backlog (body BLOB NOT NULL)")
+            .expect("create a table to fill");
+        conn.execute(
+            "INSERT INTO backlog (body) VALUES (zeroblob(?1))",
+            [limit + 1024 * 1024],
+        )
+        .expect("write more than the limit");
+        let grown = wal_len(&store);
+
+        // A checkpoint leaves the file's length alone: the first save to start the log over is
+        // what truncates it.
+        mk(&store, "next", None);
+        let settled = wal_len(&store);
+
+        // Ahead of the assertions, so that a failing run leaves no files this size behind.
+        drop(conn);
+        db::forget_connections();
+        let _ = std::fs::remove_dir_all(store.dir());
+
+        assert!(
+            grown > limit,
+            "the backlog never outgrew the limit: {grown} bytes"
+        );
+        assert!(
+            settled <= limit,
+            "a WAL file limited to {limit} bytes is still {settled}"
+        );
+    }
+
     #[test]
     fn effective_status_derives_from_direct_children() {
         let store = scratch("effective");
