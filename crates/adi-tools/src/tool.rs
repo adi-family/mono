@@ -14,6 +14,9 @@ pub const RUNTIME_TS: &str = "ts";
 /// Linux file systems.
 const MAX_FILE_NAME: usize = 255;
 
+/// The program every shim hands its call to.
+pub(crate) const CLI: &str = "adi-mono";
+
 /// Map a stored/incoming `runtime` onto one this build understands, defaulting to [`RUNTIME_SH`]
 /// so an unknown value written by a newer build still runs as a shell script rather than failing.
 #[must_use]
@@ -145,14 +148,24 @@ impl Tool {
     /// The `.bin` shim file name agents invoke this tool by — a filesystem-safe slug of its name,
     /// falling back to the id, or the leading segment of a uuid, when the name has no usable
     /// characters, or only dots.
+    ///
+    /// Never `adi-mono`, which every shim calls by that name, as agents and tools' own scripts do.
+    /// The directory of the shims comes first on an agent's `PATH`, so a shim called that would
+    /// catch all of those calls, its own too, and none would ever end. A tool that would get the
+    /// name has `-tool` added to it.
     #[must_use]
     pub fn bin_name(&self) -> String {
         let slug = bin_slug(self.display_name());
-        if slug.is_empty() {
+        let mut name = if slug.is_empty() {
             short_id(&self.id)
         } else {
             slug
+        };
+        // An id can have capitals, and not every file system tells them from small letters.
+        if name.eq_ignore_ascii_case(CLI) {
+            name.push_str("-tool");
         }
+        name
     }
 }
 
@@ -292,6 +305,34 @@ mod tests {
         for id in ["tool-2", "-x", "validate-user-name-from-certificates"] {
             tool.id = id.to_string();
             assert_eq!(tool.bin_name(), id);
+        }
+    }
+
+    /// The command every shim calls is nobody's, whether a tool would get it by its name or by the
+    /// id that stands in for one. Capitals count as well: a file system that ignores case finds
+    /// `ADI-MONO` when it is asked for `adi-mono`.
+    #[test]
+    fn bin_name_is_never_the_command_that_every_shim_calls() {
+        let bin_name = |id: &str, name: &str| {
+            let manifest = Manifest {
+                name: name.to_string(),
+                ..Manifest::default()
+            };
+            Tool {
+                id: id.to_string(),
+                manifest,
+                has_ui: false,
+            }
+            .bin_name()
+        };
+        for name in ["adi-mono", "ADI-MONO", " Adi Mono! "] {
+            assert_eq!(bin_name("t1", name), "adi-mono-tool", "{name:?}");
+        }
+        assert_eq!(bin_name("adi-mono", "!!!"), "adi-mono-tool");
+        assert_eq!(bin_name("ADI-MONO", "!!!"), "ADI-MONO-tool");
+        // It is only that one command. These have been in use, and stay.
+        for name in ["adi-mono-guard", "my-adi-mono", "adi-mono.sh", "adi_mono"] {
+            assert_eq!(bin_name("t1", name), name);
         }
     }
 }
