@@ -882,6 +882,7 @@ pub(crate) enum KnowledgeCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(aliases = ["show", "read"])]
     Get {
         base: String,
         #[arg(required = true, value_name = "ID")]

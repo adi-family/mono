@@ -81,6 +81,9 @@ pub(crate) enum KnowledgeCommand {
     },
     /// Print one or more notes in full, in the order given. With `--json` and more than one id,
     /// answers an array rather than repeating the single-note shape once per id.
+    // Agents guess these names from sibling groups (`tasks show`), and a rejected guess costs a
+    // whole turn. Hidden, so the help keeps teaching only `get`.
+    #[command(aliases = ["show", "read"])]
     Get {
         base: String,
         #[arg(required = true, value_name = "ID")]
@@ -1042,6 +1045,20 @@ mod tests {
             Harness::try_parse_from(["knowledge", "get", "global/runbooks"]).is_err(),
             "at least one id is required"
         );
+    }
+
+    #[test]
+    fn show_and_read_are_accepted_for_get() {
+        for verb in ["show", "read"] {
+            let KnowledgeCommand::Get { base, ids, json } =
+                parse(&[verb, "agent:solver/memory", "one", "two", "--json"])
+            else {
+                panic!("expected get from `{verb}`");
+            };
+            assert_eq!(base, "agent:solver/memory");
+            assert_eq!(ids, vec!["one", "two"]);
+            assert!(json);
+        }
     }
 
     #[test]

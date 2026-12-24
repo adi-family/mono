@@ -4,7 +4,7 @@
 
 > Triggers for the adi platform: named code blocks that launch one of two ways — as a webhook, or as a supervised long-lived background process. Each trigger is one TOML file (kind, runtime, code block, enabled flag, settings) under ~/.adi/mono/triggers, prefillable from a preset catalog. Code blocks run as shell or TypeScript, with settings exported as ADI_<KEY> and any event payload handed over via ADI_PAYLOAD_FILE; the optional `supervisor` feature keeps background triggers alive.
 
-14 structs · 3 enums · 3 type aliases across 9 files.
+16 structs · 3 enums · 3 type aliases across 10 files.
 
 ## Index
 
@@ -13,6 +13,7 @@
 - [`src/fire.rs`](#srcfirers) — `Firing`, `Launch`, `EventFiles`
 - [`src/hook_secret.rs`](#srchook_secretrs) — `HookSecret`, `Migrated`, `MigrateError`
 - [`src/lib.rs`](#srclibrs) — `Triggers`
+- [`src/listing.rs`](#srclistingrs) — `Listing`, `BrokenTrigger`
 - [`src/presets.rs`](#srcpresetsrs) — `PresetField`, `Preset`
 - [`src/run.rs`](#srcrunrs) — `RunState`, `Status`
 - [`src/supervisor.rs`](#srcsupervisorrs) — `Spec`, `Running`, `Supervisor`
@@ -171,6 +172,34 @@ The trigger registry: lists, reads, mutates, and fires the per-trigger manifests
 #[derive(Debug, Clone)]
 pub struct Triggers {
     config: Config,
+}
+```
+
+---
+
+## `src/listing.rs`
+
+### struct `Listing`
+
+The registered triggers, told apart by whether their manifests load.
+
+```rust
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub triggers: Vec<Trigger>,
+    pub broken: Vec<BrokenTrigger>,
+}
+```
+
+### struct `BrokenTrigger`
+
+A trigger whose manifest does not load.
+
+```rust
+#[derive(Debug)]
+pub struct BrokenTrigger {
+    pub name: String,
+    pub error: Error,
 }
 ```
 
