@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-205 structs · 59 enums · 6 type aliases across 73 files.
+205 structs · 60 enums · 6 type aliases across 73 files.
 
 ## Index
 
@@ -23,7 +23,7 @@
 - [`src/backends/harness/adi_loop.rs`](#srcbackendsharnessadi_looprs) — `ToolCall`, `ToolResult`, `Reply`, `Calls`, `RunCtx`, `Wire`, `Said`, `Among`, `Encoded`, `ImageStore`, `OpenAiDialect`, `HttpCtx`, `ContextLimit`, `FailureReport`
 - [`src/backends/harness/claude_rewind.rs`](#srcbackendsharnessclaude_rewindrs) — `Entry`
 - [`src/backends/harness/claude_sdk.rs`](#srcbackendsharnessclaude_sdkrs) — `Continuation`
-- [`src/backends/harness/tools.rs`](#srcbackendsharnesstoolsrs) — `ToolSpec`, `Ctx`, `CodeTools`, `ToolDeclaration`, `Drain`
+- [`src/backends/harness/tools.rs`](#srcbackendsharnesstoolsrs) — `ToolSpec`, `Ctx`, `CodeTools`, `ToolDeclaration`, `Stopped`, `Drain`
 - [`src/backends/interpreter.rs`](#srcbackendsinterpreterrs) — `Language`, `Interpreter`, `Ended`, `Ran`, `Live`, `Unanswered`
 - [`src/backends/jobs.rs`](#srcbackendsjobsrs) — `Job`
 - [`src/backends/mcp.rs`](#srcbackendsmcprs) — `ToolScope`, `Standing`
@@ -1363,6 +1363,18 @@ pub struct ToolDeclaration {
     pub name: String,
     pub description: String,
     pub schema: Value,
+}
+```
+
+### enum `Stopped`
+
+Why a search ended before it had looked everywhere it was asked to.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    OutOfTime,
+    Full,
 }
 ```
 

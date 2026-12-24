@@ -4,7 +4,7 @@
 
 > adi-family peer mesh over iroh: expose a machine's allow-listed local ports to authorized peers, and forward a local port to a peer's allowed port — peer-to-peer (QUIC + relay-assisted NAT traversal), no public IP required.
 
-34 structs · 11 enums · 1 type alias across 12 files.
+34 structs · 12 enums · 1 type alias across 13 files.
 
 ## Index
 
@@ -12,8 +12,9 @@
 - [`src/config.rs`](#srcconfigrs) — `MeshConfig`, `HostConfig`, `Forward`
 - [`src/connections.rs`](#srcconnectionsrs) — `LeaseLength`, `Connection`, `SecretsSettings`, `Connections`
 - [`src/daemon.rs`](#srcdaemonrs) — `Daemon`
+- [`src/exchange.rs`](#srcexchangers) — `Body`, `Admitted`
 - [`src/fleet.rs`](#srcfleetrs) — `Scope`, `Grant`, `Target`, `Role`, `NodeRecord`, `NameProblem`, `Pairing`, `NicknameChange`, `FleetRegistry`
-- [`src/gateway.rs`](#srcgatewayrs) — `Snapshot`, `Routes`, `Peer`, `Gateway`, `Admitted`, `Verified`, `IrohDialer`, `WakeDetector`, `Pool`, `Slot`, `SlotState`, `HeadProblem`
+- [`src/gateway.rs`](#srcgatewayrs) — `Snapshot`, `Routes`, `Peer`, `Gateway`, `Verified`, `IrohDialer`, `WakeDetector`, `Pool`, `Slot`, `SlotState`, `HeadProblem`
 - [`src/join.rs`](#srcjoinrs) — `Invite`, `InviteSpec`, `PendingInvite`, `ClaimError`, `InviteBook`, `JoinRequest`, `Accepted`, `JoinReply`, `Joined`
 - [`src/lease_seal.rs`](#srclease_sealrs) — `SessionKey`, `Sealed`
 - [`src/main.rs`](#srcmainrs) — `Cli`, `Command`
@@ -159,6 +160,36 @@ pub struct Daemon {
     shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     id: EndpointId,
+}
+```
+
+---
+
+## `src/exchange.rs`
+
+### enum `Body`
+
+Where a request ends, as its head tells it (RFC 9112 §6.3).
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Body {
+    Length(u64),
+    Chunked,
+}
+```
+
+### struct `Admitted`
+
+A peer's request, let in by the gateway and on its way to a local service.
+
+```rust
+#[derive(Debug)]
+pub struct Admitted {
+    pub upstream: TcpStream,
+    pub body: Body,
+    pub early: Vec<u8>,
+    pub upgrade: bool,
 }
 ```
 
@@ -364,18 +395,6 @@ pub struct Gateway {
 }
 ```
 
-### struct `Admitted`
-
-A peer's request, admitted: the local service it goes to, and whether this connection carries only it.
-
-```rust
-#[derive(Debug)]
-struct Admitted {
-    upstream: TcpStream,
-    single_request: bool,
-}
-```
-
 ### struct `Verified`
 
 Which of the two headers carried credentials that verify against the peer's stored one.
@@ -458,6 +477,7 @@ enum HeadProblem {
     TooLarge,
     CutShort,
     Malformed,
+    Unframed,
     Unattributable,
 }
 ```

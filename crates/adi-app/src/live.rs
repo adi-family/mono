@@ -119,7 +119,8 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// Keep this key identical to the HTTP request deduplication key.
+    /// The panel finds a frame's watch by this string, so `liveWatchKey` in `live-ws.ts` must build
+    /// the same one.
     fn key(&self) -> String {
         format!("{} {}\n{}", self.method, self.path, self.body)
     }

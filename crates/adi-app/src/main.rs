@@ -869,11 +869,9 @@ impl App {
 
 /// Read-only GET routes eligible for coalescing.
 ///
-/// `/api/secrets/mine` deliberately never goes here: [`shared_read_key`] keys on
-/// `method + path + body` alone, with no identity in it, so two different users' `GET`s (same
-/// empty body) would coalesce into one answer and leak one user's own names to the other's poll.
-/// `/api/secrets/policy` has no such hazard (it names nobody), but is left off too rather than
-/// drawing the one-route-is-safe-and-its-sibling-isn't line for a read this rare.
+/// An answer may depend on who asks: [`shared_read_key`] covers the identity [`fleet_sender`]
+/// reads. `/api/agents/runs/all` needs that, because it names the asking user and narrows
+/// `?filter=me` to them. A route whose answer depends on any other header must stay off this list.
 const SHARED_GETS: &[&str] = &[
     "/api/agents",
     "/api/agents/runs/all",
@@ -943,9 +941,13 @@ fn shared_read_key(req: &http::Request) -> Option<String> {
     if !shared || req.body.len() > MAX_SHARED_KEY_BODY {
         return None;
     }
+    // Ahead of the request line, where a path or a body cannot imitate another caller's identity.
+    let caller = fleet_sender(req).map_or_else(String::new, |sender| {
+        format!("{}\n{}\n{}\n", sender.petname, sender.user, sender.nickname)
+    });
     // Queries distinguish responses even though the allowlist matches only the route.
     Some(format!(
-        "{} {}\n{}",
+        "{caller}{} {}\n{}",
         req.method,
         req.path,
         String::from_utf8_lossy(&req.body)
@@ -3047,6 +3049,47 @@ mod tests {
         assert!(
             shared_read_key(&request("POST", "/api/agents/runs", &huge)).is_none(),
             "an oversized body is answered on its own rather than growing the map"
+        );
+    }
+
+    #[test]
+    fn the_key_separates_callers() {
+        let mine = || request("GET", "/api/agents/runs/all?filter=me", "");
+        let local = shared_read_key(&mine());
+        assert_eq!(
+            local.as_deref(),
+            Some("GET /api/agents/runs/all?filter=me\n"),
+            "the live hub asks without an identity and shares with this machine's own tabs"
+        );
+
+        let key = |petname: &str, user: &str, node: &str| {
+            let mut req = with_petname(mine(), petname);
+            req.headers
+                .insert("x-adi-fleet-user".to_string(), user.to_string());
+            req.headers
+                .insert("x-adi-fleet-node".to_string(), node.to_string());
+            shared_read_key(&req)
+        };
+        let phone = key("phone", "igor", "phone");
+        for (who, other) in [
+            ("the owner, at this machine", local),
+            ("another user", key("phone", "anna", "phone")),
+            ("another device", key("laptop-b", "igor", "phone")),
+            (
+                "a device without a nickname, which is answered as nobody",
+                key("phone", "igor", ""),
+            ),
+        ] {
+            assert_ne!(phone, other, "{who} is answered separately");
+        }
+        assert_eq!(
+            phone,
+            key("phone", "igor", "phone"),
+            "two tabs on one device share"
+        );
+        assert!(
+            phone.is_some_and(|key| key.starts_with("phone\n")),
+            "the identity comes first, where a path or a body cannot imitate it"
         );
     }
 
