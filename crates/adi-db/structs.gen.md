@@ -4,12 +4,12 @@
 
 > The shared SQLite store for the adi platform: one WAL database per scope (global at ~/.adi/mono/db/global.db, plus one per project), opened with the same pragmas by every process — the CLI, the app, agents' tools, and Bun via the seeded @adi/db client. Pure library.
 
-6 structs · 1 enum · 1 type alias across 3 files.
+7 structs · 1 enum · 1 type alias across 3 files.
 
 ## Index
 
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
-- [`src/lib.rs`](#srclibrs) — `Db`
+- [`src/lib.rs`](#srclibrs) — `Db`, `QueryLimits`
 - [`src/value.rs`](#srcvaluers) — `QueryResult`, `ExecResult`, `ColumnInfo`, `TableInfo`, `DbInfo`
 
 ---
@@ -35,6 +35,7 @@ pub enum Error {
     InvalidProject(String),
     NotFound(String),
     Sqlite(rusqlite::Error),
+    TimeLimit(Duration),
     Io(std::io::Error),
 }
 ```
@@ -51,6 +52,19 @@ The database store: resolves, opens, and queries the per-scope SQLite files unde
 #[derive(Debug, Clone)]
 pub struct Db {
     config: Config,
+}
+```
+
+### struct `QueryLimits`
+
+What `query_capped` allows one statement.
+
+```rust
+#[derive(Debug, Clone, Copy)]
+pub struct QueryLimits {
+    pub rows: usize,
+    pub bytes: usize,
+    pub time: Duration,
 }
 ```
 

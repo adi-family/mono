@@ -5,7 +5,10 @@
 //! endpoint that inspects the SQL: `/query` holds a read-only handle, so browsing cannot write no
 //! matter what statement is pasted into it, while `/exec` is the explicit write path.
 
-use adi_db::{Db, Error as DbStoreError};
+use std::time::Duration;
+
+use adi_db::{Connection, Db, Error as DbStoreError, QueryLimits};
+use serde_json::Value;
 
 use crate::types::{
     DbColumnDto, DbExecResult, DbInfoDto, DbQuery, DbQueryResult, DbSchema, DbScope, DbState,
@@ -13,6 +16,19 @@ use crate::types::{
 };
 
 use super::response::{FromBody, Response, clean, error, ok_json};
+
+/// What one statement of a SQL console may take. adi-app serves the whole panel and holds an answer
+/// twice, as values and as JSON, so a `select` without a `limit` must not read a large table to its
+/// end.
+///
+/// The file viewer reads the pages of a table this way too, 100 rows each, and never shows a row
+/// that is cut from its page. So `bytes` leaves room for 100 long rows. `time` is enough to scan a
+/// table of several gigabytes once.
+const CONSOLE_LIMITS: QueryLimits = QueryLimits {
+    rows: 1_000,
+    bytes: 64 * 1024 * 1024,
+    time: Duration::from_secs(60),
+};
 
 /// `GET /api/db` — every database in the store, global first, then each project's.
 #[must_use]
@@ -83,6 +99,9 @@ pub fn db_schema(store: &Db, body: &[u8]) -> Response {
 ///
 /// The connection is the guarantee, not a scan of the SQL: an `update` pasted here is refused by
 /// SQLite itself. That also means `insert … returning` belongs on `/exec`, not here.
+///
+/// The answer ends at 1,000 rows or 64 MB, and then says that it is `truncated`: a caller that
+/// wants the rest pages through it. A statement that still runs after 60 seconds is a 400.
 #[must_use]
 pub fn db_query(store: &Db, body: &[u8]) -> Response {
     let req = require!(body, DbQuery);
@@ -91,10 +110,16 @@ pub fn db_query(store: &Db, body: &[u8]) -> Response {
         Ok(conn) => conn,
         Err(e) => return Response::from(&e),
     };
-    match adi_db::query_on_json(&conn, &req.sql, &req.params) {
-        Ok(result) => ok_json(&DbQueryResult {
+    console_query(&conn, &req.sql, &req.params)
+}
+
+/// Answer a statement that somebody typed, as far as [`CONSOLE_LIMITS`] go.
+pub(super) fn console_query(conn: &Connection, sql: &str, params: &[Value]) -> Response {
+    match adi_db::query_capped(conn, sql, params, CONSOLE_LIMITS) {
+        Ok((result, truncated)) => ok_json(&DbQueryResult {
             columns: result.columns,
             rows: result.rows,
+            truncated,
         }),
         Err(e) => Response::from(&e),
     }
@@ -120,7 +145,9 @@ pub fn db_exec(store: &Db, body: &[u8]) -> Response {
 impl From<&DbStoreError> for Response {
     fn from(e: &DbStoreError) -> Self {
         let status = match e {
-            DbStoreError::InvalidProject(_) | DbStoreError::Sqlite(_) => 400,
+            DbStoreError::InvalidProject(_)
+            | DbStoreError::Sqlite(_)
+            | DbStoreError::TimeLimit(_) => 400,
             DbStoreError::NotFound(_) => 404,
             DbStoreError::Config(_) | DbStoreError::Io(_) => 500,
         };
@@ -149,7 +176,8 @@ impl FromBody for DbQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use crate::handlers::fs_sqlite_query;
+    use serde_json::json;
 
     fn temp_db() -> Db {
         let root = std::env::temp_dir().join(format!(
@@ -285,6 +313,44 @@ mod tests {
             body.contains("nope"),
             "the SQLite message reaches the caller: {body}"
         );
+    }
+
+    /// Both of them: this page's, and the one that the file viewer opens on any database.
+    #[test]
+    fn a_console_returns_the_first_thousand_rows_and_says_that_there_are_more() {
+        let root = tempfile::tempdir().unwrap();
+        let config = adi_config::Config::with_root(root.path());
+        let store = Db::with_config(config.clone());
+        let files = adi_projects::Projects::with_config(config);
+        let five_thousand = "create table t as
+            with recursive n(x) as (select 1 union all select x + 1 from n limit 5000)
+            select x from n";
+        store.exec(None, five_thousand, &[]).unwrap();
+
+        for (sql, truncated) in [
+            ("select x from t", true),
+            ("select x from t limit 1000", false),
+        ] {
+            let typed = json!({"path": "db/global.db", "sql": sql}).to_string();
+            for Response { status, body } in [
+                db_query(&store, typed.as_bytes()),
+                fs_sqlite_query(&files, typed.as_bytes()),
+            ] {
+                assert_eq!(status, 200, "{body}");
+                let v: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["rows"].as_array().unwrap().len(), 1_000, "{sql}");
+                assert_eq!(v["truncated"], truncated, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_statement_that_ran_out_of_time_is_a_400_that_says_where_it_can_run() {
+        let e = DbStoreError::TimeLimit(CONSOLE_LIMITS.time);
+        let Response { status, body } = Response::from(&e);
+        assert_eq!(status, 400);
+        assert!(body.contains("60s"), "{body}");
+        assert!(body.contains("adi-db query"), "{body}");
     }
 
     #[test]

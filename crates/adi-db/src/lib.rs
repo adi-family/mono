@@ -42,6 +42,7 @@ mod error;
 mod value;
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use adi_config::Config;
@@ -69,6 +70,11 @@ const CLIENT_DIR: &[&str] = &["node_modules", "@adi", "db"];
 /// How long a blocked writer waits for the lock before giving up. Long enough to absorb another
 /// agent's write, short enough that a genuinely stuck database still surfaces as an error.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// How often a statement that is out of time is interrupted, until it ends. Once is not enough:
+/// SQLite forgets an interrupt that comes before the first step of a statement, which would then
+/// run on without a limit.
+const INTERRUPT_EVERY: Duration = Duration::from_millis(100);
 
 /// The pragmas applied to every read-write connection, here and in the Bun client — see the
 /// crate docs for why WAL and `busy_timeout` are what make cross-process sharing safe.
@@ -530,6 +536,39 @@ pub fn query_on_json(
     query_bound(conn, sql, params.iter().map(value::to_sql_json).collect())
 }
 
+/// What [`query_capped`] allows one statement.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryLimits {
+    /// The most rows to return.
+    pub rows: usize,
+    /// The most bytes of texts and blobs to return. The first row is returned whatever its size,
+    /// because nobody could read it otherwise.
+    pub bytes: usize,
+    /// How long the statement may run.
+    pub time: Duration,
+}
+
+/// [`query_on_json`], for a statement that somebody typed: it may ask for a whole database, or
+/// never end. Returns the rows before the first that would pass `limits`, and whether there was
+/// one. No row is shortened, because a caller may write back what it read.
+///
+/// When the time is up, everything that `conn` is running is stopped, so let it run nothing else.
+///
+/// # Errors
+/// Those of [`query_on_json`], [`Error::TimeLimit`] when the statement still runs after
+/// `limits.time`, or [`Error::Io`] when the thread that watches the time can't be started.
+pub fn query_capped(
+    conn: &Connection,
+    sql: &str,
+    params: &[serde_json::Value],
+    limits: QueryLimits,
+) -> Result<(QueryResult, bool)> {
+    let bound = params.iter().map(value::to_sql_json).collect();
+    stop_after(conn, limits.time, || {
+        collect(conn, sql, bound, limits.rows, limits.bytes)
+    })
+}
+
 /// A database file's sidecar path — `<db>-wal`, `<db>-shm`. SQLite names them by appending to the
 /// whole file name (extension included), which is why this is a suffix on the file name rather
 /// than a change of extension.
@@ -545,21 +584,75 @@ fn query_bound(
     sql: &str,
     bound: Vec<rusqlite::types::Value>,
 ) -> Result<QueryResult> {
+    collect(conn, sql, bound, usize::MAX, usize::MAX).map(|(result, _)| result)
+}
+
+/// Run a statement and copy its rows, up to the first that is over a limit. Also returns whether
+/// there was one.
+fn collect(
+    conn: &Connection,
+    sql: &str,
+    bound: Vec<rusqlite::types::Value>,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<(QueryResult, bool)> {
     let mut stmt = conn.prepare(sql)?;
     let columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
 
     let mut collected = Vec::new();
+    let mut bytes = 0;
+    let mut cut = false;
     let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;
     while let Some(row) = rows.next()? {
-        let mut cells = Vec::with_capacity(columns.len());
-        for index in 0..columns.len() {
-            cells.push(value::to_json(row.get_ref(index)?));
+        let cells = (0..columns.len())
+            .map(|index| row.get_ref(index))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Measured before it is copied: a single cell can have a gigabyte.
+        bytes += cells
+            .iter()
+            .map(|cell| cell.as_bytes().map_or(0, <[u8]>::len))
+            .sum::<usize>();
+        cut = collected.len() >= max_rows || (bytes > max_bytes && !collected.is_empty());
+        if cut {
+            break;
         }
-        collected.push(cells);
+        collected.push(cells.into_iter().map(value::to_json).collect());
     }
-    Ok(QueryResult {
-        columns,
-        rows: collected,
+    Ok((
+        QueryResult {
+            columns,
+            rows: collected,
+        },
+        cut,
+    ))
+}
+
+/// Do `work`, and stop the statement that it runs on `conn` once `limit` has passed.
+fn stop_after<T>(
+    conn: &Connection,
+    limit: Duration,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let interrupt = conn.get_interrupt_handle();
+    std::thread::scope(|scope| {
+        // The scope waits for the thread, and the thread waits until this sender is dropped. The
+        // closure owns it, so that a panic in `work` drops it too and does not hang here.
+        let (_running, ended) = mpsc::channel::<()>();
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut wait = limit;
+            while ended.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+                interrupt.interrupt();
+                wait = INTERRUPT_EVERY;
+            }
+        })?;
+        work().map_err(|e| match e {
+            Error::Sqlite(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+            {
+                Error::TimeLimit(limit)
+            }
+            e => e,
+        })
     })
 }
 
@@ -891,6 +984,70 @@ mod tests {
             store.connect_readonly(None),
             Err(Error::NotFound(_))
         ));
+    }
+
+    const LIMITS: QueryLimits = QueryLimits {
+        rows: 1_000,
+        bytes: 80,
+        time: Duration::from_secs(60),
+    };
+
+    #[test]
+    fn a_capped_query_returns_the_first_rows_and_says_that_there_are_more() {
+        let conn = Connection::open_in_memory().expect("open");
+        for (rows, returned, truncated) in [
+            (100, 100, false),
+            (1_000, 1_000, false),
+            (5_000, 1_000, true),
+        ] {
+            let sql = "with recursive n(x) as (select 1 union all select x + 1 from n limit ?1)
+                       select x from n";
+            let (result, cut) =
+                query_capped(&conn, sql, &[serde_json::json!(rows)], LIMITS).expect("query");
+            assert_eq!(result.len(), returned, "of {rows}");
+            assert_eq!(result.rows[returned - 1], [returned], "of {rows}");
+            assert_eq!(cut, truncated, "of {rows}");
+        }
+    }
+
+    #[test]
+    fn a_capped_query_stops_before_the_row_that_passes_the_byte_limit() {
+        let conn = Connection::open_in_memory().expect("open");
+        for (row, returned) in [
+            // 20 bytes each, so that two rows fill the limit exactly.
+            ("zeroblob(20), 'éééééééééé'", 2),
+            // Nobody could read such a row if it did not come back.
+            ("zeroblob(81), 1", 1),
+        ] {
+            let three = format!("select {row} from (values (1), (2), (3))");
+            let (result, cut) = query_capped(&conn, &three, &[], LIMITS).expect("query");
+            assert_eq!(result.len(), returned, "{row}");
+            assert!(cut, "{row}");
+
+            let one = format!("select {row}");
+            let (result, cut) = query_capped(&conn, &one, &[], LIMITS).expect("query");
+            assert_eq!(result.len(), 1, "{row}");
+            assert!(!cut, "{row}");
+        }
+    }
+
+    #[test]
+    fn a_capped_query_is_stopped_when_its_time_is_up() {
+        let conn = Connection::open_in_memory().expect("open");
+        // Left alone it takes a minute or so, and then this test fails instead of hanging.
+        let sql = "with recursive n(x) as (select 1 union all select x + 1 from n limit 200000000)
+                   select count(*) from n";
+        // With no time at all, the first interrupt comes before the statement has started.
+        for time in [Duration::from_millis(100), Duration::ZERO] {
+            let stopped = query_capped(&conn, sql, &[], QueryLimits { time, ..LIMITS });
+            assert!(
+                matches!(stopped, Err(Error::TimeLimit(limit)) if limit == time),
+                "{time:?}: {stopped:?}"
+            );
+        }
+
+        let (next, _) = query_capped(&conn, "select 1", &[], LIMITS).expect("the next query");
+        assert_eq!(next.rows, [[1]]);
     }
 
     #[test]

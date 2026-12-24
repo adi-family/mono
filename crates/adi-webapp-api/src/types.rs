@@ -6970,6 +6970,9 @@ pub struct DbQueryResult {
     pub columns: Vec<String>,
     /// One entry per row, each aligned to `columns`.
     pub rows: Vec<Vec<serde_json::Value>>,
+    /// Whether the statement has more rows than these. An answer ends at 1,000 rows or 64 MB.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// `POST /api/db/exec` response — what a statement run for its effect did.

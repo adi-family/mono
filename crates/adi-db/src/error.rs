@@ -2,6 +2,7 @@
 //! [`adi_config::Error`], which it wraps — the same shape [`adi_tools`](adi_config) uses).
 
 use std::fmt;
+use std::time::Duration;
 
 /// The result type every fallible `adi-db` operation returns.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -19,6 +20,9 @@ pub enum Error {
     NotFound(String),
     /// SQLite refused the statement or the connection.
     Sqlite(rusqlite::Error),
+    /// The statement was stopped, because it still ran after the time that
+    /// [`QueryLimits`](crate::QueryLimits) gave it.
+    TimeLimit(Duration),
     /// A directory/file operation (creating `db/`, sizing a file, seeding the Bun client) failed.
     Io(std::io::Error),
 }
@@ -32,6 +36,12 @@ impl fmt::Display for Error {
             }
             Self::NotFound(path) => write!(f, "no database at {path}"),
             Self::Sqlite(e) => write!(f, "sqlite error: {e}"),
+            Self::TimeLimit(limit) => write!(
+                f,
+                "the statement was stopped after {limit:?}, the longest that one may run here; in \
+                 a terminal there is no limit: `adi-db query` for the shared databases, `sqlite3` \
+                 for any other file"
+            ),
             Self::Io(e) => write!(f, "db store I/O error: {e}"),
         }
     }
@@ -43,7 +53,7 @@ impl std::error::Error for Error {
             Self::Config(e) => Some(e),
             Self::Sqlite(e) => Some(e),
             Self::Io(e) => Some(e),
-            Self::InvalidProject(_) | Self::NotFound(_) => None,
+            Self::InvalidProject(_) | Self::NotFound(_) | Self::TimeLimit(_) => None,
         }
     }
 }

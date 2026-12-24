@@ -14,11 +14,12 @@ use adi_projects::Projects;
 use base64::Engine as _;
 
 use crate::types::{
-    DbColumnDto, DbExecResult, DbQueryResult, DbTableDto, FsBinaryContent, FsContent, FsCreate,
-    FsGitBaseContent, FsGitBaseRef, FsGitCommit, FsGitLog, FsGitLogRef, FsListing, FsRef,
-    FsSqliteQuery, FsSqliteRef, FsSqliteSchema, FsSqliteTables, FsWrite, FsWriteBinary,
+    DbColumnDto, DbExecResult, DbTableDto, FsBinaryContent, FsContent, FsCreate, FsGitBaseContent,
+    FsGitBaseRef, FsGitCommit, FsGitLog, FsGitLogRef, FsListing, FsRef, FsSqliteQuery, FsSqliteRef,
+    FsSqliteSchema, FsSqliteTables, FsWrite, FsWriteBinary,
 };
 
+use super::db::console_query;
 use super::files::{MAX_TEXT_BYTES, normalize_rel, parent_rel, save, version_of};
 use super::response::{FromBody, Response, clean, error, ok_json};
 
@@ -490,7 +491,7 @@ pub fn fs_sqlite_schema(store: &Projects, body: &[u8]) -> Response {
 }
 
 /// `POST /api/fs/sqlite/query` — run a read-only SQL query against an arbitrary SQLite file
-/// inside the ADI store.
+/// inside the ADI store. Its answer has the limits of [`db_query`](super::db_query).
 #[must_use]
 pub fn fs_sqlite_query(store: &Projects, body: &[u8]) -> Response {
     let req = require!(body, FsSqliteQuery);
@@ -503,13 +504,7 @@ pub fn fs_sqlite_query(store: &Projects, body: &[u8]) -> Response {
         Ok(c) => c,
         Err(e) => return Response::from(&e),
     };
-    match adi_db::query_on_json(&conn, &req.sql, &req.params) {
-        Ok(result) => ok_json(&DbQueryResult {
-            columns: result.columns,
-            rows: result.rows,
-        }),
-        Err(e) => Response::from(&e),
-    }
+    console_query(&conn, &req.sql, &req.params)
 }
 
 /// `POST /api/fs/sqlite/exec` — run a write/DDL statement against an arbitrary SQLite file
