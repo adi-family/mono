@@ -47,6 +47,17 @@ export const indexPollMs = 5_000;
 export const idleThreadPollMs = 5_000;
 export const busyThreadPollMs = 1_000;
 
+/**
+ * How often the sidebar reads one machine's custom chats. Rooms need the quick poll: this list is
+ * where their last message, order and running state come from, and serving it also makes the machine
+ * store agent replies to rooms nobody has open. An empty list can only gain the first room someone
+ * else creates, and `undefined` is a machine that has not answered, often because it is down.
+ * Neither is worth that many mesh round trips.
+ */
+export function customChatsPollMs(rooms: readonly unknown[] | undefined): number {
+  return rooms?.length ? 5_000 : 30_000;
+}
+
 export const indexPageSize = 100;
 export const projectPageSize = 3;
 export const agentPageSize = 3;

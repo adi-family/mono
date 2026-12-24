@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import type { Agent, Conversation } from "./app-chat";
+import { customChatsPollMs } from "./app-chat-queries";
 import {
   activeThreadConversations,
   conversationAge,
@@ -525,6 +526,13 @@ test("orderUnifiedSidebarItems interleaves pinned chats, custom chats, and agent
     orderUnifiedSidebarItems(items, persistedOrder, "project").map((item) => item.key),
     [pinnedNew, pinned1, room1, agentA, agentB],
   );
+});
+
+test("only a machine that has custom chats is asked for them every 5 s", () => {
+  assert.equal(customChatsPollMs([{ id: "cc-1" }]), 5_000);
+  assert.equal(customChatsPollMs([]), 30_000);
+  // A machine that has not answered yet, or is down.
+  assert.equal(customChatsPollMs(undefined), 30_000);
 });
 
 test("paginationTokens produces compact page lists with ellipses for long histories", () => {

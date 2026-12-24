@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { Filter, FolderKanban, MessageSquarePlus, Plus, Search, X } from "lucide-react";
 
@@ -8,7 +8,7 @@ import { Button, cn, useLocalStorageState } from "@design-system/ui";
 import { errorText } from "../lib/app-chat-errors";
 import type { Conversation } from "../lib/app-chat";
 import { useChatList } from "../lib/app-chat-list";
-import { chatQueryKeys, customChatRouteId } from "../lib/app-chat-queries";
+import { chatQueryKeys, customChatRouteId, customChatsPollMs } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
 import {
   agentRunningKey,
@@ -199,7 +199,7 @@ export function AppChatSidebar() {
     queries: customChatSources.map((source) => ({
       queryKey: chatQueryKeys.customChats(source),
       queryFn: ({ signal }: { signal: AbortSignal }) => listCustomChats(signal, source),
-      refetchInterval: 5_000,
+      refetchInterval: (query: Query<CustomChatSummary[]>) => customChatsPollMs(query.state.data),
       retry: false,
       initialData: () => savedCustomChats(source)?.data,
       initialDataUpdatedAt: () => savedCustomChats(source)?.savedAt,
