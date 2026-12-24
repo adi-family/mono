@@ -4,13 +4,14 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, RwLock, RwLockReadGuard, TryLockError, atomic::AtomicBool},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, TryLockError, atomic::AtomicBool},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use atomic_waker::AtomicWaker;
 use noq_udp::Transmit;
-use tokio::io::Interest;
+use tokio::{io::Interest, time::Sleep};
 use tracing::{debug, trace, warn};
 
 use super::IpFamily;
@@ -23,11 +24,17 @@ pub struct UdpSocket {
     send_waker: AtomicWaker,
     /// Set to true, when an error occurred, that means we need to rebind the socket.
     is_broken: AtomicBool,
+    /// Runs after a receiver failed to rebind the socket, until it may try again.
+    retry_delay: Mutex<Option<Pin<Box<Sleep>>>>,
 }
 
 /// UDP socket read/write buffer size (7MB). The value of 7MB is chosen as it
 /// is the max supported by a default configuration of macOS. Some platforms will silently clamp the value.
 const SOCKET_BUFFER_SIZE: usize = 7 << 20;
+
+/// How long a receiver waits after a failed attempt to rebind the socket, before the next one.
+const REBIND_RETRY_DELAY: Duration = Duration::from_millis(500);
+
 impl UdpSocket {
     /// Bind only Ipv4 on any interface.
     pub fn bind_v4(port: u16) -> io::Result<Self> {
@@ -78,22 +85,24 @@ impl UdpSocket {
     }
 
     /// Rebind the underlying socket.
+    ///
+    /// If this fails, the socket stays closed and [broken](Self::is_broken) until it can be
+    /// rebound. Every send tries that first, and fails if it cannot. A receive keeps trying at
+    /// intervals instead, and waits until it can.
     pub fn rebind(&self) -> io::Result<()> {
-        {
-            let mut guard = self.socket.write().unwrap();
-            guard.rebind()?;
+        let mut guard = self.socket.write().unwrap();
+        let res = guard.rebind();
 
-            // Clear errors
-            self.is_broken
-                .store(false, std::sync::atomic::Ordering::Release);
+        // Clear errors, or have the next caller try again
+        self.is_broken
+            .store(res.is_err(), std::sync::atomic::Ordering::Release);
 
-            drop(guard);
-        }
+        drop(guard);
 
-        // wakeup
+        // wakeup, after a failure too: what the others are waiting on is gone
         self.wake_all();
 
-        Ok(())
+        res
     }
 
     fn bind_raw(addr: impl Into<SocketAddr>) -> io::Result<Self> {
@@ -104,6 +113,7 @@ impl UdpSocket {
             recv_waker: AtomicWaker::default(),
             send_waker: AtomicWaker::default(),
             is_broken: AtomicBool::new(false),
+            retry_delay: Mutex::default(),
         })
     }
 
@@ -191,7 +201,13 @@ impl UdpSocket {
 
     /// Closes the socket, and waits for the underlying `libc::close` call to be finished.
     pub async fn close(&self) {
-        let socket = self.socket.write().unwrap().close();
+        let socket = {
+            let mut guard = self.socket.write().unwrap();
+            // Closed on purpose, so no send or receive may rebind it
+            self.is_broken
+                .store(false, std::sync::atomic::Ordering::Release);
+            guard.close()
+        };
         self.wake_all();
         if let Some((sock, _)) = socket {
             let std_sock = sock.into_std();
@@ -273,6 +289,33 @@ impl UdpSocket {
         Poll::Ready(guard)
     }
 
+    /// Get a read lock for the socket to receive from, waiting while the socket is broken.
+    ///
+    /// A failed rebind is not returned as an error, because a receiver could do nothing about it
+    /// but poll again. Doing that at once is a busy loop, and not doing it can leave the socket
+    /// closed for good: when nobody sends, nobody else tries to rebind it.
+    fn poll_recv_socket(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<RwLockReadGuard<'_, SocketState>> {
+        loop {
+            let guard = n0_future::ready!(self.poll_read_socket(&self.recv_waker, cx));
+            if !self.is_broken() {
+                return Poll::Ready(guard);
+            }
+            drop(guard);
+
+            // A send may rebind the socket before the delay is over
+            self.recv_waker.register(cx.waker());
+            if let Some(delay) = self.retry_delay.lock().unwrap().as_mut() {
+                n0_future::ready!(delay.as_mut().poll(cx));
+            }
+            let retry = self.maybe_rebind().is_err();
+            *self.retry_delay.lock().unwrap() =
+                retry.then(|| Box::pin(tokio::time::sleep(REBIND_RETRY_DELAY)));
+        }
+    }
+
     fn wake_all(&self) {
         self.recv_waker.wake();
         self.send_waker.wake();
@@ -290,16 +333,17 @@ impl UdpSocket {
 
         // Re-check after acquiring the write lock — another caller may have
         // already completed the rebind while we were waiting.
-        if !self.is_broken() {
-            return Ok(());
-        }
-
-        guard.rebind()?;
+        let res = if self.is_broken() {
+            guard.rebind()
+        } else {
+            Ok(())
+        };
         self.is_broken
-            .store(false, std::sync::atomic::Ordering::Release);
+            .store(res.is_err(), std::sync::atomic::Ordering::Release);
         drop(guard);
+        // Whoever found the lock taken waits for this, whatever came of the rebind
         self.wake_all();
-        Ok(())
+        res
     }
 
     /// Poll for writable
@@ -406,11 +450,7 @@ impl UdpSocket {
         meta: &mut [noq_udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         loop {
-            if let Err(err) = self.maybe_rebind() {
-                return Poll::Ready(Err(err));
-            }
-
-            let guard = n0_future::ready!(self.poll_read_socket(&self.recv_waker, cx));
+            let guard = n0_future::ready!(self.poll_recv_socket(cx));
             let (socket, state) = guard.try_get_connected()?;
 
             match socket.poll_recv_ready(cx) {
@@ -543,11 +583,7 @@ impl Future for RecvFut<'_, '_> {
         let Self { socket, buffer } = &mut *self;
 
         loop {
-            if let Err(err) = socket.maybe_rebind() {
-                return Poll::Ready(Err(err));
-            }
-
-            let guard = n0_future::ready!(socket.poll_read_socket(&socket.recv_waker, cx));
+            let guard = n0_future::ready!(socket.poll_recv_socket(cx));
             let (inner_socket, _state) = guard.try_get_connected()?;
 
             match inner_socket.poll_recv_ready(cx) {
@@ -593,11 +629,7 @@ impl Future for RecvFromFut<'_, '_> {
         let Self { socket, buffer } = &mut *self;
 
         loop {
-            if let Err(err) = socket.maybe_rebind() {
-                return Poll::Ready(Err(err));
-            }
-
-            let guard = n0_future::ready!(socket.poll_read_socket(&socket.recv_waker, cx));
+            let guard = n0_future::ready!(socket.poll_recv_socket(cx));
             let (inner_socket, _state) = guard.try_get_connected()?;
 
             match inner_socket.poll_recv_ready(cx) {
@@ -960,9 +992,6 @@ impl UdpSender {
                 return Poll::Ready(Err(err));
             }
 
-            let guard =
-                n0_future::ready!(this.socket.poll_read_socket(&this.socket.send_waker, cx));
-
             if this.fut.is_none() {
                 let socket = this.socket.clone();
                 this.fut.set(Some(Box::pin(async move {
@@ -982,6 +1011,9 @@ impl UdpSender {
             // If .writable() fails, propagate the error
             result?;
 
+            // Only taken now, because `poll_writable` takes the write lock when it has to rebind
+            let guard =
+                n0_future::ready!(this.socket.poll_read_socket(&this.socket.send_waker, cx));
             let (socket, state) = guard.try_get_connected()?;
             let result = socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
 
@@ -1212,6 +1244,128 @@ mod tests {
 
         assert_eq!(&buf[..n], b"hello");
         assert_eq!(from, sender_addr);
+
+        Ok(())
+    }
+
+    /// Keeps the port of `socket` taken, as a forked child does that inherited the socket.
+    fn hold_port(socket: &UdpSocket) -> io::Result<socket2::Socket> {
+        let guard = socket.socket.read().unwrap();
+        let (socket, _state) = guard.try_get_connected()?;
+        socket2::SockRef::from(socket).try_clone()
+    }
+
+    /// Has a test fail that would hang otherwise.
+    async fn in_time<T>(fut: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("must not hang")
+    }
+
+    #[tokio::test]
+    async fn test_send_retries_failed_rebind() -> TestResult {
+        let peer = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let peer_addr = peer.local_addr()?;
+        let socket = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let addr = socket.local_addr()?;
+
+        let held = hold_port(&socket)?;
+        assert!(socket.rebind().is_err());
+        assert!(socket.send_to(b"lost", peer_addr).await.is_err());
+
+        drop(held);
+        socket.send_to(b"hello", peer_addr).await?;
+        assert!(!socket.is_broken());
+
+        let mut buf = [0u8; 16];
+        let (n, from) = in_time(peer.recv_from(&mut buf)).await?;
+        assert_eq!(&buf[..n], b"hello");
+        assert_eq!(from, addr);
+
+        Ok(())
+    }
+
+    /// Nobody sends here, so the receiver is the only one who can bring the socket back.
+    #[tokio::test(start_paused = true)]
+    async fn test_recv_retries_failed_rebind() -> TestResult {
+        let peer = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let addr = socket.local_addr()?;
+
+        // A task of its own, so that nothing but a wakeup gets it polled.
+        let receiver = tokio::spawn({
+            let socket = socket.clone();
+            async move {
+                let mut buf = [0u8; 16];
+                let (n, _) = socket.recv_from(&mut buf).await?;
+                io::Result::Ok(buf[..n].to_vec())
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let held = hold_port(&socket)?;
+        assert!(socket.rebind().is_err());
+        // Ends halfway between two attempts.
+        tokio::time::sleep(REBIND_RETRY_DELAY * 5 / 2).await;
+        assert!(!receiver.is_finished(), "the failed rebind ended the recv");
+
+        drop(held);
+        socket.wake_all();
+        tokio::task::yield_now().await;
+        assert!(socket.is_closed(), "the next attempt was not due yet");
+
+        tokio::time::sleep(REBIND_RETRY_DELAY).await;
+        assert!(!socket.is_closed(), "the receiver gave up on the socket");
+
+        tokio::time::resume();
+        peer.send_to(b"hello", addr).await?;
+        assert_eq!(in_time(receiver).await??, b"hello");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_closed_socket_is_not_rebound() -> TestResult {
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let addr = socket.local_addr()?;
+        let held = hold_port(&socket)?;
+        assert!(socket.rebind().is_err());
+        assert!(socket.is_broken());
+
+        let receiver = tokio::spawn({
+            let socket = socket.clone();
+            async move { socket.recv_from(&mut [0u8; 16]).await }
+        });
+        tokio::task::yield_now().await;
+
+        socket.close().await;
+        drop(held);
+        assert!(socket.send_to(b"hello", addr).await.is_err());
+        assert!(socket.is_closed());
+        assert!(in_time(receiver).await?.is_err());
+
+        Ok(())
+    }
+
+    /// Waiting for a writable socket can include a rebind, which needs the lock for itself.
+    #[tokio::test]
+    async fn test_poll_send_waits_without_lock() -> TestResult {
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let transmit = Transmit {
+            destination: socket.local_addr()?,
+            ecn: None,
+            contents: b"hello",
+            segment_size: None,
+            src_ip: None,
+        };
+
+        let mut sender = socket.clone().create_sender();
+        // In place of the future that polls `poll_writable`.
+        sender.fut = Some(Box::pin(n0_future::future::poll_fn(move |_| {
+            assert!(socket.socket.try_write().is_ok(), "the lock is taken");
+            Poll::Ready(Ok(()))
+        })));
+        n0_future::future::poll_fn(|cx| Pin::new(&mut sender).poll_send(&transmit, cx)).await?;
 
         Ok(())
     }
