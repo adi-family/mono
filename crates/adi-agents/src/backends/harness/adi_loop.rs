@@ -64,8 +64,13 @@ const DEFAULT_MAX_TOKENS: u64 = 4096;
 /// budget as the reply, so a 4k cap routinely ends the turn mid-thought with an empty answer. The
 /// chat-completions dialects' default is roomier; an agent that sets `max_tokens` still wins.
 const OPENAI_DIALECT_DEFAULT_MAX_TOKENS: u64 = 16_384;
-/// A generous per-round ceiling — a local model can be slow, and a round is one blocking call.
+/// A generous per-request ceiling — a local model can be slow, and the whole reply is one blocking
+/// call.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
+/// The waits before a failed request is sent for the second time, and for the third and last.
+const RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
+/// The longest wait a `429` may name and have the turn sit it out rather than end on it.
+const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How many model round-trips one turn may spend *calling tools* before it is asked to wrap up.
 /// An agent's `max_turns` overrides it.
 ///
@@ -1697,32 +1702,132 @@ struct HttpCtx<'a> {
 /// POST `body` as JSON with the given extra headers, returning the decoded JSON response. A non-2xx
 /// status becomes a [`FailureReport`]: a sentence a person can act on, the provider's own body
 /// underneath it capped for the chat, and the whole thing uncapped in the run's log.
+///
+/// A turn is many of these, and what the rounds before a failed one did is work no later turn can
+/// pick up, so a failure that is likely to pass ([`Failed::retry_in`]) is retried here, after each
+/// of [`RETRY_PAUSES`]. A [`probe`] is not a turn. It asks how a backend is doing right now, and its
+/// first answer is the finding.
 fn post_json(
     url: &str,
     headers: &[(&str, &str)],
     body: &Value,
     ctx: &HttpCtx<'_>,
 ) -> Result<Value> {
+    let pauses: &[Duration] = if ctx.run.session.is_some() {
+        &RETRY_PAUSES
+    } else {
+        &[]
+    };
+    post_json_pausing(url, headers, body, ctx, pauses)
+}
+
+/// [`post_json`], trying once more after each of `pauses`.
+///
+/// Only the last failure is reported, and in the words it would have had alone: the backends' limit
+/// rules match on that text.
+fn post_json_pausing(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &Value,
+    ctx: &HttpCtx<'_>,
+    pauses: &[Duration],
+) -> Result<Value> {
     ensure_provider();
     let client = reqwest::blocking::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|e| Error::Process(format!("couldn't build HTTP client: {e}")))?;
-    let mut req = client.post(url).json(body);
-    for (name, value) in headers {
-        req = req.header(*name, *value);
+    let mut pauses = pauses.iter();
+    loop {
+        let mut req = client.post(url).json(body);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let failed = match exchange(req) {
+            Ok(text) => {
+                return serde_json::from_str(&text)
+                    .map_err(|e| Error::Process(format!("invalid JSON from {url}: {e}")));
+            }
+            Err(failed) => failed,
+        };
+        match pauses.next().and_then(|pause| failed.retry_in(*pause)) {
+            Some(wait) => std::thread::sleep(wait),
+            None => return Err(failed.into_error(ctx, url)),
+        }
     }
-    let resp = req
-        .send()
-        .map_err(|e| Error::Process(format!("request to {url} failed: {e}")))?;
+}
+
+/// Send one request and read what comes back to its end.
+fn exchange(req: reqwest::blocking::RequestBuilder) -> std::result::Result<String, Failed> {
+    let resp = req.send().map_err(Failed::Request)?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .map_err(|e| Error::Process(format!("reading response from {url} failed: {e}")))?;
-    if !status.is_success() {
-        return Err(http_status_error(ctx, url, status, &text));
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .map(Duration::from_secs);
+    let body = resp.text().map_err(Failed::Response)?;
+    if status.is_success() {
+        return Ok(body);
     }
-    serde_json::from_str(&text).map_err(|e| Error::Process(format!("invalid JSON from {url}: {e}")))
+    Err(Failed::Status {
+        status,
+        retry_after,
+        body,
+    })
+}
+
+/// What one request came to, short of a 2xx and its whole body.
+enum Failed {
+    /// No answer: the request never got there, or the connection closed on it.
+    Request(reqwest::Error),
+    /// An answer that broke off.
+    Response(reqwest::Error),
+    /// A whole answer, and not a 2xx one.
+    Status {
+        status: reqwest::StatusCode,
+        /// `Retry-After`, where it is a number of seconds. The date it may be instead is not read.
+        retry_after: Option<Duration>,
+        body: String,
+    },
+}
+
+impl Failed {
+    /// How long to wait before sending the same request again, or `None` where that is not worth
+    /// doing. `pause` is the wait where the provider asks for no longer one.
+    ///
+    /// A `429` is only worth it where it names a short wait. Without one it may as well be a spent
+    /// balance, which z.ai reports that way, and a conversation with another backend to move to
+    /// does so as soon as this one's failure is known. Retrying would only hold that up.
+    fn retry_in(&self, pause: Duration) -> Option<Duration> {
+        match self {
+            // A timeout has already cost the turn all of `HTTP_TIMEOUT`, and the other two are a
+            // request that is wrong as it stands.
+            Self::Request(e) | Self::Response(e) => {
+                let pointless = e.is_timeout() || e.is_builder() || e.is_redirect();
+                (!pointless).then_some(pause)
+            }
+            Self::Status {
+                status,
+                retry_after,
+                ..
+            } => match status.as_u16() {
+                408 | 500 | 502 | 503 | 504 | 529 => Some(pause),
+                429 => retry_after
+                    .filter(|wait| *wait <= LONGEST_RETRY_AFTER)
+                    .map(|wait| wait.max(pause)),
+                _ => None,
+            },
+        }
+    }
+
+    fn into_error(self, ctx: &HttpCtx<'_>, url: &str) -> Error {
+        match self {
+            Self::Request(e) => Error::Process(format!("request to {url} failed: {e}")),
+            Self::Response(e) => Error::Process(format!("reading response from {url} failed: {e}")),
+            Self::Status { status, body, .. } => http_status_error(ctx, url, status, &body),
+        }
+    }
 }
 
 /// A non-2xx response, turned into a report shaped like [`provider_shape_error`]'s: one sentence a
@@ -2197,6 +2302,11 @@ fn put_u64(map: &mut serde_json::Map<String, Value>, key: &str, value: Option<u6
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     fn args_for(provider: HarnessProvider) -> HarnessAdiArguments {
@@ -3073,6 +3183,298 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    /// The next connection to `listener`, with the request on it read to its last byte. Closing on
+    /// bytes nobody read would reset the connection, which can take the reply with it.
+    fn take_request(listener: &TcpListener) -> TcpStream {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut stream = BufReader::new(stream);
+        let mut length = 0;
+        let mut line = String::new();
+        while stream.read_line(&mut line).is_ok_and(|n| n > "\r\n".len()) {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().expect("a length");
+            }
+            line.clear();
+        }
+        let _ = std::io::copy(&mut stream.by_ref().take(length), &mut std::io::sink());
+        stream.into_inner()
+    }
+
+    /// A model provider on a local port. It answers one request after another with `replies`, each
+    /// sent as it stands with the connection closed behind it, and counts the requests.
+    fn provider(replies: Vec<String>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for reply in replies {
+                let mut stream = take_request(&listener);
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (url, asked)
+    }
+
+    fn http(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// One request of a turn whose files are in `agent_dir`, with no time between the attempts.
+    fn post_at_once(url: &str, agent_dir: &Path) -> Result<Value> {
+        let run = RunCtx::new(1, 1, Some((agent_dir, "conv")));
+        let ctx = HttpCtx {
+            provider: "openai",
+            model: "fixture-model",
+            messages: 1,
+            run: &run,
+            secret: None,
+        };
+        post_json_pausing(url, &[], &json!({}), &ctx, &[Duration::ZERO; 2])
+    }
+
+    fn report_of(agent_dir: &Path) -> Option<String> {
+        std::fs::read_to_string(agent_dir.join("conv.adi-loop-report.txt")).ok()
+    }
+
+    /// Every failure that tends to be over in a moment: a connection that closes before the answer
+    /// or in the middle of it, and the statuses that say "not just now". The request that gets
+    /// through is all the turn ever knows about, so nothing is reported for the ones before it.
+    #[test]
+    fn a_provider_that_fails_for_a_moment_is_asked_again() {
+        let store = scratch("retried");
+        std::fs::create_dir_all(store.dir()).expect("agent dir");
+        let mut blips: Vec<String> = [
+            "408 Request Timeout",
+            "500 Internal Server Error",
+            "502 Bad Gateway",
+            "503 Service Unavailable",
+            "504 Gateway Timeout",
+            "529 Overloaded",
+        ]
+        .map(|status| http(status, "", "{}"))
+        .to_vec();
+        blips.push(http("429 Too Many Requests", "Retry-After: 0\r\n", "{}"));
+        blips.push(String::new());
+        blips.push("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{\"id\":".to_string());
+
+        for blip in blips {
+            let (url, asked) = provider(vec![
+                blip.clone(),
+                blip.clone(),
+                http("200 OK", "", r#"{"id":"third"}"#),
+            ]);
+            let answer = post_at_once(&url, store.dir())
+                .unwrap_or_else(|e| panic!("gave up on {blip:?}: {e}"));
+            assert_eq!(answer["id"], "third", "{blip:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), 3, "{blip:?}");
+        }
+        assert_eq!(report_of(store.dir()), None);
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// What the same request would only be told again. A `429` is among them unless it names a
+    /// short wait: it is also how z.ai says that the balance is empty.
+    #[test]
+    fn a_refusal_that_would_be_repeated_is_not_asked_for_again() {
+        let store = scratch("not-retried");
+        for (status, headers) in [
+            ("400 Bad Request", ""),
+            ("401 Unauthorized", ""),
+            ("404 Not Found", ""),
+            ("422 Unprocessable Entity", ""),
+            ("501 Not Implemented", ""),
+            ("429 Too Many Requests", ""),
+            ("429 Too Many Requests", "Retry-After: 31\r\n"),
+            (
+                "429 Too Many Requests",
+                "Retry-After: Thu, 24 Dec 2026 12:00:00 GMT\r\n",
+            ),
+        ] {
+            let (url, asked) = provider(vec![
+                http(status, headers, "{}"),
+                http("200 OK", "", r#"{"id":"second"}"#),
+            ]);
+            let refused = post_at_once(&url, store.dir())
+                .expect_err(status)
+                .to_string();
+            assert!(refused.contains(&status[..3]), "{refused}");
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{status} {headers}");
+        }
+    }
+
+    /// A `429` is waited out for as long as it asks, and for no less than anything else is.
+    #[test]
+    fn the_wait_a_429_names_is_the_one_that_is_kept() {
+        let limited = |seconds| Failed::Status {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some(Duration::from_secs(seconds)),
+            body: String::new(),
+        };
+        let pause = Duration::from_secs(4);
+        assert_eq!(limited(30).retry_in(pause), Some(Duration::from_secs(30)));
+        assert_eq!(limited(1).retry_in(pause), Some(pause));
+        assert_eq!(limited(31).retry_in(pause), None);
+    }
+
+    fn client(timeout: Duration) -> reqwest::blocking::Client {
+        ensure_provider();
+        reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("client")
+    }
+
+    /// Waiting out a second timeout would cost the turn as much again, so one is enough, whether
+    /// the provider never said anything or stopped in the middle.
+    #[test]
+    fn a_request_that_timed_out_is_not_sent_again() {
+        let client = client(Duration::from_millis(100));
+        let silent = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", silent.local_addr().expect("addr"));
+        let unanswered = exchange(client.post(url)).expect_err("nobody answers");
+        assert_eq!(unanswered.retry_in(Duration::ZERO), None);
+
+        let stalling = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", stalling.local_addr().expect("addr"));
+        // What the thread returns lives as long as its handle, so the connection stays open.
+        let stalled = std::thread::spawn(move || {
+            let mut stream = take_request(&stalling);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{");
+            stream
+        });
+        let cut_short = exchange(client.post(url)).expect_err("the rest never comes");
+        assert_eq!(cut_short.retry_in(Duration::ZERO), None);
+        drop(stalled);
+    }
+
+    /// Nobody listening may be a server on its way back up. An address that is not one stays wrong.
+    #[test]
+    fn a_refused_connection_is_worth_another_try_and_a_bad_address_is_not() {
+        let client = client(HTTP_TIMEOUT);
+        // Not a port that was just let go of: another test may be given that one.
+        let refused = exchange(client.post("http://127.0.0.1:1")).expect_err("nobody is there");
+        assert_eq!(refused.retry_in(Duration::ZERO), Some(Duration::ZERO));
+        let unsendable = exchange(client.post("localhost/v1")).expect_err("no scheme");
+        assert_eq!(unsendable.retry_in(Duration::ZERO), None);
+    }
+
+    /// A failure that outlasts the retries is reported in the words it would have had without
+    /// them, because the backends' limit rules match on those. It is the last failure that is
+    /// reported, and the only one.
+    #[test]
+    fn a_failure_that_lasts_reads_as_it_would_have_unretried() {
+        let store = scratch("lasting");
+        std::fs::create_dir_all(store.dir()).expect("agent dir");
+        let down = |body: &str| http("503 Service Unavailable", "", body);
+        let (url, asked) = provider(vec![
+            down(r#"{"error":"first"}"#),
+            down(r#"{"error":"second"}"#),
+            down(r#"{"error":"third"}"#),
+            http("200 OK", "", "{}"),
+        ]);
+        let reported = post_at_once(&url, store.dir())
+            .expect_err("it never came back")
+            .to_string();
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        let report = report_of(store.dir()).expect("the full report");
+        assert!(report.contains("third"), "{report}");
+
+        let run = RunCtx::new(1, 1, Some((store.dir(), "conv")));
+        let ctx = HttpCtx {
+            provider: "openai",
+            model: "fixture-model",
+            messages: 1,
+            run: &run,
+            secret: None,
+        };
+        let unretried = http_status_error(
+            &ctx,
+            &url,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":"third"}"#,
+        );
+        assert_eq!(reported, unretried.to_string());
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// A probe asks how a backend is now, on a timer and at somebody's expense, so the first
+    /// answer is the finding even where a turn would have tried again.
+    #[test]
+    fn a_probe_is_one_request_whatever_comes_back() {
+        let (url, asked) = provider(vec![
+            http("503 Service Unavailable", "", "{}"),
+            http(
+                "200 OK",
+                "",
+                r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#,
+            ),
+        ]);
+        let arguments = [
+            ("provider".to_string(), json!("openai-compatible")),
+            ("base_url".to_string(), json!(url)),
+        ]
+        .into();
+        let refused = probe(&arguments, "fixture-model", "ok")
+            .expect_err("it is down")
+            .to_string();
+        assert!(refused.contains("503"), "{refused}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// A whole turn whose second request meets an overloaded provider. It ends in the answer, and
+    /// the call the model made before that is neither lost nor made twice.
+    #[test]
+    fn a_turn_outlives_a_provider_that_is_overloaded_for_a_moment() {
+        let store = scratch("overloaded");
+        let round = |message: &str| {
+            let body = format!(r#"{{"choices":[{{"message":{message}}}]}}"#);
+            http("200 OK", "", &body)
+        };
+        let (url, asked) = provider(vec![
+            round(
+                r#"{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"Nothing","arguments":"{}"}}]}"#,
+            ),
+            http("529 Overloaded", "", r#"{"error":"overloaded"}"#),
+            round(r#"{"role":"assistant","content":"done"}"#),
+        ]);
+        let agent = StoredAgent {
+            name: "worker".into(),
+            manifest: crate::AgentManifest {
+                backend: Some(crate::Backend::HarnessAdi),
+                arguments: HarnessAdiArguments {
+                    provider: Some(HarnessProvider::OpenaiCompatible),
+                    base_url: Some(url),
+                    model: Some("fixture-model".into()),
+                    ..HarnessAdiArguments::default()
+                },
+                ..crate::AgentManifest::default()
+            }
+            .to_stored()
+            .expect("stored manifest"),
+        };
+        let record = store
+            .create(&agent.name, crate::Backend::HarnessAdi, store.dir(), "")
+            .expect("create conversation");
+        store
+            .append_turn(&agent.name, &record.id, crate::store::user_turn("go"))
+            .expect("opening turn");
+
+        let mut log = Vec::new();
+        let answer = run_turn(&agent, store.dir(), &record.id, Vec::new(), &mut log)
+            .expect("one overloaded answer is not the turn's end");
+        assert_eq!(answer, "done");
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(adi_events::parse(&log).steps.len(), 1, "one call, once");
+        let _ = std::fs::remove_dir_all(store.dir());
     }
 
     /// Moonshot's chat-completions shape: an assistant message whose `content` is an empty
