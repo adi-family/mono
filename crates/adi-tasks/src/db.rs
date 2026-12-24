@@ -2,7 +2,7 @@
 //! mapping. Everything here is backend plumbing; the task-tree logic itself (effective status,
 //! cycle checks, id assignment) is pure and lives in [`crate::task`], over the whole-table
 //! [`TasksDoc`](crate::task::TasksDoc) this module loads and saves. See `lib.rs`'s module docs for
-//! why a whole-table load/mutate/save inside one transaction is the right shape at this scale.
+//! why a mutation loads the whole table but saves only what it changed, in one transaction.
 //!
 //! One file, not the shared `db/global.db`: for the same reason `adi-agents`' `sessions.db` is its
 //! own file (see that crate's `store/db.rs`) — platform bookkeeping has no business sitting where a
@@ -27,9 +27,9 @@ use crate::task::{Task, TaskComment, TasksDoc};
 /// from its start — and deletes it only when the last connection closes, which never happens while
 /// the app is up. Without a limit the file therefore stays as large as the largest backlog it ever
 /// held; with one, the first commit after the log starts over truncates the file to it. 16 MiB is
-/// more than the log holds in ordinary use (a checkpoint is due every 4 MB, and [`save`] rewriting
-/// the whole table is one transaction the table's size: 9 MB on the largest store measured), so
-/// only a backlog is cut back and an ordinary write still overwrites the file in place.
+/// more than the log holds in ordinary use (a checkpoint is due every 4 MB, and a mutation adds a
+/// few pages), so only a backlog is cut back and an ordinary write still overwrites the file in
+/// place.
 const PRAGMAS: &str = "\
     pragma busy_timeout = 5000;\n\
     pragma journal_mode = WAL;\n\
@@ -110,10 +110,13 @@ INSERT OR IGNORE INTO task_comment_next_id (id, value) VALUES (1, 0);
 /// applied separately so there is exactly one `execute_batch` to get the ordering right against.
 const OUTBOX_SCHEMA: &str = adi_events::outbox::SCHEMA;
 
-/// The columns of a task, in the order [`row_to_task`] reads them and [`insert_task`] writes them.
+/// The columns of a task, in the order [`row_to_task`] reads them and [`write_task`] binds them.
 const TASK_COLUMNS: &str = "id, title, details, status, project, cwd, parent, tag, assignee, \
                              created_at, updated_at, input, output_schema, result, workflow_run, \
                              step_key, give_up_reason";
+
+/// The parameters [`write_task`] binds, one for each of [`TASK_COLUMNS`].
+const TASK_PARAMS: &str = "?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17";
 
 // One connection per thread per database — see adi-agents' `sessions.db` for the measurement that
 // justifies caching rather than opening fresh each call.
@@ -250,39 +253,111 @@ pub(crate) fn is_empty(tx: &Connection) -> Result<bool, Error> {
     .map_err(|e| sql_err("check for existing tasks in", e))
 }
 
-/// Replace the whole stored state with `doc` inside `tx` — a full delete-then-reinsert, the same
-/// cost shape as the `tasks.json` this replaced rewriting itself whole on every mutation, now
-/// inside one transaction so a write that crosses it with another process's is serialized rather
-/// than lost. Fine at the scale a task tree actually reaches; see `lib.rs`'s module docs.
+/// Replace the whole stored state with `doc` inside `tx`, a full delete-then-reinsert. For the
+/// legacy import alone, which brings a whole document to a store holding nothing: it writes as much
+/// as the table holds, so a mutation goes through [`save_changes`].
 pub(crate) fn save(tx: &Connection, doc: &TasksDoc) -> Result<(), Error> {
     tx.execute("DELETE FROM tasks", [])
         .map_err(|e| sql_err("clear the task table in", e))?;
     for task in &doc.tasks {
         insert_task(tx, task)?;
     }
-    tx.execute(
-        "UPDATE task_next_id SET value = ?1 WHERE id = 1",
-        [doc.next_id],
-    )
-    .map_err(|e| sql_err("write the next-id counter in", e))?;
+    write_next_id(tx, doc.next_id)?;
     tx.execute("DELETE FROM task_seq", [])
         .map_err(|e| sql_err("clear the per-project counters in", e))?;
     for (key, value) in &doc.seq {
-        tx.execute(
-            "INSERT INTO task_seq (key, value) VALUES (?1, ?2)",
-            rusqlite::params![key, value],
-        )
-        .map_err(|e| sql_err("write the per-project counters in", e))?;
+        write_seq(tx, key, *value)?;
     }
     Ok(())
 }
 
-fn insert_task(tx: &Connection, task: &Task) -> Result<(), Error> {
+/// Take the stored state from `before` to `after`, writing only the tasks and counters that differ.
+/// `before` must be what [`load`] returned in this same `tx`: the changes are worked out against it
+/// alone, and the tables are not read again to check.
+///
+/// Rows are deleted, then updated, then inserted. The unique index on step ids is checked as each
+/// row is written, not at commit, so a task that gives a step id up has to go before the one that
+/// takes it. Two kept tasks trading theirs would still collide, but a step id is fixed when its
+/// task is created. A project's counter is only ever added or raised, so none has to be deleted.
+pub(crate) fn save_changes(
+    tx: &Connection,
+    before: &TasksDoc,
+    after: &TasksDoc,
+) -> Result<(), Error> {
+    let mut stored: HashMap<&str, &Task> = before
+        .tasks
+        .iter()
+        .map(|task| (task.id.as_str(), task))
+        .collect();
+    let mut changed = Vec::new();
+    let mut added = Vec::new();
+    for task in &after.tasks {
+        // Taken out of the map, not just looked up: a second task under one id then finds nothing
+        // and becomes an insert, which the primary key refuses. Looked up, it would pass for a
+        // change to the first and silently overwrite it.
+        match stored.remove(task.id.as_str()) {
+            Some(same) if same == task => {}
+            Some(_) => changed.push(task),
+            None => added.push(task),
+        }
+    }
+    for id in stored.into_keys() {
+        tx.execute("DELETE FROM tasks WHERE id = ?1", [id])
+            .map_err(|e| sql_err("delete a row from", e))?;
+    }
+    for task in changed {
+        update_task(tx, task)?;
+    }
+    for task in added {
+        insert_task(tx, task)?;
+    }
+    if after.next_id != before.next_id {
+        write_next_id(tx, after.next_id)?;
+    }
+    for (key, value) in &after.seq {
+        if before.seq.get(key) != Some(value) {
+            write_seq(tx, key, *value)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_next_id(tx: &Connection, value: u64) -> Result<(), Error> {
+    tx.execute("UPDATE task_next_id SET value = ?1 WHERE id = 1", [value])
+        .map_err(|e| sql_err("write the next-id counter in", e))?;
+    Ok(())
+}
+
+fn write_seq(tx: &Connection, key: &str, value: u64) -> Result<(), Error> {
     tx.execute(
-        &format!(
-            "INSERT INTO tasks ({TASK_COLUMNS}) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
-        ),
+        "INSERT INTO task_seq (key, value) VALUES (?1, ?2) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![key, value],
+    )
+    .map_err(|e| sql_err("write the per-project counters in", e))?;
+    Ok(())
+}
+
+fn insert_task(tx: &Connection, task: &Task) -> Result<(), Error> {
+    write_task(
+        tx,
+        &format!("INSERT INTO tasks ({TASK_COLUMNS}) VALUES ({TASK_PARAMS})"),
+        task,
+    )
+}
+
+fn update_task(tx: &Connection, task: &Task) -> Result<(), Error> {
+    write_task(
+        tx,
+        &format!("UPDATE tasks SET ({TASK_COLUMNS}) = ({TASK_PARAMS}) WHERE id = ?1"),
+        task,
+    )
+}
+
+/// Run `sql`, an insert or update of one whole row, with `task` bound to its [`TASK_PARAMS`].
+fn write_task(tx: &Connection, sql: &str, task: &Task) -> Result<(), Error> {
+    tx.execute(
+        sql,
         rusqlite::params![
             task.id,
             task.title,

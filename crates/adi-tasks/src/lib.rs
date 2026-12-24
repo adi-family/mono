@@ -8,17 +8,20 @@
 //! `done` / `archived`) is *computed* from that stored state plus its direct children, never
 //! persisted — an open task is `blocked` while any direct child is still open, else `ready`.
 //!
-//! # Why one transaction around a whole-table load/mutate/save
+//! # Why one transaction around a whole-table load and a save of the changes
 //!
 //! `tasks.json` used to be read whole, edited in memory, and written back whole with no lock at
 //! all — two processes racing a mutation could each save over the other's edit. Every mutation
 //! here instead opens one SQLite transaction (`BEGIN IMMEDIATE`, set as the connection's default),
 //! loads the very same whole-table working set the JSON document used to be (`TasksDoc`), mutates
-//! it with the exact same pure helpers in the private `task` module, and saves it back before
-//! committing. SQLite's own writer lock makes that atomic across processes — a second writer
-//! blocks until the first commits, rather than clobbering it — at the cost of a full
-//! delete-then-reinsert on every save, which is no heavier than the whole-file rewrite it replaces
-//! at the size a task tree actually reaches.
+//! a copy of it with the exact same pure helpers in the private `task` module, and saves what
+//! changed before committing. SQLite's own writer lock makes that atomic across processes — a
+//! second writer blocks until the first commits, rather than clobbering it.
+//!
+//! The save compares the mutated copy with what was loaded and writes only the rows that differ,
+//! which for most mutations is one. Nothing prunes finished tasks, so a save that rewrote the
+//! table whole would put the store's entire history through the write-ahead log on every edit,
+//! with every other writer waiting for it.
 //!
 //! A read stays out of that queue. `list`, `get`, `find_step` and `list_comments` load what they
 //! need inside a deferred transaction instead, which under WAL is a snapshot of the last commit
@@ -159,10 +162,10 @@ impl Tasks {
     }
 
     /// Run `f` over the whole-table working set inside one write transaction: load the current
-    /// state, let `f` mutate it, save it back, and commit — all atomically, so no other writer's
-    /// transaction can interleave. See the module docs for why this is one transaction rather than
-    /// three. A waiting `tasks.json` is dealt with first, in [`migrate`](Self::migrate)'s own
-    /// transaction.
+    /// state, let `f` mutate it, save what it changed, and commit — all atomically, so no other
+    /// writer's transaction can interleave. See the module docs for why this is one transaction
+    /// rather than three. A waiting `tasks.json` is dealt with first, in
+    /// [`migrate`](Self::migrate)'s own transaction.
     ///
     /// `f` also returns the [`EventRecord`](adi_events::EventRecord) describing the mutation, and
     /// that record is written into this store's local outbox table **inside the same
@@ -183,9 +186,10 @@ impl Tasks {
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| db::sql_err("begin a transaction in", e))?;
-        let mut doc = db::load(&tx)?;
+        let before = db::load(&tx)?;
+        let mut doc = before.clone();
         let (result, record) = f(&mut doc)?;
-        db::save(&tx, &doc)?;
+        db::save_changes(&tx, &before, &doc)?;
         adi_events::outbox::write(&tx, &record.name, &record.payload)
             .map_err(|e| Error::Store(e.into()))?;
         tx.commit()
@@ -766,7 +770,8 @@ impl Tasks {
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| db::sql_err("begin a transaction in", e))?;
-        let mut doc = db::load(&tx)?;
+        let before = db::load(&tx)?;
+        let mut doc = before.clone();
         let Some(idx) = doc.tasks.iter().position(|t| t.id == id) else {
             return Err(Error::NotFound(id.to_string()));
         };
@@ -777,7 +782,7 @@ impl Tasks {
             }
         }
         doc.tasks.remove(idx);
-        db::save(&tx, &doc)?;
+        db::save_changes(&tx, &before, &doc)?;
         db::delete_comments_for_task(&tx, id)?;
         let record = Self::record_of(&TaskDeleted::new(id))?;
         adi_events::outbox::write(&tx, &record.name, &record.payload)
@@ -1663,6 +1668,355 @@ mod tests {
         );
     }
 
+    /// Remove what a finished test's stores left on disk.
+    fn discard(stores: &[&Tasks]) {
+        db::forget_connections();
+        for store in stores {
+            let _ = std::fs::remove_dir_all(store.config().root());
+        }
+    }
+
+    /// Have this thread's connection to `store` note each row it writes in the tables a save
+    /// covers, for [`rows_written`] to report. Triggers rather than `total_changes()`, which counts
+    /// the outbox's rows as well and cannot name the task a write went to.
+    fn note_writes(store: &Tasks) {
+        let conn = store.conn().expect("open");
+        conn.execute_batch("CREATE TEMP TABLE written (what TEXT NOT NULL)")
+            .expect("create the note table");
+        for (table, key) in [("tasks", "id"), ("task_next_id", "id"), ("task_seq", "key")] {
+            for (verb, row) in [("insert", "new"), ("update", "new"), ("delete", "old")] {
+                conn.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER {verb}_{table} AFTER {verb} ON main.{table} BEGIN \
+                         INSERT INTO written VALUES ('{verb} {table} ' || {row}.{key}); \
+                     END"
+                ))
+                .expect("create a trigger");
+            }
+        }
+    }
+
+    /// The rows written since the last call, sorted, each as `<verb> <table> <key>`.
+    fn rows_written(store: &Tasks) -> Vec<String> {
+        let conn = store.conn().expect("open");
+        let mut written = conn
+            .prepare("DELETE FROM written RETURNING what")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()
+            })
+            .expect("read the notes");
+        written.sort();
+        written
+    }
+
+    /// Nothing prunes finished tasks, so a mutation that wrote every row would cost the store's
+    /// whole history, and hold up every other writer for as long as that took.
+    #[test]
+    fn a_mutation_writes_only_the_rows_it_changes() {
+        let store = scratch("rows-written");
+        for n in 1..=50 {
+            mk(&store, &format!("task {n}"), None);
+        }
+        note_writes(&store);
+        let wrote = |call: &str, expected: &[&str]| {
+            assert_eq!(rows_written(&store), expected, "rows written by {call}");
+        };
+        let create_in_demo = |parent: &str| {
+            let project = Some("demo".into());
+            store
+                .create("x".into(), None, project, None, Some(parent.into()), None)
+                .expect("create in a project");
+        };
+        let update = |id: &str, patch: TaskPatch| {
+            store.update(id, patch).expect("update");
+        };
+
+        mk(&store, "another", None);
+        wrote("create", &["insert tasks t51", "update task_next_id 1"]);
+        create_in_demo("t1");
+        wrote(
+            "the first create in a project",
+            &["insert task_seq DEMO", "insert tasks DEMO-1"],
+        );
+        create_in_demo("DEMO-1");
+        wrote(
+            "the second create in a project",
+            &["insert tasks DEMO-2", "update task_seq DEMO"],
+        );
+        update(
+            "t7",
+            TaskPatch {
+                title: Some("renamed".into()),
+                ..TaskPatch::default()
+            },
+        );
+        wrote("an edit", &["update tasks t7"]);
+        update(
+            "t8",
+            TaskPatch {
+                parent: Some("DEMO-1".into()),
+                ..TaskPatch::default()
+            },
+        );
+        wrote("a reparent", &["update tasks t8"]);
+        store.complete("t7", None).expect("complete");
+        wrote("complete", &["update tasks t7"]);
+        store.reopen("t7").expect("reopen");
+        wrote("reopen", &["update tasks t7"]);
+        store.give_up("t9", "stuck").expect("give up");
+        wrote("give_up", &["update tasks t9"]);
+        store.archive("t1", true).expect("archive");
+        wrote(
+            "a cascading archive",
+            &[
+                "update tasks DEMO-1",
+                "update tasks DEMO-2",
+                "update tasks t1",
+                "update tasks t8",
+            ],
+        );
+        store.delete("DEMO-1").expect("delete");
+        wrote(
+            "a delete with two children",
+            &[
+                "delete tasks DEMO-1",
+                "update tasks DEMO-2",
+                "update tasks t8",
+            ],
+        );
+
+        discard(&[&store]);
+    }
+
+    /// Every cell of the tables a save covers, as SQLite holds it.
+    fn stored_cells(store: &Tasks) -> Vec<Vec<rusqlite::types::Value>> {
+        let conn = store.conn().expect("open");
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT * FROM tasks ORDER BY id",
+            "SELECT * FROM task_next_id",
+            "SELECT * FROM task_seq ORDER BY key",
+        ] {
+            let mut stmt = conn.prepare(sql).expect("prepare");
+            let columns = stmt.column_count();
+            let table = stmt
+                .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+                .expect("read a table");
+            rows.extend(table.map(|row| row.expect("read a row")));
+        }
+        rows
+    }
+
+    /// Make `doc` the whole of what `store` holds, the way the legacy import does.
+    fn save_in_full(store: &Tasks, doc: &TasksDoc) -> Result<()> {
+        let conn = store.conn()?;
+        let tx = conn.unchecked_transaction().expect("begin");
+        db::save(&tx, doc)?;
+        tx.commit().expect("commit");
+        Ok(())
+    }
+
+    /// A save writes only part of the document, and has to leave the tables as writing all of it
+    /// would. `doc` is what each call should have stored, kept from the views the calls return:
+    /// those are built before anything is saved, so they cannot repeat a mistake of the save's.
+    #[test]
+    fn every_mutation_leaves_the_tables_a_full_save_would() {
+        fn put(doc: &mut TasksDoc, view: TaskView) {
+            doc.tasks.retain(|t| t.id != view.task.id);
+            doc.tasks.push(view.task);
+        }
+        let whole = scratch("saved-in-full");
+        let store = scratch("saved-by-change");
+        let mut doc = TasksDoc::default();
+        let check = |call: &str, doc: &TasksDoc| {
+            save_in_full(&whole, doc).expect("save in full");
+            assert_eq!(stored_cells(&store), stored_cells(&whole), "after {call}");
+        };
+        let step = |key: &str| NewTask {
+            title: format!("step {key}"),
+            project: Some("demo".into()),
+            parent: Some("t1".into()),
+            input: Some(serde_json::json!({"topic": key})),
+            output_schema: Some(serde_json::json!({"type": "object"})),
+            workflow_run: Some("run1".into()),
+            step_key: Some(key.into()),
+            ..NewTask::default()
+        };
+
+        put(&mut doc, mk(&store, "root", None));
+        doc.next_id = 1;
+        check("create", &doc);
+        for (n, key) in (1..).zip(["plan", "build", "ship"]) {
+            put(&mut doc, store.create_full(step(key)).expect("create step"));
+            doc.seq.insert("DEMO".into(), n);
+            check("create_full", &doc);
+        }
+
+        let edited = TaskPatch {
+            title: Some("root, renamed".into()),
+            details: Some("at length".into()),
+            tag: Some("chore".into()),
+            assignee: Some("agent-1".into()),
+            cwd: Some("~/repos/thing".into()),
+            parent: None,
+        };
+        put(&mut doc, store.update("t1", edited).expect("update"));
+        check("update", &doc);
+
+        let result = Some(serde_json::json!({"ok": true}));
+        put(
+            &mut doc,
+            store.complete("DEMO-2", result).expect("complete"),
+        );
+        check("complete", &doc);
+
+        let reparented = TaskPatch {
+            parent: Some("DEMO-1".into()),
+            ..TaskPatch::default()
+        };
+        put(
+            &mut doc,
+            store.update("DEMO-2", reparented).expect("update"),
+        );
+        check("a reparent", &doc);
+
+        put(&mut doc, store.give_up("DEMO-3", "stuck").expect("give up"));
+        check("give_up", &doc);
+
+        assert!(matches!(
+            store.create_full(step("plan")),
+            Err(Error::DuplicateStepId(_))
+        ));
+        check("a refused step id", &doc);
+
+        store.delete("DEMO-1").expect("delete");
+        doc.tasks.retain(|t| t.id != "DEMO-1");
+        let orphan = doc.tasks.iter_mut().find(|t| t.id == "DEMO-2");
+        orphan.expect("the child").parent = Some("t1".into());
+        check("delete", &doc);
+
+        put(&mut doc, store.create_full(step("plan")).expect("recreate"));
+        doc.seq.insert("DEMO".into(), 4);
+        check("a step id freed by a delete and taken again", &doc);
+
+        let archived = store.archive("t1", true).expect("archive");
+        for task in &mut doc.tasks {
+            if task.status == TaskStatus::Open {
+                task.status = TaskStatus::Archived;
+                task.updated_at = archived.task.updated_at;
+            }
+        }
+        check("a cascading archive", &doc);
+
+        put(&mut doc, store.reopen("DEMO-3").expect("reopen"));
+        check("reopen", &doc);
+
+        discard(&[&store, &whole]);
+    }
+
+    /// A save is handed two documents, not the call that turned one into the other, so it is held
+    /// to a full save over edits no call makes as well: several rows at once, a step id passing
+    /// between tasks inside one save, and the two repeats the table itself has to refuse.
+    #[test]
+    fn a_save_agrees_with_a_full_save_on_edits_no_call_makes() {
+        fn step(id: &str, key: &str) -> Task {
+            Task {
+                id: id.into(),
+                workflow_run: Some("run1".into()),
+                step_key: Some(key.into()),
+                ..TaskView::example().task
+            }
+        }
+        type Edit = fn(&mut TasksDoc);
+        // Where a save has to refuse the edit, the last field is the step id its error names.
+        let edits: [(&str, Edit, Option<&str>); 6] = [
+            (
+                "removed, edited, left alone and added at once",
+                |doc| {
+                    doc.tasks.remove(0);
+                    doc.tasks[0].title = "edited".into();
+                    doc.tasks.push(step("t4", "d"));
+                    doc.next_id = 4;
+                    doc.seq.insert("NEW".into(), 1);
+                },
+                None,
+            ),
+            (
+                "a removed task's step id taken by a new one",
+                |doc| {
+                    doc.tasks.remove(0);
+                    doc.tasks.push(step("t4", "a"));
+                },
+                None,
+            ),
+            (
+                "a removed task's step id taken by an edited one",
+                |doc| {
+                    doc.tasks.remove(0);
+                    doc.tasks[0].step_key = Some("a".into());
+                },
+                None,
+            ),
+            (
+                "an edited task's step id taken by a new one",
+                |doc| {
+                    doc.tasks[0].step_key = Some("d".into());
+                    doc.tasks.push(step("t4", "a"));
+                },
+                None,
+            ),
+            (
+                "a repeated step id",
+                |doc| doc.tasks.push(step("t4", "a")),
+                Some("run1/a"),
+            ),
+            (
+                "a repeated id",
+                |doc| doc.tasks.push(step("t1", "d")),
+                Some("run1/d"),
+            ),
+        ];
+
+        // Stored last first, so that a listing is only in order if it was put in order.
+        let steps = TasksDoc {
+            next_id: 3,
+            seq: [("DEMO".to_string(), 7)].into(),
+            tasks: vec![step("t3", "c"), step("t2", "b"), step("t1", "a")],
+        };
+        let whole = scratch("edited-in-full");
+        let store = scratch("edited-by-change");
+        for (edit_name, edit, refused) in edits {
+            for side in [&store, &whole] {
+                save_in_full(side, &steps).expect("save the three steps");
+            }
+
+            let by_change = store.with_doc(|doc| {
+                edit(doc);
+                Ok(((), Tasks::record_of(&TaskDeleted::new("t1"))?))
+            });
+            let mut doc = db::load(&whole.conn().expect("open")).expect("load");
+            edit(&mut doc);
+            let in_full = save_in_full(&whole, &doc);
+
+            for outcome in [by_change, in_full] {
+                let step_id = match outcome {
+                    Ok(()) => None,
+                    Err(Error::DuplicateStepId(step_id)) => Some(step_id),
+                    Err(other) => panic!("{edit_name}: {other}"),
+                };
+                assert_eq!(step_id.as_deref(), refused, "{edit_name}");
+            }
+            assert_eq!(stored_cells(&store), stored_cells(&whole), "{edit_name}");
+            let listed = store.list(None, None, None, None).expect("list");
+            assert!(
+                listed.is_sorted_by(|a, b| a.order(b).is_lt()),
+                "{edit_name}: listed out of order"
+            );
+        }
+
+        discard(&[&store, &whole]);
+    }
+
     #[test]
     fn effective_status_derives_from_direct_children() {
         let store = scratch("effective");
@@ -2070,7 +2424,7 @@ mod tests {
         assert_eq!(c1.author.as_deref(), Some("agent-1"));
         assert_eq!(c2.author, None);
 
-        // Editing the task runs db::save (DELETE FROM tasks + reinsert); comments must survive.
+        // Editing the task writes its row again; comments, in a table of their own, must survive.
         store
             .update(
                 id,
