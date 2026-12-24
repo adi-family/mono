@@ -35,6 +35,7 @@ pub mod avatar;
 pub mod awaits;
 mod backend;
 mod backends;
+mod definitions;
 mod diagnostics;
 pub mod dispatch;
 mod error;
@@ -220,6 +221,9 @@ fn turn_gate(config: &Config) -> Result<TurnGuard> {
 #[derive(Clone)]
 pub struct Agents {
     config: Config,
+    /// The store's definitions as last parsed (see [`definitions`]), shared by every clone: the
+    /// control panel gives each of its pollers one, and they all read the same files.
+    definitions: std::sync::Arc<definitions::Definitions>,
     /// Where a leased turn's live value comes from (P1.8) —
     /// `None` for every `Agents` nothing has called [`Agents::with_lease_values`] on, which today
     /// is all of them: the real source is `adi-app`'s own in-memory `Lease` table, and that table
@@ -245,7 +249,7 @@ impl std::fmt::Debug for Agents {
             .field("config", &self.config)
             .field("lease_values", &self.lease_values.is_some())
             .field("lease_url", &self.lease_url)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -492,6 +496,7 @@ impl Agents {
     pub fn open() -> Self {
         Self {
             config: Config::open(),
+            definitions: std::sync::Arc::default(),
             lease_values: None,
             lease_url: None,
         }
@@ -501,6 +506,7 @@ impl Agents {
     pub fn with_config(config: Config) -> Self {
         Self {
             config,
+            definitions: std::sync::Arc::default(),
             lease_values: None,
             lease_url: None,
         }
@@ -547,6 +553,7 @@ impl Agents {
     fn clone_handle(&self) -> Self {
         Self {
             config: self.config.clone(),
+            definitions: std::sync::Arc::clone(&self.definitions),
             lease_values: self.lease_values.clone(),
             lease_url: self.lease_url.clone(),
         }
@@ -596,6 +603,7 @@ impl Agents {
             Err(e) => return Err(Error::Io(e)),
         };
 
+        let module = self.config.module(AGENTS_MODULE);
         let mut agents = Vec::new();
         // Read once for the whole listing rather than per definition: hydrating 80 agents would
         // otherwise re-read the backend registry 80 times to answer the same question.
@@ -614,7 +622,7 @@ impl Agents {
             if validate_name(name).is_err() {
                 continue;
             }
-            let mut manifest: StoredAgentManifest = self.agent_file(name).load()?;
+            let mut manifest = self.definitions.load(&module, name)?;
             if needs_runtime(&manifest) {
                 let catalog = match catalog.as_ref() {
                     Some(catalog) => catalog,
@@ -628,6 +636,7 @@ impl Agents {
             });
         }
         agents.sort_by(|a, b| a.name.cmp(&b.name));
+        self.definitions.keep_only(&agents);
         Ok(agents)
     }
 
@@ -775,11 +784,11 @@ impl Agents {
         catalog: &mut Option<BTreeMap<String, llm::LlmBackendManifest>>,
     ) -> Result<Option<StoredAgent>> {
         validate_name(name)?;
-        let file = self.agent_file(name);
-        if !file.exists() {
+        if !self.agent_file(name).exists() {
             return Ok(None);
         }
-        let mut manifest: StoredAgentManifest = file.load()?;
+        let module = self.config.module(AGENTS_MODULE);
+        let mut manifest = self.definitions.load(&module, name)?;
         // The runtime is not in the file from v3 on; it is the one on the backend at the head of
         // the chain, and this is where a definition gets it. Only when it is missing *and* there is
         // a chain to get it from, so an unmigrated definition costs nothing extra to read.

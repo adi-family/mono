@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-205 structs · 60 enums · 6 type aliases across 73 files.
+207 structs · 60 enums · 6 type aliases across 74 files.
 
 ## Index
 
@@ -32,6 +32,7 @@
 - [`src/backends/process/antigravity.rs`](#srcbackendsprocessantigravityrs) — `Continuation`
 - [`src/backends/process/codex.rs`](#srcbackendsprocesscodexrs) — `Continuation`
 - [`src/backends/shell.rs`](#srcbackendsshellrs) — `Shell`
+- [`src/definitions.rs`](#srcdefinitionsrs) — `Definitions`, `Parsed`
 - [`src/dispatch.rs`](#srcdispatchrs) — `Dispatched`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/events.rs`](#srceventsrs) — `AgentSaved`, `AgentDeleted`, `AgentRunStarted`, `AgentRunStopped`, `AgentRunFinished`, `AgentRunIdle`, `AgentRunWaitingOnUnlock`, `AgentSpawnRefused`, `AgentRunDeleted`, `AgentRunReported`, `AgentQuestionAsked`, `AgentQuestionAnswered`, `AgentGoalSet`, `AgentGoalNudged`, `AgentGoalClosed`, `AgentGoalMet`, `AgentGoalGivenUp`
@@ -1688,6 +1689,30 @@ pub(crate) struct Shell {
 
 ---
 
+## `src/definitions.rs`
+
+### struct `Definitions`
+
+What the definitions of one store parsed to, by agent name.
+
+```rust
+#[derive(Default)]
+pub(crate) struct Definitions {
+    parsed: Mutex<HashMap<String, Arc<Parsed>>>,
+}
+```
+
+### struct `Parsed`
+
+```rust
+struct Parsed {
+    text: Vec<u8>,
+    manifest: StoredAgentManifest,
+}
+```
+
+---
+
 ## `src/dispatch.rs`
 
 ### struct `Dispatched`
@@ -2164,6 +2189,7 @@ An on-disk agent registry.
 #[derive(Clone)]
 pub struct Agents {
     config: Config,
+    definitions: std::sync::Arc<definitions::Definitions>,
     lease_values: Option<std::sync::Arc<dyn LeaseValues>>,
     lease_url: Option<String>,
 }
