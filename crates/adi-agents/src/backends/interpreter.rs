@@ -84,6 +84,7 @@
 //! The tools are simply not declared there.
 
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -464,6 +465,21 @@ impl Interpreter {
         if let Some(live) = self.reach() {
             kill(&live);
         }
+        self.forget();
+    }
+
+    /// Remove the record of an interpreter that is not there any more, and the socket it names:
+    /// one that crashed, or that its own timer ended, had no time to clear that away.
+    fn forget(&self) {
+        let record = std::fs::read_to_string(&self.state).unwrap_or_default();
+        let record: Value = serde_json::from_str(&record).unwrap_or_default();
+        if let Some(socket) = record.get("socket").and_then(Value::as_str) {
+            let socket = Path::new(socket);
+            // Looked at first, because a cell can write to the record as well.
+            if std::fs::symlink_metadata(socket).is_ok_and(|meta| meta.file_type().is_socket()) {
+                clear_socket(socket);
+            }
+        }
         let _ = std::fs::remove_file(&self.state);
     }
 
@@ -540,7 +556,7 @@ impl Interpreter {
             .map_err(|e| format!("couldn't write the interpreter's source: {e}"))?;
         // Whatever was recorded is about an interpreter that is not there. Removed before the new
         // one starts, so the file that appears next can only be the new one's.
-        let _ = std::fs::remove_file(&self.state);
+        self.forget();
 
         // Emptied, not appended to: the TypeScript interpreter reads what its cells printed back
         // out of this file, and what an interpreter that is gone left in it is nobody's output.
@@ -690,8 +706,13 @@ fn kill(live: &Live) {
             libc::kill(-pid, libc::SIGKILL);
         }
     }
-    let _ = std::fs::remove_file(&live.socket);
-    if let Some(dir) = live.socket.parent() {
+    clear_socket(&live.socket);
+}
+
+/// Remove a socket, and the private directory that was made for it.
+fn clear_socket(socket: &Path) {
+    let _ = std::fs::remove_file(socket);
+    if let Some(dir) = socket.parent() {
         let _ = std::fs::remove_dir(dir);
     }
 }
@@ -1469,7 +1490,7 @@ mod tests {
             500,
         );
         conv.wait_for("started");
-        let pid = abandoned.pid;
+        let (pid, socket) = (abandoned.pid, abandoned.socket.clone());
         drop(abandoned);
 
         assert!(
@@ -1479,6 +1500,8 @@ mod tests {
         let next = conv.run("'ctypes' in globals()");
         assert!(next.replaced, "the model is told its variables are gone");
         assert_eq!(next.output, "False\n");
+        let made_for_it = socket.parent().expect("a directory of its own");
+        assert!(!made_for_it.exists(), "its socket stays in the temp folder");
     }
 
     /// A child that a cell forks can come to the end of the cell, just as its parent does. It ends
