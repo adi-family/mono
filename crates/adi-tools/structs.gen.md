@@ -4,14 +4,14 @@
 
 > Register, edit, and run adi tools: user CLIs (sh/ts) created in-store or linked by path, one directory per tool under ~/.adi/mono/tools, each exposed as a .bin/<name> shim agents can run. Pure library.
 
-6 structs · 1 enum · 1 type alias across 6 files.
+8 structs · 1 enum · 1 type alias across 6 files.
 
 ## Index
 
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/help.rs`](#srchelprs) — `ToolHelp`
 - [`src/lib.rs`](#srclibrs) — `Tools`
-- [`src/run.rs`](#srcrunrs) — `RunOutput`
+- [`src/run.rs`](#srcrunrs) — `RunOutput`, `Drain`, `Kept`
 - [`src/system.rs`](#srcsystemrs) — `SystemTool`
 - [`src/tool.rs`](#srctoolrs) — `Manifest`, `Tool`
 
@@ -91,6 +91,29 @@ The captured result of a one-off tool run — what the ▶ Run button shows.
 pub struct RunOutput {
     pub code: Option<i32>,
     pub output: String,
+}
+```
+
+### struct `Drain`
+
+One stream of a running tool, being read on a thread of its own.
+
+```rust
+struct Drain {
+    kept: Arc<Mutex<Kept>>,
+    reader: JoinHandle<()>,
+}
+```
+
+### struct `Kept`
+
+The first `MAX_CAPTURE` bytes of a stream.
+
+```rust
+#[derive(Default)]
+struct Kept {
+    bytes: Vec<u8>,
+    cut: bool,
 }
 ```
 

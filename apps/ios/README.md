@@ -201,10 +201,12 @@ never consulted when opening: the node decides every request on its own copy (§
 **A port per service, not one gateway.** On a Mac the front door owns `*.n.adi` and hands the
 gateway a `Host` to parse. Nothing on an unjailbroken iPhone can make `n.adi` resolve without a
 Network Extension, so there is no hostname to route on. Instead each `(node, service)` gets its own
-loopback listener and the target is fixed when the listener is bound. That preserves what §4 exists
-to protect — a service is one origin — so relative URLs, cookies, `localStorage` and WebSocket
-upgrades all behave normally. The ports are recorded and re-used across launches
-(`viewer::ports`), because an origin that moved would drop the page's stored state every time.
+loopback listener, and the target belongs to the listener rather than being read off each request.
+That preserves what §4 exists to protect — a service is one origin — so relative URLs, cookies,
+`localStorage` and WebSocket upgrades all behave normally. The ports are recorded and re-used across
+launches (`viewer::ports`), because an origin that moved would drop the page's stored state every
+time. For the same reason a port outlives the pairing: a machine that is forgotten and paired again
+under the same name comes back on the port it had.
 
 The node therefore sees `Host: 127.0.0.1:<port>`. That is correct rather than a compromise: §3
 forbids rewriting `Host` so that a node's absolute redirects land back on the origin the browser is

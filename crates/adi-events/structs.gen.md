@@ -215,7 +215,9 @@ Add to a tracing registry to persist warnings and errors from a service and its 
 pub struct DiagnosticLayer {
     store: Events,
     source: String,
+    pub(crate) wait: Duration,
     repeats: Mutex<RepeatLimiter>,
+    dropped: AtomicU64,
 }
 ```
 

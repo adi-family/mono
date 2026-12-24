@@ -13,8 +13,8 @@
 //! resolve without a Network Extension — so there is no hostname to parse and the host-based
 //! gateway has nothing to work with.
 //!
-//! Instead each `(node, service)` pair gets its **own loopback listener**, and the target is fixed
-//! when the listener is bound rather than read off each request. That keeps the one property §4
+//! Instead each `(node, service)` pair gets its **own loopback listener**, and the target belongs
+//! to the listener rather than being read off each request. That keeps the one property §4
 //! exists to protect: a service is still exactly one origin, so relative URLs, cookies,
 //! `localStorage` and WebSocket upgrades all behave as they do anywhere else. It is also why
 //! [`ports`] persists the port it picked — an origin that changed port between launches would drop
@@ -241,6 +241,19 @@ struct Health {
     reconnect_began: Option<Instant>,
 }
 
+/// A loopback port handed out this run, and the machine behind it.
+///
+/// The machine can change: a name is forgotten and then paired with another key, so the listener
+/// reads `target` again for every connection. The port must not, because it is the page's origin.
+/// That is why the listener of a forgotten machine is kept: one told to stop could still hold the
+/// port when the name is opened again, and [`ports::bind_stable`] would then move the service.
+#[derive(Debug)]
+struct Route {
+    port: u16,
+    /// `None` once the machine was forgotten, until [`Viewer::open`] finds the name paired again.
+    target: watch::Sender<Option<EndpointId>>,
+}
+
 /// Everything shared with the spawned tasks.
 #[derive(Debug)]
 struct Shared {
@@ -274,7 +287,7 @@ struct Shared {
     /// Pairings not yet collected by the UI.
     pairings: Mutex<Vec<Paired>>,
     /// `(node, service)` → the loopback port serving it, for listeners already bound this run.
-    open: Mutex<HashMap<(String, String), u16>>,
+    open: Mutex<HashMap<(String, String), Route>>,
 }
 
 impl Shared {
@@ -616,7 +629,9 @@ impl Viewer {
     /// The loopback port serving `service` on `node`, binding a listener if this is the first ask.
     ///
     /// Idempotent: asking twice returns the same port, and the port survives across launches (see
-    /// [`ports`]) so the page's origin — and everything the browser keyed to it — stays put.
+    /// [`ports`]) so the page's origin — and everything the browser keyed to it — stays put. Who is
+    /// behind it is looked up on every ask, because a machine that was forgotten and paired again
+    /// under the same name has a new key.
     ///
     /// # Errors
     /// If the node is not paired, or no loopback port can be bound.
@@ -625,41 +640,37 @@ impl Viewer {
             protocol::is_service_name(service),
             "{service:?} is not a service name (one or more lowercase DNS labels, `app.nosh`)"
         );
-        let route = (node.to_string(), service.to_string());
-        if let Some(port) = self
+        // Held to the end: a `forget` between the key being read and the route being pointed at it
+        // would be undone.
+        let mut open = self
             .shared
             .open
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&route)
-        {
-            return Ok(*port);
-        }
-
-        // Resolved now rather than per request: a listener is bound to one node, so a node
-        // forgotten later should stop answering, not silently start reaching a re-used petname.
+            .unwrap_or_else(PoisonError::into_inner);
         let key = FleetRegistry::load()?
             .key_of(node)
             .with_context(|| format!("no node called {node:?} is paired with this phone"))?;
+        let route = (node.to_string(), service.to_string());
+        if let Some(bound) = open.get(&route) {
+            bound.target.send_replace(Some(key));
+            return Ok(bound.port);
+        }
 
         let listener = self
             .rt
             .block_on(ports::bind_stable(node, service))
             .with_context(|| format!("binding a local port for {service}.{node}"))?;
         let port = listener.local_addr()?.port();
+        let target = watch::Sender::new(Some(key));
 
         self.rt.spawn(serve_service(
             listener,
             port,
             Arc::clone(&self.shared),
-            key,
+            target.subscribe(),
             service.to_string(),
         ));
-        self.shared
-            .open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(route, port);
+        open.insert(route, Route { port, target });
         info!(%node, %service, port, "serving a node's service on loopback");
         Ok(port)
     }
@@ -721,9 +732,10 @@ impl Viewer {
 
     /// Unpair `node`: drop its record, so nothing here can reach it again without a fresh pairing.
     ///
-    /// The listeners already bound for it keep their ports but stop resolving — that is what the
-    /// re-check in [`serve_service`] is for. The node also keeps *its* record of us until its
-    /// operator revokes it; unpairing is local, like every other name decision in §2.
+    /// The ports already handed out for it stay bound, and tell whoever asks from now on that the
+    /// node is no longer paired (see [`Route`]). A connection already carried to it is left to end by
+    /// itself. The node also keeps *its* record of us until its operator revokes it; unpairing is
+    /// local, like every other name decision in §2.
     ///
     /// # Errors
     /// Any error reading or writing the fleet registry.
@@ -732,6 +744,16 @@ impl Viewer {
         let removed = registry.nodes.remove(node).is_some();
         if removed {
             registry.save()?;
+            let open = self
+                .shared
+                .open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for ((petname, _), route) in open.iter() {
+                if petname == node {
+                    route.target.send_replace(None);
+                }
+            }
             info!(%node, "unpaired");
         }
         Ok(removed)
@@ -1081,7 +1103,7 @@ fn serve_service(
     mut listener: TcpListener,
     port: u16,
     shared: Arc<Shared>,
-    key: EndpointId,
+    target: watch::Receiver<Option<EndpointId>>,
     service: String,
 ) -> impl Future<Output = ()> + Send {
     let mut shutdown = shared.shutdown.subscribe();
@@ -1099,9 +1121,10 @@ fn serve_service(
                 accepted = listener.accept() => match accepted {
                     Ok((tcp, _)) => {
                         let shared = Arc::clone(&shared);
+                        let target = *target.borrow();
                         let service = service.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = proxy_one(tcp, &shared, key, &service).await {
+                            if let Err(e) = proxy_one(tcp, &shared, target, &service).await {
                                 debug!(%service, error = %e, "request ended with an error");
                             }
                         });
@@ -1269,15 +1292,26 @@ async fn open_stream(
 /// One browser connection: a pooled stream to the node, the service label, then raw bytes.
 ///
 /// Note what is *missing* compared to the front door's gateway: it reads the request head to find a
-/// `Host` to route on, and must then forward those bytes verbatim. Here the target was fixed when
-/// the listener was bound, so not one byte of the request is parsed — the browser's bytes go
-/// straight through, which is also why a WebSocket upgrade needs no special case.
+/// `Host` to route on, and must then forward those bytes verbatim. Here the target comes with the
+/// listener, so not one byte of the request is parsed — the browser's bytes go straight through,
+/// which is also why a WebSocket upgrade needs no special case.
 async fn proxy_one(
     mut tcp: TcpStream,
     shared: &Arc<Shared>,
-    key: EndpointId,
+    target: Option<EndpointId>,
     service: &str,
 ) -> anyhow::Result<()> {
+    let Some(key) = target else {
+        debug!(%service, "the node behind this port was forgotten");
+        return gateway_error(
+            &mut tcp,
+            "This node is no longer paired with this phone.",
+            "Pair it again to open it.",
+            Retry::Never,
+        )
+        .await;
+    };
+
     // Everything up to the first byte of HTTP is bounded (see [`STEP_TIMEOUT`]); the splice that
     // follows is not, because by then the two ends are talking and a long-lived stream — a
     // WebSocket, a log tail — is the point rather than a stall.
@@ -1330,7 +1364,7 @@ enum Retry {
     /// The node could not be reached. That passes — the phone finds a network, the machine wakes —
     /// and a page that needed a person to reload it would sit there after it had.
     Soon,
-    /// The node answered, and the answer was no. Asking again changes nothing.
+    /// The node refused, or this phone has forgotten it. Asking again changes nothing.
     Never,
 }
 
@@ -1588,7 +1622,7 @@ mod tests {
             listener,
             port,
             Arc::clone(shared),
-            node.id(),
+            watch::Sender::new(Some(node.id())).subscribe(),
             "app".to_string(),
         ));
         port
@@ -1602,11 +1636,11 @@ mod tests {
         tcp.write_all(b"GET / HTTP/1.1\r\nHost: phone\r\n\r\n")
             .await
             .expect("the request is written");
-        let mut reply = String::new();
-        tcp.read_to_string(&mut reply)
-            .await
-            .expect("the reply is read");
-        reply
+        let mut reply = Vec::new();
+        // Not `expect`: an error page is sent with the request unread, and closing such a socket
+        // ends it in a reset instead of an EOF, after every byte of the page.
+        let _ = tcp.read_to_end(&mut reply).await;
+        String::from_utf8(reply).expect("the reply is text")
     }
 
     /// `body`, or a failure that names what never happened instead of hanging the test run.
@@ -1908,6 +1942,82 @@ mod tests {
                 .expect("the port accepts again");
         }
         drop(held);
+    }
+
+    /// A reinstalled machine has a new key. It is forgotten, and paired again under the name it had:
+    /// its ports must lead to nobody in between, and to the new machine afterwards.
+    ///
+    /// [`Viewer::open`] and [`Viewer::forget`] use the store under `$HOME`, and that belongs to the
+    /// whole process. So the body runs in one of its own: this test, started again with a new home.
+    #[test]
+    fn a_port_follows_its_machine_s_name_through_a_forget_and_a_new_pairing() {
+        const NAME: &str =
+            "viewer::tests::a_port_follows_its_machine_s_name_through_a_forget_and_a_new_pairing";
+        const ALONE: &str = "ADI_MESH_FFI_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let home = tempfile::tempdir().expect("a temp home");
+            let ran = std::process::Command::new(std::env::current_exe().expect("this binary"))
+                .args(["--exact", NAME])
+                .env(ALONE, "1")
+                .env("HOME", home.path())
+                // An absolute one, from the developer's shell, would lead out of that home.
+                .env("ADI_DIR", ".adi")
+                .output()
+                .expect("the test starts again");
+            let said = String::from_utf8_lossy(&ran.stdout);
+            // The count too: a name that matches no test is a success with none run.
+            assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        let (old, new, desk) = rt.block_on(async { (node().await, node().await, node().await) });
+        let fleet = vec![at(&old), at(&new), at(&desk)];
+        let shared = viewer(move || fleet.clone());
+        let key = rt.block_on(started(&shared)).endpoint.id();
+        let phone = Viewer { rt, shared, key };
+        let pair = |node: &Endpoint, name: &str| {
+            let mut registry = FleetRegistry::load().expect("the registry is read");
+            assert_eq!(registry.pair(&node.id(), name).petname(), Some(name));
+            registry.save().expect("the registry is written");
+        };
+        let open = |name: &str, service: &str| phone.open(name, service).expect("a port");
+        let ask = |port: u16| phone.rt.block_on(soon("an answer", get(port)));
+
+        pair(&old, "studio");
+        pair(&desk, "desk");
+        let ports = [open("studio", "app"), open("studio", "nosh")];
+        let elsewhere = open("desk", "app");
+        assert!(ports.iter().all(|port| ask(*port).ends_with("ok")));
+
+        // The old machine is still on and still knows this phone, so asking it would work.
+        assert!(phone.forget("studio").expect("the registry is written"));
+        for port in ports {
+            let reply = ask(port);
+            assert!(
+                reply.starts_with("HTTP/1.1 502 ") && reply.contains("no longer paired"),
+                "a forgotten machine must not be asked, got: {reply}"
+            );
+            assert!(
+                !reply.contains("http-equiv=refresh"),
+                "asking again does not pair it again"
+            );
+        }
+        assert!(phone.open("studio", "app").is_err());
+        assert!(
+            ask(elsewhere).ends_with("ok"),
+            "the other machine is still paired"
+        );
+
+        // Off now, so only the new machine can be the one that answers.
+        phone.rt.block_on(old.close());
+        pair(&new, "studio");
+        assert_eq!(
+            [open("studio", "app"), open("studio", "nosh")],
+            ports,
+            "a moved port is another origin, without what the page had stored"
+        );
+        assert!(ports.iter().all(|port| ask(*port).ends_with("ok")));
     }
 
     #[tokio::test]
