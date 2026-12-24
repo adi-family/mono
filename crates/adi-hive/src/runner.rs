@@ -2,6 +2,12 @@
 //! alive. One task per [`RunnerSpec`]: run via `sh -c` in its own process group, relaunch
 //! per [`RestartPolicy`] with exponential backoff; shutdown `SIGTERM`s then `SIGKILL`s the group.
 //!
+//! An instance is gone when its process group is, not when the group's leader is. The leader may be
+//! no more than a shell (`run: a; b`) that dies on the signal at once, while the server it started is
+//! still closing, or ignoring the signal, with the port in its hands. So a stop lasts until the group
+//! is empty and kills what outstays the grace window, and the instance that replaces it starts only
+//! after that.
+//!
 //! A [`StartPolicy::OnDemand`](crate::config::StartPolicy::OnDemand) service is supervised by a
 //! second state machine ([`supervise_on_demand`]) over the same spawn and stop primitives: it
 //! launches nothing until the front door reports a request for it, and stops it again once its
@@ -33,6 +39,17 @@ const STABLE_RUNTIME: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a killed runner is given to disappear before the stop goes on without it. Anything
+/// that can be killed is gone long before this. What cannot be — a process stuck in the kernel or
+/// owned by another user, a zombie in a container whose init reaps nothing — must not keep its
+/// service from ever starting again.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// How often a group whose leader has exited is asked whether anything is left in it. Polled,
+/// because the rest of the group are not this process's children and nothing reports their exit.
+#[cfg(unix)]
+const GROUP_POLL: Duration = Duration::from_millis(50);
+
 /// How often a running on-demand service is asked whether it has gone quiet — and, while it is
 /// still coming up, whether its port has begun to answer. Frequent enough that the holding page
 /// turns into the real service on its next refresh; cheap, because a tick reads a timestamp and,
@@ -56,6 +73,10 @@ struct Running {
 #[derive(Debug, Default)]
 pub struct Supervisor {
     running: BTreeMap<String, Running>,
+    /// The tasks of services that were removed or changed, for as long as they are still stopping
+    /// their process. A start takes over the entry under its own name and waits for it, so there
+    /// is never more than one per service.
+    retiring: BTreeMap<String, JoinHandle<()>>,
     /// The on-demand registry: what the front door touches, and what every on-demand task waits on.
     demand: Arc<Demand>,
 }
@@ -72,6 +93,7 @@ impl Supervisor {
     pub fn start(specs: Vec<RunnerSpec>, demand: Arc<Demand>) -> Self {
         let mut supervisor = Self {
             running: BTreeMap::new(),
+            retiring: BTreeMap::new(),
             demand,
         };
         supervisor.reconcile(specs);
@@ -82,8 +104,12 @@ impl Supervisor {
     /// vanished, and restart any whose definition changed. Services whose spec is byte-identical
     /// are left strictly alone — no restart, no dropped connections.
     ///
+    /// Returns at once: a service whose previous instance is still stopping — stopped here, or by
+    /// an earlier call — is started by its own task once that instance is gone.
+    ///
     /// Returns `(started, stopped)` counts, for logging.
     pub fn reconcile(&mut self, specs: Vec<RunnerSpec>) -> (usize, usize) {
+        self.retiring.retain(|_, task| !task.is_finished());
         let mut wanted: BTreeMap<String, RunnerSpec> =
             specs.into_iter().map(|s| (s.name.clone(), s)).collect();
 
@@ -102,6 +128,7 @@ impl Supervisor {
                 // Signal and let the task wind the child down on its own; awaiting here would
                 // block the reload loop for up to the SIGTERM grace period.
                 let _ = r.shutdown.send(true);
+                self.retiring.insert(name.clone(), r.task);
                 // A service that is going away must stop being wakeable, or the front door would
                 // keep touching a name whose task is winding down. A service that only changed
                 // registers again below, and — like any respec — comes back stopped: on demand,
@@ -115,16 +142,20 @@ impl Supervisor {
         let started = wanted.len();
         for (name, spec) in wanted {
             let (shutdown, rx) = watch::channel(false);
+            let previous = self.retiring.remove(&name);
             // An on-demand service is *registered*, not started: what follows is a task that waits
             // for the front door to report a request for it.
             let task = if spec.start.is_on_demand() {
                 info!(service = %name, idle_stop = ?spec.idle_stop,
                       "registering on-demand runner (starts on the first request)");
+                // Registered here rather than in the task, so that a request arriving while the
+                // previous instance is still stopping is remembered.
                 let handle = self.demand.register(&name, spec.route.clone());
-                tokio::spawn(supervise_on_demand(spec.clone(), rx, handle))
+                let supervision = supervise_on_demand(spec.clone(), rx, handle);
+                tokio::spawn(after(previous, supervision))
             } else {
                 info!(service = %name, "starting runner");
-                tokio::spawn(supervise(spec.clone(), rx))
+                tokio::spawn(after(previous, supervise(spec.clone(), rx)))
             };
             self.running.insert(
                 name,
@@ -151,7 +182,8 @@ impl Supervisor {
         self.running.is_empty()
     }
 
-    /// Signal every runner to stop, then wait for them all to terminate.
+    /// Signal every runner to stop, then wait for them all to terminate — the ones a reload has
+    /// already stopped included.
     pub async fn shutdown(self) {
         for r in self.running.values() {
             let _ = r.shutdown.send(true);
@@ -159,9 +191,20 @@ impl Supervisor {
         for (_, r) in self.running {
             let _ = r.task.await;
         }
+        for (_, task) in self.retiring {
+            let _ = task.await;
+        }
         // The published phases describe processes this hive was running; it is not any more.
         self.demand.unpublish();
     }
+}
+
+/// Supervise a service once the task of its previous instance, if that is still stopping, is over.
+async fn after(previous: Option<JoinHandle<()>>, supervision: impl Future<Output = ()>) {
+    if let Some(previous) = previous {
+        let _ = previous.await;
+    }
+    supervision.await;
 }
 
 /// Supervise one runner: (re)launch and relaunch per policy until the policy says stop or shutdown is requested.
@@ -229,6 +272,7 @@ async fn supervise(spec: RunnerSpec, mut rx: watch::Receiver<bool>) {
         // exited with code 1 a second after starting.
         warn!(service = %spec.name, reason = %ended, ran_for = ?ran_for, delay = ?backoff,
               "relaunching runner");
+        stop_leftovers(&spec, &mut child, pid).await;
         if sleep_or_shutdown(backoff, &mut rx).await {
             return;
         }
@@ -301,7 +345,15 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
         let ended = loop {
             match run_until_idle(&spec, &mut child, &mut rx, &mut handle).await {
                 Awake::Shutdown => break Ended::Shutdown,
-                Awake::Exited => break Ended::Stopped,
+                Awake::Exited { cleanly } => {
+                    // What is left of a crash has to be out of the way before the next request
+                    // starts another instance. What a command that ended well left running may be
+                    // all it was for, so that stays.
+                    if !cleanly {
+                        stop_leftovers(&spec, &mut child, pid).await;
+                    }
+                    break Ended::Stopped;
+                }
                 Awake::Idle => match drain(&spec, &mut child, pid, &mut rx, &mut handle).await {
                     // Rescued: round the loop again and go on watching the same process.
                     Drained::Kept => (),
@@ -327,8 +379,8 @@ async fn supervise_on_demand(spec: RunnerSpec, mut rx: watch::Receiver<bool>, mu
 enum Awake {
     /// The hive is shutting down.
     Shutdown,
-    /// The process exited on its own.
-    Exited,
+    /// The process exited on its own, and whether that was a success.
+    Exited { cleanly: bool },
     /// Nobody has asked for it for its idle window.
     Idle,
 }
@@ -370,13 +422,14 @@ async fn run_until_idle(
     loop {
         tokio::select! {
             status = child.wait() => {
+                let cleanly = matches!(&status, Ok(status) if status.success());
                 match status {
                     Ok(status) => info!(service = %spec.name, code = ?status.code(),
                                         "on-demand runner exited"),
                     Err(e) => warn!(service = %spec.name, error = %e,
                                     "waiting on on-demand runner failed"),
                 }
-                return Awake::Exited;
+                return Awake::Exited { cleanly };
             }
             _ = rx.changed() => return Awake::Shutdown,
             _ = ticker.tick() => {
@@ -403,6 +456,9 @@ async fn run_until_idle(
 /// the visitor reads the holding page. There is a race left inside that check — the process may exit
 /// between the two questions — and it resolves the safe way: a service that stops answering between
 /// them is treated as gone and restarted, which costs a cold start and never a wrong answer.
+///
+/// The leader exiting does not end the window: it stays open, and interruptible, for as long as
+/// anything else in the group is still finishing.
 async fn drain(
     spec: &RunnerSpec,
     child: &mut Child,
@@ -419,13 +475,13 @@ async fn drain(
     // happens below with the child and the handle free again — the futures above hold them for as
     // long as the select expression itself lasts.
     let woke = tokio::select! {
-        _ = child.wait() => Woke::Exited,
+        () = wait_until_gone(child, pid) => Woke::Gone,
         _ = rx.changed() => Woke::Shutdown,
         () = handle.wait_for_activity() => Woke::Request,
         () = tokio::time::sleep(spec.stop_grace) => Woke::GraceOver,
     };
     match woke {
-        Woke::Exited => {
+        Woke::Gone => {
             info!(service = %spec.name, "on-demand runner stopped");
             Drained::Stopped
         }
@@ -446,7 +502,7 @@ async fn drain(
             warn!(service = %spec.name, pid = ?pid, grace = ?spec.stop_grace,
                   "on-demand runner did not exit on SIGTERM; sending SIGKILL");
             force_stop(child, pid);
-            let _ = child.wait().await;
+            wait_until_killed(child, pid).await;
             Drained::Stopped
         }
     }
@@ -454,7 +510,7 @@ async fn drain(
 
 /// What interrupted an idle stop's grace window.
 enum Woke {
-    Exited,
+    Gone,
     Shutdown,
     Request,
     GraceOver,
@@ -490,7 +546,7 @@ async fn listening(port: Option<u16>) -> bool {
 fn request_stop(child: &mut Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
-        signal_group(pid, "TERM");
+        signal_group(child, pid, "TERM");
         return;
     }
     #[cfg(windows)]
@@ -508,7 +564,7 @@ fn request_stop(child: &mut Child, pid: Option<u32>) {
 fn force_stop(child: &mut Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
-        signal_group(pid, "KILL");
+        signal_group(child, pid, "KILL");
         return;
     }
     #[cfg(windows)]
@@ -565,19 +621,19 @@ fn shell_command(run: &str) -> Command {
 }
 
 /// Stop a running child at shutdown. Unix: `SIGTERM` its process group, wait a grace period, then
-/// `SIGKILL` if still up. Windows: `taskkill /T /F` the tree by pid. Falls back to a direct kill
-/// when there is no pid.
+/// `SIGKILL` whatever of it is still up. Windows: `taskkill /T /F` the tree by pid. Falls back to a
+/// direct kill when there is no pid.
 async fn stop_child(child: &mut Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
-        signal_group(pid, "TERM");
-        if tokio::time::timeout(TERM_GRACE, child.wait())
+        signal_group(child, pid, "TERM");
+        if tokio::time::timeout(TERM_GRACE, wait_until_gone(child, Some(pid)))
             .await
             .is_err()
         {
             warn!(pid, "runner did not exit on SIGTERM; sending SIGKILL");
-            signal_group(pid, "KILL");
-            let _ = child.wait().await;
+            signal_group(child, pid, "KILL");
+            wait_until_killed(child, Some(pid)).await;
         }
         return;
     }
@@ -594,7 +650,79 @@ async fn stop_child(child: &mut Child, pid: Option<u32>) {
     let _ = child.wait().await;
 }
 
-/// Send a signal to a whole process group (the runner leads its group, so a negative pid targets it).
+/// Stop what a runner that exited on its own left behind in its process group, so that the next
+/// instance does not start beside it. Only for a runner that something will start again: what a
+/// finished command leaves running may be all it was for.
+async fn stop_leftovers(spec: &RunnerSpec, child: &mut Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(leader) = pid
+        && group_alive(child, leader)
+    {
+        warn!(service = %spec.name, pid = leader,
+              "the runner that exited left processes behind; stopping them");
+        stop_child(child, pid).await;
+    }
+    // Windows finds a tree by its root, so there is no looking for one whose root has exited.
+    #[cfg(not(unix))]
+    let _ = (spec, child, pid);
+}
+
+/// Wait until nothing is left of a runner: its leader reaped and, on Unix, its process group empty.
+async fn wait_until_gone(child: &mut Child, pid: Option<u32>) {
+    let _ = child.wait().await;
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        while group_alive(child, pid) {
+            tokio::time::sleep(GROUP_POLL).await;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// [`wait_until_gone`] for a runner that has been killed, which gives up after [`KILL_GRACE`].
+async fn wait_until_killed(child: &mut Child, pid: Option<u32>) {
+    if tokio::time::timeout(KILL_GRACE, wait_until_gone(child, pid))
+        .await
+        .is_err()
+    {
+        warn!(pid = ?pid, "runner is still there after being killed; going on without it");
+    }
+}
+
+/// Whether anything is left of the process group `child` was started to lead.
+///
+/// Asked again right before every signal, because the number does not stay the group's for ever.
+/// The kernel holds a reaped leader's pid back only while its group has members. Once the group is
+/// empty the pid can go to a new process, and what was meant for leftovers would hit that process's
+/// group instead. So if a *process* answers to a reaped leader's pid, the group is not ours.
+///
+/// A syscall and not one more `/bin/kill`, because it is polled: see [`adi_osext::pid_alive`].
+#[cfg(unix)]
+fn group_alive(child: &Child, pid: u32) -> bool {
+    let reaped = child.id().is_none();
+    if reaped && adi_osext::pid_alive(pid) {
+        return false;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 is never delivered; `kill` only looks the group up and checks permission.
+    // Declared inline as `adi-osext` does, to stay free of a `libc` dependency.
+    #[allow(unsafe_code)]
+    let found = unsafe {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        kill(-pid, 0)
+    };
+    // `EPERM` is a group with members, none of which may be signalled: another user's, or, on
+    // macOS, zombies that are still to be reaped.
+    found == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Send a signal to a whole process group (the runner leads its group, so a negative pid targets
+/// it), if there still is one: see [`group_alive`].
 ///
 /// The `--` is load-bearing. procps-ng `kill` reads a bare `-1352905` as only its *first digit*, so
 /// on Linux — where pids reach seven figures — every group kill of a pid beginning with `1` became
@@ -602,7 +730,10 @@ async fn stop_child(child: &mut Child, pid: Option<u32>) {
 /// SIGTERMed the whole `systemd --user` session, taking the control panel, DNS and the manager
 /// itself down with it. `--` makes the pid a pid again; verified against procps-ng 4.0.4.
 #[cfg(unix)]
-fn signal_group(pid: u32, signal: &str) {
+fn signal_group(child: &Child, pid: u32, signal: &str) {
+    if !group_alive(child, pid) {
+        return;
+    }
     let _ = std::process::Command::new("/bin/kill")
         .args([format!("-{signal}"), "--".into(), format!("-{pid}")])
         .status();
@@ -697,7 +828,7 @@ mod tests {
     /// Reading the file the moment the phase says Running is a race, and a loaded machine loses
     /// it.
     async fn wait_for_contents(path: &std::path::Path, want: &str) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let found = std::fs::read_to_string(path).unwrap_or_default();
             if found == want {
@@ -916,6 +1047,329 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch dir");
         dir
+    }
+
+    /// Stops and starts as the processes themselves see them: who is still there, and in what order
+    /// they came and went. Unix only, like the process group all of it is about.
+    #[cfg(unix)]
+    mod groups {
+        use std::path::{Path, PathBuf};
+
+        use super::*;
+
+        /// A service that takes a moment to close. An instance started inside that moment shows up
+        /// in the log between its `stopping` and its `stopped`.
+        ///
+        /// It ends by itself after twenty seconds, and holds none of the test's own output open: a
+        /// run that fails must not leave it behind for good.
+        const SERVER: &str = r#"
+exec >/dev/null 2>&1
+close() {
+    trap '' TERM
+    echo "stopping $VERSION" >> log
+    sleep 0.3
+    echo "stopped $VERSION" >> log
+    exit
+}
+trap close TERM
+echo "started $VERSION" >> log
+sleep 20 & wait
+"#;
+
+        /// The two places a service can have in its group: leading it, and behind a shell that dies
+        /// on the signal and leaves it to finish alone.
+        const LAYOUTS: [&str; 2] = ["exec sh server.sh", "sh server.sh & wait"];
+
+        /// A leader that dies on the signal, in front of a process that ignores it.
+        const STUBBORN: &str = r#"sh -c 'trap "" TERM; echo $$ > survivor; exec sleep 30' & wait"#;
+
+        /// A directory with [`SERVER`] in it, and the file it logs to.
+        fn server(label: &str) -> (PathBuf, PathBuf) {
+            let dir = scratch(label);
+            std::fs::write(dir.join("server.sh"), SERVER).expect("the server script");
+            let log = dir.join("log");
+            (dir, log)
+        }
+
+        /// `spec` run in `dir`, told apart from its other versions by an environment variable.
+        fn version(dir: &Path, version: &str, spec: RunnerSpec) -> RunnerSpec {
+            RunnerSpec {
+                working_dir: dir.to_path_buf(),
+                env: vec![("VERSION".to_string(), version.to_string())],
+                ..spec
+            }
+        }
+
+        /// The pid a command wrote down for the process it leaves behind, once it is all there.
+        fn survivor(dir: &Path) -> Option<u32> {
+            let written = std::fs::read_to_string(dir.join("survivor")).ok()?;
+            written.strip_suffix('\n')?.parse().ok()
+        }
+
+        /// Poll for something a real process has to do first. The budget only decides how long a
+        /// broken test takes to say so.
+        async fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(found) = look() {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "never happened: {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// Two instances of one service must never overlap: the new one fails on the port the old
+        /// one is still giving up, or both hold something only one may. Every reload here lands
+        /// while a stop is still running.
+        #[tokio::test]
+        async fn a_replacement_starts_only_when_the_instance_before_it_is_gone() {
+            for run in LAYOUTS {
+                let (dir, log) = server("replace");
+                let api = |v| version(&dir, v, spec("api", run));
+                let (mut sup, _) = supervisor(vec![api("1")]);
+                wait_for_contents(&log, "started 1\n").await;
+
+                // Changed twice in a row: 2 is replaced before it ever ran, so it is through 2
+                // that 3 has to wait for 1.
+                sup.reconcile(vec![api("2")]);
+                sup.reconcile(vec![api("3")]);
+                let replaced = "started 1\nstopping 1\nstopped 1\nstarted 3\n";
+                wait_for_contents(&log, replaced).await;
+
+                // Taken out by one reload and put back by the next.
+                sup.reconcile(Vec::new());
+                sup.reconcile(vec![api("4")]);
+                let returned = format!("{replaced}stopping 3\nstopped 3\nstarted 4\n");
+                wait_for_contents(&log, &returned).await;
+
+                sup.shutdown().await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// The same handover on demand, with a visitor arriving in the middle of it: remembered,
+        /// and answered by the new instance once the old one is out of the way.
+        #[tokio::test]
+        async fn a_request_during_a_replacement_waits_for_the_old_instance() {
+            for run in LAYOUTS {
+                let (dir, log) = server("visit");
+                let minute = Duration::from_secs(60);
+                let web = |v| version(&dir, v, on_demand("web", run, minute, minute));
+                let (mut sup, demand) = supervisor(vec![web("1")]);
+                demand.touch("web");
+                wait_for_contents(&log, "started 1\n").await;
+
+                sup.reconcile(vec![web("2")]);
+                assert!(
+                    demand.touch("web"),
+                    "the replacement can already be asked for"
+                );
+                wait_for_contents(&log, "started 1\nstopping 1\nstopped 1\nstarted 2\n").await;
+
+                sup.shutdown().await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// A hive that exits right after a reload still waits for what that reload stopped.
+        #[tokio::test]
+        async fn shutdown_waits_for_a_service_the_last_reload_removed() {
+            let (dir, log) = server("removed");
+            let (mut sup, _) = supervisor(vec![version(&dir, "1", spec("api", LAYOUTS[0]))]);
+            wait_for_contents(&log, "started 1\n").await;
+
+            sup.reconcile(Vec::new());
+            sup.shutdown().await;
+            assert_eq!(
+                std::fs::read_to_string(&log).expect("the log"),
+                "started 1\nstopping 1\nstopped 1\n",
+                "shutdown must not return while the old instance is still closing"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// What ignores `SIGTERM` is killed even when the leader it was started by is long gone.
+        #[tokio::test]
+        async fn a_stop_kills_what_outlives_its_leader() {
+            let dir = scratch("stubborn");
+            let (sup, _) = supervisor(vec![version(&dir, "1", spec("api", STUBBORN))]);
+            let survivor = wait_for("the survivor", || survivor(&dir)).await;
+
+            sup.shutdown().await;
+            assert!(
+                !adi_osext::pid_alive(survivor),
+                "a stopped service must not leave a process holding its port"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The idle stop answers for the whole group too, inside its own grace window.
+        #[tokio::test]
+        async fn an_idle_stop_kills_what_outlives_its_leader() {
+            let dir = scratch("idle-stubborn");
+            let web = on_demand(
+                "web",
+                STUBBORN,
+                Duration::from_millis(150),
+                Duration::from_millis(200),
+            );
+            let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
+            // Touched until the survivor is in place, or the idle window could close on a group
+            // that is still being put together.
+            let survivor = wait_for("the survivor", || {
+                demand.touch("web");
+                survivor(&dir)
+            })
+            .await;
+
+            wait_for("the idle stop", || {
+                (demand.phase("web") == Some(Phase::IdleStopped)).then_some(())
+            })
+            .await;
+            assert!(
+                !adi_osext::pid_alive(survivor),
+                "idle-stopped has to mean that nothing is running"
+            );
+            sup.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A visitor who arrives when the leader is gone and the server behind it is still closing
+        /// gets a new instance, but only after that server.
+        #[tokio::test]
+        async fn a_request_behind_a_dead_leader_waits_for_the_rest_of_the_group() {
+            let (dir, log) = server("behind");
+            let web = on_demand(
+                "web",
+                LAYOUTS[1],
+                Duration::from_millis(150),
+                Duration::from_secs(60),
+            );
+            let (sup, demand) = supervisor(vec![version(&dir, "1", web)]);
+            let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+            wait_for("the first start", || {
+                demand.touch("web");
+                logged().starts_with("started 1\n").then_some(())
+            })
+            .await;
+            wait_for("the idle stop", || {
+                logged().contains("stopping 1\n").then_some(())
+            })
+            .await;
+
+            // Kept up from here on, so the next instance is not idle-stopped as well.
+            let log = wait_for("the next start", || {
+                demand.touch("web");
+                let log = logged();
+                (log.matches("started 1\n").count() == 2).then_some(log)
+            })
+            .await;
+            assert_eq!(log, "started 1\nstopping 1\nstopped 1\nstarted 1\n");
+            sup.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A service that dies and is started again does not meet what its last instance left
+        /// running, whether the policy starts it again or the next visitor does.
+        #[tokio::test]
+        async fn a_relaunch_does_not_meet_what_the_last_run_left_behind() {
+            let run = r#"
+                if [ -e survivor ]; then
+                    kill -0 "$(cat survivor)" 2>/dev/null && echo met >> log || echo alone >> log
+                    exec sleep 30
+                fi
+                sleep 30 & echo $! > survivor
+                exit 1"#;
+            let minute = Duration::from_secs(60);
+            for service in [
+                RunnerSpec {
+                    restart: RestartPolicy::Always,
+                    ..spec("api", run)
+                },
+                on_demand("api", run, minute, minute),
+            ] {
+                let dir = scratch("relaunch");
+                let (sup, demand) = supervisor(vec![version(&dir, "1", service)]);
+                let found = wait_for("the second run", || {
+                    demand.touch("api");
+                    std::fs::read_to_string(dir.join("log"))
+                        .ok()
+                        .filter(|log| log.ends_with('\n'))
+                })
+                .await;
+                assert_eq!(found, "alone\n");
+                sup.shutdown().await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// A command that is finished with is another matter: nothing takes its place, so what it
+        /// left running may be the whole point of it. On demand, that is one that ended well.
+        #[tokio::test]
+        async fn what_a_finished_command_left_running_is_left_alone() {
+            let minute = Duration::from_secs(60);
+            for (what, service) in [
+                (
+                    "restart: no",
+                    RunnerSpec {
+                        restart: RestartPolicy::Never,
+                        ..spec("once", "sleep 30 & echo $! > survivor; exit 1")
+                    },
+                ),
+                (
+                    "restart: on-failure, after a success",
+                    RunnerSpec {
+                        restart: RestartPolicy::OnFailure,
+                        ..spec("once", "sleep 30 & echo $! > survivor")
+                    },
+                ),
+                (
+                    "on demand, after a success",
+                    on_demand("once", "sleep 30 & echo $! > survivor", minute, minute),
+                ),
+            ] {
+                let dir = scratch("finished");
+                let (sup, demand) = supervisor(vec![version(&dir, "1", service)]);
+                demand.touch("once");
+                let survivor = wait_for("the command", || survivor(&dir)).await;
+                wait_for("its end", || {
+                    let over = sup.running["once"].task.is_finished()
+                        || demand.phase("once") == Some(Phase::IdleStopped);
+                    over.then_some(())
+                })
+                .await;
+
+                assert!(adi_osext::pid_alive(survivor), "{what}: left alone");
+                let _ = std::process::Command::new("/bin/kill")
+                    .arg(survivor.to_string())
+                    .status();
+                sup.shutdown().await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// A reaped leader's pid can be handed to a stranger, and then so is the group it names.
+        /// The number is borrowed here from a second runner instead of waiting for the kernel to
+        /// reuse one, and that runner's own ending says which signals reached it.
+        #[tokio::test]
+        async fn a_group_that_took_over_the_leaders_pid_is_not_signalled() {
+            let mut ours = spawn(&spec("ours", "exit 0")).expect("sh");
+            let mut stranger = spawn(&spec("stranger", "exec sleep 30")).expect("sh");
+            let _ = ours.wait().await;
+            let reused = stranger.id().expect("it is still running");
+
+            assert!(
+                !group_alive(&ours, reused),
+                "it answers, but it is not ours"
+            );
+            signal_group(&ours, reused, "KILL");
+
+            assert!(group_alive(&stranger, reused), "its own supervisor sees it");
+            signal_group(&stranger, reused, "TERM");
+            let ending = stranger.wait().await.expect("it is reaped");
+            assert_eq!(how_it_ended(ending), "was killed by signal 15");
+        }
     }
 
     #[test]
