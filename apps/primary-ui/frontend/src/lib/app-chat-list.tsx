@@ -35,7 +35,7 @@ import {
   buildSourceRows,
   clearOverlayField,
   indexRows,
-  machineFailure,
+  machineReport,
   mergeAgentsInfo,
   patchAnswers,
   patchIndex,
@@ -43,6 +43,7 @@ import {
   rememberRows,
   type ChatOverlay,
   type ChatOverlays,
+  type MachineReport,
 } from "./app-chat-model";
 import {
   agentLoadMoreSize,
@@ -365,33 +366,23 @@ function useListState() {
   const activeThreads = useStableList(rawActiveThreads, conversationKey);
 
   // A machine's polls fail in the background, so a failure goes to the event log rather than
-  // the page: once when it starts, and a note when the machine answers again. The signature is
-  // a string so that steady failure across polls reports nothing new.
-  const errorSignature = JSON.stringify(
-    sourceList.map((source, position) => ({
-      key: sourceKey(source),
-      error: machineFailure(indexResults[position], agentResults[position]),
-    })),
-  );
-  const previousErrors = useRef<ReadonlyMap<string, string | null>>(new Map());
+  // the page: once when it starts, once more if the reason changes, and a note when the machine
+  // answers again. A machine that is deselected keeps its report, for when it is selected again.
+  const machineReports = useRef(new Map<string, MachineReport>());
   useEffect(() => {
-    const entries = JSON.parse(errorSignature) as { key: string; error?: string | null }[];
-    const errors = new Map<string, string | null>();
-    for (const { key, error } of entries) {
-      const before = previousErrors.current.get(key) ?? null;
-      errors.set(key, error === undefined ? before : error);
-      if (error && error !== before)
-        reportEvent({ level: "error", area: "Chats", source: key || undefined, message: error });
-      else if (error === null && before)
-        reportEvent({
-          level: "info",
-          area: "Chats",
-          source: key || undefined,
-          message: "Responding again.",
-        });
-    }
-    previousErrors.current = errors;
-  }, [errorSignature]);
+    sourceList.forEach((source, position) => {
+      const key = sourceKey(source);
+      const before = machineReports.current.get(key);
+      // Only the cache counts the failures. `agentResults` is what runs this after each of them.
+      const agents = client.getQueryState(chatQueryKeys.agents(source))!;
+      const report = machineReport(indexResults[position], agents, before);
+      machineReports.current.set(key, report);
+      if (report.error && report.error !== before?.error)
+        reportEvent({ level: "error", area: "Chats", source, message: report.error });
+      else if (!report.error && before?.error)
+        reportEvent({ level: "info", area: "Chats", source, message: "Responding again." });
+    });
+  }, [client, sourceList, indexResults, agentResults]);
 
   function loadMore(source?: string, groupKey?: string) {
     const key = sourceKey(source);

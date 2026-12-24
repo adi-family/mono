@@ -3,6 +3,7 @@ import {
   replaceEqualDeep,
   type QueryClient,
   type QueryKey,
+  type QueryState,
 } from "@tanstack/react-query";
 
 import type {
@@ -192,27 +193,61 @@ export function patchAnswers<T>(
   });
 }
 
-interface PollOutcome {
-  error: unknown;
-  isPending: boolean;
+/** What the event log holds about one machine. */
+export interface MachineReport {
+  /** The error that stands there, `null` if the machine answers or nothing is known about it yet. */
+  error: string | null;
+  /**
+   * How many failures of its agent catalog no longer count: those of reads that left before its list
+   * last came back, and all of them while the list is failing.
+   */
+  oldAgentFailures: number;
 }
 
 /**
- * How a machine's polls last went: the error, `null` if it answered, `undefined` if that is not
- * known. No error is not an answer yet. React Query drops the error of a query that never had data
- * each time it tries again, and a view that is opened again starts with the result it had before.
- *
- * The catalog of agents counts only once the list has answered. If it stood in for a list that is
- * still being read, two errors with different texts would take turns on every poll.
+ * An error without the address that was asked. Some texts of `crates/adi-app/src/node.rs` name it,
+ * and in one outage each read of a machine and each view of its list has its own.
  */
-export function machineFailure(
-  index: PollOutcome & { isFetchedAfterMount: boolean },
-  agents: PollOutcome,
-): string | null | undefined {
-  if (index.isPending || !index.isFetchedAfterMount) return undefined;
-  if (index.error) return errorText(index.error);
-  if (agents.isPending) return undefined;
-  return agents.error ? errorText(agents.error) : null;
+const reasonOf = (error: string) =>
+  error
+    .split(" ")
+    .filter((word) => !word.includes("/api/"))
+    .join(" ");
+
+/**
+ * What the event log should hold about a machine after its polls: `before`, unless they tell more.
+ *
+ * No error is not an answer yet. React Query drops the error of a query that never had data each
+ * time it tries again, and a view that is opened again starts with the result it had before.
+ *
+ * The catalog of agents counts only while the list answers, and then only by reads that left after
+ * the list came back. In an outage both reads fail, each in its own time and often with its own
+ * text, and the list may be back first. What the catalog failed with before that, or fails with in a
+ * read that was still out, is about an outage that is over.
+ *
+ * A new reason takes the place of an error that stands. A machine can refuse one of the two reads
+ * for hours, and an outage in that time would not show otherwise.
+ */
+export function machineReport(
+  index: { error: unknown; isPending: boolean; isFetchedAfterMount: boolean },
+  agents: QueryState,
+  before: MachineReport = { error: null, oldAgentFailures: agents.errorUpdateCount },
+): MachineReport {
+  if (index.isPending || !index.isFetchedAfterMount) return before;
+  const failedWith = (cause: unknown) => {
+    const error = errorText(cause);
+    return before.error && reasonOf(before.error) === reasonOf(error) ? before.error : error;
+  };
+  if (index.error) return { error: failedWith(index.error), oldAgentFailures: Infinity };
+
+  const { status, error, errorUpdateCount, fetchStatus } = agents;
+  const oldAgentFailures = Math.min(
+    before.oldAgentFailures,
+    errorUpdateCount + (fetchStatus === "fetching" ? 1 : 0),
+  );
+  if (status === "success") return { error: null, oldAgentFailures };
+  const failed = status === "error" && errorUpdateCount > oldAgentFailures;
+  return { error: failed ? failedWith(error) : before.error, oldAgentFailures };
 }
 
 /**

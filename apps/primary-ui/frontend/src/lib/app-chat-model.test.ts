@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { QueryClient, QueryObserver, type QueryState } from "@tanstack/react-query";
 import type { Agent, AgentPeek, AgentTurn, Conversation, ConversationIndex } from "./app-chat";
 import { AppChatError } from "./app-chat/types";
 import {
@@ -12,6 +12,7 @@ import {
   customChatFailure,
   indexRows,
   latestTurnSeq,
+  machineReport,
   mergeAgentsInfo,
   newChatHref,
   patchAnswers,
@@ -21,6 +22,7 @@ import {
   rememberRows,
   resolveActiveSource,
   selectionKeyOf,
+  type MachineReport,
   type SourceRowsInput,
 } from "./app-chat-model";
 import { chatQueryKeys } from "./app-chat-queries";
@@ -263,6 +265,48 @@ test("merging agents never makes a failing catalog look recovered", async () => 
     assert.deepEqual(client.getQueryData(catalogKey), known);
     assert.equal(client.getQueryState(catalogKey)?.status, "error");
   }
+});
+
+test("a failed read of a machine's agents is news only if it left while the list was answering", () => {
+  /** What the list last failed with, how often and with what the agents did, and a read still out. */
+  type Look = [list: string | null, failures: number, agents: string | null, out?: "out"];
+  /** The error that stands after each look at the machine. */
+  const errorsAfter = (...looks: Look[]) => {
+    let report: MachineReport | undefined;
+    return looks.map(([list, errorUpdateCount, agents, out]) => {
+      const index = { error: list && new Error(list), isPending: false, isFetchedAfterMount: true };
+      const catalog = {
+        status: agents ? "error" : "success",
+        error: agents && new Error(agents),
+        errorUpdateCount,
+        fetchStatus: out ? "fetching" : "idle",
+      } as QueryState;
+      report = machineReport(index, catalog, report);
+      return report.error;
+    });
+  };
+  // One read is out all through an outage and fails after it. The next one fails as well.
+  assert.deepEqual(
+    errorsAfter(
+      ["down", 0, null, "out"],
+      [null, 0, null, "out"],
+      [null, 1, "late"],
+      [null, 2, "refused"],
+    ),
+    ["down", null, null, "refused"],
+  );
+  // That read answers after all, so the first failure is already news.
+  assert.deepEqual(
+    errorsAfter(
+      ["down", 0, null, "out"],
+      [null, 0, null, "out"],
+      [null, 0, null],
+      [null, 1, "refused"],
+    ),
+    ["down", null, null, "refused"],
+  );
+  // The cache can hold failures from before the machine was selected.
+  assert.deepEqual(errorsAfter([null, 3, "old"], [null, 4, "refused"]), [null, "refused"]);
 });
 
 test("rows take the owning agent's details and local overlays, and hidden rows drop out", () => {

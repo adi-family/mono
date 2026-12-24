@@ -20,7 +20,10 @@ import { useChatSelection } from "./app-chat-selection";
 import { AppChatProvider } from "./app-chat-state";
 import { useChatThread } from "./app-chat-thread";
 
-const nextTask = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+const tasks = async (count: number) => {
+  for (let task = 0; task < count; task++) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+const nextTask = () => act(() => tasks(1));
 
 /**
  * Opens one conversation in the real chat providers, on a server that refuses to cancel a wait and
@@ -65,10 +68,11 @@ async function openConversation(
     fetch: async (url: string, init?: RequestInit) => {
       if (url.endsWith("/diagnostics/report")) {
         const { area, level, message } = JSON.parse(String(init?.body));
-        if (area === "Chats") reports.push(`${level}: ${message}`);
+        // Without the query of an address, which only says which view of a list was read.
+        if (area === "Chats") reports.push(`${level}: ${message.replace(/\?[^)]*/, "")}`);
       }
       // Longer than the page needs to show that a read is out, as it is with a real server.
-      for (let task = 0; task < 3; task++) await new Promise((resolve) => setTimeout(resolve, 0));
+      await tasks(3);
       return (
         answer?.(url, init) ??
         (url.endsWith("/agents/await/ignore")
@@ -300,16 +304,23 @@ test("files return with their message, before those attached since and up to six
 /** What the page asks a paired machine for: its list of chats, and its agents. */
 const machineReads = ["/agents/runs/all", "/agents"];
 const responding = "info: Responding again.";
-const failureOf = (read: string) => `error: reaching studio: ${read}`;
+/** The server's text for a request that got lost. It names the address, and each read has its own. */
+const lost = (address: string) => `reaching studio: error sending request for url (${address})`;
+const failureOf = (read: string) => `error: ${lost(`http://127.0.0.1:10080/api${read}`)}`;
 
-/** Opens the chat with a second machine, `studio`, whose reads named in `failing` fail. */
+/**
+ * Opens the chat with a second machine, `studio`, whose reads named in `failing` get lost, or fail
+ * with what `reasons` has for them.
+ */
 async function openWithStudio(context: TestContext, failing: readonly string[] = []) {
-  const studio = { failing };
+  const studio = { failing, reasons: {} as Record<string, () => string | Promise<string>> };
   const chat = await openConversation(context, (url) => {
     const [, machine, path] = /^\/api\/app(\/node\/studio\/api)?([^?]*)/.exec(url)!;
-    // The text names the request, as the server's does, so the two reads fail differently.
-    if (machine && studio.failing.includes(path!))
-      return Response.json({ ok: false, error: `reaching studio: ${path}` }, { status: 502 });
+    if (machine && studio.failing.includes(path!)) {
+      const address = url.replace("/api/app/node/studio", "http://127.0.0.1:10080");
+      const reason = Promise.resolve(studio.reasons[path!]?.() ?? lost(address));
+      return reason.then((error) => Response.json({ ok: false, error }, { status: 502 }));
+    }
     const agents = [{ name: "designer", starred: true, runs: [{ run_id: "run-1", title: "Old" }] }];
     return machineReads.includes(path!) ? Response.json({ agents }) : undefined;
   });
@@ -363,4 +374,59 @@ test("rows from before an outage are not an answer", async (context) => {
   studio.failing = [];
   await readBy(() => page.selection.setFilter("mine"));
   assert.deepEqual(reports.slice(1), [responding]);
+});
+
+test("an outage is one error, whichever read fails first and whatever is opened in it", async (context) => {
+  const { page, readBy, poll, reports, studio } = await openWithStudio(context);
+  studio.failing = ["/agents"];
+  await poll();
+  studio.failing = machineReads;
+  await poll(2);
+  await readBy(() => page.selection.setFilter("mine"));
+  // Deselects the machine, and selects it again.
+  for (let click = 0; click < 2; click++) await readBy(() => page.selection.toggleSource("studio"));
+  studio.failing = ["/agents"];
+  await poll(2);
+  assert.deepEqual(reports, [failureOf("/agents")]);
+
+  studio.failing = [];
+  await poll();
+  assert.deepEqual(reports.slice(1), [responding]);
+});
+
+test("what a machine's agents failed with in an outage is no news once its list is back", async (context) => {
+  const { poll, reports, studio } = await openWithStudio(context);
+  const noData = "GraphQL response contained no data.";
+  const noRoute = "the mesh gateway could not reach studio";
+  studio.reasons = { "/agents/runs/all": () => noData, "/agents": () => noRoute };
+  studio.failing = machineReads;
+  await poll(2);
+  assert.deepEqual(reports, [`error: ${noData}`]);
+
+  // This read of the agents leaves with the one that brings the list back, and takes longer.
+  studio.failing = ["/agents"];
+  studio.reasons["/agents"] = () => tasks(20).then(() => "studio did not answer in time");
+  await poll();
+  assert.deepEqual(reports.slice(1), []);
+
+  studio.failing = [];
+  await poll();
+  assert.deepEqual(reports.slice(1), [responding]);
+});
+
+test("an outage is reported also while the machine refuses its agents", async (context) => {
+  const { poll, reports, studio } = await openWithStudio(context);
+  const refused = 'Unknown field "adiReports" on type "Agent".';
+  const refusing = { failing: ["/agents"], reasons: { "/agents": () => refused } };
+  const down = { failing: machineReads, reasons: {} };
+  for (const state of [refusing, down, refusing, { failing: [], reasons: {} }]) {
+    Object.assign(studio, state);
+    await poll(3);
+  }
+  assert.deepEqual(reports, [
+    `error: ${refused}`,
+    failureOf("/agents/runs/all"),
+    `error: ${refused}`,
+    responding,
+  ]);
 });
