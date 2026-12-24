@@ -157,6 +157,16 @@ pub fn ingress(
         );
     }
 
+    // The body as it arrived, not the record below. That is longer, by a third for the base64 and by
+    // the head, and needs no limit of its own: `http::read_request` holds a head to `MAX_HEAD`.
+    if body.len() as u64 > state.config.limits.max_body_bytes {
+        return err(
+            413,
+            "payload_too_large",
+            "request is over this relay's body limit",
+        );
+    }
+
     let record = serde_json::json!({
         "method": method,
         "headers": headers,
@@ -167,13 +177,6 @@ pub fn ingress(
         Ok(bytes) => bytes,
         Err(e) => return err(500, "internal_error", e.to_string()),
     };
-    if plaintext.len() as u64 > state.config.limits.max_body_bytes {
-        return err(
-            413,
-            "payload_too_large",
-            "request is over this relay's body limit",
-        );
-    }
     let Ok(sealing_public) = decode_sealing_key(&endpoint.sealing_key_b64) else {
         return err(
             500,
@@ -1061,6 +1064,27 @@ mod tests {
             state.store.pull("fp1", 10).unwrap().is_empty(),
             "delete-at-handout"
         );
+    }
+
+    /// The reader refuses a body that is too long before any route sees it, so over a socket only the
+    /// first of these two comes this far.
+    #[test]
+    fn ingress_takes_a_body_up_to_the_limit_and_no_longer() {
+        let state = state(ConfigMode::Public);
+        let (sealing_public, _secret) = node_sealing_public();
+        let sealing_key = base64::engine::general_purpose::STANDARD.encode(sealing_public);
+        state
+            .store
+            .insert_endpoint("wh_test", "fp1", "k", &sealing_key, 300, 1000)
+            .unwrap();
+        let limit = usize::try_from(state.config.limits.max_body_bytes).unwrap();
+        let body = vec![0; limit + 1];
+        for (length, status) in [(limit, 202), (limit + 1, 413)] {
+            let body = &body[..length];
+            let resp = ingress(&state, "wh_test", "POST", "", &HashMap::new(), body);
+            assert_eq!(resp.status, status, "{length} bytes: {}", resp.body);
+        }
+        assert_eq!(state.store.pull("fp1", 10).unwrap().len(), 1);
     }
 
     #[test]

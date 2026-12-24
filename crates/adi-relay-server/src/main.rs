@@ -302,6 +302,9 @@ mod tests {
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();
         let text = String::from_utf8_lossy(&response);
+        // What `reason_phrase` makes of a status that it was not told about.
+        let status_line = text.lines().next().unwrap_or_default();
+        assert!(!status_line.ends_with(" Unknown"), "{status_line}");
         let status = text
             .split_whitespace()
             .nth(1)
@@ -913,6 +916,45 @@ Host: relay"
             assert_eq!(error.to_string(), "connection closed mid-body", "{rest:?}");
         }
         assert_eq!(relay.state.store.pending_count("wh_d").unwrap(), 0);
+    }
+
+    /// The limit is for the body alone. The record made of it is far longer: a third for the base64,
+    /// and here a head about as long as heads may be, which JSON doubles.
+    #[tokio::test]
+    async fn a_body_of_exactly_the_limit_is_queued_and_pulled_again_unchanged() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[51u8; 32]);
+        relay.endpoint(&signing, "wh_f");
+        let limit = usize::try_from(relay.state.config.limits.max_body_bytes).unwrap();
+        let note = "\"".repeat(16_000);
+        let text: String = (' '..='~').cycle().take(limit + 1).collect();
+        for (body, status) in [(&text[..limit], 202), (&text[..], 413)] {
+            let length = body.len();
+            let request = format!("X-Note: {note}\r\nContent-Length: {length}\r\n\r\n{body}");
+            let (answer, handled) = relay.webhook("wh_f", &request).await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{length} bytes: {answer}"
+            );
+            handled.expect("answered");
+        }
+
+        let records = relay.poll(&signing, "/v1/pull").await;
+        assert_eq!(records.len(), 1);
+        let sealed = adi_relay::seal::Sealed::from_b64(
+            records[0]["sealed"]["ephemeral_pubkey"].as_str().unwrap(),
+            records[0]["sealed"]["nonce"].as_str().unwrap(),
+            records[0]["sealed"]["ciphertext"].as_str().unwrap(),
+        )
+        .expect("decodes");
+        let id = records[0]["id"].as_i64().unwrap();
+        let opened = adi_relay::seal::open(&sealing_secret(), "wh_f", id, &sealed).expect("opens");
+        let record: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+        assert!(record["headers"]["x-note"] == note, "another head");
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(record["body_b64"].as_str().unwrap())
+            .unwrap();
+        assert!(body == text.as_bytes()[..limit], "another body");
     }
 
     /// GitHub, Stripe and the rest sign a body before it is put into chunks, so their signature is

@@ -122,8 +122,9 @@ rewrites the query string invalidates the signature instead of silently changing
 
 The whole record — method, headers, query, body — is sealed as one JSON blob the instant it
 arrives, before it's written to disk: `{"method","headers","query","body_b64"}`. What stays in
-the clear: `endpoint_id`, `received_at`, `expires_at`, and the plaintext byte length (needed to
-enforce body-size and pending-byte limits without ever decrypting).
+the clear: `endpoint_id`, `received_at`, `expires_at`, and the record's length before sealing. No
+limit counts that length: `max_body_bytes` holds for the body as it arrived, and what an endpoint may
+have pending is a number of records.
 
 Envelope, modelled on `adi-mesh/src/lease_seal.rs` (the other place in this codebase anonymously
 encrypts to a known X25519 public key over an untrusted hop):
@@ -177,7 +178,8 @@ its length in place of the `Transfer-Encoding`. Chunk extensions and trailers ar
 
 - `202 { "ok": true }` immediately.
 - `404 not_found` — unknown, deleted, or never-registered endpoint id.
-- `413 payload_too_large` — over the mode's `max_body_bytes`.
+- `413 payload_too_large` — a body over the mode's `max_body_bytes`. Headers, the framing of chunks
+  and the record's own base64 don't count.
 - `429 rate_limited` — over the endpoint's `max_requests_per_minute_per_endpoint`, or its pending
   record cap.
 - A paused endpoint (enterprise licence lapsed) still answers `202` and still queues — refusing
