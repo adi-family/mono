@@ -7,9 +7,14 @@
 //! after the remote send but before its checkpoint can still repeat it: the router has no
 //! idempotency key with which to make that boundary atomic.
 //!
+//! A question that couldn't be sent is tried again after a second, then after twice as long each
+//! time, up to ten minutes, for as long as it is pending. Not even a 401 or a 404 ends that: the
+//! token or the link can be put right, and nothing else would bring the question to the chat then.
+//!
 //! Final answers and the "thinking…" indicator remain owned by [`crate::turn`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use adi_agents::Agents;
 use adi_config::ConfigFile;
@@ -23,6 +28,18 @@ use crate::token;
 
 type Deliveries = BTreeMap<String, String>;
 
+/// How long a question waits after its first failed send, and the longest it waits after any.
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_CAP: Duration = Duration::from_secs(10 * 60);
+
+/// The last attempt at a question that is still waiting for the next one.
+#[derive(Debug, Clone)]
+struct FailedSend {
+    ask_id: String,
+    backoff: Duration,
+    retry_at: Instant,
+}
+
 /// One sequential question-delivery worker. Call [`Self::tick`] on a blocking thread about once
 /// a second; a slow router must not block the daemon's HTTP or WebSocket runtime.
 #[derive(Debug)]
@@ -33,6 +50,9 @@ pub struct QuestionForwarder {
     router_url: String,
     delivered: Option<Deliveries>,
     dirty: bool,
+    /// What the last tick left waiting, keyed like `delivered`. Each tick makes it anew from the
+    /// questions it comes across, so one whose connection was paused meanwhile starts over.
+    failed: HashMap<String, FailedSend>,
 }
 
 impl QuestionForwarder {
@@ -50,6 +70,7 @@ impl QuestionForwarder {
             router_url,
             delivered: None,
             dirty: false,
+            failed: HashMap::new(),
         }
     }
 
@@ -72,14 +93,20 @@ impl QuestionForwarder {
     }
 
     /// Send each newly pending question from a linked, unpaused channel conversation.
-    /// A missing token or a failed router request leaves it pending for the next tick.
+    /// A missing token leaves it pending for the next tick, a failed send until its backoff is over.
     /// Returns the number of successful sends, without changing the question's answer state.
     ///
     /// # Errors
     /// Connection-store or checkpoint errors. An unreadable checkpoint is never discarded: that
     /// would resend questions after a restart. Router/token errors are logged per connection so
-    /// one unavailable provider does not prevent another from receiving its questions.
+    /// one unavailable provider does not prevent another from receiving its questions. A question
+    /// that keeps failing is logged when that starts and when its backoff stops growing, not at
+    /// every attempt: it may stay pending for days.
     pub fn tick(&mut self) -> Result<usize> {
+        self.tick_at(Instant::now())
+    }
+
+    fn tick_at(&mut self, now: Instant) -> Result<usize> {
         if self.delivered.is_none() {
             self.delivered = Some(self.checkpoint().load_or_default()?);
         }
@@ -87,6 +114,7 @@ impl QuestionForwarder {
         // trying another send. This also avoids repeats on every tick while the disk is full.
         self.flush()?;
         let mut sent = 0;
+        let mut failed = HashMap::new();
         for connection in self.connections.list()? {
             if !connection.manifest.linked || connection.manifest.paused {
                 continue;
@@ -102,6 +130,13 @@ impl QuestionForwarder {
                 if self.delivered.as_ref().and_then(|d| d.get(&key)) == Some(&ask.id) {
                     continue;
                 }
+                let last = self.failed.get(&key).filter(|last| last.ask_id == ask.id);
+                if let Some(last) = last
+                    && now < last.retry_at
+                {
+                    failed.insert(key, last.clone());
+                    continue;
+                }
                 match self.send(&connection, thread, &ask.headline()) {
                     Ok(true) => {
                         self.delivered
@@ -112,15 +147,33 @@ impl QuestionForwarder {
                         sent += 1;
                     }
                     Ok(false) => {}
-                    Err(error) => warn!(
-                        connection = %connection.id,
-                        run = %run_id,
-                        error = %error,
-                        "couldn't forward a channel question; will retry"
-                    ),
+                    Err(error) => {
+                        let backoff =
+                            last.map_or(BACKOFF_START, |last| (last.backoff * 2).min(BACKOFF_CAP));
+                        let is_news = last
+                            .is_none_or(|last| last.backoff < backoff && backoff == BACKOFF_CAP);
+                        if is_news {
+                            warn!(
+                                connection = %connection.id,
+                                run = %run_id,
+                                error = %error,
+                                retry_in = ?backoff,
+                                "couldn't forward a channel question; will retry"
+                            );
+                        }
+                        failed.insert(
+                            key,
+                            FailedSend {
+                                ask_id: ask.id,
+                                backoff,
+                                retry_at: now + backoff,
+                            },
+                        );
+                    }
                 }
             }
         }
+        self.failed = failed;
         Ok(sent)
     }
 
@@ -139,8 +192,7 @@ pub(crate) mod tests {
     use adi_agents::store::{Answer, AnsweredBy, AskRequest, Question, SessionStore};
     use std::io::{BufRead, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
-    use std::sync::mpsc::{Receiver, channel};
-    use std::time::Duration;
+    use std::sync::mpsc::{Receiver, Sender, channel};
 
     struct Fixture {
         config: adi_config::Config,
@@ -189,10 +241,14 @@ pub(crate) mod tests {
         }
 
         fn ask(&self, text: &str) {
+            self.ask_in(&self.run_id, text);
+        }
+
+        fn ask_in(&self, run_id: &str, text: &str) {
             self.sessions
                 .ask(
                     "solver",
-                    &self.run_id,
+                    run_id,
                     &AskRequest {
                         questions: vec![Question {
                             header: String::new(),
@@ -206,6 +262,22 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
+        /// Settle the pending question, as somebody at the control panel would.
+        fn answer(&self, text: &str) {
+            self.sessions
+                .resolve_question(
+                    "solver",
+                    &self.run_id,
+                    None,
+                    &Answer {
+                        at: 1,
+                        by: AnsweredBy::Human,
+                        replies: vec![text.into()],
+                    },
+                )
+                .unwrap();
+        }
+
         fn worker(&self, router_url: &str) -> QuestionForwarder {
             QuestionForwarder::new(
                 self.connections.clone(),
@@ -213,6 +285,12 @@ pub(crate) mod tests {
                 Secrets::with_config(self.config.clone()),
                 router_url.to_string(),
             )
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.config.root());
         }
     }
 
@@ -269,19 +347,7 @@ pub(crate) mod tests {
             body.get("status").is_none(),
             "a question does not clear thinking"
         );
-        fixture
-            .sessions
-            .resolve_question(
-                "solver",
-                &fixture.run_id,
-                None,
-                &Answer {
-                    at: 1,
-                    by: AnsweredBy::Human,
-                    replies: vec!["Rust".into()],
-                },
-            )
-            .unwrap();
+        fixture.answer("Rust");
         fixture.ask("which database?");
         assert_eq!(restarted.tick().unwrap(), 1);
         assert_eq!(
@@ -301,9 +367,10 @@ pub(crate) mod tests {
         fixture.ask("ship it?");
         let (url, received) = router(vec![503, 200]);
         let mut worker = fixture.worker(&url);
-        assert_eq!(worker.tick().unwrap(), 0);
-        assert_eq!(worker.tick().unwrap(), 1);
-        assert_eq!(worker.tick().unwrap(), 0);
+        let start = Instant::now();
+        assert_eq!(worker.tick_at(start).unwrap(), 0);
+        assert_eq!(worker.tick_at(start + BACKOFF_START).unwrap(), 1);
+        assert_eq!(worker.tick_at(start + BACKOFF_CAP).unwrap(), 0);
         assert_eq!(
             received.recv_timeout(Duration::from_secs(2)).unwrap()["text"],
             "ship it?"
@@ -312,6 +379,102 @@ pub(crate) mod tests {
             received.recv_timeout(Duration::from_secs(2)).unwrap()["text"],
             "ship it?"
         );
+    }
+
+    /// Passes on that this thread has logged a warning.
+    struct Warnings(Sender<()>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {
+            let _ = self.0.send(());
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// An hour of the daemon's ticks, over a link that is broken for most of it.
+    #[test]
+    fn a_refused_question_is_sent_at_growing_intervals_until_it_is_taken() {
+        let fixture = Fixture::new("backoff");
+        fixture.ask("ship it?");
+        let (url, received) = router([vec![404; 12], vec![200]].concat());
+        let mut worker = fixture.worker(&url);
+        // A second dispatcher, which hears nothing. With only one registered, `tracing` settles
+        // whether a line is wanted by asking the thread that reaches it first, so a test on
+        // another thread, with no subscriber, could switch the line off for this one too.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let (warnings, logged) = channel();
+        let _logging = tracing::subscriber::set_default(Warnings(warnings));
+
+        let start = Instant::now();
+        let (mut sent, mut tried, mut warned) = (0, Vec::new(), Vec::new());
+        for second in 0..60 * 60 {
+            sent += worker.tick_at(start + Duration::from_secs(second)).unwrap();
+            tried.extend(received.try_iter().map(|_| second));
+            warned.extend(logged.try_iter().map(|()| second));
+        }
+        assert_eq!(
+            tried,
+            [0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 1623, 2223]
+        );
+        assert_eq!(sent, 1);
+        assert_eq!(warned, [0, 1023]);
+    }
+
+    #[test]
+    fn a_refused_question_holds_up_no_other() {
+        let fixture = Fixture::new("others");
+        fixture.ask("ship it?");
+        let (url, received) = router(vec![404, 200, 200]);
+        let mut worker = fixture.worker(&url);
+        let now = Instant::now();
+        assert_eq!(worker.tick_at(now).unwrap(), 0);
+
+        let other = fixture
+            .sessions
+            .create("solver", adi_agents::Backend::HarnessAdi, "/tmp", "go")
+            .unwrap()
+            .id;
+        fixture
+            .connections
+            .bind_thread(&fixture.connection, "C2", &other)
+            .unwrap();
+        fixture.ask_in(&other, "which database?");
+        assert_eq!(worker.tick_at(now).unwrap(), 1);
+
+        fixture.answer("yes");
+        fixture.ask("tell the users?");
+        assert_eq!(worker.tick_at(now).unwrap(), 1);
+        let asked: Vec<_> = received
+            .try_iter()
+            .map(|body| body["text"].clone())
+            .collect();
+        assert_eq!(asked, ["ship it?", "which database?", "tell the users?"]);
+    }
+
+    #[test]
+    fn a_resumed_connection_does_not_wait_out_the_backoff() {
+        let fixture = Fixture::new("resumed");
+        fixture.ask("ship it?");
+        let (url, _received) = router(vec![404, 200]);
+        let mut worker = fixture.worker(&url);
+        let now = Instant::now();
+        assert_eq!(worker.tick_at(now).unwrap(), 0);
+        for (paused, sent) in [(false, 0), (true, 0), (false, 1)] {
+            fixture
+                .connections
+                .set_paused(&fixture.connection, paused)
+                .unwrap();
+            assert_eq!(worker.tick_at(now).unwrap(), sent, "paused: {paused}");
+        }
     }
 
     #[test]

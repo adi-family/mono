@@ -4,7 +4,7 @@
 
 > The node side of Channels: the outbound WebSocket client to the channel-router, the adi.channels.message event, the connection store (provider + routing key -> agent/trigger/app-route target), dispatch to an agent with thread->conversation mapping, and the automatic post-back of a run's answer.
 
-29 structs · 8 enums · 2 type aliases across 11 files.
+30 structs · 8 enums · 2 type aliases across 11 files.
 
 ## Index
 
@@ -12,7 +12,7 @@
 - [`src/connect.rs`](#srcconnectrs) — `Connected`, `Router`
 - [`src/connection.rs`](#srcconnectionrs) — `Target`, `Allowlist`, `ConnectionManifest`, `Connection`, `Connections`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
-- [`src/finished.rs`](#srcfinishedrs) — `Deliveries`, `QuestionForwarder`
+- [`src/finished.rs`](#srcfinishedrs) — `Deliveries`, `FailedSend`, `QuestionForwarder`
 - [`src/message.rs`](#srcmessagers) — `Sender`, `AttachmentKind`, `Attachment`, `ChannelMessage`
 - [`src/node_api.rs`](#srcnode_apirs) — `ConnectionView`, `ConnectionsView`, `ConnectResponse`, `ConnectBody`, `RefBody`, `RouteBody`, `PauseBody`, `AllowBody`, `NodeApi`
 - [`src/protocol.rs`](#srcprotocolrs) — `RouterFrame`, `NodeFrame`
@@ -229,6 +229,19 @@ pub enum Error {
 type Deliveries = BTreeMap<String, String>;
 ```
 
+### struct `FailedSend`
+
+The last attempt at a question that is still waiting for the next one.
+
+```rust
+#[derive(Debug, Clone)]
+struct FailedSend {
+    ask_id: String,
+    backoff: Duration,
+    retry_at: Instant,
+}
+```
+
 ### struct `QuestionForwarder`
 
 One sequential question-delivery worker. Call `Self::tick` on a blocking thread about once a second; a slow router must not block the daemon's HTTP or WebSocket runtime.
@@ -242,6 +255,7 @@ pub struct QuestionForwarder {
     router_url: String,
     delivered: Option<Deliveries>,
     dirty: bool,
+    failed: HashMap<String, FailedSend>,
 }
 ```
 

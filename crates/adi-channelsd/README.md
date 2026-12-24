@@ -29,8 +29,10 @@ The service restores one router WebSocket per provider from saved connections an
 Agent answers are posted by the existing turn watchers. A restart does not lose an answer that
 is still owed: each watch is on record in `channels/state/watches/` until its answer is posted,
 and the next start takes it up again unless the message is more than six hours old. Pending
-questions are polled from bound conversations with delivery checkpoints; the daemon does not
-read the shared event log or compete with the app's trigger dispatcher.
+questions are polled from bound conversations with delivery checkpoints. One that can't be sent
+is tried again after a second, then at growing intervals of up to ten minutes, for as long as it
+is pending; the log mentions it when that starts and when the interval stops growing. The daemon
+does not read the shared event log or compete with the app's trigger dispatcher.
 
 ## Router configuration
 
