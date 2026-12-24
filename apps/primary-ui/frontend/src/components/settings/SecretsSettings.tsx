@@ -5,13 +5,13 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { sourceName } from "../../lib/app-chat-sources";
 import {
   loadSecrets,
-  oauthLoginUrl,
   oauthSecretBody,
-  parkOAuth,
   parseOAuthReturn,
   providerLabel,
   secretHref,
   secretsKey,
+  startOAuthLogin,
+  sweepOAuth,
   takeOAuth,
   type OAuthReturn,
   type PendingOAuth,
@@ -93,9 +93,8 @@ function SecretsSection({
   }, []);
 
   function authorize(pending: PendingOAuth, scope: string | null) {
-    const returnTo = `${window.location.origin}${parkOAuth(pending)}`;
     // Opened in the click itself, so it counts as the user's own; a new tab keeps this page where it is.
-    window.open(oauthLoginUrl(pending.provider, returnTo, scope), "_blank", "noopener");
+    window.open(startOAuthLogin(pending, scope, window.location.origin), "_blank", "noopener");
   }
 
   const known = projects.data ?? [];
@@ -126,8 +125,8 @@ export function SecretsSettings() {
   // A sign-in returning from the provider: the token is in this address's fragment, and the query
   // says which sign-in it is. Both are taken out of the address before anything else. The token is
   // stored against the intent that was parked when the sign-in started, and never kept in this
-  // page. That intent also names the machine, while this tab has opened on the one picked last in
-  // any tab.
+  // page. That intent also names the machine, while this tab has opened on that of the tab used
+  // last.
   useEffect(() => {
     const result = parseOAuthReturn(window.location);
     if (result.kind !== "none") {
@@ -138,6 +137,7 @@ export function SecretsSettings() {
       signIn.current = { result, pending, switched };
       if (switched) choose(pending.source);
     }
+    sweepOAuth();
     setReturning(false);
   }, []);
 

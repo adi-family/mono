@@ -25,6 +25,8 @@ import {
   secretSelectOptions,
   secretsKey,
   sortSecrets,
+  startOAuthLogin,
+  sweepOAuth,
   takeOAuth,
   type PendingOAuth,
   type Secret,
@@ -203,11 +205,28 @@ function park(pending: PendingOAuth, storage: ReturnType<typeof memoryStorage>, 
   return id;
 }
 
+test("the address a sign-in starts with brings it back to the intent it was parked with", () => {
+  const storage = memoryStorage();
+  const login = new URL(startOAuthLogin(gmail, "email", "http://app.adi", storage));
+  assert.equal(login.pathname, "/login/google");
+  assert.equal(login.searchParams.get("scope"), "email");
+
+  // All the router does to the return address is to put its answer into the fragment.
+  const returnTo = new URL(login.searchParams.get("redirect") ?? "");
+  returnTo.hash = "access_token=at-1&provider=google";
+  assert.equal(returnTo.origin + returnTo.pathname, "http://app.adi/settings/secrets");
+  const returned = parseOAuthReturn(returnTo);
+  assert.ok(returned.kind === "token");
+  assert.deepEqual(takeOAuth(returned, storage), gmail);
+});
+
 test("a parked sign-in is read once, and only if it is well formed", () => {
   const storage = memoryStorage();
   const id = park(gmail, storage);
   assert.deepEqual(takeOAuth({ id, provider: "google" }, storage), gmail);
   assert.equal(takeOAuth({ id, provider: "google" }, storage), null, "consumed by the first read");
+  storage.setItem(`${pendingOAuthKey}.${id}`, JSON.stringify(gmail));
+  assert.equal(takeOAuth({ id, provider: "google" }, storage), null, "one with an id has a time");
 
   // A page loaded before there were ids parks its sign-in under the key alone, for a return without one.
   const old = { id: null, provider: null };
@@ -260,10 +279,7 @@ test("a sign-in gets no other sign-in's intent, and leaves it for its own", () =
 test("a sign-in that has not returned within the hour is forgotten", () => {
   const start = 1_800_000_000_000;
   const at = (minutes: number) => start + minutes * 60_000;
-  const storage = memoryStorage({
-    [pendingOAuthKey]: JSON.stringify({ name: "OLD_PAGE_TOKEN", provider: "google" }),
-    "adi.other": "kept",
-  });
+  const storage = memoryStorage({ "adi.other": "kept" });
   const take = (id: string, now: number) => takeOAuth({ id, provider: "google" }, storage, now);
   assert.deepEqual(take(park(gmail, storage, start), at(59)), gmail);
   assert.equal(take(park(gmail, storage, start), at(60)), null);
@@ -273,8 +289,34 @@ test("a sign-in that has not returned within the hour is forgotten", () => {
   const open = [park(gmail, storage, at(30)), park(gmail, storage, at(61))];
   assert.deepEqual(
     [...storage.data.keys()],
-    [pendingOAuthKey, "adi.other", ...open.map((id) => `${pendingOAuthKey}.${id}`)],
+    ["adi.other", ...open.map((id) => `${pendingOAuthKey}.${id}`)],
   );
+});
+
+test("a sign-in from a page without ids has its hour from when it is first seen", () => {
+  const at = (minutes: number) => 1_800_000_000_000 + minutes * 60_000;
+  const storage = memoryStorage();
+  // Such a page writes no time, whenever it parks.
+  const parkOld = () =>
+    storage.setItem(pendingOAuthKey, JSON.stringify({ name: "T", provider: "google" }));
+  const take = (now: number) => takeOAuth({ id: null, provider: "google" }, storage, now)?.name;
+
+  parkOld();
+  sweepOAuth(storage, at(0));
+  assert.equal(take(at(59)), "T");
+
+  parkOld();
+  sweepOAuth(storage, at(0));
+  sweepOAuth(storage, at(30));
+  assert.equal(take(at(60)), undefined, "seen again, it does not start over");
+
+  parkOld();
+  park(gmail, storage, at(0));
+  park(gmail, storage, at(60));
+  assert.equal(storage.data.has(pendingOAuthKey), false, "a new sign-in sees it and clears it too");
+
+  parkOld();
+  assert.equal(take(at(61)), "T", "the page is still open, and parks another");
 });
 
 test("a returning sign-in is a token, a provider error, or nothing to do with OAuth", () => {

@@ -229,21 +229,51 @@ type Storage = Pick<globalThis.Storage, "getItem" | "setItem" | "removeItem" | "
 /** How long a sign-in stays parked. The router itself gives up on one after ten minutes. */
 const parkedForMs = 60 * 60_000;
 
+/**
+ * Clear away the sign-ins that can no longer return. One parked without an id has no time either,
+ * so its hour starts when it is first seen here. Without that, one that was given up would wait for
+ * good, and the token of any address without an id would be stored under its name.
+ *
+ * Runs whenever Secrets opens, which has to work in a browser that keeps nothing too.
+ */
+export function sweepOAuth(storage?: Storage, now = Date.now()) {
+  try {
+    const store = storage ?? localStorage;
+    for (const key of Array.from({ length: store.length }, (_, index) => store.key(index))) {
+      if (key !== pendingOAuthKey && !key?.startsWith(`${pendingOAuthKey}.`)) continue;
+      if (!readParked(key, store, now)) store.removeItem(key);
+      else if (key === pendingOAuthKey)
+        // Spread last: a time it already has stays.
+        store.setItem(key, JSON.stringify({ parkedAt: now, ...JSON.parse(store.getItem(key)!) }));
+    }
+  } catch {
+    /* Without storage nothing is parked. In a full one, the time is set on a later visit. */
+  }
+}
+
 /** Park a sign-in. Answers the path it has to return to, by which it finds this intent again. */
 export function parkOAuth(
   pending: PendingOAuth,
   storage: Storage = localStorage,
   now = Date.now(),
 ): string {
-  for (const key of Array.from({ length: storage.length }, (_, index) => storage.key(index)))
-    if (key?.startsWith(`${pendingOAuthKey}.`) && !readParked(key, storage, now))
-      storage.removeItem(key);
+  sweepOAuth(storage, now);
   // Not randomUUID: a browser offers it only in a secure context, and http://app.adi is not one.
   const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
   storage.setItem(`${pendingOAuthKey}.${id}`, JSON.stringify({ ...pending, parkedAt: now }));
   return `/settings/secrets?${new URLSearchParams({ signin: id })}`;
+}
+
+/** Park a sign-in and answer the address that starts it, which brings it back to `origin`. */
+export function startOAuthLogin(
+  pending: PendingOAuth,
+  scope: string | null,
+  origin: string,
+  storage: Storage = localStorage,
+): string {
+  return oauthLoginUrl(pending.provider, `${origin}${parkOAuth(pending, storage)}`, scope);
 }
 
 /**
@@ -273,8 +303,10 @@ function readParked(key: string, storage: Storage, now: number): PendingOAuth | 
       !secretNamePattern.test(value.name) ||
       typeof value.provider !== "string" ||
       !value.provider ||
-      // Only an intent parked without an id has no time.
-      (key !== pendingOAuthKey && !(now - value.parkedAt < parkedForMs))
+      // Only one parked without an id may have no time, until `sweepOAuth` has seen it.
+      (value.parkedAt === undefined
+        ? key !== pendingOAuthKey
+        : !(now - value.parkedAt < parkedForMs))
     )
       return null;
     const source =

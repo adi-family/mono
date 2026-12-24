@@ -286,6 +286,32 @@ test("a sign-in another one replaced in the old single slot is refused, and the 
   assert.deepEqual(tab.texts("secret-notice"), ["Stored GMAIL_TOKEN from Google."]);
 });
 
+test("a sign-in given up in the old single slot is refused an hour after Secrets was opened", async (context) => {
+  const browser = startBrowser(context);
+  localStorage.setItem("adi.oauth.pending", JSON.stringify(gmail));
+  await browser.open("/settings/secrets");
+
+  const { now } = Date;
+  context.after(() => void (Date.now = now));
+  Date.now = () => now() + 60 * 60_000;
+  const tab = await browser.open(`/settings/secrets#${granted}`);
+  assert.deepEqual(browser.writes, []);
+  assert.match(tab.texts("secret-error").join(), /has no record of which secret it was for/);
+});
+
+test("Secrets opens in a browser that keeps nothing", async (context) => {
+  const browser = startBrowser(context);
+  for (const owner of [globalThis, window])
+    Object.defineProperty(owner, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("The operation is insecure.");
+      },
+    });
+  const tab = await browser.open("/settings/secrets");
+  assert.equal(tab.texts("settings-secrets").length, 1);
+});
+
 test("a secret is saved, refreshed and removed on the page's machine, and a sign-in on its own", async (context) => {
   const browser = startBrowser(context);
   const secret = { name: "GMAIL_TOKEN", project: null };
