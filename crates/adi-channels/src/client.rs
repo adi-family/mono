@@ -1,6 +1,7 @@
 //! The router client: holds the outbound WebSocket for one `(node, provider)` pair, reconnecting
-//! with backoff, acking and deduplicating `event` frames, and handing each decoded
-//! [`ChannelMessage`] off to the bus and to [`dispatch`].
+//! with backoff, pinging it so a path that died without a word is noticed, acking and
+//! deduplicating `event` frames, and handing each decoded [`ChannelMessage`] off to the bus and to
+//! [`dispatch`].
 //!
 //! **One socket per provider**, per the spec: a node talking to both Telegram and Slack holds two
 //! [`RouterClient`]s, so losing one never touches the other.
@@ -23,6 +24,7 @@ use adi_events::Events;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 use crate::connection::Connections;
@@ -32,10 +34,11 @@ use crate::tls;
 use crate::ws;
 
 /// What the socket this client reads and writes needs to be: a plain [`TcpStream`] for `ws://`
-/// (`wrangler dev`, and every test below), or `tls::connect`'s `TlsStream` wrapping one for
-/// `wss://` — one boxed trait object so `connect_and_serve` picks between them once, up front,
-/// rather than duplicating the read/dispatch loop per transport (the same shape `adi-hive`'s
-/// `proxy::ClientStream` uses for its own plain-vs-TLS front door).
+/// (`wrangler dev`, and the fake router the tests below dial), `tls::connect`'s `TlsStream`
+/// wrapping one for `wss://`, or the in-memory pipe the heartbeat tests hand to `serve` — one
+/// boxed trait object so `handshake` picks between them once, up front, rather than duplicating
+/// the read/dispatch loop per transport (the same shape `adi-hive`'s `proxy::ClientStream` uses
+/// for its own plain-vs-TLS front door).
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
@@ -50,9 +53,33 @@ const DEDUP_CAPACITY: usize = 512;
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
 
+/// Getting a socket up — DNS, TCP, TLS and the WebSocket upgrade together — has this long. Nothing
+/// else ends the wait for a TLS or upgrade answer that never comes, so a peer that accepts the
+/// connection and then goes quiet would hold the client in that one attempt for good.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How much of [`CONNECT_TIMEOUT`] any one of the router's addresses may use. Left to the OS, an
+/// address that swallows the SYN is waited on for longer than the whole handshake has (75 s on
+/// macOS), and a host whose IPv6 goes nowhere would never be tried over IPv4.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often an open socket is probed with a control ping. The router sends nothing on an idle
+/// socket and every other write here answers a frame, so without the probe a path that dies with
+/// no FIN reaching this side (sleep/wake, NAT expiry, a router restart) raises neither a read
+/// error nor a write error: the read simply never returns.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long to wait for a frame of any kind before giving the socket up. Checked on heartbeat
+/// ticks, so the drop lands on the first one past it, with at least two pings gone unanswered.
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// A ping is six bytes, so one that can't be written in this long is a send buffer nothing is
+/// draining.
+const PING_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The last [`DEDUP_CAPACITY`] delivered event ids, so a redelivery (§2) is recognized rather than
-/// dispatched twice. Pulled out of [`RouterClient::connect_and_serve`] so it's unit-testable on
-/// its own, with no socket involved.
+/// dispatched twice. Pulled out of [`RouterClient::serve`] so it's unit-testable on its own, with
+/// no socket involved.
 #[derive(Debug, Default)]
 struct DedupCache {
     order: VecDeque<String>,
@@ -149,32 +176,91 @@ impl RouterClient {
         }
     }
 
-    /// One connection's worth of life: handshake, then read frames until the peer closes, the
-    /// socket errors, or shutdown fires. `Ok(true)` means shutdown was the reason; `Ok(false)`
-    /// means the peer side ended it.
+    /// One connection's worth of life: [`Self::handshake`], then [`Self::serve`] the socket.
+    /// `Ok(true)` means shutdown was the reason it ended; `Ok(false)` means the peer side ended it.
     async fn connect_and_serve(&self, shutdown: &mut watch::Receiver<bool>) -> Result<bool> {
         let (host, port) = parse_ws_url(&self.router_url)?;
-        let tcp = TcpStream::connect((host.as_str(), port))
+        let (stream, leftover) = tokio::time::timeout(CONNECT_TIMEOUT, self.handshake(&host, port))
             .await
-            .map_err(|e| Error::Protocol(format!("couldn't reach {host}:{port}: {e}")))?;
+            .map_err(|_| {
+                Error::Protocol(format!(
+                    "connecting to {host}:{port} timed out after {}s",
+                    CONNECT_TIMEOUT.as_secs()
+                ))
+            })??;
+        self.connected.store(true, Ordering::Relaxed);
+        info!(provider = %self.provider, %host, port, "subscribed to the router");
+        self.serve(stream, leftover, shutdown).await
+    }
+
+    /// Dial the router and upgrade the socket. Returns it with whatever was read past the upgrade
+    /// response, which is where the frames start.
+    async fn handshake(&self, host: &str, port: u16) -> Result<(Box<dyn Stream>, Vec<u8>)> {
+        let dial = async {
+            let addresses = tokio::net::lookup_host((host, port)).await?;
+            first_to_connect(addresses.map(TcpStream::connect)).await
+        };
+        let tcp = dial.await.map_err(|e: std::io::Error| {
+            Error::Protocol(format!("couldn't reach {host}:{port}: {e}"))
+        })?;
         let mut stream: Box<dyn Stream> = if tls::wants_tls(&self.router_url) {
-            Box::new(tls::connect(tcp, &host).await?)
+            Box::new(tls::connect(tcp, host).await?)
         } else {
             Box::new(tcp)
         };
-        let leftover = ws::connect(&mut stream, &host, "/subscribe", &self.node_token).await?;
-        self.connected.store(true, Ordering::Relaxed);
-        info!(provider = %self.provider, %host, port, "subscribed to the router");
+        let leftover = ws::connect(&mut stream, host, "/subscribe", &self.node_token).await?;
+        Ok((stream, leftover))
+    }
 
+    /// Read frames off an open socket until the peer closes it, it errors or goes silent, or
+    /// shutdown fires — the same `Ok` values as [`Self::connect_and_serve`].
+    ///
+    /// The router sends no heartbeat of its own, so the only proof of life on an idle socket is
+    /// its runtime answering the control pings sent from here. That is why silence ends the
+    /// connection only once a pong has been seen on it: a peer that never answers a ping would
+    /// otherwise be dropped and redialled every [`LIVENESS_TIMEOUT`], for good. Until that first
+    /// pong a dead path still ends, but only when TCP gives up on the unacknowledged pings, many
+    /// minutes later.
+    async fn serve(
+        &self,
+        mut stream: Box<dyn Stream>,
+        leftover: Vec<u8>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<bool> {
         let mut reader = ws::Reader::new(leftover);
         let mut dedup = DedupCache::default();
+        let mut pong_seen = false;
+        // The first probe goes out now, not a period from now and not behind the backlog a router
+        // flushes on subscribe: until it is answered, nothing here can tell that the path died.
+        write_ping(&mut stream).await?;
+        let mut heartbeat =
+            tokio::time::interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
-            let next = tokio::select! {
-                frame = reader.next(&mut stream) => frame,
-                _ = shutdown.changed() => {
-                    let _ = ws::write_close(&mut stream).await;
-                    return Ok(true);
+            // Per wait rather than since the last frame: that one was handled inline, and while
+            // its dispatch ran the router was not being listened to.
+            let waiting_since = Instant::now();
+            let next = loop {
+                tokio::select! {
+                    // Frames before the tick: one that is already in has to be read before the
+                    // router can be ruled silent.
+                    biased;
+                    _ = shutdown.changed() => {
+                        let _ = ws::write_close(&mut stream).await;
+                        return Ok(true);
+                    }
+                    frame = reader.next(&mut stream) => break frame,
+                    _ = heartbeat.tick() => {
+                        let silence = waiting_since.elapsed();
+                        if pong_seen && silence >= LIVENESS_TIMEOUT {
+                            return Err(Error::Protocol(format!(
+                                "the router has gone silent: no frame in {}s",
+                                silence.as_secs()
+                            )));
+                        }
+                        write_ping(&mut stream).await?;
+                    }
                 }
             };
             if *shutdown.borrow() {
@@ -196,7 +282,7 @@ impl RouterClient {
                             warn!(provider = %self.provider, error = %e, "couldn't answer a transport-level ping");
                         }
                     }
-                    ws::Frame::Pong => {}
+                    ws::Frame::Pong => pong_seen = true,
                     ws::Frame::Text(_) => unreachable!("matched above"),
                 }
                 continue;
@@ -282,14 +368,42 @@ async fn write_frame(stream: &mut Box<dyn Stream>, frame: &NodeFrame) -> Result<
     ws::write_text(stream, &text).await
 }
 
+async fn write_ping(stream: &mut Box<dyn Stream>) -> Result<()> {
+    tokio::time::timeout(PING_WRITE_TIMEOUT, ws::write_ping(stream))
+        .await
+        .map_err(|_| {
+            Error::Protocol(format!(
+                "a ping to the router couldn't be written within {}s",
+                PING_WRITE_TIMEOUT.as_secs()
+            ))
+        })?
+}
+
+/// The walk [`TcpStream::connect`] makes over a name's addresses — in turn, keeping the last
+/// error — with [`ADDRESS_TIMEOUT`] on each.
+async fn first_to_connect<T>(
+    attempts: impl Iterator<Item = impl Future<Output = std::io::Result<T>>>,
+) -> std::io::Result<T> {
+    let mut failure = std::io::Error::other("the name has no addresses");
+    for attempt in attempts {
+        match tokio::time::timeout(ADDRESS_TIMEOUT, attempt).await {
+            Ok(Ok(connected)) => return Ok(connected),
+            Ok(Err(e)) => failure = e,
+            Err(elapsed) => failure = elapsed.into(),
+        }
+    }
+    Err(failure)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::connection::{Connections, Target};
     use crate::message::{ChannelMessage, Sender, VERSION};
     use adi_events::Event;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
     #[test]
     fn parse_ws_url_splits_host_and_port_regardless_of_scheme() {
@@ -354,37 +468,46 @@ mod tests {
         adi_config::Config::with_root(root)
     }
 
+    /// Accept one client and read its upgrade request, handing back the key it wants answered.
+    async fn accept_upgrade_request(listener: &TcpListener) -> (TcpStream, String) {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]).to_string();
+        let key = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .starts_with("sec-websocket-key:")
+                    .then(|| l.split_once(':').unwrap().1.trim().to_string())
+            })
+            .expect("client sent a key");
+        (sock, key)
+    }
+
+    /// The whole server half of the handshake, by hand.
+    async fn accept_subscription(listener: &TcpListener) -> TcpStream {
+        let (mut sock, key) = accept_upgrade_request(listener).await;
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            ws::accept_key(&key)
+        );
+        sock.write_all(response.as_bytes()).await.unwrap();
+        sock
+    }
+
     /// An in-process fake router (per this task's own instructions: never the real
-    /// `apps/channel-router`). Performs the server half of the handshake by hand, sends one
-    /// `event` frame and one `ping`, and hands back everything it read off the socket afterwards
-    /// so the test can assert on the ack and the pong.
+    /// `apps/channel-router`). Accepts one subscription, sends one `event` frame and one `ping`,
+    /// and hands back the client's answers to the two so the test can assert on them.
     ///
     /// Returns the URL and the still-running server task **unawaited** — its first step is
     /// `accept().await`, which only resolves once some client actually dials in, so awaiting it
     /// here (before that client exists) would deadlock the whole test.
-    async fn spawn_fake_router(
-        message: ChannelMessage,
-    ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+    async fn spawn_fake_router(message: ChannelMessage) -> (String, JoinHandle<Vec<NodeFrame>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let head = String::from_utf8_lossy(&buf[..n]).to_string();
-            let key = head
-                .lines()
-                .find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .starts_with("sec-websocket-key:")
-                        .then(|| l.split_once(':').unwrap().1.trim().to_string())
-                })
-                .expect("client sent a key");
-            let response = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-                ws::accept_key(&key)
-            );
-            sock.write_all(response.as_bytes()).await.unwrap();
+            let mut sock = accept_subscription(&listener).await;
 
             let event = serde_json::to_string(&RouterFrame::Event {
                 id: "evt_1".into(),
@@ -398,24 +521,19 @@ mod tests {
             let ping = serde_json::to_string(&RouterFrame::Ping).unwrap();
             ws::write_text(&mut sock, &ping).await.unwrap();
 
-            // Read back whatever the client sends until the close frame it answers shutdown
-            // with (§2: the client never closes on its own otherwise) — the ack and the pong,
-            // both masked text frames, arrive ahead of it.
-            let mut collected = Vec::new();
-            loop {
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                collected.extend_from_slice(&buf[..n]);
-                // The ack (`{"type":"ack","id":"evt_1"}`, masked: 33 bytes) and the pong
-                // (`{"type":"pong"}`, masked: 21 bytes) together are 54 bytes — stop once both
-                // are in, well before the close frame this test never waits for.
-                if collected.len() >= 54 {
-                    break;
+            let mut reader = ws::Reader::new(Vec::new());
+            let mut answers = Vec::new();
+            while answers.len() < 2 {
+                match reader.next(&mut sock).await.unwrap() {
+                    Some(ws::Frame::Text(text)) => {
+                        answers.push(serde_json::from_str(&text).unwrap());
+                    }
+                    // The client's own heartbeat, which lands anywhere among the answers.
+                    Some(ws::Frame::Ping(_)) => {}
+                    other => panic!("expected an answer, got {other:?}"),
                 }
             }
-            collected
+            answers
         });
         (format!("ws://{addr}"), server)
     }
@@ -473,7 +591,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = tokio::spawn(client.run(shutdown_rx));
         // The fake router's own task ends once it's read the ack and the pong back.
-        let raw = tokio::time::timeout(Duration::from_secs(5), server)
+        let answers = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("the fake router timed out waiting for the client's frames")
             .unwrap();
@@ -498,29 +616,218 @@ mod tests {
             message,
         );
 
-        // The client's frames are masked (§5.1); `ws::Reader` unmasks either way (see its own
-        // doc), so feeding the raw bytes straight back through it is the actual decode, not a
-        // byte-presence guess.
-        let mut reader = ws::Reader::new(Vec::new());
-        let mut remaining = raw.as_slice();
-        let first: NodeFrame = serde_json::from_str(
-            match reader.next(&mut remaining).await.unwrap().unwrap() {
-                ws::Frame::Text(t) => t,
-                other => panic!("expected a text frame, got {other:?}"),
-            }
-            .as_str(),
-        )
-        .unwrap();
-        assert_eq!(first, NodeFrame::Ack { id: "evt_1".into() });
+        assert_eq!(
+            answers,
+            [NodeFrame::Ack { id: "evt_1".into() }, NodeFrame::Pong]
+        );
+    }
 
-        let second: NodeFrame = serde_json::from_str(
-            match reader.next(&mut remaining).await.unwrap().unwrap() {
-                ws::Frame::Text(t) => t,
-                other => panic!("expected a text frame, got {other:?}"),
+    /// Long past every deadline in this module, so a wait that reaches it is one nothing ends.
+    /// Costs nothing on a paused clock.
+    const FOR_GOOD: Duration = Duration::from_secs(3600);
+
+    /// A client the tests below never hand an `event`, so its stores are never written.
+    fn idle_client(router_url: &str) -> RouterClient {
+        let cfg = scratch("idle");
+        RouterClient {
+            router_url: router_url.to_string(),
+            provider: "telegram".into(),
+            node_token: "tok_1".into(),
+            connections: Connections::with_config(cfg.clone()),
+            agents: Agents::with_config(cfg.clone()),
+            events: Events::with_config(cfg),
+            connected: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The failure the heartbeat exists for, from the outside: the path dies without a FIN, so the
+    /// socket stays open and nothing arrives on it again. The client has to stop claiming to be
+    /// connected and subscribe afresh, by itself.
+    #[tokio::test]
+    async fn a_connection_gone_silent_is_replaced() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = idle_client(&format!("ws://{}", listener.local_addr().unwrap()));
+        let connected = client.connected.clone();
+        let (_keep_running, shutdown) = watch::channel(false);
+        tokio::spawn(client.run(shutdown));
+
+        let mut sock = accept_subscription(&listener).await;
+        let mut reader = ws::Reader::new(Vec::new());
+        let first = tokio::time::timeout(Duration::from_secs(5), reader.next(&mut sock))
+            .await
+            .expect("the client never probed the router");
+        assert_eq!(first.unwrap(), Some(ws::Frame::Ping(Vec::new())));
+        ws::write_pong(&mut sock, &[]).await.unwrap();
+        // Answered in order, so the answer to this says the pong ahead of it has been read.
+        ws::write_text(&mut sock, r#"{"type":"ping"}"#)
+            .await
+            .unwrap();
+        let answer = reader.next(&mut sock).await.unwrap();
+        assert_eq!(answer, Some(ws::Frame::Text(r#"{"type":"pong"}"#.into())));
+        assert!(connected.load(Ordering::Relaxed));
+
+        // Paused only while no real I/O is awaited: a paused clock runs ahead of a real socket.
+        // The step is shorter than the backoff, so the redial is still to come on resuming.
+        tokio::time::pause();
+        tokio::time::timeout(FOR_GOOD, async {
+            while connected.load(Ordering::Relaxed) {
+                tokio::time::sleep(BACKOFF_START / 10).await;
             }
-            .as_str(),
-        )
-        .unwrap();
-        assert_eq!(second, NodeFrame::Pong);
+        })
+        .await
+        .expect("still claims to be connected");
+        tokio::time::resume();
+
+        tokio::time::timeout(Duration::from_secs(5), accept_subscription(&listener))
+            .await
+            .expect("the client never subscribed again");
+    }
+
+    /// Run the frame loop over an in-memory socket for at most `limit` on the paused clock: how
+    /// it ended (`None` if it was still serving), and how long it ran.
+    async fn serve_over(socket: DuplexStream, limit: Duration) -> (Option<Result<bool>>, Duration) {
+        let client = idle_client("ws://router.invalid");
+        let (_keep_running, mut shutdown) = watch::channel(false);
+        let started = Instant::now();
+        let serving = client.serve(Box::new(socket), Vec::new(), &mut shutdown);
+        let outcome = tokio::time::timeout(limit, serving).await.ok();
+        (outcome, started.elapsed())
+    }
+
+    /// The router's end of that socket: answers the first `count` pings and says nothing else.
+    /// Returns how many it was sent, once the client has let go of the socket.
+    async fn pong_the_first(count: u32, mut socket: DuplexStream) -> u32 {
+        let mut reader = ws::Reader::new(Vec::new());
+        let mut pings = 0;
+        while let Ok(Some(frame)) = reader.next(&mut socket).await {
+            if let ws::Frame::Ping(payload) = frame {
+                pings += 1;
+                if pings <= count {
+                    ws::write_pong(&mut socket, &payload).await.unwrap();
+                }
+            }
+        }
+        pings
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_router_that_stops_answering_pings_is_dropped() {
+        let (socket, router) = tokio::io::duplex(64);
+        tokio::spawn(pong_the_first(1, router));
+        let (outcome, ran) = serve_over(socket, FOR_GOOD).await;
+        assert!(
+            matches!(outcome, Some(Err(Error::Protocol(_)))),
+            "got: {outcome:?}"
+        );
+        assert!(
+            ran >= LIVENESS_TIMEOUT && ran < LIVENESS_TIMEOUT + HEARTBEAT_INTERVAL,
+            "dropped after {ran:?}"
+        );
+    }
+
+    /// Nothing in the router protocol promises a pong, so a peer that has never sent one hasn't
+    /// gone silent: dropping it would only redial the same peer, on a loop.
+    #[tokio::test(start_paused = true)]
+    async fn a_router_that_never_answers_a_ping_is_kept() {
+        let (socket, router) = tokio::io::duplex(64);
+        let router = tokio::spawn(pong_the_first(0, router));
+        let (outcome, ran) = serve_over(socket, FOR_GOOD).await;
+        assert!(outcome.is_none(), "got: {outcome:?}");
+        let ticks = ran.as_secs() / HEARTBEAT_INTERVAL.as_secs();
+        assert!(
+            u64::from(router.await.unwrap()) >= ticks,
+            "and it keeps being probed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_router_that_answers_every_ping_is_kept() {
+        let (socket, router) = tokio::io::duplex(64);
+        tokio::spawn(pong_the_first(u32::MAX, router));
+        let (outcome, _) = serve_over(socket, FOR_GOOD).await;
+        assert!(outcome.is_none(), "got: {outcome:?}");
+    }
+
+    /// A router flushes what it queued along with the upgrade response, and each of those messages
+    /// is dispatched before the next frame is read. Behind them, the first ping would leave the
+    /// connection unguarded for as long as that takes.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_ping_goes_out_ahead_of_the_backlog() {
+        let (socket, mut router) = tokio::io::duplex(64);
+        ws::write_text(&mut router, r#"{"type":"ping"}"#)
+            .await
+            .unwrap();
+        serve_over(socket, Duration::from_secs(1)).await;
+        let first = ws::Reader::new(Vec::new()).next(&mut router).await;
+        assert_eq!(first.unwrap(), Some(ws::Frame::Ping(Vec::new())));
+    }
+
+    /// The client's answer to a frame doesn't fit in this socket, so handling that frame lasts
+    /// until the router reads again: here, longer than the router is allowed to be silent for. No
+    /// ping was outstanding and nothing was being read, so none of it may count against the router.
+    #[tokio::test(start_paused = true)]
+    async fn time_spent_handling_a_frame_is_not_silence() {
+        let (socket, mut router) = tokio::io::duplex(8);
+        tokio::spawn(async move {
+            let first = ws::Reader::new(Vec::new()).next(&mut router).await;
+            assert_eq!(first.unwrap(), Some(ws::Frame::Ping(Vec::new())));
+            ws::write_pong(&mut router, &[]).await.unwrap();
+            ws::write_text(&mut router, r#"{"type":"ping"}"#)
+                .await
+                .unwrap();
+            tokio::time::sleep(2 * LIVENESS_TIMEOUT).await;
+            pong_the_first(u32::MAX, router).await
+        });
+        let (outcome, _) = serve_over(socket, FOR_GOOD).await;
+        assert!(outcome.is_none(), "got: {outcome:?}");
+    }
+
+    /// A pipe one byte deep that nobody reads. Parked in that write, the loop would see neither a
+    /// frame nor its next tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_the_socket_will_not_take_ends_the_connection() {
+        let (socket, _never_read) = tokio::io::duplex(1);
+        let (outcome, ran) = serve_over(socket, FOR_GOOD).await;
+        assert!(
+            matches!(outcome, Some(Err(Error::Protocol(_)))),
+            "got: {outcome:?}"
+        );
+        assert!(ran < HEARTBEAT_INTERVAL, "gave up after {ran:?}");
+    }
+
+    /// The clock is paused only once the whole upgrade request is in, when an answer is all the
+    /// client is waiting for. Paused from the start, it could run out while TCP was still
+    /// connecting and say nothing about the upgrade.
+    #[tokio::test]
+    async fn an_upgrade_the_router_never_answers_is_abandoned() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = idle_client(&format!("ws://{}", listener.local_addr().unwrap()));
+        let (_keep_running, mut shutdown) = watch::channel(false);
+        let attempt = tokio::spawn(async move { client.connect_and_serve(&mut shutdown).await });
+        let _silent = accept_upgrade_request(&listener).await;
+
+        tokio::time::pause();
+        let outcome = tokio::time::timeout(FOR_GOOD, attempt)
+            .await
+            .expect("an upgrade nobody answers holds the client for good")
+            .unwrap();
+        assert!(
+            matches!(&outcome, Err(Error::Protocol(why)) if why.contains("timed out")),
+            "got: {outcome:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_never_answers_leaves_time_for_the_next() {
+        let started = Instant::now();
+        let attempts = [false, true].into_iter().map(|answers| async move {
+            if !answers {
+                std::future::pending::<()>().await;
+            }
+            Ok(answers)
+        });
+        assert!(first_to_connect(attempts).await.unwrap());
+        let ran = started.elapsed();
+        assert!(ran < CONNECT_TIMEOUT / 2, "took {ran:?}");
     }
 }

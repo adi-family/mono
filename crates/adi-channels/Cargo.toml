@@ -45,7 +45,9 @@ rand = { workspace = true }
 base64 = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# `test-util` for the paused clock: src/client.rs's heartbeat tests cover minutes of router
+# silence without waiting through them.
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
 # A throwaway self-signed leaf for src/tls.rs's own handshake tests — the same crate `adi-hive`
 # mints its front-door certificate with.
 rcgen = { workspace = true }

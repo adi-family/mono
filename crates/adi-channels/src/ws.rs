@@ -288,6 +288,14 @@ pub async fn write_text<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> Result<
     write_frame(w, OP_TEXT, text.as_bytes()).await
 }
 
+/// Probe the peer with an empty ping, which it owes a pong for (§5.5.2).
+///
+/// # Errors
+/// [`Error::Protocol`] if the write fails.
+pub async fn write_ping<W: AsyncWrite + Unpin>(w: &mut W) -> Result<()> {
+    write_frame(w, OP_PING, &[]).await
+}
+
 /// Answer a ping with its own payload (§5.5.3).
 ///
 /// # Errors
