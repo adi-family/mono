@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
 
+import { PROVIDERS } from "../src/providers";
 import { handle } from "../src/router";
 import { signNodeToken } from "../src/state";
 import { doId } from "../src/types";
@@ -825,5 +826,152 @@ describe("POST /send", () => {
         body: JSON.stringify({ channel: "C999", text: "reply from the agent" }),
       }),
     );
+  });
+});
+
+/** Anybody can register a node, and one Telegram bot serves everybody's chats. */
+describe("credentials stay in the router", () => {
+  const SLACK_BOT_TOKEN = "xoxb-for-the-router-alone";
+  const SLACK_TEAM = "T-CREDENTIALS";
+  const TELEGRAM_CHAT = 40_000;
+
+  const CREDENTIALS = [
+    env.TELEGRAM_BOT_TOKEN!,
+    SLACK_BOT_TOKEN,
+    env.TELEGRAM_SECRET_TOKEN!,
+    env.SLACK_CLIENT_SECRET!,
+    env.SLACK_SIGNING_SECRET!,
+    env.ROUTER_SECRET,
+    env.ROUTER_ADMIN_SECRET,
+  ];
+
+  interface Chat {
+    /** What the router calls the service with. */
+    credential: string;
+    thread: string;
+    link(code: string): Promise<Response>;
+    /** One webhook for every kind of update the adapter forwards. */
+    updates: Array<() => Promise<Response>>;
+  }
+
+  const photo = [{ file_id: "big", width: 800, height: 600 }];
+  const files = [
+    { url_private: "https://files.slack.com/a.png", name: "a.png", mimetype: "image/png" },
+  ];
+
+  const CHATS: Record<string, Chat> = {
+    telegram: {
+      credential: env.TELEGRAM_BOT_TOKEN!,
+      thread: String(TELEGRAM_CHAT),
+      link: (code) => startUpdate(TELEGRAM_CHAT, code),
+      updates: ["message", "edited_message", "channel_post"].flatMap((kind) =>
+        [{ text: "hi" }, { photo }, { photo, caption: "what is this?" }].map(
+          (content) => () =>
+            webhook({
+              update_id: 2,
+              [kind]: { message_id: 2, chat: { id: TELEGRAM_CHAT }, ...content },
+            }),
+        ),
+      ),
+    },
+    slack: {
+      credential: SLACK_BOT_TOKEN,
+      thread: "C1:1700000000.000100",
+      link: (code) =>
+        handle(new Request(`https://router.example/link/slack?code=c&state=${code}`), env, NOW),
+      updates: [
+        {
+          type: "assistant_thread_started",
+          assistant_thread: { user_id: "U1", channel_id: "D1", thread_ts: "1700000000.000100" },
+        },
+        { type: "message", channel_type: "im", user: "U1", text: "hi", channel: "D1", files },
+        { type: "app_mention", user: "U1", text: "hi", channel: "C1", files },
+      ].map(
+        (event) => () =>
+          slackWebhook({ type: "event_callback", event_id: "Ev1", team_id: SLACK_TEAM, event }),
+      ),
+    },
+  };
+
+  /** The service answers with all that the router reads from either of them. It refuses and fails
+   * quoting the address it was asked for: a proxy's error page does the one, and workerd, when it
+   * gives up on a redirect loop, the other. */
+  const answers = async () =>
+    Response.json({
+      ok: true,
+      access_token: SLACK_BOT_TOKEN,
+      team: { id: SLACK_TEAM },
+      user: { profile: { display_name: "Alice" } },
+      result: { file_path: "photos/big.jpg" },
+    });
+  const refuses = async (url: string) =>
+    Response.json({ ok: false, error: `not found: ${url}` }, { status: 404 });
+  const fails = async (url: string) => {
+    throw new TypeError(`Too many redirects.${url}`);
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each(Object.keys(PROVIDERS))("%s: none in a message, an answer or a log", async (provider) => {
+    const chat = CHATS[provider];
+    expect(chat, `${provider} has no entry in CHATS`).toBeDefined();
+
+    /** All that the node is sent, and all that the Worker logs. */
+    const seen: string[] = [];
+    for (const level of ["debug", "log", "info", "warn", "error"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args) => {
+        seen.push(...args.map((arg) => `${arg} ${JSON.stringify(arg)}`));
+      });
+    }
+
+    const node = `node-credentials-${Math.random()}`;
+    const registered = await register(node, undefined, NOW, provider);
+    seen.push(JSON.stringify(registered));
+    const { token, connection, link_code } = registered;
+    const post = async (path: string, body: unknown): Promise<number> => {
+      const res = await handle(
+        new Request(`https://router.example${path}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify(body),
+        }),
+        env,
+        NOW,
+      );
+      seen.push(await res.text());
+      return res.status;
+    };
+
+    fetchMock.mockImplementation(answers);
+    await chat.link(link_code);
+    const sent: number[] = [];
+    // Answering comes last: once a sender's name is known it is cached, and not asked for again.
+    for (const service of [refuses, fails, answers]) {
+      fetchMock.mockImplementation(service);
+      for (const deliver of chat.updates) expect((await deliver()).status).toBe(200);
+      const { thread } = chat;
+      sent.push(await post("/send", { connection, thread, text: "hi" }));
+      sent.push(await post("/send", { connection, thread, status: "thinking…" }));
+    }
+    expect(sent).toEqual([502, 502, 502, 502, 200, 200]);
+
+    // Everything above was queued: a first subscribe is sent all of it, each frame once.
+    const frames: string[] = [];
+    const ws = await subscribe(token);
+    ws.addEventListener("message", (event) => {
+      frames.push(String(event.data));
+    });
+    const expected = 1 + 3 * chat.updates.length; // the "linked" frame, then the updates
+    await vi.waitFor(() => expect(frames).toHaveLength(expected), { timeout: 4000 });
+    seen.push(...frames);
+
+    expect(await post("/token/refresh", {})).toBe(200);
+    expect(await post("/disconnect", { connection })).toBe(200);
+
+    // A credential the router never used could not have leaked either.
+    expect(JSON.stringify(fetchMock.mock.calls)).toContain(chat.credential);
+    expect(seen.filter((text) => CREDENTIALS.some((c) => text.includes(c)))).toEqual([]);
   });
 });

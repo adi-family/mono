@@ -91,7 +91,7 @@ describe("telegram normalize", () => {
       { message_id: 1, chat: { id: 555 }, from: { id: 42, username: "alice" }, text: "hello" },
       99,
     );
-    const messages = await telegramAdapter.normalize(payload, "conn-1", env());
+    const messages = await telegramAdapter.normalize(payload, "conn-1");
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({
       v: 1,
@@ -107,31 +107,34 @@ describe("telegram normalize", () => {
 
   it("never normalizes a /start into an ordinary message", async () => {
     const payload = update({ message_id: 1, chat: { id: 555 }, text: "/start code" });
-    expect(await telegramAdapter.normalize(payload, "conn-1", env())).toEqual([]);
+    expect(await telegramAdapter.normalize(payload, "conn-1")).toEqual([]);
   });
 
-  it("resolves a photo's largest size through getFile before forwarding", async () => {
-    const fetchMock = vi.fn(
-      async (_url: string, _init?: RequestInit) =>
-        new Response(JSON.stringify({ ok: true, result: { file_path: "photos/big.jpg" } }), {
-          headers: { "content-type": "application/json" },
-        }),
+  it.each([
+    ["a caption", "what is this?", /^what is this\?\n\n\[A photo was attached\./],
+    ["no caption", undefined, /^\[A photo was attached\./],
+  ])("mentions a photo with %s, and gives no address for it", async (_, caption, text) => {
+    // `getFile` as Telegram answers it. The file's address is this path behind the bot's token.
+    const fetchMock = vi.fn(async () =>
+      Response.json({ ok: true, result: { file_path: "photos/big.jpg" } }),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     const payload = update({
       message_id: 1,
       chat: { id: 555 },
+      caption,
       photo: [
         { file_id: "small", width: 10, height: 10 },
         { file_id: "big", width: 800, height: 600 },
       ],
     });
-    const messages = await telegramAdapter.normalize(payload, "conn-1", env());
-    expect(messages[0].attachments).toEqual([
-      { kind: "image", url: "https://api.telegram.org/file/botbot-token/photos/big.jpg" },
-    ]);
-    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("getFile?file_id=big"));
+    const messages = await telegramAdapter.normalize(payload, "conn-1");
+    expect(JSON.stringify(messages)).not.toContain("bot-token");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(messages).toHaveLength(1);
+    expect(messages[0].text).toMatch(text);
+    expect(messages[0].attachments).toEqual([]);
   });
 
   it("gives a forum topic its own thread id", async () => {
@@ -141,7 +144,7 @@ describe("telegram normalize", () => {
       message_thread_id: 7,
       text: "in a topic",
     });
-    const messages = await telegramAdapter.normalize(payload, "conn-1", env());
+    const messages = await telegramAdapter.normalize(payload, "conn-1");
     expect(messages[0].thread).toBe("555:7");
   });
 });
@@ -320,6 +323,26 @@ describe("telegram setThinking", () => {
     await expect(
       telegramAdapter.setThinking!("555", { botToken: "bot-token" }, "thinking…"),
     ).rejects.toThrow();
+  });
+});
+
+describe("telegram requests that get no answer", () => {
+  const credential = { botToken: "bot-token" };
+
+  it.each([
+    ["sendMessage", () => telegramAdapter.send({ routingKey: "555", text: "hi" }, credential)],
+    ["sendChatAction", () => telegramAdapter.setThinking!("555", credential, "thinking…")],
+  ])("keep the address of %s out of the error", async (method, call) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        // workerd's own words for a redirect loop: it lists every address it tried.
+        throw new TypeError(`Too many redirects.${url}, ${url}`);
+      }),
+    );
+    const error = (await call().catch((e: unknown) => e)) as Error;
+    expect(error.message).toBe(`telegram ${method} failed: no answer`);
+    expect(error.cause).toBeUndefined();
   });
 });
 

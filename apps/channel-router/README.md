@@ -53,7 +53,9 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   `sendChatAction` with `action: "typing"` -- there's no cancel call, so clearing (`status: ""`)
   is a no-op. Telegram refuses a message over 4096 characters, so a longer reply goes out as
   several, each ending at a blank line, a newline or a space where there is one; ten at most, and
-  a reply that needs more ends with a note that the rest was cut.
+  a reply that needs more ends with a note that the rest was cut. A photo is not forwarded: the
+  agent gets its caption, if it has one, and a note that a photo was attached, because the only
+  address Telegram has for a file contains the bot's token.
 - **`slack`** -- `SLACK_CLIENT_ID` + `SLACK_CLIENT_SECRET` + `SLACK_SIGNING_SECRET` enable it
   (ADI-MONO-123, [`src/adapters/slack.ts`](src/adapters/slack.ts)). Unlike Telegram, the bot
   token itself isn't one of these: Slack hands back a different token per workspace at "Add to
@@ -163,7 +165,11 @@ What the first live test found, none of it reachable by the local suite:
 - **Signature checks run before anything else touches a webhook body.** An unverified Telegram
   webhook is refused with a generic `400`, never reaching the Durable Object.
 - **Bot credentials never leave the router.** `POST /send` is the only path a reply takes; a
-  node never calls Telegram or Slack directly.
+  node never calls Telegram or Slack directly. Anybody can register a node, so no message or
+  answer sent to one may hold a credential, and that includes the text of an error: the Bot API
+  has the token in every address, and an exception from `fetch` can quote the address. The
+  "credentials stay in the router" tests in [`test/do.test.ts`](test/do.test.ts) hold every
+  provider to this, and the Worker's log with it. A provider with no updates listed there fails.
 - **Slack's per-workspace bot token is encrypted at rest.** Unlike Telegram's single Worker
   secret, Slack hands back a different token per workspace at OAuth time, stored inside that
   connection's own Durable Object -- `state.ts`'s `encryptCredential` (AES-GCM, a key derived
@@ -253,10 +259,11 @@ field, Slack's `setThinking`) was already built in ADI-MONO-123 itself.
   Durable Object per node, keyed by node id"; §2 already required two sockets through two
   different Durable Objects for a node on both Telegram and Slack, which only both hold if the
   key is the pair. Taken as the pair (also exactly the granularity §8 scopes a node token to).
-- **`ChannelAdapter.normalize` is `async` and takes `env`.** The interface in §4 had it
-  synchronous and env-less, but Telegram's own worked-through section in the same document
-  requires a `getFile` round-trip (an async network call needing the bot token) before
-  forwarding a photo attachment -- the two couldn't both be true as written.
+- **A Telegram photo is not resolved to an address.** §4's worked-through Telegram section has
+  `normalize` call `getFile` before forwarding one, but the address that gives,
+  `https://api.telegram.org/file/bot<token>/…`, would hand the bot's token to the node. The text
+  says that there was a photo instead, and `normalize` takes no `env`, so an adapter has no
+  credential at hand while it builds a message.
 - **`ChannelAdapter.extractLinkCode` is new**, not in the original §4 signature. Telegram's
   `/start <code>` arrives as an ordinary webhook (§4 already says so), so the webhook handler
   needs a uniform, optional way to ask "is this a link attempt?" without hard-coding Telegram's

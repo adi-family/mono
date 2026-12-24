@@ -109,10 +109,11 @@ export interface OutboundReply {
 
 /**
  * One file per service. `verify`/`routingKey` run before anything else
- * touches a webhook body; `normalize` is async because an adapter may have to round-trip to its
- * own service first (Telegram's photo attachments resolve through `getFile` before forwarding,
- * never after -- see the Telegram section below) -- the spec's original signature had this
- * synchronous, which this build corrects.
+ * touches a webhook body.
+ *
+ * Anybody can register a node, so nothing that reaches one may hold a credential. What an adapter
+ * makes is passed on to it as it is: the messages from `normalize`, which is therefore given neither
+ * `env` nor a credential, a sender's name, and the text of an error `send` or `setThinking` throws.
  *
  * `extractLinkCode` is this build's addition, not in the original spec text: Telegram's "link"
  * is just another webhook (its `/start <code>` arrives as an ordinary `message` update, per §4),
@@ -127,7 +128,7 @@ export interface ChannelAdapter {
    * Telegram's own `verify` ignores it (a secret path segment carries no timestamp to check). */
   verify(req: Request, env: Env, now: number): Promise<boolean>;
   routingKey(payload: unknown): string | null;
-  normalize(payload: unknown, connection: string, env: Env): Promise<ChannelMessage[]>;
+  normalize(payload: unknown, connection: string): Promise<ChannelMessage[]>;
   send(reply: OutboundReply, credential: unknown): Promise<void>;
   /** Returns the link code if `payload` is a link attempt (e.g. Telegram's `/start <code>`),
    * else `null`. Absent entirely for a provider whose link flow is a real redirect (Slack). */
@@ -142,12 +143,11 @@ export interface ChannelAdapter {
    * provider with no such concept (Telegram). */
   setThinking?(thread: string, credential: unknown, status: string): Promise<void>;
   /** Resolve a sender id to a display name, using the same per-connection credential `send`
-   * does -- `normalize` itself has no credential to reach (it takes `env`, not a resolved
-   * secret; §4 of ADI-MONO-123's own implementation notes flags exactly this), so `router.ts`
-   * calls this separately, after `normalize`, once it has fetched the connection and resolved
-   * its credential anyway. `null` if the lookup fails or the id doesn't resolve -- the caller
-   * then leaves `sender.name` as `normalize` already set it (Telegram never implements this;
-   * its `sender.name` already comes for free off the update itself). */
+   * does -- `normalize` itself is given none, so `router.ts` calls this separately, after
+   * `normalize`, once it has fetched the connection and resolved its credential anyway. `null` if
+   * the lookup fails or the id doesn't resolve -- the caller then leaves `sender.name` as
+   * `normalize` already set it (Telegram never implements this; its `sender.name` already comes
+   * for free off the update itself). */
   resolveSenderName?(senderId: string, credential: unknown): Promise<string | null>;
 }
 

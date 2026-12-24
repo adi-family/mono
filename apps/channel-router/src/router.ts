@@ -333,7 +333,7 @@ async function handleWebhook(
   const { connection } = (await lookupRes.json()) as { connection: string | null };
   if (!connection) return json({ ok: true });
 
-  const messages = await adapter.normalize(payload, connection, env);
+  const messages = await adapter.normalize(payload, connection);
   if (adapter.resolveSenderName && messages.length > 0) {
     await resolveSenderNames(adapter, stub, connection, env, providerId, messages);
   }
@@ -351,14 +351,13 @@ async function handleWebhook(
   return json({ ok: true });
 }
 
-/** `normalize` has no credential to reach (it takes `env`, not a resolved secret -- §4 of
- * ADI-MONO-123's own implementation notes flags exactly this gap for Slack), so this runs right
- * after it, once the connection and its credential are in hand anyway: fetch the connection
- * record this webhook already resolved an id for, resolve its credential (a cheap no-op for
- * Telegram, whose credential lives in `env` instead -- {@link resolveCredential} already handles
- * both), and let the adapter's own cached `resolveSenderName` fill in every message's
- * `sender.name` in place. Best-effort -- a lookup failure just leaves `normalize`'s own guess
- * (the raw sender id) standing, never fails the webhook. */
+/** `normalize` is given no credential, so this runs right after it, once the connection and its
+ * credential are in hand anyway: fetch the connection record this webhook already resolved an id
+ * for, resolve its credential (a cheap no-op for Telegram, whose credential lives in `env` instead
+ * -- {@link resolveCredential} already handles both), and let the adapter's own cached
+ * `resolveSenderName` fill in every message's `sender.name` in place. Best-effort -- a lookup
+ * failure just leaves `normalize`'s own guess (the raw sender id) standing, never fails the
+ * webhook. */
 async function resolveSenderNames(
   adapter: ChannelAdapter,
   stub: DurableObjectStub,

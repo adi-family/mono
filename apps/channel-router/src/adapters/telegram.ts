@@ -5,9 +5,9 @@
  *   `X-Telegram-Bot-Api-Secret-Token`.
  * - `routingKey`: `message.chat.id` -- a DM, group, or channel (Telegram calls all three
  *   "chat").
- * - `normalize`: one `ChannelMessage` per update. A photo's largest `PhotoSize.file_id` is
- *   resolved through `getFile` to a URL before forwarding -- Telegram file URLs expire, so this
- *   has to happen now, not whenever the node eventually fetches it.
+ * - `normalize`: one `ChannelMessage` per update. A photo is mentioned in the text and not linked:
+ *   Telegram's address for a file has the bot's token in it, and whoever has that can read and
+ *   answer every chat on this deployment, not just their own.
  * - `extractLinkCode`: Telegram's own "link" is just another webhook -- `/start <code>` arrives
  *   as an ordinary `message` update, so there's no separate `GET /link/telegram` route; the
  *   webhook handler asks every adapter this instead. In a group this is `/start@<bot> <code>`
@@ -21,7 +21,7 @@
  *   posting a message to the chat ends it regardless), so a clearing call (`status === ""`) is
  *   a no-op rather than a second request.
  */
-import type { ChannelAdapter, ChannelMessage, Env, OutboundReply } from "../types";
+import type { ChannelAdapter, Env, OutboundReply } from "../types";
 import { timingSafeEqual } from "../http";
 
 export interface TelegramCredential {
@@ -38,12 +38,6 @@ interface TelegramChat {
   id: number;
 }
 
-interface TelegramPhotoSize {
-  file_id: string;
-  width: number;
-  height: number;
-}
-
 interface TelegramMessage {
   message_id: number;
   message_thread_id?: number;
@@ -51,7 +45,7 @@ interface TelegramMessage {
   from?: TelegramUser;
   text?: string;
   caption?: string;
-  photo?: TelegramPhotoSize[];
+  photo?: unknown[];
   reply_to_message?: { message_id: number };
 }
 
@@ -76,21 +70,29 @@ function startCommandArg(text: string | undefined): string | null {
   return match[1] ?? "";
 }
 
-/** Resolve a photo's largest size to a fetchable URL via `getFile`, the one network round-trip
- * `normalize` makes -- Telegram's file URLs are short-lived, so this has to happen before
- * forwarding, never deferred to whenever the node gets around to it. */
-async function resolvePhotoUrl(
-  botToken: string,
-  photo: TelegramPhotoSize[],
-): Promise<string | null> {
-  const largest = photo.reduce((a, b) => (b.width * b.height > a.width * a.height ? b : a));
-  const res = await fetch(
-    `https://api.telegram.org/bot${botToken}/getFile?file_id=${largest.file_id}`,
-  );
-  if (!res.ok) return null;
-  const body = (await res.json()) as { ok: boolean; result?: { file_path?: string } };
-  if (!body.ok || !body.result?.file_path) return null;
-  return `https://api.telegram.org/file/bot${botToken}/${body.result.file_path}`;
+/** Stands in the text for a photo, and is all the text of one without a caption: a node drops a
+ * message with neither text nor attachments, and the sender would never get an answer. */
+const PHOTO_NOTE = "[A photo was attached. This channel cannot pass pictures on.]";
+
+function textOf(message: TelegramMessage): string {
+  const written = message.text ?? message.caption ?? "";
+  if (!message.photo?.length) return written;
+  return written ? `${written}\n\n${PHOTO_NOTE}` : PHOTO_NOTE;
+}
+
+/** Call a method of the Bot API. The bot's token is part of the address, and what `fetch` throws
+ * can quote the address ("Too many redirects" lists every one it tried). An adapter's error is
+ * passed on to the node, so that exception ends here, and is not kept as the `cause` either. */
+async function callBotApi(botToken: string, method: string, body: unknown): Promise<Response> {
+  try {
+    return await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error(`telegram ${method} failed: no answer`);
+  }
 }
 
 /** Telegram refuses a longer `text` outright (400, "message is too long"). Compared against
@@ -157,7 +159,7 @@ export const telegramAdapter: ChannelAdapter = {
     return startCommandArg(found.message.text);
   },
 
-  async normalize(payload, connection, env) {
+  async normalize(payload, connection) {
     const update = payload as TelegramUpdate;
     const found = messageOf(update);
     if (!found) return [];
@@ -167,12 +169,6 @@ export const telegramAdapter: ChannelAdapter = {
     // called on an ordinary message -- but guard here too, since normalize is a pure function
     // of its inputs and shouldn't assume the caller always checked first.
     if (startCommandArg(message.text) !== null) return [];
-
-    const attachments: ChannelMessage["attachments"] = [];
-    if (message.photo && message.photo.length > 0 && env.TELEGRAM_BOT_TOKEN) {
-      const url = await resolvePhotoUrl(env.TELEGRAM_BOT_TOKEN, message.photo);
-      if (url) attachments.push({ kind: "image", url });
-    }
 
     const thread =
       message.message_thread_id != null
@@ -190,8 +186,8 @@ export const telegramAdapter: ChannelAdapter = {
           id: String(message.from?.id ?? message.chat.id),
           name: message.from?.username ?? message.from?.first_name ?? "unknown",
         },
-        text: message.text ?? message.caption ?? "",
-        attachments,
+        text: textOf(message),
+        attachments: [],
         reply_to: message.reply_to_message
           ? `telegram:${message.reply_to_message.message_id}`
           : undefined,
@@ -205,11 +201,7 @@ export const telegramAdapter: ChannelAdapter = {
     const { botToken } = credential as TelegramCredential;
     const messages = splitReply(reply.text);
     for (const [index, text] of messages.entries()) {
-      const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ chat_id: reply.routingKey, text }),
-      });
+      const res = await callBotApi(botToken, "sendMessage", { chat_id: reply.routingKey, text });
       if (!res.ok) {
         throw new Error(
           `telegram sendMessage failed: http ${res.status} (message ${index + 1} of ${messages.length})`,
@@ -226,11 +218,7 @@ export const telegramAdapter: ChannelAdapter = {
     const [chatId, messageThreadId] = thread.split(":");
     const body: Record<string, unknown> = { chat_id: chatId, action: "typing" };
     if (messageThreadId) body.message_thread_id = Number(messageThreadId);
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendChatAction`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const res = await callBotApi(botToken, "sendChatAction", body);
     if (!res.ok) {
       throw new Error(`telegram sendChatAction failed: http ${res.status}`);
     }

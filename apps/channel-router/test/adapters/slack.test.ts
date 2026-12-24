@@ -149,7 +149,7 @@ describe("slack normalize", () => {
       channel: "C222",
       ts: "1700000000.000100",
     });
-    const messages = await slackAdapter.normalize(payload, "conn-1", env());
+    const messages = await slackAdapter.normalize(payload, "conn-1");
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({
       v: 1,
@@ -172,7 +172,7 @@ describe("slack normalize", () => {
       channel: "D333",
       ts: "1700000000.000200",
     });
-    const messages = await slackAdapter.normalize(payload, "conn-1", env());
+    const messages = await slackAdapter.normalize(payload, "conn-1");
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({
       thread: "D333",
@@ -189,7 +189,7 @@ describe("slack normalize", () => {
       channel: "C222",
       thread_ts: "1699999999.000100",
     });
-    const messages = await slackAdapter.normalize(payload, "conn-1", env());
+    const messages = await slackAdapter.normalize(payload, "conn-1");
     expect(messages[0].thread).toBe("C222:1699999999.000100");
   });
 
@@ -198,7 +198,7 @@ describe("slack normalize", () => {
       type: "assistant_thread_started",
       assistant_thread: { user_id: "U111", channel_id: "D444", thread_ts: "1700000000.000300" },
     });
-    const messages = await slackAdapter.normalize(payload, "conn-1", env());
+    const messages = await slackAdapter.normalize(payload, "conn-1");
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({
       thread: "D444:1700000000.000300",
@@ -216,7 +216,7 @@ describe("slack normalize", () => {
       text: "an echo of our own reply",
       channel: "D333",
     });
-    expect(await slackAdapter.normalize(payload, "conn-1", env())).toEqual([]);
+    expect(await slackAdapter.normalize(payload, "conn-1")).toEqual([]);
   });
 
   it("never normalizes a subtype event (edit, delete, channel_join, …)", async () => {
@@ -227,12 +227,12 @@ describe("slack normalize", () => {
       channel: "D333",
       user: "U111",
     });
-    expect(await slackAdapter.normalize(payload, "conn-1", env())).toEqual([]);
+    expect(await slackAdapter.normalize(payload, "conn-1")).toEqual([]);
   });
 
   it("is empty for url_verification -- routingKey already returned null, but normalize is pure", async () => {
     expect(
-      await slackAdapter.normalize({ type: "url_verification", challenge: "c" }, "conn-1", env()),
+      await slackAdapter.normalize({ type: "url_verification", challenge: "c" }, "conn-1"),
     ).toEqual([]);
   });
 
@@ -246,7 +246,7 @@ describe("slack normalize", () => {
         { url_private: "https://files.slack.com/a.png", name: "a.png", mimetype: "image/png" },
       ],
     });
-    const messages = await slackAdapter.normalize(payload, "conn-1", env());
+    const messages = await slackAdapter.normalize(payload, "conn-1");
     expect(messages[0].attachments).toEqual([
       { kind: "image", url: "https://files.slack.com/a.png", name: "a.png" },
     ]);
