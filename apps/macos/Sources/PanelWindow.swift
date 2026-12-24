@@ -49,7 +49,10 @@ struct PanelWindow: View {
         // menu bar it is here rather than the menu bar going looking: `controlActiveState` is
         // `.key` exactly while this window has the keyboard.
         .onAppear {
-            panel.onOpenWindow = { url in
+            // Only the action is captured. A bare `openWindow` means `self.openWindow`, and this
+            // view holds the panel: the panel would keep itself alive through its own closure, and
+            // with it the page and its web content process long after the window has closed.
+            panel.onOpenWindow = { [openWindow] url in
                 openWindow(id: PanelWindow.childSceneID, value: url)
             }
             FrontPanel.shared.opened(panel, front: active == .key)
