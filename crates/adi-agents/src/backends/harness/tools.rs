@@ -13,6 +13,8 @@
 //! run is about, and an agent that means something else says so in full.
 
 use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -693,6 +695,8 @@ const MAX_OUTPUT: usize = 32_000;
 /// uninteresting, and would drown a `Glob` in noise.
 const SKIP_DIRS: &[&str] = &[
     "target",
+    // What `target` is a link to in a checkout that keeps Spotlight out of its build output.
+    "target.noindex",
     "node_modules",
     ".git",
     "dist",
@@ -701,6 +705,22 @@ const SKIP_DIRS: &[&str] = &[
 ];
 /// How long a `Bash` command may run before it is killed, when the call names no timeout.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// How long a `Glob` or a `Grep` may look before it answers with what it has found.
+///
+/// A broad one — a home directory, a tree with databases in it — otherwise holds its turn for as
+/// long as the disk takes: until somebody presses Stop, or in the app's own simulator, where
+/// there is no run to stop, until it is done. Called from code it ends with its cell instead (see
+/// [`execute_inner`]).
+const SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How much of a file's start `Grep` looks at to tell whether it is text. That is what a database
+/// of many gigabytes costs a search: this much, rather than all of it.
+const SNIFF: usize = 8 * 1024;
+/// How much of one line `Grep` holds. A line can be a whole file of any size, so a longer one is
+/// matched in pieces of this size, and only a match that lies across two of them is missed.
+const MAX_LINE: u64 = 1 << 20;
+/// The largest file `Read` takes. It holds a file whole to return a window of it, so this is what
+/// one call can cost in memory — far above the logs of tens of megabytes that are read by offset.
+const MAX_READ: u64 = 1 << 30;
 
 /// One tool as a model is told about it: the three things every provider's dialect carries, in a
 /// shape that is nobody's dialect.
@@ -826,7 +846,8 @@ pub(crate) fn execute(
         "PyCode" => cell(Language::Python, input, ctx),
         #[cfg(unix)]
         "TsCode" => cell(Language::TypeScript, input, ctx),
-        _ => plain(name, input, ctx).unwrap_or_else(|| Err(absent())),
+        _ => plain(name, input, ctx, std::time::Instant::now() + SEARCH_TIMEOUT)
+            .unwrap_or_else(|| Err(absent())),
     }
 }
 
@@ -835,8 +856,8 @@ pub(crate) fn execute(
 ///
 /// The same tools, by the same code, with two differences. The code tools are not among them:
 /// the interpreter is busy running the cell that is asking. And nothing called from a cell may
-/// outlast it, so a command started through `Bash` is given what is left of the cell's own
-/// `deadline` rather than a deadline of its own.
+/// outlast it, so a command started through `Bash`, and a search by `Glob` or `Grep`, is given
+/// what is left of the cell's own `deadline` rather than a deadline of its own.
 ///
 /// # Errors
 /// The tool's own answer when it fails, exactly as [`execute`] hands it to a model — here it
@@ -885,9 +906,9 @@ pub(crate) fn execute_inner(
         if let Some(arguments) = input.as_object_mut() {
             arguments.insert("timeout_ms".to_string(), json!(asked.min(left)));
         }
-        plain(name, &input, ctx)
+        plain(name, &input, ctx, deadline)
     } else {
-        plain(name, input, ctx)
+        plain(name, input, ctx, deadline)
     };
     let answered = answered.unwrap_or_else(|| {
         Err(format!(
@@ -908,14 +929,22 @@ pub(crate) fn execute_inner(
 }
 
 /// Run a tool that is not a code tool, or `None` when `name` is not one of them.
-fn plain(name: &str, input: &Value, ctx: &Ctx<'_>) -> Option<std::result::Result<String, String>> {
+///
+/// `deadline` is a search's: `Glob` and `Grep` end there with what they have found. Nothing else
+/// looks at it — what else can take long is `Bash`, whose deadline is an argument of its own.
+fn plain(
+    name: &str,
+    input: &Value,
+    ctx: &Ctx<'_>,
+    deadline: std::time::Instant,
+) -> Option<std::result::Result<String, String>> {
     Some(match name {
         "Read" => read(input, ctx.cwd),
         "Write" => write(input, ctx.cwd),
         "Edit" => edit(input, ctx.cwd),
         "Bash" => bash(input, ctx),
-        "Glob" => glob(input, ctx.cwd),
-        "Grep" => grep(input, ctx.cwd),
+        "Glob" => glob(input, ctx.cwd, deadline),
+        "Grep" => grep(input, ctx.cwd, deadline),
         "Await" => await_wake(input, ctx),
         "Ask" => ask(input, ctx),
         "McpAuth" => mcp_auth(input, ctx),
@@ -927,6 +956,18 @@ fn plain(name: &str, input: &Value, ctx: &Ctx<'_>) -> Option<std::result::Result
 
 fn read(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
     let path = resolve(arg_str(input, "path")?, cwd);
+    if let Ok(meta) = path.metadata()
+        && meta.len() > MAX_READ
+    {
+        return Err(format!(
+            "{} is {} MiB, and Read has to hold a file whole to return any of it, so it takes none \
+             over {} MiB. Print the lines you want with Bash instead: `sed -n '1000,1200p;1200q'` \
+             reads no further than the last of them",
+            path.display(),
+            meta.len() >> 20,
+            MAX_READ >> 20
+        ));
+    }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
 
@@ -1219,7 +1260,45 @@ fn flag(input: &Value, key: &str) -> bool {
     input.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn glob(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
+/// Why a search ended before it had looked everywhere it was asked to.
+#[derive(Debug, Clone, Copy)]
+enum Stopped {
+    /// Its deadline came.
+    OutOfTime,
+    /// It had found as much as an answer carries.
+    Full,
+}
+
+/// Stop a search whose `deadline` has come.
+fn in_time(deadline: std::time::Instant) -> ControlFlow<Stopped> {
+    if std::time::Instant::now() < deadline {
+        ControlFlow::Continue(())
+    } else {
+        ControlFlow::Break(Stopped::OutOfTime)
+    }
+}
+
+/// The answer of a search that ran [out of time](Stopped::OutOfTime): what it had `found` by then,
+/// and behind that — after truncation, as [`with_note`] has it — that this may not be all there
+/// is. `narrow` names the arguments that would have it look at less.
+fn out_of_time(found: &str, root: &Path, narrow: &str) -> String {
+    let note = format!(
+        "(the search ran out of time before it had looked through all of {}, so there may be \
+         matches it never got to. Narrow it with {narrow}.)",
+        root.display()
+    );
+    if found.is_empty() {
+        note
+    } else {
+        format!("{}\n\n{note}", truncate(found.trim_end()))
+    }
+}
+
+fn glob(
+    input: &Value,
+    cwd: &Path,
+    deadline: std::time::Instant,
+) -> std::result::Result<String, String> {
     let pattern = arg_str(input, "pattern")?;
     let root = match input.get("path").and_then(Value::as_str) {
         Some(p) if !p.trim().is_empty() => resolve(p, cwd),
@@ -1227,27 +1306,36 @@ fn glob(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
     };
 
     let mut hits: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    walk(&root, &mut |path| {
-        let Ok(rel) = path.strip_prefix(&root) else {
-            return;
-        };
-        if glob_match(pattern, &rel.to_string_lossy()) {
+    // Never ended for having found enough: the newest file may be the last one the walk gets to.
+    let ended = walk(&root, deadline, &mut |path| {
+        if let Ok(rel) = path.strip_prefix(&root)
+            && glob_match(pattern, &rel.to_string_lossy())
+        {
             let at = path
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::UNIX_EPOCH);
             hits.push((at, path.to_path_buf()));
         }
+        ControlFlow::Continue(())
     });
-    if hits.is_empty() {
-        return Ok(format!("no files match {pattern} under {}", root.display()));
-    }
     hits.sort_by(|a, b| b.0.cmp(&a.0));
     let listed: Vec<String> = hits.iter().map(|(_, p)| p.display().to_string()).collect();
-    Ok(truncate(&listed.join("\n")))
+    let listed = listed.join("\n");
+    Ok(match ended {
+        ControlFlow::Break(_) => out_of_time(&listed, &root, "a more specific `path`"),
+        ControlFlow::Continue(()) if hits.is_empty() => {
+            format!("no files match {pattern} under {}", root.display())
+        }
+        ControlFlow::Continue(()) => truncate(&listed),
+    })
 }
 
-fn grep(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
+fn grep(
+    input: &Value,
+    cwd: &Path,
+    deadline: std::time::Instant,
+) -> std::result::Result<String, String> {
     let pattern = arg_str(input, "pattern")?;
     let insensitive = input
         .get("case_insensitive")
@@ -1271,33 +1359,101 @@ fn grep(input: &Value, cwd: &Path) -> std::result::Result<String, String> {
         if let Some(g) = only
             && !glob_match(g, rel)
         {
-            return;
+            return ControlFlow::Continue(());
         }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return; // a binary or unreadable file is simply not a match
-        };
-        for (n, line) in text.lines().enumerate() {
-            if re.is_match(line) && out.len() < MAX_OUTPUT {
-                let _ = writeln!(out, "{}:{}: {}", path.display(), n + 1, line.trim());
-            }
-        }
+        grep_file(path, &re, deadline, &mut out)
     };
-    if root.is_file() {
+    let ended = if root.is_file() {
         let rel = root.file_name().map(|n| n.to_string_lossy().into_owned());
-        search(&root, rel.as_deref().unwrap_or(""));
+        search(&root, rel.as_deref().unwrap_or(""))
     } else {
-        walk(&root, &mut |path| {
+        walk(&root, deadline, &mut |path| {
             let rel = path
                 .strip_prefix(&root)
                 .map(|r| r.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            search(path, &rel);
-        });
+            search(path, &rel)
+        })
+    };
+    Ok(match ended {
+        ControlFlow::Break(Stopped::OutOfTime) => {
+            out_of_time(&out, &root, "a more specific `path`, or a `glob`")
+        }
+        ControlFlow::Break(Stopped::Full) => format!(
+            "{}\n\n(the search ended there because its output is full, so there may be matches it \
+             never got to. Narrow it with a tighter `pattern`, a more specific `path`, or a \
+             `glob`.)",
+            truncate(out.trim_end())
+        ),
+        ControlFlow::Continue(()) if out.is_empty() => {
+            format!("no matches for {pattern} under {}", root.display())
+        }
+        ControlFlow::Continue(()) => out,
+    })
+}
+
+/// Add the lines of the file at `path` that `re` matches to `out`, as `path:line: text`, until
+/// that is as much as an answer carries.
+///
+/// A line at a time rather than the file whole, because most of what a broad search opens is not
+/// worth reading to its end. A file that cannot be read has no matches, and neither has one that
+/// does not start as UTF-8; one that stops being UTF-8 further on is left at that line.
+///
+/// A NUL is not taken to mean a binary file, though git and ripgrep take it so: a report that
+/// quotes one is text all the same, and passing over it would answer that it has no matches.
+fn grep_file(
+    path: &Path,
+    re: &regex::Regex,
+    deadline: std::time::Instant,
+    out: &mut String,
+) -> ControlFlow<Stopped> {
+    // Opening a FIFO waits for somebody to write to it, and nobody waiting in `open` is looking
+    // at a deadline.
+    if !path.is_file() {
+        return ControlFlow::Continue(());
     }
-    if out.trim().is_empty() {
-        return Ok(format!("no matches for {pattern} under {}", root.display()));
+    let Ok(file) = std::fs::File::open(path) else {
+        return ControlFlow::Continue(());
+    };
+    let mut file = BufReader::with_capacity(SNIFF, file);
+    if file.fill_buf().ok().and_then(as_text).is_none() {
+        return ControlFlow::Continue(());
     }
-    Ok(truncate(&out))
+
+    let mut held = Vec::new();
+    let mut number = 1;
+    loop {
+        in_time(deadline)?;
+        let Ok(1..) = file.by_ref().take(MAX_LINE).read_until(b'\n', &mut held) else {
+            return ControlFlow::Continue(());
+        };
+        let Some(text) = as_text(&held) else {
+            return ControlFlow::Continue(());
+        };
+        // One line at most. Through `lines` for what it takes off the end: a `\r\n` as well as a
+        // `\n`, so that a `$` matches in either kind of file.
+        if let Some(line) = text.lines().next()
+            && re.is_match(line)
+        {
+            let _ = writeln!(out, "{}:{number}: {}", path.display(), line.trim());
+            if out.len() >= MAX_OUTPUT {
+                return ControlFlow::Break(Stopped::Full);
+            }
+        }
+        number += usize::from(text.ends_with('\n'));
+        // Not cleared: the start of a character that `MAX_LINE` cut waits here for the rest of it.
+        let done = text.len();
+        held.drain(..done);
+    }
+}
+
+/// `bytes` as text, but for a character their end cuts short, or `None` when they are not UTF-8.
+fn as_text(bytes: &[u8]) -> Option<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    }
 }
 
 /// Register a wake for this conversation. The turn is not interrupted: the model gets its
@@ -1871,10 +2027,19 @@ pub(crate) fn truncate(text: &str) -> String {
     )
 }
 
-/// Depth-first walk, skipping the directories nobody means ([`SKIP_DIRS`]) and anything hidden.
-fn walk(root: &Path, visit: &mut impl FnMut(&Path)) {
+/// Depth-first walk, skipping the directories nobody means ([`SKIP_DIRS`]) and anything hidden,
+/// until it has been everywhere, its `deadline` comes, or `visit` has seen enough.
+///
+/// Below `root` a link to a directory is passed over. It can lead back up the tree it stands in,
+/// and be gone round thirty-odd times before the file system objects; and what it leads to inside
+/// the tree is found without it.
+fn walk(
+    root: &Path,
+    deadline: std::time::Instant,
+    visit: &mut impl FnMut(&Path) -> ControlFlow<Stopped>,
+) -> ControlFlow<Stopped> {
     let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+        return ControlFlow::Continue(());
     };
     // By name, not in whatever order the directory hands them back: what a search lists is
     // read by something that will compare two runs of it, and `b, c, a` is a difference that
@@ -1882,17 +2047,22 @@ fn walk(root: &Path, visit: &mut impl FnMut(&Path)) {
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
+        in_time(deadline)?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
-        if path.is_dir() {
-            walk(&path, visit);
-        } else {
-            visit(&path);
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            walk(&path, deadline, visit)?;
+        } else if !(kind.is_symlink() && path.is_dir()) {
+            visit(&path)?;
         }
     }
+    ControlFlow::Continue(())
 }
 
 /// Match `path` against a glob: `?` is one character, `*` any run within a segment, `**` any number
@@ -2121,6 +2291,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    /// A deadline no test here gets to.
+    fn later() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(600)
     }
 
     /// A tool context whose await and session stores are both scratch, so registering a wake or a
@@ -2796,9 +2971,205 @@ mod tests {
         let dir = scratch("grep");
         std::fs::write(dir.join("a.rs"), "fn wanted() {}\n").expect("write");
         std::fs::write(dir.join("b.txt"), "wanted\n").expect("write");
-        let hits = grep(&json!({"pattern": "wanted", "glob": "*.rs"}), &dir).expect("grep");
+        let hits =
+            grep(&json!({"pattern": "wanted", "glob": "*.rs"}), &dir, later()).expect("grep");
         assert!(hits.contains("a.rs:1:"), "{hits}");
         assert!(!hits.contains("b.txt"), "{hits}");
+    }
+
+    /// A search that was stopped has not looked everywhere, so it may not say that nothing is
+    /// there — a model takes that for an answer. Whether it was walking a tree or inside a file.
+    #[test]
+    fn a_search_out_of_time_says_so_and_not_that_nothing_matched() {
+        let dir = scratch("search-late");
+        std::fs::write(dir.join("a.txt"), "wanted\n").expect("write");
+        let over = std::time::Instant::now();
+        for said in [
+            glob(&json!({"pattern": "*.txt"}), &dir, over),
+            grep(&json!({"pattern": "wanted"}), &dir, over),
+            grep(&json!({"pattern": "wanted", "path": "a.txt"}), &dir, over),
+        ] {
+            let said = said.expect("an answer, not a failure");
+            assert!(said.contains("ran out of time"), "{said}");
+            assert!(said.contains("more specific `path`"), "{said}");
+            assert!(!said.contains("no matches"), "{said}");
+            assert!(!said.contains("no files match"), "{said}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The door a cell calls its tools through stays open until every call has ended, so a search
+    /// with a clock of its own would hold a cell that was stopped long before.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_called_from_code_is_given_the_cells_own_deadline() {
+        let dir = scratch("search-cell");
+        std::fs::write(dir.join("a.txt"), "wanted\n").expect("write");
+        let ctx = only_in(&dir, "search-cell", CodeTools::ONLY_PYTHON, Hub::default());
+        for (name, input) in [
+            ("Glob", json!({"pattern": "*.txt"})),
+            ("Grep", json!({"pattern": "wanted"})),
+        ] {
+            let over = execute_inner(name, &input, &ctx, std::time::Instant::now());
+            let over = over.expect("an answer, not a failure");
+            assert!(over.contains("ran out of time"), "{name}: {over}");
+
+            let whole = execute_inner(name, &input, &ctx, later()).expect("an answer");
+            assert!(whole.contains("a.txt"), "{name}: {whole}");
+            assert!(!whole.contains("ran out of time"), "{name}: {whole}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Everything past a full answer would be read for nothing, so the search ends there — and has
+    /// to say so, or what it never reached reads as having no match.
+    #[test]
+    fn grep_ends_once_its_answer_is_full_and_says_so() {
+        let dir = scratch("grep-full");
+        std::fs::write(dir.join("a.log"), "wanted\n".repeat(MAX_OUTPUT / 10)).expect("write");
+        std::fs::write(dir.join("b.log"), "wanted\n").expect("write");
+        let said = grep(&json!({"pattern": "wanted"}), &dir, later()).expect("grep");
+        assert!(said.contains("a.log:1: wanted"), "{said:.200}");
+        assert!(!said.contains("b.log"), "{said:.200}");
+        let (_, end) = said.split_at(said.len() - 300);
+        assert!(end.contains("the search ended there"), "{end}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link to a directory can lead back up the tree it stands in, which the file system lets a
+    /// walk go round some thirty times. Any other link is a file by its name, whether or not there
+    /// is something behind it, and a root that is itself a link is what the search was asked for.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_enters_only_the_real_directories_below_its_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch("search-links");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("target.noindex")).expect("mkdir");
+        std::fs::write(tree.join("a.txt"), "wanted\n").expect("write");
+        std::fs::write(tree.join("target.noindex/built.txt"), "wanted\n").expect("write");
+        symlink("target.noindex", tree.join("target")).expect("link");
+        symlink(".", tree.join("loop")).expect("link");
+        symlink("a.txt", tree.join("to-a.txt")).expect("link");
+        symlink("gone", tree.join("to-gone.txt")).expect("link");
+        symlink("tree", dir.join("root")).expect("link");
+
+        let listed = glob(&json!({"pattern": "*.txt", "path": "root"}), &dir, later());
+        let listed = listed.expect("glob");
+        let mut names: Vec<&str> = listed
+            .lines()
+            .map(|path| path.rsplit_once("/root/").expect("under the root").1)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a.txt", "to-a.txt", "to-gone.txt"]);
+
+        let found = grep(&json!({"pattern": "wanted", "path": "root"}), &dir, later());
+        assert_eq!(found.expect("grep").lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a FIFO waits for somebody to write to it, and a search waiting in there never looks
+    /// at its deadline again. On a thread, so that a search which does fails this test instead of
+    /// holding it. `Glob` opens nothing, so to it a FIFO is a name like any other.
+    #[cfg(unix)]
+    #[test]
+    fn grep_never_opens_what_would_block_it() {
+        let dir = scratch("search-fifo");
+        std::fs::write(dir.join("a.txt"), "wanted\n").expect("write");
+        let made = Command::new("mkfifo").arg(dir.join("b.pipe")).status();
+        assert!(made.expect("mkfifo").success());
+        std::os::unix::fs::symlink("b.pipe", dir.join("to-b.pipe")).expect("link");
+
+        let (answer, answered) = std::sync::mpsc::channel();
+        let root = dir.clone();
+        std::thread::spawn(move || {
+            answer.send(grep(&json!({"pattern": "wanted"}), &root, later()))
+        });
+        let said = answered
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the search is stuck opening the FIFO")
+            .expect("grep");
+        assert!(said.contains("a.txt:1: wanted"), "{said}");
+        let listed = glob(&json!({"pattern": "*.pipe"}), &dir, later()).expect("glob");
+        assert_eq!(listed.lines().count(), 2, "{listed}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file is searched for as long as it is text. One that does not start as UTF-8 is not, one
+    /// that stops being it is left there, and one that only has a NUL in it still is. A line's
+    /// ending is not part of the line.
+    #[test]
+    fn grep_reads_a_file_line_by_line_for_as_long_as_it_is_text() {
+        let dir = scratch("grep-text");
+        let late = ["wanted\n", &"-\n".repeat(SNIFF)].concat();
+        for (name, bytes) in [
+            ("a-crlf", &b"wanted\r\n\r\nwanted"[..]),
+            ("b-binary", b"wanted\n\xca\xfe\0\nwanted\n"),
+            ("c-late", &[late.as_bytes(), b"\xca\xfe\nwanted\n"].concat()),
+            ("d-nul", b"a quoted \0\nwanted\n"),
+        ] {
+            std::fs::write(dir.join(name), bytes).expect("write");
+        }
+        let said = grep(&json!({"pattern": "^wanted$"}), &dir, later()).expect("grep");
+        let found: Vec<&str> = said
+            .lines()
+            .map(|line| {
+                line.rsplit(std::path::MAIN_SEPARATOR)
+                    .next()
+                    .unwrap_or(line)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "a-crlf:1: wanted",
+                "a-crlf:3: wanted",
+                "c-late:1: wanted",
+                "d-nul:2: wanted"
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One line can be a whole file of any size, so it is held and matched a piece at a time. The
+    /// cut costs nothing: not the number of the lines after it, nor the character it falls in.
+    #[test]
+    fn grep_matches_a_line_too_long_to_hold_piece_by_piece() {
+        let dir = scratch("grep-long-line");
+        let held = usize::try_from(MAX_LINE).expect("a small constant");
+        let text = format!("{}\u{e9} wanted\nwanted\n", "x".repeat(held - 1));
+        std::fs::write(dir.join("one-line.json"), text).expect("write");
+        let said = grep(&json!({"pattern": "wanted"}), &dir, later()).expect("grep");
+        assert!(
+            said.contains("one-line.json:1: \u{e9} wanted\n"),
+            "{said:.200}"
+        );
+        assert!(said.contains("one-line.json:2: wanted\n"), "{said:.200}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Read` holds a whole file to return a window of it, so one it could not hold is refused —
+    /// before a byte of it is read, and with the command that does not need to.
+    #[test]
+    fn read_refuses_a_file_too_large_to_hold_and_names_another_way() {
+        let dir = scratch("read-huge");
+        // Sparse: it has the length of a huge file and takes up none of the disk.
+        let huge = std::fs::File::create(dir.join("global.db")).expect("create");
+        huge.set_len(MAX_READ + 1).expect("set the length");
+        let window = json!({"path": "global.db", "offset": 5, "limit": 2});
+        let said = read(&window, &dir).expect_err("refused");
+        assert!(said.contains("global.db"), "{said}");
+        assert!(said.contains("sed -n"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3603,6 +3974,41 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
             interpreter.stop();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The same for a search, which no signal can stop: the call returns once every function its
+    /// cell called has, so one that went on reading would hold it for as long as there was
+    /// something to read. Here that is 64 GiB, in a sparse file that takes up none of the disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_called_from_code_ends_with_the_cells_deadline() {
+        let dir = scratch("only-search");
+        let ctx = only_in(&dir, "only-search", CodeTools::ONLY_PYTHON, Hub::default());
+        let python = crate::backends::interpreter::Interpreter::new(
+            Language::Python,
+            ctx.agent_dir,
+            ctx.conv,
+        );
+        let endless = std::fs::File::create(dir.join("endless.log")).expect("create");
+        endless.set_len(64 << 30).expect("set the length");
+
+        let began = std::time::Instant::now();
+        let code = "Grep(pattern='wanted', path='endless.log')";
+        let ended = execute("PyCode", &json!({ "code": code, "timeout_ms": 700 }), &ctx);
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(12),
+            "took {:?}",
+            began.elapsed()
+        );
+        // The cell and its search have one deadline, and either may be the first to act on it.
+        let (Ok(said) | Err(said)) = ended;
+        assert!(
+            said.contains("ran out of time") || said.contains("still running after 700ms"),
+            "{said}"
+        );
+
+        python.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// For a code-only agent in TypeScript the shell is `$`, and `$.background` is the `Bash`

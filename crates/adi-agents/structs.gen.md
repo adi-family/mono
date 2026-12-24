@@ -1371,7 +1371,7 @@ pub struct ToolDeclaration {
 Why a search ended before it had looked everywhere it was asked to.
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 enum Stopped {
     OutOfTime,
     Full,

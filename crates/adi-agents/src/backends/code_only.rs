@@ -352,9 +352,9 @@ impl Drop for Door {
 /// tools, and for as long as it takes, each function the cell calls is answered here.
 ///
 /// `timeout_ms` is the cell's own deadline. A tool the cell calls cannot outlast it — a command
-/// started through `Bash` is given what is left of it, and so is a call to an MCP server — so
-/// that a cell stopped at its deadline is not kept waiting on something it has stopped waiting
-/// for.
+/// started through `Bash` is given what is left of it, and so are a search by `Glob` or `Grep`
+/// and a call to an MCP server — so that a cell stopped at its deadline is not kept waiting on
+/// something it has stopped waiting for.
 ///
 /// # Errors
 /// A message for the model when the door cannot be opened at all.
