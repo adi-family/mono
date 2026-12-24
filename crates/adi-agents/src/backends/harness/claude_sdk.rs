@@ -10,11 +10,12 @@ use crate::launch::expand_home;
 /// Which continuation flag a turn's command carries.
 ///
 /// Lives here, with the only engine that has such a flag, rather than in any shared vocabulary.
-/// Nothing above chooses between these: the runner derives the variant from whether the session has
-/// started ([`crate::runner::Session::has_started`]), so "fresh or resumed" never becomes a
-/// parameter a caller can get wrong.
+/// Nothing above chooses between these: the runner derives the variant from the session id an
+/// earlier turn recorded in its [state slot](crate::runner::Session::state), so "fresh or resumed"
+/// never becomes a parameter a caller can get wrong. That a turn ran here before is not enough: it
+/// may have failed to start, or been another engine's.
 pub(crate) enum Continuation<'a> {
-    /// The conversation's first turn — establish the session under this id.
+    /// No session to go on with — establish one under this id.
     First { session_id: &'a str },
     /// A follow-up — resume the established session. `at` is set for the one turn after a rewind:
     /// the chain entry to resume at, dropping everything said after it (see

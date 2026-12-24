@@ -3,9 +3,9 @@
 //! This owns **no session state**, and that is load-bearing rather than tidiness. A run can be
 //! started by the CLI, advanced by the daemon, and watched in the app — three processes, none of
 //! which can see another's memory. Anything cached here would be a second truth that one of the
-//! others has already invalidated: a `has_started` read once would keep answering `false` after
-//! another process ran the first turn, and a runner would establish a second engine session on top
-//! of a live one.
+//! others has already invalidated: a state slot read once would keep answering that it is empty
+//! after another process ran the first turn, and a runner would establish a second engine session on
+//! top of a live one.
 //!
 //! So a view is three strings and a borrow, and every question it answers is a fresh read.
 
@@ -93,12 +93,12 @@ impl Session for SessionRef<'_> {
         &self.agent
     }
 
-    /// Answered by the log: the store creates a record, a runner creates the log when it first
-    /// spawns into it, so a log that exists means a turn has been started here.
+    /// Answered by the log: the store creates a record, a runner creates the log just before it
+    /// first spawns into it, so a log that exists means a turn has been started here, or tried.
     ///
     /// Deliberately not answered by the [state slot](Session::state) — a runner whose engine lives
-    /// behind an API writes nothing there, and its second turn must still resume rather than open a
-    /// new conversation.
+    /// behind an API writes nothing there, and neither does a turn that could not start. Both still
+    /// have an ending to report.
     fn has_started(&self) -> bool {
         self.log.exists()
     }

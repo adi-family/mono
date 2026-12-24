@@ -16,11 +16,11 @@ pub trait Session {
 
     fn agent(&self) -> &str;
 
-    /// Whether at least one turn has already run here.
+    /// Whether a turn has been started here, even one whose engine then could not be.
     ///
-    /// This is what makes "start" and "resume" the same verb: a runner reads it to decide whether to
-    /// establish its engine session or continue the established one, so no caller ever has to hold
-    /// that distinction.
+    /// This tells a session whose child is gone from one that never had any. It does not say that
+    /// there is an engine session to resume: a runner knows that from what it recorded in its
+    /// [state slot](Self::state), which is what keeps "start" and "resume" the same verb.
     fn has_started(&self) -> bool;
 
     /// The runner's own scratch space for this session — runner-written, store-opaque, and never

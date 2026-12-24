@@ -89,7 +89,8 @@ impl DetachedRunner {
     /// This turn's command line.
     ///
     /// The continuation is derived here and nowhere else. `harness:claude-sdk` establishes its
-    /// engine session on the first turn (`--session-id`) and resumes it afterwards (`--resume`).
+    /// engine session on the first turn that starts (`--session-id`), records the id, and resumes
+    /// it afterwards (`--resume`).
     /// `process:codex` opens with app-server `thread/start`; its thread id is used by
     /// later app-server `thread/resume` turns. No caller ever passes a "fresh or resume" flag.
     ///
@@ -285,7 +286,13 @@ impl DetachedRunner {
                     ),
                 );
                 let state = State::read(session);
-                let cont = if session.has_started() && !state.reopen {
+                // Not from `has_started`: the log is created before the spawn that can fail, and
+                // a chat that failed over arrives with the other engine's.
+                let established = state
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty());
+                let cont = if established && !state.reopen {
                     ClaudeContinuation::Resume {
                         session_id,
                         at: state.resume_at.as_deref(),
@@ -336,8 +343,8 @@ impl DetachedRunner {
     ) -> String {
         match self.backend {
             Backend::HarnessClaudeSdk => match state.session_id.as_deref().map(str::trim) {
-                // A recorded id is resumable only if a turn actually established it; otherwise
-                // this is still the first turn and the same id is established now.
+                // Recorded only once a child was started under it, so it is one to resume. With
+                // none, this turn opens the session and names it here.
                 Some(id) if !id.is_empty() => id.to_string(),
                 _ => Uuid::new_v4().to_string(),
             },
@@ -3125,7 +3132,9 @@ mod tests {
         let again = argv_of(
             Backend::HarnessClaudeSdk,
             &spec,
-            &FakeSession::new("again").started(),
+            &FakeSession::new("again")
+                .started()
+                .with_state(json!({ "session_id": "sid-1" })),
             "and now a test",
         );
         assert!(
@@ -3133,6 +3142,96 @@ mod tests {
             "{again:?}"
         );
         assert!(!again.iter().any(|arg| arg == "--session-id"));
+    }
+
+    /// A log says that a turn was tried here, not that Claude has a session: the spawn may have
+    /// failed, or the turn was another engine's before the chat moved. Resuming the id this turn
+    /// mints would fail, and that id is then the one recorded for every turn after it.
+    #[test]
+    fn a_claude_turn_without_a_recorded_session_opens_one() {
+        for session in [
+            FakeSession::new("claude-no-state").started(),
+            FakeSession::new("claude-from-codex")
+                .started()
+                .with_state(json!({ "codex_thread_id": "thread-1" })),
+            FakeSession::new("claude-blank-id")
+                .started()
+                .with_state(json!({ "session_id": " " })),
+        ] {
+            let argv = argv_of(
+                Backend::HarnessClaudeSdk,
+                &spec(json!({})),
+                &session,
+                "go on",
+            );
+            assert!(
+                argv.windows(2).any(|w| w == ["--session-id", "sid-1"]),
+                "{session:?}: {argv:?}"
+            );
+            assert!(
+                !argv.iter().any(|arg| arg == "--resume"),
+                "{session:?}: {argv:?}"
+            );
+        }
+    }
+
+    /// The whole life of a chat whose CLI was missing at first: the turn that could not start
+    /// leaves a log and records nothing, the next one opens the session, and the one after that
+    /// resumes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_chat_whose_first_spawn_failed_opens_its_session_on_the_next_turn() {
+        let runner = DetachedRunner::new(Backend::HarnessClaudeSdk);
+        let session = FakeSession::new("claude-no-cli").started();
+        let mut run = spec(json!({}));
+        let next_turn = |run: &RunSpec| {
+            let id = runner.engine_session_id(&State::read(&session), &session, run);
+            let argv = runner
+                .argv(run, &session, "try again", &id, None)
+                .expect("argv");
+            (id, argv)
+        };
+
+        run.cli = Some(engine_stand_in(
+            &session.log.with_file_name("no-such-claude"),
+            &[],
+        ));
+        let refused = runner
+            .send(&run, &session, "go")
+            .expect_err("there is nothing to start");
+        assert!(refused.to_string().contains("couldn't spawn"), "{refused}");
+        assert!(session.log.exists(), "the failed spawn left its log");
+        let (minted, argv) = next_turn(&run);
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--session-id", minted.as_str()]),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|arg| arg == "--resume"), "{argv:?}");
+
+        run.cli = Some(engine_stand_in(Path::new("/bin/sh"), &["-c", "exit 0"]));
+        runner.send(&run, &session, "try again").expect("send");
+        let opened = State::read(&session)
+            .session_id
+            .expect("the turn that started recorded its session");
+        let (resumed, argv) = next_turn(&run);
+        assert_eq!(resumed, opened);
+        assert!(
+            argv.windows(2).any(|w| w == ["--resume", opened.as_str()]),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|arg| arg == "--session-id"), "{argv:?}");
+    }
+
+    /// The engine's program replaced by `program`, so that a real [`send`](Runner::send) can run
+    /// without a vendor CLI.
+    #[cfg(unix)]
+    fn engine_stand_in(program: &Path, args: &[&str]) -> crate::backends::ResolvedCli {
+        crate::backends::ResolvedCli {
+            program: program.display().to_string(),
+            leading_args: args.iter().map(ToString::to_string).collect(),
+            extra_env: BTreeMap::new(),
+        }
     }
 
     #[test]
@@ -4634,7 +4733,7 @@ mod tests {
     fn a_claude_turn_after_a_rewind_resumes_at_the_recorded_entry() {
         let session = FakeSession::new("claude-rewound")
             .started()
-            .with_state(json!({ "resume_at": "entry-7" }));
+            .with_state(json!({ "session_id": "sid-1", "resume_at": "entry-7" }));
 
         let argv = argv_of(
             Backend::HarnessClaudeSdk,
@@ -4651,8 +4750,7 @@ mod tests {
     }
 
     /// Nothing of Claude's session is older than the cut (here: none was ever established), so
-    /// there is no entry to resume at. The log still exists, and without the flag the next turn
-    /// would `--resume` an id the CLI has never heard of.
+    /// there is no entry to resume at, and the next turn opens a session of its own.
     #[test]
     fn a_rewind_that_keeps_nothing_opens_a_new_claude_session() {
         let session = FakeSession::new("claude-reopened").started();

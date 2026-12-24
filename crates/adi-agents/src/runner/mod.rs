@@ -114,8 +114,8 @@ pub trait Runner: Send + Sync {
 
     /// The only start verb. A session that already exists is **resumed**; one that does not is
     /// established. The caller never chooses between the two — that combinatorial pair is exactly
-    /// what this interface exists to not have. The runner decides from
-    /// [`Session::has_started`] and whatever it kept in its state slot.
+    /// what this interface exists to not have. The runner decides from what its earlier turns
+    /// recorded in the [state slot](Session::state).
     ///
     /// # Errors
     /// Returns argument, configuration, or spawn errors.

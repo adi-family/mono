@@ -286,7 +286,7 @@ impl SessionStore {
     ///
     /// No log is written: the log appearing is what says a turn has started
     /// ([`Session::has_started`](crate::runner::Session::has_started)), and creating an empty one
-    /// here would tell every runner it was resuming a session nothing had ever run in.
+    /// here would make a session nothing had ever run in read as one whose turn had ended.
     ///
     /// Nothing is pruned either. Only the caller knows what is still alive, so
     /// [`prune_old`](Self::prune_old) is its own call rather than a side effect of this one.

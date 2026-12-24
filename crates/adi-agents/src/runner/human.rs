@@ -128,8 +128,7 @@ impl Runner for HumanRunner {
             state.prompt = super::prompt::compose(spec, None);
         }
         state.open = true;
-        // Created, not merely emptied: the log existing is what says a turn has started, so this is
-        // also what makes the next `send` a resume rather than an establish.
+        // Created, not merely emptied: the log existing is what says a turn has started here.
         std::fs::write(session.log_path(), b"")?;
         session.set_state(json!(state))
     }
@@ -267,7 +266,7 @@ mod tests {
         assert!(runner.is_alive(&session));
         assert!(
             session.has_started(),
-            "the log exists, so a later send resumes"
+            "the log exists, so a turn has started"
         );
 
         let stopped = runner.stop(&session, Duration::from_secs(1)).expect("stop");
