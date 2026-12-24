@@ -243,6 +243,7 @@ async fn dispatch(state: &AppState, req: &http::Request, remote_ip: String) -> R
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use super::*;
@@ -251,6 +252,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::sync::Notify;
+    use tracing_subscriber::fmt::MakeWriter as _;
 
     /// Start a real relay (public mode, in-memory-equivalent scratch db) on an ephemeral port
     /// and hand back the address every test in this module speaks raw HTTP to.
@@ -960,8 +962,20 @@ Host: relay"
         );
     }
 
+    /// The log repeats what the sender is told: it is all that an operator has to go by when a
+    /// webhook stops coming in.
     #[tokio::test]
-    async fn a_webhook_whose_length_cannot_be_told_is_refused_and_not_queued() {
+    async fn a_webhook_whose_length_cannot_be_told_is_refused_and_logged_and_not_queued() {
+        static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        // `init`, because `set_default` is for this thread only. Tracing asks the first thread that
+        // reaches a line whether it is wanted and keeps the answer, and that could be another test's.
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(|| LOG.make_writer())
+            .init();
+
         let relay = Relay::start().await;
         relay.endpoint(&SigningKey::from_bytes(&[51u8; 32]), "wh_f");
         for (framing, status) in [
@@ -977,12 +991,20 @@ Host: relay"
             ("Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked", 501),
         ] {
             let rest = format!("{framing}\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
-            let (answer, handled) = relay.webhook("wh_f", &rest).await;
+            let (answer, handled) = relay.webhook("wh_f?token=t", &rest).await;
             assert!(
                 answer.starts_with(&format!("HTTP/1.1 {status} ")),
                 "{framing:?}: {answer}"
             );
             handled.expect("answered");
+
+            let (_, told) = answer.split_once("\r\n\r\n").expect("a head and a body");
+            let line = format!(
+                "DEBUG refused a request method=POST path=/h/wh_f status={status} answer={told}\n"
+            );
+            let logged = std::mem::take(&mut *LOG.lock().expect("log"));
+            let logged = String::from_utf8(logged).expect("text");
+            assert!(logged.contains(&line), "{framing:?}: {logged}");
         }
         assert_eq!(relay.state.store.pending_count("wh_f").unwrap(), 0);
     }

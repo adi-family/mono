@@ -102,6 +102,16 @@ pub async fn read_request(
     let body = match read_body(&headers, incoming, max_body_bytes).await {
         Ok(body) => body,
         Err(BodyError::Refused(refusal)) => {
+            // Only at debug, since anybody can have a request refused, and without its query, where a
+            // sender may have put a token.
+            let route = path.split('?').next().unwrap_or(&path);
+            tracing::debug!(
+                %method,
+                path = %route,
+                status = refusal.status,
+                answer = %refusal.body,
+                "refused a request"
+            );
             refuse(stream, &refusal).await?;
             return Ok(None);
         }
@@ -461,13 +471,19 @@ mod tests {
         assert!(matches!(server.await.expect("task"), Ok(None)));
     }
 
+    /// Both ends of a connection: the sender's, then the relay's.
+    async fn connection() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let sender = TcpStream::connect(addr).await.expect("connect");
+        let (stream, _) = listener.accept().await.expect("accept");
+        (sender, stream)
+    }
+
     /// How `request` is read, and what its sender is answered: one that looks for an answer only
     /// once it has sent everything.
     async fn exchange(request: &str) -> (anyhow::Result<Option<Request>>, String) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let mut sender = TcpStream::connect(addr).await.expect("connect");
-        let (mut stream, _) = listener.accept().await.expect("accept");
+        let (mut sender, mut stream) = connection().await;
         let reading = async move { read_request(&mut stream, 10).await };
         let sending = async move {
             sender.write_all(request.as_bytes()).await.expect("send");
@@ -493,6 +509,55 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 413 "), "got: {answer}");
             assert!(matches!(read, Ok(None)));
         }
+    }
+
+    /// Anybody can announce a body that is refused, and then send nothing more, or a byte now and
+    /// then. Unlike a body that is wanted, one that is only dropped has [`READ_TIMEOUT`] in all.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_sender_cannot_hold_on_to_its_connection() {
+        for every in [READ_TIMEOUT * 100, READ_TIMEOUT / 100] {
+            let (mut sender, mut stream) = connection().await;
+            let request = b"POST /h/wh_x HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n";
+            sender.write_all(request).await.expect("send");
+            // A paused clock does not wait for what is still on its way, so there must be nothing.
+            let mut arrived = [0; 128];
+            while stream.peek(&mut arrived).await.expect("peek") < request.len() {
+                tokio::task::yield_now().await;
+            }
+
+            let staying = async {
+                loop {
+                    tokio::time::sleep(every).await;
+                    sender.write_all(b"b").await.expect("send");
+                }
+            };
+            let reading = read_request(&mut stream, 10);
+            let read = tokio::select! {
+                read = tokio::time::timeout(READ_TIMEOUT * 2, reading) => read,
+                () = staying => unreachable!("it never leaves"),
+            };
+            let read = read.unwrap_or_else(|_| panic!("still held, a byte every {every:?}"));
+            assert!(matches!(read, Ok(None)));
+        }
+    }
+
+    /// The clock alone would let a fast sender push gigabytes through before it runs out.
+    #[tokio::test]
+    async fn a_refused_sender_cannot_go_on_sending_for_ever() {
+        let (mut sender, mut stream) = connection().await;
+        let flood = async {
+            let head = b"POST /h/wh_x HTTP/1.1\r\nContent-Length: 134217728\r\n\r\n";
+            sender.write_all(head).await.expect("send");
+            let mebibyte = vec![b'b'; 1 << 20];
+            for _ in 0..128 {
+                sender.write_all(&mebibyte).await.expect("send");
+            }
+        };
+        let read = tokio::select! {
+            read = read_request(&mut stream, 10) => read,
+            () = flood => panic!("the relay read 128 MiB only to drop them"),
+        };
+        assert!(matches!(read, Ok(None)));
     }
 
     /// A chunked body never says how long it is going to be. The sender of this one is not done,
