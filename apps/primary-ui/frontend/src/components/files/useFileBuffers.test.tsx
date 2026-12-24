@@ -3,20 +3,25 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
 import { onlineManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { act, StrictMode } from "react";
+import { act, StrictMode, type ComponentProps } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router-dom";
 
 import { encodeHtmlToDocxBase64 } from "../../lib/docx-codec";
 import {
   fileKindForPath,
+  filesHref,
   fsBinaryKey,
   fsFileKey,
+  fsListKey,
   readStoreFile,
   readStoreFileBinary,
 } from "../../lib/files";
 import { createBlankSlide, encodePresentationToPptxBase64 } from "../../lib/pptx-codec";
 import { serializeXlsxBase64 } from "../../lib/tabular";
+import { FilesHeader } from "./FilesHeader";
 import { useFileBuffers } from "./useFileBuffers";
 
 type Buffers = ReturnType<typeof useFileBuffers>;
@@ -51,13 +56,14 @@ const kinds = {
     edit: (buffers: Buffers, line: string) => buffers.setPptxDeck(deck(line)),
   },
 };
-const everyKind = ["txt", "xlsx", "docx", "pptx"] as const;
+const officeKinds = ["xlsx", "docx", "pptx"] as const;
+const everyKind = ["txt", ...officeKinds] as const;
 const diskFull = "No space left on device";
 
 /**
  * Opens the file `a` on a store that holds `a` and `b`, with the hook wired to its queries as
- * pages/Files.tsx wires it. `window`, the container and the parser hold the few fields that React
- * and the .docx encoder read to run a component that draws nothing.
+ * pages/Files.tsx wires it. `window` and the container hold the few fields that React reads to run
+ * a component that draws nothing, and the storage of the browser.
  */
 async function openEditor(context: TestContext, extension: keyof typeof kinds) {
   const kind = kinds[extension];
@@ -68,23 +74,31 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
     read: { dataUpdatedAt: number; status: string; fetchStatus: string };
   };
   const gates: { read?: Promise<void>; write?: Promise<void>; reload?: Promise<void> } = {};
+  let seconds = 0;
   const server = {
     disk: new Map<string, string>(),
+    /** The second in which each file was written last. */
+    times: new Map<string, number>(),
+    write(path: string, stored: string) {
+      server.disk.set(path, stored);
+      server.times.set(path, (seconds += 1));
+    },
     put: async (name: string, line: string) =>
-      void server.disk.set(`${name}.${extension}`, await kind.store(line)),
+      server.write(`${name}.${extension}`, await kind.store(line)),
     /** The files it was asked to write, in order. */
     writes: [] as string[],
     /** How many reads it was asked for. */
     reads: 0,
-    /** While true, no read succeeds. */
-    unreachable: false,
-    /** While true, no write succeeds. */
-    full: false,
+    /** The files of which no read succeeds. */
+    unreachable: undefined as RegExp | undefined,
+    /** How many more writes succeed. */
+    room: Infinity,
     /** What another program leaves in a file right after each write. */
     overwriteWith: undefined as string | undefined,
     /**
-     * Holds back these answers until the returned function is called. `reload` is what Reload hears
-     * of its read, which the page has drawn by then.
+     * Holds back these answers until the returned function is called. `read` is for the reads that
+     * put a file on the page, and not for those of a save. `reload` is what Reload hears of its
+     * read, which the page has drawn by then.
      */
     hold(answers: keyof typeof gates) {
       let open = () => {};
@@ -101,32 +115,45 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
   let now = Date.now();
   const originalNow = Date.now;
   Date.now = () => (now += 1);
+  const storage = new Map<string, string>();
   const globals: Record<string, unknown> = {
     IS_REACT_ACT_ENVIRONMENT: true,
-    window: { HTMLIFrameElement: class {} },
-    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
-    DOMParser: class {
-      parseFromString(html: string) {
-        const text = { nodeType: 3, textContent: html.replace(/<\/?p>/g, "") };
-        return { body: { childNodes: [{ nodeType: 1, tagName: "P", childNodes: [text] }] } };
-      }
+    window: {
+      HTMLIFrameElement: class {},
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => void storage.set(key, value),
+      },
     },
     fetch: async (url: string, init: RequestInit) => {
       const { path, ...sent } = JSON.parse(String(init.body)) as Record<string, string>;
-      const request = url.includes("/fs/write") ? "write" : "read";
-      if (request === "write") server.writes.push(path);
-      else server.reads += 1;
-      // A read answers with what the file held when it was asked for, a write once it is done.
-      let stored = server.unreachable ? undefined : server.disk.get(path);
-      await gates[request];
-      if (request === "write") {
-        if (server.full) return Response.json({ ok: false, error: diskFull }, { status: 507 });
-        stored = server.overwriteWith ?? sent.content ?? sent.base64;
-        server.disk.set(path, stored);
+      const refuse = (status: number, error: string) =>
+        Response.json({ ok: false, error }, { status });
+      const answer = () => {
+        const stored = server.disk.get(path);
+        if (stored === undefined) return refuse(404, `no such file or directory: ${path}`);
+        const modified = server.times.get(path);
+        return Response.json({
+          path,
+          content: stored,
+          base64: stored,
+          size: stored.length,
+          modified,
+        });
+      };
+      if (url.includes("/fs/write")) {
+        server.writes.push(path);
+        await gates.write;
+        if (server.room <= 0) return refuse(507, diskFull);
+        server.room -= 1;
+        server.write(path, server.overwriteWith ?? sent.content ?? sent.base64);
+        return answer();
       }
-      return stored === undefined
-        ? Response.json({ ok: false, error: "no answer" }, { status: 502 })
-        : Response.json({ path, content: stored, base64: stored, size: stored.length });
+      server.reads += 1;
+      // What the file held when it was asked for, however late the answer comes.
+      const read = server.unreachable?.test(path) ? refuse(502, "no answer") : answer();
+      if (init.signal) await gates.read;
+      return read;
     },
   };
   const originals = Object.keys(globals).map(
@@ -236,6 +263,12 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
     /** The Reload of the header, and the Retry that the page shows in place of a failed read. */
     reload: () => step(() => page.buffers.handleReload()),
     discard: () => step(() => page.buffers.handleDiscard()),
+    /** Loads the page anew, to which only the storage of the browser is left. */
+    async visitAgain() {
+      await act(async () => show(null));
+      cache.clear();
+      await editor.open("a");
+    },
     /** Loses the network, on which reads wait until it is back. */
     disconnect: () => step(() => onlineManager.setOnline(false)),
     /** Gets the network back, or loses it for a moment, on which the open file is read again. */
@@ -251,7 +284,7 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
   await server.put("b", "b");
   await editor.open("a");
   assert.deepEqual(editor.shows(), ["a", "saved"]);
-  return { editor, server, page, show, step };
+  return { editor, server, page, cache, show, step };
 }
 
 for (const extension of everyKind) {
@@ -392,10 +425,10 @@ for (const extension of everyKind) {
   test(`${extension}: Reload costs no edits when it fails or a save overtakes it`, async (context) => {
     const { editor, server } = await openEditor(context, extension);
     await editor.edit("first");
-    server.unreachable = true;
+    server.unreachable = /./;
     await editor.reload();
     assert.deepEqual(editor.shows(), ["first", "unsaved"]);
-    server.unreachable = false;
+    server.unreachable = undefined;
     await editor.reconnect();
     assert.deepEqual(editor.shows(), ["first", "unsaved"]);
 
@@ -425,7 +458,7 @@ for (const extension of everyKind) {
     await editor.edit("a, edited again");
     const lateAnswer = server.hold("read");
     await editor.reload();
-    server.full = true;
+    server.room = 0;
     await editor.save();
     await lateAnswer();
     assert.deepEqual(editor.shows(), ["a, edited again", "unsaved"]);
@@ -477,7 +510,8 @@ for (const extension of everyKind) {
     assert.deepEqual(editor.shows(), ["a, edited", "unsaved"]);
 
     await editor.save();
-    assert.deepEqual(server.writes, [`a.${extension}`]);
+    const copies = extension === "txt" ? [] : [`a.original.${extension}`];
+    assert.deepEqual(server.writes, [...copies, `a.${extension}`]);
     await editor.reconnect();
     assert.deepEqual(editor.shows(), ["a, edited", "saved"]);
   });
@@ -485,10 +519,10 @@ for (const extension of everyKind) {
   test(`${extension}: Retry after a failed read brings the unsaved edits back`, async (context) => {
     const { editor, server, page } = await openEditor(context, extension);
     await editor.edit("a, edited");
-    server.unreachable = true;
+    server.unreachable = /./;
     await editor.reconnect();
     assert.equal(page.read.status, "error");
-    server.unreachable = false;
+    server.unreachable = undefined;
     await editor.reload();
     assert.equal(page.read.status, "success");
     assert.deepEqual(editor.shows(), ["a, edited", "unsaved"]);
@@ -522,12 +556,16 @@ for (const extension of everyKind) {
   test(`${extension}: a failed save is reported for its own file`, async (context) => {
     const { editor, server, page } = await openEditor(context, extension);
     const error = () => page.buffers.saveError;
-    server.full = true;
+    const refusal =
+      extension === "txt"
+        ? diskFull
+        : `Could not keep the previous version, so nothing was saved: ${diskFull}`;
+    server.room = 0;
     await editor.edit("a, edited");
     await editor.save();
-    assert.equal(error(), diskFull);
+    assert.equal(error(), refusal);
     await editor.reconnect();
-    assert.deepEqual([...editor.shows(), error()], ["a, edited", "unsaved", diskFull]);
+    assert.deepEqual([...editor.shows(), error()], ["a, edited", "unsaved", refusal]);
     await editor.open("b");
     assert.deepEqual([...editor.shows(), error()], ["b", "saved", null]);
     await editor.open("a");
@@ -535,7 +573,7 @@ for (const extension of everyKind) {
 
     // With another file open by then, it names the file. That one loading does not clear it.
     await editor.open("b");
-    const lost = `Could not save b.${extension}: ${diskFull}`;
+    const lost = `Could not save b.${extension}: ${refusal}`;
     await server.put("c", "c");
     await editor.edit("b, edited");
     const writeAnswer = server.hold("write");
@@ -550,6 +588,215 @@ for (const extension of everyKind) {
     assert.deepEqual([...editor.shows(), error()], ["b", "saved", lost]);
     await editor.reload();
     assert.equal(error(), null);
+  });
+}
+
+for (const extension of officeKinds) {
+  const file = `a.${extension}`;
+  const copy = `a.original.${extension}`;
+  const secondCopy = `a.original-2.${extension}`;
+
+  test(`${extension}: the first save keeps the previous version, and later ones leave it alone`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    const original = server.disk.get(file);
+    await editor.edit("first");
+    await editor.save();
+    assert.deepEqual(server.writes, [copy, file]);
+    assert.equal(server.disk.get(copy), original);
+    assert.equal(page.buffers.keptAs, copy);
+
+    await editor.edit("second");
+    await editor.save();
+    assert.equal(page.buffers.keptAs, null);
+    await editor.visitAgain();
+    await editor.edit("third");
+    await editor.save();
+    await editor.open("b");
+    await editor.edit("b, edited");
+    await editor.save();
+    await editor.open("a");
+    await editor.edit("fourth");
+    await editor.save();
+    const [b, bCopy] = [`b.${extension}`, `b.original.${extension}`];
+    assert.deepEqual(server.writes, [copy, file, file, file, bCopy, b, file]);
+    assert.equal(server.disk.get(copy), original);
+  });
+
+  test(`${extension}: the copy is in the folder of its file, which is read again for it`, async (context) => {
+    const { editor, server, cache } = await openEditor(context, extension);
+    const outdated = (dir: string) => cache.getQueryState(fsListKey(undefined, dir))?.isInvalidated;
+    for (const dir of ["", "plans.v2"]) cache.setQueryData(fsListKey(undefined, dir), {});
+    await server.put("plans.v2/a", "a");
+    await editor.open("plans.v2/a");
+    await editor.edit("a, edited");
+    await editor.save();
+    assert.deepEqual(server.writes, [`plans.v2/${copy}`, `plans.v2/${file}`]);
+    assert.equal(outdated("plans.v2"), true);
+    assert.equal(outdated(""), false);
+  });
+
+  test(`${extension}: what another program wrote since is kept as well`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    const original = server.disk.get(file);
+    await editor.edit("first");
+    await editor.save();
+
+    // The page only reads a file again when somebody asks for it, or after a reconnect.
+    await server.put("a", "a, by an agent");
+    const byAgent = server.disk.get(file);
+    await editor.edit("second");
+    await editor.save();
+    assert.equal(page.buffers.keptAs, secondCopy);
+
+    await server.put("a", "a, by an agent again");
+    const byAgentAgain = server.disk.get(file);
+    await editor.reload();
+    await editor.edit("third");
+    await editor.save();
+    const thirdCopy = `a.original-3.${extension}`;
+    assert.deepEqual(server.writes, [copy, file, secondCopy, file, thirdCopy, file]);
+    const copies = [copy, secondCopy, thirdCopy].map((name) => server.disk.get(name));
+    assert.deepEqual(copies, [original, byAgent, byAgentAgain]);
+  });
+
+  test(`${extension}: a version that has a copy already gets no second one`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    const original = server.disk.get(file)!;
+    await editor.edit("first");
+    await editor.save();
+    server.write(file, original);
+    await editor.reload();
+    await editor.edit("second");
+    await editor.save();
+    assert.deepEqual(server.writes, [copy, file, file]);
+    assert.equal(page.buffers.keptAs, copy);
+  });
+
+  test(`${extension}: a save that cannot keep the previous version writes nothing`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    const original = server.disk.get(file);
+    const refused = async (writes: string[], reason: string) => {
+      server.writes = [];
+      await editor.save();
+      assert.deepEqual(server.writes, writes);
+      assert.ok(page.buffers.saveError?.endsWith(reason), page.buffers.saveError ?? "no error");
+      assert.equal(page.buffers.keptAs, null);
+      assert.equal(page.buffers.dirty, true);
+    };
+    await editor.edit("first");
+    server.unreachable = /./;
+    await refused([], ": no answer");
+    server.unreachable = undefined;
+    server.room = 0;
+    await refused([copy], `: ${diskFull}`);
+    // The copy takes the last of the room.
+    server.room = 1;
+    await refused([copy, file], diskFull);
+    assert.equal(server.disk.get(file), original);
+
+    server.room = Infinity;
+    server.writes = [];
+    await editor.save();
+    assert.deepEqual(server.writes, [file]);
+    assert.equal(page.buffers.saveError, null);
+    assert.equal(page.buffers.keptAs, copy);
+
+    // Whether a copy that cannot be read may be written over is not known.
+    await server.put("a", "a, by an agent");
+    const byAgent = server.disk.get(file);
+    await editor.edit("second");
+    server.unreachable = /original/;
+    await refused([], ": no answer");
+    assert.equal(server.disk.get(file), byAgent);
+    assert.equal(server.disk.get(copy), original);
+  });
+
+  test(`${extension}: a file that is gone or empty by the time of its save is kept as it was opened`, async (context) => {
+    const { editor, server } = await openEditor(context, extension);
+    const opened = new Map(server.disk);
+    await editor.edit("a, edited");
+    server.disk.delete(file);
+    await editor.save();
+    const [b, bCopy] = [`b.${extension}`, `b.original.${extension}`];
+    await editor.open("b");
+    await editor.edit("b, edited");
+    server.write(b, "");
+    await editor.save();
+    assert.deepEqual(server.writes, [copy, file, bCopy, b]);
+    assert.equal(server.disk.get(copy), opened.get(file));
+    assert.equal(server.disk.get(bCopy), opened.get(b));
+  });
+
+  test(`${extension}: an empty file has nothing to keep`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    server.write(`b.${extension}`, "");
+    await editor.open("b");
+    await editor.edit("b, edited");
+    await editor.save();
+    assert.deepEqual(server.writes, [`b.${extension}`]);
+    assert.equal(page.buffers.keptAs, null);
+  });
+
+  test(`${extension}: a later visit knows the last save of a file by its size and time`, async (context) => {
+    const { editor, server } = await openEditor(context, extension);
+    let visits = 0;
+    /** The copies that are made by a save in a visit of its own. */
+    const copiesOf = async (name: string) => {
+      await editor.visitAgain();
+      await editor.open(name);
+      await editor.edit(`${name}, edited in visit ${(visits += 1)}`);
+      server.writes = [];
+      await editor.save();
+      return server.writes.slice(0, -1);
+    };
+    assert.deepEqual(await copiesOf("a"), [copy]);
+    assert.deepEqual(await copiesOf("a"), []);
+
+    // Written again by another program, with what it held before.
+    server.write(file, server.disk.get(file)!);
+    assert.deepEqual(await copiesOf("a"), [secondCopy]);
+
+    // Changed by another program in the second of the save.
+    server.disk.set(file, await kinds[extension].store("a, by an agent that has more to say"));
+    assert.deepEqual(await copiesOf("a"), [`a.original-3.${extension}`]);
+
+    const other = `b.${extension}`;
+    server.disk.set(other, server.disk.get(file)!);
+    server.times.set(other, server.times.get(file)!);
+    assert.deepEqual(await copiesOf("b"), [`b.original.${extension}`]);
+
+    // On a machine that does not say when a file was written.
+    server.times.get = () => undefined;
+    assert.deepEqual(await copiesOf("b"), [`b.original-2.${extension}`]);
+    assert.deepEqual(await copiesOf("b"), [`b.original-3.${extension}`]);
+  });
+
+  test(`${extension}: without storage, a visit still knows its own last save`, async (context) => {
+    const { editor, server } = await openEditor(context, extension);
+    Reflect.deleteProperty(window, "localStorage");
+    for (const line of ["first", "second", "third"]) {
+      await editor.edit(line);
+      await editor.save();
+    }
+    assert.deepEqual(server.writes, [copy, file, file, file]);
+    await editor.visitAgain();
+    await editor.edit("fourth");
+    await editor.save();
+    assert.deepEqual(server.writes.slice(4), [secondCopy, file]);
+  });
+
+  test(`${extension}: where the previous version is, is said with its own file until dismissed`, async (context) => {
+    const { editor, server, page, step } = await openEditor(context, extension);
+    await editor.edit("a, edited");
+    const answer = server.hold("write");
+    await editor.save();
+    await editor.open("b");
+    await answer();
+    assert.equal(page.buffers.keptAs, null);
+    await editor.open("a");
+    assert.equal(page.buffers.keptAs, copy);
+    await step(() => page.buffers.dismissKept());
+    assert.equal(page.buffers.keptAs, null);
   });
 }
 
@@ -607,4 +854,58 @@ test("txt: a save that another program has written over by then shows what is on
   await editor.edit("mine");
   await editor.save();
   assert.deepEqual(editor.shows(), ["theirs", "saved"]);
+});
+
+test("the header says what a save drops of each kind, and where the previous version is", () => {
+  const header = (activePath: string, keptAs: string | null) => {
+    const fileKind = fileKindForPath(activePath);
+    const nothing = () => {};
+    const props: ComponentProps<typeof FilesHeader> = {
+      activePath,
+      isDirectory: false,
+      isBinaryKind: fileKind !== "text",
+      isSqliteKind: false,
+      fileKind,
+      activeMode: "interactive",
+      returnFromDiffMode: "interactive",
+      canShowDiff: false,
+      supportsDiff: false,
+      dirty: false,
+      hasGitChanges: false,
+      loadedSize: 1,
+      isEditableMode: true,
+      canUndo: false,
+      canRedo: false,
+      isFetching: false,
+      saving: false,
+      saveError: null,
+      keptAs,
+      onModeChange: nothing,
+      onUndo: nothing,
+      onRedo: nothing,
+      onReload: nothing,
+      onSave: nothing,
+      onDismissKept: nothing,
+    };
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <FilesHeader {...props} />
+      </MemoryRouter>,
+    );
+    return { html, text: html.replace(/<[^>]*>/g, "") };
+  };
+  const dropped = {
+    xlsx: "formulas, number formats, merged cells, styles, charts",
+    docx: "headers, footers, comments, page setup",
+    pptx: "charts, diagrams, layouts, animations",
+  };
+  for (const extension of officeKinds) {
+    const copy = `plans/a.original.${extension}`;
+    const { html, text } = header(`plans/a.${extension}`, copy);
+    assert.ok(text.includes(`such as ${dropped[extension]}`), text);
+    assert.ok(text.includes(`Previous version kept as a.original.${extension}`), text);
+    assert.ok(html.includes(`href="${filesHref(copy)}"`), html);
+  }
+  assert.doesNotMatch(header("a.xlsx", null).text, /Previous version/);
+  assert.doesNotMatch(header("a.txt", null).text, /a save drops/);
 });

@@ -10,6 +10,7 @@ import {
   Save,
   TriangleAlert,
   Undo2,
+  X,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 
@@ -25,6 +26,13 @@ import {
   type FileViewMode,
 } from "../../lib/files";
 import { ModeSwitcher } from "./ModeSwitcher";
+
+/** What the office editors do not read of a file, for the most part: a save leaves it out. */
+const DROPPED_BY_SAVE: Partial<Record<FileKind, string>> = {
+  xlsx: "formulas, number formats, merged cells, styles, charts, and macros",
+  docx: "headers, footers, comments, page setup, fonts, colors, charts, and some pictures",
+  pptx: "charts, diagrams, layouts, animations, media, and links",
+};
 
 export function FilesHeader({
   source,
@@ -46,11 +54,13 @@ export function FilesHeader({
   isFetching,
   saving,
   saveError,
+  keptAs,
   onModeChange,
   onUndo,
   onRedo,
   onReload,
   onSave,
+  onDismissKept,
 }: {
   source?: string;
   activePath: string;
@@ -71,11 +81,14 @@ export function FilesHeader({
   isFetching: boolean;
   saving: boolean;
   saveError: string | null;
+  /** The copy of the version that the last save replaced, if it made one. */
+  keptAs: string | null;
   onModeChange: (next: FileViewMode) => void;
   onUndo: () => void;
   onRedo: () => void;
   onReload: () => void;
   onSave: () => void;
+  onDismissKept: () => void;
 }) {
   const [copiedPath, setCopiedPath] = useState(false);
 
@@ -282,9 +295,42 @@ export function FilesHeader({
             Beta
           </span>
           <span className="min-w-0 flex-1">
-            {fileKind.toUpperCase()} interactive view &amp; saving is in beta — complex formatting,
-            fonts, charts, or macros may not render or round-trip identically.
+            {fileKind.toUpperCase()} interactive view &amp; saving is in beta — a save drops what
+            this editor cannot read, such as {DROPPED_BY_SAVE[fileKind]}. The original is kept
+            beside the file.
           </span>
+        </div>
+      )}
+
+      {keptAs && (
+        <div
+          role="status"
+          data-slot="files-kept-copy"
+          className="text-muted-foreground flex shrink-0 items-center gap-2 border-b px-3 py-1 text-[13px] sm:px-4"
+        >
+          <p className="min-w-0 flex-1 truncate">
+            <span className="text-foreground/85 font-semibold">Previous version</span> kept as{" "}
+            <span title={keptAs} className="font-mono text-xs">
+              {fileNameOf(keptAs)}
+            </span>
+          </p>
+          <Link
+            to={filesHref(keptAs)}
+            aria-label={`Open ${fileNameOf(keptAs)}`}
+            className="hover:text-foreground shrink-0 underline underline-offset-2"
+          >
+            Open
+          </Link>
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="size-6 shrink-0"
+            aria-label="Dismiss notice"
+            onClick={onDismissKept}
+          >
+            <X aria-hidden="true" className="size-3.5" />
+          </Button>
         </div>
       )}
 

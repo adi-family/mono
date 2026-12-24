@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { readLocalStorage, writeLocalStorage } from "@design-system/ui";
+
 import { decodeDocxBase64ToHtml, encodeHtmlToDocxBase64 } from "../../lib/docx-codec";
 import {
   fileNameOf,
   fsBinaryKey,
   fsFileKey,
+  fsListKey,
+  FsRequestError,
   fsSqliteTablesKey,
+  parentFilePath,
+  readStoreFileBinary,
   writeStoreFile,
   writeStoreFileBinary,
   type FileKind,
@@ -26,6 +32,54 @@ import {
   type WorkbookData,
 } from "../../lib/tabular";
 import { useUndoState } from "../../lib/undo-history";
+
+/**
+ * The last save of each office file from this browser, the latest first. By its size and time a
+ * later visit knows that what is on disk came from this page, so that a save has nothing to lose.
+ */
+const officeSavesKey = "adi.files.office-saves.v1";
+type OfficeSave = Pick<FsBinaryContent, "size" | "modified"> & { file: string };
+
+function readOfficeSaves(): OfficeSave[] {
+  const stored = readLocalStorage<unknown>(officeSavesKey, undefined);
+  return Array.isArray(stored) ? stored : [];
+}
+
+function rememberOfficeSave(file: string, { size, modified }: FsBinaryContent) {
+  const others = readOfficeSaves().filter((save) => save?.file !== file);
+  // The next save of a file that drops out makes one copy more than it has to.
+  writeLocalStorage(officeSavesKey, [{ file, size, modified }, ...others].slice(0, 200));
+}
+
+function isOfficeSave(file: string, { size, modified }: FsBinaryContent): boolean {
+  const last = readOfficeSaves().find((save) => save?.file === file);
+  return typeof modified === "number" && last?.modified === modified && last.size === size;
+}
+
+/** A file as it is on disk, or null if there is none. */
+async function readStored(source: string | undefined, path: string) {
+  try {
+    return await readStoreFileBinary(source, path);
+  } catch (cause) {
+    if (cause instanceof FsRequestError && cause.status === 404) return null;
+    throw cause;
+  }
+}
+
+/**
+ * Stores a version of the office file at `path` beside it, as `budget.original.xlsx`, or as
+ * `budget.original-2.xlsx` when that is another one. Answers where it is, or was already.
+ */
+async function keepCopy(source: string | undefined, path: string, base64: string): Promise<string> {
+  const dot = path.lastIndexOf(".");
+  for (let number = 1; ; number += 1) {
+    const mark = number === 1 ? ".original" : `.original-${number}`;
+    const copy = path.slice(0, dot) + mark + path.slice(dot);
+    const stored = await readStored(source, copy);
+    if (!stored) await writeStoreFileBinary(source, copy, base64);
+    if (!stored || stored.base64 === base64) return copy;
+  }
+}
 
 export function useFileBuffers(params: {
   source: string | undefined;
@@ -112,6 +166,10 @@ export function useFileBuffers(params: {
   // `key` is the file that shows the error. A save that fails when another file is open has none:
   // its message names the file it is about, and stays on whatever is open until Save or Reload.
   const [saveError, setSaveError] = useState<{ key: string | null; message: string } | null>(null);
+  // Where the version is that the last save replaced, if it had to be kept.
+  const [kept, setKept] = useState<{ key: string; path: string } | null>(null);
+  // What the last save of an office file wrote, as a browser may refuse to store anything.
+  const lastOfficeSaveRef = useRef<string | null>(null);
 
   const textLoaded = heldText ? fileQueryData : undefined;
   const dirty = useMemo(() => {
@@ -316,11 +374,39 @@ export function useFileBuffers(params: {
   }
 
   async function saveOffice(base64: string, content: string) {
+    const copy = await keepReplaced();
     const saved = await writeStoreFileBinary(source, activePath, base64);
+    lastOfficeSaveRef.current = saved.base64;
+    rememberOfficeSave(fileIdentity, saved);
+    if (copy) setKept({ key: fileIdentity, path: copy });
     setOfficeBaseline((current) =>
       current === officeBaseline ? { key: fileIdentity, base64: saved.base64, content } : current,
     );
     await cacheSaved(fsBinaryKey(source, activePath), saved);
+  }
+
+  /**
+   * Keeps a copy of what a save is about to replace, because the office editors cannot read all of
+   * a file, and write only what they could. Answers where the copy is, or null if there is nothing
+   * to lose. The file is read again for it: the page does not hear of it when another program
+   * writes to a file that is open here.
+   */
+  async function keepReplaced(): Promise<string | null> {
+    try {
+      const onDisk = await readStored(source, activePath);
+      // A file that was deleted or emptied since is kept as it was opened.
+      const replaced = onDisk?.base64 || officeBaseline?.base64;
+      // One that was empty when it was opened has nothing to keep.
+      if (!replaced || replaced === lastOfficeSaveRef.current) return null;
+      if (onDisk && isOfficeSave(fileIdentity, onDisk)) return null;
+      const copy = await keepCopy(source, activePath, replaced);
+      const folder = parentFilePath(activePath) ?? "";
+      void queryClient.invalidateQueries({ queryKey: fsListKey(source, folder) });
+      return copy;
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : "Try again.";
+      throw new Error(`Could not keep the previous version, so nothing was saved: ${reason}`);
+    }
   }
 
   async function cacheSaved(queryKey: readonly unknown[], saved: FsContent | FsBinaryContent) {
@@ -334,6 +420,7 @@ export function useFileBuffers(params: {
     reloadRef.current = null;
     setSaving(true);
     setSaveError(null);
+    setKept(null);
     try {
       if (isTextKind) {
         await saveText();
@@ -428,6 +515,8 @@ export function useFileBuffers(params: {
     saving,
     saveError:
       saveError?.key === null || saveError?.key === fileIdentity ? saveError.message : null,
+    keptAs: kept?.key === fileIdentity ? kept.path : null,
+    dismissKept: () => setKept(null),
     canUndo,
     canRedo,
     handleUndo,

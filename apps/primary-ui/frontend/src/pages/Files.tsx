@@ -321,11 +321,13 @@ export function Files() {
         isFetching={isFetching}
         saving={buffers.saving}
         saveError={buffers.saveError}
+        keptAs={buffers.keptAs}
         onModeChange={handleModeChange}
         onUndo={buffers.handleUndo}
         onRedo={buffers.handleRedo}
         onReload={() => void buffers.handleReload()}
         onSave={() => void buffers.handleSave()}
+        onDismissKept={buffers.dismissKept}
       />
 
       {isDirectory ? (
