@@ -276,8 +276,13 @@ function openPage(context: TestContext) {
       return JSON.parse(String(states.at(-1))) as { muted: boolean; speaking: boolean };
     },
     speak: () => captureNode.port.onmessage?.({ data: new Float32Array(128).fill(0.5) }),
-    unplug: (deviceId: string) =>
-      tracks.find((t) => t.deviceId === deviceId && t.readyState === "live")!.unplug(),
+    /** Takes a device away, which the page hears from the track or only from a change of devices. */
+    unplug(deviceId: string, reportedBy: "track" | "devices" = "track") {
+      const track = tracks.find((t) => t.deviceId === deviceId && t.readyState === "live")!;
+      if (reportedBy === "track") return track.unplug();
+      track.stop();
+      mediaDevices.dispatchEvent(new Event("devicechange"));
+    },
     /** Ends the delay before the next attempt to reconnect. */
     endDelay() {
       const callbacks = [...delayed.values()];
@@ -326,6 +331,8 @@ test("a microphone that cannot be opened leaves none open, and Unmute asks for o
   call.client.setMuted(false);
   assert.equal(call.requests.length, 3);
   assert.equal(call.requests[2]!.deviceId, undefined);
+  // The page no longer shows muted, but nobody hears the caller before the answer.
+  assert.match(call.snapshot.micNotice ?? "", /^Waiting for the microphone — nobody can hear you/);
   await call.requests[2]!.grant();
   assert.deepEqual(call.heard(), ["built-in"]);
   assert.equal(call.snapshot.muted, false);
@@ -397,6 +404,109 @@ test("a device chosen by hand counts, not the replacement of an unplugged microp
   // The first replacement is answered after all.
   await call.requests[1]!.grant();
   assert.deepEqual(call.open(), ["webcam"]);
+});
+
+for (const reportedBy of ["track", "devices"] as const) {
+  test(`losing the microphone shows while the chosen one is unanswered (reported by the ${reportedBy})`, async (context) => {
+    const call = await joinCall(context);
+    call.speak();
+    assert.equal(call.told().speaking, true);
+    void call.client.setAudioInputDevice("headset");
+    call.unplug("built-in", reportedBy);
+    assert.match(call.snapshot.micNotice ?? "", /was disconnected — nobody can hear you/);
+    assert.equal(call.snapshot.speaking, false);
+    assert.equal(call.told().speaking, false);
+    // The default microphone does not compete with the choice.
+    assert.equal(call.requests.length, 2);
+
+    // The browser never answers that request, so the caller does what the notice says.
+    call.client.setMuted(true);
+    call.client.setMuted(false);
+    assert.equal(call.requests.length, 3);
+    assert.equal(call.requests[2]!.deviceId, "headset");
+    await call.requests[2]!.grant();
+    assert.deepEqual(call.heard(), ["headset"]);
+    assert.equal(call.snapshot.micNotice, null);
+  });
+}
+
+test("Unmute asks again for the replacement of an unplugged microphone", async (context) => {
+  const call = await joinCall(context);
+  void call.client.setAudioInputDevice("headset");
+  await call.requests[1]!.grant();
+  call.speak();
+  assert.equal(call.told().speaking, true);
+  call.unplug("headset");
+  assert.match(call.snapshot.micNotice ?? "", /^Audio device changed/);
+  assert.equal(call.snapshot.speaking, false);
+  assert.equal(call.told().speaking, false);
+  // The same loss, reported for the second time.
+  call.mediaDevices.dispatchEvent(new Event("devicechange"));
+  assert.match(call.snapshot.micNotice ?? "", /^Audio device changed/);
+  assert.equal(call.requests.length, 3);
+
+  call.client.setMuted(true);
+  call.client.setMuted(false);
+  assert.equal(call.requests.length, 4);
+  // Not the device that is gone.
+  assert.equal(call.requests[3]!.deviceId, undefined);
+  await call.requests[3]!.grant();
+  assert.deepEqual(call.heard(), ["built-in"]);
+});
+
+test("a device chosen by a muted caller replaces the one that was asked for before", async (context) => {
+  const page = openPage(context);
+  void page.client.connect("custom:room");
+  await settled();
+  page.client.setMuted(true);
+  void page.client.setAudioInputDevice("webcam");
+  assert.equal(page.requests.length, 2);
+  const [first, webcam] = page.requests;
+  await webcam!.grant();
+  await first!.grant();
+  assert.deepEqual(page.open(), ["webcam"]);
+  assert.equal(page.snapshot.audioInputDeviceId, "webcam");
+});
+
+test("a call that is joined before the chosen microphone is open says so", async (context) => {
+  const page = openPage(context);
+  const joined = page.client.connect("custom:room");
+  await settled();
+  void page.client.setAudioInputDevice("webcam");
+  // Joining waits only for the first request, although its answer no longer counts.
+  await page.requests[0]!.grant();
+  await joined;
+  page.sockets[0]!.admit();
+  assert.deepEqual(page.open(), []);
+  assert.match(page.snapshot.micNotice ?? "", /^Waiting for the microphone — nobody can hear you/);
+
+  await page.requests[1]!.grant();
+  assert.deepEqual(page.heard(), ["webcam"]);
+  assert.equal(page.snapshot.micNotice, null);
+});
+
+test("a call says nothing of an unanswered microphone that its caller does not miss", async (context) => {
+  const page = openPage(context);
+  const joined = page.client.connect("custom:room");
+  await settled();
+  page.client.setMuted(true);
+  void page.client.setAudioInputDevice("webcam");
+  await page.requests[0]!.grant();
+  await joined;
+  page.sockets[0]!.admit();
+  assert.equal(page.snapshot.status, "connected");
+  assert.equal(page.snapshot.micNotice, null);
+
+  // Not muted any more, but heard through the microphone in use until the next one is open.
+  await page.requests[1]!.grant();
+  page.client.setMuted(false);
+  void page.client.setAudioInputDevice("headset");
+  page.sockets[0]!.drop(1006);
+  page.endDelay();
+  page.sockets[1]!.admit();
+  assert.equal(page.snapshot.status, "connected");
+  assert.deepEqual(page.heard(), ["webcam"]);
+  assert.equal(page.snapshot.micNotice, null);
 });
 
 test("Unmute asks for a microphone again while the first request is unanswered", async (context) => {

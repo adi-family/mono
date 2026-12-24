@@ -215,7 +215,10 @@ export class CallClient {
   private micSource: MediaStreamAudioSourceNode | null = null;
   private micGain: GainNode | null = null;
   private micGen = 0;
-  /** The latest request for a microphone has not been answered yet. */
+  /**
+   * The latest request for a microphone has not been answered yet, and it never is when somebody
+   * ignores the browser's question.
+   */
   private micOpening = false;
 
   private screenAudioSource: MediaStreamAudioSourceNode | null = null;
@@ -623,7 +626,7 @@ export class CallClient {
 
     if (!this.onDeviceChangeBound && navigator.mediaDevices?.addEventListener) {
       this.onDeviceChangeBound = () => {
-        if (this.closed || this.micOpening) return;
+        if (this.closed) return;
         const activeMicTrack = this.micStream?.getAudioTracks()[0];
         if (
           (activeMicTrack && activeMicTrack.readyState === "ended") ||
@@ -950,18 +953,47 @@ export class CallClient {
   }
 
   private async recoverMicrophone() {
-    // A request on its way decides: a device that somebody has just chosen must not lose to the
-    // default one.
-    if (this.closed || this.captureSuspended || this.micOpening) return;
-    this.emit({ micNotice: "Audio device changed — reconnecting microphone…" });
-    // Fall back to default device if a previously pinned device was unplugged.
+    if (this.closed || this.captureSuspended) return;
+    // Browsers report one loss twice: the track ends, and the devices change.
+    if (this.micOpening && !this.micStream) return;
+    // Unmute only asks for a microphone when there is none, so a dead one must not stay.
+    this.detachMicrophone();
+    // The samples that would have ended `speaking` stop with it.
+    this.emit({ speaking: false });
+    this.pushState();
+    if (this.micOpening) {
+      // The open request decides: a device that somebody has just chosen must not lose to the
+      // default one. It may never be answered, so the page has to say that nobody is heard.
+      this.emit({
+        micNotice:
+          "The microphone was disconnected — nobody can hear you. Mute and unmute to try again.",
+      });
+      return;
+    }
+    // Fall back to default device if a previously pinned device was unplugged, also when Unmute
+    // asks again before this request is answered.
+    this.emit({
+      audioInputDeviceId: "",
+      micNotice: "Audio device changed — reconnecting microphone…",
+    });
     await this.startMicrophone("");
+  }
+
+  /** Tells a caller who is not muted that nobody hears them while a microphone is still asked for. */
+  private noteMissingMicrophone() {
+    if (this.snapshot.muted || this.micStream || !this.micOpening) return;
+    this.emit({
+      micNotice:
+        "Waiting for the microphone — nobody can hear you yet. Mute and unmute to try again.",
+    });
   }
 
   async setAudioInputDevice(deviceId: string) {
     if (this.closed) return;
     this.emit({ audioInputDeviceId: deviceId });
-    if (this.micStream || !this.snapshot.muted) {
+    // An open request has to be replaced even for a muted caller, or its answer would undo this
+    // choice.
+    if (this.micStream || this.micOpening || !this.snapshot.muted) {
       await this.startMicrophone(deviceId);
     }
   }
@@ -1151,6 +1183,8 @@ export class CallClient {
           ? (msg.participants as CallPeerInfo[])
           : [];
         this.emit({ status: "connected", self, participants, error: null });
+        // A later choice may have replaced the request that `connect` waited for.
+        this.noteMissingMicrophone();
         this.pushState();
         break;
       }
@@ -1575,9 +1609,11 @@ export class CallClient {
     this.emit({ muted, speaking: muted ? false : this.snapshot.speaking });
     this.pushState();
 
-    // No microphone is open after a request for one failed: ask again when the user unmutes.
+    // There is no microphone after one could not be opened or went away: ask again when the user
+    // unmutes.
     if (!muted && !this.micStream) {
       void this.startMicrophone();
+      this.noteMissingMicrophone();
     }
     if (!muted && this.audioCtx?.state === "suspended") {
       void this.unlockAudio();
