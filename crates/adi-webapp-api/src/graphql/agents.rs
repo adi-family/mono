@@ -3,9 +3,9 @@
 use async_graphql::{Context, Error as GqlError, InputObject, Json, Object, SimpleObject};
 
 use crate::handlers::{
-    RunFilter, agent_runs, agents, all_agent_runs, answer_run, delete_agent, delete_run, hide_run,
-    ignore_await, peek_run, rename_run, reply_run, rewind_conversation, run_agent, run_steps,
-    save_agent, set_agent_avatar, star_run, stop_run, unqueue_run,
+    RunFilter, agent_runs, agents_state, all_agent_runs, answer_run, delete_agent, delete_run,
+    hide_run, ignore_await, peek_run, rename_run, reply_run, rewind_conversation, run_agent,
+    run_steps, save_agent, set_agent_avatar, star_run, stop_run, unqueue_run,
 };
 use crate::types::{
     AgentDto, AgentPeek, AgentRunInfo, AgentRuns, AgentTurn, AgentsState, AllAgentRuns,
@@ -860,7 +860,7 @@ impl AgentsQuery {
     async fn agents_state(&self, ctx: &Context<'_>) -> async_graphql::Result<AgentsStateGql> {
         super::require_acl(ctx, false, "agentsState", None)?;
         let store = app_ctx(ctx)?.agents.clone();
-        let state: AgentsState = run_blocking(move || decode_handler(agents(&store))).await?;
+        let state: AgentsState = run_blocking(move || agents_state(&store)).await?;
         Ok(AgentsStateGql::from(state))
     }
 
@@ -883,7 +883,7 @@ impl AgentsQuery {
             Vec<AgentDto>,
             std::collections::HashMap<String, AgentRuns>,
         ) = run_blocking(move || {
-            let state: AgentsState = decode_handler(agents(&store))?;
+            let state: AgentsState = agents_state(&store).map_err(|e| e.to_string())?;
             let filtered_by_ids = ids.is_some();
             let selected: Vec<AgentDto> = if let Some(wanted) = ids {
                 let mut by_name: std::collections::HashMap<String, AgentDto> = state
@@ -956,7 +956,7 @@ impl AgentsQuery {
         let window_ms = recent_ms.unwrap_or(DEFAULT_ACTIVE_THREAD_RECENT_MS);
 
         let threads: Vec<ConversationGql> = run_blocking(move || {
-            let state: AgentsState = decode_handler(agents(&store))?;
+            let state: AgentsState = agents_state(&store).map_err(|e| e.to_string())?;
             let agents_by_name: std::collections::HashMap<String, AgentGql> = state
                 .agents
                 .into_iter()
@@ -1019,7 +1019,7 @@ impl AgentsQuery {
         super::require_acl(ctx, false, "agent", Some(&name))?;
         let store = app_ctx(ctx)?.agents.clone();
         let target = name.trim().to_string();
-        let state: AgentsState = run_blocking(move || decode_handler(agents(&store))).await?;
+        let state: AgentsState = run_blocking(move || agents_state(&store)).await?;
         Ok(state
             .agents
             .into_iter()
@@ -1056,7 +1056,7 @@ impl AgentsQuery {
         let (peek, agent_info): (AgentPeek, Option<AgentGql>) = run_blocking(move || {
             let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
             let peek: AgentPeek = decode_handler(peek_run(&store, &body))?;
-            let info = decode_handler::<AgentsState>(agents(&store))
+            let info = agents_state(&store)
                 .ok()
                 .and_then(|s| s.agents.into_iter().find(|a| a.name == peek.name))
                 .map(AgentGql::from);
@@ -1468,8 +1468,224 @@ impl AgentsMutation {
 
 #[cfg(test)]
 mod tests {
-    use super::super::execute_http;
+    use adi_agents::store::SessionStore;
+    use adi_agents::{Agents, Backend};
+    use adi_config::Config;
+
     use super::super::test_support::test_schema;
+    use super::super::{AppSchema, execute_http};
+    use crate::handlers::{agents, save_agent};
+    use crate::types::{AgentDto, AgentsState};
+
+    /// Every `Agent` field a REST row carries too, aliased to the name it has there, so a row of a
+    /// GraphQL answer decodes as the [`AgentDto`] it was built from and the two compare whole.
+    const AGENT_ROW: &str = "name backend arguments executor tags starred project avatar \
+        avatar_url: avatarUrl bin_tools: binTools mcp prelude knowledge memory dispatch \
+        can_spawn: canSpawn spawned_by: spawnedBy backends secrets path env \
+        created_by: createdBy created_at: createdAt updated_at: updatedAt unattended pycode tscode \
+        code_only: codeOnly adi_reports: adiReports runnable running state \
+        at_run_limit: atRunLimit caps";
+
+    /// A second handle on the store `test_schema` built its schema over: the registry is the
+    /// directory, so what this one saves is what the resolvers list.
+    fn store_in(dir: &tempfile::TempDir) -> Agents {
+        Agents::with_config(Config::with_root(dir.path().to_path_buf()))
+    }
+
+    fn save(store: &Agents, agent: &serde_json::Value) {
+        let saved = save_agent(store, agent.to_string().as_bytes(), None);
+        assert_eq!(saved.status, 200, "{}", saved.body);
+    }
+
+    /// Registers `lead` and `worker`, opens one conversation of `worker`'s, and answers its id.
+    ///
+    /// `lead` may launch `worker`, which puts a match count on one row and a `spawned_by` entry on
+    /// the other: the two fields no row can take from its own definition, only from the whole
+    /// listing.
+    fn seed(store: &Agents) -> String {
+        save(
+            store,
+            &serde_json::json!({
+                "name": "lead", "backend": "pty:claude",
+                "arguments": { "model": "opus", "system_prompt": "Say \"done\".\nThen stop." },
+                "tags": ["prod"], "starred": true, "project": "acme", "avatar": "preset:fox",
+                "prelude": ["git status"], "can_spawn": ["worker"],
+                "path": ["~/bin"], "env": { "NODE_ENV": "test" }, "code_only": "python",
+            }),
+        );
+        save(
+            store,
+            &serde_json::json!({ "name": "worker", "backend": "harness:adi" }),
+        );
+        SessionStore::new(store.config().module("sessions").dir())
+            .create(
+                "worker",
+                Backend::from("harness:adi"),
+                store.dir(),
+                "fix the test",
+            )
+            .expect("open a session")
+            .id
+    }
+
+    fn rest_listing(store: &Agents) -> AgentsState {
+        serde_json::from_str(&agents(store).body).expect("the REST listing")
+    }
+
+    async fn ask(schema: &AppSchema, query: &str) -> serde_json::Value {
+        let body = serde_json::json!({ "query": query }).to_string();
+        let resp = execute_http(schema, body.as_bytes(), None).await;
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        serde_json::from_str(&resp.body).expect("a GraphQL response is JSON")
+    }
+
+    async fn data(schema: &AppSchema, query: &str) -> serde_json::Value {
+        let mut answer = ask(schema, query).await;
+        assert!(answer.get("errors").is_none(), "{query}: {answer}");
+        answer["data"].take()
+    }
+
+    /// The agent rows at `at` in a GraphQL answer: one, a list of them, or none.
+    fn rows(data: &serde_json::Value, at: &str) -> Vec<AgentDto> {
+        let found = match data.pointer(at).cloned().unwrap_or_default() {
+            serde_json::Value::Array(rows) => rows,
+            serde_json::Value::Null => Vec::new(),
+            row => vec![row],
+        };
+        found
+            .into_iter()
+            .map(|row| serde_json::from_value(row).expect("an Agent decodes as its AgentDto"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn agents_state_is_the_listing_rest_answers() {
+        let (dir, schema) = test_schema();
+        let store = store_in(&dir);
+        seed(&store);
+        let rest = rest_listing(&store);
+
+        let query = format!(
+            "{{ agentsState {{ agents {{ {AGENT_ROW} }} form \
+             max_concurrent_runs: maxConcurrentRuns running_runs: runningRuns \
+             project_run_limits: projectRunLimits auto_title_enabled: autoTitleEnabled \
+             spawn_policy: spawnPolicy spawn_refusals: spawnRefusals }} }}"
+        );
+        let mut answered = data(&schema, &query).await;
+        let state: AgentsState = serde_json::from_value(answered["agentsState"].take())
+            .expect("agentsState decodes as the AgentsState it was built from");
+        assert_eq!(state, rest);
+    }
+
+    /// Wherever else an `Agent` is answered it is the row `GET /api/agents` answers, whole —
+    /// including for the two resolvers that want a single agent and still have to read every
+    /// definition to say who may launch it.
+    #[tokio::test]
+    async fn every_resolver_answers_an_agent_as_the_row_rest_answers() {
+        let (dir, schema) = test_schema();
+        let store = store_in(&dir);
+        let run_id = seed(&store);
+        let [lead, worker]: [AgentDto; 2] = rest_listing(&store)
+            .agents
+            .try_into()
+            .expect("lead and worker, by name");
+        assert_eq!(
+            (
+                lead.can_spawn.first().map(|rule| rule.matches),
+                worker.spawned_by.len()
+            ),
+            (Some(1), 1),
+            "the fixture has to exercise both fields that come from the whole listing"
+        );
+
+        let cases = [
+            (
+                "agents",
+                format!("{{ agents {{ {AGENT_ROW} }} }}"),
+                "/agents",
+                vec![lead.clone(), worker.clone()],
+            ),
+            (
+                "agents(ids:)",
+                format!(r#"{{ agents(ids: ["worker", "lead"]) {{ {AGENT_ROW} }} }}"#),
+                "/agents",
+                vec![worker.clone(), lead.clone()],
+            ),
+            (
+                "activeThreads",
+                format!("{{ activeThreads {{ agent {{ {AGENT_ROW} }} }} }}"),
+                "/activeThreads/0/agent",
+                vec![worker.clone()],
+            ),
+            (
+                "agent",
+                format!(r#"{{ agent(name: "lead") {{ {AGENT_ROW} }} }}"#),
+                "/agent",
+                vec![lead],
+            ),
+            (
+                "conversation",
+                format!(
+                    r#"{{ conversation(input: {{ agent: "worker", runId: "{run_id}" }}) {{ agent {{ {AGENT_ROW} }} }} }}"#
+                ),
+                "/conversation/agent",
+                vec![worker],
+            ),
+        ];
+        let mut diverged = Vec::new();
+        for (resolver, query, at, want) in cases {
+            let got = rows(&data(&schema, &query).await, at);
+            if got != want {
+                diverged.push((resolver, got, want));
+            }
+        }
+        assert!(
+            diverged.is_empty(),
+            "rows that differ from REST's, as (resolver, got, want): {diverged:#?}"
+        );
+    }
+
+    /// A listing the store cannot read is the same sentence from GraphQL as from REST — and no
+    /// reason to refuse `conversation`, which wants the listing only to say more about the agent
+    /// a peek has already named.
+    #[tokio::test]
+    async fn an_unreadable_listing_fails_as_rest_does_and_conversation_answers_without_it() {
+        let (dir, schema) = test_schema();
+        let store = store_in(&dir);
+        save(
+            &store,
+            &serde_json::json!({ "name": "worker", "backend": "harness:adi" }),
+        );
+        std::fs::write(store.dir().join("broken.toml"), "name = [")
+            .expect("plant a definition that is not TOML");
+
+        let rest = agents(&store);
+        assert_eq!(rest.status, 500, "{}", rest.body);
+        let mut refused: serde_json::Value =
+            serde_json::from_str(&rest.body).expect("a REST error is JSON");
+        let refusal = refused["error"].take();
+        assert!(refusal.is_string(), "{}", rest.body);
+
+        for query in [
+            "{ agentsState { spawnPolicy } }",
+            "{ agents { name } }",
+            "{ activeThreads { id } }",
+            r#"{ agent(name: "worker") { name } }"#,
+        ] {
+            let answer = ask(&schema, query).await;
+            assert_eq!(answer["errors"][0]["message"], refusal, "{query}: {answer}");
+        }
+
+        let unlisted = data(
+            &schema,
+            r#"{ conversation(input: { agent: "worker", runId: "r1" }) { agent { name backend } } }"#,
+        )
+        .await;
+        assert_eq!(
+            unlisted["conversation"]["agent"],
+            serde_json::json!({ "name": "worker", "backend": "" })
+        );
+    }
 
     #[tokio::test]
     async fn agents_and_conversations_queries_succeed_on_empty_store() {

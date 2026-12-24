@@ -140,7 +140,9 @@ pub fn agents(store: &Agents) -> Response {
 
 /// The full [`AgentsState`]: the stored definitions decorated with live run state, plus the form
 /// schema. Pty sessions are listed once; process agents consult their recorded PID. Shared with
-/// the meta-handler, which reuses it to find the well-known `adi-agent` and reads back the schema.
+/// the meta-handler, which reuses it to find the well-known `adi-agent` and reads back the schema,
+/// and with the GraphQL resolvers: those are polled, so they take the listing typed rather than
+/// through the JSON body [`agents`] answers with.
 pub(crate) fn agents_state(store: &Agents) -> Result<AgentsState, AgentStoreError> {
     let sessions = adi_agents::running_sessions();
     // Read once and reused per row for `spawned_by` — the reverse of everyone's `can_spawn` — and

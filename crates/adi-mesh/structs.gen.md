@@ -450,7 +450,7 @@ struct SlotState<C> {
 
 ### enum `HeadProblem`
 
-Why a request is answered here instead of being passed on: its head cannot be added to.
+Why the gateway answers a request itself instead of passing it on: its head cannot carry what has to be added to it — the sender's identity on the node side, the stored password on the calling side.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
