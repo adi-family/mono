@@ -13,6 +13,7 @@ import {
   verifyJwt,
   verifyPkceS256,
 } from "./crypto";
+import type { NotifyPairRequest } from "./shard";
 import {
   canonicalResourceUrl,
   canonicalRouterUrl,
@@ -200,6 +201,11 @@ function oauthError(code: string, description: string, status = 400): Response {
   return Response.json({ error: code, error_description: description }, { status });
 }
 
+/** The fields of a JSON body. `null` is valid JSON as well, and is taken to have none. */
+async function jsonFields<T extends object>(request: Request): Promise<T> {
+  return ((await request.json()) ?? {}) as T;
+}
+
 function isValidRedirectUri(uri: string): boolean {
   try {
     const parsed = new URL(uri);
@@ -217,7 +223,7 @@ function isValidRedirectUri(uri: string): boolean {
 async function handleDcrRegister(request: Request, env: Env, now: number): Promise<Response> {
   let body: { client_name?: unknown; redirect_uris?: unknown };
   try {
-    body = (await request.json()) as { client_name?: unknown; redirect_uris?: unknown };
+    body = await jsonFields<typeof body>(request);
   } catch {
     return oauthError("invalid_client_metadata", "body must be JSON");
   }
@@ -529,6 +535,25 @@ function mergeGrantedScopes(
   return out.join(" ");
 }
 
+/**
+ * Tell a node that a client has paired with it, so that it shows the grant as connected. Callers do
+ * not await this: the pairing is on file by then and its one-time code used up, so a shard that is
+ * down or stuck must not cost the user the sign-in.
+ */
+async function notifyPaired(env: Env, notice: NotifyPairRequest): Promise<void> {
+  try {
+    const shard = env.NODE_SHARD.get(
+      env.NODE_SHARD.idFromName(shardNameForNode(notice.node_id, env.SHARD_COUNT)),
+    );
+    await shard.fetch("https://shard/internal/pair-notify", {
+      method: "POST",
+      body: JSON.stringify(notice),
+    });
+  } catch (error) {
+    console.error("cannot tell a node that a client has paired with it:", error);
+  }
+}
+
 async function handleAuthorizeComplete(request: Request, env: Env, now: number): Promise<Response> {
   const url = new URL(request.url);
   const sessionId = url.searchParams.get("session")?.trim() ?? "";
@@ -616,19 +641,15 @@ async function handleAuthorizeComplete(request: Request, env: Env, now: number):
     )
     .run();
 
-  const shard = env.NODE_SHARD.get(
-    env.NODE_SHARD.idFromName(shardNameForNode(row.approved_node_id, env.SHARD_COUNT)),
-  );
-  await shard.fetch("https://shard/internal/pair-notify", {
-    method: "POST",
-    body: JSON.stringify({
+  waitUntil(
+    notifyPaired(env, {
       node_id: row.approved_node_id,
       grant_id: row.approved_grant_id,
       client: row.client_name,
       label: row.approved_label ?? row.client_name,
       scopes: effectiveScopes,
     }),
-  });
+  );
 
   const target = new URL(row.redirect_uri);
   target.searchParams.set("code", authCode);
@@ -735,19 +756,15 @@ async function handleAuthorizePost(request: Request, env: Env, now: number): Pro
       )
       .run();
 
-    const shard = env.NODE_SHARD.get(
-      env.NODE_SHARD.idFromName(shardNameForNode(demoNodeId, env.SHARD_COUNT)),
-    );
-    await shard.fetch("https://shard/internal/pair-notify", {
-      method: "POST",
-      body: JSON.stringify({
+    waitUntil(
+      notifyPaired(env, {
         node_id: demoNodeId,
         grant_id: demoGrantId,
         client: client.clientName,
         label: "OpenAI Review Demo",
         scopes: effectiveScopes,
       }),
-    });
+    );
 
     const target = new URL(data.redirectUri);
     target.searchParams.set("code", authCode);
@@ -815,20 +832,15 @@ async function handleAuthorizePost(request: Request, env: Env, now: number): Pro
     )
     .run();
 
-  // Best-effort live notification to the local ADI node over its WebSocket shard.
-  const shard = env.NODE_SHARD.get(
-    env.NODE_SHARD.idFromName(shardNameForNode(pairing.node_id, env.SHARD_COUNT)),
-  );
-  await shard.fetch("https://shard/internal/pair-notify", {
-    method: "POST",
-    body: JSON.stringify({
+  waitUntil(
+    notifyPaired(env, {
       node_id: pairing.node_id,
       grant_id: pairing.grant_id,
       client: client.clientName,
       label: pairing.label,
       scopes: effectiveScopes,
     }),
-  });
+  );
 
   const target = new URL(data.redirectUri);
   target.searchParams.set("code", authCode);
@@ -842,7 +854,7 @@ async function handleAuthorizePost(request: Request, env: Env, now: number): Pro
 async function handleToken(request: Request, env: Env, now: number): Promise<Response> {
   const ct = request.headers.get("content-type") ?? "";
   const form = ct.includes("application/json")
-    ? new URLSearchParams(Object.entries((await request.json()) as Record<string, string>))
+    ? new URLSearchParams(Object.entries(await jsonFields<Record<string, string>>(request)))
     : new URLSearchParams(await request.text());
 
   const grantType = form.get("grant_type") ?? "";
@@ -1037,7 +1049,7 @@ async function prepareTokenPair(
 async function handleRevoke(request: Request, env: Env, now: number): Promise<Response> {
   const ct = request.headers.get("content-type") ?? "";
   const form = ct.includes("application/json")
-    ? new URLSearchParams(Object.entries((await request.json()) as Record<string, string>))
+    ? new URLSearchParams(Object.entries(await jsonFields<Record<string, string>>(request)))
     : new URLSearchParams(await request.text());
 
   const token = form.get("token")?.trim();
@@ -1140,7 +1152,7 @@ async function handleNodePair(request: Request, env: Env, now: number): Promise<
     session_id?: string;
   };
   try {
-    body = (await request.json()) as typeof body;
+    body = await jsonFields<typeof body>(request);
   } catch {
     return Response.json({ error: "invalid JSON body" }, { status: 400 });
   }
@@ -1306,7 +1318,7 @@ async function handleGrantInvite(request: Request, env: Env, now: number): Promi
 
   let body: { grant_id?: string };
   try {
-    body = (await request.json()) as { grant_id?: string };
+    body = await jsonFields<typeof body>(request);
   } catch {
     return Response.json({ error: "invalid JSON body" }, { status: 400 });
   }
@@ -1343,7 +1355,7 @@ async function handleGrantInvite(request: Request, env: Env, now: number): Promi
 async function handleNodeJoin(request: Request, env: Env, now: number): Promise<Response> {
   let body: { join_code?: string; node_id?: string; node_name?: string; is_default?: boolean };
   try {
-    body = (await request.json()) as typeof body;
+    body = await jsonFields<typeof body>(request);
   } catch {
     return Response.json({ error: "invalid JSON body" }, { status: 400 });
   }
@@ -1450,7 +1462,7 @@ async function handleGrantNodeDetach(request: Request, env: Env, now: number): P
 
   let body: { grant_id?: string; node_id?: string };
   try {
-    body = (await request.json()) as { grant_id?: string; node_id?: string };
+    body = await jsonFields<typeof body>(request);
   } catch {
     return Response.json({ error: "invalid JSON body" }, { status: 400 });
   }
@@ -1720,6 +1732,17 @@ async function handleMcp(request: Request, env: Env, now: number): Promise<Respo
         jsonrpc: "2.0",
         id: null,
         error: { code: -32700, message: "invalid JSON body" },
+      },
+      { status: 400 },
+    );
+  }
+  // By JSON-RPC 2.0, an empty batch is an invalid request as well.
+  if (typeof body !== "object" || body === null || (Array.isArray(body) && body.length === 0)) {
+    return Response.json(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "invalid JSON-RPC request" },
       },
       { status: 400 },
     );

@@ -35,7 +35,7 @@ interface RpcForwardRequest {
   body: unknown;
 }
 
-interface NotifyPairRequest {
+export interface NotifyPairRequest {
   node_id: string;
   grant_id: string;
   client: string;

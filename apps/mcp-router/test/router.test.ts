@@ -16,7 +16,13 @@ interface TokenPair {
 }
 
 /** `POST` a form as it is and anything else as JSON, with the router's clock at `now`. */
-function post(path: string, body: object, now: number, bearer?: string): Promise<Response> {
+function post(
+  path: string,
+  body: unknown,
+  now: number,
+  bearer?: string,
+  bindings: Env = testEnv,
+): Promise<Response> {
   const isForm = body instanceof URLSearchParams;
   const headers = new Headers({
     "content-type": isForm ? "application/x-www-form-urlencoded" : "application/json",
@@ -28,7 +34,7 @@ function post(path: string, body: object, now: number, bearer?: string): Promise
       headers,
       body: isForm ? body.toString() : JSON.stringify(body),
     }),
-    testEnv,
+    bindings,
     now,
   );
 }
@@ -1650,3 +1656,132 @@ describe("a node that goes silent", () => {
     expect(JSON.parse(String((await heard).data))).toMatchObject({ grant_id: "grant-new" });
   });
 });
+
+describe("a JSON body that is not an object", () => {
+  const now = 1_800_040_000;
+
+  it("is an invalid request to /mcp, and so is an empty batch", async () => {
+    const { access_token } = await connectClient("odd-body", now);
+    for (const body of [null, 7, "ping", true, []]) {
+      const answer = await post("/mcp", body, now, access_token);
+      expect(answer.status, JSON.stringify(body)).toBe(400);
+      expect(await answer.json()).toEqual({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: expect.any(String) },
+      });
+    }
+  });
+
+  it("gets the answer to an empty object from the other endpoints when it is null", async () => {
+    const token = await pairNode("node-null-body", now);
+    for (const path of [
+      "/oauth/register",
+      "/oauth/token",
+      "/oauth/revoke",
+      "/node/pair",
+      "/grant/invite",
+      "/node/join",
+      "/grant/nodes/detach",
+    ]) {
+      const toEmpty = await post(path, {}, now, token);
+      const toNull = await post(path, null, now, token);
+      expect(toNull.status, path).toBe(toEmpty.status);
+      expect(await toNull.text(), path).toBe(await toEmpty.text());
+    }
+  });
+});
+
+describe.each(["pairing code", "one click", "demo password"])(
+  "the notice to a node after a sign-in by %s",
+  (way) => {
+    const now = 1_800_041_000;
+    const slug = way.replace(" ", "-");
+    const grant = { node_id: `node-${slug}`, grant_id: `grant-${slug}`, label: "Work laptop" };
+    const demoEnv: Env = {
+      ...testEnv,
+      DEMO_REVIEW_USER: "reviewer",
+      DEMO_REVIEW_PASS: "demo-pass",
+      DEMO_REVIEW_NODE_ID: grant.node_id,
+      DEMO_REVIEW_GRANT_ID: grant.grant_id,
+    };
+    let nodeToken: string;
+    beforeAll(async () => {
+      nodeToken = await pairNode(grant.node_id, now);
+    });
+
+    /** Sign a client in, up to the redirect that carries its code. */
+    async function signIn(shards = testEnv.NODE_SHARD): Promise<Response> {
+      const bindings = { ...demoEnv, NODE_SHARD: shards };
+      const redirect_uri = "https://chatgpt.com/callback";
+      const client = { client_name: "Notifier", redirect_uris: [redirect_uri] };
+      const registered = await post("/oauth/register", client, now);
+      const { client_id } = (await registered.json()) as { client_id: string };
+      const consent = {
+        response_type: "code",
+        client_id,
+        redirect_uri,
+        code_challenge: "c".repeat(43),
+        code_challenge_method: "S256",
+      };
+      const submit = (fields: Record<string, string>) =>
+        post(
+          "/oauth/authorize",
+          new URLSearchParams({ ...consent, ...fields }),
+          now,
+          undefined,
+          bindings,
+        );
+      const pair = async (session_id = "") => {
+        const paired = await post("/node/pair", { ...grant, session_id }, now, nodeToken);
+        return (await paired.json()) as { pairing_code: string; complete_url: string };
+      };
+
+      if (way === "demo password") {
+        return submit({ username: "reviewer", password: "demo-pass" });
+      }
+      if (way === "pairing code") {
+        return submit({ pairing_code: (await pair()).pairing_code });
+      }
+      const page = `https://mcp.withadi.dev/oauth/authorize?${new URLSearchParams(consent)}`;
+      const shown = await handleRequest(new Request(page), bindings, now);
+      const cookie = shown.headers.get("set-cookie")!.split(";")[0];
+      const { complete_url } = await pair(cookie.split("=")[1]);
+      return handleRequest(new Request(complete_url, { headers: { cookie } }), bindings, now);
+    }
+
+    it("tells it who has paired", async () => {
+      const node = (await connect(nodeToken, now)).webSocket!;
+      const heard = new Promise<MessageEvent>((resolve) => {
+        node.addEventListener("message", resolve, { once: true });
+      });
+      expect((await signIn()).status).toBe(302);
+      expect(JSON.parse(String((await heard).data))).toEqual({
+        type: "pair_confirmed",
+        grant_id: grant.grant_id,
+        client: "Notifier",
+        label: way === "demo password" ? "OpenAI Review Demo" : grant.label,
+        scopes: "adi:all",
+      });
+      node.close(1000, "test done");
+    });
+
+    it("neither holds up the sign-in nor fails it", async () => {
+      let failNotice!: (reason: Error) => void;
+      const notice = new Promise<never>((_, reject) => {
+        failNotice = reject;
+      });
+      const shards = { idFromName: () => "any", get: () => ({ fetch: () => notice }) };
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const answer = await signIn(shards as unknown as DurableObjectNamespace);
+        expect(answer.status).toBe(302);
+        expect(new URL(answer.headers.get("location")!).searchParams.get("code")).toBeTruthy();
+        failNotice(new Error("the shard is down"));
+        await vi.waitFor(() => expect(logged).toHaveBeenCalledOnce(), { timeout: 4000 });
+      } finally {
+        logged.mockRestore();
+      }
+    });
+  },
+);
