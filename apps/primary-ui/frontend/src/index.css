@@ -759,6 +759,39 @@
     backdrop-filter: blur(20px) saturate(1.4);
   }
 
+  /* Every page has a tab, more than a phone has room for, so a tab keeps its width and the bar scrolls sideways.
+     A finger on it never moves the page behind. */
+  [data-mobile-screen] [data-slot="global-navigation"] {
+    /* Older browsers center what `space-around` cannot fit, which puts the first tabs out of reach. */
+    justify-content: flex-start;
+    overflow: auto hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    touch-action: pan-x pinch-zoom;
+  }
+
+  [data-mobile-screen] [data-slot="global-navigation"]::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* The rail's groups, one of which holds only Home: every tab is sized against the bar. */
+  [data-mobile-screen] [data-slot="global-navigation"] > div {
+    display: contents;
+  }
+
+  [data-mobile-screen] [data-slot="global-navigation"] :is(a, button) {
+    flex: 1 0 4rem;
+    min-width: auto;
+  }
+
+  /* Six tabs of 4rem just fill a screen of 390px, which then looks like the whole bar. With five and a half, the
+     one that is cut off shows that more follow. The screen ends 0.5rem of padding past the bar's content. */
+  @media (max-width: 479px) {
+    [data-mobile-screen] [data-slot="global-navigation"] :is(a, button) {
+      flex-basis: max(4rem, (100% + 0.5rem) / 5.5);
+    }
+  }
+
   [data-mobile-screen] > [data-slot="app-topbar"] {
     grid-column: 1;
     grid-row: 1;

@@ -1,4 +1,4 @@
-import { memo, Suspense, useCallback, useLayoutEffect, useMemo, useState } from "react";
+import { memo, Suspense, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Search } from "lucide-react";
 import { Outlet, useLocation } from "react-router-dom";
 
@@ -213,6 +213,33 @@ function SecondarySidebar({ kind }: { kind: SecondaryNavKind }) {
   }
 }
 
+/**
+ * On a phone the rail is a bar of tabs that scrolls sideways (index.css), so the open page's tab can be
+ * out of view: after a load, a change of page or a turn of the phone, and when a conversation gives the
+ * bar back. One observer covers them all, because it also reports the size that it starts with. The tab
+ * comes into view with half of the next one, which shows that the bar goes on.
+ */
+function useOpenTabInView(pathname: string) {
+  const sidebar = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const bar = sidebar.current?.querySelector("nav");
+    if (!bar) return;
+    const observer = new ResizeObserver(() => {
+      const tab = bar.querySelector('[aria-current="page"]')?.getBoundingClientRect();
+      if (!tab) return;
+      const { left, right } = bar.getBoundingClientRect();
+      const before = tab.left - tab.width / 2 - left;
+      const after = tab.right + tab.width / 2 - right;
+      // Not scrollIntoView, which may move the page as well.
+      if (before < 0) bar.scrollLeft += before;
+      else if (after > 0) bar.scrollLeft += after;
+    });
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [pathname]);
+  return sidebar;
+}
+
 interface ShowcaseLayoutFrameProps {
   pathname: string;
   mobileScreen: string;
@@ -231,6 +258,7 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
   outletContext,
 }: ShowcaseLayoutFrameProps) {
   const hasTintedSidebar = route.secondaryNav === "chat" || route.secondaryNav === "files";
+  const sidebar = useOpenTabInView(pathname);
 
   return (
     <AppLayout
@@ -241,6 +269,7 @@ const ShowcaseLayoutFrame = memo(function ShowcaseLayoutFrame({
       className={route.joined ? "overflow-hidden" : undefined}
       surface={route.joined ? "joined" : "separate"}
       surfaceProps={route.darkSurface ? { className: "dark:bg-black" } : undefined}
+      primaryNavigationProps={{ ref: sidebar }}
       primaryNavigation={
         <>
           <a
