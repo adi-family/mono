@@ -39,10 +39,19 @@ use rusqlite::Connection;
 use crate::error::{Error, Result};
 
 /// Applied to every connection, in this order. See the module docs for why `busy_timeout` leads.
+///
+/// `synchronous = FULL` syncs the write-ahead log at every commit. `NORMAL`, the usual companion of
+/// WAL, leaves that to the next checkpoint. A machine that loses power before then comes back
+/// without the latest writes: a message somebody was told is queued, or the end of a run. It also
+/// gives out the outbox ids of those writes again, and the shared event log, a file of its own, may
+/// have kept the events it has under them. A new event with one of those ids is then taken for a
+/// repeat and dropped, without an error. [`unsynced`] makes the one exception. On macOS a sync
+/// stops at the drive's own cache, which a power cut can still lose; `fullfsync` would flush that
+/// too, but takes 5 ms a commit where this takes 0.1.
 const PRAGMAS: &str = "\
     pragma busy_timeout = 5000;\n\
     pragma journal_mode = WAL;\n\
-    pragma synchronous = NORMAL;\n\
+    pragma synchronous = FULL;\n\
     pragma foreign_keys = ON;\n";
 
 /// The schema. `IF NOT EXISTS` throughout, so any process may be the one that creates it.
@@ -358,6 +367,22 @@ pub(super) fn conn(path: &Path) -> Result<Rc<Connection>> {
             .insert(path.to_path_buf(), Rc::clone(&connection));
         Ok(connection)
     })
+}
+
+/// Run `f` with what it commits through `conn` left for a later commit to sync. Only for a write
+/// that is made again if it is lost.
+///
+/// # Errors
+/// Returns the error of changing the level, which SQLite refuses inside a transaction.
+pub(super) fn unsynced<T>(conn: &Connection, f: impl FnOnce() -> T) -> Result<T> {
+    let synchronous = |level: &str| {
+        conn.pragma_update(None, "synchronous", level)
+            .map_err(|e| sql_err("configure", e))
+    };
+    synchronous("NORMAL")?;
+    let out = f();
+    synchronous("FULL")?;
+    Ok(out)
 }
 
 /// Drop this thread's cached connections. For tests, which build a store per case and would

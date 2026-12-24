@@ -201,7 +201,9 @@ impl SessionStore {
     /// this with `f` doing nothing but building the record: the call becomes one lone `INSERT`
     /// in its own tiny transaction, which is still strictly more durable than the direct publish
     /// to the shared log this replaced — the event is a committed local row before this returns,
-    /// so a crash right after can only delay it reaching the shared log, never lose it.
+    /// so a process that crashes right after can only delay it reaching the shared log, never lose
+    /// it. The commit is synced as well, so losing power does not undo what `f` wrote. It can still
+    /// cost the event, if that was relayed and the shared log did not have it on disk yet.
     ///
     /// # Errors
     /// Whatever `f` returns, plus any transaction or store I/O failure.
@@ -238,7 +240,13 @@ impl SessionStore {
     pub(crate) fn relay_pending_events(&self, config: &adi_config::Config) -> Result<usize> {
         let conn = self.conn()?;
         let log = adi_events::Events::with_config(config.clone());
-        adi_events::outbox::relay(&conn, &log, EVENT_SOURCE, 200).map_err(|e| {
+        // The relay deletes a row once it has appended the event to the log, which is another file.
+        // Were the delete on disk before the event, a power cut would leave the event in neither.
+        // A delete that is lost only brings the row back, and a row relayed twice is appended once.
+        db::unsynced(&conn, || {
+            adi_events::outbox::relay(&conn, &log, EVENT_SOURCE, 200)
+        })?
+        .map_err(|e| {
             Error::Session(format!(
                 "couldn't relay events from the session database: {e}"
             ))
@@ -3068,6 +3076,108 @@ mod tests {
         assert_eq!(store.prune_old("busy", |_| false), 1);
         assert_eq!(store.list("busy").len(), MAX_SESSIONS);
 
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// What a power cut costs comes down to which commits are synced. A test cannot cut the power,
+    /// so triggers note the level in force at each write, which SQLite does not let change before
+    /// that write is committed. A change has to be synced by the time its event is relayed, or the
+    /// outbox id it used can be given out again, and a message by the time its sender is told it is
+    /// queued. The relay's own delete must not be, because the shared log may not have the event on
+    /// disk yet.
+    #[test]
+    fn a_change_is_synced_and_the_relay_after_it_is_not() {
+        let store = scratch("synced");
+        let config = adi_config::Config::with_root(store.dir());
+        let id = store
+            .create("solver", Backend::HarnessAdi, "/tmp", "go")
+            .expect("create")
+            .id;
+        let conn = store.conn().expect("open");
+        conn.execute_batch(
+            "CREATE TEMP TABLE noted (verb TEXT NOT NULL, level INTEGER NOT NULL);
+             CREATE TEMP TRIGGER announced AFTER INSERT ON main.event_outbox BEGIN
+                 INSERT INTO noted SELECT 'announced', synchronous FROM pragma_synchronous;
+             END;
+             CREATE TEMP TRIGGER queued AFTER INSERT ON main.queue BEGIN
+                 INSERT INTO noted SELECT 'queued', synchronous FROM pragma_synchronous;
+             END;
+             CREATE TEMP TRIGGER relayed AFTER DELETE ON main.event_outbox BEGIN
+                 INSERT INTO noted SELECT 'relayed', synchronous FROM pragma_synchronous;
+             END;",
+        )
+        .expect("note the levels");
+        let event = || {
+            Ok(Some(adi_events::EventRecord {
+                name: "adi.test.noted".into(),
+                payload: "{}".into(),
+                emitted_at: 0,
+            }))
+        };
+
+        // The first relay fails, and has to leave the connection as a finished one does.
+        let log = adi_events::Events::with_config(config.clone()).dir();
+        std::fs::write(&log, "not a directory").expect("block the shared log");
+        store
+            .with_outbox(|| Ok((store.note_idle("solver", &id, 1)?, event()?)))
+            .expect("change a row");
+        store
+            .relay_pending_events(&config)
+            .expect_err("the shared log is blocked");
+        std::fs::remove_file(&log).expect("unblock the shared log");
+
+        let ask = AskRequest {
+            questions: vec![Question {
+                header: String::new(),
+                question: "which one?".into(),
+                options: Vec::new(),
+                multi_select: false,
+            }],
+            ..AskRequest::default()
+        };
+        store
+            .ask_with_outbox("solver", &id, &ask, |_| event())
+            .expect("ask");
+        store.relay_pending_events(&config).expect("relay");
+        let answer = Answer {
+            at: now_ms(),
+            by: AnsweredBy::Human,
+            replies: vec!["that one".into()],
+        };
+        store
+            .resolve_question_with_outbox("solver", &id, None, &answer, |_| event())
+            .expect("answer")
+            .expect("it was waiting");
+        let goal = store
+            .create_goal("solver", &id, "ship it", SetBy::Human)
+            .expect("set a goal");
+        store
+            .close_goal_with_outbox(&goal.id, GoalState::Met, "", |_| event())
+            .expect("close it");
+        store.relay_pending_events(&config).expect("relay");
+        store
+            .enqueue("solver", &id, "and then", &[], &[], QueueMode::Regular)
+            .expect("queue a message");
+
+        let levels = conn
+            .prepare("SELECT verb, level, COUNT(*) FROM noted GROUP BY verb, level")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, u8, u8)>>>()
+            })
+            .expect("read the levels");
+        // As `pragma synchronous` answers: 1 is NORMAL, 2 is FULL.
+        assert_eq!(
+            levels,
+            [
+                ("announced".into(), 2, 4),
+                ("queued".into(), 2, 1),
+                ("relayed".into(), 1, 4),
+            ]
+        );
+
+        drop(conn);
+        db::forget_connections();
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
