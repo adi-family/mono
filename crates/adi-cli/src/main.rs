@@ -102,10 +102,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Bounce every running service except DNS, so a supervisor picks each one back up from
-    /// whatever is on disk right now — see [`adi_core::Adi::restart`]. This is what the panel's
-    /// own System page hands to a detached process rather than calling in-process: it may be
-    /// restarting the very service this CLI was run from.
+    /// Bounce every running service except DNS and the updater, so a supervisor picks each one
+    /// back up from whatever is on disk right now — see [`adi_core::Adi::restart`]. This is what
+    /// the panel's own System page hands to a detached process rather than calling in-process: it
+    /// may be restarting the very service this CLI was run from.
     Restart {
         /// Emit machine-readable JSON.
         #[arg(long)]
@@ -666,7 +666,7 @@ fn run_diagnose(adi: Adi, out: Option<&std::path::Path>, json: bool) {
     }
 }
 
-/// Bounce every running service except DNS and say which ones were kicked.
+/// Bounce every running service except DNS and the updater, and say which ones were restarted.
 fn run_restart(adi: Adi, json: bool) {
     let restarted = adi.restart();
     if json {
@@ -674,7 +674,7 @@ fn run_restart(adi: Adi, json: bool) {
         return;
     }
     if restarted.is_empty() {
-        println!("Nothing was running to restart.");
+        println!("Nothing was restarted.");
     } else {
         println!("Restarted: {}", restarted.join(", "));
     }

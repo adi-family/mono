@@ -36,6 +36,17 @@ pub struct ServiceReport {
     pub actions: Vec<Action>,
 }
 
+/// The ones of `services` that are up: what a restart bounces, and what an update expects back.
+///
+/// A periodic job is never among them. That it is running says that it is scheduled, and with
+/// everything else down it still says so.
+pub(crate) fn serving(services: &[Box<dyn Service>]) -> impl Iterator<Item = &dyn Service> {
+    services
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|svc| !svc.is_periodic() && svc.is_running())
+}
+
 pub trait Service {
     /// Short, stable id and CLI namespace (e.g. `dns` → `adi-mono dns …`).
     fn id(&self) -> &'static str;

@@ -12,12 +12,14 @@ use crate::diagnose::Diagnose;
 use crate::dns::Dns;
 use crate::install;
 use crate::launchd;
-use crate::service::{Service, ServiceReport};
+use crate::service::{Service, ServiceReport, serving};
 use crate::update::{Update, Updater};
 
 /// Aggregate live state across every managed service — the JSON the GUI polls.
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// Whether anything is up that somebody could reach. The updater never counts: its own entry
+    /// below is `running` for as long as it is scheduled, also with everything else down.
     pub any_running: bool,
     pub services: Vec<ServiceReport>,
     /// What still has to happen before any of the above means anything.
@@ -268,14 +270,18 @@ impl Adi {
         }
     }
 
-    /// Bounce every *running* service except DNS, so a supervisor picks the service back up from
-    /// whatever binary is on disk right now — the fix for a service left running a stale build
-    /// (this is what actually swaps a running process after an update; see `Update::run`'s own
-    /// `restart_onto`, which this mirrors minus the binary swap). Returns the ids kicked.
+    /// Bounce every *running* service except DNS and the updater, so a supervisor picks the
+    /// service back up from whatever binary is on disk right now — the fix for a service left
+    /// running a stale build (after an update, `Update::run` does this by itself in `restart_onto`,
+    /// and includes DNS). Returns the ids of those that were restarted.
     ///
     /// DNS is deliberately excluded, always: this is a bulk action, and `.adi` name resolution is
     /// never something a bulk action gets to take down as a side effect — a repair to the DNS
     /// service is its own [`Dns`] action, chosen on purpose, not bundled in here.
+    ///
+    /// The updater has nothing to bounce: to kick that job is to run an update, which restarts DNS
+    /// after all. It would also kill one that is in progress, and once the new version is in place
+    /// nobody else is there to check its health and roll it back.
     ///
     /// Each kick is [`launchd::kickstart`], not a disable-then-enable: it asks the platform's own
     /// supervisor (launchd/systemd/Task Scheduler) to restart a *loaded* unit in place, which is
@@ -284,16 +290,7 @@ impl Adi {
     /// whoever asked before calling it.
     #[must_use]
     pub fn restart(self) -> Vec<String> {
-        self.services()
-            .into_iter()
-            .filter(|svc| svc.id() != "dns" && svc.is_running())
-            .map(|svc| {
-                if let Err(error) = launchd::kickstart(&svc.label()) {
-                    eprintln!("adi: {error}");
-                }
-                svc.id().to_string()
-            })
-            .collect()
+        restart(&self.services(), launchd::kickstart)
     }
 
     /// Run one action from a service's own `report().actions` — the button model a GUI built off
@@ -330,9 +327,9 @@ impl Adi {
     /// Live state across all services (`adi.status()`).
     #[must_use]
     pub fn report(self) -> Report {
-        let services: Vec<ServiceReport> = self.services().iter().map(|s| s.report()).collect();
+        let (any_running, services) = report_on(&self.services());
         Report {
-            any_running: services.iter().any(|s| s.running),
+            any_running,
             services,
             setup: self.setup(),
         }
@@ -378,6 +375,33 @@ fn enable_all(services: &[Box<dyn Service>]) -> Result<(), String> {
     }
 }
 
+/// [`Adi::restart`] of the running ones among `services`, by way of `kick`.
+fn restart(
+    services: &[Box<dyn Service>],
+    kick: impl Fn(&str) -> Result<(), String>,
+) -> Vec<String> {
+    serving(services)
+        .filter(|svc| svc.id() != "dns")
+        .filter_map(|svc| match kick(&svc.label()) {
+            Ok(()) => Some(svc.id().to_string()),
+            Err(error) => {
+                eprintln!("adi: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Whether any of `services` is up, in the sense of [`serving`], and what each has to report.
+fn report_on(services: &[Box<dyn Service>]) -> (bool, Vec<ServiceReport>) {
+    let reports: Vec<ServiceReport> = services.iter().map(|svc| svc.report()).collect();
+    let any_running = services
+        .iter()
+        .zip(&reports)
+        .any(|(svc, report)| report.running && !svc.is_periodic());
+    (any_running, reports)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -386,10 +410,13 @@ mod tests {
 
     use super::*;
 
-    /// A service whose `enable` only notes that it was asked, and fails if `broken`.
+    /// A service that nothing on this machine backs. Its `enable` only notes that it was asked, and
+    /// fails if `broken`.
+    #[derive(Default)]
     struct Fake {
         id: &'static str,
         broken: bool,
+        running: bool,
         asked: Rc<RefCell<Vec<&'static str>>>,
     }
 
@@ -420,6 +447,35 @@ mod tests {
                 Ok(())
             }
         }
+        fn is_periodic(&self) -> bool {
+            self.id == "update"
+        }
+        fn is_running(&self) -> bool {
+            self.running
+        }
+        /// The default asks launchd or its counterpart, and the machine has one.
+        fn report(&self) -> ServiceReport {
+            ServiceReport {
+                id: self.id.to_string(),
+                name: self.id.to_string(),
+                enabled: true,
+                running: self.running,
+                detail: String::new(),
+                problems: Vec::new(),
+                actions: Vec::new(),
+            }
+        }
+    }
+
+    /// The services of a release install, of which those in `running` say that they run.
+    fn registry(running: &[&str]) -> [Box<dyn Service>; 4] {
+        ["dns", "app", "dashboards", "update"].map(|id| -> Box<dyn Service> {
+            Box::new(Fake {
+                id,
+                running: running.contains(&id),
+                ..Fake::default()
+            })
+        })
     }
 
     #[test]
@@ -431,6 +487,7 @@ mod tests {
                     id,
                     broken,
                     asked: Rc::clone(&asked),
+                    ..Fake::default()
                 })
             },
         );
@@ -449,12 +506,49 @@ mod tests {
         let svc = Fake {
             id: "dashboards",
             broken: true,
-            asked: Rc::default(),
+            ..Fake::default()
         };
         assert_eq!(
             svc.run("enable"),
             Err("test.dashboards is not loaded".to_string())
         );
+    }
+
+    #[test]
+    fn a_restart_leaves_dns_and_the_updater_alone() {
+        let kicked = RefCell::new(Vec::new());
+        let restarted = restart(
+            &registry(&["dns", "app", "dashboards", "update"]),
+            |label| {
+                kicked.borrow_mut().push(label.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(*kicked.borrow(), ["test.app", "test.dashboards"]);
+        assert_eq!(restarted, ["app", "dashboards"]);
+
+        assert!(restart(&registry(&["dns", "update"]), |label| panic!("{label}")).is_empty());
+    }
+
+    #[test]
+    fn a_restart_does_not_claim_a_service_that_was_down_or_would_not_restart() {
+        let restarted = restart(&registry(&["app", "dashboards"]), |label| match label {
+            "test.app" => Err("(from a test) test.app was not restarted".to_string()),
+            _ => Ok(()),
+        });
+        assert_eq!(restarted, ["dashboards"]);
+        assert_eq!(restart(&registry(&["app"]), |_| Ok(())), ["app"]);
+    }
+
+    #[test]
+    fn a_scheduled_updater_is_nothing_that_runs() {
+        let (any_running, reports) = report_on(&registry(&["update"]));
+        assert!(!any_running);
+        // Its own row still says so. The apps show it.
+        assert!(reports.iter().any(|svc| svc.id == "update" && svc.running));
+
+        assert!(report_on(&registry(&["dashboards", "update"])).0);
+        assert!(!report_on(&registry(&[])).0);
     }
 
     // Every case below returns before touching a real service — `run_action` refuses `app` and

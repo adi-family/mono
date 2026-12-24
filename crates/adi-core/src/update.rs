@@ -17,7 +17,7 @@ use crate::dns::sibling_binary;
 use crate::launchd;
 use crate::paths;
 use crate::proc;
-use crate::service::{Action, Service};
+use crate::service::{Action, Service, serving};
 use crate::status::{self, DaemonStatus};
 
 const LABEL: &str = "family.adi.app.updater";
@@ -136,10 +136,7 @@ impl Update {
 
 /// The ids of every managed service currently up — the health check's expectations.
 fn running_services() -> Vec<String> {
-    Adi::new()
-        .services()
-        .iter()
-        .filter(|svc| svc.is_running())
+    serving(&Adi::new().services())
         .map(|svc| svc.id().to_string())
         .collect()
 }
