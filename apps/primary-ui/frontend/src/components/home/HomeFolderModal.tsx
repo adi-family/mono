@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Folder, Trash2, X } from "lucide-react";
 
 import { Button } from "@design-system/ui";
@@ -33,6 +33,9 @@ export function HomeFolderModal({
   onAppContextMenu: (event: React.MouseEvent, app: HomeApp, folderId: string) => void;
 }) {
   const folderNameRef = useRef<HTMLInputElement>(null);
+  // A stored name is never blank and has no spaces around it, so until the field is left it shows
+  // its own text. `before` is the name that an emptied field goes back to.
+  const [edit, setEdit] = useState<{ text: string; before: string } | null>(null);
 
   // Close the folder modal on Escape (unless a context menu is open on top of it).
   useEffect(() => {
@@ -76,8 +79,20 @@ export function HomeFolderModal({
             type="text"
             aria-label="Folder name"
             data-slot="home-folder-name"
-            value={folder.name}
-            onChange={(event) => onRename(folder.id, event.target.value)}
+            value={edit?.text ?? folder.name}
+            onChange={(event) => {
+              const text = event.target.value;
+              const before = edit?.before ?? folder.name;
+              setEdit({ text, before });
+              // With every key: leaving Home, by the Back button say, ends the edit without a blur.
+              onRename(folder.id, text.trim() || before);
+            }}
+            onKeyDown={(event) => {
+              // Enter also picks a word in an input method, which does not end the edit.
+              const composing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+              if (event.key === "Enter" && !composing) setEdit(null);
+            }}
+            onBlur={() => setEdit(null)}
             className="focus-visible:ring-ring min-w-0 flex-1 rounded-md bg-transparent px-1.5 py-1 text-base font-semibold outline-none focus-visible:ring-2"
           />
           <Button
