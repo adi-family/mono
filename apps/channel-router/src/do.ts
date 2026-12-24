@@ -8,9 +8,17 @@
  * Reachable only through `env.NODE_CONNECTION.get(id).fetch(...)` from `router.ts` -- these
  * `/internal/*` paths are never exposed to the internet directly, so they carry no auth of
  * their own; `router.ts` has already done whatever checking a caller needed before it gets
- * here (admin bearer for register, signature + freshness for a node token).
+ * here (admin bearer for register, signature + freshness for a node token, signature alone for a
+ * disconnect).
  */
-import { randomId, signLinkCode, signNodeToken } from "./state";
+import {
+  NODE_TOKEN_RENEW_AFTER_SECONDS,
+  randomId,
+  signLinkCode,
+  signNodeToken,
+  verifyNodeToken,
+} from "./state";
+import type { NodeTokenPayload } from "./state";
 import type { Allowlist, ChannelMessage, Connection, Env, Target } from "./types";
 
 /** Same shape of cap `adi-events`' spool uses: oldest dropped past it, since a node offline
@@ -71,6 +79,8 @@ export class NodeConnection implements DurableObject {
         return this.register(request);
       case "/internal/token/check":
         return this.checkToken(request);
+      case "/internal/token/refresh":
+        return this.refreshToken(request);
       case "/internal/connection/link":
         return this.link(request);
       case "/internal/connection/lookup":
@@ -92,6 +102,40 @@ export class NodeConnection implements DurableObject {
     return (await this.ctx.storage.get<TokenRecord>("token")) ?? null;
   }
 
+  /** Sign a token and put it on file as the one this `(node, provider)` holds. */
+  private async issueToken(payload: NodeTokenPayload): Promise<TokenRecord> {
+    const token = await signNodeToken(payload, this.env.ROUTER_SECRET);
+    const record = { token, epoch: payload.epoch };
+    await this.ctx.storage.put("token", record);
+    return record;
+  }
+
+  /** The stored token as it should be handed out at `now`: itself while under half its life, else
+   * its epoch signed again. One that no longer verifies at all (`ROUTER_SECRET` was rotated) is
+   * signed again too -- every route would refuse it.
+   *
+   * The epoch must not move: it is all `/internal/token/check` compares, so a new one would turn
+   * every copy of the old token still in use (the node's running client, a reply in flight) into
+   * a 401.
+   *
+   * Between the caller's `getToken` and the write here, await only storage and `crypto.subtle`.
+   * Real I/O would let an `/internal/disconnect` in, and the write would then undo its revoke. */
+  private async renewToken(
+    stored: TokenRecord,
+    node: string,
+    provider: string,
+    now: number,
+  ): Promise<TokenRecord> {
+    const young = await verifyNodeToken(
+      stored.token,
+      this.env.ROUTER_SECRET,
+      now,
+      NODE_TOKEN_RENEW_AFTER_SECONDS,
+    );
+    if (young) return stored;
+    return this.issueToken({ node, provider, epoch: stored.epoch, t: now });
+  }
+
   private async getQueue(): Promise<QueuedFrame[]> {
     return (await this.ctx.storage.get<QueuedFrame[]>("queue")) ?? [];
   }
@@ -105,7 +149,8 @@ export class NodeConnection implements DurableObject {
   /** Mint a node token if this `(node, provider)` doesn't have one yet (one token, shared by
    * every connection on this provider -- §1, with a strictly increasing epoch so a re-mint after
    * `/internal/disconnect` revoked the previous one never collides with it -- see the epoch
-   * counter below), register a new pending connection, and mint a link code for it. */
+   * counter below), or renew the one it has (`renewToken`), register a new pending connection, and
+   * mint a link code for it. */
   private async register(request: Request): Promise<Response> {
     const body = (await request.json()) as RegisterRequest;
     // The caller's clock (router.ts's `handle(..., now)`), not this object's own -- a test
@@ -128,7 +173,9 @@ export class NodeConnection implements DurableObject {
     }
 
     let token = await this.getToken();
-    if (!token) {
+    if (token) {
+      token = await this.renewToken(token, body.node, body.provider, now);
+    } else {
       // Strictly past every epoch this object has ever minted -- including one revoked by
       // `/internal/disconnect` and since deleted, whose own epoch this counter (unlike "token"
       // itself) survives being revoked specifically so a re-mint never reuses it. Without that,
@@ -137,12 +184,7 @@ export class NodeConnection implements DurableObject {
       // numbers, not token strings.
       const epoch = ((await this.ctx.storage.get<number>("epoch_counter")) ?? 0) + 1;
       await this.ctx.storage.put("epoch_counter", epoch);
-      const signed = await signNodeToken(
-        { node: body.node, provider: body.provider, epoch, t: now },
-        this.env.ROUTER_SECRET,
-      );
-      token = { token: signed, epoch };
-      await this.ctx.storage.put("token", token);
+      token = await this.issueToken({ node: body.node, provider: body.provider, epoch, t: now });
     }
 
     const connectionId = randomId();
@@ -171,6 +213,25 @@ export class NodeConnection implements DurableObject {
     const { epoch } = (await request.json()) as { epoch: number };
     const token = await this.getToken();
     return Response.json({ valid: Boolean(token && token.epoch === epoch) });
+  }
+
+  // -- /internal/token/refresh ----------------------------------------------------------------
+
+  /** The token a holder of `epoch` should use from now on, or `null` once that epoch is revoked.
+   * Checked in this call rather than by a `/internal/token/check` before it: a revoke and a
+   * re-mint landing between the two would hand the new token to the holder of the revoked one. */
+  private async refreshToken(request: Request): Promise<Response> {
+    const { node, provider, epoch, now } = (await request.json()) as {
+      node: string;
+      provider: string;
+      epoch: number;
+      /** Epoch seconds, from the router's own clock -- see {@link RegisterRequest}. */
+      now: number;
+    };
+    const stored = await this.getToken();
+    if (!stored || stored.epoch !== epoch) return Response.json({ token: null });
+    const { token } = await this.renewToken(stored, node, provider, now);
+    return Response.json({ token });
   }
 
   // -- /internal/connection/link --------------------------------------------------------------

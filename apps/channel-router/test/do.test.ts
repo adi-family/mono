@@ -1,12 +1,15 @@
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 
 import { handle } from "../src/router";
+import { signNodeToken } from "../src/state";
+import { doId } from "../src/types";
 import { migrate } from "./migrate";
 
 beforeAll(migrate);
 
 const NOW = 1_700_000_000_000;
+const DAY = 24 * 60 * 60 * 1000;
 
 interface RegisterResult {
   token: string;
@@ -69,13 +72,13 @@ async function messageUpdate(chatId: number, text: string, updateId: number): Pr
 
 let openSockets: WebSocket[] = [];
 
-async function subscribe(token: string): Promise<WebSocket> {
+async function subscribe(token: string, now = NOW): Promise<WebSocket> {
   const res = await handle(
     new Request("https://router.example/subscribe", {
       headers: { authorization: `Bearer ${token}`, upgrade: "websocket", connection: "Upgrade" },
     }),
     env,
-    NOW,
+    now,
   );
   expect(res.status).toBe(101);
   const ws = res.webSocket as WebSocket;
@@ -578,6 +581,147 @@ describe("POST /disconnect", () => {
       NOW,
     );
     expect(res.status).toBe(401);
+  });
+});
+
+describe("node token renewal", () => {
+  function post(path: string, token: string, body: unknown, now: number): Promise<Response> {
+    return handle(
+      new Request(`https://router.example${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      }),
+      env,
+      now,
+    );
+  }
+
+  async function sendStatus(token: string, connection: string, now: number): Promise<number> {
+    return (await post("/send", token, { connection, text: "hi" }, now)).status;
+  }
+
+  async function refresh(token: string, now: number): Promise<string> {
+    const res = await post("/token/refresh", token, {}, now);
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { token: string }).token;
+  }
+
+  /** A node registered at `NOW`, with `chatId` linked to its one connection. */
+  async function linkedNode(chatId: number): Promise<RegisterResult & { node: string }> {
+    const node = `node-renewal-${Math.random()}`;
+    const registered = await register(node);
+    await startUpdate(chatId, registered.link_code);
+    return { node, ...registered };
+  }
+
+  it("registering again after the token expired hands back one that subscribes and sends", async () => {
+    const { node, token, connection } = await linkedNode(30_000);
+    const late = NOW + 401 * DAY;
+    expect(await sendStatus(token, connection, late)).toBe(401);
+
+    const again = await register(node, undefined, late);
+    await subscribe(again.token, late);
+    // One token per (node, provider): the chat linked under the expired one is reachable again.
+    expect(await sendStatus(again.token, connection, late)).toBe(200);
+  });
+
+  it("/register re-signs a token past half its life, and the one in use lives out its own", async () => {
+    const { node, token, connection } = await linkedNode(30_001);
+    expect((await register(node, undefined, NOW + 199 * DAY)).token).toBe(token);
+
+    const half = NOW + 201 * DAY;
+    const { token: renewed } = await register(node, undefined, half);
+    expect(renewed).not.toBe(token);
+    expect(await sendStatus(token, connection, half)).toBe(200);
+    expect(await sendStatus(renewed, connection, half)).toBe(200);
+    // The node's client keeps the token it was started with, and reconnects with it.
+    await subscribe(token, half);
+
+    const late = NOW + 401 * DAY;
+    expect(await sendStatus(token, connection, late)).toBe(401);
+    expect(await sendStatus(renewed, connection, late)).toBe(200);
+  });
+
+  it("/token/refresh renews without registering again", async () => {
+    const { token, connection } = await linkedNode(30_002);
+    expect(await refresh(token, NOW + 199 * DAY)).toBe(token);
+
+    const half = NOW + 201 * DAY;
+    const renewed = await refresh(token, half);
+    expect(renewed).not.toBe(token);
+    expect(await sendStatus(token, connection, half)).toBe(200);
+    // A node that lost that answer asks again with the token it still has.
+    expect(await refresh(token, half + DAY)).toBe(renewed);
+    expect(await sendStatus(renewed, connection, NOW + 401 * DAY)).toBe(200);
+  });
+
+  it("/token/refresh refuses an expired token", async () => {
+    const { token } = await linkedNode(30_003);
+    expect((await post("/token/refresh", token, {}, NOW + 401 * DAY)).status).toBe(401);
+  });
+
+  it("/token/refresh neither renews a revoked token nor gives away the one minted after it", async () => {
+    const { node, token, connection } = await linkedNode(30_004);
+    const half = NOW + 201 * DAY;
+    expect((await post("/disconnect", token, { connection }, half)).status).toBe(200);
+    expect((await post("/token/refresh", token, {}, half)).status).toBe(401);
+
+    const second = await register(node, undefined, half);
+    expect((await post("/token/refresh", token, {}, half)).status).toBe(401);
+    expect(await sendStatus(token, second.connection, half)).toBe(401);
+  });
+
+  it("a renewal racing the disconnect that revokes the token doesn't bring it back", async () => {
+    const { token, connection } = await linkedNode(30_008);
+    const half = NOW + 201 * DAY;
+    const [, disconnected] = await Promise.all([
+      post("/token/refresh", token, {}, half),
+      post("/disconnect", token, { connection }, half),
+    ]);
+    expect(await disconnected.json()).toEqual({ ok: true, revoked: true });
+    // Whichever of the two came first.
+    expect((await post("/token/refresh", token, {}, half)).status).toBe(401);
+  });
+
+  it("/disconnect takes an expired token, so its chat can still be released", async () => {
+    const { token, connection } = await linkedNode(30_005);
+    const res = await post("/disconnect", token, { connection }, NOW + 401 * DAY);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, revoked: true });
+
+    const row = await env.ROUTING_KEYS.prepare(
+      "SELECT node_id FROM routing_keys WHERE provider = ? AND routing_key = ?",
+    )
+      .bind("telegram", "30005")
+      .first();
+    expect(row).toBeNull();
+  });
+
+  it("/disconnect still refuses an expired token that was revoked", async () => {
+    const { node, token, connection } = await linkedNode(30_006);
+    await post("/disconnect", token, { connection }, NOW);
+
+    const late = NOW + 401 * DAY;
+    const second = await register(node, undefined, late);
+    const res = await post("/disconnect", token, { connection: second.connection }, late);
+    expect(res.status).toBe(401);
+  });
+
+  it("/register replaces a stored token signed with an earlier ROUTER_SECRET", async () => {
+    const { node, connection } = await linkedNode(30_007);
+    const stub = env.NODE_CONNECTION.get(doId(env.NODE_CONNECTION, node, "telegram"));
+    const token = await signNodeToken(
+      { node, provider: "telegram", epoch: 1, t: NOW / 1000 },
+      "an-earlier-router-secret",
+    );
+    await runInDurableObject(stub, (_object, state) =>
+      state.storage.put("token", { token, epoch: 1 }),
+    );
+    expect(await sendStatus(token, connection, NOW)).toBe(401);
+
+    const again = await register(node);
+    expect(await sendStatus(again.token, connection, NOW)).toBe(200);
   });
 });
 

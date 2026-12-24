@@ -13,6 +13,8 @@
  *   Durable Object has on file, which is what makes a token "signed and expiring" (bad
  *   signature or stale epoch both fail the same way) while still being long-lived and not
  *   rotating on an ordinary reconnect (§2) -- only an explicit mint/revoke moves the epoch.
+ *   Renewing a token is neither: it signs the same epoch again with a new issued-at, so the token
+ *   it replaces stays good until its own time is up.
  *
  * A third thing lives here for the same reason the first two do (one key, `ROUTER_SECRET`,
  * never duplicated): {@link encryptCredential}/{@link decryptCredential}, AES-GCM over a key
@@ -28,10 +30,13 @@
  * buys a guesser nothing. */
 export const LINK_CODE_TTL_SECONDS = 60 * 60;
 
-/** How long a node token stays valid before it needs re-minting even absent a revoke -- long
- * enough that an always-connected node never notices, short enough that a token nobody ever
- * revoked doesn't outlive every other credential in the system. */
+/** How long a node token stays valid unless it is renewed, even absent a revoke -- short enough
+ * that a token nobody ever revoked doesn't outlive every other credential in the system. */
 export const NODE_TOKEN_TTL_SECONDS = 400 * 24 * 60 * 60;
+
+/** The age past which a node that asks for its token (`/register`, `/token/refresh`) gets it signed
+ * again rather than handed back. Half the TTL, so a node has the other half to ask in. */
+export const NODE_TOKEN_RENEW_AFTER_SECONDS = NODE_TOKEN_TTL_SECONDS / 2;
 
 export interface LinkCodePayload {
   node: string;
@@ -145,10 +150,14 @@ export async function signNodeToken(payload: NodeTokenPayload, secret: string): 
   return sign(payload, secret);
 }
 
+/** The payload of a node token that is signed, well-formed and at most `maxAgeSeconds` old, else
+ * `null`. Says nothing about a revoke: whether the epoch is still the current one is for the
+ * owning Durable Object to answer. */
 export async function verifyNodeToken(
   token: string,
   secret: string,
   now: number,
+  maxAgeSeconds: number = NODE_TOKEN_TTL_SECONDS,
 ): Promise<NodeTokenPayload | null> {
   const payload = (await verify(token, secret)) as Partial<NodeTokenPayload> | null;
   if (!payload) return null;
@@ -156,7 +165,7 @@ export async function verifyNodeToken(
     typeof payload.node !== "string" ||
     typeof payload.provider !== "string" ||
     typeof payload.epoch !== "number" ||
-    !isFresh(payload.t, NODE_TOKEN_TTL_SECONDS, now)
+    !isFresh(payload.t, maxAgeSeconds, now)
   ) {
     return null;
   }

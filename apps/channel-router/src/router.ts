@@ -12,11 +12,13 @@
  * - `POST /register` -- open to any node (ADI-MONO-125: a friend's install can't hold
  *   `ROUTER_ADMIN_SECRET`), under a per-IP rate limit and a per-node cap on pending connections;
  *   an operator's own `ROUTER_ADMIN_SECRET` bearer skips both. Mints a node token (first time
- *   only) and a fresh connection + link code.
+ *   only, renewed after that) and a fresh connection + link code.
  * - `POST /subscribe` -- a node's WebSocket upgrade, forwarded to its DO once the bearer node
  *   token checks out.
  * - `POST /send` -- a node's outbound reply, authenticated the same way, resolved to a chat id
  *   through the connection's DO record and posted with the provider's own credential.
+ * - `POST /token/refresh` -- a node trading its token for one that lasts longer, without the
+ *   pending connection a second `/register` would leave behind.
  * - `POST /disconnect` -- a node tearing a connection down: drops the DO's entry and the D1
  *   routing row, and revokes the node token too once nothing else on this `(node, provider)`
  *   still needs it (§1 step 4 -- the gap ADI-MONO-120/121 both flagged, closed by ADI-MONO-122).
@@ -86,6 +88,15 @@ export async function handle(
     return handleSend(request, env, now);
   }
 
+  if (
+    request.method === "POST" &&
+    segments.length === 2 &&
+    segments[0] === "token" &&
+    segments[1] === "refresh"
+  ) {
+    return handleTokenRefresh(request, env, now);
+  }
+
   if (request.method === "POST" && segments.length === 1 && segments[0] === "disconnect") {
     return handleDisconnect(request, env, now);
   }
@@ -100,8 +111,9 @@ interface RegisterBody {
   allowlist?: unknown;
 }
 
-/** `POST /register` -- mint a node token (first call for this `(node, provider)` only) and a
- * fresh pending connection + link code (§1 step 1, §8).
+/** `POST /register` -- mint a node token (first call for this `(node, provider)` only; later ones
+ * hand it back, renewed when it is past half its life) and a fresh pending connection + link code
+ * (§1 step 1, §8). The one way back for a node whose token has expired.
  *
  * Open to any node since ADI-MONO-125: a friend's own install can't hold `ROUTER_ADMIN_SECRET`,
  * only *we* can, so requiring it here would mean nobody but our own node could ever connect a
@@ -604,6 +616,31 @@ async function handleSend(request: Request, env: Env, now: number): Promise<Resp
   return json({ ok: true });
 }
 
+/** `POST /token/refresh` -- the bearer is the token a node holds, the answer the one to hold from
+ * now on: the same one while it is under half its life, else its epoch signed again (`do.ts`'s
+ * `renewToken`). The old one isn't revoked, so a node that never got the answer can ask again.
+ *
+ * Unlike `/disconnect` this extends access rather than giving it up, so it doesn't take an expired
+ * token; `/register` is the way back from there. */
+async function handleTokenRefresh(request: Request, env: Env, now: number): Promise<Response> {
+  const token = bearerToken(request);
+  if (!token) return problem(401, "missing node token");
+
+  const nowSeconds = Math.floor(now / 1000);
+  const payload = await verifyNodeToken(token, env.ROUTER_SECRET, nowSeconds);
+  if (!payload) return problem(401, "invalid or expired node token");
+
+  const { node, provider, epoch } = payload;
+  const stub = env.NODE_CONNECTION.get(doId(env.NODE_CONNECTION, node, provider));
+  const res = await stub.fetch("https://do/internal/token/refresh", {
+    method: "POST",
+    body: JSON.stringify({ node, provider, epoch, now: nowSeconds }),
+  });
+  const { token: current } = (await res.json()) as { token: string | null };
+  if (!current) return problem(401, "node token no longer valid");
+  return json({ token: current });
+}
+
 interface DisconnectBody {
   connection?: unknown;
 }
@@ -615,8 +652,10 @@ async function handleDisconnect(request: Request, env: Env, now: number): Promis
   const token = bearerToken(request);
   if (!token) return problem(401, "missing node token");
 
-  const payload = await verifyNodeToken(token, env.ROUTER_SECRET, Math.floor(now / 1000));
-  if (!payload) return problem(401, "invalid or expired node token");
+  // At any age: the routing row keeps every other node from linking this chat, so a node whose
+  // token expired has to be able to let go of it. Tearing down is all an old token is good for.
+  const payload = await verifyNodeToken(token, env.ROUTER_SECRET, Math.floor(now / 1000), Infinity);
+  if (!payload) return problem(401, "invalid node token");
 
   let body: DisconnectBody;
   try {
@@ -632,7 +671,7 @@ async function handleDisconnect(request: Request, env: Env, now: number): Promis
 
   // Same posture as /send: a token whose epoch the DO no longer recognizes (already revoked by
   // an earlier disconnect) must not be able to act on a connection registered after that, even
-  // though its signature and freshness both still check out.
+  // though its signature still checks out.
   const checkRes = await stub.fetch("https://do/internal/token/check", {
     method: "POST",
     body: JSON.stringify({ epoch: payload.epoch }),

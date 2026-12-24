@@ -398,6 +398,51 @@ describe("POST /send -- auth", () => {
   });
 });
 
+describe("POST /token/refresh -- auth", () => {
+  it("401s a missing token", async () => {
+    const res = await handle(
+      new Request("https://router.example/token/refresh", { method: "POST" }),
+      env,
+      NOW,
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it("401s an invalid token", async () => {
+    const res = await handle(
+      new Request("https://router.example/token/refresh", {
+        method: "POST",
+        headers: { authorization: "Bearer garbage" },
+      }),
+      env,
+      NOW,
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it("needs no body", async () => {
+    const node = `node-refresh-no-body-${Math.random()}`;
+    const { token } = (await (
+      await handle(
+        registerRequest({ node, provider: "telegram", target: { kind: "agent", agent: "a" } }),
+        env,
+        NOW,
+      )
+    ).json()) as { token: string };
+
+    const res = await handle(
+      new Request("https://router.example/token/refresh", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      env,
+      NOW,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ token });
+  });
+});
+
 async function signedSlackRequest(
   bodyObj: unknown,
   timestamp = String(NOW / 1000),

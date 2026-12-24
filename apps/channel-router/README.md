@@ -38,8 +38,9 @@ happen before a node is even known.
 | `GET /link/<provider>` | GET | the service's own install flow | A real redirect-based link hop. Telegram links through its webhook instead, so this 404s for it; Slack's "Add to Slack" OAuth callback is the one real user -- it verifies the signed `state`, exchanges `code` for that workspace's bot token, and binds the routing key. |
 | `POST /subscribe` | POST | a node | Upgrade to WebSocket. `Authorization: Bearer <node-token>` (or `?token=`) identifies the `(node, provider)` Durable Object this socket belongs to. |
 | `POST /send` | POST | a node | `{ connection, text }` or `{ connection, thread, status }`. Resolves the connection's chat/team id from its Durable Object and posts through the provider's own adapter with this deployment's credential (Telegram: a Worker secret; Slack: the connection's own encrypted bot token) -- the only path a reply takes; a bot token never reaches a node. `status` instead of `text` is an ephemeral provider-side indicator (Slack's `assistant.threads.setStatus`, "thinking…") rather than a message; a no-op for a provider with no such concept. |
-| `POST /register` | POST | any node | Mint a node token (first call for a `(node, provider)` pair only -- later calls reuse it) plus a fresh pending connection, a signed link code, and the install/link URL(s). Open to any node (ADI-MONO-125), rate-limited per IP and capped per node on pending connections; `ROUTER_ADMIN_SECRET` is an optional bearer that skips both. |
-| `POST /disconnect` | POST | a node | `{ connection }`. Drops the connection from its Durable Object and the D1 routing row, and revokes the node token too once nothing else on this `(node, provider)` still needs it (ADI-MONO-122, closing the gap flagged below). |
+| `POST /register` | POST | any node | Mint a node token (first call for a `(node, provider)` pair only -- later calls reuse it, renewed as `/token/refresh` would) plus a fresh pending connection, a signed link code, and the install/link URL(s). Open to any node (ADI-MONO-125), rate-limited per IP and capped per node on pending connections; `ROUTER_ADMIN_SECRET` is an optional bearer that skips both. |
+| `POST /token/refresh` | POST | a node | `Authorization: Bearer <node-token>`, no body. Answers `{ token }`, the one to hold from now on: the same token for its first 200 days, after that a new one good for another 400. Optional -- the old token isn't revoked, and works until its own 400 days are up. `401` once the token has expired or been revoked; `/register` is the way back. |
+| `POST /disconnect` | POST | a node | `{ connection }`. Drops the connection from its Durable Object and the D1 routing row, and revokes the node token too once nothing else on this `(node, provider)` still needs it (ADI-MONO-122, closing the gap flagged below). Takes an expired token as well, though not a revoked one, so a node can always let go of a chat. |
 
 ## Providers
 
@@ -147,7 +148,8 @@ What the first live test found, none of it reachable by the local suite:
 
 - **Signed, expiring tokens, no session store** -- same posture as oauth-router's `state`: a
   node token and a link code are both HMAC-signed over `ROUTER_SECRET` and carry their own
-  issued-at, verified fresh on every use (see `src/state.ts`).
+  issued-at, verified fresh on every use (see `src/state.ts`) -- except on `/disconnect`, which
+  only gives access up.
 - **Token scopes.** A node token is scoped to exactly `(node id, provider)` -- it cannot read or
   send on a different node's connections, and a Telegram token cannot open a Slack socket.
 - **`POST /register` is open, not admin-gated** (ADI-MONO-125) -- rate-limited per IP and capped

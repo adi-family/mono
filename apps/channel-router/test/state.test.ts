@@ -9,6 +9,7 @@ import {
   decryptCredential,
   randomId,
   LINK_CODE_TTL_SECONDS,
+  NODE_TOKEN_TTL_SECONDS,
   type LinkCodePayload,
   type NodeTokenPayload,
 } from "../src/state";
@@ -68,6 +69,23 @@ describe("node token", () => {
     const token = await signNodeToken(tokenPayload({ t: 1_000_000 }), SECRET);
     // A month later, same token, still good -- §2: "the token does not rotate on reconnect."
     expect(await verifyNodeToken(token, SECRET, 1_000_000 + 30 * 24 * 60 * 60)).not.toBeNull();
+  });
+
+  it("expires after the TTL, unless the caller asks for another age", async () => {
+    const token = await signNodeToken(tokenPayload({ t: 1_000_000 }), SECRET);
+    const expired = 1_000_000 + NODE_TOKEN_TTL_SECONDS + 1;
+    expect(await verifyNodeToken(token, SECRET, expired - 1)).toEqual(tokenPayload());
+    expect(await verifyNodeToken(token, SECRET, expired)).toBeNull();
+    expect(await verifyNodeToken(token, SECRET, expired, Infinity)).toEqual(tokenPayload());
+    expect(await verifyNodeToken(token, SECRET, 1_000_000 + 11, 10)).toBeNull();
+  });
+
+  it("has to be a correctly signed node token at any age", async () => {
+    const token = await signNodeToken(tokenPayload(), SECRET);
+    expect(await verifyNodeToken(token, "other-secret", 1_000_000, Infinity)).toBeNull();
+    // A link code carries the same signature, so only its shape tells it from a node token.
+    const code = await signLinkCode(linkPayload(), SECRET);
+    expect(await verifyNodeToken(code, SECRET, 1_000_000, Infinity)).toBeNull();
   });
 });
 
