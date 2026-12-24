@@ -142,9 +142,12 @@ async function openForm(context: TestContext) {
   const report = (height: number) => send("ui/notifications/size-changed", { height });
 
   await act(async () => root.render(<InlineSnippetFrame title="Order" html="<form></form>" />));
+  const newHeight = iframe().clientHeight;
   await send("ui/notifications/initialized", {});
   await report(210);
   return {
+    /** The height of the iframe before the app has reported one. */
+    newHeight,
     iframe,
     report,
     isExpanded: () => page.find((node) => node.attributes.role === "dialog") !== undefined,
@@ -162,6 +165,11 @@ async function openForm(context: TestContext) {
       }),
   };
 }
+
+test("a snippet knows the height of a new frame", async (context) => {
+  const { iframe, newHeight } = await openForm(context);
+  assert.match(iframe().attributes.srcDoc, new RegExp(`min-height:${newHeight}px !important`));
+});
 
 test("a view keeps its document and its height, however it is expanded and closed", async (context) => {
   const page = await openForm(context);

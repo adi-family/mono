@@ -184,42 +184,74 @@ describe("ui-snippets helpers", () => {
   });
 });
 
+/** What can make a view taller than its content. `%` and `vh` are parts of the frame's height. */
+type Css = { minHeight?: string; ownMinHeight?: string; height?: string; mainMinHeight?: string };
+
 /**
  * Runs the scripts of a prepared snippet on a stand-in for its document, of which only the height
- * counts: that of the content or the body's `min-height`, whichever is more.
+ * counts. Of the body's two `min-height`s, `ownMinHeight` is in its `style`, where the app put it.
  */
-function openSnippet(minHeight: string, content: number) {
+function openSnippet(css: Css, content: number) {
   const html = prepareSnippetHtml("<p>Order</p>");
   const script = /<script>([\s\S]*?)<\/script>/.exec(html)![1];
   /** The rule of the base style that overrides the body's own `min-height`, under a mark on the root. */
   const [, mark, override] =
     /:root\[([\w-]+)\]>body\{min-height:(\w+) !important\}/.exec(html) ?? [];
   const marks = new Set<string>();
-  const view = { minHeight, frame: 84, reported: 0, layout, show, report };
-  let mode = "inline";
-  let seen = 0;
-  let onResize = () => {};
-  let onMessage: (event: object) => void = () => {};
-
-  const getComputedStyle = () => {
-    const value = marks.has(mark) ? override : view.minHeight;
-    return { minHeight: value.replace(/^(\d+)vh$/, (_, n) => `${(view.frame * n) / 100}px`) };
+  /** `frames` are the heights that the frame was painted with since the last `show`. */
+  const view = {
+    css,
+    markup: "",
+    frame: 84,
+    frames: [] as number[],
+    reported: 0,
+    /** How often the script has changed the root, which wakes an app's observers of it. */
+    rootChanges: 0,
+    layout,
+    show,
+    report,
   };
-  const bodyHeight = () => Math.max(parseFloat(getComputedStyle().minHeight), content);
-  /** As browsers do, tells the script about a new height of the body; the host takes an inline one. */
-  function layout(height = content) {
+  let mode = "inline";
+  const seen = { frame: view.frame, body: 0 };
+  /** What the script has put off for a moment. */
+  let soon: (() => void)[] = [];
+  let onBodyResize = () => {};
+  const listeners: Record<string, (event: object) => void> = {};
+
+  const px = (length = "0px") =>
+    (parseFloat(length) * (length.endsWith("px") ? 100 : view.frame)) / 100;
+  const minHeight = () =>
+    marks.has(mark) ? override : (view.css.ownMinHeight ?? view.css.minHeight ?? "0px");
+  const contentHeight = () => Math.max(content, px(view.css.mainMinHeight));
+  const bodyHeight = () =>
+    Math.max(px(minHeight()), view.css.height ? px(view.css.height) : contentHeight());
+  /** Paints as browsers do, which only then tell a page of a new height of its frame or body. */
+  function layout(height = content, paints = 9) {
     content = height;
-    for (let pass = 0; pass < 9 && seen !== bodyHeight(); pass += 1) {
-      seen = bodyHeight();
-      onResize();
-      if (mode === "inline") view.frame = Math.min(view.reported, 800);
+    for (let paint = 0; paint < paints; paint += 1) {
+      if (view.frames.at(-1) !== view.frame) view.frames.push(view.frame);
+      if (seen.frame !== view.frame) {
+        seen.frame = view.frame;
+        listeners.resize?.({});
+      }
+      if (seen.body !== bodyHeight()) {
+        seen.body = bodyHeight();
+        onBodyResize();
+      }
+      const due = soon;
+      soon = [];
+      for (const run of due) run();
     }
   }
-  function show(displayMode: string, frame: number) {
+  /** The frame may be painted with its new height once before the script hears of the new mode. */
+  function show(displayMode: string, frame: number, hearsLater = false) {
     mode = displayMode;
     view.frame = frame;
+    view.frames = [];
+    if (hearsLater) layout(content, 1);
     const method = "ui/notifications/host-context-changed";
-    onMessage({ data: { jsonrpc: "2.0", method, params: { displayMode } } });
+    listeners.message({ data: { jsonrpc: "2.0", method, params: { displayMode } } });
+    layout();
   }
   function report() {
     runInContext("adiSnippet.reportSize()", page);
@@ -228,35 +260,50 @@ function openSnippet(minHeight: string, content: number) {
   const window = {
     parent: {
       postMessage(message: { method: string; params: { height: number } }) {
-        if (message.method.endsWith("size-changed")) view.reported = message.params.height;
+        if (!message.method.endsWith("size-changed")) return;
+        view.reported = message.params.height;
+        if (mode === "inline") view.frame = Math.min(view.reported, 800);
       },
     },
     get innerHeight() {
       return view.frame;
     },
-    getComputedStyle,
+    getComputedStyle: () => ({
+      minHeight: minHeight().endsWith("%") ? minHeight() : `${px(minHeight())}px`,
+    }),
     ResizeObserver: class {
       constructor(run: () => void) {
-        onResize = run;
+        onBodyResize = run;
       }
       observe() {}
     },
-    addEventListener(type: string, listener: typeof onMessage) {
-      if (type === "message") onMessage = listener;
+    addEventListener(type: string, listener: (event: object) => void) {
+      listeners[type] = listener;
     },
     setTimeout(run: () => void, delay: number) {
       if (!delay) run();
+      else if (delay < 1000) soon.push(run);
     },
     document: {
       readyState: "complete",
       addEventListener() {},
       documentElement: {
         dataset: {},
-        toggleAttribute: (name: string, on: boolean) => (on ? marks.add(name) : marks.delete(name)),
+        toggleAttribute(name: string, on: boolean) {
+          if (marks.has(name) !== on) view.rootChanges += 1;
+          if (on) marks.add(name);
+          else marks.delete(name);
+        },
       },
       body: {
+        get style() {
+          return { minHeight: view.css.ownMinHeight ?? "" };
+        },
+        get outerHTML() {
+          return `<body>${content}${view.markup}</body>`;
+        },
         get scrollHeight() {
-          return bodyHeight();
+          return Math.max(bodyHeight(), contentHeight());
         },
       },
     },
@@ -268,18 +315,92 @@ function openSnippet(minHeight: string, content: number) {
 }
 
 describe("the height that a snippet reports", () => {
-  it("is that of its content once a body of 100vh is inline again", () => {
-    const view = openSnippet("100vh", 1000);
-    assert.equal(view.frame, 800);
-    view.show("fullscreen", 868);
-    view.layout(120);
-    assert.equal(view.reported, 868);
-    view.show("inline", 800);
-    assert.equal(view.reported, 120);
+  /** Styles that make a view as tall as its frame, unless its content is taller. */
+  const fillingStyles: Record<string, Css> = {
+    "body { min-height: 100vh }": { minHeight: "100vh" },
+    "body { height: 100vh }": { height: "100vh" },
+    "html, body { height: 100% }": { height: "100%" },
+    "html { height: 100% } body { min-height: 100% }": { minHeight: "100%" },
+    "main { min-height: 100vh }": { mainMinHeight: "100vh" },
+    "body, main { min-height: 100vh }": { minHeight: "100vh", mainMinHeight: "100vh" },
+  };
+
+  for (const [style, css] of Object.entries(fillingStyles)) {
+    it(`is that of its content once a view with ${style} is inline again`, () => {
+      // The first is only a pixel more than a new frame has.
+      for (const content of [85, 120]) {
+        for (const hearsLater of [false, true]) {
+          const view = openSnippet(css, 1000);
+          assert.equal(view.frame, 800);
+          view.show("fullscreen", 868, hearsLater);
+          view.layout(content);
+          view.show("inline", 800, hearsLater);
+          assert.equal(view.reported, content);
+          assert.equal(view.frame, content);
+        }
+      }
+    });
+  }
+
+  it("is that of its content once a view that has grown while it was expanded is inline again", () => {
+    for (const [style, css] of Object.entries(fillingStyles)) {
+      for (const hearsLater of [false, true]) {
+        const view = openSnippet(css, 60);
+        view.show("fullscreen", 868, hearsLater);
+        view.layout(400);
+        view.show("inline", 84, hearsLater);
+        assert.equal(view.frame, 400, `${style}, ${hearsLater}`);
+      }
+    }
+  });
+
+  it("is reported to an app's own call without a change that could make it call again", () => {
+    const view = openSnippet({ minHeight: "100vh" }, 500);
+    for (const [mode, frame] of [
+      ["fullscreen", 868],
+      ["inline", 500],
+    ] as const) {
+      view.show(mode, frame);
+      const before = view.rootChanges;
+      view.report();
+      assert.equal(view.rootChanges, before, mode);
+    }
+  });
+
+  it("does not make the page jump when a view is closed that is as tall as before", () => {
+    for (const hearsLater of [false, true]) {
+      for (const css of [{}, ...Object.values(fillingStyles)]) {
+        const view = openSnippet(css, 500);
+        view.show("fullscreen", 868, hearsLater);
+        view.show("inline", 500, hearsLater);
+        assert.deepEqual(view.frames, [500], JSON.stringify({ css, hearsLater }));
+      }
+      // Something has changed in these, but it is known what their height depends on.
+      for (const css of [{}, { minHeight: "300px" }, { minHeight: "100vh" }]) {
+        for (const content of [500, 1000]) {
+          const view = openSnippet(css, content);
+          const inline = view.frame;
+          for (const expanded of [868, 700]) {
+            view.show("fullscreen", expanded, hearsLater);
+            view.markup += "<p>Sent</p>";
+            view.show("inline", inline, hearsLater);
+            assert.deepEqual(view.frames, [inline], JSON.stringify({ css, expanded, hearsLater }));
+          }
+        }
+      }
+    }
+  });
+
+  it("is that of its content when a body of 100vh has grown and gets shorter again", () => {
+    const view = openSnippet({ minHeight: "100vh" }, 40);
+    for (const content of [500, 120]) {
+      view.layout(content);
+      assert.equal(view.reported, content);
+    }
   });
 
   it("is that of a new frame for a short body of 100vh, which fills a frame that is expanded", () => {
-    const view = openSnippet("100vh", 40);
+    const view = openSnippet({ minHeight: "100vh" }, 40);
     for (const _ of ["once", "twice"]) {
       assert.equal(view.reported, 84);
       view.show("fullscreen", 868);
@@ -291,9 +412,9 @@ describe("the height that a snippet reports", () => {
 
   it("stays that of a fixed min-height, also of one that the app raises step by step", () => {
     for (const reportsAgain of [false, true]) {
-      const view = openSnippet("100px", 40);
+      const view = openSnippet({ minHeight: "100px" }, 40);
       for (const height of [200, 300, 400]) {
-        view.minHeight = `${height}px`;
+        view.css = { minHeight: `${height}px` };
         view.layout();
         if (reportsAgain) view.report();
         assert.equal(view.reported, height);
@@ -302,5 +423,24 @@ describe("the height that a snippet reports", () => {
       view.show("inline", 400);
       assert.equal(view.reported, 400);
     }
+  });
+
+  it("stays that of a page which the app has fixed at its present height, twice", () => {
+    for (const fixed of ["minHeight", "ownMinHeight"]) {
+      const view = openSnippet({ [fixed]: "300px" }, 40);
+      view.report();
+      view.layout(400);
+      view.css = { [fixed]: "400px" };
+      view.layout(40);
+      view.report();
+      assert.equal(view.reported, 400);
+    }
+    // The second time before the script has seen its frame at that height.
+    const view = openSnippet({ ownMinHeight: "300px" }, 40);
+    view.report();
+    view.frame = 400;
+    view.css = { ownMinHeight: "400px" };
+    view.layout();
+    assert.equal(view.reported, 400);
   });
 });

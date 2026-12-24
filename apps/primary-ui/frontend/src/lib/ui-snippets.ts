@@ -314,6 +314,9 @@ export function formatFormChatMessage(
     : lines.join("\n");
 }
 
+/** The height of a frame until a view in it reports one: `DEFAULT_INLINE_HEIGHT` in McpAppFrame. */
+const FIRST_FRAME_HEIGHT = 84;
+
 const SNIPPET_BASE_STYLE = `<style id="__adi-snippet-base">
 :where(*, *::before, *::after){box-sizing:border-box}
 :where(html){color-scheme:light dark;background:transparent}
@@ -328,7 +331,7 @@ const SNIPPET_BASE_STYLE = `<style id="__adi-snippet-base">
   -webkit-font-smoothing:antialiased;
   font-variant-numeric:tabular-nums;
 }
-:root[data-adi-no-fill]>body{min-height:84px !important}
+:root[data-adi-no-fill]>body{min-height:${FIRST_FRAME_HEIGHT}px !important}
 :where(h1,h2,h3,h4){margin:0 0 8px;font-weight:600;line-height:1.3;letter-spacing:-0.01em;color:var(--color-text-primary)}
 :where(h1){font-size:16px}:where(h2){font-size:14.5px}:where(h3,h4){font-size:13.5px}
 :where(p){margin:0 0 10px;color:var(--color-text-primary)}:where(p:last-child){margin-bottom:0}
@@ -539,31 +542,68 @@ form[data-adi-submitted="true"] :where(input,select,textarea,fieldset){opacity:0
  * `data-adi-prompt`, `data-adi-chat-on-change`, `data-adi-context-on-change`, `data-adi-send`,
  * `data-adi-context`) with settled confirmation receipts, and exposes `window.adiSnippet`.
  *
- * An inline frame is as tall as its body reports, and a body of `min-height: 100vh` is at least as
- * tall as its frame, so the two could only ever grow. `checkFill` recognises such a `min-height`: no
- * fixed one is within a pixel of two frame heights that are two or more apart. A report that finds
- * it different from the frame starts over, since a frame also comes to match a fixed one that the
- * app has changed. While the view is inline, 84px then take its place, the height that a frame
- * starts with.
+ * An inline frame is as tall as its view reports. A view that follows its frame is never shorter
+ * than that, so the two could only ever grow. The script lets such a view get shorter in two ways:
+ *
+ * - `checkFill` recognises a body whose `min-height` follows the frame, as `100vh` does: no fixed
+ *   one is within a pixel of two frame heights that are two or more apart. A report that finds it
+ *   different from the frame starts over, since a frame also comes to match a fixed one that the
+ *   app has changed. One in px on the body itself is fixed, even if it and the frame both changed
+ *   before a report. While the view is inline, `FIRST_FRAME_HEIGHT` takes the place of the
+ *   `min-height`. A `height` stays, as a part of the view that scrolls may have its limit from it.
+ * - Any other view can only be measured in a short frame. After a close, one that is just as tall
+ *   as its frame `asks` for `FIRST_FRAME_HEIGHT`. It looks again after a moment, because a frame
+ *   that was last painted with that height sends no `resize`. The page jumps meanwhile, so a view
+ *   asks only if its markup changed while it was expanded, and if it was not `shorter` than its
+ *   expanded frame. That is the tallest one, as a frame may shrink before its view hears of the
+ *   close.
+ *
+ * `checkSize` runs at every height of the frame, also when the body keeps its own. It changes the
+ * root for a moment, to see how tall an expanded view is without its `min-height`. The `reportSize`
+ * that apps can call must not: from an observer of the root it would go on forever.
  */
 const ADI_SNIPPET_BOOTSTRAP = `<script>(function(){
 if(window.adiSnippet)return;
 let nextId=800000;const pending=new Map();
 const dataListeners=[];const themeListeners=[];
 let curData=null,curInput={},curResult=null,curTheme=document.documentElement.dataset.theme||"dark",curMode="inline";
-let filled=0,fills=false;
+let filled=0,fills=false,markup="",tallest=0,shorter=false,asks=false;
 function post(m){if(window.parent&&window.parent!==window)window.parent.postMessage(m,"*");}
 function req(method,params,timeoutMs){return new Promise((resolve,reject)=>{const id=nextId++;pending.set(id,{resolve,reject});post({jsonrpc:"2.0",id,method,params:params||{}});setTimeout(()=>{if(pending.has(id)){pending.delete(id);reject(new Error("Timed out: "+method));}},timeoutMs||45000);});}
-function applyCtx(ctx){if(!ctx||typeof ctx!=="object")return;if(ctx.displayMode)curMode=ctx.displayMode;if(ctx.theme==="dark"||ctx.theme==="light"){curTheme=ctx.theme;document.documentElement.dataset.theme=ctx.theme;document.documentElement.classList.toggle("dark",ctx.theme==="dark");document.documentElement.classList.toggle("light",ctx.theme==="light");document.documentElement.style.colorScheme=ctx.theme;themeListeners.forEach(fn=>{try{fn(curTheme);}catch(_){}});}const vars=ctx.styles&&ctx.styles.variables;if(vars&&typeof vars==="object"){for(const[k,v]of Object.entries(vars)){if(k.startsWith("--")&&typeof v==="string")document.documentElement.style.setProperty(k,v);}}}
-function checkFill(){
-  if(!fills&&document.body){
-    const frame=window.innerHeight,same=Math.abs(parseFloat(getComputedStyle(document.body).minHeight)-frame)<1;
-    fills=same&&filled>0&&Math.abs(frame-filled)>=2;
-    filled=same?filled||frame:0;
-  }
-  document.documentElement.toggleAttribute("data-adi-no-fill",fills&&curMode==="inline");
+function applyCtx(ctx){if(!ctx||typeof ctx!=="object")return;if(ctx.displayMode)setMode(ctx.displayMode);if(ctx.theme==="dark"||ctx.theme==="light"){curTheme=ctx.theme;document.documentElement.dataset.theme=ctx.theme;document.documentElement.classList.toggle("dark",ctx.theme==="dark");document.documentElement.classList.toggle("light",ctx.theme==="light");document.documentElement.style.colorScheme=ctx.theme;themeListeners.forEach(fn=>{try{fn(curTheme);}catch(_){}});}const vars=ctx.styles&&ctx.styles.variables;if(vars&&typeof vars==="object"){for(const[k,v]of Object.entries(vars)){if(k.startsWith("--")&&typeof v==="string")document.documentElement.style.setProperty(k,v);}}}
+function setMode(mode){
+  if(mode===curMode)return;
+  const now=document.body?document.body.outerHTML:"";
+  asks=mode==="inline"&&!shorter&&now!==markup;
+  curMode=mode;markup=now;tallest=0;shorter=false;
 }
-function reportSize(){checkFill();const h=Math.ceil(Math.max(document.body?document.body.scrollHeight:0,44));const w=Math.ceil(document.documentElement?document.documentElement.scrollWidth:0);post({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{width:w,height:h}});}
+function checkFill(){
+  const body=document.body;if(fills||!body)return;
+  const frame=window.innerHeight,same=!body.style.minHeight.endsWith("px")&&Math.abs(parseFloat(getComputedStyle(body).minHeight)-frame)<1;
+  fills=same&&filled>0&&Math.abs(frame-filled)>=2;
+  filled=same?filled||frame:0;
+}
+function measure(noFill){
+  document.documentElement.toggleAttribute("data-adi-no-fill",noFill);
+  return Math.ceil(Math.max(document.body?document.body.scrollHeight:0,44));
+}
+function reportSize(){
+  checkFill();
+  const frame=window.innerHeight;
+  let h=measure(fills&&curMode==="inline");
+  asks=asks&&frame>${FIRST_FRAME_HEIGHT}&&Math.abs(h-frame)<2;
+  if(asks){h=${FIRST_FRAME_HEIGHT};setTimeout(()=>{if(asks)reportSize();},50);}
+  const w=Math.ceil(document.documentElement?document.documentElement.scrollWidth:0);
+  post({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{width:w,height:h}});
+}
+function checkSize(){
+  reportSize();
+  const frame=window.innerHeight;
+  if(curMode==="inline"||frame<tallest)return;
+  tallest=frame;
+  shorter=measure(fills)<frame-1;
+  measure(false);
+}
 function extractData(res){if(!res||typeof res!=="object")return null;if(res.structuredContent!==undefined)return res.structuredContent;const txt=Array.isArray(res.content)?res.content.filter(c=>c&&c.type==="text"&&typeof c.text==="string").map(c=>c.text).join("\\n"):"";if(txt){try{return JSON.parse(txt);}catch(_){}return txt;}return null;}
 function serializeForm(form,submitter){
   const out={};if(!form||!(form instanceof HTMLFormElement))return out;
@@ -784,10 +824,11 @@ let initialized=false,initInFlight=false,initAttempts=0,retryTimer=null,observed
 function observeSize(){
   if(!observed&&typeof ResizeObserver==="function"&&document.body){
     observed=true;
-    new ResizeObserver(reportSize).observe(document.body);
+    new ResizeObserver(checkSize).observe(document.body);
+    window.addEventListener("resize",checkSize);
   }
-  reportSize();
-  if(typeof requestAnimationFrame==="function")requestAnimationFrame(reportSize);
+  checkSize();
+  if(typeof requestAnimationFrame==="function")requestAnimationFrame(checkSize);
 }
 function startInit(){
   if(initialized||initInFlight)return;
@@ -813,7 +854,7 @@ window.addEventListener("message",(ev)=>{const m=ev.data;if(!m||typeof m!=="obje
 if(m.id!==undefined&&!m.method&&pending.has(m.id)){const e=pending.get(m.id);pending.delete(m.id);if(m.error)e.reject(new Error(m.error.message||"RPC error"));else e.resolve(m.result);return;}
 if(m.method==="ping"&&m.id!==undefined){post({jsonrpc:"2.0",id:m.id,result:{}});return;}
 if(m.method==="ui/notifications/host-ready"){if(!initialized)startInit();reportSize();return;}
-if(m.method==="ui/notifications/host-context-changed"){applyCtx(m.params);setTimeout(reportSize,0);}
+if(m.method==="ui/notifications/host-context-changed"){applyCtx(m.params);setTimeout(checkSize,0);}
 if(m.method==="ui/notifications/tool-input"&&m.params){curInput=m.params.arguments||{};}
 if(m.method==="ui/notifications/tool-result"&&m.params){curResult=m.params;curData=extractData(m.params);dataListeners.forEach(fn=>{try{fn(curData,curResult);}catch(_){}});setTimeout(reportSize,0);}
 });
