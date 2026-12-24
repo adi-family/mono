@@ -11,10 +11,16 @@
 //! how a journal gets pruned against its operator's wishes: `journal_max_rows = 0` misspelt, or
 //! written below `[placeholders]`, would leave the default limits in force, and the rows they
 //! delete cannot be brought back.
+//!
+//! `[routes]` has no list of keys to hold a line to, since a provider's prefix is the operator's
+//! to choose. There it is the value that is checked: one that is not an `http://` or `https://`
+//! URL stops the start as well, so `journal_max_rows = "0"` does not pass for a provider.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use adi_config::{Config, Result};
+use serde::de::{self, Deserializer, Unexpected, Visitor};
 use serde::{Deserialize, Serialize};
 
 /// The store module the settings file lives in: `~/.adi/mono/llm-gateway/`.
@@ -64,6 +70,7 @@ const DEFAULT_JOURNAL_MAX_AGE_DAYS: u64 = 30;
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// `prefix → upstream base`, e.g. `anthropic → https://api.anthropic.com`.
+    #[serde(deserialize_with = "read_routes")]
     pub routes: BTreeMap<String, String>,
     /// Bodies longer than this are journalled truncated, with a marker saying so.
     pub max_logged_body: usize,
@@ -112,6 +119,56 @@ impl Default for Settings {
     }
 }
 
+/// Reads `[routes]`, holding every value in it to being a [`Base`].
+fn read_routes<'de, D: Deserializer<'de>>(
+    table: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    let routes = BTreeMap::<String, Base>::deserialize(table)?;
+    Ok(routes
+        .into_iter()
+        .map(|(prefix, Base(base))| (prefix, base))
+        .collect())
+}
+
+/// A provider's base as the settings file spells it, refused unless it is a URL the gateway can
+/// forward to.
+///
+/// A type of its own rather than a check over the finished table, because the parser can only say
+/// which line an error is about when the error is raised while that line's value is being read.
+struct Base(String);
+
+impl<'de> Deserialize<'de> for Base {
+    fn deserialize<D: Deserializer<'de>>(value: D) -> std::result::Result<Self, D::Error> {
+        value.deserialize_str(BaseVisitor)
+    }
+}
+
+struct BaseVisitor;
+
+impl Visitor<'_> for BaseVisitor {
+    type Value = Base;
+
+    /// How every refusal ends, a number's included. Left to the default, that one says "expected a
+    /// string", which tells the operator of a misplaced journal limit to quote it, not to move it.
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "a provider's `http://` or `https://` URL, because every key under `[routes]` is a \
+             provider's prefix; a setting such as `journal_max_rows` goes above the first \
+             `[table]` header",
+        )
+    }
+
+    fn visit_str<E: de::Error>(self, base: &str) -> std::result::Result<Base, E> {
+        // The upstream client's own parser: a test for the two prefixes would refuse `HTTPS://`,
+        // which the client forwards to without complaint.
+        if reqwest::Url::parse(base).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+            Ok(Base(base.to_string()))
+        } else {
+            Err(E::invalid_value(Unexpected::Str(base), &self))
+        }
+    }
+}
+
 /// Where one request is bound: the provider that owns it, and the URL to send it to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
@@ -125,8 +182,8 @@ impl Settings {
     /// Load the settings, writing the defaults out on first run.
     ///
     /// # Errors
-    /// Fails if the file exists but is unreadable, malformed or holds a key the gateway does not
-    /// know, or if it cannot be created.
+    /// Fails if the file cannot be read or created, is malformed, or holds a key the gateway does
+    /// not know or a route whose base is not an `http://` or `https://` URL.
     pub fn load() -> Result<Self> {
         Config::open()
             .module(MODULE)
@@ -212,14 +269,18 @@ default_mode = ""
     /// The two lines that keep the whole journal.
     const KEEP_EVERYTHING: &str = "journal_max_rows = 0\njournal_max_age_days = 0\n";
 
-    /// What the gateway makes of a settings file with these contents. Each caller names a scratch
-    /// store of its own: the tests share a process, so one keyed on the pid alone would have them
-    /// deleting each other's file.
-    fn load(store: &str, contents: &str) -> Result<Settings> {
-        let root = std::env::temp_dir().join(format!(
+    /// Where a test keeps its scratch store. Each caller names one of its own: the tests share a
+    /// process, so one keyed on the pid alone would have them deleting each other's file.
+    fn scratch(store: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
             "adi-llm-gateway-config-{store}-{}",
             std::process::id()
-        ));
+        ))
+    }
+
+    /// What the gateway makes of a settings file with these contents.
+    fn load(store: &str, contents: &str) -> Result<Settings> {
+        let root = scratch(store);
         let file = Config::with_root(&root)
             .module(MODULE)
             .file::<Settings>(FILE);
@@ -262,11 +323,42 @@ default_mode = ""
         // Whichever of the two lines the parser reaches first.
         assert!(why.contains("unknown field `journal_max_"), "{why}");
 
-        // Between the tables they are read as routes, and a route's base is never a number.
+        // Between the tables they are read as routes. Quoting the numbers makes them the strings a
+        // route's base has to be, and has to change nothing.
         let (routes, placeholders) = OLDER_FILE.split_once("[placeholders]").unwrap();
-        let among_the_routes = format!("{routes}{KEEP_EVERYTHING}\n[placeholders]{placeholders}");
-        let why = refusal("limits-among-routes", &among_the_routes);
-        assert!(why.contains("journal_max_"), "{why}");
+        for limits in [KEEP_EVERYTHING, &KEEP_EVERYTHING.replace('0', "\"0\"")] {
+            let among_the_routes = format!("{routes}{limits}\n[placeholders]{placeholders}");
+            let why = refusal("limits-among-routes", &among_the_routes);
+            assert!(why.contains("| journal_max_"), "{why}");
+            assert!(why.contains("above the first `[table]` header"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_routes_base_has_to_be_a_url_the_gateway_can_forward_to() {
+        let with_base = |base: &str| format!("[routes]\nlocal = \"{base}\"\n");
+        for base in ["http://127.0.0.1:9000", "HTTPS://api.example.com/v2/"] {
+            let settings = load("route-base", &with_base(base)).unwrap();
+            assert_eq!(settings.routes["local"], base);
+        }
+        for base in ["", "api.example.com", "127.0.0.1:9000", "localhost:9000"] {
+            let why = refusal("route-base-refused", &with_base(base));
+            assert!(why.contains(&format!("| local = \"{base}\"")), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_file_a_first_start_writes_is_one_the_next_start_accepts() {
+        // The first start hands the defaults back without reading them, so one that this module
+        // refuses would only show at the second.
+        let root = scratch("first-start");
+        let file = Config::with_root(&root)
+            .module(MODULE)
+            .file::<Settings>(FILE);
+        file.load_or_create().unwrap();
+        let next = file.load();
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(next.unwrap().routes, settings().routes);
     }
 
     #[test]
