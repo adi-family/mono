@@ -6,7 +6,7 @@ Follow these rules for **all** data-loading views (GraphQL, REST, WebSocket live
 
 1. **Separate fetching from storage and reconciliation.**
    - Do not couple local caching to a single transport. Keep a transport-agnostic local model store (`createLocalListStore` in `frontend/src/lib/local-model-store.ts`, backed by `saved-results.ts`) that owns browser persistence and row reconciliation.
-   - Any producer — a GraphQL list query, a REST endpoint, a `/api/ws` push, a secondary single-item fetch (e.g. REST detail or live snapshot), or a local optimistic edit — writes through the same store (`replace`, `patchItem`, `upsertItem`, `removeItem`, `patchAllViews`) so browser storage always reflects the latest state.
+   - Any producer — a GraphQL list query, a REST endpoint, a `/api/ws` push, a secondary single-item fetch (e.g. REST detail or live snapshot), or a local optimistic edit — writes through the same store (`replace`, `patchItem`, `upsertItem`, `removeItem`, `patchAllViews`), which always holds the latest state. Browser storage can lag behind it: a view's first result is stored at once, later ones within five minutes or as soon as the page is left or hidden.
 
 2. **Instant first-paint from local state, then silent background refresh (SWR).**
    - Hydrate queries synchronously from browser storage via `persistedEndpointOptions` (`initialData` + `initialDataUpdatedAt`) so page reloads show the latest known state immediately before the server responds.

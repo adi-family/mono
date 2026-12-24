@@ -328,6 +328,7 @@ const SNIPPET_BASE_STYLE = `<style id="__adi-snippet-base">
   -webkit-font-smoothing:antialiased;
   font-variant-numeric:tabular-nums;
 }
+:root[data-adi-no-fill]>body{min-height:84px !important}
 :where(h1,h2,h3,h4){margin:0 0 8px;font-weight:600;line-height:1.3;letter-spacing:-0.01em;color:var(--color-text-primary)}
 :where(h1){font-size:16px}:where(h2){font-size:14.5px}:where(h3,h4){font-size:13.5px}
 :where(p){margin:0 0 10px;color:var(--color-text-primary)}:where(p:last-child){margin-bottom:0}
@@ -537,16 +538,32 @@ form[data-adi-submitted="true"] :where(input,select,textarea,fieldset){opacity:0
  * via `ResizeObserver`, wires declarative form/select/button chat triggers (`<form data-adi-chat>`,
  * `data-adi-prompt`, `data-adi-chat-on-change`, `data-adi-context-on-change`, `data-adi-send`,
  * `data-adi-context`) with settled confirmation receipts, and exposes `window.adiSnippet`.
+ *
+ * An inline frame is as tall as its body reports, and a body of `min-height: 100vh` is at least as
+ * tall as its frame, so the two could only ever grow. `checkFill` recognises such a `min-height`: no
+ * fixed one is within a pixel of two frame heights that are two or more apart. A report that finds
+ * it different from the frame starts over, since a frame also comes to match a fixed one that the
+ * app has changed. While the view is inline, 84px then take its place, the height that a frame
+ * starts with.
  */
 const ADI_SNIPPET_BOOTSTRAP = `<script>(function(){
 if(window.adiSnippet)return;
 let nextId=800000;const pending=new Map();
 const dataListeners=[];const themeListeners=[];
-let curData=null,curInput={},curResult=null,curTheme=document.documentElement.dataset.theme||"dark";
+let curData=null,curInput={},curResult=null,curTheme=document.documentElement.dataset.theme||"dark",curMode="inline";
+let filled=0,fills=false;
 function post(m){if(window.parent&&window.parent!==window)window.parent.postMessage(m,"*");}
 function req(method,params,timeoutMs){return new Promise((resolve,reject)=>{const id=nextId++;pending.set(id,{resolve,reject});post({jsonrpc:"2.0",id,method,params:params||{}});setTimeout(()=>{if(pending.has(id)){pending.delete(id);reject(new Error("Timed out: "+method));}},timeoutMs||45000);});}
-function applyCtx(ctx){if(!ctx||typeof ctx!=="object")return;if(ctx.theme==="dark"||ctx.theme==="light"){curTheme=ctx.theme;document.documentElement.dataset.theme=ctx.theme;document.documentElement.classList.toggle("dark",ctx.theme==="dark");document.documentElement.classList.toggle("light",ctx.theme==="light");document.documentElement.style.colorScheme=ctx.theme;themeListeners.forEach(fn=>{try{fn(curTheme);}catch(_){}});}const vars=ctx.styles&&ctx.styles.variables;if(vars&&typeof vars==="object"){for(const[k,v]of Object.entries(vars)){if(k.startsWith("--")&&typeof v==="string")document.documentElement.style.setProperty(k,v);}}}
-function reportSize(){const h=Math.ceil(Math.max(document.body?document.body.scrollHeight:0,44));const w=Math.ceil(document.documentElement?document.documentElement.scrollWidth:0);post({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{width:w,height:h}});}
+function applyCtx(ctx){if(!ctx||typeof ctx!=="object")return;if(ctx.displayMode)curMode=ctx.displayMode;if(ctx.theme==="dark"||ctx.theme==="light"){curTheme=ctx.theme;document.documentElement.dataset.theme=ctx.theme;document.documentElement.classList.toggle("dark",ctx.theme==="dark");document.documentElement.classList.toggle("light",ctx.theme==="light");document.documentElement.style.colorScheme=ctx.theme;themeListeners.forEach(fn=>{try{fn(curTheme);}catch(_){}});}const vars=ctx.styles&&ctx.styles.variables;if(vars&&typeof vars==="object"){for(const[k,v]of Object.entries(vars)){if(k.startsWith("--")&&typeof v==="string")document.documentElement.style.setProperty(k,v);}}}
+function checkFill(){
+  if(!fills&&document.body){
+    const frame=window.innerHeight,same=Math.abs(parseFloat(getComputedStyle(document.body).minHeight)-frame)<1;
+    fills=same&&filled>0&&Math.abs(frame-filled)>=2;
+    filled=same?filled||frame:0;
+  }
+  document.documentElement.toggleAttribute("data-adi-no-fill",fills&&curMode==="inline");
+}
+function reportSize(){checkFill();const h=Math.ceil(Math.max(document.body?document.body.scrollHeight:0,44));const w=Math.ceil(document.documentElement?document.documentElement.scrollWidth:0);post({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{width:w,height:h}});}
 function extractData(res){if(!res||typeof res!=="object")return null;if(res.structuredContent!==undefined)return res.structuredContent;const txt=Array.isArray(res.content)?res.content.filter(c=>c&&c.type==="text"&&typeof c.text==="string").map(c=>c.text).join("\\n"):"";if(txt){try{return JSON.parse(txt);}catch(_){}return txt;}return null;}
 function serializeForm(form,submitter){
   const out={};if(!form||!(form instanceof HTMLFormElement))return out;

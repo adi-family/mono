@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createContext, runInContext } from "node:vm";
 
 import type { ToolDto } from "./agents";
 import {
@@ -180,5 +181,126 @@ describe("ui-snippets helpers", () => {
     const fromDoctype = prepareSnippetHtml(doctypeScript);
     assert.ok(fromDoctype.indexOf(cspTag) > -1);
     assert.ok(fromDoctype.indexOf(cspTag) < fromDoctype.indexOf("<script>fetch"));
+  });
+});
+
+/**
+ * Runs the scripts of a prepared snippet on a stand-in for its document, of which only the height
+ * counts: that of the content or the body's `min-height`, whichever is more.
+ */
+function openSnippet(minHeight: string, content: number) {
+  const html = prepareSnippetHtml("<p>Order</p>");
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)![1];
+  /** The rule of the base style that overrides the body's own `min-height`, under a mark on the root. */
+  const [, mark, override] =
+    /:root\[([\w-]+)\]>body\{min-height:(\w+) !important\}/.exec(html) ?? [];
+  const marks = new Set<string>();
+  const view = { minHeight, frame: 84, reported: 0, layout, show, report };
+  let mode = "inline";
+  let seen = 0;
+  let onResize = () => {};
+  let onMessage: (event: object) => void = () => {};
+
+  const getComputedStyle = () => {
+    const value = marks.has(mark) ? override : view.minHeight;
+    return { minHeight: value.replace(/^(\d+)vh$/, (_, n) => `${(view.frame * n) / 100}px`) };
+  };
+  const bodyHeight = () => Math.max(parseFloat(getComputedStyle().minHeight), content);
+  /** As browsers do, tells the script about a new height of the body; the host takes an inline one. */
+  function layout(height = content) {
+    content = height;
+    for (let pass = 0; pass < 9 && seen !== bodyHeight(); pass += 1) {
+      seen = bodyHeight();
+      onResize();
+      if (mode === "inline") view.frame = Math.min(view.reported, 800);
+    }
+  }
+  function show(displayMode: string, frame: number) {
+    mode = displayMode;
+    view.frame = frame;
+    const method = "ui/notifications/host-context-changed";
+    onMessage({ data: { jsonrpc: "2.0", method, params: { displayMode } } });
+  }
+  function report() {
+    runInContext("adiSnippet.reportSize()", page);
+  }
+
+  const window = {
+    parent: {
+      postMessage(message: { method: string; params: { height: number } }) {
+        if (message.method.endsWith("size-changed")) view.reported = message.params.height;
+      },
+    },
+    get innerHeight() {
+      return view.frame;
+    },
+    getComputedStyle,
+    ResizeObserver: class {
+      constructor(run: () => void) {
+        onResize = run;
+      }
+      observe() {}
+    },
+    addEventListener(type: string, listener: typeof onMessage) {
+      if (type === "message") onMessage = listener;
+    },
+    setTimeout(run: () => void, delay: number) {
+      if (!delay) run();
+    },
+    document: {
+      readyState: "complete",
+      addEventListener() {},
+      documentElement: {
+        dataset: {},
+        toggleAttribute: (name: string, on: boolean) => (on ? marks.add(name) : marks.delete(name)),
+      },
+      body: {
+        get scrollHeight() {
+          return bodyHeight();
+        },
+      },
+    },
+  };
+  const page = createContext(Object.assign(window, { window }));
+  runInContext(script, page);
+  layout();
+  return view;
+}
+
+describe("the height that a snippet reports", () => {
+  it("is that of its content once a body of 100vh is inline again", () => {
+    const view = openSnippet("100vh", 1000);
+    assert.equal(view.frame, 800);
+    view.show("fullscreen", 868);
+    view.layout(120);
+    assert.equal(view.reported, 868);
+    view.show("inline", 800);
+    assert.equal(view.reported, 120);
+  });
+
+  it("is that of a new frame for a short body of 100vh, which fills a frame that is expanded", () => {
+    const view = openSnippet("100vh", 40);
+    for (const _ of ["once", "twice"]) {
+      assert.equal(view.reported, 84);
+      view.show("fullscreen", 868);
+      assert.equal(view.reported, 868);
+      view.show("inline", 84);
+    }
+    assert.equal(view.reported, 84);
+  });
+
+  it("stays that of a fixed min-height, also of one that the app raises step by step", () => {
+    for (const reportsAgain of [false, true]) {
+      const view = openSnippet("100px", 40);
+      for (const height of [200, 300, 400]) {
+        view.minHeight = `${height}px`;
+        view.layout();
+        if (reportsAgain) view.report();
+        assert.equal(view.reported, height);
+      }
+      view.show("fullscreen", 868);
+      view.show("inline", 400);
+      assert.equal(view.reported, 400);
+    }
   });
 });
