@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import { appApiBase } from "./app-api";
 import {
   buildFileBreadcrumbs,
   buildProjectQuickLinks,
@@ -23,7 +24,9 @@ import {
   projectsKey,
   projectTreeRows,
   projectWorkspacesKey,
+  readProjectFile,
   validateProjectSlug,
+  writeProjectFile,
   type Project,
   type ProjectRenamed,
 } from "./projects";
@@ -226,4 +229,31 @@ test("file path, breadcrumb, byte formatting, language, and quick link helpers",
       "/files/projects/alpha",
     ],
   );
+});
+
+test("a project file is read and saved on the machine that has it, and a refusal keeps its status", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  const asked: [string, unknown][] = [];
+  const message = "one.txt changed on disk";
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    asked.push([url, JSON.parse(String(init?.body))]);
+    return Response.json({ error: message }, { status: 409 });
+  }) as typeof fetch;
+
+  const refused = { name: "AppChatError", status: 409, message };
+  const file = { id: "alpha", path: "one.txt" };
+  await assert.rejects(readProjectFile("studio", file.id, file.path), refused);
+  await assert.rejects(writeProjectFile("studio", file.id, file.path, "text", "v1"), refused);
+  await assert.rejects(writeProjectFile(undefined, file.id, file.path, "text"), refused);
+  assert.deepEqual(asked, [
+    [`${appApiBase("studio")}/projects/file/read`, file],
+    [
+      `${appApiBase("studio")}/projects/file/write`,
+      { ...file, content: "text", base_version: "v1" },
+    ],
+    [`${appApiBase()}/projects/file/write`, { ...file, content: "text" }],
+  ]);
 });

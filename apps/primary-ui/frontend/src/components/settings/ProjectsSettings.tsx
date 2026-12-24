@@ -948,6 +948,32 @@ function LeaveFileDialog({ editor }: { editor: ReturnType<typeof useProjectFileE
   );
 }
 
+/** Why Save is off while `RefusedSave` asks. */
+const refusedReason = "Choose below what to do about the change on disk.";
+
+/** Says that the open file is no longer what was opened, and asks which version is to stay. */
+function RefusedSave({ editor }: { editor: ReturnType<typeof useProjectFileEditor> }) {
+  const { file, refused } = editor;
+  if (!file || !refused) return null;
+  const gone = file.original === null;
+  return (
+    <div data-slot="project-file-refused" className="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <p role="alert" className="text-muted-foreground text-sm">
+        This file {gone ? "was moved or deleted" : "changed on disk"} since it was opened, so your
+        changes were not saved.
+      </p>
+      <Button type="button" size="sm" variant="outline" onClick={() => void editor.save()}>
+        Save anyway
+      </Button>
+      {!gone && (
+        <Button type="button" size="sm" variant="outline" onClick={() => editor.open(file.path)}>
+          Load the version on disk
+        </Button>
+      )}
+    </div>
+  );
+}
+
 // ---- Workspaces & Hooks Tab ----------------------------------------------------------------
 
 function workspaceStatusBadge(status: string): {
@@ -1039,7 +1065,7 @@ function ProjectWorkspacesTab({
     },
     onError,
   });
-  const { file: hookFile, dirty: hookDirty, saving: hookSaving } = hookEditor;
+  const { file: hookFile, dirty: hookDirty, saving: hookSaving, refused: hookRefused } = hookEditor;
 
   function applyWorkspaces(next: WorkspacesState) {
     cache.setQueryData(projectWorkspacesKey(source, projectId), next);
@@ -1394,8 +1420,14 @@ function ProjectWorkspacesTab({
               <Button
                 type="button"
                 size="sm"
-                disabled={hookFile.loading || hookSaving || !hookDirty}
-                disabledReason={hookDirty ? "Saving hook script…" : "No unsaved changes."}
+                disabled={hookFile.loading || hookSaving || !hookDirty || hookRefused}
+                disabledReason={
+                  hookRefused
+                    ? refusedReason
+                    : hookDirty
+                      ? "Saving hook script…"
+                      : "No unsaved changes."
+                }
                 onClick={() => void hookEditor.save()}
               >
                 <Save className="size-3.5" aria-hidden="true" />
@@ -1407,7 +1439,8 @@ function ProjectWorkspacesTab({
               </Button>
             </div>
           </CardHeader>
-          <CardContent className="px-4">
+          <CardContent className="space-y-3 px-4">
+            <RefusedSave editor={hookEditor} />
             {hookFile.loading ? (
               <p className="text-muted-foreground py-6 text-sm">Loading hook script…</p>
             ) : (
@@ -1797,7 +1830,7 @@ function ProjectFilesTab({
     },
     onError,
   });
-  const { file: openFile, dirty, saving } = editor;
+  const { file: openFile, dirty, saving, refused } = editor;
 
   const filesQuery = useQuery({
     queryKey: projectFilesKey(source, projectId, dir),
@@ -1979,8 +2012,10 @@ function ProjectFilesTab({
                   <Button
                     type="button"
                     size="sm"
-                    disabled={openFile.loading || saving || !dirty}
-                    disabledReason={dirty ? "Saving file…" : "No unsaved changes."}
+                    disabled={openFile.loading || saving || !dirty || refused}
+                    disabledReason={
+                      refused ? refusedReason : dirty ? "Saving file…" : "No unsaved changes."
+                    }
                     onClick={() => void editor.save()}
                   >
                     <Save className="size-3.5" aria-hidden="true" />
@@ -1992,6 +2027,7 @@ function ProjectFilesTab({
                   </Button>
                 </div>
               </div>
+              <RefusedSave editor={editor} />
               {openFile.loading ? (
                 <p className="text-muted-foreground py-6 text-sm">Loading file…</p>
               ) : (

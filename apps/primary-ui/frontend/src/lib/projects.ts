@@ -1,5 +1,6 @@
 import type { CodeLanguage } from "@design-system/ui";
 
+import { request } from "./app-chat/wire";
 import { settingsRequest } from "./settings-api";
 
 /*
@@ -211,6 +212,8 @@ export type FileContent = {
   content: string;
   size: number;
   modified?: number | null;
+  /** Which content this is, for a save to say what it started from. An older machine has none. */
+  version?: string | null;
 };
 
 export type ProjectTab = "overview" | "services" | "workspaces" | "files";
@@ -351,15 +354,27 @@ export const readProjectHookLog = (
   signal?: AbortSignal,
 ) => settingsRequest<ProjectHookLog>(source, "/projects/hook/log", { id, name }, signal);
 
+/** Fails with an `AppChatError`, whose status is 404 if there is no such file. */
 export const readProjectFile = (source: string | undefined, id: string, path: string) =>
-  settingsRequest<FileContent>(source, "/projects/file/read", { id, path });
+  request("/projects/file/read", undefined, { id, path }, source) as Promise<FileContent>;
 
+/**
+ * With the version that the content was made from, the file is only replaced while it still has
+ * that version. Otherwise this fails with an `AppChatError` whose status is 409.
+ */
 export const writeProjectFile = (
   source: string | undefined,
   id: string,
   path: string,
   content: string,
-) => settingsRequest<FileContent>(source, "/projects/file/write", { id, path, content });
+  base_version?: string | null,
+) =>
+  request(
+    "/projects/file/write",
+    undefined,
+    { id, path, content, base_version },
+    source,
+  ) as Promise<FileContent>;
 
 // ---- Pure helpers --------------------------------------------------------------------------
 

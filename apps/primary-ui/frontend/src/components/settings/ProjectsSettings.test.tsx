@@ -114,6 +114,31 @@ async function openProject(context: TestContext, kind: keyof typeof editors) {
   const names = ["one", "two"];
   const disk = new Map(names.map((name) => [path(name), name]));
   const held = new Map<string, Promise<string | undefined>>();
+  /** What a save sends, and what it names as the version it started from. */
+  type Sent = { path: string; content: string; base_version?: string };
+  const saves: Sent[] = [];
+  /** An older machine neither answers versions nor compares them. */
+  let versions = true;
+  const versionOf = (content: string) => (versions ? `version of ${content}` : undefined);
+  function read(path: string): [number, object] {
+    const content = disk.get(path);
+    if (content === undefined) return [404, { error: `no such file or directory: ${path}` }];
+    return [200, { path, content, version: versionOf(content) }];
+  }
+  function write(sent: Sent): [number, object] {
+    const found = disk.get(sent.path);
+    const refused = (what: string): [number, object] => [
+      409,
+      { error: `${sent.path} ${what} since it was opened, so it was not saved` },
+    ];
+    if (versions && sent.base_version !== undefined) {
+      if (found === undefined) return refused("was moved or deleted");
+      if (found !== sent.content && versionOf(found) !== sent.base_version)
+        return refused("changed on disk");
+    }
+    disk.set(sent.path, sent.content);
+    return read(sent.path);
+  }
   const answers: Record<string, () => object> = {
     "/projects": () => ({ projects: [] }),
     [`/projects/${id}`]: () => ({ id, name: "P", created_at: 1, services: [], subprojects: [] }),
@@ -159,22 +184,25 @@ async function openProject(context: TestContext, kind: keyof typeof editors) {
     HTMLElement: FakeNode,
     async fetch(url: string, init?: RequestInit) {
       const request = url.slice(appApiBase().length);
-      const sent = JSON.parse(String(init?.body ?? "{}")) as { path: string; content: string };
-      let answer = answers[request]?.() ?? { path: sent.path, content: disk.get(sent.path) };
+      const sent = JSON.parse(String(init?.body ?? "{}")) as Sent;
+      const known = answers[request]?.();
+      let [status, answer] = known ? [200, known] : read(sent.path);
       const gate = held.get(`${request} ${sent.path}`);
       held.delete(`${request} ${sent.path}`);
       if (!gate) unanswered += 1;
+      if (request.endsWith("/write")) saves.push(sent);
       const error = await gate;
-      if (request.endsWith("/write") && !error) {
-        disk.set(sent.path, sent.content);
-        answer = sent;
+      if (error) [status, answer] = [500, { error }];
+      else if (request.endsWith("/write")) [status, answer] = write(sent);
+      function body() {
+        if (!gate) unanswered -= 1;
+        return answer;
       }
       return {
-        ok: !error,
-        async json() {
-          if (!gate) unanswered -= 1;
-          return error ? { error } : answer;
-        },
+        ok: status === 200,
+        status,
+        json: async () => body(),
+        text: async () => JSON.stringify(body()),
       };
     },
   };
@@ -241,6 +269,16 @@ async function openProject(context: TestContext, kind: keyof typeof editors) {
         ]
       );
     },
+    /** What the open editor says of a save that was refused, and then what it offers to do. */
+    refusal: () =>
+      body
+        .slot(panel)
+        ?.slot("project-file-refused")
+        ?.childNodes.map((node) => node.textContent),
+    canSave() {
+      const isSave = (node: FakeNode) => node.tagName === "button" && node.textContent === "Save";
+      return !("disabled" in body.slot(panel)!.find(isSave)!.attributes);
+    },
     notice: () => body.slot("project-detail-notice")?.textContent,
     error: () => body.slot("project-detail-error")?.textContent,
     dismissError: () =>
@@ -255,6 +293,14 @@ async function openProject(context: TestContext, kind: keyof typeof editors) {
   };
   const machine = {
     disk: (name: string) => disk.get(path(name)),
+    /** Does what an agent does behind the page's back: writes a file, or deletes it. */
+    change(name: string, content?: string) {
+      if (content === undefined) disk.delete(path(name));
+      else disk.set(path(name), content);
+    },
+    /** The versions that the saves so far have named. */
+    named: () => saves.map((sent) => sent.base_version),
+    becomeOlder: () => (versions = false),
     /**
      * Holds back the answer to the next read or write of a file until the returned function is
      * called, which makes it fail if it is given an error. A read finds what is there when it is
@@ -277,6 +323,13 @@ async function openProject(context: TestContext, kind: keyof typeof editors) {
     await page.click("Save");
     return answer;
   }
+  /** Saves an edit of the first file, to which an agent has done something since it was opened. */
+  async function saveOver(change?: string) {
+    await page.open("one");
+    await page.type("one, edited");
+    machine.change("one", change);
+    await page.click("Save");
+  }
 
   await step(() =>
     root.render(
@@ -289,7 +342,7 @@ async function openProject(context: TestContext, kind: keyof typeof editors) {
       </StrictMode>,
     ),
   );
-  return { page, machine, startSaving };
+  return { page, machine, startSaving, saveOver };
 }
 
 type Page = Awaited<ReturnType<typeof openProject>>["page"];
@@ -306,6 +359,16 @@ const notSaved = /without saving\?Your changes to this file will be lost\./;
 const notSavedYet =
   /before it is saved\?If the save fails, your changes to this file will be lost\./;
 const diskFull = "No space left on device";
+/** What an editor says and offers when the file is no longer what was opened. */
+const changed = [
+  "This file changed on disk since it was opened, so your changes were not saved.",
+  "Save anyway",
+  "Load the version on disk",
+];
+const deleted = [
+  "This file was moved or deleted since it was opened, so your changes were not saved.",
+  "Save anyway",
+];
 
 for (const kind of ["file", "hook"] as const) {
   const { path, saved, tabLabel } = editors[kind];
@@ -466,6 +529,217 @@ for (const kind of ["file", "hook"] as const) {
         assert.deepEqual(page.shows(), [path("one"), error ? "one" : "one, edited", "Saved"]);
         assert.equal(page.error(), error && `Failed to save “${path("one")}”: ${error}`);
       });
+
+  test(`a ${kind} that an agent wrote to since it was opened is not saved over`, async (context) => {
+    const { page, machine, saveOver } = await openProject(context, kind);
+    await saveOver("one, by an agent");
+    assert.equal(machine.disk("one"), "one, by an agent");
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Unsaved changes"]);
+    assert.deepEqual(page.refusal(), changed);
+    assert.equal(page.canSave(), false, "Save would not say which version it replaces");
+    assert.equal(page.error(), undefined);
+    assert.equal(page.notice(), undefined);
+
+    await page.type("one");
+    assert.deepEqual(page.shows(), [path("one"), "one", "Unsaved changes"], "it is an old version");
+    assert.deepEqual(page.refusal(), changed);
+    await page.type("one, by an agent");
+    assert.deepEqual(page.shows(), [path("one"), "one, by an agent", "Saved"]);
+    assert.equal(page.refusal(), undefined);
+  });
+
+  test(`Save anyway replaces the version of a ${kind} that was found then, and no later one`, async (context) => {
+    const { page, machine, saveOver } = await openProject(context, kind);
+    await saveOver("one, by an agent");
+    machine.change("one", "one, by an agent again");
+    await page.click("Save anyway");
+    assert.equal(machine.disk("one"), "one, by an agent again");
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Unsaved changes"]);
+    assert.deepEqual(page.refusal(), changed);
+
+    await page.click("Save anyway");
+    assert.equal(machine.disk("one"), "one, edited");
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Saved"]);
+    assert.equal(page.refusal(), undefined);
+    assert.equal(page.notice(), saved("one"));
+
+    await page.type("one, edited twice");
+    assert.equal(page.refusal(), undefined, "that was settled");
+    await page.click("Save");
+    assert.equal(machine.disk("one"), "one, edited twice");
+  });
+
+  test(`the version of a ${kind} on disk is only loaded once somebody agrees to lose the text`, async (context) => {
+    const { page, machine, saveOver } = await openProject(context, kind);
+    await saveOver("one, by an agent");
+    await page.click("Load the version on disk");
+    assert.match(page.question() ?? "", /^Reload “one/);
+    assert.match(page.question() ?? "", notSaved);
+    await page.cancel();
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Unsaved changes"]);
+    assert.deepEqual(page.refusal(), changed);
+
+    await page.click("Load the version on disk");
+    await page.confirm();
+    assert.deepEqual(page.shows(), [path("one"), "one, by an agent", "Saved"]);
+    assert.equal(page.refusal(), undefined);
+    await page.type("one, by both");
+    await page.click("Save");
+    assert.equal(machine.disk("one"), "one, by both");
+  });
+
+  test(`a ${kind} that was deleted since it was opened only comes back if somebody says so`, async (context) => {
+    const { page, machine, saveOver } = await openProject(context, kind);
+    await saveOver();
+    assert.equal(machine.disk("one"), undefined);
+    assert.deepEqual(page.refusal(), deleted);
+    assert.equal(page.canSave(), false);
+    await page.type("one");
+    assert.deepEqual(page.shows(), [path("one"), "one", "Unsaved changes"], "it is nowhere else");
+    await page.click("Close");
+    assert.match(page.question() ?? "", notSaved);
+    await page.cancel();
+
+    await page.click("Save anyway");
+    assert.equal(machine.disk("one"), "one");
+    assert.deepEqual(page.shows(), [path("one"), "one", "Saved"]);
+    assert.equal(page.refusal(), undefined);
+  });
+
+  test(`a ${kind} that was deleted and has been written again is not saved over either`, async (context) => {
+    const { page, machine, saveOver } = await openProject(context, kind);
+    await saveOver();
+    assert.deepEqual(page.refusal(), deleted);
+    machine.change("one", "one, by an agent");
+    await page.click("Save anyway");
+    assert.equal(machine.disk("one"), "one, by an agent");
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Unsaved changes"]);
+    assert.deepEqual(page.refusal(), changed);
+
+    await page.click("Save anyway");
+    assert.equal(machine.disk("one"), "one, edited");
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Saved"]);
+  });
+
+  test(`a save of a ${kind} names the version that was read or saved last`, async (context) => {
+    const { page, machine } = await openProject(context, kind);
+    await page.open("one");
+    for (const text of ["one, edited", "one, edited twice"]) {
+      await page.type(text);
+      await page.click("Save");
+      assert.deepEqual(page.shows(), [path("one"), text, "Saved"]);
+    }
+    assert.deepEqual(machine.named(), ["version of one", "version of one, edited"]);
+  });
+
+  test(`a ${kind} on a machine that knows no versions is saved as it always was`, async (context) => {
+    const { page, machine, saveOver } = await openProject(context, kind);
+    machine.becomeOlder();
+    await saveOver("one, by an agent");
+    assert.equal(machine.disk("one"), "one, edited");
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Saved"]);
+    assert.equal(page.refusal(), undefined);
+    assert.equal(page.notice(), saved("one"));
+    assert.deepEqual(machine.named(), [undefined]);
+  });
+
+  test(`what is typed while a save of a ${kind} is being refused is what Save anyway saves`, async (context) => {
+    const { page, machine, startSaving } = await openProject(context, kind);
+    const answer = await startSaving();
+    machine.change("one", "one, by an agent");
+    await page.type("one, edited twice");
+    const answerRead = machine.hold("read", "one");
+    await answer();
+    assert.equal(page.refusal(), undefined, "it is not known yet what Save anyway would replace");
+    await page.type("one, edited three times");
+    await answerRead();
+    assert.deepEqual(page.shows(), [path("one"), "one, edited three times", "Unsaved changes"]);
+    assert.deepEqual(page.refusal(), changed);
+    await page.click("Save anyway");
+    assert.equal(machine.disk("one"), "one, edited three times");
+    assert.deepEqual(page.shows(), [path("one"), "one, edited three times", "Saved"]);
+  });
+
+  test(`leaving a ${kind} during a save that is then refused still waits for an answer`, async (context) => {
+    const { page, machine, startSaving } = await openProject(context, kind);
+    const answer = await startSaving();
+    machine.change("one", "one, by an agent");
+    await page.open("two");
+    assert.match(page.question() ?? "", notSavedYet);
+    await answer();
+    assert.match(page.question() ?? "", notSaved);
+    await page.cancel();
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Unsaved changes"]);
+    assert.deepEqual(page.refusal(), changed);
+
+    await page.open("two");
+    await page.confirm();
+    assert.deepEqual(page.shows(), [path("two"), "two", "Saved"]);
+    assert.equal(page.refusal(), undefined);
+    assert.equal(machine.disk("one"), "one, by an agent");
+  });
+
+  const refusedLate = `Failed to save “${path("one")}”: ${path("one")} changed on disk since it was opened, so it was not saved`;
+
+  for (const left of ["another one was opened", "it was left with its tab"])
+    for (const refusedFirst of [false, true])
+      test(`a save of a ${kind} that is refused after ${left}${refusedFirst ? ", before what is there was read," : ""} is reported`, async (context) => {
+        const { page, machine, startSaving } = await openProject(context, kind);
+        const answer = await startSaving();
+        machine.change("one", "one, by an agent");
+        const answerRead = refusedFirst ? machine.hold("read", "one") : undefined;
+        if (refusedFirst) await answer();
+        if (left === "another one was opened") {
+          await page.openInstead("two");
+          await page.type("two, edited");
+        } else {
+          await page.goTo("Overview");
+          await page.goTo(tabLabel);
+        }
+        assert.equal(page.error(), undefined);
+        await (answerRead ?? answer)();
+        assert.equal(page.error(), refusedLate);
+        assert.equal(page.refusal(), undefined);
+        assert.deepEqual(
+          page.shows(),
+          left === "another one was opened"
+            ? [path("two"), "two, edited", "Unsaved changes"]
+            : undefined,
+        );
+      });
+
+  test(`a ${kind} is read again only once its save is answered, also if an earlier one ended meanwhile`, async (context) => {
+    const { page, machine, startSaving } = await openProject(context, kind);
+    const answer = await startSaving();
+    machine.change("one", "one, by an agent");
+    const answerRead = machine.hold("read", "one");
+    await answer();
+    await page.openInstead("one");
+    await page.type("one, by both");
+    const answerSecond = machine.hold("write", "one");
+    await page.click("Save");
+    await answerRead();
+    await page.openInstead("one");
+    assert.deepEqual(page.shows(), [path("one"), undefined, "Saved"], "it is still loading");
+    await answerSecond();
+    assert.deepEqual(page.shows(), [path("one"), "one, by both", "Saved"]);
+  });
+
+  test(`a ${kind} that cannot be read after a refused save keeps its text and can be saved again`, async (context) => {
+    const { page, machine, startSaving } = await openProject(context, kind);
+    const answer = await startSaving();
+    machine.change("one", "one, by an agent");
+    const answerRead = machine.hold("read", "one");
+    await answer();
+    await answerRead("the machine is restarting");
+    assert.equal(page.error(), refusedLate);
+    assert.equal(page.refusal(), undefined, "nothing is offered that could replace it unseen");
+    assert.deepEqual(page.shows(), [path("one"), "one, edited", "Unsaved changes"]);
+
+    await page.click("Save");
+    assert.equal(machine.disk("one"), "one, by an agent");
+    assert.deepEqual(page.refusal(), changed);
+  });
 }
 
 test("an error that was dismissed is shown again when the same thing fails again", async (context) => {
