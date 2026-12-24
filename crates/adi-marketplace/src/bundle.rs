@@ -365,8 +365,9 @@ enum Relanded {
 /// # Errors
 /// [`Error::BadSpec`] / [`Error::BadAddress`] for a malformed address, [`Error::UnknownSource`] /
 /// [`Error::NotSynced`] / [`Error::UnknownApp`] for a bundle that is not cached, whatever
-/// [`BundleEntry::validate`] refuses, [`Error::Git`] for a clone failure, [`Error::CarriesRust`]
-/// for a repository that ships Rust under a kind directory, [`Error::UnknownElement`] when a
+/// [`BundleEntry::validate`] refuses, [`Error::Store`] / [`Error::Io`] when there is a ledger here
+/// already and it cannot be read, [`Error::Git`] for a clone failure, [`Error::CarriesRust`] for a
+/// repository that ships Rust under a kind directory, [`Error::UnknownElement`] when a
 /// single-element address names nothing the tree carries, [`Error::EmptyBundle`] when the tree
 /// carries nothing installable at all, and [`Error::Config`] when an element that landed cannot be
 /// recorded, which ends the call there. Every other way *one element* can fail is not one of these
@@ -389,6 +390,10 @@ pub fn install(
     {
         return Err(Error::UnknownProject(id.clone()));
     }
+    // Asked before the clone moves, so that an install over a ledger nobody here can read changes
+    // nothing. Asked again below for what it says: reaching the pin can take a while, and another
+    // install of this bundle may have recorded an element by then.
+    load_ledger(market, &addr.marketplace, &addr.slug, scope)?;
 
     let clone_dir = bundle_dir(market, &addr.marketplace, &addr.slug, scope);
     let Standing { pin, behind } = ensure_clone(
@@ -446,7 +451,7 @@ pub fn install(
         return Err(Error::EmptyBundle(entry.slug.clone()));
     }
 
-    let mut ledger = read_ledger(market, &addr.marketplace, &addr.slug, scope)
+    let mut ledger = load_ledger(market, &addr.marketplace, &addr.slug, scope)?
         .unwrap_or_else(|| Ledger::fresh(&addr.marketplace, &addr.slug, &entry, &pin));
 
     // decision (ADI-MONO-237): a publisher's `project/config.toml` may set `require_project`,
@@ -755,11 +760,12 @@ impl Renames {
 /// [`crate::install::update`], by its own dashboard id, unchanged.
 ///
 /// # Errors
-/// [`Error::BundleNotInstalled`] when nothing is installed from this address yet, whatever
-/// [`entry_of`] and [`BundleEntry::validate`] refuse, [`Error::Git`] when the internal clone cannot
-/// be moved onto the pin, and [`Error::Config`] when an element that landed cannot be recorded,
-/// which ends the call there. Anything one element's own relanding can fail on is reported in that
-/// element's own [`ElementUpdateOutcome::note`] instead — the rest of the ledger still updates.
+/// [`Error::BundleNotInstalled`] when nothing is installed from this address yet, [`Error::Store`] /
+/// [`Error::Io`] when its ledger cannot be read, whatever [`entry_of`] and
+/// [`BundleEntry::validate`] refuse, [`Error::Git`] when the internal clone cannot be moved onto
+/// the pin, and [`Error::Config`] when an element that landed cannot be recorded, which ends the
+/// call there. Anything one element's own relanding can fail on is reported in that element's own
+/// [`ElementUpdateOutcome::note`] instead — the rest of the ledger still updates.
 pub fn update(
     market: &Marketplace,
     marketplace: &str,
@@ -768,7 +774,7 @@ pub fn update(
     force: &[(Kind, &str)],
 ) -> Result<BundleUpdated> {
     let config = market.config();
-    let mut ledger = read_ledger(market, marketplace, slug, scope)
+    let mut ledger = load_ledger(market, marketplace, slug, scope)?
         .ok_or_else(|| Error::BundleNotInstalled(marketplace.to_string(), slug.to_string()))?;
     let entry = entry_of(config, marketplace, slug)?;
     entry.validate()?;
@@ -903,8 +909,9 @@ pub fn update(
 /// [`Error::BadAddress`] when `spec` names the whole bundle rather than one element (there is no
 /// marketplace-wide uninstall verb), [`Error::BundleNotInstalled`] when nothing is installed from
 /// this bundle, [`Error::ElementNotInstalled`] when the address names nothing in the ledger,
-/// [`Error::EmbeddingInUse`] for an embedding backend a consumer still resolves through, and
-/// [`Error::Store`] for anything else the owning store refused.
+/// [`Error::Store`] / [`Error::Io`] when the ledger cannot be read, [`Error::EmbeddingInUse`] for an
+/// embedding backend a consumer still resolves through, and [`Error::Store`] for anything else the
+/// owning store refused.
 pub fn uninstall_element(
     market: &Marketplace,
     spec: &str,
@@ -914,7 +921,7 @@ pub fn uninstall_element(
     let Some(target) = &addr.element else {
         return Err(Error::BadAddress(spec.to_string()));
     };
-    let mut ledger = read_ledger(market, &addr.marketplace, &addr.slug, scope)
+    let mut ledger = load_ledger(market, &addr.marketplace, &addr.slug, scope)?
         .ok_or_else(|| Error::BundleNotInstalled(addr.marketplace.clone(), addr.slug.clone()))?;
     let idx = ledger
         .position_addressed(target)
@@ -993,11 +1000,9 @@ pub fn uninstall_element(
         delete_ledger(market, &addr.marketplace, &addr.slug, scope);
         let _ = std::fs::remove_dir_all(bundle_dir(market, &addr.marketplace, &addr.slug, scope));
         let _ = std::fs::remove_dir_all(services_dir(market, &addr.marketplace, &addr.slug, scope));
-        // The bundle's own directories go only once no install of it remains — another project's
-        // copy keeps its clone where it is.
-        if ledgers(market, &addr.marketplace, &addr.slug).is_empty() {
-            let _ = std::fs::remove_dir_all(bundle_root(market, &addr.marketplace, &addr.slug));
-        }
+        // Fails unless it is empty, which is the point: another project's copy keeps its clone
+        // where it is, whether or not this build can read the ledger that goes with it.
+        let _ = std::fs::remove_dir(bundle_root(market, &addr.marketplace, &addr.slug));
     } else {
         write_ledger(market, &addr.marketplace, &addr.slug, scope, &ledger)?;
     }
@@ -1023,9 +1028,9 @@ pub fn uninstall_element(
 ///
 /// # Errors
 /// [`Error::BadAddress`] when `spec` does not name one `service` element, [`Error::BundleNotInstalled`]
-/// / [`Error::ElementNotInstalled`] when the address does not name an installed service, and
-/// [`Error::Store`] when the target hive.yaml cannot be read or written, or already names something
-/// under this service's key.
+/// / [`Error::ElementNotInstalled`] when the address does not name an installed service,
+/// [`Error::Store`] / [`Error::Io`] when the ledger cannot be read, and [`Error::Store`] when the
+/// target hive.yaml cannot be read or written, or already names something under this service's key.
 pub fn start_service(market: &Marketplace, spec: &str, scope: &Scope) -> Result<ServiceStarted> {
     let addr = Address::parse(spec)?;
     let Some(target) = &addr.element else {
@@ -1035,7 +1040,7 @@ pub fn start_service(market: &Marketplace, spec: &str, scope: &Scope) -> Result<
         return Err(Error::BadAddress(spec.to_string()));
     }
     let name = target.name.clone().unwrap_or_default();
-    let ledger = read_ledger(market, &addr.marketplace, &addr.slug, scope)
+    let ledger = load_ledger(market, &addr.marketplace, &addr.slug, scope)?
         .ok_or_else(|| Error::BundleNotInstalled(addr.marketplace.clone(), addr.slug.clone()))?;
     let Some(ledger_el) = ledger.find(Kind::Service, &name) else {
         return Err(Error::ElementNotInstalled(spec.to_string()));
@@ -1649,7 +1654,9 @@ fn legacy_ledger_raw_name(marketplace: &str, slug: &str) -> String {
     format!("{INSTALLS_DIR}/{marketplace}/{slug}.json")
 }
 
-/// Read one install's ledger, or `None` for a scope nothing has installed into yet.
+/// Read one install's ledger, or `None` for a scope nothing has installed into yet — and for one
+/// whose ledger is there and cannot be read, so this is for listing what is installed. A caller
+/// about to change it has to tell the two apart, and asks `load_ledger`.
 #[must_use]
 pub fn read_ledger(
     market: &Marketplace,
@@ -1657,33 +1664,67 @@ pub fn read_ledger(
     slug: &str,
     scope: &Scope,
 ) -> Option<Ledger> {
+    load_ledger(market, marketplace, slug, scope).ok().flatten()
+}
+
+/// [`read_ledger`] for a caller about to change what is installed: a ledger that cannot be read is
+/// an error, because taking it for an install that never happened starts a new one over it, and
+/// what the old one listed belongs to nobody from then on.
+///
+/// Version skew is the ordinary way to get one. [`Kind`] refuses a name it does not know, so after
+/// a downgrade a single element of a newer kind makes the whole ledger unreadable.
+///
+/// # Errors
+/// [`Error::Io`] when the file cannot be read, and [`Error::Store`] when this build cannot make
+/// sense of what is in it. Both name the file.
+fn load_ledger(
+    market: &Marketplace,
+    marketplace: &str,
+    slug: &str,
+    scope: &Scope,
+) -> Result<Option<Ledger>> {
     let module = market.config().module(crate::MODULE);
-    let bytes = match module
-        .read_raw(&ledger_raw_name(marketplace, slug, scope))
-        .ok()?
-    {
-        Some(bytes) => bytes,
-        // A ledger written before installs had a scope: one per bundle, and global by
-        // construction. Migrated in place the first time anything reads it, so the rest of this
-        // module only ever has one shape to think about.
-        None if !scope.is_project() => {
-            let bytes = module
-                .read_raw(&legacy_ledger_raw_name(marketplace, slug))
-                .ok()??;
-            if module
-                .write_raw(&ledger_raw_name(marketplace, slug, scope), &bytes)
-                .is_ok()
-            {
-                let _ = std::fs::remove_file(
-                    module.raw_path(&legacy_ledger_raw_name(marketplace, slug)),
-                );
-                migrate_legacy_clone(market, marketplace, slug);
+    let load = |name: &str| -> Result<Option<(Ledger, Vec<u8>)>> {
+        let path = module.raw_path(name);
+        let bytes = match module.read_raw(name) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            Err(adi_config::Error::Io(e)) => {
+                let why = format!("reading {}: {e}", path.display());
+                return Err(Error::Io(std::io::Error::new(e.kind(), why)));
             }
-            bytes
-        }
-        None => return None,
+            Err(e) => return Err(e.into()),
+        };
+        let ledger = serde_json::from_slice(&bytes).map_err(|e| {
+            Error::Store(format!(
+                "{} is the record of what this bundle has installed, and this build cannot read \
+                 it: {e}. Nothing was changed. A newer ADI may have written it — update ADI, then \
+                 try again",
+                path.display()
+            ))
+        })?;
+        Ok(Some((ledger, bytes)))
     };
-    serde_json::from_slice(&bytes).ok()
+
+    let scoped = ledger_raw_name(marketplace, slug, scope);
+    if let Some((ledger, _)) = load(&scoped)? {
+        return Ok(Some(ledger));
+    }
+    if scope.is_project() {
+        return Ok(None);
+    }
+    // A ledger written before installs had a scope: one per bundle, and global by construction.
+    // Migrated in place the first time anything reads it, so the rest of this module only ever has
+    // one shape to think about.
+    let legacy = legacy_ledger_raw_name(marketplace, slug);
+    let Some((ledger, bytes)) = load(&legacy)? else {
+        return Ok(None);
+    };
+    if module.write_raw(&scoped, &bytes).is_ok() {
+        let _ = std::fs::remove_file(module.raw_path(&legacy));
+        migrate_legacy_clone(market, marketplace, slug);
+    }
+    Ok(Some(ledger))
 }
 
 /// Move a pre-scope clone (`bundles/<marketplace>/<slug>/.git`) down one level into the global
@@ -1709,8 +1750,8 @@ fn migrate_legacy_clone(market: &Marketplace, marketplace: &str, slug: &str) {
     let _ = std::fs::rename(&staging, root.join(Scope::Global.key()));
 }
 
-/// Every install of one bundle on this machine, in a stable order: the global one first (it is the
-/// one that existed before scopes did), then each project's by id.
+/// Every install of one bundle on this machine whose ledger can be read, in a stable order: the
+/// global one first (it is the one that existed before scopes did), then each project's by id.
 #[must_use]
 pub fn ledgers(market: &Marketplace, marketplace: &str, slug: &str) -> Vec<(Scope, Ledger)> {
     let module = market.config().module(crate::MODULE);
@@ -1765,7 +1806,10 @@ fn write_ledger(
 fn delete_ledger(market: &Marketplace, marketplace: &str, slug: &str, scope: &Scope) {
     let module = market.config().module(crate::MODULE);
     let _ = std::fs::remove_file(module.raw_path(&ledger_raw_name(marketplace, slug, scope)));
-    let _ = std::fs::remove_file(module.raw_path(&legacy_ledger_raw_name(marketplace, slug)));
+    // A ledger still at the pre-scope path is the global install's, whichever project is leaving.
+    if !scope.is_project() {
+        let _ = std::fs::remove_file(module.raw_path(&legacy_ledger_raw_name(marketplace, slug)));
+    }
 }
 
 /// Where [`ensure_clone`] left the permanent clone.
@@ -3636,6 +3680,25 @@ mod tests {
         .expect("binary");
     }
 
+    /// Leaves the ledger of `slug` in `scope` as some other build could have written it, and
+    /// answers where it is.
+    fn rewrite_elements(
+        market: &Marketplace,
+        slug: &str,
+        scope: &Scope,
+        edit: impl FnOnce(&mut Vec<serde_json::Value>),
+    ) -> PathBuf {
+        let path = market
+            .config()
+            .module(crate::MODULE)
+            .raw_path(&ledger_raw_name("adi", slug, scope));
+        let bytes = std::fs::read(&path).expect("ledger");
+        let mut ledger: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        edit(ledger["elements"].as_array_mut().expect("elements"));
+        std::fs::write(&path, serde_json::to_vec(&ledger).expect("encode")).expect("write");
+        path
+    }
+
     /// Runs `call`, then puts the store back to what a process killed in the middle of it leaves
     /// behind: as it was while `call` was downloading the binary at `artifact`, which holds `bytes`
     /// from then on.
@@ -5154,16 +5217,11 @@ mod tests {
 
     /// Rewrite the global ledger of `slug` as a build that kept no commit per element writes it.
     fn forget_element_commits(market: &Marketplace, slug: &str) {
-        let module = market.config().module(crate::MODULE);
-        let name = ledger_raw_name("adi", slug, &Scope::Global);
-        let bytes = module.read_raw(&name).expect("read").expect("ledger");
-        let mut ledger: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-        for element in ledger["elements"].as_array_mut().expect("elements") {
-            element.as_object_mut().expect("element").remove("commit");
-        }
-        module
-            .write_raw(&name, &serde_json::to_vec(&ledger).expect("encode"))
-            .expect("write");
+        rewrite_elements(market, slug, &Scope::Global, |elements| {
+            for element in elements {
+                element.as_object_mut().expect("element").remove("commit");
+            }
+        });
     }
 
     #[test]
@@ -5857,7 +5915,7 @@ mod tests {
         .expect("uninstall");
         assert!(done.bundle_removed);
         assert!(read_ledger(&market, "adi", "uninst-last-bundle", &Scope::Global).is_none());
-        assert!(!bundle_dir_of(&market, "uninst-last-bundle").exists());
+        assert!(!bundle_root(&market, "adi", "uninst-last-bundle").exists());
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 
@@ -6716,6 +6774,174 @@ mod tests {
                 .join(".git")
                 .is_dir(),
             "the clone moved with it"
+        );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    // MARK: a ledger that is there and cannot be read
+
+    /// What a newer build that knows one more kind leaves for this one after a downgrade.
+    fn record_an_unknown_kind(market: &Marketplace, slug: &str, scope: &Scope) -> PathBuf {
+        rewrite_elements(market, slug, scope, |elements| {
+            elements.push(serde_json::json!({
+                "kind": "hologram", "name": "teapot", "id": "teapot", "fingerprint": ""
+            }));
+        })
+    }
+
+    #[test]
+    fn a_ledger_of_a_newer_build_stops_every_call_that_would_write_it() {
+        let (market, repo, first) = fixture("newer-ledger", "newer-ledger", |root| {
+            write_agent(root, "sales-bot", "");
+            write_service(root, "redis");
+        });
+        unwrap_bundle(
+            install(&market, "adi/newer-ledger", "", false, &Scope::Global).expect("install"),
+        );
+        let ledger = record_an_unknown_kind(&market, "newer-ledger", &Scope::Global);
+        let recorded = std::fs::read(&ledger).expect("ledger");
+        advance(&market, "newer-ledger", &repo, |root| {
+            write_agent(root, "sales-bot", "tags = [\"second\"]\n");
+        });
+
+        let global = &Scope::Global;
+        for (call, answer) in [
+            (
+                "install",
+                install(&market, "adi/newer-ledger", "", false, global).map(drop),
+            ),
+            (
+                "update",
+                update(&market, "adi", "newer-ledger", global, &[]).map(drop),
+            ),
+            (
+                "start",
+                start_service(&market, "adi/newer-ledger/services/redis", global).map(drop),
+            ),
+            (
+                "uninstall",
+                uninstall_element(&market, "adi/newer-ledger/agents/sales-bot", global).map(drop),
+            ),
+        ] {
+            let err = answer.expect_err(call);
+            assert!(matches!(err, Error::Store(_)), "{call}: {err:?}");
+            assert!(
+                err.to_string().contains(&ledger.display().to_string()),
+                "{call} names the file to look at: {err}"
+            );
+        }
+
+        assert_eq!(std::fs::read(&ledger).expect("ledger"), recorded);
+        assert_eq!(
+            git::head(&bundle_dir_of(&market, "newer-ledger")).as_deref(),
+            Some(first.as_str()),
+            "refused before the clone moved"
+        );
+        let agents = adi_agents::Agents::with_config(market.config().clone());
+        assert!(agents.get("sales-bot").expect("get").is_some());
+        assert!(
+            agents.get("sales-bot-2").expect("get").is_none(),
+            "the agent on record is not installed a second time beside itself"
+        );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Not a file at all is what stands in here for every read that fails: too many files open, a
+    /// disk that errors, a file somebody else owns.
+    #[test]
+    fn a_ledger_that_cannot_be_opened_is_not_an_install_that_never_happened() {
+        let (market, ..) = fixture("closed-ledger", "closed-ledger", |root| {
+            write_agent(root, "sales-bot", "");
+        });
+        unwrap_bundle(
+            install(&market, "adi/closed-ledger", "", false, &Scope::Global).expect("install"),
+        );
+        let ledger = market
+            .config()
+            .module(crate::MODULE)
+            .raw_path(&ledger_raw_name("adi", "closed-ledger", &Scope::Global));
+        std::fs::remove_file(&ledger).expect("ledger");
+        std::fs::create_dir(&ledger).expect("something else in its place");
+
+        for answer in [
+            install(&market, "adi/closed-ledger", "", false, &Scope::Global).map(drop),
+            update(&market, "adi", "closed-ledger", &Scope::Global, &[]).map(drop),
+        ] {
+            let err = answer.expect_err("nobody can say what is installed");
+            assert!(matches!(err, Error::Io(_)), "{err:?}");
+            assert!(
+                err.to_string().contains(&ledger.display().to_string()),
+                "{err}"
+            );
+        }
+        let agents = adi_agents::Agents::with_config(market.config().clone());
+        assert!(agents.get("sales-bot-2").expect("get").is_none());
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// The last element of one install takes the bundle's directories with it once no other install
+    /// is left, and one whose ledger cannot be read is still an install: `update` reads its clone.
+    #[test]
+    fn uninstalling_one_scope_keeps_the_clone_of_another_with_an_unreadable_ledger() {
+        for global_goes in [true, false] {
+            let (market, ..) = fixture("newer-sibling", "newer-sibling", |root| {
+                write_tool(root, "pager");
+            });
+            let project = project_scope(&market, "Beside it");
+            for scope in [&Scope::Global, &project] {
+                unwrap_bundle(
+                    install(&market, "adi/newer-sibling", "", false, scope).expect("install"),
+                );
+            }
+            let (gone, kept) = if global_goes {
+                (&Scope::Global, &project)
+            } else {
+                (&project, &Scope::Global)
+            };
+            record_an_unknown_kind(&market, "newer-sibling", kept);
+
+            let done = uninstall_element(&market, "adi/newer-sibling/tools/pager", gone)
+                .expect("uninstall");
+            assert!(done.bundle_removed);
+            assert!(!bundle_dir(&market, "adi", "newer-sibling", gone).exists());
+            assert!(
+                bundle_dir(&market, "adi", "newer-sibling", kept)
+                    .join(".git")
+                    .is_dir(),
+                "{kept:?} is still installed"
+            );
+            let _ = std::fs::remove_dir_all(market.config().root());
+        }
+    }
+
+    #[test]
+    fn a_pre_scope_ledger_that_cannot_be_read_stays_where_it_is() {
+        let (market, ..) = fixture("newer-legacy", "newer-legacy", |root| {
+            write_agent(root, "sales-bot", "");
+        });
+        let module = market.config().module(crate::MODULE);
+        let name = legacy_ledger_raw_name("adi", "newer-legacy");
+        module.write_raw(&name, b"{ \"half\":").expect("ledger");
+        let legacy = module.raw_path(&name);
+
+        let err = install(&market, "adi/newer-legacy", "", false, &Scope::Global)
+            .expect_err("nobody can say what is installed");
+        assert!(
+            err.to_string().contains(&legacy.display().to_string()),
+            "{err}"
+        );
+        let agents = adi_agents::Agents::with_config(market.config().clone());
+        assert!(agents.get("sales-bot").expect("get").is_none());
+
+        // It is the global install's record, so one in a project comes and goes beside it.
+        let project = project_scope(&market, "Beside it");
+        unwrap_bundle(install(&market, "adi/newer-legacy", "", false, &project).expect("install"));
+        let done = uninstall_element(&market, "adi/newer-legacy/agents/sales-bot", &project)
+            .expect("uninstall");
+        assert!(done.bundle_removed);
+        assert_eq!(
+            std::fs::read(&legacy).ok().as_deref(),
+            Some(b"{ \"half\":".as_slice())
         );
         let _ = std::fs::remove_dir_all(market.config().root());
     }
