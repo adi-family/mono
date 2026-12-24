@@ -19,6 +19,13 @@ pub(crate) const LOCAL_ZONE: &str = "adi";
 
 pub(crate) const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The `error` of the 404 the router in `main.rs` answers for an `/api` path it has no route for.
+///
+/// A handler's 404 means the route exists and the thing asked for does not, so this text is the
+/// only evidence that a node predates an endpoint. It is compared with what nodes on other
+/// versions send, and every build so far sends exactly this: it is wire format, not prose.
+const UNKNOWN_ENDPOINT: &str = "no such API endpoint";
+
 #[derive(Debug)]
 pub(crate) struct CallError {
     pub(crate) status: u16,
@@ -93,7 +100,23 @@ pub(crate) async fn get_bytes(
     auth: &str,
     timeout: std::time::Duration,
 ) -> Result<(String, Vec<u8>), CallError> {
-    let gateway = adi_mesh::gateway::configured_addr();
+    get_bytes_at(
+        adi_mesh::gateway::configured_addr(),
+        node,
+        path,
+        auth,
+        timeout,
+    )
+    .await
+}
+
+async fn get_bytes_at(
+    gateway: std::net::SocketAddr,
+    node: &str,
+    path: &str,
+    auth: &str,
+    timeout: std::time::Duration,
+) -> Result<(String, Vec<u8>), CallError> {
     let host = format!("{APP_SERVICE}.{node}.{MESH_ZONE}");
     crate::ensure_tls_provider();
     let client = reqwest::Client::builder()
@@ -127,11 +150,7 @@ pub(crate) async fn get_bytes(
     let html = content_type.starts_with("text/html");
     let body = response.text().await.unwrap_or_default();
     Err(CallError {
-        status: if status == 401 || status == 404 {
-            status
-        } else {
-            502
-        },
+        status: relayed_status(status, html),
         message: refusal(node, path, status, html, &body),
     })
 }
@@ -258,9 +277,25 @@ async fn call_at(
     }
     debug!(%node, %path, status, "node: the node refused");
     Err(CallError {
-        status: if status == 401 { 401 } else { 502 },
+        status: relayed_status(status, html),
         message: refusal(node, path, status, html, &body),
     })
+}
+
+/// The status a caller is given for a node's answer that was not a `200`.
+///
+/// A 4xx from the node's own API is the answer to the request (a file that is not there, a stale
+/// lease epoch, a refused grant), and callers branch on it: the lease worker re-unlocks on
+/// 404/409, a custom chat starts a fresh run on 404. A route the node lacks stays a 404 too,
+/// because that is the only status some of primary-ui's fallbacks for older nodes accept. An HTML
+/// page is a gateway reporting that the request never reached that API, and a 5xx is the node
+/// failing; from here both are a bad gateway.
+fn relayed_status(status: u16, html: bool) -> u16 {
+    match status {
+        401 => 401,
+        400..=499 if !html => status,
+        _ => 502,
+    }
 }
 
 fn unreachable(node: &str, gateway: std::net::SocketAddr, e: &reqwest::Error) -> CallError {
@@ -296,13 +331,13 @@ fn refusal(node: &str, path: &str, status: u16, html: bool, body: &str) -> Strin
              paired, that its mesh daemon is up, and that it has granted this machine `http:app`"
         );
     }
-    if status == 404 {
+    let said = serde_json::from_str::<ApiError>(body).ok().map(|e| e.error);
+    if status == 404 && said.as_deref() == Some(UNKNOWN_ENDPOINT) {
         return format!(
             "{node} has no {path} endpoint — its adi is older than this one, so update it first"
         );
     }
-    let detail = serde_json::from_str::<ApiError>(body)
-        .map_or_else(|_| body.chars().take(300).collect(), |e| e.error);
+    let detail = said.unwrap_or_else(|| body.chars().take(300).collect());
     if detail.trim().is_empty() {
         format!("{node} answered {status}")
     } else {
@@ -459,8 +494,36 @@ mod tests {
         assert!(page.contains("paired"), "{page}");
         assert!(!page.contains("password"), "{page}");
 
-        let old = refusal("laptop-b", "/api/dashboards/import", 404, false, "");
+        let old = refusal(
+            "laptop-b",
+            "/api/dashboards/import",
+            404,
+            false,
+            r#"{"ok":false,"error":"no such API endpoint"}"#,
+        );
         assert!(old.contains("update it"), "{old}");
+
+        let missing = refusal(
+            "laptop-b",
+            "/api/fs/read",
+            404,
+            false,
+            r#"{"ok":false,"error":"no such file or directory: notes/new.md"}"#,
+        );
+        assert!(
+            missing.contains("no such file or directory: notes/new.md"),
+            "{missing}"
+        );
+        assert!(
+            !missing.contains("update it"),
+            "a missing file is not a reason to update the node: {missing}"
+        );
+
+        let bare = refusal("laptop-b", "/api/fs/read", 404, false, "");
+        assert!(
+            !bare.contains("update it"),
+            "a 404 that does not name the router proves nothing about the node's version: {bare}"
+        );
 
         let json = refusal(
             "laptop-b",
@@ -470,6 +533,29 @@ mod tests {
             r#"{"ok":false,"error":"the bundle is too large"}"#,
         );
         assert!(json.contains("the bundle is too large"), "{json}");
+    }
+
+    #[test]
+    fn a_nodes_own_4xx_keeps_its_status_and_nothing_else_does() {
+        for status in [400, 403, 404, 405, 409, 413, 415, 422, 429] {
+            assert_eq!(relayed_status(status, false), status);
+        }
+        assert_eq!(relayed_status(401, false), 401);
+        assert_eq!(
+            relayed_status(401, true),
+            401,
+            "a refused password is one whatever the body is typed as"
+        );
+        for status in [400, 404, 502, 503] {
+            assert_eq!(
+                relayed_status(status, true),
+                502,
+                "an HTML {status} is the gateway's page, not the node's answer"
+            );
+        }
+        for status in [204, 302, 500, 502, 503, 504] {
+            assert_eq!(relayed_status(status, false), 502, "{status}");
+        }
     }
 
     /// Capture the request head from a real socket to check what reqwest sends.
@@ -634,6 +720,146 @@ mod tests {
             "an error page is not an error message: {}",
             refused.message
         );
+    }
+
+    /// A gateway that relays this one answer to whatever it is asked.
+    async fn answering(
+        status: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let gateway = listener.local_addr().expect("addr");
+        tokio::spawn(one_request(listener, status, content_type, body));
+        gateway
+    }
+
+    /// What a caller of `path` is handed when the gateway relays this one answer.
+    async fn refused_with(
+        status: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+        path: &str,
+    ) -> CallError {
+        call_at(
+            answering(status, content_type, body).await,
+            "laptop-b",
+            reqwest::Method::GET,
+            path,
+            &basic_auth(None, "hunter2"),
+            None,
+            CONTROL_TIMEOUT,
+        )
+        .await
+        .expect_err("anything but a 200 is a refusal")
+    }
+
+    #[tokio::test]
+    async fn a_file_the_node_does_not_have_is_not_found_rather_than_a_bad_gateway() {
+        let refused = refused_with(
+            "404 Not Found",
+            "application/json; charset=utf-8",
+            r#"{"ok":false,"error":"no such file or directory: notes/new.md"}"#,
+            "/api/fs/git-base",
+        )
+        .await;
+
+        assert_eq!(refused.status, 404, "{}", refused.message);
+        assert_eq!(
+            refused.message,
+            "laptop-b answered 404: no such file or directory: notes/new.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_the_node_lacks_is_a_404_in_the_words_the_ui_matches() {
+        let refused = refused_with(
+            "404 Not Found",
+            "application/json; charset=utf-8",
+            r#"{"ok":false,"error":"no such API endpoint"}"#,
+            "/api/graphql",
+        )
+        .await;
+
+        // primary-ui reads "this node is too old to be asked" from the status (`loadTaskDetail`,
+        // `isRemoteGraphqlUnavailableFrame`) and from these words (`isUnsupportedCustomChatsError`),
+        // so both are pinned.
+        assert_eq!(refused.status, 404, "{}", refused.message);
+        assert_eq!(
+            refused.message,
+            "laptop-b has no /api/graphql endpoint — its adi is older than this one, so update it \
+             first"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conflict_on_the_node_reaches_the_caller_as_a_conflict() {
+        let refused = refused_with(
+            "409 Conflict",
+            "application/json; charset=utf-8",
+            r#"{"ok":false,"error":"unknown epoch, re-unlock"}"#,
+            "/api/leases/renew",
+        )
+        .await;
+
+        assert_eq!(
+            refused.status, 409,
+            "the lease worker re-unlocks on a 404 or a 409 and on nothing else: {}",
+            refused.message
+        );
+        assert_eq!(
+            refused.message,
+            "laptop-b answered 409: unknown epoch, re-unlock"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_local_gateways_own_400_page_is_not_relayed_as_the_callers_mistake() {
+        let refused = refused_with(
+            "400 Bad Request",
+            "text/html; charset=utf-8",
+            "<html>not a fleet hostname</html>",
+            "/api/fleet",
+        )
+        .await;
+
+        assert_eq!(refused.status, 502, "{}", refused.message);
+        assert!(refused.message.contains("paired"), "{}", refused.message);
+    }
+
+    #[tokio::test]
+    async fn a_binary_read_is_refused_with_the_nodes_own_status_and_reason() {
+        for (path, line, body, status, message) in [
+            (
+                "/api/dashboards/nosh/icon",
+                "404 Not Found",
+                r#"{"ok":false,"error":"no dashboard icon"}"#,
+                404,
+                "laptop-b answered 404: no dashboard icon",
+            ),
+            (
+                "/api/system/diagnose/download/report.tar.gz",
+                "403 Forbidden",
+                r#"{"ok":false,"error":"access denied: missing permission `system:diagnose`"}"#,
+                403,
+                "laptop-b answered 403: access denied: missing permission `system:diagnose`",
+            ),
+        ] {
+            let refused = get_bytes_at(
+                answering(line, "application/json; charset=utf-8", body).await,
+                "laptop-b",
+                path,
+                &basic_auth(None, "hunter2"),
+                CONTROL_TIMEOUT,
+            )
+            .await
+            .expect_err("anything but a 200 is a refusal");
+
+            assert_eq!(refused.status, status, "{}", refused.message);
+            assert_eq!(refused.message, message);
+        }
     }
 
     #[test]
