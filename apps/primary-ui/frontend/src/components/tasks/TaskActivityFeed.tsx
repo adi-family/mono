@@ -27,6 +27,7 @@ import {
   taskConversationsKey,
   taskDetailKey,
   tasksWorkspaceKey,
+  wholeTaskKey,
   type TaskActivity,
   type TaskComment,
   type TaskConversation,
@@ -126,6 +127,8 @@ export function TaskActivityFeed({
     await addTaskComment(source, row.id, noteText);
     void queryClient.invalidateQueries({ queryKey: tasksWorkspaceKey(source) });
     void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
+    // A comment moves the task's `updated_at`, and an edit waits for a read as recent as the list.
+    void queryClient.invalidateQueries({ queryKey: wholeTaskKey(source, row.id) });
   }
 
   async function handleDeleteComment(commentId: string) {

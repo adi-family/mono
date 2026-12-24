@@ -81,6 +81,11 @@ class FakeServer {
     completeTask: ({ id, result }: { id: string; result?: unknown }) =>
       this.change(id, { status: "done", effective: "done", result }),
     updateTask: ({ input: { id, ...changes } }: { input: StoredTask }) => this.change(id, changes),
+    addTaskComment: ({ id, body }: { id: string; body: string }) => {
+      // It counts as a change of the task, as it does on a node.
+      this.change(id, {});
+      return [{ id: "c1", taskId: id, body, createdAt: 1_700_000_000 }];
+    },
   };
 
   readonly fetch = async (url: string, init?: RequestInit) => {
@@ -203,7 +208,7 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
   const globals: Record<string, unknown> = {
     IS_REACT_ACT_ENVIRONMENT: true,
     document,
-    window: { HTMLIFrameElement: class {}, clearTimeout },
+    window: { HTMLIFrameElement: class {}, clearTimeout, getSelection: () => null },
     HTMLElement: class {},
     // The page then reads over HTTP, as it does while `/api/ws` is down.
     WebSocket: undefined,
@@ -277,6 +282,19 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
     async select(id: string) {
       const row = get(`a row ${id}`, (node) => node.attributes["data-task-id"] === id);
       await act(async () => row.props.onClick({}));
+      await server.settle();
+    },
+    /** Types a comment on the selected task and sends it with Enter. */
+    async comment(text: string) {
+      await button("Add note").click();
+      const input = get(
+        "a field for a comment",
+        (node) => node.attributes["aria-label"] === "Add a plain note",
+      );
+      input.appendChild(document.createTextNode(text));
+      const event = { currentTarget: input, nativeEvent: {}, preventDefault() {} };
+      await act(async () => input.props.onInput(event));
+      await act(async () => input.props.onKeyDown({ ...event, key: "Enter" }));
       await server.settle();
     },
     async search(text: string) {
@@ -415,6 +433,15 @@ test("a task opened again is not edited from the details it had last time", asyn
   await answer();
   await page.click("Edit task…");
   assert.equal(page.details(), "Ask the pilot station");
+});
+
+test("a task can still be edited after a comment on it", async (context) => {
+  const server = new FakeServer(store());
+  const page = await openTasks(context, server, "/tasks/T-1");
+  await page.comment("The office is closed until Monday");
+  assert.equal(server.asksFor("AddTaskComment"), 1);
+  await page.click("More actions");
+  assert.equal(page.offers("Edit task…"), true);
 });
 
 test("saved details are shown and found at once", async (context) => {
