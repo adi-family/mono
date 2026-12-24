@@ -11,9 +11,30 @@
 //! Writes use `O_APPEND` on daily-rotated files so short-lived CLI commands and concurrent HTTP
 //! workers never contend on a database lock and never stall a request if logging fails.
 //! Set `ADI_ACCESS_LOG=0` (or `off`/`false`) to disable recording.
+//!
+//! # One file, appended to from both sides of a privilege boundary
+//!
+//! The root front door and the user's own processes share a day's file, and whichever of them
+//! writes first after UTC midnight creates it. Left as root made it (`root`, `0644`), the file
+//! refuses every later append from `adi-app` and the CLI, and [`record`] discards that error by
+//! design — a whole day of `api` and `cli` records gone without a trace. So when root is the one
+//! to create the day's file, or the directory itself on a fresh store, it hands it to the owner
+//! of the directory it created it in.
+//!
+//! That is a `chown` by root inside a directory somebody else can write, which is why it is
+//! confined to what this very call brought into existence and goes through an open descriptor,
+//! never a path. `create_new` cannot return the target of a link planted at the day's name; a
+//! `chown` of whatever that name leads to would give the target away. A file that already
+//! existed is appended to and never re-owned.
+//!
+//! What this does not do is pin the directory it creates in. That directory is found by name to
+//! create in it and by name again to read its owner, and the name is the store owner's to
+//! re-point in between. Binding the two lookups takes `openat`, which std does not expose, so the
+//! rule keeps a planted link from costing anybody else a file; it is not a defence against the
+//! store's owner.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -190,11 +211,9 @@ impl AccessLog {
     /// Returns an I/O or serialization error if the directory cannot be created or the line cannot
     /// be appended.
     pub fn write(&self, entry: &AccessEntry) -> std::io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(daily_filename(SystemTime::now()));
         let mut line = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
         line.push(b'\n');
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = open_day_file(&self.dir, &daily_filename(SystemTime::now()))?;
         file.write_all(&line)
     }
 
@@ -213,6 +232,121 @@ pub fn record(entry: &AccessEntry) {
         return;
     }
     let _ = AccessLog::open().write(entry);
+}
+
+/// Open `dir/name` for appending, creating the file — and `dir` — on the first write of the day.
+///
+/// Whatever this call creates is handed to the owner of the directory it was created in, and
+/// nothing that already existed is: see this module's header.
+fn open_day_file(dir: &Path, name: &str) -> io::Result<File> {
+    let path = dir.join(name);
+    match open_existing(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        opened => return opened,
+    }
+    if create_dir_if_missing(dir)? {
+        give_new_dir_to_parent_owner(dir);
+    }
+    let (file, created) = create_or_open(&path)?;
+    if created {
+        give_to_owner_of(dir, &file);
+    }
+    Ok(file)
+}
+
+fn open_existing(path: &Path) -> io::Result<File> {
+    OpenOptions::new().append(true).open(path)
+}
+
+/// Create `path`, or open it when another writer created it first; `true` only for the former.
+///
+/// `create_new` is `O_EXCL`, so `true` means a file that did not exist a moment ago and that no
+/// link at `path` led to — the only kind of file that is ever re-owned. A dangling link there is
+/// reported as existing and then fails to open, rather than being created through.
+fn create_or_open(path: &Path) -> io::Result<(File, bool)> {
+    match OpenOptions::new().append(true).create_new(true).open(path) {
+        Ok(file) => Ok((file, true)),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok((open_existing(path)?, false)),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`fs::create_dir_all`], reporting whether this call is the one that created `dir` itself.
+fn create_dir_if_missing(dir: &Path) -> io::Result<bool> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => Ok(true),
+        Err(_) if dir.is_dir() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The `(uid, gid)` something this process has just created should be given to, from the uid that
+/// owns it now and the owner of the directory it was created in.
+///
+/// `Some` only for what root created in a directory root does not own: the front door, a root
+/// daemon whose `HOME` is the login user's, writing into that user's store. Every other writer
+/// either is the directory's owner already or has no privilege to give a file away.
+#[cfg(unix)]
+fn handoff(created_by: u32, dir_owner: u32, dir_group: u32) -> Option<(u32, u32)> {
+    (created_by == 0 && dir_owner != 0).then_some((dir_owner, dir_group))
+}
+
+/// Hand `created`, something this process has just made inside `dir`, to that directory's owner.
+///
+/// Through the open handle, so that what is re-owned is the thing that was made and not whatever
+/// its name leads to by now. Best-effort like the rest of [`record`]: a file left with root costs
+/// the user's processes a day of records, which is no reason to also drop the line about to be
+/// written.
+fn give_to_owner_of(dir: &Path, created: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, fchown};
+
+        // `metadata`, not `symlink_metadata`: a directory that is a link is judged by where it
+        // leads. The link itself belongs to whoever planted it.
+        let (Ok(created_meta), Ok(dir_meta)) = (created.metadata(), fs::metadata(dir)) else {
+            return;
+        };
+        if let Some((uid, gid)) = handoff(created_meta.uid(), dir_meta.uid(), dir_meta.gid()) {
+            let _ = fchown(created, Some(uid), Some(gid));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, created);
+}
+
+/// Hand a log directory this process has just created to the owner of the directory it sits in.
+fn give_new_dir_to_parent_owner(dir: &Path) {
+    #[cfg(unix)]
+    if let (Some(parent), Some(handle)) = (dir.parent(), real_dir_at(dir)) {
+        give_to_owner_of(parent, &handle);
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// A handle on the directory `path` names: `None` when the name leads there through a link, or
+/// to anything but a directory.
+///
+/// `mkdir` returns no descriptor, so re-owning a directory this process has just made means going
+/// back to it by name — in a parent that is the user's, where the name may lead somewhere else by
+/// now. `lchown` would re-own whatever that is, a hard link to somebody else's file included. A
+/// handle checked to be the very directory `lstat` finds under the name can be at most another
+/// directory its parent's owner could already replace.
+#[cfg(unix)]
+fn real_dir_at(path: &Path) -> Option<File> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let at_path = fs::symlink_metadata(path).ok()?;
+    if !at_path.is_dir() {
+        return None;
+    }
+    let handle = File::open(path).ok()?;
+    let opened = handle.metadata().ok()?;
+    ((opened.dev(), opened.ino()) == (at_path.dev(), at_path.ino())).then_some(handle)
 }
 
 /// Returns `false` when `ADI_ACCESS_LOG` is explicitly set to `0`, `false`, or `off`, or when
@@ -486,6 +620,202 @@ mod tests {
         assert!(parsed["_time"].as_str().unwrap().ends_with('Z'));
         assert!(parsed["_msg"].as_str().unwrap().contains("app.adi"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A day pinned in the past, so a test that plants a file by name cannot miss the name the
+    /// code under test opens when the run straddles UTC midnight.
+    const DAY_FILE: &str = "access-2024-02-29.jsonl";
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("adi-access-log-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn entry(action: &str) -> AccessEntry {
+        AccessEntry::cli("adi-cli", &[action.to_owned()], 0, 1, None)
+    }
+
+    /// The `action` of every line in `dir`, oldest file first. Every file, because a test that
+    /// writes through the wall clock may straddle UTC midnight and leave two.
+    fn actions(dir: &Path) -> Vec<String> {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        files.sort();
+        let mut actions = Vec::new();
+        for file in files {
+            for line in fs::read_to_string(&file).expect("read day file").lines() {
+                let parsed: Value = serde_json::from_str(line).expect("valid json line");
+                actions.push(parsed["action"].as_str().expect("action").to_owned());
+            }
+        }
+        actions
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_what_root_created_in_somebody_elses_directory_is_handed_over() {
+        // The front door's first record of the day, in the user's store.
+        assert_eq!(handoff(0, 501, 20), Some((501, 20)));
+        // Root's own directory: there is nobody to hand it to.
+        assert_eq!(handoff(0, 0, 0), None);
+        // Created by the directory's owner: already theirs.
+        assert_eq!(handoff(501, 501, 20), None);
+        // Created by an unprivileged user who does not own the directory: a `chown` that
+        // process has no privilege for.
+        assert_eq!(handoff(502, 501, 20), None);
+        assert_eq!(handoff(501, 0, 0), None);
+    }
+
+    #[test]
+    fn a_second_write_appends_to_the_file_the_first_one_created() {
+        let tmp = scratch("append");
+        let log = AccessLog::with_dir(tmp.join("mono").join("access-log"));
+
+        log.write(&entry("first"))
+            .expect("the write that creates the directory and the file");
+        log.write(&entry("second"))
+            .expect("the write that finds them");
+
+        assert_eq!(actions(log.dir()), ["first", "second"]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_directory_is_reported_created_only_by_the_call_that_made_it() {
+        let tmp = scratch("mkdir");
+        let dir = tmp.join("mono").join("access-log");
+
+        assert!(create_dir_if_missing(&dir).expect("create with its parents"));
+        assert!(!create_dir_if_missing(&dir).expect("find it there"));
+
+        let file = tmp.join("a-file");
+        fs::write(&file, b"").expect("write");
+        assert!(
+            create_dir_if_missing(&file).is_err(),
+            "a file where the directory belongs is neither created nor found"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A new directory is re-owned through a handle, and the handle must be the directory itself:
+    /// between `mkdir` and here its name can be swapped for a link to somebody else's directory,
+    /// or for a hard link to somebody else's file.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_directory_found_under_its_own_name_is_opened_for_the_hand_over() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tmp = scratch("real-dir");
+        let dir = tmp.join("access-log");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let handle = real_dir_at(&dir).expect("a directory under its own name");
+        assert_eq!(
+            handle.metadata().expect("fstat").ino(),
+            fs::metadata(&dir).expect("stat").ino()
+        );
+
+        let link = tmp.join("link-to-a-directory");
+        std::os::unix::fs::symlink(&dir, &link).expect("symlink");
+        assert!(real_dir_at(&link).is_none(), "followed a link");
+
+        let file = tmp.join("a-file");
+        fs::write(&file, b"").expect("write");
+        assert!(real_dir_at(&file).is_none(), "took a file for a directory");
+
+        assert!(real_dir_at(&tmp.join("gone")).is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The first write of the day, raced and lost: this writer saw no file, and by the time it
+    /// went to create one somebody else had. It appends to theirs without taking it for its own,
+    /// since only a file reported as created is ever handed over.
+    #[test]
+    fn a_writer_that_loses_the_race_to_create_the_file_appends_to_the_winners() {
+        let tmp = scratch("lost-race");
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let path = tmp.join(DAY_FILE);
+
+        let (mut winner, created) = create_or_open(&path).expect("create");
+        assert!(created);
+        winner.write_all(b"winner\n").expect("append");
+
+        let (mut loser, created) = create_or_open(&path).expect("open the winner's file");
+        assert!(!created);
+        loser.write_all(b"loser\n").expect("append");
+
+        assert_eq!(fs::read_to_string(&path).expect("read"), "winner\nloser\n");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn writers_racing_for_the_first_line_of_the_day_all_land() {
+        const WRITERS: usize = 8;
+        let tmp = scratch("first-line");
+        let log = AccessLog::with_dir(tmp.join("access-log"));
+        let line_up = std::sync::Barrier::new(WRITERS);
+
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    line_up.wait();
+                    log.write(&entry("raced")).expect("write");
+                });
+            }
+        });
+
+        assert_eq!(actions(log.dir()), ["raced"; WRITERS]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// What makes the hand-over safe to do as root: the file it re-owns is one `create_new` made,
+    /// and `create_new` refuses a link somebody planted at the day's path. Opening that path
+    /// with `create(true)` instead follows the link and creates its target, wherever that is.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_at_the_days_path_is_never_created_through() {
+        let tmp = scratch("planted-link");
+        let dir = tmp.join("access-log");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let elsewhere = tmp.join("somebody-elses-file");
+        std::os::unix::fs::symlink(&elsewhere, dir.join(DAY_FILE)).expect("symlink");
+
+        let opened = open_day_file(&dir, DAY_FILE);
+
+        assert!(
+            !elsewhere.exists(),
+            "the link was followed and its target created"
+        );
+        assert!(opened.is_err(), "a dangling link is not a day file");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The planted link the hand-over must not fall for: one that leads to a file that exists.
+    /// It is appended through, and reported as not created — re-own it and root has given away
+    /// whatever the link points at.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_file_reached_through_a_link_is_appended_to_not_created() {
+        let tmp = scratch("live-link");
+        let dir = tmp.join("access-log");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let elsewhere = tmp.join("somebody-elses-file");
+        fs::write(&elsewhere, b"theirs\n").expect("write");
+        let path = dir.join(DAY_FILE);
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+
+        let (mut file, created) = create_or_open(&path).expect("open through the link");
+        file.write_all(b"ours\n").expect("append");
+
+        assert!(!created);
+        assert_eq!(
+            fs::read_to_string(&elsewhere).expect("read"),
+            "theirs\nours\n"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
