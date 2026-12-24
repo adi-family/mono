@@ -275,8 +275,9 @@ block for a container). Ports have their own pair: `GET /api/ports`, panel
 `/settings/ports-manager`.
 
 There's no dedicated CLI for day-to-day hive management — the panel and the API are it. The
-daemon itself is invoked as `adi-hive [path-to-hive.yaml]`, but that's for an alternate config or
-a test run; a normal install runs it under `launchd`/`systemd`, never by hand.
+daemon itself is invoked as `adi-hive [path-to-hive.yaml]` (its only flags are `--help` and
+`--version`), but that's for an alternate config or a test run; a normal install runs it under
+`launchd`/`systemd`, never by hand.
 
 **No per-service log files.** A script runner's stdout/stderr is inherited straight from the hive
 process that spawned it — nothing captures it separately — so it lands wherever that particular

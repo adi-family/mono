@@ -174,6 +174,10 @@ adi-hive
 adi-hive ./hive.yaml
 ```
 
+The path is the only argument. `--help` and `--version` print and exit, and anything else is
+refused with exit code 2. A config that does not exist is no error: adi-hive warns, and has
+nothing to route or to launch until there is one.
+
 The front-door `127.0.0.53:80` needs root — to bind `:80`, and on macOS to alias
 `127.0.0.53` onto `lo0` first (adi-hive runs `ifconfig lo0 alias` for you). Each bind
 is independent and non-fatal: a failure is logged and skipped, so an unprivileged run

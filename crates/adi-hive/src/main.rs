@@ -6,8 +6,10 @@
 //! tick; every routing decision it makes comes from the library, so the mesh gateway resolves
 //! hostnames through exactly the same table.
 
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,17 +22,75 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+/// The release this was built from, or else the workspace version: the same rule as
+/// `adi_update::BUILT_VERSION`, so that `adi-mono --version` gives the same answer.
+const VERSION: &str = match option_env!("ADI_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+const USAGE: &str = "\
+adi-hive — route *.adi hosts to local services, and run those services
+
+USAGE:
+    adi-hive [CONFIG]
+
+ARGS:
+    CONFIG      the hive.yaml to run; defaults to ~/.adi/mono/hive/hive.yaml
+
+OPTIONS:
+    -h, --help  show this message
+    --version   show the version";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// To run the daemon on this config.
+    Run(PathBuf),
+    Help,
+    Version,
+    /// This argument is nothing adi-hive knows.
+    Unknown(OsString),
+}
+
+/// Read the arguments, less the program's own name.
+///
+/// Anything but a single path has to stop here. The daemon goes on without a config that it cannot
+/// find, so it would take a flag for the name of one, and run on its defaults until it is killed.
+fn asked(args: impl IntoIterator<Item = OsString>) -> Asked {
+    let mut path = None;
+    for arg in args {
+        match arg.to_str() {
+            Some("-h" | "--help") => return Asked::Help,
+            Some("--version") => return Asked::Version,
+            _ if path.is_some() || arg.as_encoded_bytes().starts_with(b"-") => {
+                return Asked::Unknown(arg);
+            }
+            _ => path = Some(PathBuf::from(arg)),
+        }
+    }
+    Asked::Run(path.unwrap_or_else(config::default_config_path))
+}
+
+fn main() -> anyhow::Result<ExitCode> {
+    match asked(std::env::args_os().skip(1)) {
+        Asked::Run(path) => run(path)?,
+        Asked::Help => println!("{USAGE}"),
+        Asked::Version => println!("adi-hive {VERSION}"),
+        Asked::Unknown(arg) => {
+            eprintln!("adi-hive: unexpected argument {}\n\n{USAGE}", arg.display());
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run(path: PathBuf) -> anyhow::Result<()> {
     // launchd starts a service with 256 descriptors, and here every open connection holds two.
     // First thing, because every service launched from here inherits the limit in force.
     let fd_limit = adi_osext::raise_fd_limit();
     adi_hive::logging::init_tracing();
-
-    // A missing config is not fatal: fall back to built-in defaults so the daemon still runs.
-    let path = std::env::args()
-        .nth(1)
-        .map_or_else(config::default_config_path, PathBuf::from);
 
     // Settle "is someone already serving this config?" *before* loading it. The load walks every
     // imported project, which is far too expensive to spend on a start that cannot succeed: under
@@ -55,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
 
     warn_if_config_is_user_writable(&path);
 
+    // A missing config is not fatal: fall back to built-in defaults so the daemon still runs.
     let mut hive = if path.exists() {
         info!(path = %path.display(), "loading hive config");
         Hive::load(&path)?
@@ -554,6 +615,34 @@ mod tests {
             registry_path: registry.to_path_buf(),
             ..adi_ports_manager::Config::default()
         })
+    }
+
+    /// Only a path, or nothing at all, may start the daemon.
+    #[test]
+    fn a_flag_is_not_taken_for_a_config() {
+        let asked = |args: &[&str]| asked(args.iter().map(OsString::from));
+        let run = |path: &str| Asked::Run(path.into());
+        assert_eq!(asked(&[]), Asked::Run(config::default_config_path()));
+        assert_eq!(asked(&["./hive.yaml"]), run("./hive.yaml"));
+        assert_eq!(asked(&["/no such/hive.yaml"]), run("/no such/hive.yaml"));
+
+        for args in [&["-h"][..], &["--help"], &["hive.yaml", "--help"]] {
+            assert_eq!(asked(args), Asked::Help, "{args:?}");
+        }
+        assert_eq!(asked(&["--version"]), Asked::Version);
+
+        for (args, unknown) in [
+            (&["--port", "80"][..], "--port"),
+            (&["-v"], "-v"),
+            (&["--"], "--"),
+            // An unquoted path with a space in it, which is what a second one usually is.
+            (
+                &["/Library/Application", "Support/hive.yaml"],
+                "Support/hive.yaml",
+            ),
+        ] {
+            assert_eq!(asked(args), Asked::Unknown(unknown.into()), "{args:?}");
+        }
     }
 
     /// What a tick hands `reconcile` and the route swap must not move because a read failed. An

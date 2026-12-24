@@ -4,12 +4,13 @@
 
 > adi-family reverse proxy: routes inbound HTTP by Host header to a local upstream (nginx-style), run in the foreground under a supervisor
 
-36 structs · 9 enums · 1 type alias across 7 files.
+36 structs · 10 enums · 1 type alias across 8 files.
 
 ## Index
 
 - [`src/config.rs`](#srcconfigrs) — `Hive`, `ProxyBinds`, `ServiceSpec`, `ServiceProxy`, `Rollout`, `Recreate`, `Runner`, `Script`, `Docker`, `Environment`, `RestartPolicy`, `StartPolicy`, `RunnerSpec`, `LastGood`, `LastReads`, `Discovered`, `Pass`, `ResolvedRoute`, `Resolved`
 - [`src/demand.rs`](#srcdemandrs) — `Phase`, `Wanted`, `Demand`, `Bridge`, `Service`, `Handle`
+- [`src/main.rs`](#srcmainrs) — `Asked`
 - [`src/proxy.rs`](#srcproxyrs) — `Route`, `Matched`, `Decision`, `Router`
 - [`src/runner.rs`](#srcrunnerrs) — `Running`, `Supervisor`, `Awake`, `Drained`, `Ended`, `Woke`
 - [`src/shared.rs`](#srcsharedrs) — `Entry`, `Wake`, `Mine`, `Reader`, `Pending`
@@ -372,6 +373,24 @@ pub struct Handle {
     name: String,
     demand: Arc<Demand>,
     activity: watch::Receiver<Instant>,
+}
+```
+
+---
+
+## `src/main.rs`
+
+### enum `Asked`
+
+What the command line asks for.
+
+```rust
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    Run(PathBuf),
+    Help,
+    Version,
+    Unknown(OsString),
 }
 ```
 
