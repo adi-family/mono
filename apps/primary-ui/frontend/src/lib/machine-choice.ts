@@ -1,10 +1,9 @@
-import { useCallback } from "react";
+import { useSyncExternalStore } from "react";
 
 import {
   jsonStorageCodec,
   type LocalStorageCodec,
   readLocalStorage,
-  useLocalStorageState,
   writeLocalStorage,
 } from "@design-system/ui";
 
@@ -21,23 +20,42 @@ const machineCodec: LocalStorageCodec<string | undefined> = {
 };
 
 /**
- * A page's single machine choice — whose marketplace, whose settings — remembered across visits
- * under its own key, like the chat sources are. Unlike the chat list these pages show one
- * machine at a time, so the choice is one petname or this machine.
+ * A page's single machine choice — whose marketplace, whose settings. Unlike the chat list these
+ * pages show one machine at a time, so the choice is one petname or this machine.
+ *
+ * The choice belongs to the tab. A pick is stored under the page's own key for the next tab to
+ * start from, but a tab that is already open keeps its own: following another tab would move the
+ * form or the file open in this one to a machine nobody chose here, and save it there. For the
+ * same reason storage is read once for the whole tab and not by each hook as it mounts, or a
+ * section opened later could be on another machine than the picker above it.
  */
 export function createMachineChoice(storageKey: string) {
-  const read = (): string | undefined => readLocalStorage(storageKey, undefined, machineCodec);
-  const set = (source?: string) =>
-    writeLocalStorage(storageKey, normalizeMachine(source), machineCodec);
+  // Boxed because `undefined` is a choice too: this machine.
+  let chosen: { source: string | undefined } | undefined;
+  const listeners = new Set<() => void>();
+
+  const read = (): string | undefined => {
+    chosen ??= { source: readLocalStorage(storageKey, undefined, machineCodec) };
+    return chosen.source;
+  };
+
+  const set = (source?: string) => {
+    chosen = { source: normalizeMachine(source) };
+    // Stored even when this tab's choice stays the same: another tab may have stored its own since,
+    // and a link that opens a new tab sets the machine here first, for that tab to start on.
+    writeLocalStorage(storageKey, chosen.source, machineCodec);
+    for (const listener of listeners) listener();
+  };
+
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
 
   function use(): [string | undefined, (source?: string) => void] {
-    const [source, setStored] = useLocalStorageState<string | undefined>(
-      storageKey,
-      undefined,
-      machineCodec,
-    );
-    const choose = useCallback((next?: string) => setStored(normalizeMachine(next)), [setStored]);
-    return [source, choose];
+    return [useSyncExternalStore(subscribe, read, read), set];
   }
 
   return { read, set, use };
