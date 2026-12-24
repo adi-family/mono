@@ -4,13 +4,13 @@
 
 > Apps from a manifest you host anywhere: sources in the store config, a cached sync, and an install that clones a repository at a pinned commit without starting it.
 
-46 structs · 10 enums · 1 type alias across 14 files.
+46 structs · 11 enums · 1 type alias across 14 files.
 
 ## Index
 
 - [`src/address.rs`](#srcaddressrs) — `Address`, `ElementAddress`
 - [`src/binary.rs`](#srcbinaryrs) — `ArchiveFormat`, `PlatformArtifact`, `BinaryManifest`, `StoredBinaryManifest`, `InstalledBinary`, `Binaries`
-- [`src/bundle.rs`](#srcbundlers) — `ElementOutcome`, `BundleInstalled`, `BundleOutcome`, `LedgerElement`, `Ledger`, `ElementUpdateOutcome`, `BundleUpdated`, `ElementUninstalled`, `ServiceStarted`, `Landed`, `Relanded`, `Renames`, `BundleStatus`, `BundleInstall`, `BundleElementRow`, `Stores`, `Standing`, `AgentFileRefs`, `TriggerFileRefs`
+- [`src/bundle.rs`](#srcbundlers) — `ElementOutcome`, `BundleInstalled`, `BundleOutcome`, `LedgerElement`, `Ledger`, `ElementUpdateOutcome`, `BundleUpdated`, `ElementUninstalled`, `ServiceStarted`, `Landed`, `Relanded`, `Renames`, `BundleStatus`, `BundleInstall`, `BundleElementRow`, `Stores`, `Standing`, `AgentFileRefs`, `TriggerFileRefs`, `Live`
 - [`src/cache.rs`](#srccachers) — `Envelope`, `SourceState`
 - [`src/error.rs`](#srcerrorrs) — `Error`, `Result`
 - [`src/git.rs`](#srcgitrs) — `Pin`, `MoveError`
@@ -216,6 +216,8 @@ pub struct LedgerElement {
     pub name: String,
     pub id: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
 }
@@ -311,6 +313,7 @@ enum Landed {
     Ok {
         id: String,
         fingerprint: String,
+        files: BTreeMap<String, String>,
         renamed: bool,
         note: Option<String>,
     },
@@ -327,6 +330,7 @@ One already-installed element's relanding, before it is folded into an `ElementU
 enum Relanded {
     Ok {
         fingerprint: String,
+        files: BTreeMap<String, String>,
         changed: bool,
         note: Option<String>,
     },
@@ -439,6 +443,21 @@ struct AgentFileRefs {
 struct TriggerFileRefs {
     #[serde(default)]
     code_file: Option<String>,
+}
+```
+
+### enum `Live`
+
+What a dashboard has at the path of a file some release of it ships.
+
+```rust
+enum Live {
+    Missing,
+    File {
+        sha: String,
+        stamped: bool,
+    },
+    Other,
 }
 ```
 

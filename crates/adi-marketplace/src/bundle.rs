@@ -48,7 +48,7 @@
 //! always struck from what the repository shipped and replaced with this bundle's own landed
 //! project id, or `None` when this bundle carries no project scaffold at all.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -64,14 +64,28 @@ use crate::layout::{self, Layout, LayoutElement};
 use crate::manifest::BundleEntry;
 use crate::scope::Scope;
 
-/// The three generated dashboard entry points, excluded from a general-bundle dashboard's
-/// fingerprint for the same reason v1 excludes them from its own drift check
-/// (`crate::git::GENERATED`): the panel rewrites them in place, so they are never the operator's
-/// (or the publisher's) edit to notice.
+/// The three dashboard entry points a fingerprint leaves out, as v1 leaves them out of its own drift
+/// check (`crate::git::GENERATED`): the panel rewrites them in place, and one hash over a directory
+/// cannot tell that from an edit. [`LedgerElement::files`] has them, and [`PANEL_STAMPS`] tells.
+///
+/// A build without that field leaves out the same three, so they stay as they are.
 const GENERATED_DASHBOARD_FILES: [&str; 3] = [
     "frontend/index.html",
     "frontend/index.ts",
     "backend/index.ts",
+];
+
+/// The files the control panel generates in a dashboard, each with what it knows its own by: the
+/// start of the stamp it writes into them. One without a stamp is the publisher's, and the panel
+/// leaves it as it is.
+///
+/// The `*_STAMP_PREFIX` constants of `adi-webapp-api`'s `handlers::dashboards`, which this crate
+/// cannot name: that one is built on top of it.
+const PANEL_STAMPS: [(&str, &str); 4] = [
+    ("frontend/index.html", "<!-- adi-shell:"),
+    ("frontend/index.ts", "// adi-frontend-entry:"),
+    ("backend/index.ts", "// adi-backend-entry:"),
+    ("widget/index.ts", "// adi-widget-entry:"),
 ];
 
 /// Where the permanent per-bundle state lives under the marketplace module, one directory level
@@ -149,11 +163,19 @@ pub struct LedgerElement {
     pub name: String,
     /// The id it landed as.
     pub id: String,
-    /// A content fingerprint of what was written at install — sha-256, hex, of the bytes on disk
-    /// for a flat-file kind, or of every tracked file (sorted, generated entry points excluded)
-    /// for a dashboard. `crate::bundle` never compares it to anything; it is written for phase C's
-    /// drift detection to read.
+    /// A content fingerprint of what was last landed — sha-256, hex, of the bytes on disk for a
+    /// flat-file kind, or of every tracked file (sorted, generated entry points excluded) for a
+    /// dashboard or a template. [`update`] tells an edit by it, except where there are
+    /// [`files`](Self::files).
     pub fingerprint: String,
+    /// The files a dashboard shipped when it was last landed: the path of each inside it,
+    /// `/`-separated, with the sha-256 of its contents. A dashboard keeps its data beside its code,
+    /// and this is what tells the two apart.
+    ///
+    /// Empty for every other kind, and absent in a ledger that a build without this field wrote,
+    /// which includes a newer ledger it has written back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
     /// The commit this one element stands at: the pin it was last read from, or one that no update
     /// could have brought it onto. Not simply the ledger's, because an update can land some
     /// elements and leave others on the release before, and those have to be offered the pin again.
@@ -313,6 +335,8 @@ enum Landed {
     Ok {
         id: String,
         fingerprint: String,
+        /// [`LedgerElement::files`].
+        files: BTreeMap<String, String>,
         renamed: bool,
         note: Option<String>,
     },
@@ -329,6 +353,8 @@ enum Landed {
 enum Relanded {
     Ok {
         fingerprint: String,
+        /// [`LedgerElement::files`].
+        files: BTreeMap<String, String>,
         /// Whether the content on disk actually moved — fast-forwarding onto a pin that never
         /// touched this element is a success too, just not a change.
         changed: bool,
@@ -744,10 +770,11 @@ impl Renames {
 /// A flat-file or script element whose live fingerprint still matches what was last written is
 /// fast-forwarded; one that has drifted (the operator edited it) is left alone and reported, unless
 /// `force` names it — `(kind, published name)` pairs, exactly the coordinates [`LedgerElement`]
-/// keeps. A dashboard gets the same treatment over its tracked files, the three generated entry
-/// points excluded. A project scaffold is never relanded in place: nothing in `adi_projects`
-/// exposes an in-place rewrite of a project's name or description outside creation, so it is
-/// reported rather than silently skipped.
+/// keeps. A dashboard gets the same treatment over the files it shipped ([`LedgerElement::files`]):
+/// what the app keeps beside them is neither an edit nor the update's to touch, forced or not. A
+/// project scaffold is never relanded in place: nothing in `adi_projects` exposes an in-place
+/// rewrite of a project's name or description outside creation, so it is reported rather than
+/// silently skipped.
 ///
 /// An element that drifted or failed stays behind ([`LedgerElement::commit`]), and every later call
 /// offers it the pin again whether or not the pin has moved since, passing over the elements that
@@ -1523,6 +1550,7 @@ fn fold(
         Landed::Ok {
             id,
             fingerprint,
+            files,
             renamed,
             note,
         } => (
@@ -1539,6 +1567,7 @@ fn fold(
                 name,
                 id,
                 fingerprint,
+                files,
                 commit: Some(commit.to_string()),
             }),
         ),
@@ -1577,6 +1606,7 @@ fn fold_update(
     match relanded {
         Relanded::Ok {
             fingerprint,
+            files,
             changed,
             note,
         } => (
@@ -1586,6 +1616,7 @@ fn fold_update(
             },
             LedgerElement {
                 fingerprint,
+                files,
                 commit: Some(pin.to_string()),
                 ..el
             },
@@ -2457,6 +2488,7 @@ fn land_agent(
     match agents.save(&id, manifest) {
         Ok(_) => Landed::Ok {
             fingerprint: fingerprint_file(&agents.dir().join(format!("{id}.toml"))),
+            files: BTreeMap::new(),
             renamed: id != name,
             id,
             note,
@@ -2499,6 +2531,7 @@ fn reland_agent(
                 changed: fingerprint != ledger_el.fingerprint,
                 note: forced_note(live_fp != ledger_el.fingerprint),
                 fingerprint,
+                files: BTreeMap::new(),
             }
         }
         Err(e) => Relanded::Failed(e.to_string()),
@@ -2544,6 +2577,7 @@ fn land_trigger(
     match triggers.save(&id, manifest) {
         Ok(_) => Landed::Ok {
             fingerprint: fingerprint_file(&triggers.dir().join(format!("{id}.toml"))),
+            files: BTreeMap::new(),
             renamed: id != name,
             id,
             note,
@@ -2594,6 +2628,7 @@ fn reland_trigger(
             Relanded::Ok {
                 changed: fingerprint != ledger_el.fingerprint,
                 fingerprint,
+                files: BTreeMap::new(),
                 note,
             }
         }
@@ -2658,16 +2693,35 @@ fn land_dashboard(
 
     Landed::Ok {
         fingerprint: fingerprint_dashboard_files(&files),
+        files: hashes(&files, &decoded),
         renamed: id != name,
         id,
         note: None,
     }
 }
 
-/// `update`'s own fast-forward of an already-landed dashboard's tracked files — the same carve-out
-/// v1's own update already gives the three generated entry points (`GENERATED_DASHBOARD_FILES`):
-/// they are the panel's to rewrite, so they are never collected into what gets written here, and
-/// never counted as an edit worth blocking the rest of the dashboard's own fast-forward.
+/// What [`LedgerElement::files`] keeps of `files`, `decoded` being what
+/// [`adi_dashboards::decode_bundle`] made of the same list.
+fn hashes(
+    files: &[adi_dashboards::BundleFile],
+    decoded: &adi_dashboards::DecodedFiles,
+) -> BTreeMap<String, String> {
+    files
+        .iter()
+        .zip(decoded)
+        .map(|(file, (_, bytes))| (file.path.clone(), fingerprint_bytes(bytes)))
+        .collect()
+}
+
+/// `update`'s own fast-forward of an already-landed dashboard, file by file against what it shipped
+/// when it was last landed ([`LedgerElement::files`]). A file that still holds that moves on to what
+/// the release has for it, or goes when the release has nothing. One that holds something else was
+/// edited, and so was a dashboard with a file of its own where the release adds one; a single edit
+/// holds the whole dashboard back.
+///
+/// Nothing else in the directory is looked at, because that is where the app keeps its data. That is
+/// also why this is not the mirror [`adi_dashboards::write_import`] makes, which starts by emptying
+/// the directory.
 fn reland_dashboard(
     dashboards_dir: &Path,
     root: &Path,
@@ -2676,54 +2730,232 @@ fn reland_dashboard(
     forced: bool,
 ) -> Relanded {
     let dest = dashboards_dir.join(&ledger_el.id);
-    let mut live_files = Vec::new();
-    let mut live_rel = PathBuf::new();
-    let mut live_total = 0_u64;
-    if let Err(e) =
-        adi_dashboards::collect_files(&dest, &mut live_rel, &mut live_files, &mut live_total)
-    {
-        return Relanded::Failed(e.to_string());
-    }
-    let live_fp = fingerprint_dashboard_files(&live_files);
-    if live_fp != ledger_el.fingerprint && !forced {
-        return Relanded::Skipped(drift_note());
-    }
-
-    let src = root.join(&layout_el.path);
     let mut new_files = Vec::new();
-    let mut new_rel = PathBuf::new();
-    let mut new_total = 0_u64;
-    if let Err(e) =
-        adi_dashboards::collect_files(&src, &mut new_rel, &mut new_files, &mut new_total)
-    {
+    if let Err(e) = adi_dashboards::collect_files(
+        &root.join(&layout_el.path),
+        &mut PathBuf::new(),
+        &mut new_files,
+        &mut 0,
+    ) {
         return Relanded::Failed(e.to_string());
     }
-    let writable: Vec<adi_dashboards::BundleFile> = new_files
-        .iter()
-        .filter(|f| !GENERATED_DASHBOARD_FILES.contains(&f.path.as_str()))
-        .cloned()
-        .collect();
-    let decoded = match adi_dashboards::decode_bundle(&dest, &writable) {
+    let decoded = match adi_dashboards::decode_bundle(&dest, &new_files) {
         Ok(d) => d,
         Err(e) => return Relanded::Failed(e.to_string()),
     };
-    for (path, bytes) in decoded {
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            return Relanded::Failed(e.to_string());
+    let files = hashes(&new_files, &decoded);
+    let recorded = if ledger_el.files.is_empty() {
+        landed_files(&dest, root, layout_el, ledger_el)
+    } else {
+        Some(ledger_el.files.clone())
+    };
+    let mut edited = recorded.is_none();
+    let shipped = recorded.unwrap_or_default();
+    // A path the last release did not have can lead to a file of it all the same: on a disk that
+    // ignores case, a new spelling of a name finds what is there under the old one.
+    let as_shipped = |path: &str, sha: &String| {
+        let landed = match shipped.get(path) {
+            Some(was) => sha == was,
+            None => shipped.values().any(|was| sha == was),
+        };
+        landed && !has_log(&dest.join(path))
+    };
+
+    let mut dropped = Vec::new();
+    for path in shipped.keys().filter(|path| !files.contains_key(*path)) {
+        match live_file(&dest, path) {
+            Ok(Live::File { sha, .. }) if as_shipped(path, &sha) => dropped.push(dest.join(path)),
+            Ok(Live::Missing | Live::File { stamped: true, .. }) => {}
+            Ok(Live::File { .. } | Live::Other) => edited = true,
+            Err(e) => return Relanded::Failed(e),
         }
-        if let Err(e) = std::fs::write(&path, bytes) {
-            return Relanded::Failed(e.to_string());
-        }
+    }
+    let mut written = Vec::new();
+    let mut lost = false;
+    for (file, (at, bytes)) in new_files.iter().zip(&decoded) {
+        let path = &file.path;
+        let known = shipped.contains_key(path);
+        lost |= match live_file(&dest, path) {
+            Ok(Live::Missing) => known,
+            Ok(Live::File { sha, stamped }) => {
+                let done = sha == files[path];
+                // Not when the path is new: what is there then may be about to go, as the old
+                // spelling of its name.
+                if done && known {
+                    continue;
+                }
+                let publishers = done || as_shipped(path, &sha);
+                // The panel brings its own up to date itself, whichever generation this one is.
+                if !publishers && stamped && is_stamped(path, bytes) {
+                    continue;
+                }
+                !publishers && !stamped
+            }
+            Ok(Live::Other) => true,
+            Err(e) => return Relanded::Failed(e),
+        };
+        written.push((at, bytes));
+    }
+    if (edited || lost) && !forced {
+        return Relanded::Skipped(drift_note());
     }
 
-    let fingerprint = fingerprint_dashboard_files(&new_files);
-    Relanded::Ok {
-        changed: fingerprint != ledger_el.fingerprint,
-        note: forced_note(live_fp != ledger_el.fingerprint),
-        fingerprint,
+    if let Err(e) = replace_files(&dest, &dropped, &written) {
+        return Relanded::Failed(e);
     }
+    Relanded::Ok {
+        changed: !dropped.is_empty() || !written.is_empty(),
+        note: forced_note(lost),
+        fingerprint: fingerprint_dashboard_files(&new_files),
+        files,
+    }
+}
+
+/// [`LedgerElement::files`] for a dashboard whose row has none, read back from the release it was
+/// landed from, or `None` when the clone cannot tell which that was.
+///
+/// The fingerprint says which, and not [`LedgerElement::commit`] alone: a build that kept one commit
+/// for the whole install moved it on past a dashboard it had left as it was.
+fn landed_files(
+    dest: &Path,
+    root: &Path,
+    layout_el: &LayoutElement,
+    ledger_el: &LedgerElement,
+) -> Option<BTreeMap<String, String>> {
+    let commit = ledger_el.commit.as_deref()?;
+    let release = |is_it: &dyn Fn(&str, &BTreeMap<String, String>) -> bool| {
+        git::look_back(root, commit, |tree| {
+            let dir = tree.join(&layout_el.path);
+            let mut files = Vec::new();
+            adi_dashboards::collect_files(&dir, &mut PathBuf::new(), &mut files, &mut 0).ok()?;
+            let decoded = adi_dashboards::decode_bundle(&dir, &files).ok()?;
+            let shipped = hashes(&files, &decoded);
+            is_it(&fingerprint_dashboard_files(&files), &shipped).then_some(shipped)
+        })
+    };
+    let mut landed = release(&|fingerprint, _| fingerprint == ledger_el.fingerprint)?;
+    // A build that kept no list of them landed the entry points once and never again, so they can be
+    // from an earlier release than everything else.
+    for path in GENERATED_DASHBOARD_FILES {
+        let Ok(Live::File { sha, .. }) = live_file(dest, path) else {
+            continue;
+        };
+        if landed.get(path) != Some(&sha)
+            && release(&|_, shipped| shipped.get(path) == Some(&sha)).is_some()
+        {
+            landed.insert(path.to_string(), sha);
+        }
+    }
+    Some(landed)
+}
+
+/// What a dashboard has at the path of a file some release of it ships.
+enum Live {
+    /// Nothing, or a directory.
+    Missing,
+    File {
+        sha: String,
+        /// Whether the panel takes it for one it generated ([`PANEL_STAMPS`]).
+        stamped: bool,
+    },
+    /// Nothing an install put there: a link, whatever is behind one, a pipe. It counts as an edit,
+    /// because to go through a link is to write and delete outside the dashboard.
+    Other,
+}
+
+/// Look at one path of the dashboard in `dest`.
+///
+/// # Errors
+/// A sentence when what is there cannot be read.
+fn live_file(dest: &Path, path: &str) -> std::result::Result<Live, String> {
+    use std::io::ErrorKind;
+
+    let mut at = dest.to_path_buf();
+    let mut last = None;
+    for name in path.split('/') {
+        at.push(name);
+        let found = match std::fs::symlink_metadata(&at) {
+            Ok(meta) => meta.file_type(),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(Live::Missing);
+            }
+            Err(e) => return Err(format!("reading {}: {e}", at.display())),
+        };
+        if found.is_symlink() {
+            return Ok(Live::Other);
+        }
+        last = Some(found);
+    }
+    let Some(found) = last.filter(|found| !found.is_dir()) else {
+        return Ok(Live::Missing);
+    };
+    if !found.is_file() {
+        return Ok(Live::Other);
+    }
+    let sha = crate::binary::sha256_file(&at)?;
+    let is_entry = PANEL_STAMPS.iter().any(|(entry, _)| *entry == path);
+    let stamped = is_entry && std::fs::read(&at).is_ok_and(|bytes| is_stamped(path, &bytes));
+    Ok(Live::File { sha, stamped })
+}
+
+/// Whether the SQLite database at `path` has changes that are not in the file yet. In WAL mode, which
+/// is how the client of `adi-db` opens one, they gather in a log beside it, and until that is full
+/// the file holds what was shipped.
+fn has_log(path: &Path) -> bool {
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    std::fs::metadata(&log).is_ok_and(|log| log.len() > 0)
+}
+
+/// Whether the panel takes `contents`, at `path` of a dashboard, for a file it generated.
+fn is_stamped(path: &str, contents: &[u8]) -> bool {
+    PANEL_STAMPS
+        .iter()
+        .any(|(entry, stamp)| *entry == path && String::from_utf8_lossy(contents).contains(stamp))
+}
+
+/// Write the files of a release into the dashboard in `dest`, and delete the ones at `dropped` with
+/// the directories that leaves empty.
+///
+/// Deleting comes last: when a file cannot be written, the pages still there from the release before
+/// go on finding theirs. Only what is in the way of a new file goes first: one of the two needs the
+/// name for a directory, or they differ in nothing but case, and a disk can take them for the same.
+///
+/// # Errors
+/// A sentence naming the first path that could not be written or deleted.
+fn replace_files(
+    dest: &Path,
+    dropped: &[PathBuf],
+    written: &[(&PathBuf, &Vec<u8>)],
+) -> std::result::Result<(), String> {
+    let folded = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let new: Vec<PathBuf> = written.iter().map(|(at, _)| folded(at)).collect();
+    let (in_the_way, dropped): (Vec<&PathBuf>, Vec<&PathBuf>) = dropped.iter().partition(|old| {
+        let old = folded(old);
+        new.iter()
+            .any(|new| new.starts_with(&old) || old.starts_with(new))
+    });
+    let delete = |paths: &[&PathBuf]| -> std::result::Result<(), String> {
+        for path in paths {
+            std::fs::remove_file(path).map_err(|e| format!("deleting {}: {e}", path.display()))?;
+            for dir in path.ancestors().skip(1).take_while(|dir| *dir != dest) {
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    delete(&in_the_way)?;
+    for (at, bytes) in written {
+        let failed = |e| format!("writing {}: {e}", at.display());
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        std::fs::write(at, bytes).map_err(failed)?;
+    }
+    delete(&dropped)
 }
 
 /// Install a dashboard template (ADI-MONO-199/202): copy its whole directory — the required
@@ -2762,15 +2994,16 @@ fn land_template(templates_dir: &Path, root: &Path, el: &LayoutElement) -> Lande
 
     Landed::Ok {
         fingerprint: fingerprint_dashboard_files(&files),
+        files: BTreeMap::new(),
         renamed: id != name,
         id,
         note: None,
     }
 }
 
-/// `update`'s own fast-forward of an already-landed template's files — a full mirror, like
-/// [`reland_dashboard`] without that one's carve-out: a template has no generated file of the
-/// panel's own to protect, every byte of it came from the repository.
+/// `update`'s own fast-forward of an already-landed template's files — a full mirror, which
+/// [`reland_dashboard`] cannot be: nothing runs in a template's directory and the panel generates
+/// nothing there, so every byte of it came from the repository.
 fn reland_template(
     templates_dir: &Path,
     root: &Path,
@@ -2814,6 +3047,7 @@ fn reland_template(
         changed: fingerprint != ledger_el.fingerprint,
         note: forced_note(live_fp != ledger_el.fingerprint),
         fingerprint,
+        files: BTreeMap::new(),
     }
 }
 
@@ -2843,6 +3077,7 @@ fn land_service(services_dir: &Path, root: &Path, el: &LayoutElement) -> Landed 
     }
     Landed::Ok {
         fingerprint: fingerprint_bytes(text.as_bytes()),
+        files: BTreeMap::new(),
         renamed: id != name,
         id,
         note: None,
@@ -2885,6 +3120,7 @@ fn reland_service(
             changed: fingerprint != ledger_el.fingerprint,
             note: forced_note(live_fp != ledger_el.fingerprint),
             fingerprint,
+            files: BTreeMap::new(),
         };
     }
 
@@ -2909,6 +3145,7 @@ fn reland_service(
         changed: fingerprint != ledger_el.fingerprint,
         note: forced_note(live_fp != ledger_el.fingerprint),
         fingerprint,
+        files: BTreeMap::new(),
     }
 }
 
@@ -2957,6 +3194,7 @@ fn land_tool(
         note: renamed.then(|| minted_note(Kind::Tool, &name, &tool.id)),
         id: tool.id,
         fingerprint,
+        files: BTreeMap::new(),
         renamed,
     }
 }
@@ -2992,6 +3230,7 @@ fn reland_tool(
         changed: fingerprint != ledger_el.fingerprint,
         note: forced_note(live_fp != ledger_el.fingerprint),
         fingerprint,
+        files: BTreeMap::new(),
     }
 }
 
@@ -3026,6 +3265,7 @@ fn land_binary(
                 note: renamed.then(|| minted_note(Kind::Binary, &name, &installed.id)),
                 id: installed.id,
                 fingerprint,
+                files: BTreeMap::new(),
                 renamed,
             }
         }
@@ -3070,6 +3310,7 @@ fn reland_binary(
                 changed: fingerprint != ledger_el.fingerprint,
                 note: forced_note(live_fp != ledger_el.fingerprint),
                 fingerprint,
+                files: BTreeMap::new(),
             }
         }
         Err(e) => Relanded::Failed(e),
@@ -3117,6 +3358,7 @@ fn land_llm(
     match backends.save(&id, manifest) {
         Ok(_) => Landed::Ok {
             fingerprint: fingerprint_file(&backends.dir().join(format!("{id}.toml"))),
+            files: BTreeMap::new(),
             renamed: id != name,
             id,
             note,
@@ -3154,6 +3396,7 @@ fn reland_llm(
                 changed: fingerprint != ledger_el.fingerprint,
                 note: forced_note(live_fp != ledger_el.fingerprint),
                 fingerprint,
+                files: BTreeMap::new(),
             }
         }
         Err(e) => Relanded::Failed(e.to_string()),
@@ -3209,6 +3452,7 @@ fn land_mcp(
     match servers.save(&id, manifest) {
         Ok(_) => Landed::Ok {
             fingerprint: fingerprint_file(&servers.dir().join(format!("{id}.toml"))),
+            files: BTreeMap::new(),
             renamed: id != name,
             id,
             note,
@@ -3253,6 +3497,7 @@ fn reland_mcp(
                 changed: fingerprint != ledger_el.fingerprint,
                 note: forced_note(live_fp != ledger_el.fingerprint),
                 fingerprint,
+                files: BTreeMap::new(),
             }
         }
         Err(e) => Relanded::Failed(e.to_string()),
@@ -3300,6 +3545,7 @@ fn land_embedding(
     match backends.save(&id, manifest) {
         Ok(_) => Landed::Ok {
             fingerprint: fingerprint_file(&backends.dir().join(format!("{id}.toml"))),
+            files: BTreeMap::new(),
             renamed: id != name,
             id,
             note,
@@ -3337,6 +3583,7 @@ fn reland_embedding(
                 changed: fingerprint != ledger_el.fingerprint,
                 note: forced_note(live_fp != ledger_el.fingerprint),
                 fingerprint,
+                files: BTreeMap::new(),
             }
         }
         Err(e) => Relanded::Failed(e.to_string()),
@@ -3366,6 +3613,7 @@ fn land_project(
                     .unwrap_or_default()
                     .join("config.toml"),
             ),
+            files: BTreeMap::new(),
             renamed: false,
             id: project.id,
             note: None,
@@ -4069,6 +4317,7 @@ mod tests {
                 name: "web".to_string(),
                 id: "web".to_string(),
                 fingerprint: String::new(),
+                files: BTreeMap::new(),
                 commit: None,
             }],
         };
@@ -5550,79 +5799,484 @@ mod tests {
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 
-    #[test]
-    fn a_dashboards_generated_entry_points_are_excluded_from_the_drift_check() {
-        let (market, repo, _first) = fixture("upd-dash", "upd-dash-bundle", |root| {
+    /// Writes `files` under `dir`, which is a dashboard: the publisher's or the one landed here.
+    fn put(dir: &Path, files: &[(&str, &str)]) {
+        for (path, contents) in files {
+            let at = dir.join(path);
+            std::fs::create_dir_all(at.parent().expect("parent")).expect("dir");
+            std::fs::write(at, contents).expect("write");
+        }
+    }
+
+    /// The path and the contents of every file in the dashboard `dir` that is not the store's own.
+    fn held(dir: &Path) -> Vec<(String, String)> {
+        let mut files = Vec::new();
+        adi_dashboards::collect_files(dir, &mut PathBuf::new(), &mut files, &mut 0).expect("walk");
+        let read = |path: String| {
+            let contents = std::fs::read_to_string(dir.join(&path)).expect("text");
+            (path, contents)
+        };
+        files.into_iter().map(|file| read(file.path)).collect()
+    }
+
+    /// Installs a bundle called `slug` whose one dashboard is `crm`, shipping `files` beside its two
+    /// entry points, and answers where it landed.
+    fn installed_crm(slug: &str, files: &[(&str, &str)]) -> (Marketplace, String, PathBuf) {
+        let (market, repo, _first) = fixture(slug, slug, |root| {
             write_dashboard(root, "crm");
-            let modules = root
-                .join("dashboards")
-                .join("crm")
-                .join("frontend")
-                .join("modules");
-            std::fs::create_dir_all(&modules).expect("modules dir");
-            std::fs::write(modules.join("panel.ts"), "// panel v1\n").expect("panel v1");
+            put(&root.join("dashboards").join("crm"), files);
         });
-        let installed = unwrap_bundle(
-            install(&market, "adi/upd-dash-bundle", "", false, &Scope::Global).expect("install"),
-        );
-        let id = outcome_of(&installed, Kind::Dashboard, "crm")
-            .id
-            .clone()
-            .expect("id");
-        let dest = market.dashboards_dir().join(&id);
+        let spec = format!("adi/{slug}");
+        unwrap_bundle(install(&market, &spec, "", false, &Scope::Global).expect("install"));
+        let live = market.dashboards_dir().join("crm");
+        (market, repo, live)
+    }
 
-        // The panel rewrites a generated entry point in place — never the operator's edit to
-        // notice, and never something an update fast-forwards back over.
-        std::fs::write(dest.join("frontend").join("index.ts"), "// panel rewrite\n")
-            .expect("panel");
-
-        advance(&market, "upd-dash-bundle", &repo, |root| {
-            std::fs::write(
-                root.join("dashboards")
-                    .join("crm")
-                    .join("frontend")
-                    .join("modules")
-                    .join("panel.ts"),
-                "// panel v2\n",
-            )
-            .expect("panel v2");
-            std::fs::write(
-                root.join("dashboards")
-                    .join("crm")
-                    .join("backend")
-                    .join("index.ts"),
-                "// back v2\n",
-            )
-            .expect("back v2 (generated — must never land)");
+    /// The next release of [`installed_crm`]'s dashboard: without the files at `dropped`, and with
+    /// `files` as they are here.
+    fn release_crm(
+        market: &Marketplace,
+        slug: &str,
+        repo: &str,
+        dropped: &[&str],
+        files: &[(&str, &str)],
+    ) {
+        advance(market, slug, repo, |root| {
+            let crm = root.join("dashboards").join("crm");
+            for path in dropped {
+                std::fs::remove_file(crm.join(path)).expect("drop");
+            }
+            put(&crm, files);
         });
-        let done = update(&market, "adi", "upd-dash-bundle", &Scope::Global, &[]).expect("update");
-        let outcome = done
-            .elements
-            .iter()
-            .find(|e| e.kind == Kind::Dashboard)
-            .expect("outcome");
-        assert!(outcome.changed, "{outcome:?}");
+    }
+
+    fn update_crm(market: &Marketplace, slug: &str, forced: bool) -> ElementUpdateOutcome {
+        let force: &[_] = if forced {
+            &[(Kind::Dashboard, "crm")]
+        } else {
+            &[]
+        };
+        let done = update(market, "adi", slug, &Scope::Global, force).expect("update");
+        update_of(&done, Kind::Dashboard, "crm").clone()
+    }
+
+    fn assert_landed(outcome: &ElementUpdateOutcome) {
+        assert!(outcome.changed && outcome.note.is_none(), "{outcome:?}");
+    }
+
+    fn assert_left_alone(outcome: &ElementUpdateOutcome) {
+        let edited = |note: &str| note.contains("edited since");
         assert!(
-            outcome.note.is_none(),
-            "the panel's own rewrite must not read as an edit: {outcome:?}"
+            !outcome.changed && outcome.note.as_deref().is_some_and(edited),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_dashboard_that_keeps_its_data_beside_its_code_follows_every_release() {
+        let slug = "dash-data";
+        let first = [
+            ("data/cities.db", "one\n"),
+            ("frontend/assets/a-1.js", "one\n"),
+        ];
+        let (market, repo, live) = installed_crm(slug, &first);
+        let recorded = || {
+            let ledger = load_ledger(&market, "adi", slug, &Scope::Global).expect("ledger");
+            let row = ledger.expect("installed").elements.remove(0);
+            row.files.into_keys().collect::<Vec<_>>()
+        };
+        let landed = [
+            "backend/index.ts",
+            "data/cities.db",
+            "frontend/assets/a-1.js",
+            "frontend/index.ts",
+        ];
+        assert_eq!(recorded(), landed);
+        // More than a release may carry, which is no concern of the app's own data. The log is what
+        // SQLite has open beside a database that is only read.
+        let data = "x".repeat(5 * 1024 * 1024);
+        put(
+            &live,
+            &[("data/x.sqlite", &data), ("data/cities.db-wal", "")],
         );
 
-        assert_eq!(
-            std::fs::read_to_string(dest.join("frontend").join("modules").join("panel.ts"))
-                .expect("panel"),
-            "// panel v2\n",
-            "an ordinary tracked file is fast-forwarded"
+        let second = [
+            ("data/cities.db", "two\n"),
+            ("frontend/assets/a-2.js", "two\n"),
+        ];
+        release_crm(&market, slug, &repo, &["frontend/assets/a-1.js"], &second);
+        assert_landed(&update_crm(&market, slug, false));
+        assert!(!live.join("frontend/assets/a-1.js").exists());
+        let read = |path: &str| std::fs::read_to_string(live.join(path)).expect(path);
+        for (path, contents) in second {
+            assert_eq!(read(path), contents);
+        }
+
+        let third = [("frontend/app.js", "three\n")];
+        release_crm(&market, slug, &repo, &["frontend/assets/a-2.js"], &third);
+        assert_landed(&update_crm(&market, slug, false));
+        assert!(!live.join("frontend/assets").exists());
+        assert_eq!(read("frontend/app.js"), "three\n");
+        let landed = [
+            "backend/index.ts",
+            "data/cities.db",
+            "frontend/app.js",
+            "frontend/index.ts",
+        ];
+        assert_eq!(recorded(), landed);
+
+        assert!(read("data/x.sqlite") == data, "not the update's to touch");
+        assert!(!outdated(&market, slug));
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn an_edit_of_what_a_dashboard_ships_holds_all_of_it_back_until_it_is_forced() {
+        type Edit = fn(&Path);
+        let edits: [(&str, Edit); 3] = [
+            ("changed", |live| {
+                put(live, &[("frontend/panel.ts", "mine\n")]);
+            }),
+            ("deleted", |live| {
+                std::fs::remove_file(live.join("frontend/panel.ts")).expect("delete");
+            }),
+            ("in-the-way", |live| {
+                put(live, &[("frontend/a-2.js", "mine\n")]);
+            }),
+        ];
+        for (how, edit) in edits {
+            let slug = format!("dash-edit-{how}");
+            let (market, repo, live) = installed_crm(
+                &slug,
+                &[
+                    ("frontend/a-1.js", "one\n"),
+                    ("frontend/panel.ts", "panel\n"),
+                ],
+            );
+            put(&live, &[("data/x.json", "{}\n")]);
+            edit(&live);
+            let edited = held(&live);
+            release_crm(
+                &market,
+                &slug,
+                &repo,
+                &["frontend/a-1.js"],
+                &[("frontend/a-2.js", "two\n")],
+            );
+
+            assert_left_alone(&update_crm(&market, &slug, false));
+            assert_eq!(held(&live), edited, "{how}: nothing is written or deleted");
+
+            let forced = update_crm(&market, &slug, true);
+            assert!(forced.changed, "{how}: {forced:?}");
+            assert_eq!(forced.note, forced_note(true), "{how}");
+            let landed = [
+                ("backend/index.ts", "// back\n"),
+                ("data/x.json", "{}\n"),
+                ("frontend/a-2.js", "two\n"),
+                ("frontend/index.ts", "// front\n"),
+                ("frontend/panel.ts", "panel\n"),
+            ];
+            assert_eq!(
+                held(&live),
+                landed.map(|(path, contents)| (path.to_string(), contents.to_string())),
+                "{how}"
+            );
+            let _ = std::fs::remove_dir_all(market.config().root());
+        }
+    }
+
+    /// A publisher who takes back a database that went out by mistake does not take back what the
+    /// app has put into it since, be that in the file or still in SQLite's log.
+    #[test]
+    fn forcing_keeps_a_changed_file_the_release_no_longer_ships() {
+        for (changed, written) in [("file", "data/app.db"), ("log", "data/app.db-wal")] {
+            let slug = format!("dash-dropped-{changed}");
+            let (market, repo, live) = installed_crm(&slug, &[("data/app.db", "seed\n")]);
+            put(&live, &[(written, "orders\n")]);
+            let data = held(&live.join("data"));
+            let app = [("frontend/app.js", "two\n")];
+            release_crm(&market, &slug, &repo, &["data/app.db"], &app);
+
+            assert_left_alone(&update_crm(&market, &slug, false));
+            assert_landed(&update_crm(&market, &slug, true));
+            let app = [("frontend/app.js", "three\n")];
+            release_crm(&market, &slug, &repo, &[], &app);
+            assert_landed(&update_crm(&market, &slug, false));
+            assert_eq!(held(&live.join("data")), data, "{changed}");
+            let _ = std::fs::remove_dir_all(market.config().root());
+        }
+    }
+
+    /// Rewrites the ledger of `slug` as a build that kept no list of a dashboard's files writes it.
+    fn forget_files(market: &Marketplace, slug: &str) {
+        rewrite_elements(market, slug, &Scope::Global, |elements| {
+            for element in elements {
+                element.as_object_mut().expect("element").remove("files");
+            }
+        });
+    }
+
+    #[test]
+    fn a_dashboard_landed_by_an_older_build_still_updates() {
+        let slug = "dash-old-row";
+        let (market, repo, live) = installed_crm(slug, &[("frontend/a-1.js", "one\n")]);
+        put(&live, &[("data/x.json", "{}\n")]);
+        // Each release also brings an entry point of the publisher's own.
+        let release = |old: &str, new: &str, back: &str| {
+            let files = [(new, "next\n"), ("backend/index.ts", back)];
+            release_crm(&market, slug, &repo, &[old], &files);
+        };
+        let holds = |asset: &str, back: &str| {
+            let held = held(&live);
+            let assets: Vec<_> = held
+                .iter()
+                .filter(|(path, _)| path.starts_with("frontend/a-"))
+                .map(|(path, _)| path.as_str())
+                .collect();
+            assert_eq!(assets, [asset]);
+            assert_eq!(held[0], ("backend/index.ts".to_string(), back.to_string()));
+        };
+
+        forget_files(&market, slug);
+        release("frontend/a-1.js", "frontend/a-2.js", "// back 2\n");
+        assert_landed(&update_crm(&market, slug, false));
+        holds("frontend/a-2.js", "// back 2\n");
+
+        // Such a build recorded a dashboard it had left alone as being at the pin, commit and all.
+        put(&live, &[("backend/index.ts", "// mine\n")]);
+        release("frontend/a-2.js", "frontend/a-3.js", "// back 3\n");
+        assert_left_alone(&update_crm(&market, slug, false));
+        put(&live, &[("backend/index.ts", "// back 2\n")]);
+        forget_files(&market, slug);
+        forget_element_commits(&market, slug);
+        release("frontend/a-3.js", "frontend/a-4.js", "// back 4\n");
+        assert_landed(&update_crm(&market, slug, false));
+        holds("frontend/a-4.js", "// back 4\n");
+
+        // And of one it did update, it left the entry points behind.
+        forget_files(&market, slug);
+        put(&live, &[("backend/index.ts", "// back 2\n")]);
+        release("frontend/a-4.js", "frontend/a-5.js", "// back 5\n");
+        assert_landed(&update_crm(&market, slug, false));
+        holds("frontend/a-5.js", "// back 5\n");
+
+        forget_files(&market, slug);
+        put(&live, &[("backend/index.ts", "// mine\n")]);
+        release("frontend/a-5.js", "frontend/a-6.js", "// back 6\n");
+        assert_left_alone(&update_crm(&market, slug, false));
+        holds("frontend/a-5.js", "// mine\n");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_dashboard_from_a_release_nobody_can_name_is_repaired_by_forcing_it_once() {
+        let slug = "dash-unknown";
+        let (market, repo, live) = installed_crm(slug, &[("frontend/a.js", "one\n")]);
+        forget_files(&market, slug);
+        rewrite_elements(&market, slug, &Scope::Global, |elements| {
+            elements[0]["fingerprint"] = "of no release".into();
+        });
+        release_crm(&market, slug, &repo, &[], &[("frontend/a.js", "two\n")]);
+        assert_left_alone(&update_crm(&market, slug, false));
+        assert!(update_crm(&market, slug, true).changed);
+
+        release_crm(&market, slug, &repo, &[], &[("frontend/a.js", "three\n")]);
+        assert_landed(&update_crm(&market, slug, false));
+        let landed = std::fs::read_to_string(live.join("frontend/a.js")).expect("asset");
+        assert_eq!(landed, "three\n");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_dashboards_entry_point_is_the_publishers_unless_the_panel_generated_it() {
+        let slug = "dash-entries";
+        let generated = "// adi-frontend-entry: 1\n";
+        let (market, repo, live) = installed_crm(
+            slug,
+            &[
+                ("frontend/index.ts", generated),
+                ("widget/chat.html", "chat\n"),
+            ],
         );
-        assert_eq!(
-            std::fs::read_to_string(dest.join("frontend").join("index.ts")).expect("front"),
-            "// panel rewrite\n",
-            "the generated entry point is never fast-forwarded over"
+        let read = |path: &str| std::fs::read_to_string(live.join(path)).expect(path);
+
+        // The panel brings the one the publisher took from it up to date, and adds the one that a
+        // dashboard with widgets is missing.
+        let restamped = "// adi-frontend-entry: 2\n";
+        let added = "// adi-widget-entry: 1\n";
+        put(
+            &live,
+            &[("frontend/index.ts", restamped), ("widget/index.ts", added)],
         );
-        assert_eq!(
-            std::fs::read_to_string(dest.join("backend").join("index.ts")).expect("back"),
-            "// back\n",
-            "the other generated entry point is untouched by the update too"
+        release_crm(
+            &market,
+            slug,
+            &repo,
+            &[],
+            &[
+                ("backend/index.ts", "// back v2\n"),
+                ("frontend/index.ts", "// adi-frontend-entry: 1\n// v2\n"),
+            ],
         );
+        assert_landed(&update_crm(&market, slug, false));
+        assert_eq!(read("backend/index.ts"), "// back v2\n");
+        assert_eq!(read("frontend/index.ts"), restamped);
+        assert_eq!(read("widget/index.ts"), added);
+
+        // Then the publisher writes both of them for itself.
+        let own = [
+            ("frontend/index.ts", "// front v3\n"),
+            ("widget/index.ts", "// widget v3\n"),
+        ];
+        release_crm(&market, slug, &repo, &[], &own);
+        assert_landed(&update_crm(&market, slug, false));
+        for (path, contents) in own {
+            assert_eq!(read(path), contents);
+        }
+
+        // One it takes from the panel and then does without is still the panel's here.
+        let shell = [("frontend/index.html", "<!-- adi-shell: 2 -->\n")];
+        release_crm(&market, slug, &repo, &[], &shell);
+        assert_landed(&update_crm(&market, slug, false));
+        let restamped = [("frontend/index.html", "<!-- adi-shell: 3 -->\n")];
+        put(&live, &restamped);
+        let chat = [("widget/chat.html", "chat v5\n")];
+        release_crm(&market, slug, &repo, &["frontend/index.html"], &chat);
+        assert_landed(&update_crm(&market, slug, false));
+        assert_eq!(read("frontend/index.html"), restamped[0].1);
+
+        put(&live, &[("backend/index.ts", "// mine\n")]);
+        let chat = [("widget/chat.html", "chat v6\n")];
+        release_crm(&market, slug, &repo, &[], &chat);
+        assert_left_alone(&update_crm(&market, slug, false));
+        assert_eq!(read("backend/index.ts"), "// mine\n");
+        assert_eq!(read("widget/chat.html"), "chat v5\n");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// What an update leaves behind when it dies halfway through a dashboard is no edit of it.
+    #[test]
+    fn a_dashboard_update_that_was_cut_short_is_finished_by_the_next_one() {
+        let slug = "dash-cut-short";
+        let (market, repo, live) = installed_crm(
+            slug,
+            &[
+                ("frontend/a-1.js", "one\n"),
+                ("frontend/panel.ts", "panel\n"),
+            ],
+        );
+        let next = [
+            ("frontend/a-2.js", "two\n"),
+            ("frontend/panel.ts", "panel v2\n"),
+        ];
+        release_crm(&market, slug, &repo, &["frontend/a-1.js"], &next);
+        std::fs::remove_file(live.join("frontend/a-1.js")).expect("deleted by then");
+        put(&live, &next[1..]);
+
+        assert_landed(&update_crm(&market, slug, false));
+        for (path, contents) in next {
+            assert_eq!(
+                std::fs::read_to_string(live.join(path)).expect(path),
+                contents
+            );
+        }
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// On a disk that ignores case, a file and one spelled differently are the same, and on any disk
+    /// a file cannot stand where a directory does.
+    #[test]
+    fn a_file_a_dashboard_no_longer_ships_makes_way_for_one_that_needs_its_name() {
+        let slug = "dash-names";
+        let (market, repo, live) = installed_crm(
+            slug,
+            &[
+                ("frontend/Logo.svg", "logo\n"),
+                ("frontend/Mark.svg", "mark\n"),
+                ("frontend/nav", "nav\n"),
+                ("frontend/parts/one.js", "one\n"),
+            ],
+        );
+        advance(&market, slug, &repo, |root| {
+            let frontend = root.join("dashboards").join("crm").join("frontend");
+            git(&frontend, &["mv", "Logo.svg", "logo.svg"]);
+            git(&frontend, &["mv", "Mark.svg", "mark.svg"]);
+            git(&frontend, &["rm", "--quiet", "nav", "parts/one.js"]);
+            let files = [
+                ("mark.svg", "mark 2\n"),
+                ("nav/top.js", "top\n"),
+                ("parts", "parts\n"),
+            ];
+            put(&frontend, &files);
+        });
+
+        assert_landed(&update_crm(&market, slug, false));
+        let landed = [
+            ("backend/index.ts", "// back\n"),
+            ("frontend/index.ts", "// front\n"),
+            ("frontend/logo.svg", "logo\n"),
+            ("frontend/mark.svg", "mark 2\n"),
+            ("frontend/nav/top.js", "top\n"),
+            ("frontend/parts", "parts\n"),
+        ];
+        assert_eq!(
+            held(&live),
+            landed.map(|(path, contents)| (path.to_string(), contents.to_string()))
+        );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// The app that is still on the release before asks for that one's files.
+    #[test]
+    fn a_dashboard_whose_release_cannot_all_be_written_loses_none_of_its_files() {
+        let slug = "dash-cannot-write";
+        let (market, repo, live) = installed_crm(slug, &[("frontend/a-1.js", "one\n")]);
+        // Not in the release, and in the way of the directory it needs.
+        put(&live, &[("frontend/parts", "mine\n")]);
+        let next = [
+            ("frontend/a-2.js", "two\n"),
+            ("frontend/parts/one.js", "one\n"),
+        ];
+        release_crm(&market, slug, &repo, &["frontend/a-1.js"], &next);
+
+        let failed = update_crm(&market, slug, false);
+        let note = failed.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("did not update") && note.contains("parts"),
+            "{failed:?}"
+        );
+        assert!(live.join("frontend/a-1.js").is_file());
+
+        std::fs::remove_file(live.join("frontend/parts")).expect("make way");
+        assert_landed(&update_crm(&market, slug, false));
+        assert!(!live.join("frontend/a-1.js").exists());
+        assert!(live.join("frontend/parts/one.js").is_file());
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Somebody working on a dashboard's assets elsewhere has them linked into it, and what an
+    /// update may do to a dashboard it may not do to those.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_stops_at_a_link_out_of_the_dashboard() {
+        let slug = "dash-link";
+        let asset = "frontend/assets/a.js";
+        let (market, repo, live) = installed_crm(slug, &[(asset, "one\n")]);
+        let elsewhere = market.config().root().join("elsewhere");
+        std::fs::rename(live.join("frontend/assets"), &elsewhere).expect("move out");
+        std::os::unix::fs::symlink(&elsewhere, live.join("frontend/assets")).expect("link");
+        let linked = [("a.js".to_string(), "one\n".to_string())];
+
+        release_crm(&market, slug, &repo, &[], &[(asset, "two\n")]);
+        assert_left_alone(&update_crm(&market, slug, false));
+        assert_eq!(held(&elsewhere), linked);
+
+        let app = [("frontend/app.js", "three\n")];
+        release_crm(&market, slug, &repo, &[asset], &app);
+        assert_left_alone(&update_crm(&market, slug, false));
+        assert!(update_crm(&market, slug, true).changed);
+        assert_eq!(held(&elsewhere), linked);
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 

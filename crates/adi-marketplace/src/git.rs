@@ -267,10 +267,62 @@ fn fetch_pin(dir: &Path, commit: &str, branch: Option<&str>) -> std::result::Res
 
 /// Rebase what `HEAD` has on top of its pin onto `commit`, and answer the commit that comes out.
 ///
-/// In a worktree of its own inside `.git`, because a rebase starts by checking out the bare pin. In
-/// the copy that would be the release as published, hive file and all, standing where the supervisor
-/// and a running app read it until the local commits are back on top.
+/// [`in_worktree`], because a rebase starts by checking out the bare pin. In the copy that would be
+/// the release as published, hive file and all, standing where the supervisor and a running app read
+/// it until the local commits are back on top.
 fn replay(dir: &Path, commit: &str) -> std::result::Result<String, MoveError> {
+    let mut rebase = identity_fallback_args(dir);
+    // A rebase ends by starting git's housekeeping in the background, here out of a worktree that is
+    // about to be deleted.
+    rebase.extend(["-c", "gc.auto=0", "rebase", "--quiet", commit]);
+    in_worktree(dir, |scratch| {
+        run(Some(scratch), &rebase).map_err(|e| {
+            MoveError::Conflict(format!(
+                "local changes conflict with {} — ask your ADI agent to update the application to \
+                 save your changes, or force the update to reset onto the pin and lose them ({e})",
+                short(commit)
+            ))
+        })?;
+        head(scratch)
+            .filter(|tip| is_ancestor(dir, commit, tip))
+            .ok_or_else(|| {
+                MoveError::Git(format!(
+                    "the rebase did not land on the pinned {}",
+                    short(commit)
+                ))
+            })
+    })
+    .map_err(MoveError::Git)?
+}
+
+/// Show `look` the tree of `first`, then of each commit this clone has stood at, the latest ahead,
+/// until it answers.
+///
+/// What landed out of a bundle's internal clone was read at one of those, as [`reset_to`] takes it
+/// from release to release. The clone stays where it stands meanwhile: it is being read from.
+pub(crate) fn look_back<T>(
+    dir: &Path,
+    first: &str,
+    look: impl Fn(&Path) -> Option<T>,
+) -> Option<T> {
+    let stood_at = run(Some(dir), &["log", "--walk-reflogs", "--format=%H"]).unwrap_or_default();
+    in_worktree(dir, |scratch| {
+        std::iter::once(first)
+            .chain(stood_at.lines())
+            .find_map(|commit| {
+                let args = ["checkout", "--quiet", "--force", "--detach", commit, "--"];
+                run(Some(scratch), &args).ok()?;
+                look(scratch)
+            })
+    })
+    .ok()?
+}
+
+/// Hand `work` a second worktree of `dir`, standing at `HEAD`, and delete it again.
+///
+/// # Errors
+/// A sentence when git could not make one.
+fn in_worktree<T>(dir: &Path, work: impl FnOnce(&Path) -> T) -> std::result::Result<T, String> {
     let scratch = dir.join(".git").join("adi-replay");
     let at = scratch.display().to_string();
     let clear = || {
@@ -282,34 +334,13 @@ fn replay(dir: &Path, commit: &str) -> std::result::Result<String, MoveError> {
         let _ = std::fs::remove_dir_all(&scratch);
     };
     clear();
-    let mut rebase = identity_fallback_args(dir);
-    // A rebase ends by starting git's housekeeping in the background, here out of a worktree that is
-    // about to be deleted.
-    rebase.extend(["-c", "gc.auto=0", "rebase", "--quiet", commit]);
-    let replayed = (|| {
-        run(
-            Some(dir),
-            &["worktree", "add", "--quiet", "--detach", &at, "HEAD"],
-        )
-        .map_err(MoveError::Git)?;
-        run(Some(&scratch), &rebase).map_err(|e| {
-            MoveError::Conflict(format!(
-                "local changes conflict with {} — ask your ADI agent to update the application to \
-                 save your changes, or force the update to reset onto the pin and lose them ({e})",
-                short(commit)
-            ))
-        })?;
-        head(&scratch)
-            .filter(|tip| is_ancestor(dir, commit, tip))
-            .ok_or_else(|| {
-                MoveError::Git(format!(
-                    "the rebase did not land on the pinned {}",
-                    short(commit)
-                ))
-            })
-    })();
+    let done = run(
+        Some(dir),
+        &["worktree", "add", "--quiet", "--detach", &at, "HEAD"],
+    )
+    .map(|_| work(&scratch));
     clear();
-    replayed
+    done
 }
 
 /// Have the index of an installed app's clone hold the paths under [`ROOT_HIVE`] and [`STORE_DIR`]
@@ -940,6 +971,48 @@ mod tests {
         nothing_left("a killed one");
         assert!(is_ancestor(&dest, &second, "HEAD"));
         assert!(dest.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn looking_back_goes_through_the_releases_a_clone_has_stood_at_without_moving_it() {
+        let root = scratch("look-back");
+        let (repo, first, second) = upstream(&root);
+        let publisher = root.join("upstream");
+        std::fs::write(publisher.join("app.ts"), "// v3\n").expect("v3");
+        let third = commit_all(&publisher, "publisher");
+        std::fs::write(publisher.join("app.ts"), "// v4\n").expect("v4");
+        let fourth = commit_all(&publisher, "publisher");
+        let dest = root.join("clone");
+        clone_pinned(&repo, &first, None, &dest).expect("clone");
+        for pin in [&second, &fourth] {
+            reset_to(&dest, pin, None).unwrap_or_else(|e| panic!("{e}"));
+        }
+
+        let finds = |wanted: &str, from: &str| {
+            let look = |tree: &Path| {
+                let app = std::fs::read_to_string(tree.join("app.ts")).expect("tree");
+                (app == wanted).then_some(())
+            };
+            look_back(&dest, from, look).is_some()
+        };
+        assert!(finds("// v1\n", &second), "further back than it starts");
+        assert!(!finds("// v3\n", &second), "the clone never stood there");
+        assert!(
+            finds("// v3\n", &third),
+            "where it starts counts all the same"
+        );
+        let unknown = "0".repeat(40);
+        assert!(
+            finds("// v2\n", &unknown),
+            "a start that is no commit here ends nothing"
+        );
+
+        assert_eq!(head(&dest), Some(fourth));
+        let left = std::fs::read_to_string(dest.join("app.ts")).expect("tree");
+        assert_eq!(left, "// v4\n");
+        assert!(!dirty(&dest));
+        assert!(!dest.join(".git").join("adi-replay").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
