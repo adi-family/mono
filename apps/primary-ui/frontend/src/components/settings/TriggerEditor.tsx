@@ -37,6 +37,7 @@ import {
   settingsProjectsKey,
   triggerHref,
   webhookPath,
+  withEndpointOf,
   type SaveTrigger,
   type SettingField,
   type Trigger,
@@ -424,10 +425,13 @@ export function TriggerEditor({
 
   // A form without edits shows what is stored now: saving from it must not put an older definition
   // back. That is settled when the stored one changes and not when the last edit is undone, or an
-  // undo too many would swap the text and leave nothing to redo.
+  // undo too many would swap the text and leave nothing to redo. Edits that are stored by now are none
+  // either: only the answer to their save got lost. The endpoint does not count, for nobody edits it,
+  // and a save that picks another relay changes it.
   useLayoutEffect(() => {
     if (!trigger || versionOf(trigger) === versionOf(base.version)) return;
-    if (!changed || bodyOf(draft) === bodyOf(draftOf(trigger))) load(trigger);
+    const saved = bodyOf(withEndpointOf(trigger, draft)) === bodyOf(draftOf(trigger));
+    if (!changed || saved) load(trigger);
   }, [versionOf(trigger)]);
 
   // Once the trigger is deleted this is settled: the form stays, even if its edits are undone.
@@ -435,14 +439,17 @@ export function TriggerEditor({
     if (trigger) onEdited(changed);
   }, [!trigger, changed]);
 
-  async function save(values: TriggerDraft, expected_updated_at?: number) {
-    const stored = await onSave({ ...saveBody(values, presets), expected_updated_at });
+  /** Replaces the given version of the trigger, and no other. Without one, it must not exist yet. */
+  async function save(values: TriggerDraft, version?: Trigger) {
+    const stored = await onSave({
+      ...saveBody(withEndpointOf(version, values), presets),
+      expected_updated_at: version ? version.updated_at || undefined : 0,
+    });
     if (!stored) return;
     // The answer does not fill the form in again: it lacks a webhook's secret, and more may have
     // been typed by now. But the endpoint a relay gave the trigger comes from nowhere else.
-    const relay_endpoint = stored.extra?.relay_endpoint ?? "";
-    setBase({ draft: { ...values, extra: { ...values.extra, relay_endpoint } }, version: stored });
-    setValue("extra", { ...getValues("extra"), relay_endpoint });
+    setBase({ draft: withEndpointOf(stored, values), version: stored });
+    setValue("extra", withEndpointOf(stored, getValues()).extra);
   }
 
   function addSetting() {
@@ -468,10 +475,8 @@ export function TriggerEditor({
       // The form reports its own problems, in one place and in words that name the fix.
       noValidate
       className="space-y-8"
-      // Never the stamp of `trigger`: that is what the list shows by now, not what was edited here.
-      onSubmit={handleSubmit((values) =>
-        save(values, trigger ? base.version?.updated_at || undefined : 0),
-      )}
+      // Never over `trigger` itself: that is what the list shows by now, not what was edited here.
+      onSubmit={handleSubmit((values) => save(values, trigger && base.version))}
     >
       {presets.length > 0 && (
         <Group
@@ -863,7 +868,7 @@ export function TriggerEditor({
                   variant="outline"
                   size="sm"
                   title="The new version is replaced by what is here."
-                  onClick={handleSubmit((values) => save(values))}
+                  onClick={handleSubmit((values) => save(values, newer))}
                 >
                   Save anyway
                 </Button>

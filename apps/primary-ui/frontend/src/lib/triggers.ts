@@ -315,6 +315,16 @@ export const relayOptions = [
   { value: "custom", label: "Self-hosted (custom URL)" },
 ] as const;
 
+/**
+ * The draft with the endpoint of a stored version, or with none for a trigger that is not stored.
+ * As long as the relay stays the same, the machine keeps the endpoint that a save carries. So a save
+ * has to carry that of the version it replaces: an older one may be gone from the relay.
+ */
+export const withEndpointOf = (stored: Trigger | undefined, draft: TriggerDraft): TriggerDraft => ({
+  ...draft,
+  extra: { ...draft.extra, relay_endpoint: stored?.extra?.relay_endpoint ?? "" },
+});
+
 export const isCustomRelay = (relay: string) => relay === "custom" || relay.startsWith("custom:");
 /** What the relay picker shows for a `relay` setting. */
 export const relayChoice = (relay: string) => (isCustomRelay(relay) ? "custom" : relay);
@@ -415,8 +425,9 @@ export function saveBody(draft: TriggerDraft, presets: TriggerPreset[] = []): Sa
   const offered = new Set(settingFields(draft, presets).map((field) => field.key));
   const extra: Record<string, string> = {};
   // The relay's settings ride along whatever the form offers: dropping `relay_endpoint` on a
-  // save would cut a registered webhook off from its relay.
-  for (const [key, value] of Object.entries(draft.extra))
+  // save would cut a registered webhook off from its relay. They are sorted because a machine lists
+  // them by name, and the editor compares what it would send with what is stored as text.
+  for (const [key, value] of Object.entries(draft.extra).sort())
     if ((offered.has(key) || isRelayKey(key)) && value.trim()) extra[key] = value.trim();
   const kind = draft.kind.trim();
   return {

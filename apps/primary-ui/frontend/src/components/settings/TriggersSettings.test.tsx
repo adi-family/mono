@@ -48,10 +48,12 @@ class Machine {
     const { name } = definition;
     const before = this.triggers.find((trigger) => trigger.name === name) ?? hook;
     const stored = { ...before, ...definition, updated_at: (this.now += 60) };
-    const relay = stored.extra?.relay;
+    const extra = { ...stored.extra };
     // Another relay gives the trigger another endpoint. Otherwise it is the one the save carries.
-    if (relay && relay !== before.extra?.relay)
-      stored.extra = { ...stored.extra, relay_endpoint: `on-${relay}` };
+    if (extra.relay && extra.relay !== before.extra?.relay)
+      extra.relay_endpoint = `on-${extra.relay}`;
+    // Settings are listed by name, whatever order they came in.
+    stored.extra = Object.fromEntries(Object.entries(extra).sort());
     this.triggers = [...this.triggers.filter((trigger) => trigger.name !== name), stored];
   }
 
@@ -387,6 +389,7 @@ test("a failure is shown over the log while the log is open", async (context) =>
 
 const changed = "This trigger was changed since you opened it.";
 const deleted = "This trigger was deleted since you opened it. Create it again to keep your edits.";
+const secretGone = `${deleted} Its secret is gone: enter one, or anyone can call the webhook.`;
 
 test("a save over somebody else's change is refused and keeps what was typed", async (context) => {
   const machine = new Machine();
@@ -405,6 +408,71 @@ test("a save over somebody else's change is refused and keeps what was typed", a
   assert.equal(machine.triggers[0].code, "echo mine");
   assert.equal(page.text("trigger-form-notice"), undefined);
   assert.equal(page.text("trigger-notice"), "Saved “deploy-hook”.");
+});
+
+test("Save anyway replaces the version that the page tells of, and no later one", async (context) => {
+  const machine = new Machine();
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  machine.store({ name: "deploy-hook", code: "echo theirs" });
+  await page.poll();
+  machine.store({ name: "deploy-hook", code: "echo theirs again" });
+  await page.press("Save anyway");
+  assert.equal(machine.triggers[0].code, "echo theirs again");
+  assert.equal(page.value("code"), "echo mine");
+  assert.equal(page.text("trigger-form-notice"), changed);
+  assert.equal(page.text("trigger-notice"), undefined, "nothing is saved");
+
+  await page.press("Save anyway");
+  assert.equal(machine.triggers[0].code, "echo mine");
+  assert.equal(page.text("trigger-form-notice"), undefined);
+});
+
+test("Save anyway does not bring a deleted trigger back without its secret", async (context) => {
+  const machine = new Machine();
+  machine.store({ name: "deploy-hook", hook_secret_status: "inline" });
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("code", "echo mine");
+  machine.store({ name: "deploy-hook", code: "echo theirs" });
+  await page.poll();
+  machine.triggers = [];
+  await page.press("Save anyway");
+  assert.equal(machine.triggers.length, 0);
+  assert.equal(page.value("code"), "echo mine");
+  assert.equal(page.text("trigger-status"), "Deleted");
+  assert.equal(page.text("trigger-form-notice"), secretGone);
+});
+
+test("Save anyway keeps the address that the relay has given the trigger since", async (context) => {
+  const machine = new Machine();
+  machine.store({ name: "deploy-hook", extra: { relay: "public-eu" } });
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  // The answer to a save gets lost, and by the time the list shows what it did, more is typed.
+  await page.type("relay", "public-us");
+  machine.unheard = true;
+  await page.press("Save changes");
+  machine.unheard = false;
+  await page.type("code", "echo mine");
+  await page.poll();
+  assert.equal(page.text("trigger-form-notice"), changed);
+  await page.press("Save anyway");
+  assert.equal(machine.triggers[0].code, "echo mine");
+  assert.equal(machine.triggers[0].extra?.relay_endpoint, "on-public-us");
+  assert.equal(page.value("trigger-relay-url"), "https://us.webhooks.withadi.dev/h/on-public-us");
+  assert.equal(page.canPress("Save changes"), false, "it is saved");
+
+  // Between two looks at the list, the trigger is deleted and created again.
+  await page.type("code", "echo mine again");
+  machine.store({
+    name: "deploy-hook",
+    extra: { relay: "public-us", relay_endpoint: "another" },
+  });
+  await page.poll();
+  await page.press("Save anyway");
+  assert.equal(machine.triggers[0].code, "echo mine again");
+  assert.equal(machine.triggers[0].extra?.relay_endpoint, "another");
+  assert.equal(page.value("trigger-relay-url"), "https://us.webhooks.withadi.dev/h/another");
+  assert.equal(page.canPress("Save changes"), false, "it is saved");
 });
 
 test("the new version is loaded only when that is asked for", async (context) => {
@@ -463,6 +531,12 @@ test("a definition written by hand has no stamp to check a save against", async 
   await page.type("code", "echo mine");
   await page.press("Save changes");
   assert.equal(machine.triggers[0].code, "echo mine");
+
+  await page.type("code", "echo mine again");
+  machine.triggers = [{ ...hook, updated_at: 0, code: "echo by hand" }];
+  await page.poll();
+  await page.press("Save anyway");
+  assert.equal(machine.triggers[0].code, "echo mine again");
 });
 
 test("a change is noticed by the stamp alone, and without it", async (context) => {
@@ -510,6 +584,24 @@ test("a save whose answer got lost is not taken for somebody else's", async (con
   assert.equal(page.text("trigger-form-notice"), undefined);
   assert.equal(page.text("trigger-form-error"), undefined);
   assert.equal(page.canPress("Save changes"), false, "it is saved");
+});
+
+test("a save that got the trigger a new address is not taken for somebody else's either", async (context) => {
+  const machine = new Machine();
+  machine.store({ name: "deploy-hook", extra: { relay: "public-eu" } });
+  const page = await openTriggers(context, machine, triggerHref("deploy-hook"));
+  await page.type("relay", "enterprise-eu");
+  await page.type("licence_code", "a licence");
+  machine.unheard = true;
+  await page.press("Save changes");
+  machine.unheard = false;
+  await page.poll();
+  assert.equal(page.text("trigger-form-notice"), undefined);
+  assert.equal(page.canPress("Save changes"), false, "it is saved");
+  assert.equal(
+    page.value("trigger-relay-url"),
+    "https://eu.ent.webhooks.withadi.dev/h/on-enterprise-eu",
+  );
 });
 
 test("a new trigger does not replace the one that has its name", async (context) => {
@@ -584,10 +676,7 @@ test("edits behind the log of a trigger that is deleted elsewhere come to the fr
   machine.triggers = [];
   await page.poll();
   assert.equal(page.value("code"), "echo mine");
-  assert.equal(
-    page.text("trigger-form-notice"),
-    `${deleted} Its secret is gone: enter one, or anyone can call the webhook.`,
-  );
+  assert.equal(page.text("trigger-form-notice"), secretGone);
 
   await page.press("Create trigger");
   assert.equal(page.value("code"), "echo mine", "the form is still in front");
