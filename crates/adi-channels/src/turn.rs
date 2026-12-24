@@ -9,38 +9,68 @@
 //! open), even the first answer sat unposted until somebody did. This watcher is that somebody,
 //! for exactly the run it cares about: its own listing is also what records the run's ending, so
 //! every other `run.finished` consumer still hears about it.
+//!
+//! **A watch outlives its process.** Hive restarts this service on every deploy, and the agent runs
+//! go on through that: they are processes of their own. So a watch is on record, in a file of its
+//! own, from before its thread starts until nothing is owed any more, and [`recover`] takes up
+//! whatever the last process left there. The record goes after the post, so a crash between the two
+//! repeats an answer: the same boundary [`crate::finished`] describes for questions.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use adi_agents::store::Turn;
+use adi_agents::store::{Turn, now_ms};
 use adi_agents::{Agents, RunLifecycle};
+use adi_config::{Config, ConfigFile, Module};
+use adi_secrets::Secrets;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::connection::{Connections, new_id};
+use crate::error::{Error, Result};
 use crate::router_api::RouterApi;
+use crate::token;
 
 /// First poll interval; doubles up to [`MAX_POLL`]. A short agent answer is back in a couple of
 /// seconds, which is when a person in a chat is still looking at the "typing…" indicator.
 const FIRST_POLL: Duration = Duration::from_millis(500);
 const MAX_POLL: Duration = Duration::from_secs(5);
 /// A turn that ran this long is still answered if it ever ends inside the window; past it the
-/// watcher gives up rather than holding a thread forever on a run that wedged.
+/// watcher gives up rather than holding a thread forever on a run that wedged. A restart does not
+/// take up a watch for a message older than this.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long a run may sit stopped with the message neither queued nor answered before that is taken
 /// as the answer (a launch that failed without writing anything) rather than a turn that hasn't
 /// started yet — a message leaves the queue a moment before its turn is recorded, and reads exactly
 /// like this in between.
 const NO_ANSWER_GRACE: Duration = Duration::from_secs(60);
+/// The waits between attempts to post one answer: enough to outlast a router deploy or a network
+/// that is just coming back. Only a few, because the router cannot tell a repeat from a new message.
+/// When an attempt failed half-way through a long answer, or only its confirmation was lost, the
+/// chat gets the same text again.
+const RETRY_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
 
 /// Everything one watch needs, owned, so it can move onto its own thread.
-#[derive(Debug, Clone)]
+///
+/// Serialized, it is the watch's record, all but the way to the router: whichever process takes the
+/// record up has its own. That is usually a newer version of this service than the one that wrote
+/// it, so a field added here needs a `serde(default)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Watch {
     pub agent: String,
     pub run_id: String,
     pub connection: String,
     pub thread: String,
+    #[serde(skip)]
     pub router_url: String,
+    /// Never recorded: the secrets store is the one place on disk for it.
+    #[serde(skip)]
     pub node_token: String,
     /// The message's own text, to find the user turn it became among others recorded since.
     pub text: String,
@@ -126,18 +156,112 @@ fn gives_up(
     now.duration_since(*stopped_since.get_or_insert(now)) > NO_ANSWER_GRACE
 }
 
-/// Watch on a thread of its own and return at once — [`crate::dispatch::handle`] runs on the
-/// socket's blocking pool, and the next inbound message must not queue behind a long turn.
-pub fn spawn(agents: Agents, watch: Watch) {
-    std::thread::spawn(move || run(&agents, &watch));
+/// Where the watches are on record, one file each, so that no two watchers ever write the same one.
+/// Nested below the manifests, like the checkpoint of [`crate::finished`]: [`Connections::list`]
+/// only reads top-level files.
+fn records(config: &Config) -> Module {
+    config.module("channels/state/watches")
 }
 
-fn run(agents: &Agents, watch: &Watch) {
+fn put_on_record(config: &Config, watch: &Watch) -> ConfigFile<Watch> {
+    let record = records(config).manifest_file(&new_id());
+    if let Err(e) = record.save(watch) {
+        warn!(run = %watch.run_id, error = %e, "couldn't record a channel turn's watch; a restart would lose its answer");
+    }
+    record
+}
+
+fn drop_record(record: &ConfigFile<Watch>) {
+    if let Err(e) = adi_config::optional(std::fs::remove_file(record.path())) {
+        warn!(record = %record.path().display(), error = %e, "couldn't remove the record of a finished channel watch; the next start will take it up again");
+    }
+}
+
+/// Watch on a thread of its own and return at once — [`crate::dispatch::handle`] runs on the
+/// socket's blocking pool, and the next inbound message must not queue behind a long turn.
+///
+/// The watch is on record by then. One that couldn't be recorded is watched all the same.
+pub fn spawn(config: &Config, agents: Agents, watch: Watch) {
+    let record = put_on_record(config, &watch);
+    start(agents, watch, record);
+}
+
+/// Take up the watches the last process left on record, each on a thread of its own.
+///
+/// Call it once, before the first message can be dispatched. After that a record may have its
+/// watcher already, and a second one would find the answer claimed and drop the record from under
+/// the first, which may still be trying to post it.
+///
+/// A record that can't be read, or whose connection or token can't be, is skipped and stays where
+/// it is. One for a chat that has been disconnected since, or for a message from too long ago, is
+/// dropped.
+///
+/// # Errors
+/// [`Error::Config`] if the records can't be listed.
+pub fn recover(
+    connections: &Connections,
+    agents: &Agents,
+    secrets: &Secrets,
+    router_url: &str,
+) -> Result<Vec<JoinHandle<()>>> {
+    let records = records(connections.config());
+    let mut watchers = Vec::new();
+    for path in records.raw_paths_with_ext(adi_config::MANIFEST_EXT)? {
+        let Some(id) = path.file_stem().and_then(std::ffi::OsStr::to_str) else {
+            continue;
+        };
+        let record = records.manifest_file(id);
+        match resume(&record, connections, secrets, router_url) {
+            Ok(Some(watch)) => watchers.push(start(agents.clone(), watch, record)),
+            Ok(None) => drop_record(&record),
+            Err(e) => {
+                warn!(record = %path.display(), error = %e, "couldn't take up a channel turn's watch; skipping it");
+            }
+        }
+    }
+    Ok(watchers)
+}
+
+/// The watch in `record`, with the way to the router filled in again, or `None` if it is not to be
+/// taken up any more.
+fn resume(
+    record: &ConfigFile<Watch>,
+    connections: &Connections,
+    secrets: &Secrets,
+    router_url: &str,
+) -> Result<Option<Watch>> {
+    let mut watch = record.load()?;
+    // Asked first, so that a record with something else wrong with it is not skipped for ever.
+    if Duration::from_millis(now_ms().saturating_sub(watch.since_ms)) > GIVE_UP_AFTER {
+        warn!(run = %watch.run_id, "a channel turn's answer was never posted, and it is too late now");
+        return Ok(None);
+    }
+    let Some(connection) = connections.get(&watch.connection)? else {
+        return Ok(None);
+    };
+    let provider = connection.manifest.provider;
+    let Some(node_token) = token::load(secrets, &provider)? else {
+        return Err(Error::Router(format!(
+            "no node token on file for provider {provider}"
+        )));
+    };
+    watch.node_token = node_token;
+    watch.router_url = router_url.to_string();
+    Ok(Some(watch))
+}
+
+fn start(agents: Agents, watch: Watch, record: ConfigFile<Watch>) -> JoinHandle<()> {
+    std::thread::spawn(move || run(&agents, &watch, &record, std::thread::sleep))
+}
+
+/// One watch, from its first look to the end of its record. `sleep` is [`std::thread::sleep`], a
+/// parameter only so that a test need not wait.
+fn run(agents: &Agents, watch: &Watch, record: &ConfigFile<Watch>, sleep: impl Fn(Duration)) {
     let started = Instant::now();
     let mut poll = FIRST_POLL;
     let mut stopped_since: Option<Instant> = None;
     let answer = loop {
-        std::thread::sleep(poll);
+        sleep(poll);
         poll = (poll * 2).min(MAX_POLL);
         if started.elapsed() > GIVE_UP_AFTER {
             warn!(run = %watch.run_id, "channel turn never ended inside the watch window; not posting");
@@ -170,34 +294,52 @@ fn run(agents: &Agents, watch: &Watch) {
         }
     };
     let answer = answer.and_then(|(text, at)| claim(&watch.run_id, at).then_some(text));
-    post(watch, answer.as_deref());
+    if post(watch, answer.as_deref(), sleep) {
+        drop_record(record);
+    }
 }
 
 /// Clear "thinking…" and post the answer. The clear goes first and unconditionally: the turn is
 /// over whether or not it left anything worth saying.
-fn post(watch: &Watch, answer: Option<&str>) {
+///
+/// `false` if the router would not take the answer, which is then still owed.
+fn post(watch: &Watch, answer: Option<&str>, sleep: impl Fn(Duration)) -> bool {
     let router = RouterApi::new(&watch.router_url);
     if let Err(e) = router.set_thinking(&watch.node_token, &watch.connection, &watch.thread, "") {
         warn!(connection = %watch.connection, error = %e, "couldn't clear the \"thinking…\" indicator");
     }
     let Some(text) = answer.filter(|t| !t.trim().is_empty()) else {
-        return;
+        return true;
     };
-    if let Err(e) = router.send(
-        &watch.node_token,
-        &watch.connection,
-        Some(&watch.thread),
-        text,
-    ) {
-        warn!(connection = %watch.connection, error = %e, "couldn't post a channel turn's answer back");
+    let mut waits = RETRY_AFTER.into_iter();
+    loop {
+        let Err(e) = router.send(
+            &watch.node_token,
+            &watch.connection,
+            Some(&watch.thread),
+            text,
+        ) else {
+            return true;
+        };
+        let Some(wait) = waits.next() else {
+            warn!(connection = %watch.connection, error = %e, "couldn't post a channel turn's answer back; the next start will try again");
+            return false;
+        };
+        warn!(connection = %watch.connection, error = %e, retry_in = ?wait, "couldn't post a channel turn's answer back");
+        sleep(wait);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use adi_agents::store::{QueueMode, now_ms};
+    use crate::connection::Target;
+    use crate::finished::tests::router;
+    use adi_agents::store::QueueMode;
     use adi_agents::{AgentManifest, Backend, Launch, RunLimits, Sent, SimBlock};
+    use serde_json::{Value, json};
+    use std::cell::RefCell;
+    use std::sync::mpsc::Receiver;
 
     fn turn(role: &str, text: &str, at: u64) -> Turn {
         serde_json::from_value(serde_json::json!({ "role": role, "text": text, "at": at })).unwrap()
@@ -451,6 +593,68 @@ mod tests {
                 .simulate_turn(agent, run_id, &[SimBlock::Text(text.into())])
                 .unwrap();
         }
+
+        fn config(&self) -> Config {
+            Config::with_root(&self.root)
+        }
+
+        /// A message from a chat of its own that `solver` has just been asked, and the watch
+        /// dispatch makes for it.
+        fn ask(&self, text: &str) -> Watch {
+            let secrets = Secrets::with_config(self.config());
+            token::save(&secrets, "telegram", TOKEN).unwrap();
+            let agent = "solver".to_string();
+            let connection = Connections::with_config(self.config())
+                .create("telegram", Target::Agent { agent })
+                .unwrap();
+            let since_ms = now_ms();
+            Watch {
+                agent: "solver".into(),
+                run_id: self.open("solver", text),
+                connection: connection.id,
+                thread: "chat-1".into(),
+                router_url: String::new(),
+                node_token: TOKEN.into(),
+                text: text.into(),
+                since_ms,
+            }
+        }
+
+        /// What the next start of the service does, up to the last of the watches it takes up.
+        /// Returns how many there were.
+        fn restart(&self, router_url: &str) -> usize {
+            let watchers = recover(
+                &Connections::with_config(self.config()),
+                &self.agents,
+                &Secrets::with_config(self.config()),
+                router_url,
+            )
+            .unwrap();
+            let count = watchers.len();
+            for watcher in watchers {
+                watcher.join().unwrap();
+            }
+            count
+        }
+
+        fn on_record(&self) -> Vec<String> {
+            records(&self.config())
+                .raw_paths_with_ext(adi_config::MANIFEST_EXT)
+                .unwrap()
+                .iter()
+                .map(|path| path.file_name().unwrap().display().to_string())
+                .collect()
+        }
+    }
+
+    const TOKEN: &str = "test-node-token";
+
+    /// The answers a router has been sent so far, without the calls that clear "thinking…".
+    fn posted(received: &Receiver<Value>) -> Vec<String> {
+        received
+            .try_iter()
+            .filter_map(|body| Some(body.get("text")?.as_str()?.to_string()))
+            .collect()
     }
 
     /// The run cap stays full for longer than the grace while a follow-up waits its turn. The watch
@@ -505,5 +709,173 @@ mod tests {
             matches!(&found, Step::Done(Some((text, _))) if text == "you said two"),
             "got: {found:?}"
         );
+    }
+
+    /// Stopping the service stops its watchers. The runs are processes of their own and go on, so
+    /// the answer is written after the last watcher is gone.
+    #[test]
+    fn an_answer_still_owed_at_a_restart_is_posted_by_the_next_start() {
+        let store = Store::new("restart");
+        let watch = store.ask("hi");
+        put_on_record(&store.config(), &watch);
+        store.answer("solver", &watch.run_id, "hello");
+
+        let (url, received) = router(vec![200; 8]);
+        assert_eq!(store.restart(&url), 1);
+        let (connection, thread) = (&watch.connection, &watch.thread);
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [
+                json!({ "connection": connection, "thread": thread, "status": "" }),
+                json!({ "connection": connection, "thread": thread, "text": "hello" }),
+            ]
+        );
+        assert!(store.on_record().is_empty(), "{:?}", store.on_record());
+    }
+
+    /// Follow-ups that waited out the same answer are asked together and get one answer between
+    /// them, which each of their watches finds.
+    #[test]
+    fn an_answer_owed_to_two_messages_is_posted_once_after_a_restart() {
+        let store = Store::new("restart-merged");
+        let opening = store.ask("one");
+        let run_id = &opening.run_id;
+        for text in ["two", "three"] {
+            let since_ms = now_ms();
+            store
+                .agents
+                .reply_as("solver", run_id, text, &[], &[], QueueMode::Asap)
+                .unwrap();
+            let text = text.to_string();
+            put_on_record(
+                &store.config(),
+                &Watch {
+                    text,
+                    since_ms,
+                    ..opening.clone()
+                },
+            );
+        }
+        store.answer("solver", run_id, "you said one");
+        // A queue moves only when somebody reads the run.
+        let agent = store.agents.get("solver").unwrap().unwrap();
+        let _ = store.agents.transcript(&agent, run_id);
+        store.answer("solver", run_id, "you said two and three");
+
+        let (url, received) = router(vec![200; 8]);
+        assert_eq!(store.restart(&url), 2);
+        assert_eq!(posted(&received), ["you said two and three"]);
+        assert!(store.on_record().is_empty(), "{:?}", store.on_record());
+    }
+
+    #[test]
+    fn records_that_are_of_no_use_do_not_hold_up_the_others() {
+        let store = Store::new("restart-odd");
+        let config = store.config();
+        records(&config)
+            .write_raw("cut-short.toml", b"agent = \"solver\"\nrun_id = ")
+            .unwrap();
+        let mut too_old = store.ask("still there?");
+        store.answer("solver", &too_old.run_id, "sorry, yes");
+        too_old.since_ms -= u64::try_from(GIVE_UP_AFTER.as_millis()).unwrap() + 1;
+        put_on_record(&config, &too_old);
+        let hung_up = store.ask("bye");
+        store.answer("solver", &hung_up.run_id, "bye");
+        put_on_record(&config, &hung_up);
+        Connections::with_config(config.clone())
+            .remove(&hung_up.connection)
+            .unwrap();
+        let owed = store.ask("hi");
+        store.answer("solver", &owed.run_id, "hello");
+        put_on_record(&config, &owed);
+        let agent = "solver".to_string();
+        let no_token = Connections::with_config(config.clone())
+            .create("slack", Target::Agent { agent })
+            .unwrap();
+        let connection = no_token.id;
+        let no_token = put_on_record(&config, &Watch { connection, ..owed });
+
+        let (url, received) = router(vec![200; 8]);
+        assert_eq!(store.restart(&url), 1);
+        assert_eq!(posted(&received), ["hello"]);
+        // Dropped is what nobody waits for any more. These two may still be posted once put right.
+        let mut kept = store.on_record();
+        kept.sort();
+        let no_token = no_token.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(kept, [no_token, "cut-short.toml"]);
+    }
+
+    /// One bad moment at the router, or on the way there, is no reason to lose the answer.
+    #[test]
+    fn an_answer_the_router_refuses_is_posted_again() {
+        let store = Store::new("retry");
+        let mut watch = store.ask("hi");
+        store.answer("solver", &watch.run_id, "hello");
+        let (url, received) = router(vec![200, 503, 200]);
+        watch.router_url = url;
+        let record = put_on_record(&store.config(), &watch);
+
+        let waits = RefCell::new(Vec::new());
+        run(&store.agents, &watch, &record, |wait| {
+            waits.borrow_mut().push(wait);
+        });
+        assert_eq!(posted(&received), ["hello", "hello"]);
+        assert_eq!(waits.into_inner(), [FIRST_POLL, RETRY_AFTER[0]]);
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn an_answer_the_router_will_not_take_is_kept_for_the_next_start() {
+        let store = Store::new("retry-in-vain");
+        let mut watch = store.ask("hi");
+        store.answer("solver", &watch.run_id, "hello");
+        let (url, received) = router(vec![200, 503, 503, 503, 503]);
+        watch.router_url = url;
+        let record = put_on_record(&store.config(), &watch);
+
+        run(&store.agents, &watch, &record, |_| {});
+        assert_eq!(posted(&received), ["hello"; RETRY_AFTER.len() + 1]);
+        assert!(record.exists());
+
+        // The next start is a new process, where nobody has claimed the answer yet.
+        let mut claimed = POSTED.lock().unwrap();
+        claimed
+            .as_mut()
+            .unwrap()
+            .retain(|(run, _)| *run != watch.run_id);
+        drop(claimed);
+        let (url, received) = router(vec![200; 8]);
+        assert_eq!(store.restart(&url), 1);
+        assert_eq!(posted(&received), ["hello"]);
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn a_watch_is_on_record_without_its_token_until_the_answer_is_posted() {
+        let store = Store::new("record");
+        let mut watch = store.ask("two\r\nlines, a \"quote\" and a bell: \u{7}");
+        let (url, received) = router(vec![200; 8]);
+        watch.router_url = url;
+
+        spawn(&store.config(), store.agents.clone(), watch.clone());
+        let names = store.on_record();
+        assert_eq!(
+            names.len(),
+            1,
+            "a restart from here on would lose the answer"
+        );
+        let record: ConfigFile<Watch> = records(&store.config()).file(&names[0]);
+        let raw = std::fs::read_to_string(record.path()).unwrap();
+        assert!(!raw.contains(TOKEN), "{raw}");
+        // The message is found among the run's turns by its text.
+        assert_eq!(record.load().unwrap().text, watch.text);
+
+        store.answer("solver", &watch.run_id, "hello");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !store.on_record().is_empty() {
+            assert!(Instant::now() < deadline, "the watch is still on record");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(posted(&received), ["hello"]);
     }
 }

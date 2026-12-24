@@ -133,7 +133,7 @@ static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A unique, time-sortable connection id: `<unix_millis>-<seq>` — the same scheme
 /// `adi-agents`' session ids use, for the same reason (lexicographic = newest-first).
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())

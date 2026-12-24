@@ -546,13 +546,15 @@ pub struct RouterApi {
 Everything one watch needs, owned, so it can move onto its own thread.
 
 ```rust
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Watch {
     pub agent: String,
     pub run_id: String,
     pub connection: String,
     pub thread: String,
+    #[serde(skip)]
     pub router_url: String,
+    #[serde(skip)]
     pub node_token: String,
     pub text: String,
     pub since_ms: u64,

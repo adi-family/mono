@@ -44,6 +44,34 @@ impl Service {
         }
     }
 
+    /// What a start takes over from the last process: the answers it was still waiting for, then
+    /// its clients. In that order, which [`adi_channels::turn::recover`] depends on: a client that
+    /// is up can dispatch a message.
+    async fn restore(self: &Arc<Self>) {
+        match self.recover().await {
+            Ok(0) => {}
+            Ok(count) => info!(count, "waiting again for channel answers still owed"),
+            Err(error) => warn!(%error, "couldn't look for channel answers still owed"),
+        }
+        if let Err(error) = self.reconcile().await {
+            warn!(%error, "couldn't restore channel clients; will retry");
+        }
+    }
+
+    async fn recover(self: &Arc<Self>) -> anyhow::Result<usize> {
+        let service = Arc::clone(self);
+        let watchers = tokio::task::spawn_blocking(move || {
+            adi_channels::turn::recover(
+                &service.connections,
+                &service.agents,
+                &service.secrets,
+                &service.router_url,
+            )
+        })
+        .await??;
+        Ok(watchers.len())
+    }
+
     /// Restore saved clients at startup and reconcile after connect/disconnect. Tokens and
     /// connection manifests are read on the blocking pool, like the API's other store access.
     async fn reconcile(self: &Arc<Self>) -> anyhow::Result<()> {
@@ -227,9 +255,7 @@ async fn main() -> anyhow::Result<()> {
         adi_channels::config::router_url(),
         adi_channels::config::router_admin_secret(),
     ));
-    if let Err(error) = service.reconcile().await {
-        warn!(%error, "couldn't restore channel clients; will retry");
-    }
+    service.restore().await;
     let forwarder = adi_channels::finished::QuestionForwarder::new(
         service.connections.clone(),
         service.agents.clone(),

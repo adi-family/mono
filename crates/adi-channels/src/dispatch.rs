@@ -108,6 +108,7 @@ pub fn handle(
     };
     if let Some(run_id) = run_id {
         crate::turn::spawn(
+            connections.config(),
             agents.clone(),
             crate::turn::Watch {
                 agent: agent.clone(),

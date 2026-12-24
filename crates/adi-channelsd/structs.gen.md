@@ -76,6 +76,7 @@ struct FakeRouter {
     url: String,
     subscribed: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
+    sent: mpsc::UnboundedReceiver<Value>,
     task: JoinHandle<()>,
 }
 ```

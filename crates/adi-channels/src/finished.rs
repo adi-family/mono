@@ -134,7 +134,7 @@ impl QuestionForwarder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use adi_agents::store::{Answer, AnsweredBy, AskRequest, Question, SessionStore};
     use std::io::{BufRead, BufReader, Read as _, Write as _};
@@ -217,7 +217,7 @@ mod tests {
     }
 
     /// Serve a fixed sequence, then exit. Tests never use real router credentials or services.
-    fn router(statuses: Vec<u16>) -> (String, Receiver<serde_json::Value>) {
+    pub(crate) fn router(statuses: Vec<u16>) -> (String, Receiver<serde_json::Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (tx, rx) = channel();

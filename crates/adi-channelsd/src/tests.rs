@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use adi_agents::{AgentManifest, Backend, Launch, SimBlock};
 use adi_channels::Target;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::*;
@@ -220,6 +222,8 @@ struct FakeRouter {
     url: String,
     subscribed: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
+    /// The body of every `/send`, in order.
+    sent: mpsc::UnboundedReceiver<Value>,
     task: JoinHandle<()>,
 }
 
@@ -229,6 +233,7 @@ impl FakeRouter {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let subscribed = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicUsize::new(0));
+        let (sends, sent) = mpsc::unbounded_channel();
         let subscribers = Arc::clone(&subscribed);
         let closures = Arc::clone(&closed);
         let task = tokio::spawn(async move {
@@ -241,6 +246,7 @@ impl FakeRouter {
                         let registered = Arc::clone(&registered);
                         let subscribed = Arc::clone(&subscribers);
                         let closed = Arc::clone(&closures);
+                        let sends = sends.clone();
                         requests.spawn(async move {
                             let req = http::read_request(&mut stream).await.unwrap().unwrap();
                             match req.route_path() {
@@ -262,6 +268,12 @@ impl FakeRouter {
                                     assert_eq!(req.header("authorization"), Some("Bearer test-node-token"));
                                     http::write_json(&mut stream, 200, "{}").await.unwrap();
                                 }
+                                "/send" => {
+                                    assert_eq!(req.method, "POST");
+                                    assert_eq!(req.header("authorization"), Some("Bearer test-node-token"));
+                                    sends.send(serde_json::from_slice(&req.body).unwrap()).unwrap();
+                                    http::write_json(&mut stream, 200, "{}").await.unwrap();
+                                }
                                 other => panic!("unexpected router request: {other}"),
                             }
                         });
@@ -274,8 +286,16 @@ impl FakeRouter {
             url,
             subscribed,
             closed,
+            sent,
             task,
         }
+    }
+
+    async fn next_sent(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), self.sent.recv())
+            .await
+            .expect("nothing was sent to the router")
+            .unwrap()
     }
 }
 
@@ -347,4 +367,65 @@ async fn connects_restores_and_disconnects_one_client_per_provider() {
             .unwrap()
             .is_none()
     );
+}
+
+/// The agent finished while the service was down. The record is written out by hand because the
+/// one a start finds may be from an older version of the service.
+#[tokio::test]
+async fn a_start_posts_the_answer_the_last_process_was_waiting_for() {
+    let mut router = FakeRouter::start().await;
+    let scratch = Scratch::new("owed");
+    let service = scratch.service(&router.url);
+    let agent = "assistant";
+    let connection = service
+        .connections
+        .create(
+            "telegram",
+            Target::Agent {
+                agent: agent.into(),
+            },
+        )
+        .unwrap()
+        .id;
+    adi_channels::token::save(&service.secrets, "telegram", "test-node-token").unwrap();
+    service
+        .agents
+        .save(
+            agent,
+            AgentManifest::<Value> {
+                backend: Some(Backend::HarnessAdi),
+                arguments: json!({}),
+                ..AgentManifest::default()
+            },
+        )
+        .unwrap();
+    let since_ms = adi_agents::store::now_ms();
+    let Launch::Process { run_id, .. } = service.agents.simulate(agent, "hi").unwrap() else {
+        panic!("a simulated run is not a terminal");
+    };
+    service
+        .agents
+        .simulate_turn(agent, &run_id, &[SimBlock::Text("hello".into())])
+        .unwrap();
+    let record = format!(
+        "agent = \"{agent}\"\nrun_id = \"{run_id}\"\nconnection = \"{connection}\"\n\
+         thread = \"chat-1\"\ntext = \"hi\"\nsince_ms = {since_ms}\n",
+    );
+    scratch
+        .config
+        .module("channels/state/watches")
+        .write_raw("1766570000000-0001.toml", record.as_bytes())
+        .unwrap();
+
+    service.restore().await;
+    assert_eq!(
+        router.next_sent().await,
+        json!({ "connection": connection, "thread": "chat-1", "status": "" }),
+    );
+    assert_eq!(
+        router.next_sent().await,
+        json!({ "connection": connection, "thread": "chat-1", "text": "hello" }),
+    );
+    wait_for(&router.subscribed, 1).await;
+    service.live.stop_all().await;
 }
