@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { decodeDocxBase64ToHtml, encodeHtmlToDocxBase64 } from "../../lib/docx-codec";
@@ -96,27 +96,67 @@ export function useFileBuffers(params: {
     base64: string;
     content: string;
   } | null>(null);
-  const held = officeBaseline?.key === fileIdentity ? officeBaseline : null;
+
+  // The open file's baseline, null until the file has loaded.
+  const heldText = baseline?.key === fileIdentity ? baseline : null;
+  const heldOffice = officeBaseline?.key === fileIdentity ? officeBaseline : null;
+  const held = heldText ?? heldOffice;
+
+  const activeHistory = isTextKind
+    ? textHistory
+    : { xlsx: xlsxHistory, docx: docxHistory, pptx: pptxHistory }[
+        fileKind as "xlsx" | "docx" | "pptx"
+      ];
 
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  // `key` is the file that shows the error. A save that fails when another file is open has none:
+  // its message names the file it is about, and stays on whatever is open until Save or Reload.
+  const [saveError, setSaveError] = useState<{ key: string | null; message: string } | null>(null);
+
+  const textLoaded = heldText ? fileQueryData : undefined;
+  const dirty = useMemo(() => {
+    if (heldText) return Boolean(textLoaded) && buffer !== heldText.content;
+    if (!heldOffice) return false;
+    if (fileKind === "xlsx") {
+      return Boolean(xlsxWorkbook) && JSON.stringify(xlsxWorkbook) !== heldOffice.content;
+    }
+    if (fileKind === "docx") return docxHtml !== heldOffice.content;
+    if (fileKind === "pptx") {
+      return Boolean(pptxDeck) && JSON.stringify(pptxDeck) !== heldOffice.content;
+    }
+    return false;
+  }, [heldText, textLoaded, buffer, heldOffice, fileKind, xlsxWorkbook, docxHtml, pptxDeck]);
+
+  // Whether a version that was read has to wait: the editor has unsaved edits, or a save is
+  // running, during which `dirty` compares with the version being replaced. It is loaded once this
+  // ends. Else the editor would show an outdated version as saved, and the next save would put
+  // that over the newer one.
+  const pinned = held !== null && (dirty || saving);
+
+  // What a save or a Reload finds when it answers.
+  const latest = { fileIdentity, held, content: activeHistory?.value };
+  const latestRef = useRef(latest);
+  latestRef.current = latest;
+  // The Reload whose answer is still wanted. A Save calls it off, even one that fails.
+  const reloadRef = useRef<object | null>(null);
+
+  function loadText(content: string) {
+    textHistory.reset(content);
+    setBaseline({ key: fileIdentity, content });
+    setDocResetCounter((c) => c + 1);
+  }
+
+  function clearOwnError() {
+    setSaveError((error) => (error?.key === fileIdentity ? null : error));
+  }
 
   // Sync loaded text content into editor buffer.
   useEffect(() => {
     if (!isTextKind || !fileQueryData) return;
-    setBaseline((current) => {
-      if (
-        current?.key === fileIdentity &&
-        (buffer !== current.content || fileQueryData.content === current.content)
-      ) {
-        return current;
-      }
-      textHistory.reset(fileQueryData.content);
-      setDocResetCounter((c) => c + 1);
-      return { key: fileIdentity, content: fileQueryData.content };
-    });
-    setSaveError(null);
-  }, [isTextKind, fileIdentity, fileQueryData, fileQueryDataUpdatedAt]);
+    if (pinned || heldText?.content === fileQueryData.content) return;
+    clearOwnError();
+    loadText(fileQueryData.content);
+  }, [isTextKind, fileIdentity, fileQueryData, fileQueryDataUpdatedAt, heldText, pinned]);
 
   // Sync loaded binary content (XLSX, DOCX, or PPTX).
   useEffect(() => {
@@ -126,10 +166,10 @@ export function useFileBuffers(params: {
     }
     if (!binaryQueryData) return;
     const base64 = binaryQueryData.base64;
-    setSaveError(null);
-    // A save and a reconnect bring back the bytes the editor already has. Decoding those again, or a
-    // newer version over unsaved edits, would throw the edits and the undo history away.
-    if (held && (held.base64 === base64 || dirty)) return;
+    // A save and a reconnect bring back the bytes the editor already has. Decoding those again
+    // would throw the undo history away.
+    if (pinned || heldOffice?.base64 === base64) return;
+    clearOwnError();
 
     if (fileKind === "xlsx") {
       try {
@@ -139,7 +179,8 @@ export function useFileBuffers(params: {
       } catch (err) {
         xlsxHistory.reset(null);
         setOfficeBaseline(null);
-        setSaveError(err instanceof Error ? err.message : "Could not parse XLSX workbook.");
+        const message = err instanceof Error ? err.message : "Could not parse XLSX workbook.";
+        setSaveError({ key: fileIdentity, message });
       }
       return;
     }
@@ -199,7 +240,8 @@ export function useFileBuffers(params: {
     fileIdentity,
     binaryQueryData,
     binaryQueryDataUpdatedAt,
-    officeBaseline === null,
+    heldOffice,
+    pinned,
   ]);
 
   // Clear local state when navigating away from a file.
@@ -215,20 +257,7 @@ export function useFileBuffers(params: {
     }
   }, [activePath]);
 
-  const textLoaded = isTextKind && baseline?.key === fileIdentity ? fileQueryData : undefined;
   const binaryLoaded = isBinaryKind ? binaryQueryData : undefined;
-
-  const dirty = useMemo(() => {
-    if (isTextKind) return Boolean(textLoaded) && buffer !== baseline?.content;
-    if (!held) return false;
-    if (fileKind === "xlsx") {
-      return Boolean(xlsxWorkbook) && JSON.stringify(xlsxWorkbook) !== held.content;
-    }
-    if (fileKind === "docx") return docxHtml !== held.content;
-    if (fileKind === "pptx") return Boolean(pptxDeck) && JSON.stringify(pptxDeck) !== held.content;
-    return false;
-  }, [isTextKind, textLoaded, buffer, baseline, held, fileKind, xlsxWorkbook, docxHtml, pptxDeck]);
-
   const loadedSize = textLoaded?.size ?? binaryLoaded?.size ?? null;
 
   const delimitedWorkbook = useMemo<WorkbookData | null>(() => {
@@ -240,28 +269,23 @@ export function useFileBuffers(params: {
   }, [fileKind, buffer, activePath]);
 
   const parsedXlsxBaseline = useMemo<WorkbookData | null>(() => {
-    if (fileKind !== "xlsx" || activeMode !== "diff" || !held) return null;
+    if (fileKind !== "xlsx" || activeMode !== "diff" || !heldOffice) return null;
     try {
-      return JSON.parse(held.content) as WorkbookData;
+      return JSON.parse(heldOffice.content) as WorkbookData;
     } catch {
       return null;
     }
-  }, [fileKind, activeMode, held]);
+  }, [fileKind, activeMode, heldOffice]);
 
   const parsedPptxBaseline = useMemo<PresentationData | null>(() => {
-    if (fileKind !== "pptx" || activeMode !== "diff" || !held) return null;
+    if (fileKind !== "pptx" || activeMode !== "diff" || !heldOffice) return null;
     try {
-      return JSON.parse(held.content) as PresentationData;
+      return JSON.parse(heldOffice.content) as PresentationData;
     } catch {
       return null;
     }
-  }, [fileKind, activeMode, held]);
+  }, [fileKind, activeMode, heldOffice]);
 
-  const activeHistory = isTextKind
-    ? textHistory
-    : { xlsx: xlsxHistory, docx: docxHistory, pptx: pptxHistory }[
-        fileKind as "xlsx" | "docx" | "pptx"
-      ];
   const canUndo = activeHistory?.canUndo ?? false;
   const canRedo = activeHistory?.canRedo ?? false;
 
@@ -281,8 +305,8 @@ export function useFileBuffers(params: {
     else if (fileKind === "pptx") pptxHistory.redo();
   }
 
-  // By the time a save or a reload answers, another file may be open, or this one may have been
-  // loaded again. Only a baseline that is still the one it started from may take its answer.
+  // By the time a save answers, another file may be open, or this one may have been loaded again.
+  // Only a baseline that is still the one it started from may take its answer.
   async function saveText() {
     const saved = await writeStoreFile(source, activePath, buffer);
     setBaseline((current) =>
@@ -307,6 +331,7 @@ export function useFileBuffers(params: {
 
   async function handleSave() {
     if (!activePath || !dirty || saving || isSqliteKind) return;
+    reloadRef.current = null;
     setSaving(true);
     setSaveError(null);
     try {
@@ -320,7 +345,12 @@ export function useFileBuffers(params: {
         await saveOffice(await encodePresentationToPptxBase64(pptxDeck), JSON.stringify(pptxDeck));
       }
     } catch (cause) {
-      setSaveError(cause instanceof Error ? cause.message : "Could not save file. Try again.");
+      const message = cause instanceof Error ? cause.message : "Could not save file. Try again.";
+      setSaveError(
+        latestRef.current.fileIdentity === fileIdentity
+          ? { key: fileIdentity, message }
+          : { key: null, message: `Could not save ${activePath}: ${message}` },
+      );
     } finally {
       setSaving(false);
     }
@@ -339,21 +369,28 @@ export function useFileBuffers(params: {
       });
       return;
     }
+    // After a failed read the page has the error in place of the editor, and this is its Retry. It
+    // only reads again then: unsaved edits are out of sight, so nobody asked to drop them.
+    const readKey = isBinaryKind ? fsBinaryKey(source, activePath) : fsFileKey(source, activePath);
+    const editorHidden = queryClient.getQueryState(readKey)?.status === "error";
+    // The answer replaces what Reload was pressed on, and nothing that came later: not another file,
+    // and not what was typed since. A file that had not loaded yet is left to the effects above.
+    const reload = {};
+    reloadRef.current = reload;
+    const mayReplace = () =>
+      held !== null &&
+      !editorHidden &&
+      reloadRef.current === reload &&
+      latestRef.current.held === held &&
+      latestRef.current.content === latest.content;
     if (isBinaryKind) {
       const { isError } = await refetchBinary();
       // With no baseline the file counts as not loaded, and what was read replaces any edits.
-      if (!isError) setOfficeBaseline((current) => (current === officeBaseline ? null : current));
+      if (!isError && mayReplace()) setOfficeBaseline(null);
       return;
     }
     const { data, isError } = await refetchText();
-    if (data && !isError) {
-      setBaseline((current) => {
-        if (current !== baseline) return current;
-        textHistory.reset(data.content);
-        setDocResetCounter((c) => c + 1);
-        return { key: fileIdentity, content: data.content };
-      });
-    }
+    if (data && !isError && mayReplace()) loadText(data.content);
     await refetchGit();
   }
 
@@ -369,7 +406,7 @@ export function useFileBuffers(params: {
     docxHtml,
     setDocxHtml,
     docxRevision: docxHistory.revision,
-    docxBaseline: fileKind === "docx" && held ? held.content : null,
+    docxBaseline: fileKind === "docx" && heldOffice ? heldOffice.content : null,
     docxDecoding,
     docxDecodeError,
     docResetCounter,
@@ -383,7 +420,8 @@ export function useFileBuffers(params: {
     dirty,
     loadedSize,
     saving,
-    saveError,
+    saveError:
+      saveError?.key === null || saveError?.key === fileIdentity ? saveError.message : null,
     canUndo,
     canRedo,
     handleUndo,
