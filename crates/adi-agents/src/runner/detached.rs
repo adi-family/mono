@@ -2503,7 +2503,7 @@ fn chatgpt_proactive_refresh_due_at(
 
 /// The expiration parser used by Codex v0.154: exactly three non-empty JWT components, unpadded
 /// URL-safe base64, JSON object, and an optional signed 64-bit `exp` timestamp.
-fn jwt_expiration(token: &str) -> std::result::Result<Option<i64>, ()> {
+pub(crate) fn jwt_expiration(token: &str) -> std::result::Result<Option<i64>, ()> {
     let mut parts = token.split('.');
     let (_header, payload, _signature) = match (parts.next(), parts.next(), parts.next()) {
         (Some(header), Some(payload), Some(signature))
