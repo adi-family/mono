@@ -52,7 +52,7 @@ type SystemStatus = {
   live_runs: number;
 };
 
-type UpdateState = {
+export type UpdateState = {
   installed: string;
   running: string;
   latest: string | null;
@@ -108,6 +108,20 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** What the Updates card says about the machine's last check or install. */
+export function updateStatusLine(update?: UpdateState): string {
+  if (update?.update_available && update.latest) {
+    const { outcome, error } = update;
+    const offer = `Version ${update.latest} is available.`;
+    if (outcome === "rolled-back")
+      return `${offer} The last update was rolled back${error ? `: ${error}` : "."}`;
+    // The outcome `error` is a failed check. It says nothing about the version found before it.
+    return error && outcome !== "error" ? `${offer} The last attempt failed: ${error}` : offer;
+  }
+  if (update?.outcome === "up-to-date") return "Up to date.";
+  return update?.error ?? "Check the release channel for a newer build.";
 }
 
 function ControlPanelSection({ source }: { source?: string }) {
@@ -280,6 +294,9 @@ function ControlPanelSection({ source }: { source?: string }) {
       setError(err instanceof Error ? err.message : `Could not run ${action.title}.`);
     } finally {
       setBusyAction(null);
+      // One of the actions checks for an update, and a check that fails is on record as well.
+      void queryClient.invalidateQueries({ queryKey: updateKey });
+      void queryClient.invalidateQueries({ queryKey: changelogKey });
     }
   }
 
@@ -511,15 +528,10 @@ function ControlPanelSection({ source }: { source?: string }) {
                   </span>
                 )}
               </div>
-              <p className="text-muted-foreground text-xs">
-                {(() => {
-                  if (isUpdating) return "Installing update — ADI will restart automatically.";
-                  if (update?.update_available && update.latest) {
-                    return `Version ${update.latest} is available.`;
-                  }
-                  if (update?.outcome === "up-to-date") return "Up to date.";
-                  return update?.error ?? "Check the release channel for a newer build.";
-                })()}
+              <p className="text-muted-foreground text-xs break-words">
+                {isUpdating
+                  ? "Installing update — ADI will restart automatically."
+                  : updateStatusLine(update)}
               </p>
             </div>
             <div className="flex items-center gap-2">
