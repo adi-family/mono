@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { MouseEventHandler, ReactNode } from "react";
 import {
   BookOpen,
   Bot,
@@ -35,7 +35,8 @@ export interface ResourceLabelProps {
   /** Open the resource in a new browser tab. */
   newTab?: boolean;
   className?: string;
-  onClick?: () => void;
+  onClick?: MouseEventHandler<HTMLAnchorElement>;
+  onAuxClick?: MouseEventHandler<HTMLAnchorElement>;
   "data-file-path"?: string;
   "data-adi-token"?: string;
 }
@@ -88,6 +89,7 @@ export function ResourceLabel({
   newTab = false,
   className,
   onClick,
+  onAuxClick,
   "data-file-path": dataFilePath,
   "data-adi-token": dataAdiToken,
 }: ResourceLabelProps) {
@@ -132,6 +134,7 @@ export function ResourceLabel({
         data-adi-token={dataAdiToken}
         className={classes}
         onClick={onClick}
+        onAuxClick={onAuxClick}
       >
         {content}
       </Link>
@@ -149,6 +152,7 @@ export function ResourceLabel({
       data-adi-token={dataAdiToken}
       className={classes}
       onClick={onClick}
+      onAuxClick={onAuxClick}
     >
       {content}
     </a>

@@ -7,6 +7,9 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 
+import { readFilesSource, setFilesSource } from "../../lib/files-source";
+import { readKnowledgeSource, setKnowledgeSource } from "../../lib/knowledge-source";
+import { createMachineChoice } from "../../lib/machine-choice";
 import type { WholeTaskRow } from "../../lib/tasks";
 import { readTasksSource, setTasksSource } from "../../lib/tasks-source";
 import { TasksDialogs, type TaskFormDialogState } from "./TasksDialogs";
@@ -37,6 +40,7 @@ class FakeNode {
   name?: string;
   role?: string;
   href?: string;
+  target?: string;
   "aria-label"?: string;
   parentNode?: FakeNode;
   children: FakeNode[] = [];
@@ -82,14 +86,20 @@ class FakeNode {
     }
     return undefined;
   }
-  async fire(type: string) {
+  async fire(type: string, fields = {}) {
+    const event = { type, target: this, button: 0, preventDefault() {}, ...fields };
     await act(async () => {
       for (let node: FakeNode | undefined = this; node; node = node.parentNode)
-        for (const on of node.listeners)
-          if (on.type === type) on.listener({ type, target: this, button: 0, preventDefault() {} });
+        for (const on of node.listeners) if (on.type === type) on.listener(event);
     });
   }
 }
+
+const storage = (items = new Map<string, string>()) => ({
+  getItem: (key: string) => items.get(key) ?? null,
+  setItem: (key: string, value: string) => void items.set(key, value),
+  clear: () => items.clear(),
+});
 
 /**
  * Opens a dialog of the Tasks page of `source`, whose list no longer has the task, on a server with
@@ -110,7 +120,11 @@ async function openDialog(
   const globals: Record<string, unknown> = {
     IS_REACT_ACT_ENVIRONMENT: true,
     document,
-    window: { HTMLIFrameElement: class {} },
+    window: {
+      HTMLIFrameElement: class {},
+      localStorage: storage(),
+      sessionStorage: storage(),
+    },
     HTMLElement: class {},
     // The assignee field never hears which agents and users there are.
     fetch: () => new Promise(() => {}),
@@ -156,8 +170,8 @@ async function openDialog(
   setTasksSource(source);
   context.after(async () => {
     await act(async () => root.unmount());
-    // The module that holds a tab's machine is shared by every test file of a run.
-    setTasksSource();
+    // The modules that hold a tab's machines are shared by every test file of a run.
+    for (const forget of [setFilesSource, setKnowledgeSource, setTasksSource]) forget();
     for (const [name, original] of originals) {
       if (original) Object.defineProperty(globalThis, name, original);
       else Reflect.deleteProperty(globalThis, name);
@@ -250,4 +264,55 @@ for (const { source, href } of [
     // The page starts over, without the form, when the machine of its tasks changes.
     await dialog.link().fire("click");
     assert.equal(readTasksSource(), source);
+  });
+
+/** The machine on which a page starts in a new tab at `address`. */
+function startOfNewTab(storageKey: string, address?: string) {
+  const { window } = globalThis;
+  const { localStorage } = window;
+  const newWindow = { localStorage, sessionStorage: storage(), location: { href: address } };
+  Object.assign(globalThis, { window: newWindow });
+  try {
+    return createMachineChoice(storageKey).read();
+  } finally {
+    Object.assign(globalThis, { window });
+  }
+}
+
+const choices = {
+  tasks: { read: readTasksSource, choose: setTasksSource },
+  knowledge: { read: readKnowledgeSource, choose: setKnowledgeSource },
+  files: { read: readFilesSource, choose: setFilesSource },
+};
+
+for (const { text, page } of [
+  { text: "After [[adi:task:T-9]]", page: "tasks" },
+  { text: "![[adi:task:T-9]]", page: "tasks" },
+  { text: "After [[adi:knowledge:team/rules]]", page: "knowledge" },
+  { text: "After [[adi:file:agents/coder.toml]]", page: "files" },
+  { text: "After `agents/coder.toml`", page: "files" },
+  { text: "After [the agent](/files?path=agents/coder.toml)", page: "files" },
+] as const)
+  test(`a reference opened in another tab names its machine only there: ${text}`, async (context) => {
+    const { read, choose } = choices[page];
+    const storageKey = `adi-${page}-source`;
+    const dialog = await openDialog(context, { mode: "create" });
+    await dialog.fill("details", text);
+    await dialog.click("Preview");
+    const link = dialog.link();
+    // Files opens every file in a tab of its own.
+    assert.equal(link.target, page === "files" ? "_blank" : undefined);
+    for (const { type, ...fields } of [
+      ...(page === "files" ? [{ type: "click" }] : []),
+      { type: "click", metaKey: true },
+      { type: "auxclick", button: 1 },
+    ]) {
+      window.localStorage.clear();
+      // This machine's text, in a tab that has been on the same page of another machine.
+      choose("studio");
+      await link.fire(type, fields);
+      assert.equal(read(), "studio");
+      assert.equal(startOfNewTab(storageKey, link.href), undefined);
+      assert.equal(startOfNewTab(storageKey), "studio");
+    }
   });

@@ -36,17 +36,16 @@ function toVisualKind(kind: AdiRef["kind"]): ResourceKind {
   return kind === "custom-chat" ? "chat" : kind;
 }
 
-function activateRefSource(ref: AdiRef, fallbackSource?: string) {
+/** Makes the page that a link to `ref` opens show the machine of `ref`. */
+function refLinkHandlers(ref: AdiRef, fallbackSource?: string) {
   const source = ref.source ?? fallbackSource;
-  if (ref.kind === "file") setFilesSource(source);
-  else if (ref.kind === "task") setTasksSource(source);
-  else if (ref.kind === "knowledge") setKnowledgeSource(source);
+  if (ref.kind === "file") return setFilesSource.linkHandlers(source);
+  if (ref.kind === "task") return setTasksSource.linkHandlers(source);
+  if (ref.kind === "knowledge") return setKnowledgeSource.linkHandlers(source);
+  return undefined;
 }
 
-/**
- * Render any `AdiRef` as a compact inline glass pill (`ResourceLabel`), activating the
- * target machine source on click for fleet-aware navigation.
- */
+/** Render any `AdiRef` as a compact inline glass pill (`ResourceLabel`). */
 export function AdiRefChip({
   adiRef,
   source,
@@ -70,7 +69,7 @@ export function AdiRefChip({
       newTab={display.newTab}
       data-file-path={display.filePath}
       data-adi-token={display.token}
-      onClick={() => activateRefSource(adiRef, source)}
+      {...refLinkHandlers(adiRef, source)}
     >
       {children}
     </ResourceLabel>
@@ -137,7 +136,7 @@ function ResourceBlockView({
 
   const visualKind = toVisualKind(display.kind);
   const tabProps = display.newTab ? { target: "_blank", rel: "noopener noreferrer" } : {};
-  const onNavigate = () => activateRefSource(adiRef, source);
+  const handlers = refLinkHandlers(adiRef, source);
 
   const titleText = (!adiRef.label && live?.title) || display.name;
   const subtitleText = live?.subtitle || display.subtitle;
@@ -190,7 +189,7 @@ function ResourceBlockView({
           title={display.title}
           {...tabProps}
           className="resource-block__link"
-          onClick={onNavigate}
+          {...handlers}
         >
           {linkBody}
         </Link>
@@ -200,7 +199,7 @@ function ResourceBlockView({
           title={display.title}
           {...tabProps}
           className="resource-block__link"
-          onClick={onNavigate}
+          {...handlers}
         >
           {linkBody}
         </a>

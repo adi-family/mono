@@ -139,7 +139,7 @@ export function TimelineTaskDrawer({
             <Button asChild variant="outline" size="sm">
               <Link
                 to={`/tasks/${encodeURIComponent(row.id)}`}
-                onClick={() => setTasksSource(source)}
+                {...setTasksSource.linkHandlers(source)}
               >
                 Open in Tasks
                 <ExternalLink className="size-3.5" aria-hidden="true" />

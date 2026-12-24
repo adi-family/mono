@@ -1791,7 +1791,7 @@ function AppContextWorkspace({
                   undefined,
                   source ? { source } : undefined,
                 )}
-                onClick={() => setFilesSource(source)}
+                {...setFilesSource.linkHandlers(source)}
               >
                 <FolderCode aria-hidden="true" className="size-3.5" />
                 Files
@@ -2132,7 +2132,7 @@ function AppContextWorkspace({
                 </h2>
                 <Link
                   to={`/tasks${nodeQuery}`}
-                  onClick={() => setTasksSource(source)}
+                  {...setTasksSource.linkHandlers(source)}
                   className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5 text-xs hover:underline"
                 >
                   All tasks
@@ -2167,7 +2167,7 @@ function AppContextWorkspace({
                         <Link
                           key={task.id}
                           to={`/tasks/${encodeURIComponent(task.id)}${nodeQuery}`}
-                          onClick={() => setTasksSource(source)}
+                          {...setTasksSource.linkHandlers(source)}
                           className="hover:bg-muted/40 -mx-2 flex items-center gap-2 rounded-md px-2 py-2 text-xs transition-colors"
                         >
                           <TaskStatusIcon status={status} size="sm" />
@@ -2229,7 +2229,7 @@ function AppContextWorkspace({
                 </h2>
                 <Link
                   to={`/knowledge${nodeQuery}`}
-                  onClick={() => setKnowledgeSource(source)}
+                  {...setKnowledgeSource.linkHandlers(source)}
                   className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5 text-xs hover:underline"
                 >
                   Open Knowledge
@@ -2246,7 +2246,7 @@ function AppContextWorkspace({
                       <Link
                         key={base.id}
                         to={`/knowledge?${kbParams.toString()}`}
-                        onClick={() => setKnowledgeSource(source)}
+                        {...setKnowledgeSource.linkHandlers(source)}
                         className="hover:bg-muted/40 -mx-2 flex items-center justify-between gap-2 rounded-md px-2 py-2 text-xs transition-colors"
                       >
                         <div className="min-w-0">

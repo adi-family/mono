@@ -2,12 +2,13 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
-import { act, createElement } from "react";
+import { act, createElement, type MouseEvent } from "react";
 import { createRoot } from "react-dom/client";
 
 import { createMachineChoice } from "./machine-choice";
 
 type Heard = { type: string; key?: string };
+type Link = { href: string; source?: string; target?: string };
 
 const storage = (items: Map<string, string>, onWrite = (_key: string) => {}) => ({
   getItem: (key: string) => items.get(key) ?? null,
@@ -26,7 +27,7 @@ function openBrowser(context: TestContext) {
   const tabs: { hear: (event: Heard) => void }[] = [];
   let inUse: object;
 
-  function openTab({ inBackground = false } = {}) {
+  function openTab({ inBackground = false, address = "http://app.adi/" } = {}) {
     let choice: ReturnType<typeof createMachineChoice>;
     let listeners: { type: string; listener: (event: Heard) => void }[] = [];
     const page = {
@@ -39,6 +40,7 @@ function openBrowser(context: TestContext) {
           for (const other of tabs) if (other !== tab) other.hear({ type: "storage", key });
         }),
         sessionStorage: storage(new Map()),
+        location: { href: address },
         addEventListener(type: string, listener: (event: Heard) => void) {
           listeners.push({ type, listener });
         },
@@ -57,6 +59,13 @@ function openBrowser(context: TestContext) {
       read: () => run(() => choice.read()),
       set: (source?: string) => run(() => choice.set(source)),
       use: () => choice.use(),
+      /** Clicks a link on this tab's page. What opens then is up to the test. */
+      click({ href, source, target = "" }: Link, click: Partial<MouseEvent> = {}) {
+        const event = { button: 0, currentTarget: { href, target }, ...click };
+        const { onClick, onAuxClick } = choice.set.linkHandlers(source);
+        const handler = event.button === 0 ? onClick : onAuxClick;
+        run(() => handler(event as MouseEvent<HTMLAnchorElement>));
+      },
       focus() {
         inUse = tab;
         page.document.visibilityState = "visible";
@@ -102,11 +111,11 @@ test("a new tab starts on the machine of the tab in use, and an open one keeps i
   assert.equal(second.read(), "studio");
   assert.equal(openTab().read(), "server");
 
-  // What a link does before it opens a new tab, here with the machine this tab is on already.
+  // Picking the machine that the tab is on already counts too.
   second.set("studio");
   assert.equal(openTab().read(), "studio");
 
-  // Most links do not, and leave the machine out of their address too.
+  // Most links leave the machine out of their address and mean the one their page shows.
   first.focus();
   assert.equal(first.read(), "server");
   assert.equal(openTab().read(), "server");
@@ -153,6 +162,82 @@ test("a machine that nobody chose is not stored for new tabs", (context) => {
   assert.equal(tab.read(), undefined);
   tab.focus();
   assert.equal(stored.size, 0);
+});
+
+const links: Link[] = [
+  { href: "http://app.adi/tasks/T-9?node=server", source: "server" },
+  // An address leaves this machine out, as it does the machine of the page that a link stands on.
+  { href: "http://app.adi/tasks/T-9" },
+];
+
+test("a link followed in its own tab moves the tab to the link's machine", (context) => {
+  const { openTab } = openBrowser(context);
+  const tab = openTab();
+  for (const link of links)
+    for (const target of ["", "_self"]) {
+      tab.set("studio");
+      tab.click({ ...link, target });
+      assert.equal(tab.read(), link.source);
+      assert.equal(openTab().read(), link.source);
+    }
+});
+
+for (const { how, target, click } of [
+  { how: "⌘", click: { metaKey: true } },
+  { how: "Ctrl", click: { ctrlKey: true } },
+  { how: "Shift", click: { shiftKey: true } },
+  { how: "⌥", click: { altKey: true } },
+  { how: "the middle button", click: { button: 1 } },
+  { how: "a target of its own", target: "_blank" },
+])
+  test(`a link that ${how} leaves to the browser keeps its tab on its machine`, (context) => {
+    const { openTab } = openBrowser(context);
+    const tab = openTab();
+    tab.set("studio");
+    for (const link of links) {
+      tab.click({ ...link, target }, click);
+      assert.equal(tab.read(), "studio");
+      // The user can be back here before the other tab has loaded, and can have opened it twice.
+      tab.focus();
+      const opened = [1, 2].map(() => openTab({ address: link.href, inBackground: true }).read());
+      assert.deepEqual(opened, [link.source, link.source]);
+      // Any other link means the machine of the page it stands on, as before.
+      assert.equal(openTab().read(), "studio");
+    }
+  });
+
+test("links opened one after another each lead to their own machine", (context) => {
+  const { openTab } = openBrowser(context);
+  const tab = openTab();
+  tab.set("studio");
+  const [, here] = links;
+  // Of two links with the same address, the last one clicked decides.
+  for (const link of [...links, { ...here, source: "laptop" }]) tab.click(link, { metaKey: true });
+  const opened = links.map(({ href }) => openTab({ address: href, inBackground: true }).read());
+  assert.deepEqual(opened, ["server", "laptop"]);
+});
+
+test("a link's machine is for the tab that a click has just opened", (context) => {
+  const { openTab, stored } = openBrowser(context);
+  const { now } = Date;
+  context.after(() => {
+    Date.now = now;
+  });
+  const tab = openTab();
+  tab.set("studio");
+  const [, link] = links;
+  const opened = () => openTab({ address: link.href }).read();
+  tab.click(link, { button: 2 });
+  assert.equal(opened(), "studio", "the right button opens a menu");
+
+  tab.click(link, { metaKey: true });
+  assert.equal(opened(), undefined);
+  tab.focus();
+  Date.now = () => now() + 60_000;
+  assert.equal(opened(), "studio");
+
+  stored.set("page-source-links", "[null, 7]");
+  assert.equal(opened(), "studio");
 });
 
 test("an open page follows the picks made in its own tab, wherever they come from", async (context) => {

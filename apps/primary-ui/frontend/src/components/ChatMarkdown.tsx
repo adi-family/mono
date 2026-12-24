@@ -81,9 +81,7 @@ function StoreFileChip({
       : line
         ? `Open ${path} at line ${line} in Files`
         : `Open ${path} in Files`;
-  const onClick = () => {
-    setFilesSource(source);
-  };
+  const handlers = setFilesSource.linkHandlers(source);
 
   // If the link text is a path (or omitted for auto-detected inline code), render dimmed parent + bold filename.
   const textChild = typeof children === "string" ? children.trim() : null;
@@ -100,7 +98,7 @@ function StoreFileChip({
         title={title}
         newTab
         data-file-path={path}
-        onClick={onClick}
+        {...handlers}
       />
     );
   }
@@ -113,7 +111,7 @@ function StoreFileChip({
       title={title}
       newTab
       data-file-path={path}
-      onClick={onClick}
+      {...handlers}
     >
       {children}
     </ResourceLabel>

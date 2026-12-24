@@ -9,6 +9,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
+import { setTasksSource } from "../../lib/tasks-source";
 import { Tasks } from "../../pages/Tasks";
 
 const schema = buildSchema(
@@ -138,6 +139,13 @@ class FakeNode {
   removeAttribute(name: string) {
     delete this.attributes[name];
   }
+  /** Where a link leads, and in which tab. */
+  get href() {
+    return new URL(this.attributes.href, "http://app.adi").href;
+  }
+  get target() {
+    return this.attributes.target ?? "";
+  }
   focus() {}
   showModal() {}
   close() {}
@@ -166,6 +174,14 @@ class FakeNode {
       ...(matches(child) ? [child] : []),
       ...child.findAll(matches),
     ]);
+  }
+  /** A plain click, unless `fields` say otherwise. */
+  async click(fields: { type?: string; button?: number; metaKey?: boolean } = {}) {
+    const event = { type: "click", target: this, button: 0, preventDefault() {}, ...fields };
+    await act(async () => {
+      for (let at: FakeNode | undefined = this; at; at = at.parentNode)
+        for (const on of at.listeners) if (on.type === event.type) on.listener(event);
+    });
   }
   /** The props React drew the node with: it hears typing only from a real DOM. */
   get props(): Record<string, (event: object) => void> {
@@ -203,6 +219,8 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
   const root = createRoot(page as unknown as Element);
   context.after(async () => {
     await act(async () => root.unmount());
+    // The module that holds a tab's machine is shared by every test file of a run.
+    setTasksSource();
     cache.clear();
     for (const [name, original] of originals) {
       if (original) Object.defineProperty(globalThis, name, original);
@@ -246,13 +264,14 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
     text: () => page.textContent,
     offers: (label: string) => !("disabled" in button(label).attributes),
     async click(label: string) {
-      const node = button(label);
-      await act(async () => {
-        for (let at: FakeNode | undefined = node; at; at = at.parentNode)
-          for (const on of at.listeners)
-            if (on.type === "click")
-              on.listener({ type: "click", target: node, button: 0, preventDefault() {} });
-      });
+      await button(label).click();
+      await server.settle();
+    },
+    /** Clicks the only link of the open form. */
+    async clickReference(fields: Parameters<FakeNode["click"]>[0]) {
+      const dialog = get("a dialog", (node) => node.tagName === "dialog");
+      const [link] = dialog.findAll((node) => node.tagName === "a");
+      await link.click(fields);
       await server.settle();
     },
     async select(id: string) {
@@ -267,11 +286,14 @@ async function openTasks(context: TestContext, server: FakeServer, address = "/t
     },
     /** What the open form holds as the task's details. */
     details: () => get("a field for details", (node) => node.attributes.name === "details").value,
-    async saveDetails(value: string) {
+    async typeDetails(value: string) {
       const field = get("a field for details", (node) => node.attributes.name === "details");
+      await act(async () => field.props.onChange({ target: { name: "details", value } }));
+    },
+    async saveDetails(value: string) {
+      await this.typeDetails(value);
       const dialog = get("a dialog", (node) => node.tagName === "dialog");
       const [form] = dialog.findAll((node) => node.tagName === "form");
-      await act(async () => field.props.onChange({ target: { name: "details", value } }));
       await act(async () => form.props.onSubmit({ preventDefault() {} }));
       await server.settle();
     },
@@ -408,3 +430,19 @@ test("saved details are shown and found at once", async (context) => {
   await answer();
   assert.match(page.detail(), /Ask the pilot station/);
 });
+
+for (const { how, click } of [
+  { how: "a ⌘-click", click: { metaKey: true } },
+  { how: "a middle click", click: { type: "auxclick", button: 1 } },
+])
+  test(`${how} on a reference to another machine keeps the page and its open form`, async (context) => {
+    const page = await openTasks(context, new FakeServer(store()), "/tasks/T-1");
+    await page.click("More actions");
+    await page.click("Edit task…");
+    const typed = "Ask the pilot station, see [[adi:task:T-9@studio]]";
+    await page.typeDetails(typed);
+    await page.click("Preview");
+    await page.clickReference(click);
+    await page.click("Write");
+    assert.equal(page.details(), typed);
+  });
