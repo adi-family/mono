@@ -1,6 +1,6 @@
 // @ts-expect-error The project has the types of Workers only, but this suite runs in Node.
 import { createServer } from "node:http";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 import { handle } from "../src/router";
 import { signState, verifyState } from "../src/state";
@@ -91,12 +91,14 @@ const realFetch = globalThis.fetch;
 const servers: { close(): void; closeAllConnections(): void }[] = [];
 
 /** A server on this machine that plays one host. Returns its address. */
-async function host(answer: (received: string) => Response): Promise<string> {
+async function host(answer: (received: string) => Response | Promise<Response>): Promise<string> {
   const server = createServer(async (req: any, res: any) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    const response = answer(`${req.method} ${body}`);
+    const response = await answer(`${req.method} ${body}`);
     res.writeHead(response.status, Object.fromEntries(response.headers));
+    // Node would hold the head back until there is a body to send with it.
+    res.flushHeaders();
     res.end(await response.text());
   });
   servers.push(server);
@@ -111,8 +113,33 @@ async function playTokenEndpoint(answer: () => Response): Promise<void> {
   vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => realFetch(provider, init));
 }
 
+/**
+ * Put a host in the provider's place that falls silent when it has the request, or when the router
+ * has the head of its answer. The router's time limit runs out at that moment, not by a clock.
+ */
+async function playSilence(after: "request" | "head"): Promise<void> {
+  const limit = new AbortController();
+  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    expect(ms).toBe(15_000);
+    return limit.signal;
+  });
+  const provider = await host(() => {
+    if (after === "head") return new Response(new ReadableStream());
+    limit.abort();
+    return new Promise<Response>(() => {});
+  });
+  vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+    const res = await realFetch(provider, init);
+    // In a task of its own, before which the router always gets to read the body. An abort right here
+    // would still end the wait for the head, and a limit on no more than that would pass.
+    setTimeout(() => limit.abort());
+    return res;
+  });
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   for (const server of servers.splice(0)) {
     server.close();
     server.closeAllConnections();
@@ -557,13 +584,13 @@ describe("refresh", () => {
     expect(body.get("refresh_token")).toBe("RT1");
   });
 
-  it("400s a missing refresh_token", async () => {
+  it.each(["{}", "null", "5", "[]", '"x"'])("400s a missing refresh_token (%s)", async (body) => {
     const res = await handle(
-      new Request("https://router.example/refresh/google", { method: "POST", body: "{}" }),
+      new Request("https://router.example/refresh/google", { method: "POST", body }),
       env(),
       NOW,
     );
-    expect(res.status).toBe(400);
+    expect([res.status, await res.text()]).toEqual([400, "missing refresh_token\n"]);
   });
 
   it("404s an unconfigured provider", async () => {
@@ -656,8 +683,18 @@ describe.each([
   ["the JSON value null", () => tokenResponse(null), "token response had no access_token"],
   ["a redirect whose body is null", () => tokenResponse(null, 307), "http 307"],
 ])("a token endpoint that answers with %s", (_name, answer, reason) => {
+  beforeEach(() => playTokenEndpoint(answer));
+  failsWith(reason);
+});
+
+describe.each(["request", "head"] as const)("a token endpoint silent after the %s", (after) => {
+  beforeEach(() => playSilence(after));
+  failsWith("the provider sent no complete answer within 15 seconds");
+});
+
+/** Whatever keeps a provider from giving a token, both flows end alike. */
+function failsWith(reason: string) {
   it("ends a sign-in in the app, with the reason", async () => {
-    await playTokenEndpoint(answer);
     const person = browser(env());
     const res = await person.open(await person.signIn());
 
@@ -672,7 +709,6 @@ describe.each([
   });
 
   it("fails a refresh with the reason", async () => {
-    await playTokenEndpoint(answer);
     const res = await handle(
       new Request("https://router.example/refresh/google", {
         method: "POST",
@@ -687,4 +723,4 @@ describe.each([
       expect.stringMatching(`^token refresh failed: ${reason}`),
     ]);
   });
-});
+}

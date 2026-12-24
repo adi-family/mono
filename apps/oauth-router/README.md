@@ -43,6 +43,9 @@ On failure (user denied, or the exchange failed) the fragment carries `error` an
 `error_description` instead. The token rides the **fragment**, never the query string, so it
 never reaches a server log or a `Referer` header.
 
+A provider has 15 seconds for its whole answer to a code or a refresh token. After that the exchange
+has failed like any other, and a refresh is answered with a 502 that says so.
+
 ## Providers
 
 The registry is [`src/providers.ts`](src/providers.ts). Each provider is a small block of

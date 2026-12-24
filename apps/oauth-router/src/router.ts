@@ -24,6 +24,13 @@ import type { Env } from "./types";
 /** How long a signed `state` (and its nonce cookie) stays valid — one login attempt. */
 const STATE_TTL_SECONDS = 600;
 
+/**
+ * How long a provider has for its whole answer to a token request. `fetch` sets no limit of its own.
+ * This has to stay below the 30 seconds that a panel waits when a paired machine refreshes a token
+ * (`CONTROL_TIMEOUT` in `crates/adi-app/src/node.rs`), or the reason of a failure comes too late.
+ */
+const TOKEN_TIMEOUT_SECONDS = 15;
+
 /** The token endpoint's JSON response — the standard OAuth2 fields, plus OIDC `id_token`. */
 interface TokenResponse {
   access_token?: string;
@@ -87,13 +94,13 @@ async function handleRefresh(providerId: string, request: Request, env: Env): Pr
   const provider = resolveProvider(providerId, env);
   if (!provider) return problem(404, `unknown or unconfigured provider: ${providerId}`);
 
-  let body: { refresh_token?: unknown };
+  let body: { refresh_token?: unknown } | null;
   try {
-    body = (await request.json()) as { refresh_token?: unknown };
+    body = (await request.json()) as { refresh_token?: unknown } | null;
   } catch {
     return problem(400, "expected a JSON body { refresh_token }");
   }
-  const refreshToken = typeof body.refresh_token === "string" ? body.refresh_token : "";
+  const refreshToken = typeof body?.refresh_token === "string" ? body.refresh_token : "";
   if (!refreshToken) return problem(400, "missing refresh_token");
 
   const result = await postToken(
@@ -256,9 +263,10 @@ function exchangeCode(
  *
  * Never throws. No caller would catch it, and a sign-in that fails still has to return to the app.
  * The body is read in the same `try` as the request, since the connection can be lost after the
- * status has come.
+ * status has come. The provider can fall silent then too, so the time limit is on both.
  */
 async function postToken(provider: ResolvedProvider, body: URLSearchParams): Promise<TokenResult> {
+  const limit = AbortSignal.timeout(TOKEN_TIMEOUT_SECONDS * 1000);
   let res: Response;
   let text: string;
   try {
@@ -272,10 +280,14 @@ async function postToken(provider: ResolvedProvider, body: URLSearchParams): Pro
       },
       body,
       redirect: "manual",
+      signal: limit,
     });
     text = await res.text();
   } catch (e) {
-    return { ok: false, error: `network error: ${String(e)}` };
+    const error = limit.aborted
+      ? `the provider sent no complete answer within ${TOKEN_TIMEOUT_SECONDS} seconds`
+      : `network error: ${String(e)}`;
+    return { ok: false, error };
   }
 
   let token: TokenResponse | null;
