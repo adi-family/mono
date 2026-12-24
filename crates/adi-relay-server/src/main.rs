@@ -965,7 +965,12 @@ Host: relay"
             sigterm.notified(),
             async || {
                 calls.set(calls.get() + 1);
-                Err::<(), _>(out_of_descriptors())
+                match calls.get() {
+                    1 => Err(out_of_descriptors()),
+                    // Not another failure: `timeout` cannot end a loop that never waits, so with
+                    // the pause gone this test would hang instead of failing.
+                    _ => std::future::pending().await,
+                }
             },
             |()| {},
         );
