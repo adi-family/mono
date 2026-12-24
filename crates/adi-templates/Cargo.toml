@@ -9,6 +9,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# For `augmented_path`: a panel started by launchd has a bare `PATH`, and the one place that
+# compensates for it lives there. Its own dependencies are serde and toml, both already here.
+adi-config = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }

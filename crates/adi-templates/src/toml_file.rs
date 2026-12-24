@@ -16,7 +16,7 @@ pub const DEFAULT_TEMPLATE: &str = "plain";
 pub const BASH_ENGINE: &str = "bash";
 
 /// One dashboard template: a label for a human, the engine its `command` runs under, the CLIs
-/// that must be on `PATH` before it does, and the command itself.
+/// that must be on [`adi_config::augmented_path`] before it does, and the command itself.
 ///
 /// `id` is never read from the file — it is the directory's own name, the same way a
 /// dashboard's id is its directory and not a field in its `config.toml`. A `template.toml` may

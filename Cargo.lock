@@ -749,6 +749,7 @@ dependencies = [
 name = "adi-templates"
 version = "0.1.0"
 dependencies = [
+ "adi-config",
  "serde",
  "thiserror 2.0.20",
  "toml",

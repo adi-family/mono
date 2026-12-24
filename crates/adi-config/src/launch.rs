@@ -8,8 +8,8 @@
 //! This is the one place that compensates for that — the "env parity" every launcher applies so a
 //! service resolves its tools the same way whoever starts it. Everything that spawns something
 //! the user wrote comes through here: adi-hive's supervisor and adi-app's start endpoint take the
-//! whole [`launch_env`], while adi-hooks, adi-tools and adi-triggers take [`augmented_path`] on
-//! its own, having no `HOME` to restore.
+//! whole [`launch_env`], while adi-hooks, adi-templates, adi-tools, adi-triggers and adi-workflows
+//! take [`augmented_path`] on its own, having no `HOME` to restore.
 //!
 //! Keep it here rather than copied per crate. That instruction was already in this comment when
 //! three of those crates were each carrying a verbatim copy of [`augmented_path`], which is the

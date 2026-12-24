@@ -66,7 +66,7 @@ pub enum RunError {
 
 ### struct `Template`
 
-One dashboard template: a label for a human, the engine its `command` runs under, the CLIs that must be on `PATH` before it does, and the command itself.
+One dashboard template: a label for a human, the engine its `command` runs under, the CLIs that must be on `adi_config::augmented_path` before it does, and the command itself.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]

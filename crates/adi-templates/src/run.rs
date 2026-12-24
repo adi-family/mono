@@ -1,5 +1,10 @@
 //! Running a template's `command` — the `bash` engine, the one this build understands, and the
 //! `requires` check that happens before it does.
+//!
+//! Both go by [`adi_config::augmented_path`] and not by this process's `PATH`: launchd starts the
+//! panel with the system's directories only, and the `bun` both shipped templates require is in
+//! none of them. They have to go by the same one, or a template is offered whose command cannot
+//! find its CLI.
 
 use std::path::Path;
 
@@ -35,7 +40,8 @@ pub struct RunOutcome {
 pub enum RunError {
     /// `engine` named something other than [`BASH_ENGINE`] — the only one this build runs.
     UnknownEngine(String),
-    /// A `requires` CLI that is not on `PATH`, checked before the command is ever started.
+    /// A `requires` CLI that is not on [`adi_config::augmented_path`], checked before the command
+    /// is ever started.
     MissingRequires(Vec<String>),
     /// `bash` itself could not be started.
     Spawn(std::io::Error),
@@ -64,8 +70,8 @@ impl std::fmt::Display for RunError {
 }
 
 /// Run a template's command under its engine. The only engine today is `bash -c '<command>'`
-/// ([`BASH_ENGINE`]); every `requires` CLI is checked against `PATH` first, so a missing one
-/// refuses before anything runs, naming the CLI.
+/// ([`BASH_ENGINE`]), with [`adi_config::augmented_path`] for its `PATH`; every `requires` CLI is
+/// looked for there first, so a missing one refuses before anything runs, naming the CLI.
 ///
 /// Leaves cleanup on failure to the caller — this crate runs the command, it does not own the
 /// dashboard directory the command was asked to create.
@@ -85,6 +91,7 @@ pub fn create(template: &Template, env: Env<'_>) -> Result<RunOutcome, RunError>
         .arg("-c")
         .arg(&template.command)
         .current_dir(env.dashboards_root)
+        .env("PATH", adi_config::augmented_path())
         .env("ADI_DASHBOARD_DIR", env.dashboard_dir)
         .env("ADI_DASHBOARD_ID", env.dashboard_id)
         .env("ADI_DASHBOARD_HOST", env.dashboard_host)
@@ -105,26 +112,25 @@ pub fn create(template: &Template, env: Env<'_>) -> Result<RunOutcome, RunError>
     }
 }
 
-/// Every `requires` CLI this template names that is not on `PATH`, in the order it names them.
+/// Every `requires` CLI this template names that is not on [`adi_config::augmented_path`], in the
+/// order it names them.
 #[must_use]
 pub fn missing_requires(template: &Template) -> Vec<String> {
+    let path = adi_config::augmented_path();
     template
         .requires
         .iter()
-        .filter(|cli| !on_path(cli))
+        .filter(|cli| !on_path(cli, &path))
         .cloned()
         .collect()
 }
 
-/// Whether `cli` is an executable file somewhere on `PATH` — a minimal `which`, not a check that
+/// Whether `cli` is an executable file somewhere on `path` — a minimal `which`, not a check that
 /// it runs or does anything useful, since the point is only to refuse *before* the command tries
 /// and fails on it instead.
 #[must_use]
-fn on_path(cli: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(cli)))
+fn on_path(cli: &str, path: &str) -> bool {
+    std::env::split_paths(path).any(|dir| is_executable_file(&dir.join(cli)))
 }
 
 #[cfg(unix)]
@@ -293,5 +299,93 @@ mod tests {
         )
         .expect("ok");
         assert_eq!(out.stdout.trim(), "hello");
+    }
+
+    #[test]
+    fn the_command_is_given_the_augmented_path() {
+        let root = scratch("path");
+        let t = template("bash", vec![], "printf %s \"$PATH\" > path.txt");
+        create(
+            &t,
+            Env {
+                dashboards_root: &root,
+                dashboard_dir: &root.join("d"),
+                dashboard_id: "d",
+                dashboard_host: "d.adi",
+                template_dir: &root,
+            },
+        )
+        .expect("runs");
+
+        let path = std::fs::read_to_string(root.join("path.txt")).expect("path.txt");
+        assert_eq!(path, adi_config::augmented_path());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The panel as launchd starts it: `PATH` names the system's directories only, and the CLI is
+    /// where bun's installer puts bun. Both variables belong to the whole process, so the test is
+    /// started again, alone, with its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_in_the_users_home_is_found_from_launchds_bare_path() {
+        const ALONE: &str = "ADI_TEMPLATES_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let home = scratch("bare-path");
+            let ran = std::process::Command::new(std::env::current_exe().expect("this binary"))
+                .args([
+                    "--exact",
+                    "run::tests::a_cli_in_the_users_home_is_found_from_launchds_bare_path",
+                ])
+                .env(ALONE, "1")
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .output()
+                .expect("the test starts again");
+            let said = String::from_utf8_lossy(&ran.stdout);
+            // The count too: a name that matches no test is a success with none run.
+            assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+            let _ = std::fs::remove_dir_all(&home);
+            return;
+        }
+
+        let home = adi_config::home();
+        write_executable(
+            &home.join(".bun").join("bin").join("mytool"),
+            "#!/bin/sh\necho ran\n",
+        );
+        let t = template("bash", vec!["mytool"], "mytool");
+        assert_eq!(missing_requires(&t), Vec::<String>::new());
+        let out = create(
+            &t,
+            Env {
+                dashboards_root: &home,
+                dashboard_dir: &home.join("d"),
+                dashboard_id: "d",
+                dashboard_host: "d.adi",
+                template_dir: &home,
+            },
+        )
+        .expect("runs");
+        assert_eq!(out.stdout, "ran\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_is_looked_for_on_the_path_it_is_given() {
+        let root = scratch("lookup");
+        let bin = root.join("bin");
+        write_executable(&bin.join("mytool"), "");
+
+        assert!(on_path("mytool", &format!("/usr/bin:{}", bin.display())));
+        assert!(!on_path("mytool", "/usr/bin:/bin"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("bin dir");
+        std::fs::write(path, contents).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 }
