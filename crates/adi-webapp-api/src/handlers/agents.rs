@@ -721,45 +721,72 @@ fn chat_stats(
     stats
 }
 
+/// How many turns of each conversation have been counted, and what they add up to. Keyed by agent
+/// and run.
+type Counted = std::collections::HashMap<(String, String), (usize, AgentChatStats)>;
+
 /// The counts over the **recorded** turns of one conversation, remembered between reads.
 ///
 /// Keyed by the conversation and how many turns had been counted. A conversation that has grown
 /// since is topped up from the turns it grew by — read by `seq` range, so a top-up decodes the new
-/// turns and nothing else. Anything unexpected (a count that went *down*, which means a session id
-/// was reused) starts the count again rather than trusting arithmetic over turns that are gone.
+/// turns and nothing else. A count that went *down* (the conversation was rewound, or its session
+/// id reused) starts again rather than trusting arithmetic over turns that are gone.
 fn recorded_stats(
     store: &Agents,
     agent: &StoredAgent,
     run_id: &str,
     recorded: usize,
 ) -> AgentChatStats {
-    /// One entry per conversation being read. Bounded because a long-lived process reading a
-    /// hundred conversations should not keep a hundred summaries — and it is only ever a cache, so
-    /// dropping the lot costs one recount on the next read of whatever was dropped.
-    const MAX_CACHED: usize = 64;
-    type Counted = std::collections::HashMap<(String, String), (usize, AgentChatStats)>;
     static COUNTS: std::sync::OnceLock<std::sync::Mutex<Counted>> = std::sync::OnceLock::new();
 
     let cache = COUNTS.get_or_init(Default::default);
     let key = (agent.name.clone(), run_id.to_string());
-    // A poisoned lock says a past reader panicked mid-count, which says nothing about the map.
-    let mut counted = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (upto, mut stats) = match counted.get(&key) {
+    cached_stats(cache, key, recorded, |upto| {
+        // Exactly the turns `upto..recorded`: the newest `recorded - upto` of those below
+        // `recorded`, which is the range SQL can answer without touching the ones already counted.
+        let fresh = store.transcript_page(agent, run_id, Some(recorded), recorded - upto);
+        fresh
+            .turns
+            .into_iter()
+            .map(|(seq, t)| agent_turn(seq, t))
+            .collect()
+    })
+}
+
+/// [`recorded_stats`] over any cache, with `read` answering for the turns from the one it is given
+/// up to `recorded`.
+///
+/// `read` is called with the cache **unlocked**. Every open chat is counted through the one cache,
+/// while a read decodes all that its own chat has not counted yet and can wait on the turn gate to
+/// start its next message — under the lock, each chat would wait for the slowest of them.
+///
+/// So two reads of one chat can overlap, and the last to finish is remembered whichever saw more
+/// turns. A shorter count only costs the next read a top-up; preferring the longer one would hold
+/// on to the numbers of a chat that has since been cut back.
+fn cached_stats(
+    cache: &std::sync::Mutex<Counted>,
+    key: (String, String),
+    recorded: usize,
+    read: impl FnOnce(usize) -> Vec<AgentTurn>,
+) -> AgentChatStats {
+    /// One entry per conversation being read. Bounded because a long-lived process reading a
+    /// hundred conversations should not keep a hundred summaries — and it is only ever a cache, so
+    /// dropping the lot costs one recount on the next read of whatever was dropped.
+    const MAX_CACHED: usize = 64;
+
+    // A poisoned lock says a past reader panicked, which says nothing about the map.
+    let lock = || {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let (upto, mut stats) = match lock().get(&key) {
         Some((upto, stats)) if *upto <= recorded => (*upto, stats.clone()),
         _ => (0, AgentChatStats::default()),
     };
     if upto < recorded {
-        // Exactly the turns `upto..recorded`: the newest `recorded - upto` of those below
-        // `recorded`, which is the range SQL can answer without touching the ones already counted.
-        let fresh = store.transcript_page(agent, run_id, Some(recorded), recorded - upto);
-        let fresh: Vec<AgentTurn> = fresh
-            .turns
-            .into_iter()
-            .map(|(seq, t)| agent_turn(seq, t))
-            .collect();
-        stats.add(&fresh);
+        stats.add(&read(upto));
+        let mut counted = lock();
         if counted.len() >= MAX_CACHED {
             counted.clear();
         }
@@ -4623,6 +4650,147 @@ mod tests {
         let claude_peek = peek(&claude);
         assert!(!claude_peek.answerable);
         assert!(!claude_peek.caps.answerable);
+
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// A settled turn of a conversation that alternates questions and answers, dated by its place
+    /// so that counting the wrong ones shows up in when the conversation began and ended.
+    fn settled_turn(seq: usize) -> adi_agents::Turn {
+        let mut turn = if seq.is_multiple_of(2) {
+            adi_agents::store::user_turn("and then?")
+        } else {
+            adi_agents::store::assistant_turn(&adi_agents::TurnContent {
+                text: "done".into(),
+                ..Default::default()
+            })
+        };
+        turn.at = 1_000 + seq as u64;
+        turn
+    }
+
+    fn settled_turns(len: usize) -> Vec<AgentTurn> {
+        (0..len)
+            .map(|seq| agent_turn(seq, settled_turn(seq)))
+            .collect()
+    }
+
+    fn chat(run_id: &str) -> (String, String) {
+        ("solver".to_string(), run_id.to_string())
+    }
+
+    /// Asked before one count is made inside another: with the cache locked, that would hang the
+    /// test rather than fail it.
+    fn assert_unlocked(cache: &std::sync::Mutex<Counted>) {
+        assert!(
+            cache.try_lock().is_ok(),
+            "the cache is locked while a chat's turns are being read"
+        );
+    }
+
+    /// Every open chat is read once a second through the one cache, and a read can take as long as
+    /// a few megabytes take to decode or the turn gate takes to come free. The others must get
+    /// their answer meanwhile.
+    #[test]
+    fn counting_one_chat_does_not_hold_up_the_others() {
+        let cache = std::sync::Mutex::new(Counted::new());
+        let turns = settled_turns(4);
+
+        let slow = cached_stats(&cache, chat("slow"), 4, |upto| {
+            assert_unlocked(&cache);
+            let other = cached_stats(&cache, chat("other"), 2, |upto| turns[upto..2].to_vec());
+            assert_eq!(other, AgentChatStats::of(&turns[..2]));
+            turns[upto..].to_vec()
+        });
+
+        assert_eq!(slow, AgentChatStats::of(&turns));
+    }
+
+    #[test]
+    fn a_chat_is_read_only_for_the_turns_it_has_not_counted_yet() {
+        let cache = std::sync::Mutex::new(Counted::new());
+        let turns = settled_turns(4);
+        let read_from = |recorded: usize| {
+            let mut from = None;
+            let stats = cached_stats(&cache, chat("a"), recorded, |upto| {
+                from = Some(upto);
+                turns[upto..recorded].to_vec()
+            });
+            assert_eq!(stats, AgentChatStats::of(&turns[..recorded]));
+            from
+        };
+
+        assert_eq!(read_from(2), Some(0), "nothing is counted yet");
+        assert_eq!(read_from(2), None, "nothing has been said since");
+        assert_eq!(read_from(4), Some(2), "only what it grew by");
+        assert_eq!(read_from(1), Some(0), "what was counted is gone");
+        assert_eq!(read_from(2), Some(1), "and it is counted on from there");
+    }
+
+    /// Two reads of one chat can overlap, and the one that saw fewer turns can be the last to store
+    /// its count. That leaves a shorter count behind, never a wrong one.
+    #[test]
+    fn a_shorter_count_stored_last_is_topped_up_by_the_next_read() {
+        let cache = std::sync::Mutex::new(Counted::new());
+        let turns = settled_turns(4);
+
+        let late = cached_stats(&cache, chat("a"), 2, |upto| {
+            assert_unlocked(&cache);
+            let _ = cached_stats(&cache, chat("a"), 4, |upto| turns[upto..].to_vec());
+            turns[upto..2].to_vec()
+        });
+        assert_eq!(late, AgentChatStats::of(&turns[..2]));
+
+        let mut from = None;
+        let next = cached_stats(&cache, chat("a"), 4, |upto| {
+            from = Some(upto);
+            turns[upto..].to_vec()
+        });
+        assert_eq!(from, Some(2), "only the turns the late count left out");
+        assert_eq!(next, AgentChatStats::of(&turns));
+    }
+
+    /// A reader of the newest turn alone is still told what the whole conversation adds up to, and
+    /// keeps being told as it grows — with the turns coming out of the store by `seq` range.
+    #[test]
+    fn a_page_carries_the_numbers_of_the_whole_chat_as_it_grows() {
+        let store = scratch("page-stats");
+        assert_eq!(
+            save_agent(
+                &store,
+                br#"{"name":"solver","backend":"process:codex"}"#,
+                None
+            )
+            .status,
+            200,
+        );
+        let sessions =
+            adi_agents::store::SessionStore::new(store.config().module("sessions").dir());
+        let run_id = sessions
+            .create("solver", Backend::ProcessCodex, "/tmp", "go")
+            .expect("create session")
+            .id;
+        let say = |turns: std::ops::Range<usize>| {
+            for seq in turns {
+                sessions
+                    .append_turn("solver", &run_id, settled_turn(seq))
+                    .expect("append turn");
+            }
+        };
+        let numbers = || {
+            let body = serde_json::json!({ "name": "solver", "run_id": run_id, "limit": 1 });
+            let response = peek_run(&store, body.to_string().as_bytes());
+            assert_eq!(response.status, 200, "{}", response.body);
+            let peek: AgentPeek = serde_json::from_str(&response.body).expect("run peek");
+            assert_eq!(peek.turns.len(), 1, "the page itself is one turn");
+            peek.stats
+                .expect("a page carries the numbers it cannot count")
+        };
+
+        say(0..4);
+        assert_eq!(numbers(), AgentChatStats::of(&settled_turns(4)));
+        say(4..6);
+        assert_eq!(numbers(), AgentChatStats::of(&settled_turns(6)));
 
         let _ = std::fs::remove_dir_all(store.config().root());
     }
