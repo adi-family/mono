@@ -36,9 +36,9 @@
 //! are left alone in every mode, because a placeholder there is a 404 rather than a saving. A body
 //! this does not understand is forwarded unchanged, which is always the safe answer.
 //!
-//! So is a request with a `§` of its own anywhere in it. A prompt that cites `§7` of a document
-//! could otherwise have that `§7` declared to the model as a path, and the model's echo of it
-//! handed back to the client as one.
+//! So is a request with a `§` of its own anywhere in it, spelled as an escape (`\u00A7`, `&sect;`)
+//! or not. A prompt that cites `§7` of a document could otherwise have that `§7` declared to the
+//! model as a path, and the model's echo of it handed back to the client as one.
 //!
 //! # Why this stays off — the risks, not just the arithmetic
 //!
@@ -54,8 +54,10 @@
 //!   modelled here — passes through with `§1` still in it. Downstream that is a path that does not
 //!   exist, in a tool call that may well be run.
 //! - **An answer's own `§1` is expanded like any other.** The request is checked for the mark and
-//!   the answer cannot be: a model that cites `§1` of a statute unprompted, in an exchange that
-//!   carries a dictionary, has it turned into a path on its way to the client.
+//!   its usual escapes, and the answer cannot be. A model that cites `§1` of a statute has it turned
+//!   into a path on its way to the client, in any exchange that carries a dictionary: whether it
+//!   does so unprompted, where the prompt said "section 1", or where the prompt spelled the sign in
+//!   a way the check does not know (LaTeX's `\S`, a URL's `%C2%A7`).
 //! - **It costs more than it saves wherever a prompt cache is in play**, which is nearly everywhere
 //!   that matters. `Mode::Full` is a cache miss by construction.
 //! - **Compliance is the model's choice, not this gateway's.** GLM writes the placeholders when
@@ -77,6 +79,21 @@ const MARK: char = '§';
 /// `§` as a JSON string escape. Some encoders emit non-ASCII this way, so an answer can come back
 /// carrying either form and both have to expand.
 const MARK_ESCAPED: &str = "\\u00a7";
+
+/// What else a model reads as `§`: the escapes of JSON, Rust and C, and HTML's references by name
+/// and by number. Compared without regard to case, because the hex digits come in either.
+///
+/// These are looked for in a request and never in an answer, so one that matches too much costs a
+/// request its saving and nothing worse. `&sect` is therefore listed without its semicolon, which
+/// HTML can do without, although a URL's `&section=` then counts too.
+const MARK_SPELLINGS: [&str; 6] = [
+    MARK_ESCAPED,
+    "\\u{a7}",
+    "\\xa7",
+    "&sect",
+    "&#167;",
+    "&#xa7;",
+];
 
 /// Shortest literal worth naming. Below this the placeholder and the dictionary line cost more than
 /// the repetition they remove.
@@ -195,8 +212,9 @@ impl Dict {
     /// author's own `§7` would give that `§7` a new meaning for the model, and
     /// [`expand`](Self::expand) cannot tell the model's echo of it from a name: the client would
     /// be handed a path where its own text had a section number. The mark alone is enough, with
-    /// no digit behind it, because a model that has read `§ 7` may well answer `§7`. Such a
-    /// request gets an empty dictionary, and so goes upstream as it came.
+    /// no digit behind it, because a model that has read `§ 7` may well answer `§7`; and so is an
+    /// escape of it, because one that has read `&sect;7` may too. Such a request gets an empty
+    /// dictionary, and so goes upstream as it came.
     #[must_use]
     pub fn build(body: &[u8]) -> Self {
         let Some(corpus) = corpus(body) else {
@@ -387,7 +405,7 @@ fn corpus(body: &[u8]) -> Option<String> {
         Ok(json) if mark_in_use(&json) => return None,
         Ok(json) => collect(&json, &mut out),
         Err(_) => match std::str::from_utf8(body) {
-            Ok(text) if carries_mark(text) => return None,
+            Ok(text) if reads_as_mark(text) => return None,
             Ok(text) => out.push_str(text),
             Err(_) => {}
         },
@@ -401,20 +419,35 @@ fn corpus(body: &[u8]) -> Option<String> {
 /// fields in [`NEVER_REWRITTEN`] as well, and can write any of them back in its answer.
 fn mark_in_use(value: &Value) -> bool {
     match value {
-        Value::String(s) => carries_mark(s),
+        Value::String(s) => reads_as_mark(s),
         Value::Array(items) => items.iter().any(mark_in_use),
         Value::Object(map) => map
             .iter()
-            .any(|(key, item)| carries_mark(key) || mark_in_use(item)),
+            .any(|(key, item)| reads_as_mark(key) || mark_in_use(item)),
         _ => false,
     }
 }
 
-/// Whether a text has the mark in it, in either spelling. [`Dict::expand`] and the check on a
-/// request share this one test, so that a request is cleared of exactly what an answer is searched
-/// for.
+/// Whether a text has the mark in it in a form [`Dict::expand`] puts a literal back for.
 fn carries_mark(text: &str) -> bool {
     text.contains(MARK) || text.contains(MARK_ESCAPED)
+}
+
+/// Whether a model reads the mark in a text, in any of the spellings in [`MARK_SPELLINGS`].
+///
+/// Built on [`carries_mark`] and wider than it, so that a request is cleared of everything an
+/// answer is searched for, and also of what the model would write back as the mark itself.
+fn reads_as_mark(text: &str) -> bool {
+    carries_mark(text)
+        || text.match_indices(['\\', '&']).any(|(at, _)| {
+            // On bytes, because a spelling's length from here can end inside a character, where
+            // slicing a `str` panics.
+            let rest = &text.as_bytes()[at..];
+            MARK_SPELLINGS.iter().any(|spelling| {
+                rest.get(..spelling.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(spelling.as_bytes()))
+            })
+        })
 }
 
 /// Append every rewritable string in the tree, one per line so no path runs into the next.
@@ -1002,18 +1035,35 @@ mod tests {
     }
 
     #[test]
+    fn an_escape_a_model_reads_as_the_mark_counts_as_the_mark() {
+        for spelled in [
+            r"\u00A71", r"\u{a7}1", r"\xA71", "&sect;1", "&sect 1", "&#167;1", "&#xA7;1",
+        ] {
+            let prompt = body_opening_with(&format!("{spelled} of the guide says how"));
+            assert!(built(&prompt).is_empty(), "{spelled}");
+        }
+
+        // Escapes of other characters, and ones cut short by a wider character or by the end.
+        let others = body_opening_with(r"\u00a9 \u{a9} \xa9 &amp; &#169; &#xa9; & \ and \u00é");
+        assert_eq!(built(&others).len(), 1);
+        assert!(!reads_as_mark("&sec"));
+    }
+
+    #[test]
     fn the_mark_is_looked_for_in_everything_the_model_reads() {
         // A field that is never rewritten, and a key. Neither is in the text the literals are
         // counted over, and the model can write either back.
-        let mut named: Value = serde_json::from_slice(&body(8)).unwrap();
-        named["messages"][0]["name"] = Value::from("§1");
-        assert!(built(&named).is_empty());
+        for cited in ["§1", "&sect;1"] {
+            let mut named: Value = serde_json::from_slice(&body(8)).unwrap();
+            named["messages"][0]["name"] = Value::from(cited);
+            assert!(built(&named).is_empty(), "{cited}");
 
-        let mut keyed: Value = serde_json::from_slice(&body(8)).unwrap();
-        keyed["tools"] = serde_json::json!([
-            {"name": "open", "input_schema": {"properties": {"§1": {"type": "string"}}}},
-        ]);
-        assert!(built(&keyed).is_empty());
+            let mut keyed: Value = serde_json::from_slice(&body(8)).unwrap();
+            keyed["tools"] = serde_json::json!([
+                {"name": "open", "input_schema": {"properties": {cited: {"type": "string"}}}},
+            ]);
+            assert!(built(&keyed).is_empty(), "{cited}");
+        }
     }
 
     #[test]
