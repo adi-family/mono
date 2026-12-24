@@ -21,7 +21,7 @@ use std::process::Command;
 use adi_config::Config;
 use sha2::{Digest, Sha256};
 
-use crate::describe::run_bun;
+use crate::describe::{Failure, run_bun};
 use crate::error::{Error, Result};
 
 const VERSIONS_DIR: &str = "workflows-versions";
@@ -37,9 +37,9 @@ impl Version {
     /// The version that `file` is at, together with the files it imports by a relative path.
     ///
     /// # Errors
-    /// [`Error::Describe`] if `file` can't be read, or can't be built into one module with what it
-    /// imports.
-    pub(crate) fn of(file: &Path) -> Result<Self> {
+    /// [`Failure::Host`] if `file` can't be read, and [`Failure::File`] if it can't be built into
+    /// one module with what it imports.
+    pub(crate) fn of(file: &Path) -> std::result::Result<Self, Failure> {
         let content = std::fs::read(file)
             .map_err(|e| Error::Describe(format!("couldn't read {}: {e}", file.display())))?;
         let is_bundle = imports_by_relative_path(&String::from_utf8_lossy(&content));
@@ -86,7 +86,7 @@ fn imports_by_relative_path(source: &str) -> bool {
 
 /// `file` and what it imports by a relative path, as one module. Packages stay imports, so that a
 /// run finds the same `@adi/workflows` and `zod` as every other one.
-fn bundle(file: &Path) -> Result<Vec<u8>> {
+fn bundle(file: &Path) -> std::result::Result<Vec<u8>, Failure> {
     let mut build = Command::new("bun");
     build.arg("build").arg(file).args([
         "--target=bun",
@@ -296,7 +296,7 @@ mod tests {
         assert!(bundle.len() > long.len());
 
         importing(&config, &format!("export const value = \"{long}\" + (;\n"));
-        let error = Version::of(&file).expect_err("no such syntax").to_string();
+        let error = Error::from(Version::of(&file).expect_err("no such syntax")).to_string();
         assert!(error.contains("Unexpected ;"), "{error}");
         assert!(error.len() < 5_000, "{} bytes", error.len());
         std::fs::remove_dir_all(config.root()).ok();

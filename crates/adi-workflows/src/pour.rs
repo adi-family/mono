@@ -81,7 +81,9 @@ impl WorkflowRunPourer {
         cause: &serde_json::Value,
         caused_by_run: Option<&str>,
     ) {
-        let pinned = Version::of(&file.path).and_then(|version| version.pin(&self.config));
+        let pinned = Version::of(&file.path)
+            .map_err(Error::from)
+            .and_then(|version| version.pin(&self.config));
         let (hash, pinned) = match pinned {
             Ok(pinned) => pinned,
             Err(e) => {

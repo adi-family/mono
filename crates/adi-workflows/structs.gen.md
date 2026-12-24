@@ -4,12 +4,12 @@
 
 > The WORKFLOWS engine (ADI-MONO-141 §E): discovers the TypeScript workflow files under `workflows/` and `projects/<id>/workflows/`, starts a run when their `on: schedule(cron, tz) | event(pattern, where?) | manual()` fires, pours its row + root task + `adi.workflows.run.started` event, and drives it — a fresh `bun` process per attempt, relaying each `ctx` checkpoint (step/task/run/waitFor/sleep/ask) over a line-delimited JSON pipe, journaling every resolution so replay is instant and an unresolved checkpoint just suspends the attempt cleanly — through to `adi.workflows.run.completed/failed`. See the crate docs.
 
-25 structs · 9 enums · 1 type alias across 14 files.
+25 structs · 10 enums · 1 type alias across 14 files.
 
 ## Index
 
 - [`src/attempt.rs`](#srcattemptrs) — `Outcome`, `StoreFailure`, `NoReply`, `Attempt`
-- [`src/describe.rs`](#srcdescribers) — `TriggerDef`, `WorkflowShape`, `CacheEntry`
+- [`src/describe.rs`](#srcdescribers) — `TriggerDef`, `WorkflowShape`, `Failure`, `CacheEntry`
 - [`src/discover.rs`](#srcdiscoverrs) — `WorkflowFile`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
 - [`src/event.rs`](#srceventrs) — `WorkflowRunStarted`, `WorkflowRunCompleted`, `WorkflowRunFailed`
@@ -122,13 +122,25 @@ pub struct WorkflowShape {
 }
 ```
 
+### enum `Failure`
+
+Why a workflow file can't be described, or bundled.
+
+```rust
+#[derive(Debug)]
+pub(crate) enum Failure {
+    File(String),
+    Host(Error),
+}
+```
+
 ### struct `CacheEntry`
 
 ```rust
 struct CacheEntry {
     mtime: SystemTime,
     len: u64,
-    shape: WorkflowShape,
+    found: std::result::Result<WorkflowShape, String>,
     provisional_since: Option<Instant>,
 }
 ```

@@ -16,6 +16,10 @@
 //! A file that imports others by a relative path is described from the copy that its runs read
 //! ([`crate::pin`]), because what works next to those files need not work there. That copy is made
 //! anew once a minute ([`RECHECK_AFTER`]).
+//!
+//! What is wrong with a file is cached as well, and for a minute at most. An enabled one is asked
+//! for every second, on the loop that also wakes the agents, and one that hangs would hold that
+//! loop for [`BUN_TIMEOUT`] each time.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -58,8 +62,9 @@ const BUN_TIMEOUT: Duration = Duration::from_secs(10);
 /// it is imported.
 const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
-/// How long an answer stands that can change although the file does not: one about a file that
-/// imports others by a relative path, where an edit of those leaves its `(mtime, len)` as it was.
+/// How long an answer stands that can change although the file does not. That is one about a file
+/// that imports others by a relative path, since an edit of those leaves its `(mtime, len)` as it
+/// was, and every failure: what the file lacks may be a package, or time on a busy machine.
 const RECHECK_AFTER: Duration = Duration::from_secs(60);
 
 /// The exact `zod` version this build pins — every workflow file, and this crate's own
@@ -187,15 +192,40 @@ pub struct WorkflowShape {
     pub output_schema: Option<serde_json::Value>,
 }
 
+/// Why a workflow file can't be described, or bundled.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// `bun` has run on it, and this is what came of that. It would again, until something changes.
+    File(String),
+    /// Anything else, which the next try may not meet.
+    Host(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Host(error)
+    }
+}
+
+impl From<Failure> for Error {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::File(why) => Self::Describe(why),
+            Failure::Host(error) => error,
+        }
+    }
+}
+
 struct CacheEntry {
     mtime: SystemTime,
     len: u64,
-    shape: WorkflowShape,
+    /// The file's shape, or the text of its [`Failure::File`].
+    found: std::result::Result<WorkflowShape, String>,
     /// When this was found out, if it only stands for [`RECHECK_AFTER`].
     provisional_since: Option<Instant>,
 }
 
-/// Per-process memo of the last successful describe, keyed by path — see the module docs.
+/// Per-process memo of what `bun` last found out about a file, keyed by path — see the module docs.
 fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -203,7 +233,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
 
 /// `path`'s whole declared [`WorkflowShape`], running it fresh under `bun` unless a cached result
 /// for the exact same `(mtime, len)` is already in hand. An edit of a file that it imports by a
-/// relative path can take a minute to show.
+/// relative path can take a minute to show, and so can a repair of whatever else it failed for.
 ///
 /// # Errors
 /// [`Error::Describe`] if `bun` can't be spawned, times out, exits non-zero (the file threw on
@@ -219,33 +249,45 @@ fn describe_rechecking(
     path: &Path,
     recheck_after: Duration,
 ) -> Result<WorkflowShape> {
-    remembered(path, recheck_after, || {
+    let shape = remembered(path, recheck_after, || {
         let version = Version::of(path)?;
         let shape = if version.is_bundle() {
             let (_, pinned) = version.pin(config)?;
-            describe_pinned(config, &pinned)?
+            // Zero, because a failure that is remembered of the copy would be taken for a new one
+            // here, and stand for another minute.
+            describe_pinned_rechecking(config, &pinned, Duration::ZERO)?
         } else {
             run_describe(config, path)?
         };
         Ok((shape, version.is_bundle()))
-    })
+    })?;
+    Ok(shape)
 }
 
 /// What the pinned copy at `path` declares. It is described as it is, even if it still imports
 /// something by a relative path: that is how its runs find it.
 pub(crate) fn describe_pinned(config: &Config, path: &Path) -> Result<WorkflowShape> {
-    remembered(path, RECHECK_AFTER, || {
+    Ok(describe_pinned_rechecking(config, path, RECHECK_AFTER)?)
+}
+
+fn describe_pinned_rechecking(
+    config: &Config,
+    path: &Path,
+    recheck_after: Duration,
+) -> std::result::Result<WorkflowShape, Failure> {
+    remembered(path, recheck_after, || {
         Ok((run_describe(config, path)?, false))
     })
 }
 
-/// What is known of the file at `path`, or else what `find_out` returns: its shape, and whether that
-/// is provisional, which is to say that it stands for no longer than `recheck_after`.
+/// What is known of the file at `path`, or else what `find_out` returns: its shape, and whether
+/// that is provisional, which is to say that it stands for no longer than `recheck_after`. What is
+/// wrong with the file is always provisional, and a [`Failure::Host`] is not remembered at all.
 fn remembered(
     path: &Path,
     recheck_after: Duration,
-    find_out: impl FnOnce() -> Result<(WorkflowShape, bool)>,
-) -> Result<WorkflowShape> {
+    find_out: impl FnOnce() -> std::result::Result<(WorkflowShape, bool), Failure>,
+) -> std::result::Result<WorkflowShape, Failure> {
     let meta = std::fs::metadata(path)
         .map_err(|e| Error::Describe(format!("couldn't stat {}: {e}", path.display())))?;
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -262,11 +304,15 @@ fn remembered(
                 .provisional_since
                 .is_none_or(|since| since.elapsed() < recheck_after)
         {
-            return Ok(entry.shape.clone());
+            return entry.found.clone().map_err(Failure::File);
         }
     }
 
-    let (shape, is_provisional) = find_out()?;
+    let (found, is_provisional) = match find_out() {
+        Ok((shape, is_provisional)) => (Ok(shape), is_provisional),
+        Err(Failure::File(why)) => (Err(why), true),
+        Err(host) => return Err(host),
+    };
     let mut guard = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -275,15 +321,15 @@ fn remembered(
         CacheEntry {
             mtime,
             len,
-            shape: shape.clone(),
+            found: found.clone(),
             provisional_since: is_provisional.then(Instant::now),
         },
     );
-    Ok(shape)
+    found.map_err(Failure::File)
 }
 
 /// Run `bun run describe.ts <path>` and parse its stdout — the uncached body of [`describe`].
-fn run_describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
+fn run_describe(config: &Config, path: &Path) -> std::result::Result<WorkflowShape, Failure> {
     let mut harness = Command::new("bun");
     harness
         .arg("run")
@@ -291,7 +337,7 @@ fn run_describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
         .arg(path);
     let stdout = run_bun(&mut harness, &format!("describing {}", path.display()))?;
     serde_json::from_slice(&stdout).map_err(|e| {
-        Error::Describe(format!(
+        Failure::File(format!(
             "couldn't parse describe output for {}: {e} (got {:?})",
             path.display(),
             excerpt(&stdout)
@@ -303,9 +349,9 @@ fn run_describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
 /// what it was for: "describing …".
 ///
 /// # Errors
-/// [`Error::Describe`] if it can't be spawned, takes longer than [`BUN_TIMEOUT`], exits non-zero,
-/// or prints more than [`MAX_OUTPUT_BYTES`].
-pub(crate) fn run_bun(command: &mut Command, doing: &str) -> Result<Vec<u8>> {
+/// [`Failure::Host`] if it can't be spawned, and [`Failure::File`] if it takes longer than
+/// [`BUN_TIMEOUT`], exits non-zero, or prints more than [`MAX_OUTPUT_BYTES`].
+pub(crate) fn run_bun(command: &mut Command, doing: &str) -> std::result::Result<Vec<u8>, Failure> {
     let mut child = command
         .env("PATH", adi_config::augmented_path())
         .stdin(Stdio::null())
@@ -325,26 +371,28 @@ pub(crate) fn run_bun(command: &mut Command, doing: &str) -> Result<Vec<u8>> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(Error::Describe(format!(
+                    return Err(Failure::File(format!(
                         "{doing} took longer than {BUN_TIMEOUT:?}"
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Err(Error::Describe(format!("couldn't wait on bun: {e}"))),
+            Err(e) => {
+                return Err(Error::Describe(format!("couldn't wait on bun: {e}")).into());
+            }
         }
     };
 
     if !status.success() {
         let stderr = stderr.join().unwrap_or_default();
-        return Err(Error::Describe(format!(
+        return Err(Failure::File(format!(
             "bun exited with {status} {doing}: {}",
             excerpt(&stderr)
         )));
     }
     let stdout = stdout.join().unwrap_or_default();
     if stdout.len() as u64 >= MAX_OUTPUT_BYTES {
-        return Err(Error::Describe(format!(
+        return Err(Failure::File(format!(
             "{doing} printed more than {} MB",
             MAX_OUTPUT_BYTES / 1024 / 1024
         )));
@@ -560,6 +608,60 @@ mod tests {
         );
         let error = describe(&config, &file).expect_err("as a run").to_string();
         assert!(error.contains("Cannot find package 'local'"), "{error}");
+
+        // Where a run looks as well. The copy that it reads stays the same.
+        let installed = config.root().join("node_modules").join("local");
+        std::fs::rename(&package, &installed).expect("install it");
+        let shape = describe_rechecking(&config, &file, Duration::ZERO).expect("found");
+        assert_eq!(shape.on, on_event("a.b"));
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    #[test]
+    fn a_file_that_fails_is_run_again_when_it_changes_or_a_minute_has_passed() {
+        let config = scratch("failure");
+        bootstrap(&config).expect("bootstrap");
+        let runs = config.root().join("runs");
+        let body = format!(
+            "import {{ appendFileSync }} from \"node:fs\";\n\
+             appendFileSync({runs:?}, \"x\");\n\
+             throw new Error(\"not today\");\n"
+        );
+        let file = workflow_file(&config, "broken.ts", &body);
+        let runs_when_described = |recheck_after| {
+            let error = describe_rechecking(&config, &file, recheck_after)
+                .expect_err("it throws")
+                .to_string();
+            assert!(error.contains("not today"), "{error}");
+            std::fs::read(&runs).expect("it has run").len()
+        };
+        assert_eq!(runs_when_described(RECHECK_AFTER), 1);
+        assert_eq!(runs_when_described(RECHECK_AFTER), 1);
+        assert_eq!(runs_when_described(Duration::ZERO), 2);
+
+        workflow_file(&config, "broken.ts", "export const on = [];\n");
+        assert_eq!(describe(&config, &file).expect("mended").on, []);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// As when the machine is out of processes for a moment.
+    #[test]
+    fn a_failure_that_is_not_the_files_own_is_not_remembered() {
+        let config = scratch("host");
+        let file = workflow_file(&config, "fine.ts", "");
+        let no_bun = || Err(Error::Describe("couldn't spawn bun".into()).into());
+        assert!(matches!(
+            remembered(&file, RECHECK_AFTER, no_bun),
+            Err(Failure::Host(_))
+        ));
+
+        let shape = WorkflowShape {
+            on: vec![TriggerDef::Manual],
+            input_schema: None,
+            output_schema: None,
+        };
+        let found = remembered(&file, RECHECK_AFTER, || Ok((shape.clone(), false)));
+        assert_eq!(found.expect("the next time"), shape);
         std::fs::remove_dir_all(config.root()).ok();
     }
 

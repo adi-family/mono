@@ -14,6 +14,7 @@ use adi_events::Events;
 use crate::causation;
 use crate::describe::TriggerDef;
 use crate::discover::{self, WorkflowFile};
+use crate::error::Result;
 use crate::pour::WorkflowRunPourer;
 use crate::store::WorkflowStore;
 
@@ -37,7 +38,8 @@ pub struct Started {
 /// batch row, and ack the whole batch — once, regardless of how many runs it started. A workflow
 /// file that fails to describe (bad syntax, a broken import) is logged and treated as having no
 /// event triggers for this tick, exactly like `adi_schedules::tick` skipping one bad rule: it
-/// must never stop the rest of the batch from being matched against every other workflow.
+/// must never stop the rest of the batch from being matched against every other workflow. Only a
+/// store that can't say which workflows are enabled leaves the batch to the next tick.
 ///
 /// Before pouring, reads the matched event's own causer (`caused_by_run`/`workflow_run` on its
 /// payload — see [`causation::causer_of_payload`]) and refuses the match — logging why, starting
@@ -61,19 +63,21 @@ pub fn tick(
         return Vec::new();
     }
 
-    let files = discover::workflow_files(config);
+    let listening = match listening(config, store) {
+        Ok(listening) => listening,
+        Err(e) => {
+            // Not acked, or a workflow that is enabled would miss the whole batch.
+            tracing::warn!(error = %e, "couldn't tell which workflows are enabled; their events wait");
+            return Vec::new();
+        }
+    };
     let mut started = Vec::new();
     for logged in &batch {
         let payload: serde_json::Value =
             serde_json::from_str(&logged.record.payload).unwrap_or(serde_json::Value::Null);
         let causer = causation::causer_of_payload(&payload);
-        for file in &files {
-            // Disabled is the default for a workflow this store has never been told about (see
-            // `WorkflowStore::is_enabled`) — same gate the schedule starter applies.
-            if !store.is_enabled(&file.id).unwrap_or(false) {
-                continue;
-            }
-            for trigger in event_triggers(config, file) {
+        for (file, triggers) in &listening {
+            for trigger in triggers {
                 if !adi_events::matches(&trigger.pattern, &logged.record.name) {
                     continue;
                 }
@@ -116,6 +120,27 @@ pub fn tick(
         tracing::warn!(error = %e, "couldn't ack the workflow event starter's cursor");
     }
     started
+}
+
+/// Every enabled workflow file with its event triggers, for a whole batch at a time: each file
+/// costs a look into the store, and may cost a run of `bun`.
+///
+/// # Errors
+/// [`Error::Store`](crate::error::Error::Store) if the store can't say what is enabled.
+fn listening(
+    config: &adi_config::Config,
+    store: &WorkflowStore,
+) -> Result<Vec<(WorkflowFile, Vec<EventPattern>)>> {
+    let mut listening = Vec::new();
+    for file in discover::workflow_files(config) {
+        // Disabled is the default for a workflow this store has never been told about (see
+        // `WorkflowStore::is_enabled`) — same gate the schedule starter applies.
+        if store.is_enabled(&file.id)? {
+            let triggers = event_triggers(config, &file);
+            listening.push((file, triggers));
+        }
+    }
+    Ok(listening)
 }
 
 /// Just the `event(...)` triggers out of a workflow file's full `on` list — a describe failure is
@@ -302,6 +327,60 @@ mod tests {
         let started = tick(&events, &config, &store(&config), &pourer(&config));
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].workflow, "fine");
+    }
+
+    #[test]
+    fn a_broken_workflow_file_is_run_once_for_a_batch_of_events() {
+        let config = scratch("broken-once");
+        crate::describe::bootstrap(&config).expect("bootstrap");
+        let runs = config.root().join("runs");
+        let body = format!(
+            "import {{ appendFileSync }} from \"node:fs\";\n\
+             appendFileSync({runs:?}, \"x\");\n\
+             throw new Error(\"not today\");\n"
+        );
+        write_workflow(&config, "broken.ts", &body);
+        let store = store(&config);
+        store.set_enabled("broken", true).expect("enable");
+        let events = Events::with_config(config.clone());
+        for _ in 0..50 {
+            events.emit("test.custom.happened", "{}").expect("emit");
+        }
+
+        assert!(tick(&events, &config, &store, &pourer(&config)).is_empty());
+        assert_eq!(std::fs::read(&runs).expect("it has run").len(), 1);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// A store that fails cannot tell an enabled workflow from one that is not. Taken for disabled,
+    /// each would miss the whole batch.
+    #[test]
+    fn events_wait_until_the_store_can_say_which_workflows_are_enabled() {
+        let config = scratch("store-down");
+        crate::describe::bootstrap(&config).expect("bootstrap");
+        write_workflow(
+            &config,
+            "on-custom.ts",
+            "import { event } from \"@adi/workflows\";\n\
+             export const on = event(\"test.custom.happened\");\n",
+        );
+        store(&config)
+            .set_enabled("on-custom", true)
+            .expect("enable");
+        let events = Events::with_config(config.clone());
+        events.emit("test.custom.happened", "{}").expect("emit");
+
+        let dir = store(&config).dir();
+        let aside = dir.with_extension("aside");
+        std::fs::rename(&dir, &aside).expect("the store out of the way");
+        std::fs::write(&dir, "").expect("a file in its place");
+        assert!(tick(&events, &config, &store(&config), &pourer(&config)).is_empty());
+
+        std::fs::remove_file(&dir).expect("the file");
+        std::fs::rename(&aside, &dir).expect("the store back in its place");
+        let started = tick(&events, &config, &store(&config), &pourer(&config));
+        assert_eq!(started.len(), 1, "{started:?}");
+        std::fs::remove_dir_all(config.root()).ok();
     }
 
     /// The direct self-retrigger case Igor flagged: a workflow listening on `adi.tasks.created`
