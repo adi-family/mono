@@ -1,17 +1,18 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import {
   buildTrustManifest,
   COMPLIANCE_ITEMS,
+  LIVE_ENDPOINTS,
   OUTBOUND_CONNECTIONS,
   SECURITY_CONTROLS,
   TRUST_DOCUMENTS,
   VDP_POLICY,
 } from "../src/data/trust";
 import { handleAccessRequest, validateAccessRequest } from "../functions/api/access-request";
-import { handleStatusRequest } from "../functions/api/status";
+import { handleStatusRequest, onRequestGet, type StatusPayload } from "../functions/api/status";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const APP_ROOT = resolve(import.meta.dir, "..");
@@ -207,6 +208,47 @@ describe("POST /api/access-request handler", () => {
 });
 
 describe("GET /api/status handler", () => {
+  const STATUS_URL = "https://trust.withadi.dev/api/status";
+
+  /**
+   * Answers every probe and counts it. The count is also the version in the release manifest, so a
+   * second round of probes cannot pass for the first one's answer.
+   */
+  function countingServices() {
+    const services = {
+      probes: 0,
+      fetch: (async () => {
+        services.probes += 1;
+        return Response.json({ version: `1.0.${services.probes}` });
+      }) as unknown as typeof fetch,
+    };
+    return services;
+  }
+
+  /**
+   * What the handler relies on in Cloudflare's `caches.default`: an entry lives for the `s-maxage`
+   * it was stored with, here on a clock that the test moves. A hit has the browser lifetime that the
+   * withadi.dev zone puts on cached files (crates/adi-mesh-client/DEPLOY.md), not the stored one.
+   */
+  class FakeEdgeCache {
+    seconds = 0;
+    private readonly entries = new Map<string, { body: string; expires: number }>();
+
+    async match(key: string): Promise<Response | undefined> {
+      const entry = this.entries.get(new URL(key).href);
+      if (!entry || this.seconds >= entry.expires) return undefined;
+      return new Response(entry.body, { headers: { "cache-control": "max-age=14400" } });
+    }
+
+    async put(key: string, response: Response): Promise<void> {
+      const lifetime = /s-maxage=(\d+)/.exec(response.headers.get("cache-control") ?? "")?.[1];
+      this.entries.set(new URL(key).href, {
+        body: await response.text(),
+        expires: this.seconds + Number(lifetime ?? 0),
+      });
+    }
+  }
+
   test("probes all endpoints and parses release manifest checksums", async () => {
     const fakeSha = "a".repeat(64);
     const mockFetch: typeof fetch = (async (input: RequestInfo | URL) => {
@@ -231,7 +273,7 @@ describe("GET /api/status handler", () => {
       return new Response("ok", { status: 200 });
     }) as typeof fetch;
 
-    const res = await handleStatusRequest({}, mockFetch);
+    const res = await handleStatusRequest(new Request(STATUS_URL), {}, mockFetch);
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       services: Array<{ id: string; ok: boolean; status: number }>;
@@ -241,5 +283,114 @@ describe("GET /api/status handler", () => {
     expect(body.services.every((s) => s.ok && s.status === 200)).toBe(true);
     expect(body.release.version).toBe("1.67.0");
     expect(body.release.artifacts.macos.sha256).toBe(fakeSha);
+  });
+
+  test("answers from the edge cache for a minute, then probes again", async () => {
+    const services = countingServices();
+    const cache = new FakeEdgeCache();
+    const visit = () => handleStatusRequest(new Request(STATUS_URL), {}, services.fetch, cache);
+
+    const first = await visit();
+    const body = await first.text();
+    expect(services.probes).toBe(LIVE_ENDPOINTS.length);
+
+    cache.seconds = 59;
+    const second = await visit();
+    expect(services.probes).toBe(LIVE_ENDPOINTS.length);
+    expect(await second.text()).toBe(body);
+    expect(second.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=60");
+    expect(Object.fromEntries(second.headers)).toEqual(Object.fromEntries(first.headers));
+
+    cache.seconds = 60;
+    const third = await visit();
+    expect(services.probes).toBe(2 * LIVE_ENDPOINTS.length);
+    expect(await third.text()).not.toBe(body);
+  });
+
+  test("other spellings of the URL do not buy more probes", async () => {
+    const services = countingServices();
+    const cache = new FakeEdgeCache();
+    const bodies = new Set<string>();
+    for (const suffix of ["", "?t=1", "?t=2", "/", "/?t=3"]) {
+      const request = new Request(STATUS_URL + suffix);
+      const res = await handleStatusRequest(request, {}, services.fetch, cache);
+      bodies.add(await res.text());
+    }
+    expect(services.probes).toBe(LIVE_ENDPOINTS.length);
+    expect(bodies.size).toBe(1);
+  });
+
+  test("an outage is probed once a minute as well, not by every visit", async () => {
+    let probes = 0;
+    const unreachable = (async () => {
+      probes += 1;
+      throw new TypeError("connection refused");
+    }) as unknown as typeof fetch;
+    const cache = new FakeEdgeCache();
+    const visit = async () => {
+      const res = await handleStatusRequest(new Request(STATUS_URL), {}, unreachable, cache);
+      return (await res.json()) as StatusPayload;
+    };
+
+    const first = await visit();
+    expect(first.services.map((s) => s.ok)).toEqual(LIVE_ENDPOINTS.map(() => false));
+    expect(await visit()).toEqual(first);
+    expect(probes).toBe(LIVE_ENDPOINTS.length);
+  });
+
+  test("a cache that throws costs probes, not the answer", async () => {
+    const services = countingServices();
+    const unavailable = async (): Promise<never> => {
+      throw new Error("no cache in this preview");
+    };
+    const cache = { match: unavailable, put: unavailable };
+    for (const round of [1, 2]) {
+      const res = await handleStatusRequest(new Request(STATUS_URL), {}, services.fetch, cache);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as StatusPayload;
+      expect(body.services.every((s) => s.ok)).toBe(true);
+      expect(services.probes).toBe(round * LIVE_ENDPOINTS.length);
+    }
+  });
+
+  describe("as Cloudflare runs it", () => {
+    const runtime = globalThis as { fetch: typeof fetch; caches?: unknown };
+    const real = { fetch: runtime.fetch, caches: runtime.caches };
+    let services = countingServices();
+    let keptRunning: Promise<unknown>[] = [];
+
+    beforeEach(() => {
+      services = countingServices();
+      keptRunning = [];
+      Object.assign(runtime, { fetch: services.fetch, caches: { default: new FakeEdgeCache() } });
+    });
+    afterEach(() => {
+      Object.assign(runtime, real);
+    });
+
+    const visit = async () => {
+      const context = {
+        request: new Request(STATUS_URL),
+        env: {},
+        waitUntil: (work: Promise<unknown>) => keptRunning.push(work),
+      };
+      const res = await onRequestGet(context as unknown as Parameters<typeof onRequestGet>[0]);
+      return res.text();
+    };
+
+    test("visitors share the answer in caches.default", async () => {
+      const first = await visit();
+      expect(services.probes).toBe(LIVE_ENDPOINTS.length);
+      expect(await visit()).toBe(first);
+      expect(services.probes).toBe(LIVE_ENDPOINTS.length);
+    });
+
+    test("a visitor who hangs up leaves the answer for the next one", async () => {
+      void visit();
+      // Once the client has gone, Cloudflare runs only the work that was given to `waitUntil`.
+      await Promise.all(keptRunning);
+      await visit();
+      expect(services.probes).toBe(LIVE_ENDPOINTS.length);
+    });
   });
 });

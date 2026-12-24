@@ -33,6 +33,7 @@ export interface StatusPayload {
 }
 
 type FetchLike = typeof fetch;
+type StatusCache = Pick<Cache, "match" | "put">;
 
 interface EndpointTarget {
   readonly id: string;
@@ -136,10 +137,53 @@ function parseReleaseSummary(raw: unknown): ReleaseSummary | null {
   };
 }
 
+/** Cloudflare's cache, or nothing in a local preview or a test that has none. */
+function edgeCache(): StatusCache | undefined {
+  try {
+    // The DOM's `CacheStorage` hides the one in Cloudflare's types, which has `default`.
+    return (caches as CacheStorage & { default: StatusCache }).default;
+  } catch {
+    return undefined;
+  }
+}
+
+/** For visitors, and for the cache, which keeps it for the `s-maxage`. */
+function statusResponse(body: string): Response {
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "public, max-age=60, s-maxage=60",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+/**
+ * Visitors share one round of probes a minute in each Cloudflare data center, because its answer is
+ * kept in `cache`. The `cache-control` header alone cannot do that: Cloudflare runs a Pages Function
+ * for every request. Requests that find no answer each probe.
+ *
+ * An answer about an outage is kept as well. That is when probes cost the most: a service that hangs
+ * holds every visitor for the whole timeout.
+ */
 export async function handleStatusRequest(
+  request: Request,
   env: StatusEnv,
   fetchFn: FetchLike = fetch,
+  cache: StatusCache | undefined = edgeCache(),
 ): Promise<Response> {
+  // `request.url` would give every query string, and a trailing slash, an entry of its own.
+  const key = new URL("/api/status", request.url).href;
+  try {
+    const cached = await cache?.match(key);
+    // Its body only: the zone may put a browser lifetime of four hours into the `cache-control` of
+    // what its cache returns (crates/adi-mesh-client/DEPLOY.md).
+    if (cached) return statusResponse(await cached.text());
+  } catch {
+    // Probing needs no cache.
+  }
+
   const manifestUrl = env.RELEASE_MANIFEST_URL || RELEASE_MANIFEST_URL;
   const targets = LIVE_ENDPOINTS.map((ep) =>
     ep.id === "release-manifest" ? { ...ep, url: manifestUrl } : ep,
@@ -156,16 +200,19 @@ export async function handleStatusRequest(
     release,
   };
 
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "public, max-age=60, s-maxage=60",
-      "x-content-type-options": "nosniff",
-    },
-  });
+  const body = JSON.stringify(payload);
+  try {
+    await cache?.put(key, statusResponse(body));
+  } catch {
+    // This visitor has an answer all the same; the next one probes again.
+  }
+  return statusResponse(body);
 }
 
 export const onRequestGet: PagesFunction<StatusEnv> = async (context) => {
-  return handleStatusRequest(context.env);
+  const answer = handleStatusRequest(context.request, context.env);
+  // Cloudflare cancels a function when its client leaves. Without this, a client that hangs up during
+  // the probes would leave no answer behind, and start a new round with every request.
+  context.waitUntil(answer);
+  return answer;
 };
