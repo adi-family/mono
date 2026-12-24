@@ -681,22 +681,8 @@ impl Runner for DetachedRunner {
         match self.backend {
             Backend::HarnessAdi => Ok(()),
             Backend::HarnessClaudeSdk => {
-                let mut state = State::read(session);
-                let established = state
-                    .session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty());
-                let anchor = match established {
-                    Some(id) => harness::claude_rewind::anchor(id, from)?,
-                    None => None,
-                };
-                if anchor.is_none() {
-                    state.session_id = None;
-                }
-                state.reopen = anchor.is_none();
-                state.resume_at = anchor;
-                session.set_state(state.into_value())
+                let projects = harness::claude_rewind::projects();
+                rewind_claude(session, from, projects.as_deref())
             }
             Backend::ProcessCodex => {
                 let mut state = State::read(session);
@@ -939,6 +925,26 @@ impl State {
     fn into_value(self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
+}
+
+/// [`Runner::rewind`] for `harness:claude-sdk`, whose engine keeps its sessions under `projects`.
+fn rewind_claude(session: &dyn Session, from: u64, projects: Option<&Path>) -> Result<()> {
+    let mut state = State::read(session);
+    let established = state
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let anchor = match established {
+        Some(id) => harness::claude_rewind::anchor(projects, id, from)?,
+        None => None,
+    };
+    if anchor.is_none() {
+        state.session_id = None;
+    }
+    state.reopen = anchor.is_none();
+    state.resume_at = anchor;
+    session.set_state(state.into_value())
 }
 
 /// Strike an exited child from the state slot, if it is still the child the slot is describing.
@@ -4761,23 +4767,68 @@ mod tests {
         );
     }
 
-    /// Nothing of Claude's session is older than the cut (here: none was ever established), so
-    /// there is no entry to resume at, and the next turn opens a session of its own.
+    /// Claude's own file says how much of its session is older than the cut. The next turn resumes
+    /// at the last such entry; when there is none it has to open another session, because the
+    /// recorded one still holds everything the reader dropped.
     #[test]
-    fn a_rewind_that_keeps_nothing_opens_a_new_claude_session() {
+    fn a_rewind_resumes_claude_at_its_last_kept_entry_or_opens_a_new_session() {
+        let runner = DetachedRunner::new(Backend::HarnessClaudeSdk);
+        let run = spec(json!({}));
+        let entry = |uuid: &str, parent: Option<&str>, second: u32| {
+            json!({
+                "uuid": uuid,
+                "parentUuid": parent,
+                "timestamp": format!("1970-01-01T00:00:{second}.000Z"),
+            })
+            .to_string()
+        };
+        let entries = [
+            entry("ask-1", None, 11),
+            entry("answer-1", Some("ask-1"), 12),
+            entry("ask-2", Some("answer-1"), 21),
+            entry("answer-2", Some("ask-2"), 22),
+        ];
+
+        for (tag, from, kept) in [
+            ("claude-rewound-second", 20_000, Some("answer-1")),
+            ("claude-rewound-first", 10_000, None),
+        ] {
+            let session = FakeSession::new(tag)
+                .started()
+                .with_state(json!({ "session_id": "recorded" }));
+            let projects = session.log.with_file_name("projects");
+            std::fs::create_dir_all(projects.join("-tmp")).expect("a project directory");
+            std::fs::write(projects.join("-tmp/recorded.jsonl"), entries.join("\n"))
+                .expect("Claude's session file");
+
+            rewind_claude(&session, from, Some(&projects)).expect("rewind");
+            let id = runner.engine_session_id(&State::read(&session), &session, &run);
+            let argv = runner
+                .argv(&run, &session, "reworded", &id, None)
+                .expect("argv");
+            if let Some(entry) = kept {
+                let resumed = ["--resume", "recorded", "--resume-session-at", entry];
+                assert!(argv.windows(4).any(|w| w == resumed), "{tag}: {argv:?}");
+            } else {
+                assert_ne!(id, "recorded", "{tag}");
+                assert!(
+                    argv.windows(2).any(|w| w == ["--session-id", id.as_str()]),
+                    "{tag}: {argv:?}"
+                );
+                assert!(!argv.iter().any(|arg| arg == "--resume"), "{tag}: {argv:?}");
+            }
+        }
+    }
+
+    /// Through [`Runner::rewind`] itself, which the test above goes past to bring a directory of its
+    /// own. A chat with no recorded session has no file to look for.
+    #[test]
+    fn a_rewind_before_claude_opened_a_session_asks_for_a_new_one() {
         let session = FakeSession::new("claude-reopened").started();
         DetachedRunner::new(Backend::HarnessClaudeSdk)
             .rewind(&session, 0)
             .expect("rewind");
-
-        let argv = argv_of(
-            Backend::HarnessClaudeSdk,
-            &spec(json!({})),
-            &session,
-            "again",
-        );
-        assert!(argv.iter().any(|arg| arg == "--session-id"), "{argv:?}");
-        assert!(!argv.iter().any(|arg| arg == "--resume"), "{argv:?}");
+        assert!(State::read(&session).reopen);
     }
 
     #[test]

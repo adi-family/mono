@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -38,18 +38,25 @@ struct Entry {
 
 /// The chain entry to resume `session_id` at so that nothing said from `before_ms` (unix millis)
 /// onwards survives, or `None` when nothing on the chain is that old — the whole session postdates
-/// the cut, and the conversation has to open a new one.
+/// the cut, and the conversation has to open a new one. The session's file is looked for under
+/// `projects`: what [`projects()`](projects) says, unless a test brings a directory of its own.
 ///
 /// # Errors
 /// Returns [`Error::Unsupported`], ready to show, when the session's file cannot be found or read:
 /// resuming without the cut would silently keep everything the reader asked to drop.
-pub(crate) fn anchor(session_id: &str, before_ms: u64) -> Result<Option<String>> {
-    let path = session_file(session_id).ok_or_else(|| {
-        Error::Unsupported(format!(
-            "can't rewind: Claude's session file for {session_id} wasn't found under its projects \
-             directory"
-        ))
-    })?;
+pub(crate) fn anchor(
+    projects: Option<&Path>,
+    session_id: &str,
+    before_ms: u64,
+) -> Result<Option<String>> {
+    let path = projects
+        .and_then(|projects| session_file(projects, session_id))
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "can't rewind: Claude's session file for {session_id} wasn't found under its \
+                 projects directory"
+            ))
+        })?;
     let file = std::fs::File::open(&path).map_err(|e| {
         Error::Unsupported(format!(
             "can't rewind: couldn't read {}: {e}",
@@ -62,15 +69,20 @@ pub(crate) fn anchor(session_id: &str, before_ms: u64) -> Result<Option<String>>
     Ok(anchor_in(lines, before_ms))
 }
 
-/// `<config>/projects/<cwd slug>/<session id>.jsonl`. Globbed across projects rather than derived
-/// from the working directory: the slug is the CLI's own encoding of a path, and the session id is
-/// already unique.
-fn session_file(session_id: &str) -> Option<PathBuf> {
+/// Where the CLI keeps its sessions, or `None` when the environment names no home to look in.
+pub(crate) fn projects() -> Option<PathBuf> {
     let root = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")))?;
+    Some(root.join("projects"))
+}
+
+/// `<projects>/<cwd slug>/<session id>.jsonl`. Globbed across projects rather than derived from the
+/// working directory: the slug is the CLI's own encoding of a path, and the session id is already
+/// unique.
+fn session_file(projects: &Path, session_id: &str) -> Option<PathBuf> {
     let name = format!("{session_id}.jsonl");
-    std::fs::read_dir(root.join("projects"))
+    std::fs::read_dir(projects)
         .ok()?
         .flatten()
         .map(|project| project.path().join(&name))
