@@ -69,6 +69,7 @@ def run(options, message):
     items = {}
     completed = False
     turn_started = None
+    thread = None
 
     def send(value):
         child.stdin.write(json.dumps(value) + '\n')
@@ -96,13 +97,18 @@ def run(options, message):
     def event(value):
         nonlocal usage, completed
         method = value.get('method', '')
-        p = value.get('params', {})
+        p = value.get('params') or {}
         if 'id' in value and method:
             # There is no interactive approval UI in the detached runner. Fail explicitly
             # instead of silently approving or leaving an unanswered request hanging.
             send({'id': value['id'], 'error': {'code': -32601,
                   'message': 'ADI detached runner cannot handle interactive requests'}})
             raise RuntimeError('Codex requires interactive input: ' + method)
+        # Sub-agents are threads of their own whose events share this stream. Ending the run on one
+        # of theirs would stop the server under the turn that waits for them. Their requests are
+        # refused above like the run's own: one left unanswered blocks its thread for ever.
+        if thread and (p.get('threadId') or thread) != thread:
+            return False
         if method in ('item/started', 'item/completed'):
             item = dict(p['item'])
             names = {'agentMessage': 'agent_message', 'commandExecution': 'command_execution',

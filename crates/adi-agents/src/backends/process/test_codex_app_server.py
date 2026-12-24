@@ -41,6 +41,20 @@ for line in sys.stdin:
    assert len(p['input'])==2 and p['input'][1]=={'type':'localImage','path':'/tmp/a.png'}
    assert p.get('summary')=='auto'
    mode='completed'
+  own={}
+  if mode.startswith('child-'):
+   own={'threadId':p['threadId']}
+   used=lambda n: {'tokenUsage':{'last':{'inputTokens':n,'cachedInputTokens':0,'outputTokens':n}}}
+   sent=[
+    {'method':'thread/tokenUsage/updated','params':dict(own,**used(5))},
+    {'method':'item/completed','params':{'threadId':'child','item':{'id':'c1','type':'agentMessage','text':'Child'}}},
+    {'method':'thread/tokenUsage/updated','params':dict(used(9),threadId='child')},
+    {'method':'turn/completed','params':{'threadId':'child','turn':{'status':mode[6:]}}},
+   ]
+   if mode=='child-approval':
+    sent=[{'id':99,'method':'item/commandExecution/requestApproval','params':{'threadId':'child'}}]
+   for v in sent: print(json.dumps(v),flush=True)
+   mode='completed'
   for method,params in [
    ('item/reasoning/summaryTextDelta',{'itemId':'r1','summaryIndex':0,'delta':'Think '}),
    ('item/reasoning/summaryTextDelta',{'itemId':'r1','summaryIndex':0,'delta':'hard'}),
@@ -49,7 +63,9 @@ for line in sys.stdin:
    ('item/completed',{'item':{'id':'msg','type':'agentMessage','text':'Hello'}}),
    ('turn/completed',{'turn':{'status':mode}}),
   ]:
-   print(json.dumps({'method':method,'params':params}),flush=True)
+   print(json.dumps({'method':method,'params':dict(params,**own)}),flush=True)
+  # A client that took these for another thread's reads EOF here instead of waiting for ever.
+  if own: sys.exit(0)
 '''
 
 class ProtocolTests(unittest.TestCase):
@@ -95,6 +111,23 @@ class ProtocolTests(unittest.TestCase):
     def test_other_resume_errors_do_not_branch(self):
         with self.assertRaises(client.RpcError):
             self.run_turn(thread={'threadId': 'invalid'})
+
+    def test_a_sub_agents_turn_neither_ends_nor_speaks_for_the_run(self):
+        for thread, own in (({}, 'new'), ({'threadId': 'saved'}, 'saved'), ({'threadId': 'locked'}, 'branched')):
+            for status in ('completed', 'failed'):
+                with self.subTest(own=own, child=status):
+                    events = self.run_turn('child-' + status, thread=thread)
+                    started = [e['thread_id'] for e in events if e['type'] == 'thread.started']
+                    self.assertEqual(started, [own])
+                    said = [e['item']['text'] for e in events if e.get('item', {}).get('type') == 'agent_message']
+                    self.assertNotIn('Child', said)
+                    self.assertEqual(said[-1], 'Hello')
+                    self.assertEqual(events[-1]['type'], 'turn.completed')
+                    self.assertEqual(events[-1]['usage']['input_tokens'], 5)
+
+    def test_a_sub_agents_request_is_refused_rather_than_ignored(self):
+        with self.assertRaisesRegex(RuntimeError, 'interactive input'):
+            self.run_turn('child-approval')
 
     def test_private_import_is_a_snapshot_and_preserves_existing_history(self):
         with tempfile.TemporaryDirectory() as directory:
