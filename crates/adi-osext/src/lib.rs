@@ -296,6 +296,7 @@ pub fn pid_alive_as(pid: u32, started_millis: u64) -> bool {
 ///
 /// The platform launches long-lived children (agents, service daemons, hook runners) that must
 /// survive the launcher and *not* receive a Ctrl-C / signal delivered to the launcher's group.
+/// On Unix they survive a [`kill_tree`] that takes the launcher as well.
 ///
 /// - **Unix:** `setpgid(0, 0)` via `process_group(0)` — the child leads a new group.
 /// - **Windows:** `CREATE_NEW_PROCESS_GROUP` — the child is excluded from the parent's group, so a
@@ -318,7 +319,7 @@ pub fn detach_process_group(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Kill a child process and everything descended from it.
+/// Kill a child process and what is running under it.
 ///
 /// [`std::process::Child::kill`] reaches one pid, and when the child is a shell that is seldom the
 /// one that matters. Anything but a single exec'd command was forked — a pipeline, an `&&` chain,
@@ -329,11 +330,22 @@ pub fn detach_process_group(cmd: &mut Command) -> &mut Command {
 /// This is for a child that has to stay in its launcher's process group. One that can lead a group
 /// of its own ([`detach_process_group`]) is killed through that group, which needs none of this.
 ///
+/// A process in another group than its parent's is left alone, and so is everything under it, just
+/// as a signal to the group would leave it. It was put there to outlive whoever started it, and
+/// that one may still be in this tree: `adi-mono agents run --wait` stays to wait for the run it
+/// has detached, and a shell that runs out of time around it is no reason to kill the run.
+///
+/// The price is that a program which groups its workers only to signal them itself leaves them
+/// behind when it is killed here. Coreutils `timeout` is one, and it turns up in everyday
+/// commands, so it is recognised by name and killed with what it runs. Otherwise a `cargo build`
+/// under `timeout 600` would go on for minutes after its caller was told it had been killed.
+///
 /// - **Unix:** read the process table with `ps`, then `SIGKILL` `root` and each descendant, parents
 ///   before children. The table is read first because the parent links are the only record of the
 ///   tree, and a link is rewritten to pid 1 the moment that parent dies. Parents go first so that
 ///   none of them lives to see its child die and move on to the next line of its script.
-/// - **Windows:** `taskkill /T /F`, which follows the same links itself.
+/// - **Windows:** `taskkill /T /F`, which follows the same links itself. It cannot tell a detached
+///   child from any other, so there that one goes too.
 ///
 /// `root` must be a child the caller spawned and has not yet waited on. That is what pins the
 /// number: the pid of an unreaped child cannot be handed to another process. Reaping it is still
@@ -353,10 +365,20 @@ pub fn kill_tree(root: u32) {
     }
     #[cfg(unix)]
     {
+        // On macOS `comm` is `argv[0]`, which `ps` has to ask for one process at a time. That makes
+        // the table twice as old by the time it gets here, and whatever was forked since it was
+        // read gets away.
+        let program = if cfg!(target_os = "macos") {
+            "ucomm="
+        } else {
+            "comm="
+        };
         // One `-o` per column: POSIX gives everything after an `=` to that column's header, so
         // `pid=,ppid=` is two columns to some `ps` and one column titled `,ppid=` to others.
         let table = Command::new("ps")
-            .args(["-A", "-o", "pid=", "-o", "ppid="])
+            .args([
+                "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", program,
+            ])
             .output()
             .map(|listed| String::from_utf8_lossy(&listed.stdout).into_owned())
             .unwrap_or_default();
@@ -385,26 +407,28 @@ fn may_kill(pid: u32) -> bool {
     pid > 1 && pid != std::process::id()
 }
 
-/// `root` and every process below it in a table of `pid ppid` lines, each parent ahead of its own
-/// children.
+/// `root` and every process below it in a table of `pid ppid pgid program` lines, each parent
+/// ahead of its own children, stopping at whatever [`kill_tree`] leaves alone.
 ///
-/// A line that is not exactly two numbers is skipped. The table is another program's output, and
-/// a listing in any other shape — a header, a `ps` that ignored the columns asked for — must
-/// yield the root alone, never parent links read off the wrong columns.
+/// A line that does not start with three numbers is skipped. The table is another program's
+/// output, and a listing in any other shape — a header, a `ps` that ignored the columns asked
+/// for — must yield the root alone, never parent links read off the wrong columns.
 #[cfg(unix)]
 fn tree(root: u32, table: &str) -> Vec<u32> {
     use std::collections::{HashMap, HashSet};
 
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut group_of: HashMap<u32, u32> = HashMap::new();
+    let mut children: HashMap<u32, Vec<(u32, bool)>> = HashMap::new();
     for line in table.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(pid), Some(parent), None) = (fields.next(), fields.next(), fields.next()) else {
+        let mut number = || fields.next()?.parse::<u32>().ok();
+        let (Some(pid), Some(parent), Some(group)) = (number(), number(), number()) else {
             continue;
         };
-        let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), parent.parse::<u32>()) else {
-            continue;
-        };
-        children.entry(parent).or_default().push(pid);
+        // Homebrew's coreutils goes by the second name.
+        let is_timeout = matches!(fields.last(), Some("timeout" | "gtimeout"));
+        group_of.insert(pid, group);
+        children.entry(parent).or_default().push((pid, is_timeout));
     }
 
     // `ps` does not read the table atomically, so a pid recycled mid-read can close a loop in
@@ -414,8 +438,9 @@ fn tree(root: u32, table: &str) -> Vec<u32> {
     let mut next = 0;
     while let Some(parent) = found.get(next).copied() {
         next += 1;
-        for &child in children.get(&parent).into_iter().flatten() {
-            if seen.insert(child) {
+        for &(child, is_timeout) in children.get(&parent).into_iter().flatten() {
+            let detached = group_of.get(&child) != group_of.get(&parent) && !is_timeout;
+            if !detached && seen.insert(child) {
                 found.push(child);
             }
         }
@@ -755,15 +780,15 @@ mod tests {
     #[test]
     fn a_tree_is_the_root_and_its_descendants_parents_first() {
         let table = [
-            "    1     0",
-            "  100     1",
-            "  200   100",
-            "  201   200",
-            "  300   201",
-            "  202   200",
-            "  400   100",
-            "  401   400",
-            "  500     1",
+            "    1     0     1 launchd",
+            "  100     1   100 adi-app",
+            "  200   100   100 sh",
+            "  201   200   100 sh",
+            "  300   201   100 node",
+            "  202   200   100 tee",
+            "  400   100   100 sh",
+            "  401   400   100 Google Chrome He",
+            "  500     1   100 sleep",
         ]
         .join("\n");
         assert_eq!(tree(200, &table), [200, 201, 202, 300]);
@@ -775,20 +800,47 @@ mod tests {
         );
     }
 
+    /// A detached process is left alone with everything it runs. `timeout` leads a group as well,
+    /// but not to get away, so the walk goes on through it: to the command it runs, and no further
+    /// than a process that was detached under that one.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_ends_where_a_process_was_detached_but_not_at_a_timeout() {
+        let table = [
+            "  100     1   100 adi-app",
+            "  200   100   100 sh",
+            "  201   200   100 adi-mono",
+            "  300   201   300 claude",
+            "  301   300   300 node",
+            "  202   200   202 gtimeout        ",
+            "  302   202   202 cargo",
+            "  203   200   203 timeout",
+            "  303   203   203 adi-mono",
+            "  403   303   403 codex",
+        ]
+        .join("\n");
+        assert_eq!(tree(200, &table), [200, 201, 202, 203, 302, 303]);
+        assert_eq!(
+            tree(300, &table),
+            [300, 301],
+            "the group is compared with the parent's, so a root that leads one is still a tree"
+        );
+    }
+
     /// A table that cannot be trusted adds nothing to the root: a loop ends where it started, and
     /// a listing in another shape is not mined for the numbers it happens to hold.
     #[cfg(unix)]
     #[test]
     fn a_table_that_loops_or_is_the_wrong_shape_is_not_followed() {
-        assert_eq!(tree(10, "10 11\n11 10\n"), [10, 11]);
+        assert_eq!(tree(10, "10 11 9 sh\n11 10 9 sh\n"), [10, 11]);
         assert_eq!(tree(10, ""), [10]);
-        // What `ps -f` prints: uid, pid, ppid and the rest. Read as `pid ppid`, its first two
-        // columns make whichever process holds pid 501 a child of the sleeper.
+        // What `ps -f` prints: uid, pid, ppid and the rest. Read as `pid ppid pgid`, its columns
+        // make whichever process holds pid 501 a child of the sleeper.
         assert_eq!(
             tree(77, "  UID   PID  PPID CMD\n  501    77     1 sleep 60\n"),
             [77]
         );
-        assert_eq!(tree(77, "78 ?\n79\n"), [77]);
+        assert_eq!(tree(77, "77 1 77 sh\n78 ? 77 sh\n79 77\n80\n"), [77]);
     }
 
     /// The case this exists for, and one level past it: a shell whose child is a shell that forked
@@ -827,6 +879,102 @@ mod tests {
             began.elapsed() < std::time::Duration::from_secs(30),
             "the sleeper was left holding the pipe: {:?}",
             began.elapsed()
+        );
+    }
+
+    /// Whether a `cat` is still there to send `line` back through these pipes. The end of its
+    /// output says that nobody holds it any more, so neither answer is a matter of waiting.
+    #[cfg(unix)]
+    fn echoes(
+        input: &mut std::process::ChildStdin,
+        output: &mut std::io::BufReader<std::process::ChildStdout>,
+        line: &str,
+    ) -> bool {
+        use std::io::{BufRead as _, Write as _};
+
+        let _ = writeln!(input, "{line}");
+        // `ends_with`, because the test harness of a launcher that is this binary writes to the
+        // same pipe, and not always a whole line.
+        std::iter::from_fn(|| {
+            let mut read = String::new();
+            matches!(output.read_line(&mut read), Ok(1..)).then_some(read)
+        })
+        .any(|read| read.trim_end().ends_with(line))
+    }
+
+    /// The other half of [`detach_process_group`]'s promise. `adi-mono agents run --wait` starts a
+    /// run this way and stays to wait for it, and the shell it was typed in can run out of time.
+    ///
+    /// The launcher is this same test, started again, and what it detaches is a `cat` between the
+    /// two pipes this one holds. A line that comes back was sent back by a process that is alive.
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_tree_spares_what_was_detached_in_it() {
+        use std::process::Stdio;
+
+        const LAUNCHER: &str = "ADI_OSEXT_TEST_LAUNCHER";
+        if std::env::var_os(LAUNCHER).is_some() {
+            let mut cat = detach_process_group(&mut Command::new("cat"))
+                .spawn()
+                .expect("spawning a detached child");
+            let _ = cat.wait();
+            return;
+        }
+
+        let mut launcher = Command::new(std::env::current_exe().expect("this binary"))
+            .args([
+                "--exact",
+                "tests::killing_a_tree_spares_what_was_detached_in_it",
+            ])
+            .env(LAUNCHER, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the test starts again");
+        let mut input = launcher.stdin.take().expect("a piped stdin");
+        let mut output = std::io::BufReader::new(launcher.stdout.take().expect("a piped stdout"));
+        assert!(echoes(&mut input, &mut output, "started"));
+
+        kill_tree(launcher.id());
+        launcher.wait().expect("reaping the launcher");
+        assert!(
+            echoes(&mut input, &mut output, "still here"),
+            "the detached child was killed along with its launcher"
+        );
+    }
+
+    /// `timeout` against the real `ps`, because how it is listed is not this crate's to decide.
+    /// Its own deadline is far off, so spared, it would keep what it runs going long past the kill.
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_tree_does_not_spare_what_runs_under_a_timeout() {
+        use std::process::Stdio;
+
+        // It comes with coreutils, which macOS does not.
+        if Command::new("timeout")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let mut shell = Command::new("sh")
+            .args(["-c", "timeout 60 cat; :"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawning a shell");
+        let mut input = shell.stdin.take().expect("a piped stdin");
+        let mut output = std::io::BufReader::new(shell.stdout.take().expect("a piped stdout"));
+        assert!(echoes(&mut input, &mut output, "started"));
+
+        kill_tree(shell.id());
+        shell.wait().expect("reaping the shell");
+        assert!(
+            !echoes(&mut input, &mut output, "still here"),
+            "the command under `timeout` outlived the shell that ran it"
         );
     }
 
