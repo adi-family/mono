@@ -17,6 +17,7 @@ use adi_config::Config;
 
 use super::agents::FleetSender;
 use super::response::{Response, error, ok_json};
+use super::user_config::{read_user_file, save_user_file};
 use crate::types::{UpdateUserProfile, UserProfile, UserProfilesState};
 
 const MODULE_NAME: &str = "user-profiles";
@@ -63,8 +64,8 @@ fn valid_profile_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn profile_path(config: &Config, id: &str) -> Option<PathBuf> {
-    valid_profile_id(id).then(|| profiles_dir(config).join(format!("{id}.json")))
+fn profile_file(id: &str) -> Option<String> {
+    valid_profile_id(id).then(|| format!("{id}.json"))
 }
 
 /// Return the API URL for an uploaded user avatar value, or `None` for presets / invalid values.
@@ -139,13 +140,18 @@ fn normalize_avatar(raw: &str) -> Result<Option<String>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Load a saved `UserProfile` for `id`, or `None` if no profile exists yet.
+/// Load a saved `UserProfile` for `id`, or `None` if no profile exists yet or it cannot be read.
 #[must_use]
 pub fn load_user_profile(config: &Config, id: &str) -> Option<UserProfile> {
-    let path = profile_path(config, id)?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let parsed = serde_json::from_str::<UserProfile>(&raw).ok()?;
-    Some(hydrate_profile(parsed, id))
+    read_profile(config, id).ok().flatten()
+}
+
+fn read_profile(config: &Config, id: &str) -> Result<Option<UserProfile>, String> {
+    let Some(name) = profile_file(id) else {
+        return Ok(None);
+    };
+    let saved = read_user_file(config, MODULE_NAME, &name)?;
+    Ok(saved.map(|profile| hydrate_profile(profile, id)))
 }
 
 /// List all saved user profiles on this server.
@@ -178,22 +184,11 @@ pub fn list_user_profiles(config: &Config) -> Vec<UserProfile> {
 }
 
 fn write_profile(config: &Config, profile: &UserProfile) -> Result<(), String> {
-    let Some(path) = profile_path(config, &profile.id) else {
+    let Some(name) = profile_file(&profile.id) else {
         return Err("invalid profile id".to_string());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create user profiles dir: {e}"))?;
-    }
-    let json = serde_json::to_string_pretty(profile)
-        .map_err(|e| format!("could not encode user profile: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("could not save user profile: {e}")
-        })
+    save_user_file(config, MODULE_NAME, &name, profile)
+        .map_err(|e| format!("could not save user profile: {e}"))
 }
 
 /// Resolve the preferred human-readable display label for `sender` using their server profile
@@ -215,11 +210,14 @@ pub fn user_profile_preferred_label(
 #[must_use]
 pub fn user_profile_get(config: &Config, sender: Option<FleetSender<'_>>) -> Response {
     let id = user_profile_id_for_sender(sender);
-    let profile = load_user_profile(config, &id).unwrap_or_else(|| UserProfile {
-        id: id.clone(),
-        ..UserProfile::default()
-    });
-    ok_json(&profile)
+    match read_profile(config, &id) {
+        Ok(Some(profile)) => ok_json(&profile),
+        Ok(None) => ok_json(&UserProfile {
+            id,
+            ..UserProfile::default()
+        }),
+        Err(e) => error(500, &format!("could not read user profile: {e}")),
+    }
 }
 
 /// `GET /api/user/profiles` — list all saved user profiles on this server so chat and call UIs
@@ -243,7 +241,16 @@ pub fn user_profile_save(
         Err(e) => return error(400, &format!("invalid user profile update: {e}")),
     };
     let id = user_profile_id_for_sender(sender);
-    let mut profile = load_user_profile(config, &id).unwrap_or_else(|| UserProfile {
+    let names_every_field =
+        req.username.is_some() && req.display_name.is_some() && req.avatar.is_some();
+    let saved = match read_profile(config, &id) {
+        Ok(saved) => saved,
+        // Setting every field needs nothing of a damaged profile. A smaller change would empty the
+        // fields it does not name.
+        Err(_) if names_every_field => None,
+        Err(e) => return error(500, &format!("could not read user profile: {e}")),
+    };
+    let mut profile = saved.unwrap_or_else(|| UserProfile {
         id: id.clone(),
         ..UserProfile::default()
     });
@@ -436,5 +443,68 @@ mod tests {
         // SVG is rejected.
         let svg = upload_user_avatar(&cfg, "image/svg+xml", b"<svg/>");
         assert_eq!(svg.status, 415);
+    }
+
+    /// Saves every field, as the settings page does.
+    fn save_name(cfg: &Config, name: &str) {
+        let body = serde_json::json!({ "username": name, "display_name": name, "avatar": "" });
+        let saved = user_profile_save(cfg, body.to_string().as_bytes(), None);
+        assert_eq!(saved.status, 200, "{}", saved.body);
+    }
+
+    #[test]
+    fn saves_of_one_profile_at_once_all_succeed_and_only_whole_ones_are_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::with_root(dir.path());
+        // Each of a length of its own, so that any mix of two shows.
+        let names: Vec<String> = (1..=8).map(|n| n.to_string().repeat(n * 4)).collect();
+        save_name(&cfg, &names[0]);
+
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = names
+                .iter()
+                .map(|name| scope.spawn(|| (0..100).for_each(|_| save_name(&cfg, name))))
+                .collect();
+            while writers.iter().any(|writer| !writer.is_finished()) {
+                let read = user_profile_get(&cfg, None);
+                assert_eq!(read.status, 200, "{}", read.body);
+                let read: UserProfile = serde_json::from_str(&read.body).expect("json");
+                let name = read
+                    .username
+                    .expect("read as somebody who has saved nothing");
+                assert!(names.contains(&name), "{name}");
+                assert_eq!(read.display_name, Some(name));
+            }
+        });
+    }
+
+    #[test]
+    fn a_damaged_profile_is_an_error_and_the_save_that_replaces_it_keeps_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::with_root(dir.path());
+        save_name(&cfg, "alice");
+        let path = profiles_dir(&cfg).join("local.json");
+        let whole = std::fs::read(&path).expect("read");
+        let cut_off = &whole[..whole.len() - 10];
+        std::fs::write(&path, cut_off).expect("cut it off");
+
+        let renamed = user_profile_save(&cfg, br#"{"display_name":"Bob"}"#, None);
+        for refused in [user_profile_get(&cfg, None), renamed] {
+            assert_eq!(refused.status, 500, "{}", refused.body);
+            assert!(refused.body.contains("local.json"), "{}", refused.body);
+        }
+        assert_eq!(std::fs::read(&path).expect("read"), cut_off);
+
+        save_name(&cfg, "bob");
+        let listed = list_user_profiles(&cfg);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].username.as_deref(), Some("bob"));
+        let kept: Vec<PathBuf> = std::fs::read_dir(profiles_dir(&cfg))
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|other| *other != path)
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).expect("read"), cut_off);
     }
 }

@@ -3,38 +3,34 @@
 //! direct callers on this machine).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 
 use adi_agents::Agents;
-use adi_config::Config;
+use adi_config::{Config, Module};
+use adi_events::Events;
+use adi_events::diagnostics::{Diagnostic, Level, complain};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 
 use super::meta::ADI_AGENT_NAME;
 use super::response::{Response, error, ok_json};
 use crate::types::{ChatFolder, UserConfig};
 
+const MODULE_NAME: &str = "user-config";
 const LOCAL_SCOPE: &str = "local";
 const MAX_CHAT_FOLDERS: usize = 24;
 const MAX_FOLDER_ID_LEN: usize = 64;
 const MAX_FOLDER_NAME_LEN: usize = 32;
 const ALLOWED_FOLDER_TYPES: &[&str] = &["agents", "rooms", "users", "pinned", "threads"];
 
-fn config_path(config: &Config, scope: Option<&str>) -> Option<PathBuf> {
+fn config_file(scope: Option<&str>) -> Option<String> {
     let raw = scope
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(LOCAL_SCOPE);
-    if !raw
-        .bytes()
+    raw.bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return None;
-    }
-    Some(
-        config
-            .module("user-config")
-            .dir()
-            .join(format!("{raw}.json")),
-    )
+        .then(|| format!("{raw}.json"))
 }
 
 fn normalize_list(entries: Vec<String>) -> Vec<String> {
@@ -126,17 +122,83 @@ fn normalize(mut cfg: UserConfig) -> UserConfig {
     cfg
 }
 
-fn write_config_file(path: &Path, cfg: &UserConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create user config dir: {e}"))?;
-    }
-    let json = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("could not encode user config: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("could not save user config: {e}"));
+/// What `name` in `module`, a JSON file that belongs to one user, holds; `None` when there is no
+/// such file.
+///
+/// One that is there but does not parse is an error. Taken for a missing file, it would be answered
+/// as the settings of somebody new, and the page would save those over what is left of it.
+pub(super) fn read_user_file<T: DeserializeOwned>(
+    config: &Config,
+    module: &str,
+    name: &str,
+) -> Result<Option<T>, String> {
+    let module = config.module(module);
+    let path = module.raw_path(name);
+    let raw = module
+        .read_raw(name)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    raw.map(|raw| serde_json::from_slice(&raw))
+        .transpose()
+        .map_err(|e| {
+            format!(
+                "{} is damaged ({e}). Repair it, or move it away to start over.",
+                path.display()
+            )
+        })
+}
+
+/// Replace what `name` in `module` holds with `value`. Of any number of saves at once the last one
+/// wins, whole.
+///
+/// If the file there does not parse, a copy of it is kept beside the new one: it may be all that is
+/// left of what the user had saved.
+pub(super) fn save_user_file<T: Serialize + DeserializeOwned>(
+    config: &Config,
+    module: &str,
+    name: &str,
+    value: &T,
+) -> Result<(), String> {
+    let module = config.module(module);
+    let json = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    keep_damaged::<T>(config, &module, name)
+        .and_then(|()| module.write_raw(name, &json))
+        .map_err(|e| format!("{}: {e}", module.raw_path(name).display()))
+}
+
+fn keep_damaged<T: DeserializeOwned>(
+    config: &Config,
+    module: &Module,
+    name: &str,
+) -> adi_config::Result<()> {
+    let Some(raw) = module.read_raw(name)?.filter(|raw| !raw.is_empty()) else {
+        return Ok(());
+    };
+    let Err(damage) = serde_json::from_slice::<T>(&raw) else {
+        return Ok(());
+    };
+    // Named after what is in it, so that of several saves that find it only one keeps it. Not
+    // `.json`, because every file with that ending is listed as some user's.
+    let hash = Sha256::digest(&raw);
+    let copy = format!(
+        "{name}.damaged-{:02x}{:02x}{:02x}{:02x}",
+        hash[0], hash[1], hash[2], hash[3]
+    );
+    if module.create_raw(&copy, &raw)? {
+        let reported = Events::with_config(config.clone()).report(&Diagnostic {
+            level: Level::Warning,
+            source: "adi-app".into(),
+            area: "User settings".into(),
+            message: format!(
+                "{} is damaged ({damage}). A save is replacing it; what was in it is kept in {}.",
+                module.raw_path(name).display(),
+                module.raw_path(&copy).display()
+            ),
+            context: serde_json::Value::Null,
+            event_key: None,
+        });
+        if let Err(e) = reported {
+            complain(&format!("could not store a warning about {copy}: {e}"));
+        }
     }
     Ok(())
 }
@@ -156,36 +218,39 @@ fn is_fresh_primary_agent_only(agents: &Agents) -> bool {
 /// `featured_agents: ["adi-agent"]` for the new user.
 #[must_use]
 pub fn user_config(agents: &Agents, scope: Option<&str>) -> Response {
-    let Some(path) = config_path(agents.config(), scope) else {
+    let Some(name) = config_file(scope) else {
         return error(400, "invalid user scope");
     };
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<UserConfig>(&raw) {
-            Ok(cfg) => ok_json(&normalize(cfg)),
-            Err(_) => ok_json(&UserConfig::default()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if is_fresh_primary_agent_only(agents) {
-                let initial = UserConfig {
-                    featured_agents: vec![ADI_AGENT_NAME.to_string()],
-                    featured_users: Vec::new(),
-                    seen_find_agent: false,
-                    chat_folders: Vec::new(),
-                };
-                // Best-effort persist so later unstarring or adding agents keeps the user's state.
-                let _ = write_config_file(&path, &initial);
-                return ok_json(&initial);
-            }
-            ok_json(&UserConfig::default())
-        }
+    match read_user_file(agents.config(), MODULE_NAME, &name) {
+        Ok(Some(cfg)) => ok_json(&normalize(cfg)),
+        Ok(None) => ok_json(&first_config(agents, &name)),
         Err(e) => error(500, &format!("could not read user config: {e}")),
     }
+}
+
+/// What a user who has no config file yet starts with.
+fn first_config(agents: &Agents, name: &str) -> UserConfig {
+    if !is_fresh_primary_agent_only(agents) {
+        return UserConfig::default();
+    }
+    let initial = UserConfig {
+        featured_agents: vec![ADI_AGENT_NAME.to_string()],
+        featured_users: Vec::new(),
+        seen_find_agent: false,
+        chat_folders: Vec::new(),
+    };
+    // Best-effort persist so later unstarring or adding agents keeps the user's state. Created
+    // rather than written: the user may have saved one since the caller found none.
+    if let Ok(json) = serde_json::to_vec_pretty(&initial) {
+        let _ = agents.config().module(MODULE_NAME).create_raw(name, &json);
+    }
+    initial
 }
 
 /// `PUT|POST /api/user/me/config` — replaces this user's saved config and returns the stored copy.
 #[must_use]
 pub fn save_user_config(config: &Config, body: &[u8], scope: Option<&str>) -> Response {
-    let Some(path) = config_path(config, scope) else {
+    let Some(name) = config_file(scope) else {
         return error(400, "invalid user scope");
     };
     let incoming: UserConfig = match serde_json::from_slice(body) {
@@ -193,14 +258,18 @@ pub fn save_user_config(config: &Config, body: &[u8], scope: Option<&str>) -> Re
         Err(e) => return error(400, &format!("invalid user config: {e}")),
     };
     let normalized = normalize(incoming);
-    if let Err(msg) = write_config_file(&path, &normalized) {
-        return error(500, &msg);
+    if let Err(e) = save_user_file(config, MODULE_NAME, &name, &normalized) {
+        return error(500, &format!("could not save user config: {e}"));
     }
     ok_json(&normalized)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use adi_events::diagnostics::Query;
+
     use super::*;
     use crate::handlers::save_agent;
 
@@ -387,5 +456,108 @@ mod tests {
         assert_eq!(reloaded.status, 200);
         let reloaded_parsed: UserConfig = serde_json::from_str(&reloaded.body).expect("json");
         assert_eq!(reloaded_parsed.chat_folders, parsed.chat_folders);
+    }
+
+    /// Two tabs, or a tab and an agent.
+    #[test]
+    fn saves_of_one_config_at_once_all_succeed_and_only_whole_ones_are_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agents = Agents::with_config(Config::with_root(dir.path()));
+        // Each of a length of its own, so that any mix of two shows.
+        let configs: Vec<UserConfig> = (1..=8)
+            .map(|n| UserConfig {
+                featured_agents: (0..n * 50).map(|i| format!("agent-{n}-{i}")).collect(),
+                ..UserConfig::default()
+            })
+            .collect();
+        let save = |cfg: &UserConfig| {
+            let body = serde_json::to_vec(cfg).expect("json");
+            let saved = save_user_config(agents.config(), &body, None);
+            assert_eq!(saved.status, 200, "{}", saved.body);
+        };
+        save(&configs[0]);
+
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = configs
+                .iter()
+                .map(|cfg| scope.spawn(|| (0..100).for_each(|_| save(cfg))))
+                .collect();
+            while writers.iter().any(|writer| !writer.is_finished()) {
+                let read = user_config(&agents, None);
+                assert_eq!(read.status, 200, "{}", read.body);
+                let read: UserConfig = serde_json::from_str(&read.body).expect("json");
+                assert!(
+                    configs.contains(&read),
+                    "read {} agents that are not one whole save",
+                    read.featured_agents.len()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_damaged_config_is_an_error_and_the_save_that_replaces_it_keeps_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agents = Agents::with_config(Config::with_root(dir.path()));
+        let save = |body: &[u8]| {
+            let saved = save_user_config(agents.config(), body, None);
+            assert_eq!(saved.status, 200, "{}", saved.body);
+        };
+        save(br#"{"featured_agents":["designer"],"featured_users":["alice"]}"#);
+        let folder = dir.path().join("user-config");
+        let path = folder.join("local.json");
+        let whole = std::fs::read(&path).expect("read");
+        let cut_off = &whole[..whole.len() - 10];
+        std::fs::write(&path, cut_off).expect("cut it off");
+
+        let read = user_config(&agents, None);
+        assert_eq!(read.status, 500, "{}", read.body);
+        assert!(read.body.contains("local.json"), "{}", read.body);
+        assert_eq!(std::fs::read(&path).expect("read"), cut_off);
+
+        // Only the first of these finds something to keep. The second replaces a whole file and the
+        // third an empty one.
+        save(br#"{"featured_agents":["reviewer"]}"#);
+        save(br#"{"featured_agents":["editor"]}"#);
+        std::fs::write(&path, b"").expect("empty it");
+        assert_eq!(user_config(&agents, None).status, 500);
+        save(br#"{"featured_agents":["writer"]}"#);
+        let read: UserConfig =
+            serde_json::from_str(&user_config(&agents, None).body).expect("json");
+        assert_eq!(read.featured_agents, ["writer"]);
+        let kept: Vec<PathBuf> = std::fs::read_dir(&folder)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|other| *other != path)
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).expect("read"), cut_off);
+        let logged = Events::with_config(agents.config().clone())
+            .diagnostics(&Query::default())
+            .expect("log");
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let message = &logged[0].diagnostic.message;
+        assert!(
+            message.contains(&kept[0].display().to_string()),
+            "{message}"
+        );
+    }
+
+    /// The read has found no file, and the save lands before it stores what a new user starts with.
+    #[test]
+    fn a_first_read_does_not_undo_a_save_that_overtakes_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agents = Agents::with_config(Config::with_root(dir.path()));
+        let only_agent = br#"{"name":"adi-agent","backend":"harness:adi"}"#;
+        assert_eq!(save_agent(&agents, only_agent, None).status, 200);
+
+        let body = br#"{"featured_agents":["designer"]}"#;
+        let saved = save_user_config(agents.config(), body, None);
+        assert_eq!(saved.status, 200, "{}", saved.body);
+        let first = first_config(&agents, "local.json");
+        assert_eq!(first.featured_agents, [ADI_AGENT_NAME]);
+        let read: UserConfig =
+            serde_json::from_str(&user_config(&agents, None).body).expect("json");
+        assert_eq!(read.featured_agents, ["designer"]);
     }
 }

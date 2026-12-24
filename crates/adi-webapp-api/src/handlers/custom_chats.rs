@@ -103,8 +103,12 @@ impl FromBody for CustomChatRef {
     const EXPECTED: &'static str = "expected { id }";
 }
 
+fn room_file(id: &str) -> Option<String> {
+    valid_custom_chat_id(id).then(|| format!("{id}.json"))
+}
+
 fn room_path(config: &Config, id: &str) -> Option<PathBuf> {
-    valid_custom_chat_id(id).then(|| rooms_dir(config).join(format!("{id}.json")))
+    Some(rooms_dir(config).join(room_file(id)?))
 }
 
 /// Stable identifier for an agent in `running_agents`: `"<node>:<agent>"` for remote agents,
@@ -274,22 +278,15 @@ pub fn apply_custom_chat_update(
 }
 
 fn save_room_unlocked(config: &Config, room: &CustomChatRoom) -> Result<(), String> {
-    let Some(path) = room_path(config, &room.id) else {
+    let Some(name) = room_file(&room.id) else {
         return Err("invalid custom chat id".to_string());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create custom chats dir: {e}"))?;
-    }
-    let json = serde_json::to_string_pretty(room)
+    let json = serde_json::to_vec_pretty(room)
         .map_err(|e| format!("could not encode custom chat room: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json)
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("could not save custom chat room: {e}")
-        })
+    config
+        .module(MODULE_NAME)
+        .write_raw(&name, &json)
+        .map_err(|e| format!("could not save custom chat room: {e}"))
 }
 
 fn normalize_participants(participants: Vec<CustomChatParticipant>) -> Vec<CustomChatParticipant> {
@@ -2019,5 +2016,50 @@ mod tests {
             after.messages.is_empty(),
             "human message should not be persisted on total dispatch failure"
         );
+    }
+
+    /// `room_lock` holds off this process only. A second adi-app on the same store saves without
+    /// waiting for it, as the threads here do.
+    #[test]
+    fn saves_by_two_processes_at_once_all_succeed_and_only_whole_rooms_are_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = Config::with_root(dir.path());
+        // Each of a length of its own, so that any mix of two shows.
+        let rooms: Vec<CustomChatRoom> = (1..=8)
+            .map(|n| CustomChatRoom {
+                id: "cc-shared".to_string(),
+                title: n.to_string().repeat(n * 1000),
+                participants: vec![user("alice", "Alice")],
+                messages: Vec::new(),
+                agent_links: Vec::new(),
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .collect();
+        save_room_unlocked(&config, &rooms[0]).expect("first save");
+
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = rooms
+                .iter()
+                .map(|room| {
+                    scope.spawn(|| {
+                        for _ in 0..100 {
+                            save_room_unlocked(&config, room).expect("save");
+                        }
+                    })
+                })
+                .collect();
+            while writers.iter().any(|writer| !writer.is_finished()) {
+                let read = load_room_unlocked(&config, "cc-shared")
+                    .expect("a whole room")
+                    .expect("a room");
+                assert!(
+                    rooms.contains(&read),
+                    "read a title of {} bytes that is not one whole save",
+                    read.title.len()
+                );
+            }
+        });
     }
 }
