@@ -4,8 +4,6 @@ import { ArrowLeft, GitCompareArrows, Network } from "lucide-react";
 
 import { cn } from "@design-system/ui";
 
-import { NotificationPopover } from "../NotificationPopover";
-
 import type { KnowledgeBaseDto, KnowledgeNoteDto } from "../../lib/knowledge";
 import {
   knowledgeSimilarityMapKey,
@@ -34,8 +32,6 @@ const THRESHOLD_PRESETS = [
 export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
   source,
   mobileVisible = true,
-  notice,
-  onDismissNotice,
   bases,
   baseById,
   activeBase,
@@ -56,8 +52,6 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
 }: {
   source?: string;
   mobileVisible?: boolean;
-  notice?: string | null;
-  onDismissNotice?: () => void;
   bases: readonly KnowledgeBaseDto[];
   baseById: ReadonlyMap<string, KnowledgeBaseDto>;
   activeBase: KnowledgeBaseDto | null;
@@ -276,11 +270,6 @@ export const KnowledgeSimilarityView = memo(function KnowledgeSimilarityView({
             </div>
           </div>
         </div>
-        <NotificationPopover
-          notice={notice}
-          noticeSlot="knowledge-similarity-notice"
-          onDismissNotice={onDismissNotice}
-        />
       </header>
 
       {/* Active tab body */}

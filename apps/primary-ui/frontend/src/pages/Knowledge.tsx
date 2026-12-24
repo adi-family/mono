@@ -459,7 +459,6 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
             baseNotesLoadedCount={data.baseNotesLoadedCount}
             visibleEntries={data.visibleEntries}
             selectedEntryKey={data.selectedEntry?.key ?? null}
-            notice={null}
             busy={busy}
             labelForBase={labelForBase}
             onBackToBases={() => setMobilePane("bases")}
@@ -485,7 +484,6 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
               actions.clearError();
               setDeleteBaseTarget(base);
             }}
-            onDismissNotice={() => setNotice(null)}
             onPickNote={pickNote}
             onLoadMore={() => setNotesLimit((current) => current + NOTES_PAGE_SIZE)}
           />

@@ -105,6 +105,7 @@ export function useKnowledgeActions(source?: string) {
         const report = await reembedKnowledgeBase(source, base);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
         void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
+        void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
         invalidateSimilarity();
         return report;
       }),

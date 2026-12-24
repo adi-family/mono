@@ -16,8 +16,6 @@ import {
 
 import { Button, cn } from "@design-system/ui";
 
-import { NotificationPopover } from "../NotificationPopover";
-
 import {
   baseSubtitle,
   formatKnowledgeAge,
@@ -55,7 +53,6 @@ export function KnowledgeNotesPane({
   baseNotesLoadedCount,
   visibleEntries,
   selectedEntryKey,
-  notice,
   busy,
   labelForBase,
   onBackToBases,
@@ -68,7 +65,6 @@ export function KnowledgeNotesPane({
   onCopyBaseRef,
   onCopyBaseId,
   onDeleteBase,
-  onDismissNotice,
   onPickNote,
   onLoadMore,
 }: {
@@ -91,7 +87,6 @@ export function KnowledgeNotesPane({
   baseNotesLoadedCount: number;
   visibleEntries: readonly VisibleKnowledgeEntry[];
   selectedEntryKey: string | null;
-  notice: string | null;
   busy: boolean;
   labelForBase: (base: KnowledgeBaseDto | null | undefined, fallbackId?: string) => string;
   onBackToBases: () => void;
@@ -104,7 +99,6 @@ export function KnowledgeNotesPane({
   onCopyBaseRef?: (base: KnowledgeBaseDto) => void;
   onCopyBaseId: (baseId: string) => void;
   onDeleteBase: (base: KnowledgeBaseDto) => void;
-  onDismissNotice: () => void;
   onPickNote: (entryKey: string) => void;
   onLoadMore: () => void;
 }) {
@@ -359,12 +353,6 @@ export function KnowledgeNotesPane({
               <span>{activeBase.error}</span>
             </div>
           )}
-
-          <NotificationPopover
-            notice={notice}
-            noticeSlot="knowledge-notice"
-            onDismissNotice={onDismissNotice}
-          />
 
           {/* Per-base search */}
           <div className="flex items-center gap-2">

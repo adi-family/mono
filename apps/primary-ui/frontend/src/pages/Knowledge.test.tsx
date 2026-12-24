@@ -99,16 +99,16 @@ const deploy = {
   ...times,
 };
 /** What every machine holds, by the GraphQL field that reads it. */
-const stored: Record<string, object> = {
+const stored = (embedded: boolean): Record<string, object> => ({
   knowledge: { bases: [team], providers: [], model: null },
-  knowledgeNotes: { base: team.id, notes: [deploy] },
+  knowledgeNotes: { base: team.id, notes: [{ ...deploy, embedded }] },
   searchKnowledge: {
     query: "deploy",
     semantic: true,
     bases: [team.id],
-    hits: [{ ...deploy, score: 0.5, chunk: 0 }],
+    hits: [{ ...deploy, embedded, score: 0.5, chunk: 0 }],
   },
-};
+});
 /** The same fields by their REST routes, for a machine from before GraphQL. */
 const restRoutes: Record<string, string> = {
   "/knowledge": "knowledge",
@@ -120,6 +120,7 @@ const restRoutes: Record<string, string> = {
 async function openKnowledge(context: TestContext, address: string, version = "1.59.0") {
   let running: { overGraphql: boolean; answer: (response: Response) => void } | undefined;
   let pressed = "";
+  let embedded = false;
 
   async function fetch(url: string, init?: RequestInit) {
     const node = /\/node\/([^/]+)\/api\//.exec(url)?.[1];
@@ -132,7 +133,7 @@ async function openKnowledge(context: TestContext, address: string, version = "1
       return new Promise<Response>((answer) => {
         running = { overGraphql, answer };
       });
-    const value = stored[field];
+    const value = stored(embedded)[field];
     if (!value) return Response.json({ ok: false, error: "not in this test" }, { status: 500 });
     return Response.json(overGraphql ? { data: { [field]: value } } : value);
   }
@@ -198,12 +199,13 @@ async function openKnowledge(context: TestContext, address: string, version = "1
     await until(() => button(label) !== undefined);
     await act(async () => button(label)!.fire("click"));
   }
-  const isBusy = () => "disabled" in button(pressed)!.attributes;
-  /** Ends the re-embed that is running, and waits until another one can be started. */
+  // A note that is embedded has no button for it any more.
+  const isBusy = () => "disabled" in (button(pressed)?.attributes ?? {});
+  /** Ends the re-embed that is running, and waits until the page has read again what it changed. */
   async function answer(reply: object, status = 200) {
     assert.ok(isBusy(), "a second re-embed cannot be started while one runs");
     running!.answer(Response.json(reply, { status }));
-    await until(() => !isBusy());
+    await until(() => !isBusy() && cache.isFetching() === 0);
   }
 
   await act(async () =>
@@ -217,6 +219,7 @@ async function openKnowledge(context: TestContext, address: string, version = "1
   );
   return {
     click,
+    text: () => page.textContent,
     /** What the page says in its corner, each after the role it says it with. */
     messages: () =>
       body
@@ -231,6 +234,7 @@ async function openKnowledge(context: TestContext, address: string, version = "1
     },
     finish(report: Partial<KnowledgeReembedResponse>) {
       const { failed = [], ...counts } = report;
+      embedded = Boolean(report.embedded);
       const done = { base: team.id, scanned: 2, embedded: 0, unchanged: 0, chunks: 0, ...counts };
       if (running!.overGraphql) return answer({ data: { reembedKnowledge: { ...done, failed } } });
       // As `KnowledgeReembed` in `adi-webapp-api` is written, without a list that is empty.
@@ -292,6 +296,14 @@ test("notes that a re-embed left out are an error with a reason, in a search too
 
   await page.reembed("Embed base");
   assert.deepEqual(page.messages(), [], "nothing is said while the next one runs");
+});
+
+test("a found note is shown as embedded once its base is, without another search", async (context) => {
+  const page = await openKnowledge(context, "/knowledge?q=deploy");
+  await page.reembed("Embed base");
+  assert.match(page.text(), /not embedded/i);
+  await page.finish({ embedded: 2, chunks: 3 });
+  assert.doesNotMatch(page.text(), /not embedded/i);
 });
 
 test("a dialog does not take the error of a re-embed for its own", async (context) => {
