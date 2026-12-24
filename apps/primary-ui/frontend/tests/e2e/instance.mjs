@@ -8,7 +8,7 @@
  * Guarantees:
  *   - Never touches the developer's real `~/.adi/mono` store or `app.adi`.
  *   - Never touches `adi-dns` or binds port 8000 / 10080.
- *   - Disables usage telemetry (`ADI_USAGE_DISABLED=1`).
+ *   - Disables usage telemetry (`DO_NOT_TRACK=1`), or every run counts as a new install.
  *   - Supports seeding real local CLI login metadata (`~/.claude.json`, `~/.codex/auth.json`)
  *     and calling real `/api/*` endpoints so E2E tests exercise the actual Rust backend.
  */
@@ -95,7 +95,7 @@ export async function startFreshAdiInstance(options = {}) {
     HOME: homeDir,
     USERPROFILE: homeDir,
     ADI_PRIMARY_UI_DIST: distDir,
-    ADI_USAGE_DISABLED: "1",
+    DO_NOT_TRACK: "1",
     NO_COLOR: "1",
     RUST_LOG: process.env.E2E_ADI_LOG || "warn,adi_app=info",
   };

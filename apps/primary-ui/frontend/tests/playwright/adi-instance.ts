@@ -271,7 +271,7 @@ esac
     HOME: homeDir,
     USERPROFILE: homeDir,
     ADI_PRIMARY_UI_DIST: distDir,
-    ADI_USAGE_DISABLED: "1",
+    DO_NOT_TRACK: "1",
     NO_COLOR: "1",
     RUST_LOG: process.env.E2E_ADI_LOG || "warn,adi_app=info",
   };
