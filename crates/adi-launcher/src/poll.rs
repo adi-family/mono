@@ -40,7 +40,10 @@ enum Latest {
     #[default]
     Void,
     Asked(Instant),
-    Answered(Instant),
+    Answered {
+        asked: Instant,
+        at: Instant,
+    },
 }
 
 /// What the tray knows, and when it should ask again.
@@ -69,14 +72,17 @@ impl StatusPoll {
     /// How long until the next call is due; zero is now.
     ///
     /// Counted from the end of the latest call and not from its start, so that calls which take
-    /// seconds on a busy machine do not run back to back.
+    /// seconds on a busy machine do not run back to back. But the start decides whether a command
+    /// still keeps them fast: a call that hangs right after the command ends no sooner than
+    /// [`SETTLING`] does, and would leave the tray with the state from before the command for
+    /// [`SLOW`] on top of that.
     pub fn wait(&self, now: Instant) -> Duration {
-        let (since, at_least) = match self.latest {
+        let (asked, since, at_least) = match self.latest {
             Latest::Void => return Duration::ZERO,
-            Latest::Asked(at) => (at, PATIENCE),
-            Latest::Answered(at) => (at, Duration::ZERO),
+            Latest::Asked(at) => (at, at, PATIENCE),
+            Latest::Answered { asked, at } => (asked, at, Duration::ZERO),
         };
-        let settling = self.settled.is_some_and(|until| since < until);
+        let settling = self.settled.is_some_and(|until| asked < until);
         let pace = if self.wanted || settling { FAST } else { SLOW };
         (since + pace.max(at_least)).saturating_duration_since(now)
     }
@@ -95,8 +101,10 @@ impl StatusPoll {
     /// way from before it, so answers can come out of order, and the older one would put a state
     /// back that is over.
     pub fn answered(&mut self, call: Call, answer: Option<Report>, now: Instant) -> bool {
-        if call == self.made && matches!(self.latest, Latest::Asked(_)) {
-            self.latest = Latest::Answered(now);
+        if call == self.made
+            && let Latest::Asked(asked) = self.latest
+        {
+            self.latest = Latest::Answered { asked, at: now };
         }
         match answer {
             Some(report) if call > self.outdated => {
@@ -116,7 +124,9 @@ impl StatusPoll {
     pub fn attend(&mut self, now: Instant) -> bool {
         let recent = match self.latest {
             Latest::Void => true,
-            Latest::Asked(at) | Latest::Answered(at) => now.saturating_duration_since(at) < FAST,
+            Latest::Asked(at) | Latest::Answered { at, .. } => {
+                now.saturating_duration_since(at) < FAST
+            }
         };
         if recent || self.wanted {
             return false;
@@ -315,6 +325,27 @@ mod tests {
         assert!(
             tray.poll.known().any_running,
             "a CLI that recovers is heard"
+        );
+    }
+
+    #[test]
+    fn a_call_that_hangs_after_a_command_does_not_use_up_the_fast_ones() {
+        // `cli::report` gives up a moment after the time for a call is over.
+        let given_up = PATIENCE + TICK;
+        let start = Instant::now();
+        let mut poll = StatusPoll::default();
+        poll.commanded(start);
+        let call = poll.call(start);
+        poll.answered(call, None, start + given_up);
+        assert_eq!(poll.wait(start + given_up), FAST);
+
+        let next = start + given_up + FAST;
+        let call = poll.call(next);
+        poll.answered(call, None, next + given_up);
+        assert_eq!(
+            poll.wait(next + given_up),
+            SLOW,
+            "a CLI that goes on hanging does not keep them fast"
         );
     }
 

@@ -94,7 +94,10 @@ enum Latest {
     #[default]
     Void,
     Asked(Instant),
-    Answered(Instant),
+    Answered {
+        asked: Instant,
+        at: Instant,
+    },
 }
 ```
 

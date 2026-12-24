@@ -104,8 +104,8 @@ static ICON: AtomicIsize = AtomicIsize::new(0);
 /// simply gone for the rest of the session — the app looks like it quit.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
-/// What is known of the stack and when to ask again. Never held while the CLI runs, because the
-/// message loop takes it for every step of the pointer.
+/// What is known of the stack and when to ask again. Never held while the CLI runs or the panel is
+/// asked, because the message loop takes it for every step of the pointer.
 fn status() -> MutexGuard<'static, StatusPoll> {
     static STATUS: OnceLock<Mutex<StatusPoll>> = OnceLock::new();
     let mutex = STATUS.get_or_init(Mutex::default);
@@ -376,6 +376,16 @@ fn attend() {
     }
 }
 
+/// Whether ADI is up, for a click to act on.
+///
+/// At nearly every click it is, and the status call that the pointer has set off on its way to the
+/// icon has only just begun. The panel says at once that it is still there. Only when it does not
+/// is that call worth waiting for.
+fn is_up() -> bool {
+    let known = status().known().clone();
+    known.panel_answers() || up_to_date().any_running
+}
+
 /// What is true now, for a click to act on: what is known, after waiting for the call that is due
 /// or under way. Blocks, so never on the message loop.
 fn up_to_date() -> Report {
@@ -401,7 +411,7 @@ fn post(hwnd: isize, msg: u32, wparam: usize) {
 fn open_panel() {
     let hwnd = WINDOW.load(Ordering::SeqCst);
     thread::spawn(move || {
-        if !up_to_date().any_running {
+        if !is_up() {
             change(&["enable"]);
             let deadline = Instant::now() + START_TIMEOUT;
             while {

@@ -3,9 +3,11 @@
 //! Deliberately the same arrangement as the macOS app's `Core.swift`: the launcher owns no
 //! service, route or config logic of its own — every action is `adi-mono <args>` and all live
 //! state is the JSON of `adi-mono status --json`. One definition of "running", in Rust, in
-//! `adi-core`; nothing here can drift from it.
+//! `adi-core`; nothing here can drift from it. Only [`Report::panel_answers`] asks the panel
+//! itself, and only whether such a report still holds.
 
 use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -25,6 +27,11 @@ pub const BINARY: &str = "adi-mono";
 /// `ADI Dev.exe` to keep off the real install, which is what the macOS bundle's `ADIDomain`
 /// key exists to prevent.
 pub const DOMAIN: &str = "adi";
+
+/// How long the panel has to take a connection, which is what `adi-core` gives it too. It does so
+/// at once if it is there; the limit is for when it is not, because Windows knocks at a closed port
+/// for a second or two before it says so.
+const PANEL_PATIENCE: Duration = Duration::from_millis(300);
 
 /// Codable mirror of what `adi-mono status --json` emits (see `crates/adi-core/src/commands.rs`).
 /// Only the fields the tray actually renders; serde ignores the rest, so a new service or action
@@ -79,6 +86,18 @@ impl Report {
             || format!("https://app.{DOMAIN}/"),
             |p| format!("http://127.0.0.1:{p}/"),
         )
+    }
+
+    /// Whether the panel answers on the port that this report gives it. Blocks for
+    /// [`PANEL_PATIENCE`] at most.
+    ///
+    /// Not a second definition of "running": a yes says that the report still holds, and a no only
+    /// that it takes a new one to know.
+    pub fn panel_answers(&self) -> bool {
+        self.app_port().is_some_and(|port| {
+            let panel = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            TcpStream::connect_timeout(&panel, PANEL_PATIENCE).is_ok()
+        })
     }
 
     /// The loopback port from the `app` service's `detail` (`127.0.0.1:<port>`).
@@ -206,7 +225,7 @@ fn no_console(_command: &mut Command) {}
 mod tests {
     use std::env;
     use std::io::{ErrorKind, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
 
     use super::*;
 
@@ -225,43 +244,76 @@ mod tests {
         Command::new(env::current_exe().expect("the test binary"))
     }
 
+    fn cli_that_hangs(address: &str) -> Command {
+        let mut command = this_binary();
+        command
+            .args(["--exact", "cli::tests::stands_in_for_a_cli_that_hangs"])
+            .env(HANG, address);
+        command
+    }
+
     /// Nothing at all in an ordinary run. In the copy with [`HANG`] set it sits there until it is
-    /// stopped or the test that has started it is gone, and says so if neither happens in ages.
+    /// stopped or the test that has started it is gone, and says so if neither happens in ages. A
+    /// byte from the test has it hang the way the CLI does, in the wait for a program of its own.
     #[test]
     fn stands_in_for_a_cli_that_hangs() {
         let Ok(address) = env::var(HANG) else { return };
-        let mut line = TcpStream::connect(address).expect("the test is listening");
+        let mut line = TcpStream::connect(&address).expect("the test is listening");
         line.set_read_timeout(Some(AGES)).expect("a read timeout");
-        let _ = line.read(&mut [0]);
+        if matches!(line.read(&mut [0]), Ok(1)) {
+            let _ = cli_that_hangs(&address).status();
+        }
         let _ = line.write(&[0]);
     }
 
-    #[test]
-    fn a_call_that_hangs_is_stopped_at_the_limit() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
-        let address = listener.local_addr().expect("its address");
-        let call = Running::start(
-            this_binary()
-                .args(["--exact", "cli::tests::stands_in_for_a_cli_that_hangs"])
-                .env(HANG, address.to_string()),
-        )
-        .expect("the stand-in starts");
+    /// The test's end of the line to the next stand-in that hangs.
+    fn next_line(listener: &TcpListener) -> TcpStream {
+        let listener = listener.try_clone().expect("a second handle");
         let (accepted, line) = mpsc::channel();
         thread::spawn(move || accepted.send(listener.accept()));
-        let (mut line, _) = line
+        let (line, _) = line
             .recv_timeout(AGES)
             .expect("the stand-in gets as far as hanging")
             .expect("a connection");
-
-        assert_eq!(call.output(Duration::ZERO), None);
-
-        // Its end of the line closes with it, and with nothing else.
         line.set_read_timeout(Some(AGES)).expect("a read timeout");
+        line
+    }
+
+    /// The other end of a line closes with the stand-in, and with nothing else.
+    fn assert_stopped(mut line: TcpStream) {
         match line.read(&mut [0]) {
             Ok(0) => {}
             Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
             still_there => panic!("the call goes on after its limit: {still_there:?}"),
         }
+    }
+
+    #[test]
+    fn a_call_that_hangs_is_stopped_at_the_limit() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = listener.local_addr().expect("its address").to_string();
+        let call = Running::start(&mut cli_that_hangs(&address)).expect("the stand-in starts");
+        let line = next_line(&listener);
+
+        assert_eq!(call.output(Duration::ZERO), None);
+        assert_stopped(line);
+    }
+
+    /// On Windows only, because nothing elsewhere stops more than the CLI itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_call_that_hangs_is_stopped_with_the_program_it_waits_for() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = listener.local_addr().expect("its address").to_string();
+        let call = Running::start(&mut cli_that_hangs(&address)).expect("the stand-in starts");
+        let mut cli = next_line(&listener);
+        // Only now, because what the stand-in starts before it is in the job stays out of it.
+        cli.write_all(&[0]).expect("the stand-in is there");
+        let schtasks = next_line(&listener);
+
+        assert_eq!(call.output(Duration::ZERO), None);
+        assert_stopped(cli);
+        assert_stopped(schtasks);
     }
 
     #[test]
@@ -299,6 +351,28 @@ mod tests {
                             {"id":"app","enabled":true,"detail":"serving 127.0.0.1:8123 (pid 4)"}]}"#,
         );
         assert_eq!(report.dashboard_url(), "http://127.0.0.1:8123/");
+    }
+
+    #[test]
+    fn the_panel_answers_only_where_it_listens() {
+        let running_at = |address: SocketAddr| {
+            report_from(&format!(
+                r#"{{"services":[{{"id":"app","detail":"Running · http://app.adi ({address})"}}]}}"#
+            ))
+        };
+        let panel = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = panel.local_addr().expect("its address");
+        assert!(running_at(address).panel_answers());
+
+        // Not the panel's own port after closing it: a process that another test starts just then
+        // has a copy of the listener for a moment longer. At this end of a line the port is taken
+        // too, and nothing has ever listened there.
+        let line = TcpStream::connect(address).expect("a line");
+        let silent = line.local_addr().expect("its address");
+        assert!(!running_at(silent).panel_answers());
+
+        let stopped = report_from(r#"{"services":[{"id":"app","detail":"Stopped"}]}"#);
+        assert!(!stopped.panel_answers());
     }
 
     #[test]
