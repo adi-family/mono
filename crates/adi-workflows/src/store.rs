@@ -245,9 +245,10 @@ pub struct RunRow {
     pub run_key: String,
     pub workflow: String,
     pub file_path: String,
-    /// The hash of the workflow file's content at the moment this run started — spec section E:
-    /// "A run stays pinned to the file version it started with." Nothing re-reads the live file
-    /// for an existing run; this is the fact that makes that possible once something does.
+    /// The hash of the version this run is pinned to — spec section E: "A run stays pinned to the
+    /// file version it started with." That of the workflow file's own content, or, if it imports
+    /// others by a relative path, of the one module that is made of them all. Nothing re-reads the
+    /// live file for an existing run.
     pub file_hash: String,
     pub input: serde_json::Value,
     pub cause: serde_json::Value,

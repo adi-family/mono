@@ -12,18 +12,24 @@
 //!
 //! [`bootstrap`] writes both; [`describe`] runs the harness and parses its JSON, cached by the
 //! file's `(mtime, len)` so a tick that finds nothing changed never pays for a `bun` spawn.
+//!
+//! A file that imports others by a relative path is described from the copy that its runs read
+//! ([`crate::pin`]), because what works next to those files need not work there. That copy is made
+//! anew once a minute ([`RECHECK_AFTER`]).
 
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use adi_config::Config;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::pin::Version;
 
 const CLIENT_DIR: &[&str] = &["node_modules", "@adi", "workflows"];
 const CLIENT_FILES: &[(&str, &str)] = &[
@@ -43,10 +49,18 @@ const DESCRIBE_SCRIPT: &str = include_str!("../templates/engine/describe.ts");
 const RUN_FILE: &str = "run.ts";
 const RUN_SCRIPT: &str = include_str!("../templates/engine/run.ts");
 
-/// How long a single `bun run describe.ts` may take before this crate gives up on it. Generous —
-/// a cold `bun` start plus a trivial import — but bounded, so one hung or infinite-looping
-/// workflow file can never stall a tick forever.
-const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `bun` may take to describe or to bundle one file before this crate gives up on it.
+/// Generous — a cold `bun` start plus a trivial import — but bounded, so one hung or
+/// infinite-looping workflow file can never stall a tick forever.
+const BUN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How much is kept of what `bun` prints on one stream. A workflow file can print without end while
+/// it is imported.
+const MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How long an answer stands that can change although the file does not: one about a file that
+/// imports others by a relative path, where an edit of those leaves its `(mtime, len)` as it was.
+const RECHECK_AFTER: Duration = Duration::from_secs(60);
 
 /// The exact `zod` version this build pins — every workflow file, and this crate's own
 /// `describe`/`run` harnesses, `import { z } from "zod"` and get this one. Pinning it (rather
@@ -177,6 +191,8 @@ struct CacheEntry {
     mtime: SystemTime,
     len: u64,
     shape: WorkflowShape,
+    /// When this was found out, if it only stands for [`RECHECK_AFTER`].
+    provisional_since: Option<Instant>,
 }
 
 /// Per-process memo of the last successful describe, keyed by path — see the module docs.
@@ -186,13 +202,50 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
 }
 
 /// `path`'s whole declared [`WorkflowShape`], running it fresh under `bun` unless a cached result
-/// for the exact same `(mtime, len)` is already in hand.
+/// for the exact same `(mtime, len)` is already in hand. An edit of a file that it imports by a
+/// relative path can take a minute to show.
 ///
 /// # Errors
 /// [`Error::Describe`] if `bun` can't be spawned, times out, exits non-zero (the file threw on
 /// import — a syntax error, a bad `@adi/workflows` import, …), or doesn't print the JSON this
-/// crate's own harness is seeded to.
+/// crate's own harness is seeded to. [`Error::Store`] if the copy that its runs read can't be
+/// written.
 pub fn describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
+    describe_rechecking(config, path, RECHECK_AFTER)
+}
+
+fn describe_rechecking(
+    config: &Config,
+    path: &Path,
+    recheck_after: Duration,
+) -> Result<WorkflowShape> {
+    remembered(path, recheck_after, || {
+        let version = Version::of(path)?;
+        let shape = if version.is_bundle() {
+            let (_, pinned) = version.pin(config)?;
+            describe_pinned(config, &pinned)?
+        } else {
+            run_describe(config, path)?
+        };
+        Ok((shape, version.is_bundle()))
+    })
+}
+
+/// What the pinned copy at `path` declares. It is described as it is, even if it still imports
+/// something by a relative path: that is how its runs find it.
+pub(crate) fn describe_pinned(config: &Config, path: &Path) -> Result<WorkflowShape> {
+    remembered(path, RECHECK_AFTER, || {
+        Ok((run_describe(config, path)?, false))
+    })
+}
+
+/// What is known of the file at `path`, or else what `find_out` returns: its shape, and whether that
+/// is provisional, which is to say that it stands for no longer than `recheck_after`.
+fn remembered(
+    path: &Path,
+    recheck_after: Duration,
+    find_out: impl FnOnce() -> Result<(WorkflowShape, bool)>,
+) -> Result<WorkflowShape> {
     let meta = std::fs::metadata(path)
         .map_err(|e| Error::Describe(format!("couldn't stat {}: {e}", path.display())))?;
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -205,12 +258,15 @@ pub fn describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
         if let Some(entry) = guard.get(path)
             && entry.mtime == mtime
             && entry.len == len
+            && entry
+                .provisional_since
+                .is_none_or(|since| since.elapsed() < recheck_after)
         {
             return Ok(entry.shape.clone());
         }
     }
 
-    let shape = run_describe(config, path)?;
+    let (shape, is_provisional) = find_out()?;
     let mut guard = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -220,27 +276,48 @@ pub fn describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
             mtime,
             len,
             shape: shape.clone(),
+            provisional_since: is_provisional.then(Instant::now),
         },
     );
     Ok(shape)
 }
 
-/// Spawn `bun run describe.ts <path>`, wait for it with [`DESCRIBE_TIMEOUT`], and parse its
-/// stdout — the uncached body of [`describe`].
+/// Run `bun run describe.ts <path>` and parse its stdout — the uncached body of [`describe`].
 fn run_describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
-    let script = describe_script_path(config);
-    let mut child = Command::new("bun")
+    let mut harness = Command::new("bun");
+    harness
         .arg("run")
-        .arg(&script)
-        .arg(path)
+        .arg(describe_script_path(config))
+        .arg(path);
+    let stdout = run_bun(&mut harness, &format!("describing {}", path.display()))?;
+    serde_json::from_slice(&stdout).map_err(|e| {
+        Error::Describe(format!(
+            "couldn't parse describe output for {}: {e} (got {:?})",
+            path.display(),
+            excerpt(&stdout)
+        ))
+    })
+}
+
+/// Run a `bun` command over one workflow file, and return what it prints. `doing` says in an error
+/// what it was for: "describing …".
+///
+/// # Errors
+/// [`Error::Describe`] if it can't be spawned, takes longer than [`BUN_TIMEOUT`], exits non-zero,
+/// or prints more than [`MAX_OUTPUT_BYTES`].
+pub(crate) fn run_bun(command: &mut Command, doing: &str) -> Result<Vec<u8>> {
+    let mut child = command
         .env("PATH", adi_config::augmented_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::Describe(format!("couldn't spawn bun: {e}")))?;
+    // While it runs, because it stops once a pipe is full.
+    let stdout = read_aside(child.stdout.take().expect("piped stdout"));
+    let stderr = read_aside(child.stderr.take().expect("piped stderr"));
 
-    let deadline = Instant::now() + DESCRIBE_TIMEOUT;
+    let deadline = Instant::now() + BUN_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -249,8 +326,7 @@ fn run_describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(Error::Describe(format!(
-                        "{} took longer than {DESCRIBE_TIMEOUT:?} to describe",
-                        path.display()
+                        "{doing} took longer than {BUN_TIMEOUT:?}"
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -259,27 +335,45 @@ fn run_describe(config: &Config, path: &Path) -> Result<WorkflowShape> {
         }
     };
 
-    let mut stdout = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
-    let mut stderr = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
     if !status.success() {
+        let stderr = stderr.join().unwrap_or_default();
         return Err(Error::Describe(format!(
-            "bun exited with {status} describing {}: {}",
-            path.display(),
-            stderr.trim()
+            "bun exited with {status} {doing}: {}",
+            excerpt(&stderr)
         )));
     }
-    serde_json::from_str(stdout.trim()).map_err(|e| {
-        Error::Describe(format!(
-            "couldn't parse describe output for {}: {e} (got {stdout:?})",
-            path.display()
-        ))
+    let stdout = stdout.join().unwrap_or_default();
+    if stdout.len() as u64 >= MAX_OUTPUT_BYTES {
+        return Err(Error::Describe(format!(
+            "{doing} printed more than {} MB",
+            MAX_OUTPUT_BYTES / 1024 / 1024
+        )));
+    }
+    Ok(stdout)
+}
+
+/// Read `stream` to its end on a thread of its own, and keep the first [`MAX_OUTPUT_BYTES`].
+fn read_aside(mut stream: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = stream
+            .by_ref()
+            .take(MAX_OUTPUT_BYTES)
+            .read_to_end(&mut kept);
+        let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        kept
     })
+}
+
+/// As much of what `bun` printed as an error can carry. It quotes the line that is wrong before it
+/// says what is wrong with it, and in a generated file one line can be all there is.
+fn excerpt(output: &[u8]) -> String {
+    let output = String::from_utf8_lossy(output);
+    let lines = output.trim().lines().take(40);
+    let lines: Vec<&str> = lines
+        .map(|line| &line[..line.floor_char_boundary(1_000)])
+        .collect();
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -411,6 +505,62 @@ mod tests {
         bootstrap(&config).expect("bootstrap");
         let path = workflow_file(&config, "broken.ts", "export const on = (;\n");
         assert!(matches!(describe(&config, &path), Err(Error::Describe(_))));
+    }
+
+    /// Triggered by the event that `lib.ts`, next to it, names.
+    const IMPORTS_LIB: &str = "import { event } from \"@adi/workflows\";\n\
+                               import { name } from \"./lib\";\n\
+                               export const on = event(name);\n";
+
+    fn on_event(pattern: &str) -> Vec<TriggerDef> {
+        vec![TriggerDef::Event {
+            pattern: pattern.into(),
+            where_clause: None,
+        }]
+    }
+
+    #[test]
+    fn a_file_is_described_together_with_the_one_it_imports() {
+        let config = scratch("imports");
+        bootstrap(&config).expect("bootstrap");
+        let file = workflow_file(&config, "report.ts", IMPORTS_LIB);
+        let recheck = || describe_rechecking(&config, &file, Duration::ZERO);
+
+        workflow_file(&config, "lib.ts", "export const name = (;\n");
+        let error = recheck().expect_err("nothing to import").to_string();
+        for part in ["report.ts", "Unexpected ;", "lib.ts:1:"] {
+            assert!(error.contains(part), "no {part:?} in {error}");
+        }
+
+        workflow_file(&config, "lib.ts", "export const name = \"a.b\";\n");
+        assert_eq!(recheck().expect("mended").on, on_event("a.b"));
+
+        workflow_file(&config, "lib.ts", "export const name = \"c.d\";\n");
+        let known = describe(&config, &file).expect("known").on;
+        assert_eq!(known, on_event("a.b"), "it is not built on every call");
+        assert_eq!(recheck().expect("edited").on, on_event("c.d"));
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// `bun` finds the package from where the file is, but not from where its runs read it.
+    #[test]
+    fn a_file_that_would_not_find_a_package_in_a_run_is_not_healthy() {
+        let config = scratch("package");
+        bootstrap(&config).expect("bootstrap");
+        let file = workflow_file(&config, "report.ts", IMPORTS_LIB);
+        workflow_file(&config, "lib.ts", "export { name } from \"local\";\n");
+        let package = file.with_file_name("node_modules").join("local");
+        std::fs::create_dir_all(&package).expect("a package");
+        std::fs::write(package.join("index.ts"), "export const name = \"a.b\";\n")
+            .expect("its code");
+
+        assert_eq!(
+            run_describe(&config, &file).expect("in its place").on,
+            on_event("a.b")
+        );
+        let error = describe(&config, &file).expect_err("as a run").to_string();
+        assert!(error.contains("Cannot find package 'local'"), "{error}");
+        std::fs::remove_dir_all(config.root()).ok();
     }
 
     /// A second describe of an unchanged file never spawns `bun` again — proven by editing the

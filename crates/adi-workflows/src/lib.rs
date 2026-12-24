@@ -691,6 +691,70 @@ mod tests {
         assert_eq!(started[0].workflow, "on-task");
     }
 
+    /// Its version is the file together with what that imports, both as they were when it started.
+    #[test]
+    fn a_run_keeps_the_helper_that_its_workflow_imported_when_it_started() {
+        let config = scratch("helper");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(
+            &config,
+            "report.ts",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             import { word } from \"./lib\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx) => {\n\
+             \x20 await ctx.task({ key: \"gate\", title: \"review\", person: \"igor\" });\n\
+             \x20 return { word };\n\
+             });\n",
+        );
+        let start_with = |word: &str| {
+            let helper = format!("export const word: string = \"{word}\";\n");
+            write_workflow(&config, "lib.ts", &helper);
+            let started = engine
+                .start_manual("report", &serde_json::json!({}), word)
+                .expect("start");
+            let ran = engine.run_tick();
+            assert_eq!(ran.len(), 1);
+            assert_eq!(ran[0].outcome, AttemptOutcome::Suspended);
+            started.run_key
+        };
+        let runs = [("old", start_with("old")), ("new", start_with("new"))];
+        for (_, run_key) in &runs {
+            let gate = engine.tasks.find_step(run_key, "gate").expect("read");
+            let gate = gate.expect("the task that the run waits for").task.id;
+            engine.tasks.complete(&gate, None).expect("complete");
+        }
+
+        assert_eq!(engine.run_tick().len(), 2);
+        for (word, run_key) in &runs {
+            let result = root_task_of(&engine, run_key).result;
+            assert_eq!(result, Some(serde_json::json!({ "word": word })));
+        }
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    #[test]
+    fn a_workflow_whose_helper_is_broken_is_listed_with_the_reason_and_does_not_start() {
+        let config = scratch("broken-helper");
+        let engine = Engine::with_config(config.clone());
+        write_workflow(&config, "lib.ts", "export const word = (;\n");
+        write_workflow(
+            &config,
+            "report.ts",
+            "export { word as on } from \"./lib\";\n",
+        );
+
+        let listing = engine.describe_workflow("report").expect("listed");
+        let error = listing.describe_error.expect("an error");
+        assert!(error.contains("Unexpected ;"), "{error}");
+        let started = engine.start_manual("report", &serde_json::json!({}), "r1");
+        assert!(started.is_err(), "{started:?}");
+        let run = engine.runs.get_run("report@manual:r1").expect("read");
+        assert_eq!(run, None);
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
     const SMALL: &str = "import { manual, workflow } from \"@adi/workflows\";\n\
                          import { z } from \"zod\";\n\
                          export const on = manual();\n\

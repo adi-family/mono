@@ -6,14 +6,13 @@
 
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
 use adi_config::Config;
 use adi_events::Events;
 use adi_tasks::{NewTask, Tasks};
 
 use crate::discover::{self, WorkflowFile};
 use crate::error::{Error, Result};
+use crate::pin::Version;
 use crate::store::RunRow;
 
 /// The reserved `step_key` a run's own root task is filed under — `ctx.task` (once the execution
@@ -68,9 +67,9 @@ impl WorkflowRunPourer {
         self.pour_run(run_key, &file, input, cause, caused_by_run);
     }
 
-    /// The actual pour, once the workflow file is in hand: hash the file (pinning this run to its
-    /// current content, into a content-addressed copy so a later edit of the live file can never
-    /// change what an attempt reads — see [`crate::pin`]), claim the run key, and
+    /// The actual pour, once the workflow file is in hand: pin this run to the file's current
+    /// version (into a content-addressed copy, so a later edit of the live file can never change
+    /// what an attempt reads — see [`crate::pin`]), claim the run key, and
     /// [finish](Self::finish_pour) from there. Every failure is logged and returns — never panics,
     /// and is never retried by this call. One that comes after the run key is claimed leaves a row
     /// that [`Engine::run_tick`](crate::Engine::run_tick) finishes; an earlier one leaves nothing.
@@ -82,21 +81,15 @@ impl WorkflowRunPourer {
         cause: &serde_json::Value,
         caused_by_run: Option<&str>,
     ) {
-        // Read once: with an edit between two reads, one version would be pinned under the hash of
-        // the other.
-        let content = match std::fs::read(&file.path) {
-            Ok(content) => content,
+        let pinned = Version::of(&file.path).and_then(|version| version.pin(&self.config));
+        let (hash, pinned) = match pinned {
+            Ok(pinned) => pinned,
             Err(e) => {
-                tracing::warn!(%run_key, path = %file.path.display(), error = %e, "couldn't read a workflow file to pour its run");
+                tracing::warn!(%run_key, path = %file.path.display(), error = %e, "couldn't pin a workflow file's version; nothing poured");
                 return;
             }
         };
-        let hash = hex::encode(Sha256::digest(&content));
-        if let Err(e) = crate::pin::ensure_pinned(&self.config, &hash, &content) {
-            tracing::warn!(%run_key, error = %e, "couldn't pin a workflow file's version");
-            return;
-        }
-        let output_schema = self.output_schema(run_key, &file.path);
+        let output_schema = self.output_schema(run_key, &pinned);
         let run = match self.store.create_run(
             run_key,
             &file.id,
@@ -185,11 +178,11 @@ impl WorkflowRunPourer {
             .map_err(|e| Error::Store(e.into()))
     }
 
-    /// The JSON Schema of the workflow's own `output` zod shape, as [`crate::describe::describe`]
-    /// converts it — `None` for a file that declares no `output`, and for one that can't be
-    /// described, which must not keep its run from starting.
-    fn output_schema(&self, run_key: &str, file: &Path) -> Option<serde_json::Value> {
-        match crate::describe::describe(&self.config, file) {
+    /// The JSON Schema of the `output` zod shape of the version that `run_key` is pinned to, as
+    /// [`crate::describe::describe_pinned`] converts it — `None` for one that declares no `output`,
+    /// and for one that can't be described, which must not keep its run from starting.
+    fn output_schema(&self, run_key: &str, pinned: &Path) -> Option<serde_json::Value> {
+        match crate::describe::describe_pinned(&self.config, pinned) {
             Ok(shape) => shape.output_schema,
             Err(e) => {
                 tracing::warn!(%run_key, error = %e, "couldn't describe a workflow's output shape; pouring without one");
