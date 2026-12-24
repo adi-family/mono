@@ -673,14 +673,27 @@ describe("node token renewal", () => {
   });
 
   it("a renewal racing the disconnect that revokes the token doesn't bring it back", async () => {
-    const { token, connection } = await linkedNode(30_008);
+    const node = `node-renewal-race-${Math.random()}`;
+    const { token, connection } = await register(node);
     const half = NOW + 201 * DAY;
-    const [, disconnected] = await Promise.all([
-      post("/token/refresh", token, {}, half),
-      post("/disconnect", token, { connection }, half),
+    const stub = env.NODE_CONNECTION.get(doId(env.NODE_CONNECTION, node, "telegram"));
+    const internal = (path: string, body: unknown) =>
+      stub.fetch(`https://do/internal/${path}`, { method: "POST", body: JSON.stringify(body) });
+
+    // Through the router `/disconnect` asks the object about the token first, and the renewal is over
+    // by the time it revokes anything. Sent straight to the object, which is blocked while they
+    // arrive, the two overlap.
+    const [, refreshed, disconnected] = await Promise.all([
+      runInDurableObject(stub, (_object, state) => state.blockConcurrencyWhile(() => sleep(50))),
+      internal("token/refresh", { node, provider: "telegram", epoch: 1, now: half / 1000 }),
+      internal("disconnect", { connection }),
     ]);
-    expect(await disconnected.json()).toEqual({ ok: true, revoked: true });
-    // Whichever of the two came first.
+    // The renewal has to have read the token before the disconnect deleted it, or nothing was raced.
+    const { token: renewed } = (await refreshed.json()) as { token: string | null };
+    expect(renewed).toEqual(expect.any(String));
+    expect(renewed).not.toBe(token);
+    expect(await disconnected.json()).toMatchObject({ token_revoked: true });
+
     expect((await post("/token/refresh", token, {}, half)).status).toBe(401);
   });
 
