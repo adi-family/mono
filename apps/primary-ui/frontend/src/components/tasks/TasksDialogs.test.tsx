@@ -108,11 +108,16 @@ const storage = (items = new Map<string, string>()) => ({
 async function openDialog(
   context: TestContext,
   opened: TaskFormDialogState,
-  { refusal = null, source }: { refusal?: string | null; source?: string } = {},
+  {
+    refusal = null,
+    source,
+    busy = false,
+  }: { refusal?: string | null; source?: string; busy?: boolean } = {},
 ) {
   const document = {
     nodeType: 9,
     addEventListener() {},
+    removeEventListener() {},
     createElement: (tag: string) => new FakeNode(document, tag),
     createElementNS: (_namespace: string, tag: string) => new FakeNode(document, tag),
     createTextNode: (text: string) => new FakeNode(document, "", text),
@@ -124,6 +129,7 @@ async function openDialog(
       HTMLIFrameElement: class {},
       localStorage: storage(),
       sessionStorage: storage(),
+      clearTimeout() {},
     },
     HTMLElement: class {},
     // The assignee field never hears which agents and users there are.
@@ -153,7 +159,7 @@ async function openDialog(
         deletingTask={undefined}
         projectOptions={[]}
         rawTasks={[]}
-        busy={false}
+        busy={busy}
         error={error}
         onClearError={() => setError(null)}
         onCloseForm={() => setFormDialog(null)}
@@ -209,6 +215,13 @@ async function openDialog(
         (node) =>
           node["aria-label"] === label || (node.tagName === "button" && node.textContent === label),
       ).fire("click"),
+    /** Presses the mouse on a field, or else on the backdrop, and lets go over the backdrop. */
+    async releaseOutside(pressedField?: string) {
+      const form = get("a form in it", (node) => node.tagName === "dialog");
+      await (pressedField ? field(pressedField) : form).fire("pointerdown");
+      // A click is on the innermost element around both ends, and the backdrop is the dialog itself.
+      await form.fire("click");
+    },
     link: () => get("a link", (node) => node.tagName === "a"),
     save: () => get("a form", (node) => node.tagName === "form").fire("submit"),
   };
@@ -250,6 +263,22 @@ test("a new task is created from what the form holds", async (context) => {
   await dialog.save();
   assert.deepEqual(dialog.sent, [{ create: { title: "Write the notes", parent: "T-9" } }]);
   assert.equal(dialog.isOpen(), false);
+});
+
+test("text can be selected past the edge of the form, and only a click outside closes it", async (context) => {
+  const dialog = await openDialog(context, { mode: "create" });
+  await dialog.fill("details", "First notes");
+  await dialog.releaseOutside("details");
+  assert.equal(dialog.isOpen(), true);
+  assert.equal(dialog.value("details"), "First notes");
+  await dialog.releaseOutside();
+  assert.equal(dialog.isOpen(), false);
+});
+
+test("a click outside does not close a form that is being saved", async (context) => {
+  const dialog = await openDialog(context, { mode: "edit", task }, { busy: true });
+  await dialog.releaseOutside();
+  assert.equal(dialog.isOpen(), true);
 });
 
 for (const { source, href } of [

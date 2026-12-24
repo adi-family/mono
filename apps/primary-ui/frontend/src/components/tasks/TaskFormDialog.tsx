@@ -33,6 +33,7 @@ import {
   type UpdateTaskInput,
   type WholeTaskRow,
 } from "../../lib/tasks";
+import { useBackdropClose } from "../../lib/use-backdrop-close";
 import { ChatMarkdown } from "../ChatMarkdown";
 import { AssigneeMultiSelect } from "./AssigneeMultiSelect";
 
@@ -138,6 +139,9 @@ export function TaskFormDialog({
   onClose: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const backdrop = useBackdropClose(dialogRef, () => {
+    if (!busy) onClose();
+  });
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const detailsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -308,9 +312,7 @@ export function TaskFormDialog({
         event.preventDefault();
         if (!busy) onClose();
       }}
-      onClick={(event) => {
-        if (event.target === dialogRef.current && !busy) onClose();
-      }}
+      {...backdrop}
       onKeyDown={(event) => {
         if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !busy) {
           event.preventDefault();
