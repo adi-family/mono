@@ -829,8 +829,12 @@ struct Said<'a> {
     images: Vec<Attachment>,
 }
 
+/// Whether there is anything of this turn to send. Steps count only where [`words_of`] puts them
+/// into the message, which is on a question.
 fn has_content(turn: &Turn) -> bool {
-    !turn.text.trim().is_empty() || !turn.images.is_empty() || !turn.steps.is_empty()
+    !turn.text.trim().is_empty()
+        || !turn.images.is_empty()
+        || (turn.role == "user" && crate::prelude::block_of_steps(&turn.steps).is_some())
 }
 
 /// The transcript as messages, blank turns dropped and neighbours of the same role joined into one.
@@ -843,6 +847,11 @@ fn has_content(turn: &Turn) -> bool {
 /// A turn with images but no words is **not** blank, whatever its text says: a pasted screenshot on
 /// its own is the whole message, and dropping it would send a request that answers a picture nobody
 /// attached.
+///
+/// An answer made only of tool calls **is** blank here. It was stopped in the middle of one or
+/// ended without a word, and an answer's steps are not replayed, so what is left is an empty
+/// message. Anthropic and Gemini reject a request that holds one, and since the transcript does not
+/// change, they would reject every later turn of the conversation too.
 ///
 /// # Questions in a row are framed, not just joined
 ///
@@ -2516,6 +2525,72 @@ mod tests {
         }];
         let turns = [answer];
         assert_eq!(merged(&turns, &scratch("own-calls"))[0].text, "done");
+    }
+
+    fn bash(command: &str, output: &str) -> crate::progress::Step {
+        crate::progress::Step::Tool {
+            name: "Bash".into(),
+            input: command.into(),
+            status: crate::progress::ToolStatus::Ok,
+            output: output.into(),
+        }
+    }
+
+    /// An answer that was stopped in the middle of a tool call, or ended without a word, is only
+    /// its steps, and those are not replayed. Its message would be empty, and Anthropic and Gemini
+    /// refuse a request that holds one, so it would fail every later turn of the conversation.
+    #[test]
+    fn an_answer_of_nothing_but_tool_calls_leaves_no_empty_message() {
+        let store = scratch("only-calls");
+        let images = ImageStore::new(&store);
+        let mut answer = turn("assistant", "");
+        answer.steps = vec![bash("ls", "a.rs")];
+        let history = [turn("user", "a"), answer, turn("user", "b")];
+
+        let said = merged(&history, &store);
+        assert_eq!(said.len(), 1, "the questions around it are one message");
+        assert_eq!(said[0].role, "user");
+        assert_eq!(
+            said[0].text,
+            crate::marker::batch(&["a".to_string(), "b".to_string()])
+        );
+
+        for provider in [
+            HarnessProvider::Anthropic,
+            HarnessProvider::Openai,
+            HarnessProvider::Ollama,
+            HarnessProvider::Gemini,
+        ] {
+            let args = args_for(provider);
+            let wire = Wire::of(&args, "m").expect("wire");
+            for message in wire.seed(&history, &images) {
+                let empty = match &message[wire.user_field()] {
+                    Value::String(text) => text.is_empty(),
+                    Value::Array(parts) => parts.is_empty(),
+                    _ => true,
+                };
+                assert!(!empty, "{}: {message}", provider.as_str());
+            }
+        }
+    }
+
+    /// A question's steps are what was run for it before it was asked, and they are replayed, so
+    /// one that is nothing else still says something.
+    #[test]
+    fn a_question_that_is_only_a_pre_run_is_still_replayed() {
+        let mut asked = turn("user", "");
+        asked.steps = vec![bash(
+            "adi-mono tasks show 465",
+            "Title: probe the auth flow",
+        )];
+        let turns = [asked];
+        let said = merged(&turns, &scratch("only-pre-run"));
+        assert_eq!(said.len(), 1);
+        assert!(
+            said[0].text.contains("Title: probe the auth flow"),
+            "{}",
+            said[0].text
+        );
     }
 
     #[test]
