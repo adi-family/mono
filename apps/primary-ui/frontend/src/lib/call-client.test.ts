@@ -6,10 +6,12 @@ import { CallClient, type CallSnapshot } from "./call-client";
 
 /** A device that the browser has opened for the page. It is in use until the page stops it. */
 class FakeTrack extends EventTarget {
-  readonly kind = "audio";
   enabled = true;
   readyState = "live";
-  constructor(readonly deviceId: string) {
+  constructor(
+    readonly kind: "audio" | "video",
+    readonly deviceId: string,
+  ) {
     super();
   }
   getSettings() {
@@ -31,7 +33,10 @@ class FakeStream {
     return this.tracks;
   }
   getAudioTracks() {
-    return this.tracks;
+    return this.tracks.filter((track) => track.kind === "audio");
+  }
+  getVideoTracks() {
+    return this.tracks.filter((track) => track.kind === "video");
   }
 }
 
@@ -61,10 +66,12 @@ class FakeAudioNode {
   }
 }
 
-/** A request for a microphone, which the test answers by hand. */
+/** A request for a microphone, a camera or a screen to share, which the test answers by hand. */
 interface DeviceRequest {
   /** The device asked for, or undefined for the system default. */
   deviceId: string | undefined;
+  /** Whether no other device will do. */
+  exact: boolean;
   grant: () => Promise<void>;
   refuse: () => Promise<void>;
 }
@@ -74,12 +81,17 @@ const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 /**
  * Opens a page, with a client that is in no call yet, in a browser that has as much of the media APIs
- * as the client uses. No clock runs: the worker behind the client's timers never ticks.
+ * as the client uses. No clock runs: the worker behind the client's timers never ticks, and a delay
+ * ends when the test says so.
  */
 function openPage(context: TestContext) {
   const requests: DeviceRequest[] = [];
   const tracks: FakeTrack[] = [];
+  const wakeLocks: { held: boolean; grant: () => Promise<void> }[] = [];
   const sockets: FakeSocket[] = [];
+  /** The timers that run in the worker. */
+  const ticking = new Set<number>();
+  const delayed = new Map<number, () => void>();
   const sources: { stream: FakeStream; node: FakeAudioNode }[] = [];
   let captureNode = new FakeAudioNode();
   let graphBuilt = Promise.resolve();
@@ -103,8 +115,14 @@ function openPage(context: TestContext) {
     admit() {
       this.readyState = FakeSocket.OPEN;
       this.dispatchEvent(new Event("open"));
-      const welcome = { type: "welcome", self: { slot: 1, name: "You" }, participants: [] };
-      this.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(welcome) }));
+      this.receive({ type: "welcome", self: { slot: 1, name: "You" }, participants: [] });
+    }
+    receive(message: object) {
+      this.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(message) }));
+    }
+    drop(code: number) {
+      this.close();
+      this.dispatchEvent(Object.assign(new Event("close"), { code, reason: "" }));
     }
   }
   class FakeAudioContext {
@@ -123,36 +141,85 @@ function openPage(context: TestContext) {
     }
     async close() {}
   }
+  type Constraints = { deviceId?: { exact?: string; ideal?: string } };
+  const ask = (wanted: Constraints["deviceId"], granted: () => FakeTrack[]) =>
+    new Promise<FakeStream>((resolve, reject) => {
+      requests.push({
+        deviceId: wanted?.exact ?? wanted?.ideal,
+        exact: wanted?.exact !== undefined,
+        grant: () => {
+          const stream = new FakeStream(granted());
+          tracks.push(...stream.tracks);
+          resolve(stream);
+          return settled();
+        },
+        refuse: () => {
+          reject(new DOMException("Device in use", "NotReadableError"));
+          return settled();
+        },
+      });
+    });
   const mediaDevices = Object.assign(new EventTarget(), {
-    getUserMedia: ({ audio }: { audio: { deviceId?: { exact: string } } }) =>
-      new Promise<FakeStream>((resolve, reject) => {
-        const deviceId = audio.deviceId?.exact;
-        requests.push({
-          deviceId,
+    getUserMedia({ audio, video }: { audio?: Constraints; video?: Constraints }) {
+      const wanted = (audio ?? video)?.deviceId;
+      const deviceId = wanted?.exact ?? wanted?.ideal;
+      return ask(wanted, () => [
+        audio
+          ? new FakeTrack("audio", deviceId ?? "built-in")
+          : new FakeTrack("video", deviceId ?? "camera"),
+      ]);
+    },
+    getDisplayMedia: () =>
+      ask(undefined, () => [new FakeTrack("video", "tab"), new FakeTrack("audio", "tab's sound")]),
+  });
+  const wakeLock = {
+    request: () =>
+      new Promise<object>((resolve) => {
+        const lock = {
+          held: false,
           grant: () => {
-            const track = new FakeTrack(deviceId ?? "built-in");
-            tracks.push(track);
-            resolve(new FakeStream([track]));
+            lock.held = true;
+            resolve({
+              get released() {
+                return !lock.held;
+              },
+              release: async () => void (lock.held = false),
+            });
             return settled();
           },
-          refuse: () => {
-            reject(new DOMException("Device in use", "NotReadableError"));
-            return settled();
-          },
-        });
+        };
+        wakeLocks.push(lock);
       }),
+  };
+  let lastDelay = 0;
+  const window = Object.assign(new EventTarget(), {
+    location: { protocol: "https:", host: "app.adi" },
+    AudioContext: FakeAudioContext,
+    setTimeout(callback: () => void) {
+      lastDelay += 1;
+      delayed.set(lastDelay, callback);
+      return lastDelay;
+    },
+    clearTimeout: (id: number) => void delayed.delete(id),
+  });
+  const document = Object.assign(new EventTarget(), {
+    visibilityState: "visible",
+    createElement: () => ({ play: async () => {} }),
   });
   const globals: Record<string, unknown> = {
-    window: Object.assign(new EventTarget(), {
-      location: { protocol: "https:", host: "app.adi" },
-      AudioContext: FakeAudioContext,
-    }),
-    document: Object.assign(new EventTarget(), { visibilityState: "visible" }),
-    navigator: { mediaDevices },
+    window,
+    document,
+    navigator: { mediaDevices, wakeLock },
+    MediaStream: FakeStream,
     WebSocket: FakeSocket,
     Worker: class {
-      postMessage() {}
-      terminate() {}
+      postMessage({ cmd, id }: { cmd: "start" | "stop"; id: number }) {
+        if (cmd === "start") ticking.add(id);
+        else ticking.delete(id);
+      }
+      terminate() {
+        ticking.clear();
+      }
     },
     AudioWorkletNode: class extends FakeAudioNode {
       constructor() {
@@ -182,12 +249,20 @@ function openPage(context: TestContext) {
   return {
     client,
     requests,
+    wakeLocks,
     sockets,
+    ticking,
+    window,
+    document,
+    mediaDevices,
     get snapshot() {
       return snapshot;
     },
-    /** The microphones that are switched on, whether the call uses them or not. */
-    open: () => tracks.filter((track) => track.readyState === "live").map((t) => t.deviceId),
+    /** All that is switched on, whether the call uses it or not. */
+    open: () => [
+      ...tracks.filter((track) => track.readyState === "live").map((track) => track.deviceId),
+      ...wakeLocks.filter((lock) => lock.held).map(() => "wake lock"),
+    ],
     /** The microphones that the room can hear. */
     heard: () =>
       sources
@@ -203,6 +278,12 @@ function openPage(context: TestContext) {
     speak: () => captureNode.port.onmessage?.({ data: new Float32Array(128).fill(0.5) }),
     unplug: (deviceId: string) =>
       tracks.find((t) => t.deviceId === deviceId && t.readyState === "live")!.unplug(),
+    /** Ends the delay before the next attempt to reconnect. */
+    endDelay() {
+      const callbacks = [...delayed.values()];
+      delayed.clear();
+      for (const callback of callbacks) callback();
+    },
     /** Holds up the audio graph that microphones are connected to, until the returned call. */
     holdGraph() {
       let built = () => {};
@@ -216,9 +297,9 @@ function openPage(context: TestContext) {
 }
 
 /** Joins a call with the default microphone, "built-in". */
-async function joinCall(context: TestContext) {
+async function joinCall(context: TestContext, options?: { withVideo: boolean }) {
   const page = openPage(context);
-  const joined = page.client.connect("custom:room");
+  const joined = page.client.connect("custom:room", options);
   await settled();
   await page.requests[0]!.grant();
   await joined;
@@ -345,4 +426,186 @@ test("a microphone let go of while the audio graph is built is not connected to 
   assert.deepEqual(page.open(), []);
   assert.equal(page.snapshot.micNotice, micNotice);
   assert.equal(page.snapshot.audioInputDeviceId, "");
+});
+
+/** Joins a call and switches on all there is. */
+async function joinWithEverything(context: TestContext) {
+  const call = await joinCall(context, { withVideo: true });
+  await call.wakeLocks[0]!.grant();
+  await call.requests[1]!.grant();
+  void call.client.setScreen(true);
+  await call.requests[2]!.grant();
+  assert.deepEqual(call.open(), ["built-in", "camera", "tab", "tab's sound", "wake lock"]);
+  return call;
+}
+
+type Call = Awaited<ReturnType<typeof joinCall>>;
+
+/** The ways in which a call that was connected is given up. */
+const waysToLoseACall: Record<string, (call: Call) => void> = {
+  "the server closes it for good": (call) => call.sockets[0]!.drop(1008),
+  "the server reports an error": (call) => call.sockets[0]!.receive({ error: "room is full" }),
+  "ten attempts to reconnect fail": (call) => {
+    call.sockets[0]!.drop(1006);
+    for (let attempt = 1; attempt <= 10; attempt += 1) {
+      assert.equal(call.snapshot.status, "reconnecting");
+      call.endDelay();
+      call.sockets[attempt]!.drop(1006);
+    }
+  },
+};
+
+for (const [way, lose] of Object.entries(waysToLoseACall)) {
+  test(`a call lets go of everything when ${way}`, async (context) => {
+    const call = await joinWithEverything(context);
+    call.speak();
+    assert.equal(call.snapshot.speaking, true);
+    lose(call);
+
+    assert.deepEqual(call.open(), []);
+    assert.equal(call.ticking.size, 0);
+    const { status, error, video, screen, speaking, localVideoStream, localScreenStream } =
+      call.snapshot;
+    assert.equal(status, "error");
+    assert.ok(error);
+    assert.deepEqual([video, screen, speaking], [false, false, false]);
+    assert.deepEqual([localVideoStream, localScreenStream], [null, null]);
+
+    // Samples that were on their way when the microphone was switched off.
+    call.speak();
+    assert.equal(call.snapshot.speaking, false);
+  });
+}
+
+test("a call to a machine that cannot exist lets go of everything", async (context) => {
+  const page = openPage(context);
+  void page.client.connect("custom:room", { source: "No machine" });
+  await settled();
+  await page.requests[0]!.grant();
+  await page.wakeLocks[0]!.grant();
+  assert.equal(page.snapshot.status, "error");
+  assert.equal(page.sockets.length, 0);
+  assert.deepEqual(page.open(), []);
+  assert.equal(page.ticking.size, 0);
+});
+
+test("only a click on Reconnect opens anything again after a call was given up", async (context) => {
+  const call = await joinWithEverything(context);
+  call.sockets[0]!.drop(1008);
+
+  call.mediaDevices.dispatchEvent(new Event("devicechange"));
+  call.document.dispatchEvent(new Event("visibilitychange"));
+  call.window.dispatchEvent(new Event("online"));
+  call.client.setMuted(true);
+  call.client.setMuted(false);
+  void call.client.setAudioInputDevice("headset");
+  void call.client.setVideo(true);
+  void call.client.setScreen(true);
+  await settled();
+  assert.equal(call.requests.length, 3);
+  assert.equal(call.wakeLocks.length, 1);
+  assert.equal(call.sockets.length, 1);
+  assert.equal(call.snapshot.status, "error");
+  assert.equal(call.snapshot.micNotice, null);
+
+  // A double click.
+  call.client.reconnect();
+  call.client.reconnect();
+  await call.requests[3]!.grant();
+  assert.equal(call.sockets.length, 2);
+  await call.wakeLocks[1]!.grant();
+  call.sockets[1]!.admit();
+  await settled();
+  assert.equal(call.snapshot.status, "connected");
+  assert.equal(call.requests.length, 4);
+  assert.deepEqual(call.heard(), ["headset"]);
+  assert.deepEqual(call.open(), ["headset", "wake lock"]);
+  assert.equal(call.ticking.size, 1);
+});
+
+test("Reconnect does without a microphone that was unplugged in the meantime", async (context) => {
+  const call = await joinCall(context);
+  void call.client.setAudioInputDevice("headset");
+  await call.requests[1]!.grant();
+  call.sockets[0]!.drop(1008);
+  call.client.reconnect();
+  assert.equal(call.requests[2]!.deviceId, "headset");
+  assert.equal(call.requests[2]!.exact, false);
+});
+
+test("Reconnect leaves the microphone of a muted caller off", async (context) => {
+  const call = await joinCall(context);
+  call.sockets[0]!.drop(1008);
+  call.client.setMuted(true);
+  call.client.reconnect();
+  await settled();
+  assert.equal(call.sockets.length, 2);
+  assert.equal(call.requests.length, 1);
+  assert.deepEqual(call.open(), []);
+});
+
+test("Reconnect does not send what was recorded before the call was given up", async (context) => {
+  const call = await joinCall(context);
+  call.sockets[0]!.bufferedAmount = 1024 * 1024;
+  for (let block = 0; block < 20; block += 1) call.speak();
+  call.sockets[0]!.receive({ error: "room is full" });
+  call.client.reconnect();
+  await call.requests[1]!.grant();
+  call.sockets[1]!.admit();
+  // Too little for a packet of its own, but it sends what is queued.
+  call.speak();
+  assert.ok(call.sockets[1]!.sent.every((sent) => typeof sent === "string"));
+});
+
+test("what is granted only after the call was given up is switched off again", async (context) => {
+  const call = await joinCall(context);
+  call.unplug("built-in");
+  assert.ok(call.snapshot.micNotice);
+  void call.client.setVideo(true);
+  void call.client.setScreen(true);
+  call.sockets[0]!.drop(1008);
+  assert.equal(call.snapshot.micNotice, null);
+  for (const { grant } of [...call.requests.slice(1), ...call.wakeLocks]) await grant();
+  assert.equal(call.requests.length, 4);
+  assert.deepEqual(call.open(), []);
+  assert.equal(call.ticking.size, 0);
+  assert.equal(call.snapshot.status, "error");
+});
+
+test("a call lets the screen sleep even when two requests to keep it on overlapped", async (context) => {
+  const call = await joinCall(context);
+  call.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(call.wakeLocks.length, 2);
+  for (const { grant } of call.wakeLocks) await grant();
+  call.sockets[0]!.drop(1008);
+  assert.deepEqual(call.open(), []);
+});
+
+test("leaving while Reconnect waits for the microphone opens nothing", async (context) => {
+  const call = await joinCall(context);
+  call.sockets[0]!.drop(1008);
+  call.client.reconnect();
+  call.client.disconnect();
+  await call.requests[1]!.grant();
+  await call.wakeLocks[0]!.grant();
+  assert.deepEqual(call.open(), []);
+  assert.equal(call.ticking.size, 0);
+  assert.equal(call.sockets.length, 1);
+});
+
+test("leaving before the microphone was asked for does not ask for it", async (context) => {
+  const page = openPage(context);
+  void page.client.connect("custom:room");
+  page.client.disconnect();
+  await settled();
+  assert.equal(page.requests.length, 0);
+});
+
+test("a call that is still trying to reconnect does so at once when the network returns", async (context) => {
+  const call = await joinCall(context);
+  call.sockets[0]!.drop(1006);
+  call.window.dispatchEvent(new Event("online"));
+  assert.equal(call.sockets.length, 2);
+  assert.equal(call.requests.length, 1);
+  assert.deepEqual(call.heard(), ["built-in"]);
 });

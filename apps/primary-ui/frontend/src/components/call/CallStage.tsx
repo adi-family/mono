@@ -821,6 +821,8 @@ export function CallStage({
             size="sm"
             variant={snap.video ? "default" : "secondary"}
             className="h-8 gap-1.5 rounded-full px-3 text-xs"
+            disabled={snap.status === "error"}
+            disabledReason="Reconnect to use the camera."
             onClick={() => void toggleVideo()}
           >
             {snap.video ? (
@@ -837,6 +839,8 @@ export function CallStage({
               size="sm"
               variant={snap.screen ? "default" : "secondary"}
               className="h-8 gap-1.5 rounded-full px-3 text-xs"
+              disabled={snap.status === "error"}
+              disabledReason="Reconnect to share your screen."
               onClick={() => void toggleScreen()}
             >
               {snap.screen ? (

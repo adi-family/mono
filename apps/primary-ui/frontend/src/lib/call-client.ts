@@ -187,6 +187,8 @@ function describeScreenError(err: unknown): string | null {
 export class CallClient {
   private ws: WebSocket | null = null;
   private closed = false;
+  /** The call was given up: no device may be opened until somebody clicks Reconnect. */
+  private captureSuspended = false;
   private roomKey = "";
   private source: string | undefined;
   private displayName: string | undefined;
@@ -333,6 +335,7 @@ export class CallClient {
     },
   ) {
     this.closed = false;
+    this.captureSuspended = false;
     this.roomKey = roomKey;
     this.source = normalizeCallSource(options?.source);
     this.displayName = options?.displayName?.trim() || undefined;
@@ -367,13 +370,28 @@ export class CallClient {
 
   /** Manually trigger a reconnect if auto-reconnect exhausted its retry budget or failed fast. */
   reconnect() {
-    if (this.closed || !this.roomKey) return;
+    // A double click must not open a second socket next to the attempt that is under way.
+    if (this.closed || !this.roomKey || this.snapshot.status === "connecting") return;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.reconnectAttempt = 0;
     this.emit({ status: "connecting", error: null });
+    if (this.captureSuspended) void this.rejoin();
+    else this.openSocket();
+  }
+
+  /** Returns to a call that was given up, in the order of `connect`: the microphone comes first. */
+  private async rejoin() {
+    this.captureSuspended = false;
+    if (!this.snapshot.muted) {
+      // Nobody followed what was plugged in while the call was down.
+      await this.startMicrophone(this.snapshot.audioInputDeviceId, true);
+    }
+    if (this.closed) return;
+    this.startPlayoutLoop();
+    void this.acquireWakeLock();
     this.openSocket();
   }
 
@@ -434,11 +452,7 @@ export class CallClient {
     try {
       url = callWsUrl(this.roomKey, this.displayName, this.source);
     } catch (err) {
-      this.emit({
-        status: "error",
-        participants: [],
-        error: err instanceof Error ? err.message : "Invalid call target.",
-      });
+      this.giveUp(err instanceof Error ? err.message : "Invalid call target.");
       return;
     }
 
@@ -498,18 +512,37 @@ export class CallClient {
       (event.code >= 4000 && event.code <= 4999 && event.code !== HEARTBEAT_TIMEOUT_CLOSE_CODE);
 
     if (isFatalCode) {
-      const stats = this.computeBufferStats();
-      this.emit({
-        status: "error",
-        participants: [],
-        error: event.reason || "Call closed by server.",
-        bufferStats: stats,
-      });
-      this.onBufferStats?.(stats);
+      this.giveUp(event.reason || "Call closed by server.");
       return;
     }
 
     this.scheduleReconnect();
+  }
+
+  /**
+   * Stops trying to get back into the call. Whoever was in it may have walked away long ago, so all
+   * that hears or sees them, or keeps the screen on, is off until somebody clicks Reconnect. The
+   * audio context stays, because it captures nothing by itself.
+   */
+  private giveUp(error: string) {
+    this.captureSuspended = true;
+    this.releaseCapture();
+    this.stopPlayoutLoop();
+    this.releaseWakeLock();
+    const stats = this.computeBufferStats();
+    this.emit({
+      status: "error",
+      participants: [],
+      video: false,
+      screen: false,
+      speaking: false,
+      localVideoStream: null,
+      localScreenStream: null,
+      error,
+      micNotice: null,
+      bufferStats: stats,
+    });
+    this.onBufferStats?.(stats);
   }
 
   private scheduleReconnect() {
@@ -524,20 +557,13 @@ export class CallClient {
       : MAX_INITIAL_RECONNECT_ATTEMPTS;
 
     if (this.reconnectAttempt >= maxAttempts) {
-      const stats = this.computeBufferStats();
-      const errorMsg =
+      this.giveUp(
         !this.hasConnectedOnce && this.source
           ? `Could not connect to call on ${this.source} — ensure the node is reachable and supports relayed calls.`
           : !this.hasConnectedOnce
             ? "Could not connect to call server — click Reconnect to try again."
-            : "Call disconnected — click Reconnect to rejoin.";
-      this.emit({
-        status: "error",
-        participants: [],
-        error: errorMsg,
-        bufferStats: stats,
-      });
-      this.onBufferStats?.(stats);
+            : "Call disconnected — click Reconnect to rejoin.",
+      );
       return;
     }
 
@@ -567,7 +593,9 @@ export class CallClient {
     if (!this.onOnlineBound) {
       this.onOnlineBound = () => {
         if (this.closed) return;
-        if (this.snapshot.status === "reconnecting" || this.snapshot.status === "error") {
+        // A call that was given up waits for Reconnect: coming back by itself would open the
+        // microphone when nobody may be there any more.
+        if (this.snapshot.status === "reconnecting") {
           this.reconnect();
         }
       };
@@ -627,12 +655,20 @@ export class CallClient {
     const nav = navigator as Navigator & {
       wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinelLike> };
     };
-    if (!nav.wakeLock || this.closed || (this.wakeLock && !this.wakeLock.released)) return;
+    if (!nav.wakeLock || !this.needsWakeLock()) return;
     try {
-      this.wakeLock = await nav.wakeLock.request("screen");
+      const lock = await nav.wakeLock.request("screen");
+      // Meanwhile the call may have ended, or got the lock that another request asked for.
+      if (this.needsWakeLock()) this.wakeLock = lock;
+      else await lock.release();
     } catch {
       /* Wake lock unavailable or denied — non-fatal */
     }
+  }
+
+  private needsWakeLock(): boolean {
+    if (this.closed || this.captureSuspended) return false;
+    return !this.wakeLock || Boolean(this.wakeLock.released);
   }
 
   private releaseWakeLock() {
@@ -819,7 +855,9 @@ export class CallClient {
     return bus;
   }
 
-  private async startMicrophone(deviceId?: string) {
+  /** With `orDefault`, the default microphone will do when the device asked for is not there. */
+  private async startMicrophone(deviceId?: string, orDefault = false) {
+    if (this.closed || this.captureSuspended) return;
     const gen = ++this.micGen;
     if (!navigator.mediaDevices?.getUserMedia) {
       this.emit({
@@ -837,7 +875,9 @@ export class CallClient {
         noiseSuppression: true,
         autoGainControl: true,
         channelCount: 1,
-        ...(targetDeviceId ? { deviceId: { exact: targetDeviceId } } : {}),
+        ...(targetDeviceId
+          ? { deviceId: orDefault ? { ideal: targetDeviceId } : { exact: targetDeviceId } }
+          : {}),
       };
       const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       if (this.closed || this.micGen !== gen) {
@@ -912,7 +952,7 @@ export class CallClient {
   private async recoverMicrophone() {
     // A request on its way decides: a device that somebody has just chosen must not lose to the
     // default one.
-    if (this.closed || this.micOpening) return;
+    if (this.closed || this.captureSuspended || this.micOpening) return;
     this.emit({ micNotice: "Audio device changed — reconnecting microphone…" });
     // Fall back to default device if a previously pinned device was unplugged.
     await this.startMicrophone("");
@@ -1008,7 +1048,8 @@ export class CallClient {
 
   private handleCaptureSamples(samples: Float32Array, sampleRate: number) {
     const hasScreenAudio = this.screenAudioSource !== null;
-    if (this.closed || (this.snapshot.muted && !hasScreenAudio)) {
+    // Samples can still arrive just after the devices were switched off.
+    if (this.closed || this.captureSuspended || (this.snapshot.muted && !hasScreenAudio)) {
       if (this.snapshot.speaking) {
         this.emit({ speaking: false });
         this.pushState();
@@ -1096,11 +1137,7 @@ export class CallClient {
         }
       }
       this.cleanupAllRemotePeers();
-      this.emit({
-        status: "error",
-        participants: [],
-        error: errorText,
-      });
+      this.giveUp(errorText);
       return;
     }
 
@@ -1572,6 +1609,7 @@ export class CallClient {
       this.pushState();
       return;
     }
+    if (this.captureSuspended) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       this.emit({ error: "Camera is unavailable in this browser." });
       return;
@@ -1663,6 +1701,7 @@ export class CallClient {
       this.pushState();
       return;
     }
+    if (this.captureSuspended) return;
     if (!navigator.mediaDevices?.getDisplayMedia) {
       this.emit({ error: "Screen sharing is unavailable in this browser." });
       return;
@@ -1856,11 +1895,24 @@ export class CallClient {
     }
   }
 
-  disconnect() {
-    this.closed = true;
+  /** Switches off all that captures, and drops the devices that are still being asked for. */
+  private releaseCapture() {
     this.micGen += 1;
+    this.micOpening = false;
     this.videoToggleGen += 1;
     this.screenToggleGen += 1;
+    this.stopVideo();
+    this.stopScreen();
+    this.detachMicrophone();
+    this.outboundAudioQueue = [];
+    this.pcmPending = [];
+    this.resampler.reset();
+    this.voiceGate.reset();
+  }
+
+  disconnect() {
+    this.closed = true;
+    this.releaseCapture();
     this.removeLifecycleListeners();
     this.releaseWakeLock();
 
@@ -1870,19 +1922,10 @@ export class CallClient {
     }
 
     this.stopPlayoutLoop();
-    this.stopVideo();
-    this.stopScreen();
     this.ticker?.dispose();
     this.ticker = null;
 
     this.cleanupAllRemotePeers();
-    this.outboundAudioQueue = [];
-    this.resampler.reset();
-    this.voiceGate.reset();
-    this.pcmPending = [];
-
-    this.detachMicrophone();
-    this.detachScreenAudio();
 
     try {
       this.captureNode?.disconnect();
