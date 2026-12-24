@@ -296,8 +296,13 @@ const MIGRATIONS: &[&str] = &[
 // Not an optimization: `Agents::sessions` builds a store once per agent *and* again per idle run,
 // so a single listing constructs it several hundred times. Opening a connection each time would
 // cost more than the directory walk this replaces. A thread-local is also all the pooling that is
-// needed — the app answers requests on a bounded blocking pool, so each worker opens once and
+// needed — the app answers requests on tokio's blocking pool, so each worker opens once and
 // reuses it, and WAL lets those readers run concurrently.
+//
+// What it costs is descriptors: two per connection (the database and its WAL), held until the
+// thread idles out, on a pool tokio lets grow to 512 threads. That is four times the 256 launchd
+// starts a service with, which is why `adi-app` raises its own limit before anything else
+// (`adi_osext::raise_fd_limit`).
 thread_local! {
     static CONNS: RefCell<HashMap<PathBuf, Rc<Connection>>> = RefCell::new(HashMap::new());
 }

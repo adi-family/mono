@@ -201,6 +201,11 @@ const DEFAULT_PORT: u16 = 8090;
 /// Bound shutdown time for triggers that ignore SIGTERM.
 const TRIGGER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// How long the accept loop waits after a failed `accept`. Running out of descriptors leaves the
+/// refused connection in the backlog, so without a pause the next `accept` fails the same way at
+/// once and the loop spins until something else closes a file.
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// `rustls-no-provider` requires an explicit provider. Call at client construction so tests
 /// that bypass `main` also work; an already-installed provider is harmless.
 pub(crate) fn ensure_tls_provider() {
@@ -211,6 +216,10 @@ pub(crate) fn ensure_tls_provider() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // launchd starts a service with 256 descriptors, which one busy moment here has been enough to
+    // use up. First thing, because every child spawned from here on inherits the limit in force.
+    let fd_limit = adi_osext::raise_fd_limit();
+
     if std::env::args().any(|arg| arg == "--print-graphql-schema") {
         print!("{}", adi_webapp_api::graphql::schema_sdl());
         return Ok(());
@@ -349,7 +358,12 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let primary_ui = primary_ui_override();
-    info!(%local, registry = %ports.config().registry_path.display(), "adi-app listening");
+    info!(
+        %local,
+        registry = %ports.config().registry_path.display(),
+        fd_limit,
+        "adi-app listening"
+    );
 
     let start = Instant::now();
     let graphql = adi_webapp_api::graphql::build_schema(adi_webapp_api::graphql::GraphqlContext {
@@ -409,6 +423,11 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // One signal listener for the life of the loop rather than one per pass: tokio drops a signal
+    // that arrives while nothing is subscribed, so a SIGTERM landing in the pause below would
+    // otherwise be lost.
+    let shutdown = adi_osext::shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -420,9 +439,12 @@ async fn main() -> anyhow::Result<()> {
                         }
                     });
                 }
-                Err(e) => warn!(error = %e, "accept failed"),
+                Err(e) => {
+                    warn!(error = %e, "accept failed");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                }
             },
-            () = adi_osext::shutdown_signal() => {
+            () = &mut shutdown => {
                 info!("shutdown signal received; stopping");
                 break;
             }

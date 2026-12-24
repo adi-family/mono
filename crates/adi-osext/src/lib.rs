@@ -393,6 +393,104 @@ pub fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The soft limit on open descriptors [`raise_fd_limit`] asks for: macOS's `OPEN_MAX`.
+///
+/// "As many as the hard limit allows" is not an answer macOS takes. Under launchd the hard limit
+/// is unlimited, `setrlimit(2)` there rejects `RLIM_INFINITY` for this resource, and its manual
+/// names `min(OPEN_MAX, rlim_max)` as what to ask for instead. Linux would take its hard limit,
+/// often half a million, but children inherit the soft one and some still size a table or a
+/// close-everything loop by it — so the same modest number is used everywhere.
+pub const FD_LIMIT_CEILING: u64 = 10_240;
+
+/// Raise this process's soft limit on open file descriptors to [`FD_LIMIT_CEILING`], or to its
+/// hard limit if that is lower, and report the soft limit now in force.
+///
+/// For a long-lived server to call before it opens anything. A supervisor's default is sized for a
+/// command-line tool — launchd starts every service with 256 — and a process holding listeners,
+/// child pipes and a database connection per worker thread spends that in one burst. What fails
+/// then is whatever opens a file in that instant: an `accept`, a config read, a port lease, each
+/// reporting its own unrelated error.
+///
+/// Children inherit the result, and are meant to: an agent CLI a control panel launches would
+/// otherwise start with the same 256.
+///
+/// Only ever raises, and cannot fail. If the kernel refuses, the limit stays where it was and the
+/// returned value says so — which makes it worth a field in the caller's startup log, because
+/// macOS has no `/proc/<pid>/limits` to read it from afterwards. `None` where there is no such
+/// limit to read: Windows, and any Unix this crate does not carry the constants for.
+#[must_use = "log the limit in force; a refused raise is reported no other way"]
+pub fn raise_fd_limit() -> Option<u64> {
+    let [soft, hard] = nofile::get()?;
+    let wanted = hard.min(FD_LIMIT_CEILING);
+    let raised = soft < wanted && nofile::set([wanted, hard]);
+    Some(if raised { wanted } else { soft })
+}
+
+/// `RLIMIT_NOFILE` through `getrlimit`/`setrlimit`, as `[soft, hard]`.
+///
+/// Compiled only where both things it hard-codes are known to hold. The resource number belongs to
+/// the kernel's ABI rather than to libc: 8 on macOS, and 7 on Linux for 64-bit x86 and Arm — MIPS
+/// and SPARC number it differently. And `struct rlimit` is read as two `u64`s, which is what
+/// `rlim_t` is on these targets under glibc and musl alike, but not on 32-bit glibc. Everything
+/// else gets the do-nothing twin below instead of a guess.
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod nofile {
+    const RLIMIT_NOFILE: i32 = if cfg!(target_os = "macos") { 8 } else { 7 };
+
+    pub(super) fn get() -> Option<[u64; 2]> {
+        let mut limits = [0u64; 2];
+        // SAFETY: `getrlimit` writes one `struct rlimit` — two `rlim_t`, 64 bits each on the
+        // targets this module is compiled for — into a buffer of exactly that size. Declared
+        // inline for the reason `kill` is.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            unsafe extern "C" {
+                fn getrlimit(resource: i32, limits: *mut [u64; 2]) -> i32;
+            }
+            getrlimit(RLIMIT_NOFILE, &raw mut limits)
+        };
+        (status == 0).then_some(limits)
+    }
+
+    pub(super) fn set(limits: [u64; 2]) -> bool {
+        // SAFETY: `setrlimit` only reads the `struct rlimit` it is handed, whose layout is the
+        // one `get` describes.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            unsafe extern "C" {
+                fn setrlimit(resource: i32, limits: *const [u64; 2]) -> i32;
+            }
+            setrlimit(RLIMIT_NOFILE, &raw const limits)
+        };
+        status == 0
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+mod nofile {
+    pub(super) fn get() -> Option<[u64; 2]> {
+        None
+    }
+
+    pub(super) fn set(_limits: [u64; 2]) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +609,49 @@ mod tests {
     fn pid_zero_has_no_start_time() {
         assert_eq!(process_start_millis(0), None);
         assert!(!pid_alive_as(0, 1));
+    }
+
+    /// The case this exists for — a service launchd starts with 256 descriptors comes up with the
+    /// ceiling — and its inverse: a limit already past the ceiling is somebody's decision, and
+    /// stays where they put it.
+    ///
+    /// Both starting points are set here rather than taken from the environment, because a
+    /// developer shell usually sits far above the ceiling and would leave the raise unexercised.
+    /// And it is one test that puts the limit back, not two: the limit belongs to the whole
+    /// process and the harness runs this file's tests on parallel threads, so a second test
+    /// moving it would be asserting on this one's writes.
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    fn raising_the_fd_limit_lifts_a_low_soft_limit_and_lowers_nothing() {
+        let [ambient, hard] = nofile::get().expect("this platform reports its descriptor limit");
+        let wanted = hard.min(FD_LIMIT_CEILING);
+
+        assert!(
+            nofile::set([hard.min(256), hard]),
+            "a soft limit can always be lowered"
+        );
+        assert_eq!(raise_fd_limit(), Some(wanted));
+        assert_eq!(
+            nofile::get(),
+            Some([wanted, hard]),
+            "raised to the ceiling, and the hard limit is not ours to move"
+        );
+
+        // A kernel that will not hold a soft limit above the ceiling (an old macOS, whose
+        // per-process maximum was the ceiling) has nothing here to lower.
+        let above = hard.min(FD_LIMIT_CEILING + 1);
+        if nofile::set([above, hard]) {
+            assert_eq!(raise_fd_limit(), Some(above));
+            assert_eq!(nofile::get(), Some([above, hard]));
+        }
+
+        nofile::set([ambient, hard]);
     }
 }
