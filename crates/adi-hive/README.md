@@ -93,7 +93,8 @@ supervises it, so the port it proxies to is actually serving — no manual `bun 
   and env values are expanded too. The service's `environment.static` is merged last,
   so an explicit value wins.
 - On exit it relaunches per `restart` (`always` | `on-failure` (default) | `no`) with
-  an exponential backoff.
+  an exponential backoff. An on-demand service (any with a `proxy.host` that does not say
+  `start: always`) waits for its next visitor instead.
 - Each runner runs in its own process group, so on SIGTERM adi-hive tears down the
   whole tree (the shell, the dev server, and anything it forked) — no orphans holding
   a port.
@@ -104,14 +105,15 @@ supervises it, so the port it proxies to is actually serving — no manual `bun 
 ## Docker runners
 
 A service can run as a **container** instead of a host process — an "irregular Docker
-Compose": one container, declared with familiar compose-ish keys, but supervised by
-adi-hive (restart/backoff, hot-reload, SIGTERM teardown) rather than by `docker compose`.
+Compose": one container, declared with familiar compose-ish keys, but started and
+restarted by adi-hive rather than by `docker compose`.
 
 ```yaml
 services:
   web:
     proxy: { host: web.adi }
     rollout: { recreate: { ports: { http: 8080 } } }   # host port — leased by adi-hive
+    start: always
     restart: always
     environment: { static: { LOG_LEVEL: info } }
     runner:
@@ -125,10 +127,14 @@ services:
         command: ['nginx', '-g', 'daemon off;']   # overrides the image CMD
 ```
 
-It compiles to a single foreground command the ordinary supervisor drives:
+It compiles to a single command, which the ordinary supervisor runs like any script:
 
 ```sh
-docker rm -f adi-web >/dev/null 2>&1; exec docker run --rm --name adi-web …
+if docker container inspect adi-web >/dev/null 2>&1
+then docker start adi-web >/dev/null
+else docker run -d --name adi-web …
+fi || exit $?
+code=$(docker wait adi-web) || exit $?; exit "${code:-1}"
 ```
 
 - **Host ports stay adi-hive's job.** `rollout.recreate.ports` are the leased host ports
@@ -137,21 +143,24 @@ docker rm -f adi-web >/dev/null 2>&1; exec docker run --rm --name adi-web …
   (`-p 127.0.0.1:<host>:<container>`) — so the container is reachable only through the
   front door. The container also gets `PORT` / `PORT_<KEY>` (the *container* ports), so a
   `$PORT`-aware image works either way.
-- **Lifecycle is the same as a script.** `docker run` runs in the foreground (no `-d`) and
-  `exec`s so it *is* the supervised process: adi-hive's SIGTERM reaches it and it forwards
-  to the container; `--rm` cleans up on exit. The leading `docker rm -f` clears a container
-  a prior hard-kill may have orphaned, so a relaunch never trips a name clash. A changed
-  `docker:` block hot-reloads like any other runner.
+- **An existing container is attached to, not recreated.** The first launch creates it, a
+  later one starts it again if it is stopped and leaves it alone if it is running.
+- **adi-hive supervises the wait, not the container.** Whatever stops the runner (adi-hive
+  exiting, a reload, an idle stop) ends the `docker wait` and leaves the container running,
+  so it survives a restart of adi-hive. Stopping it takes a `docker stop <name>`.
+- **The container's exit code is the runner's**, so `restart` goes by it, and a relaunch
+  starts the same container again. The code does not say who ended the container, so while
+  the runner is up, a `docker stop` is undone under `always`, and under `on-failure` too
+  unless the container ended with 0.
+- **Ports, volumes, environment and `args` are fixed when the container is created.** A
+  changed `docker:` block takes effect once `docker rm -f <name>` has removed the container
+  and the next launch creates it anew.
 - **Bind mounts** use compose `host:container[:mode]` syntax; a relative host path resolves
   against the hive.yaml's directory, an absolute path and a named volume pass through.
 - **`args`** is a raw passthrough for anything not modelled first-class (`--network host`,
   `-w /app`, `--user 1000`, `--gpus all`, …).
 - The container name defaults to `adi-<service>` (unsafe characters mapped to `-`);
   override with `docker.name`.
-
-Caveat: if a container ignores SIGTERM past the shutdown grace period, adi-hive `SIGKILL`s
-the `docker run` process group but the daemon-managed container may linger — the next
-launch's `docker rm -f` reclaims the name.
 
 ## How it fits
 

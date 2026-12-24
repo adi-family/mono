@@ -80,8 +80,9 @@ The fields that matter:
 - **`start`** — `always` | `on-demand`. Defaults to **on-demand** for any service with a
   `proxy.host`, and to `always` for one without — see [On-demand start and
   idle-stop](#on-demand-start-and-idle-stop).
-- **`idle_stop`** — how long an on-demand service may sit unvisited before it's stopped: `1h`,
-  `30m`, `90s`, or a bare number of seconds. Default `1h`; meaningless for an `always` service.
+- **`idle_stop`** — how long an on-demand service may go without a request or an open connection
+  before it's stopped: `1h`, `30m`, `90s`, or a bare number of seconds. Default `1h`; meaningless
+  for an `always` service.
 - **`stop_grace`** — on-demand only: how long an idle stop waits between `SIGTERM` and `SIGKILL`
   before it escalates. Default `30s`.
 
@@ -218,18 +219,27 @@ A service with a `proxy.host` is **on-demand by default**: nothing is launched a
 purely as a route until the first request arrives. That request both starts the process (if it's
 down) and stamps the activity clock that keeps it up; a visit is the only thing that ever wakes
 it. A service's own startup counts as activity too, so a boot that takes a minute isn't mistaken
-for a minute of silence and stopped before it has answered anything.
+for a minute of silence and stopped before it has answered anything. And a connection counts for as
+long as it stays open, so a page with a WebSocket keeps its service up. (One that comes in from
+another machine over the mesh counts only when it opens.)
 
-Once `idle_stop` passes with no request, the service is stopped with a `SIGTERM` — giving it
-`stop_grace` to finish what it's doing before a `SIGKILL` — and left **idle-stopped**, not gone:
-the next visit starts a fresh process. A request landing inside that grace window cancels the
-stop and keeps the same process running, provided it's still answering; one that has already gone
-too far to serve is let go and restarted instead, at the cost of one more cold start.
+Once `idle_stop` passes with neither a request nor an open connection, the service is stopped with
+a `SIGTERM` — giving it `stop_grace` to finish what it's doing before a `SIGKILL` — and left
+**idle-stopped**, not gone: the next visit starts a fresh process. A request landing inside that
+grace window cancels the stop and keeps the same process running, provided it's still answering.
+One that has already gone too far to serve still gets the rest of `stop_grace` to finish, and a
+fresh one starts as soon as it's gone.
 
 For an on-demand service, **`restart:` is simply not read**: the request is the restart policy —
 a process that exits on its own, cleanly or not, is idle-stopped, and the next visitor gets a
 fresh one. Setting `restart: always` on an on-demand service changes nothing about it; that field
 only governs `always` services, below.
+
+A start that fails holds the next one back: by 500ms at first, then by twice as long each time, up
+to 30 seconds. A visit in the meantime is remembered. Failed means that the command couldn't be
+run, or that it exited, cleanly or not, before its port had been answering for 10 seconds, however
+long it took to get there. A run that stays up clears the wait, and so does changing the service's
+entry in `hive.yaml`.
 
 Both windows are configurable per service and both are optional — this excerpt, trimmed from the
 crate's own shipped example config, sets both explicitly on an otherwise ordinary service:
@@ -298,10 +308,14 @@ container's own process, so its application output never reaches a hive log at a
   `ports-manager.get(...)` reservation is idempotent per `(service, key)`, so re-reading the same
   config never grants a second port for the same key.
 - **A runner exits immediately:** for an on-demand service this is not a crash loop by design —
-  the process is simply idle-stopped again, and the next visit starts a fresh one; there is no
-  standing failure signal beyond that one request failing. For an `always` service, confirm
-  `restart:` isn't `no`, and check for a "relaunching runner" warning in the daemon's log — the
-  backoff between attempts grows if it keeps failing.
+  the process is simply idle-stopped again, and the next visit starts a fresh one, once [the wait
+  after a failed start](#on-demand-start-and-idle-stop) is over. Look in the daemon's log for the
+  warning `on-demand runner did not stay up; holding the next start back`: its `reason` says how
+  the runner ended, and its `delay` how long the next start waits. A command that can't be run at
+  all, because its `working_dir` is gone for one, is `failed to spawn on-demand runner`, and a
+  service that crashes after it has been up is `on-demand runner went down; the next request starts
+  it again`. For an `always` service, confirm `restart:` isn't `no`, and check for a "relaunching
+  runner" warning in the same log — the backoff between attempts grows if it keeps failing.
 - **A `start:`/`restart:` typo doesn't error:** an unrecognized `start:` value is read as `always`
   (never silently never-running), and an unrecognized `restart:` value is read as `on-failure`.
   Both fail toward the safer misreading rather than a parse error, so a typo costs a moment of

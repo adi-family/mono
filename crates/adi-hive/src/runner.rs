@@ -11,7 +11,8 @@
 //! A [`StartPolicy::OnDemand`](crate::config::StartPolicy::OnDemand) service is supervised by a
 //! second state machine ([`supervise_on_demand`]) over the same spawn, stop and backoff primitives:
 //! it launches nothing until the front door reports a request for it, and stops it again once its
-//! idle window passes without one. See [`crate::demand`] for the state the two halves share.
+//! idle window has passed with neither a request nor an open connection. See [`crate::demand`] for
+//! the state the two halves share.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -299,7 +300,8 @@ fn how_it_ended(status: std::process::ExitStatus) -> String {
 }
 
 /// Supervise one **on-demand** runner: nothing is launched until the front door reports a request
-/// for this service, and the process is stopped again once none has arrived for `spec.idle_stop`.
+/// for this service, and the process is stopped again once it has been [idle](Handle::idle_for) for
+/// `spec.idle_stop`.
 ///
 /// `restart:` is deliberately not read here. For an on-demand service the *request* is the restart
 /// policy: a process that exits on its own — cleanly or not — leaves the service idle-stopped, and
@@ -439,7 +441,7 @@ enum Awake {
     Shutdown,
     /// The process exited on its own: whether that was a success, and how it ended in words.
     Exited { cleanly: bool, reason: String },
-    /// Nobody has asked for it for its idle window.
+    /// Nobody has used it for its idle window.
     Idle,
 }
 
@@ -472,7 +474,7 @@ enum Ended {
 }
 
 /// Watch a running on-demand service until it exits, the hive stops, or its idle window passes
-/// without a request.
+/// without anybody using it.
 ///
 /// The tick does double duty: while the service is still coming up it probes the port, so the phase
 /// flips to [`Phase::Running`] — and the holding page turns into the real service — as soon as
@@ -898,20 +900,36 @@ mod tests {
         (Supervisor::start(specs, Arc::clone(&demand)), demand)
     }
 
-    /// Wait for a service to reach `phase`, up to a second — the tests drive real processes, so
-    /// every assertion about them is an assertion about something that has to *happen*.
+    /// How long something that a real process has to do first may take. It only decides how long a
+    /// broken test takes to say so.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// The pause between two looks at something that a real process has to do first.
+    ///
+    /// A paused clock keeps to real time in here, or minutes would pass on it while a process does
+    /// the work of a moment. It gets ahead only where a test sleeps.
+    async fn before_looking_again() {
+        let pause = Duration::from_millis(10);
+        let looked = Instant::now();
+        tokio::time::sleep(pause).await;
+        std::thread::sleep(pause.saturating_sub(looked.elapsed()));
+    }
+
+    /// Wait for a service to reach `phase` — the tests drive real processes, so every assertion
+    /// about them is an assertion about something that has to *happen*.
+    ///
+    /// It has to be a phase that lasts for longer than [`PATIENCE`]. A shorter one can be over
+    /// before a busy machine gets to look.
     async fn wait_for_phase(demand: &Demand, name: &str, phase: Phase) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
-            if demand.phase(name) == Some(phase) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let deadline = Instant::now() + PATIENCE;
+        while demand.phase(name) != Some(phase) {
+            assert!(
+                Instant::now() < deadline,
+                "{name} never reached {phase:?} (it is {:?})",
+                demand.phase(name)
+            );
+            before_looking_again().await;
         }
-        panic!(
-            "{name} never reached {phase:?} (it is {:?})",
-            demand.phase(name)
-        );
     }
 
     /// Wait for a runner's own evidence that it ran: the file its command appends to on start.
@@ -922,7 +940,7 @@ mod tests {
     /// Reading the file the moment the phase says Running is a race, and a loaded machine loses
     /// it.
     async fn wait_for_contents(path: &std::path::Path, want: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             let found = std::fs::read_to_string(path).unwrap_or_default();
             if found == want {
@@ -933,7 +951,19 @@ mod tests {
                 "{} never became {want:?} (it is {found:?})",
                 path.display(),
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            before_looking_again().await;
+        }
+    }
+
+    /// Wait for anything else that a real process has to do first.
+    async fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            before_looking_again().await;
         }
     }
 
@@ -1036,17 +1066,13 @@ mod tests {
 
     /// The idle stop, and the shape of it the operator asked for: `SIGTERM` first, and the service
     /// left idle-stopped rather than gone — a later request brings it back.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_idle_service_is_stopped_with_a_signal_and_starts_again_on_the_next_request() {
         let dir = scratch("idle");
+        let minute = Duration::from_secs(60);
         let spec = RunnerSpec {
             working_dir: dir.clone(),
-            ..on_demand(
-                "web",
-                "printf x >> starts; sleep 30",
-                Duration::from_millis(150),
-                Duration::from_secs(5),
-            )
+            ..on_demand("web", "printf x >> starts; sleep 30", minute, minute)
         };
         let (sup, demand) = supervisor(vec![spec]);
 
@@ -1056,7 +1082,9 @@ mod tests {
         // start that was signalled before it ever wrote is not the first of the two starts this
         // is counting.
         wait_for_contents(&dir.join("starts"), "x").await;
-        // Nothing asks for it again, so its idle window runs out.
+        // Nothing asks for it again, so its idle window runs out. That it is gone long before its
+        // grace window is over shows that the signal was enough.
+        tokio::time::sleep(minute).await;
         wait_for_phase(&demand, "web", Phase::IdleStopped).await;
 
         demand.touch("web");
@@ -1064,6 +1092,7 @@ mod tests {
         // "xx": a second visit starts a second process, rather than finding the first one.
         wait_for_contents(&dir.join("starts"), "xx").await;
 
+        tokio::time::resume();
         sup.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1073,23 +1102,29 @@ mod tests {
     ///
     /// The runner ignores `SIGTERM` (`trap ""`), which is how the test can be *sure* it is still
     /// alive inside the grace window — a real service would be finishing a request there.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_request_during_the_grace_window_cancels_the_stop() {
         let dir = scratch("rescue");
+        let (grace, minute) = (Duration::from_secs(30), Duration::from_secs(60));
         let spec = RunnerSpec {
             working_dir: dir.clone(),
             ..on_demand(
                 "web",
-                "trap '' TERM; printf x >> starts; while :; do sleep 0.05; done",
-                Duration::from_millis(150),
-                // Long enough that the test does the interrupting, not the clock.
-                Duration::from_secs(10),
+                "trap '' TERM; echo $$ >> starts; while :; do sleep 0.05; done",
+                minute,
+                grace,
             )
         };
         let (sup, demand) = supervisor(vec![spec]);
 
         demand.touch("web");
-        wait_for_phase(&demand, "web", Phase::Running).await;
+        // Once it has written its pid down, it ignores the signal as well.
+        let started = || {
+            let starts = std::fs::read_to_string(dir.join("starts")).ok()?;
+            starts.strip_suffix('\n')?.parse::<u32>().ok()
+        };
+        let pid = wait_for("the start", started).await;
+        tokio::time::sleep(minute).await;
         wait_for_phase(&demand, "web", Phase::Draining).await;
 
         // A visitor arrives while the service is draining.
@@ -1097,12 +1132,14 @@ mod tests {
         wait_for_phase(&demand, "web", Phase::Running).await;
 
         // And it is the *same* process: the escalation was cancelled, not survived by a new one.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(grace).await;
+        assert_eq!(demand.phase("web"), Some(Phase::Running));
         assert_eq!(
-            std::fs::read_to_string(dir.join("starts")).expect("the start log"),
-            "x",
+            started(),
+            Some(pid),
             "the rescued service must not have been restarted"
         );
+        assert!(adi_osext::pid_alive(pid), "or killed");
 
         sup.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1119,8 +1156,7 @@ mod tests {
         };
         let (sup, demand) = supervisor(vec![spec]);
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(dir.join("started").exists(), "started with the hive");
+        wait_for_contents(&dir.join("started"), "x").await;
         assert_eq!(demand.phase("web"), None, "not an on-demand service");
         assert!(
             !demand.touch("web"),
@@ -1231,25 +1267,6 @@ echo "stopped $VERSION" >> log
             let _ = std::process::Command::new("/bin/kill")
                 .arg(pid.to_string())
                 .status();
-        }
-
-        /// Poll for something a real process has to do first. The budget only decides how long a
-        /// broken test takes to say so.
-        ///
-        /// A paused clock keeps to real time in here, or minutes would pass on it while a process
-        /// does the work of a moment. It gets ahead only where a test sleeps.
-        async fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-            let pause = Duration::from_millis(10);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                if let Some(found) = look() {
-                    return found;
-                }
-                let looked = Instant::now();
-                assert!(looked < deadline, "never happened: {what}");
-                tokio::time::sleep(pause).await;
-                std::thread::sleep(pause.saturating_sub(looked.elapsed()));
-            }
         }
 
         /// Two instances of one service must never overlap: the new one fails on the port the old

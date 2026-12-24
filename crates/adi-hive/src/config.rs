@@ -118,9 +118,10 @@ pub struct ServiceSpec {
     /// a [`proxy.host`](ServiceProxy::host), and `always` for one without. See [`StartPolicy`].
     #[serde(default)]
     pub start: Option<String>,
-    /// How long an **on-demand** service may go without a request before it is stopped
-    /// (`1h`, `30m`, `90s`, or a bare number of seconds). Defaults to [`DEFAULT_IDLE_STOP`];
-    /// meaningless for an `always` service, which is never stopped for being quiet.
+    /// How long an **on-demand** service may go without a request or an open connection before it
+    /// is stopped (`1h`, `30m`, `90s`, or a bare number of seconds). Defaults to
+    /// [`DEFAULT_IDLE_STOP`]; meaningless for an `always` service, which is never stopped for being
+    /// quiet.
     #[serde(default)]
     pub idle_stop: Option<String>,
     /// How long an idle stop waits after the `SIGTERM` before it escalates to `SIGKILL`, in the
@@ -176,9 +177,10 @@ pub struct Recreate {
 pub struct Runner {
     #[serde(default)]
     pub script: Option<Script>,
-    /// Run the service as a Docker container instead of a host process. Compiled to a
-    /// foreground `docker run` command the ordinary supervisor drives — so restart, backoff,
-    /// hot-reload, and shutdown work identically to a script runner. See [`Docker`].
+    /// Run the service as a Docker container instead of a host process. Compiled to a command that
+    /// starts the container and waits for its end, which the ordinary supervisor drives — so
+    /// restart and backoff work as they do for a script runner. Stopping it ends that command and
+    /// not the container. See [`Docker`].
     #[serde(default)]
     pub docker: Option<Docker>,
 }
@@ -305,7 +307,7 @@ impl ServiceSpec {
             .map(|proxy| route_key(&proxy.host, proxy.path.as_deref()))
     }
 
-    /// How long this service may sit unvisited before an idle stop (on-demand only).
+    /// How long this service may sit unused before an idle stop (on-demand only).
     fn idle_stop(&self) -> Duration {
         duration_or(self.idle_stop.as_deref(), DEFAULT_IDLE_STOP)
     }
@@ -361,7 +363,7 @@ pub enum StartPolicy {
     /// receiver, or anything polled by something other than a browser has to say.
     Always,
     /// Not started at boot. The front door starts it when a request arrives for its host, and it
-    /// is stopped again once no request has arrived for its idle window.
+    /// is stopped again once nobody has used it for its idle window.
     #[default]
     OnDemand,
 }
@@ -419,10 +421,10 @@ impl StartPolicy {
     }
 }
 
-/// How long an on-demand service sits without a request before it is stopped, when its
-/// `idle_stop` says nothing. An hour: long enough that a page left open in a background tab, or a
-/// lunch break, does not cost a cold start; short enough that a service nobody came back to is not
-/// still running that evening.
+/// How long an on-demand service sits without a request or an open connection before it is stopped,
+/// when its `idle_stop` says nothing. An hour: long enough that a page left open in a background
+/// tab, or a lunch break, does not cost a cold start; short enough that a service nobody came back
+/// to is not still running that evening.
 pub const DEFAULT_IDLE_STOP: Duration = Duration::from_hours(1);
 
 /// How long an idle stop waits between the `SIGTERM` and the `SIGKILL`, when `stop_grace` says
@@ -639,9 +641,9 @@ impl Hive {
                           "runner declares both `docker` and `script`; declare exactly one — skipping");
                     continue;
                 }
-                // A container runner compiles to one foreground `docker run` command the ordinary
-                // supervisor drives; all container state lives in `run`, so the env is empty (the
-                // container's env is baked into the command's `-e` flags).
+                // A container runner compiles to one command the ordinary supervisor drives; all
+                // container state lives in `run`, so the env is empty (the container's env is baked
+                // into the command's `-e` flags).
                 (Some(docker), None) => RunnerSpec {
                     name: name.clone(),
                     run: docker.command_line(name, svc, ports, dir),

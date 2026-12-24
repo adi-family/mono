@@ -731,9 +731,9 @@ fn record_proxy_access(
 /// head is no such case, and [`MAX_HEAD`] does not apply: passed on without the rewrite, it would
 /// invite the client's next request down this socket.
 ///
-/// Public for the same reason [`Router`] is: the mesh gateway splices a carved host too, from the
-/// other side of the machine, and a second implementation of this rewrite would be a second set of
-/// rules to keep in step.
+/// Public for the mesh gateway, which carries one request per stream whoever owns the host, and so
+/// sends every answer but a `101` through here. A second implementation of this rewrite would be a
+/// second set of rules to keep in step.
 ///
 /// # Errors
 /// Any read or write error on either side.
@@ -881,11 +881,7 @@ const REUSE_HEADERS: [&[u8]; 3] = [b"connection", b"keep-alive", b"proxy-connect
 /// Whether the client is asking to leave HTTP behind on this connection (a WebSocket handshake, or
 /// any other `Upgrade`). Read from both spellings: the `Upgrade` header, and `upgrade` listed as a
 /// token in `Connection`.
-///
-/// Public because the mesh gateway must exempt exactly the same requests it does — see
-/// [`forward_closing_response_head`].
-#[must_use]
-pub fn is_upgrade_request(head: &[u8]) -> bool {
+fn is_upgrade_request(head: &[u8]) -> bool {
     let text = String::from_utf8_lossy(head);
     for line in text.split("\r\n") {
         if line.is_empty() {
