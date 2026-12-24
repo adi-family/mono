@@ -16,6 +16,7 @@ Config (store)  ──►  ~/.adi/mono                (one dir; honors $ADI_DIR,
   └─ module("hive")  ──►  ~/.adi/mono/hive       (a settings *directory*)
        ├─ file::<T>("settings.toml")             typed TOML config: load / default / create / save
        └─ raw_path / read_raw / write_raw        raw file storage (the module owns the format)
+          create_raw                             the same, but it never replaces a file
 ```
 
 - **A module is always a directory.** `store.module("hive")` is a handle to

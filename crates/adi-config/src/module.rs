@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::file::ConfigFile;
-use crate::fsutil::atomic_write;
+use crate::fsutil::{atomic_write, create_new};
 
 /// A handle to a module's settings directory. Cheap to clone; creates nothing on
 /// disk until a write happens (or [`ensure_dir`](Self::ensure_dir) is called).
@@ -104,6 +104,25 @@ impl Module {
         Ok(())
     }
 
+    /// Create a raw file named `name` with `bytes` in it, creating the module dir. When there is
+    /// one already, it is left as it is and the answer is `Ok(false)`.
+    ///
+    /// For what is made up on first use and must not change after, such as a key. Looking for the
+    /// file and then calling [`write_raw`](Self::write_raw) lets two first users each keep a key of
+    /// their own, only one of which is on disk. With this, one of them is told `true`, whatever
+    /// thread or process it runs in, and the others can read what it wrote.
+    ///
+    /// The file never exists without its contents, except on a filesystem that has no hard links.
+    /// There [`read_raw`](Self::read_raw) can find it empty just after somebody created it: take
+    /// that for a file that is not there yet and call this, which returns `Ok(false)` once the
+    /// contents are in. One that is still empty after a second is not going to be filled.
+    ///
+    /// # Errors
+    /// [`Error::Io`](crate::Error::Io) if the directory or file cannot be written.
+    pub fn create_raw(&self, name: &str, bytes: &[u8]) -> Result<bool> {
+        Ok(create_new(&self.raw_path(name), bytes)?)
+    }
+
     /// Every raw file in this module directory whose extension is `ext`, in filesystem order.
     /// A missing module directory is an empty list — a store nothing has written to yet is not an
     /// error. The listing half of [`raw_path`](Self::raw_path), for a module that keeps a
@@ -177,6 +196,21 @@ mod tests {
         );
         assert!(module.remove_raw("blob.bin").expect("remove"));
         assert_eq!(module.read_raw("blob.bin").expect("read again"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_raw_never_replaces_a_file() {
+        let dir = scratch("create");
+        let _ = std::fs::remove_dir_all(&dir);
+        let module = Module::new(dir.clone());
+
+        assert!(module.create_raw("id.key", b"first").expect("create"));
+        assert!(!module.create_raw("id.key", b"second").expect("again"));
+        assert_eq!(
+            module.read_raw("id.key").expect("read"),
+            Some(b"first".to_vec())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

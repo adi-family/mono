@@ -60,6 +60,9 @@ impl RelayIdentity {
 /// prove this request came from the node" and "can read this node's inbox" one capability,
 /// which is exactly the mistake to avoid.
 ///
+/// However many callers find no keys at the same moment, in this process or another, they all
+/// return the same pair.
+///
 /// # Errors
 /// Fails if either key file exists but is not exactly 32 bytes, or on any store I/O error.
 pub fn load_or_create() -> anyhow::Result<RelayIdentity> {
@@ -81,18 +84,38 @@ pub fn load_or_create_in(store: &Config) -> anyhow::Result<RelayIdentity> {
 }
 
 fn load_or_create_32(module: &adi_config::Module, file: &str) -> anyhow::Result<[u8; 32]> {
-    if let Some(bytes) = module.read_raw(file)? {
-        return bytes.as_slice().try_into().map_err(|_| {
-            anyhow::anyhow!(
-                "key at {} is {} bytes, expected 32",
-                module.raw_path(file).display(),
-                bytes.len()
-            )
-        });
+    if let Some(key) = load_32(module, file)? {
+        return Ok(key);
     }
     let key = generate_32();
-    module.write_raw(file, &key)?;
-    Ok(key)
+    if module.create_raw(file, &key)? {
+        return Ok(key);
+    }
+    // Another first user created the file since the read above, and the node's key is theirs.
+    load_32(module, file)?.with_context(|| {
+        format!(
+            "there is no key in {}: it is empty, or a link to a file that is missing",
+            module.raw_path(file).display()
+        )
+    })
+}
+
+/// The key in `file`, or `None` when there is no such file or, as [`create_raw`] can leave it for
+/// a moment, nothing in it yet.
+///
+/// [`create_raw`]: adi_config::Module::create_raw
+fn load_32(module: &adi_config::Module, file: &str) -> anyhow::Result<Option<[u8; 32]>> {
+    let Some(bytes) = module.read_raw(file)?.filter(|bytes| !bytes.is_empty()) else {
+        return Ok(None);
+    };
+    let key = bytes.as_slice().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "key at {} is {} bytes, expected 32",
+            module.raw_path(file).display(),
+            bytes.len()
+        )
+    })?;
+    Ok(Some(key))
 }
 
 /// A fresh 256-bit key from the OS CSPRNG — the same primitive `adi-mesh::devicekey` uses, kept
@@ -127,6 +150,44 @@ mod tests {
         let second = load_or_create_in(&store).expect("reload");
         assert_eq!(first.signing.to_bytes(), second.signing.to_bytes());
         assert_eq!(first.sealing.to_bytes(), second.sealing.to_bytes());
+    }
+
+    /// The first boot of a panel: the webhook poller's task and the OAuth flow registry both load
+    /// the pair, and neither finds one.
+    #[test]
+    fn first_users_at_the_same_moment_all_hold_the_pair_on_disk() {
+        const USERS: usize = 8;
+        for round in 0..10 {
+            let store = scratch(&format!("together-{round}"));
+            let start = std::sync::Barrier::new(USERS);
+            let loaded: Vec<RelayIdentity> = std::thread::scope(|scope| {
+                let users: Vec<_> = (0..USERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            load_or_create_in(&store).expect("load or create")
+                        })
+                    })
+                    .collect();
+                users
+                    .into_iter()
+                    .map(|user| user.join().expect("a first user"))
+                    .collect()
+            });
+            let on_disk = load_or_create_in(&store).expect("reload");
+            let strays = loaded
+                .iter()
+                .filter(|id| {
+                    id.signing.to_bytes() != on_disk.signing.to_bytes()
+                        || id.sealing.to_bytes() != on_disk.sealing.to_bytes()
+                })
+                .count();
+            assert_eq!(
+                strays, 0,
+                "round {round}: {strays} of {USERS} first users hold a key the store does not"
+            );
+            let _ = std::fs::remove_dir_all(store.root());
+        }
     }
 
     #[test]
@@ -170,6 +231,21 @@ mod tests {
         }
     }
 
+    /// The keys were moved to a volume that is not mounted right now, say. A new key in place of
+    /// the link would cut the node off from everything registered with the old one.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_key_file_is_an_error_and_is_not_replaced() {
+        let store = scratch("dangling");
+        let module = store.module(MODULE);
+        module.ensure_dir().expect("module dir");
+        let link = module.raw_path(SIGNING_KEY_FILE);
+        std::os::unix::fs::symlink(module.raw_path("elsewhere.key"), &link).expect("link");
+        assert!(load_or_create_in(&store).is_err());
+        assert!(link.is_symlink(), "the link was replaced");
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
     #[test]
     fn a_wrong_length_key_file_is_rejected_not_rotated() {
         let store = scratch("wrong-length");
@@ -178,5 +254,18 @@ mod tests {
             .write_raw(SIGNING_KEY_FILE, &[7u8; 16])
             .expect("write a bad key file");
         assert!(load_or_create_in(&store).is_err());
+    }
+
+    #[test]
+    fn an_empty_key_file_is_rejected_not_rotated() {
+        let store = scratch("empty");
+        let module = store.module(MODULE);
+        module.write_raw(SIGNING_KEY_FILE, b"").expect("write");
+        assert!(load_or_create_in(&store).is_err());
+        assert_eq!(
+            module.read_raw(SIGNING_KEY_FILE).expect("read"),
+            Some(Vec::new())
+        );
+        let _ = std::fs::remove_dir_all(store.root());
     }
 }

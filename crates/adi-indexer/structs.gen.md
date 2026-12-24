@@ -4,7 +4,7 @@
 
 > The code indexer: tree-sitter parsing into a per-project SQLite index of files, symbols, and the call graph, searchable by name (FTS5), by path, or by meaning (jina code embeddings over a usearch vector index). Pure library — `adi-mono indexer` is its CLI.
 
-81 structs · 11 enums · 3 type aliases across 42 files.
+82 structs · 11 enums · 3 type aliases across 42 files.
 
 ## Index
 
@@ -38,7 +38,7 @@
 - [`src/lang/typescript.rs`](#srclangtypescriptrs) — `TypeScriptAnalyzer`
 - [`src/lib.rs`](#srclibrs) — `Indexer`
 - [`src/migrations/runner.rs`](#srcmigrationsrunnerrs) — `SqlMigration`
-- [`src/open_tests.rs`](#srcopen_testsrs) — `SmallEmbedder`, `Model`
+- [`src/open_tests.rs`](#srcopen_testsrs) — `SmallEmbedder`, `Model`, `Reopened`
 - [`src/parser/treesitter/analyzers/base.rs`](#srcparsertreesitteranalyzersbasers) — `AnalyzerBase`
 - [`src/parser/treesitter/analyzers/generic.rs`](#srcparsertreesitteranalyzersgenericrs) — `GenericAnalyzer`
 - [`src/parser/treesitter/mod.rs`](#srcparsertreesittermodrs) — `TreeSitterParser`
@@ -836,11 +836,27 @@ struct SmallEmbedder;
 
 ### struct `Model`
 
-An embedder of any model and width, for the tests where the one an index is reopened with is not the one that built it.
+An embedder of any model and width, which dies once it has answered `left` calls.
 
 ```rust
 #[derive(Debug)]
-struct Model(&'static str, u32);
+struct Model {
+    name: &'static str,
+    dimensions: u32,
+    left: AtomicUsize,
+}
+```
+
+### struct `Reopened`
+
+A project that is opened with one model after another.
+
+```rust
+struct Reopened {
+    dir: tempfile::TempDir,
+    cache: tempfile::TempDir,
+    runtime: tokio::runtime::Runtime,
+}
 ```
 
 ---
