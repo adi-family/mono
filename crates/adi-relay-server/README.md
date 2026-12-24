@@ -158,13 +158,15 @@ JSON throughout, snake_case fields. Every non-2xx response:
 Codes: `bad_signature`, `stale_timestamp`, `replayed_nonce`, `unknown_key` (self-host: not in
 `authorized_keys`), `licence_lapsed` (register only), `rate_limited`, `payload_too_large`,
 `too_many_endpoints`, `not_found`, `forbidden` (delete: this endpoint belongs to a different key),
-`bad_request`, `not_implemented`.
+`bad_request`, `not_implemented`, `request_timeout`.
 
-The last two also answer a request whose body has no certain end, before any route sees it:
-`400 bad_request` to a `Content-Length` that isn't a number, to two that disagree, to one next to a
-`Transfer-Encoding`, and to broken chunks; `501 not_implemented` to any transfer coding other than
-`chunked`. A request that stops halfway has no effect and gets no answer, whether its connection
-closes or goes silent for 15 seconds. A chunked body has 60 seconds in all.
+The last three also answer a request before any route sees it. Two are for a body that has no certain
+end: `400 bad_request` to a `Content-Length` that isn't a number, to two that disagree, to one next to
+a `Transfer-Encoding`, and to broken chunks; `501 not_implemented` to any transfer coding other than
+`chunked`. `408 request_timeout` is for a request that arrives too slowly. Its head has 30 seconds in
+all. Its body then has 60 seconds in all, or as long as one of `max_body_bytes` needs at 16 KiB a
+second, if that is more: 128 seconds for 2 MiB. A request that stops halfway has no effect and gets
+no answer, whether its connection closes or goes silent for 15 seconds.
 
 ### `POST|GET|PUT|PATCH|DELETE /h/<endpoint-id>` — sender ingress, unauthenticated
 

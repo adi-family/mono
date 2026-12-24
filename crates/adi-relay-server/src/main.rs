@@ -1070,7 +1070,8 @@ Host: relay"
     }
 
     /// The other half of watching the socket: a connection that is merely quiet — every node's,
-    /// for the whole window — is not a hang-up, and its poll is still woken and answered.
+    /// for the whole window — is not a hang-up, and its poll is still woken and answered. Nor does
+    /// it run into the limits on how long a request may take to arrive: this one has arrived.
     #[tokio::test]
     async fn a_parked_poll_whose_client_is_still_waiting_is_woken_and_answered() {
         let relay = Relay::start().await;
@@ -1091,6 +1092,12 @@ Host: relay"
         let (mut client, _handler) = relay
             .request(&signed_head(&signing, "GET", "/v1/pull", b""))
             .await;
+        relay.parked().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(WINDOW_SECS / 2)).await;
+        tokio::time::resume();
+        // Once more round with nothing in the queue. A limit that has run out would end the poll
+        // here, and could lose to the record that is queued next.
         relay.parked().await;
         let queued = routes::ingress(
             &relay.state,

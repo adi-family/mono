@@ -18,11 +18,18 @@ use crate::{Response, err};
 
 const MAX_HEAD: usize = 16 * 1024;
 
+/// How long a sender may send nothing. This bounds a single read, and a request can be stretched
+/// over as many reads as it has bytes, so its head and its body each have a limit in all as well.
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long a chunked body may take in all. [`READ_TIMEOUT`] bounds a single read, and with chunks
-/// around it a body can be stretched over far more reads than it has bytes.
-const CHUNKED_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a head may take in all. One of [`MAX_HEAD`] is in time at 550 bytes a second.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a body may take in all, unless [`body_timeout`] gives it longer.
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The slowest that the largest body allowed may come in, in bytes a second.
+const SLOWEST_BODY: u64 = 16 * 1024;
 
 /// The longest line that a chunk's size needs: the 16 digits of the biggest one, and a CRLF.
 const SIZE_LINE: usize = 16 + 2;
@@ -63,56 +70,43 @@ impl Request {
 
 /// Read one request, enforcing `max_body_bytes` on the body (the mode's own limit, not a fixed
 /// constant, since public and enterprise instances disagree on it). `Ok(None)` means either the
-/// peer closed while idle, or the request was refused, because its body is over the limit or its
-/// end cannot be told. A refusal is answered inline here, without waiting for the rest of the body,
-/// rather than left to the caller: the alternative (bailing with an `Err` and leaving the
-/// connection to just close) is indistinguishable from a crash to the client, and over a reverse
-/// proxy (Caddy in front of this in every deployment) surfaces as a bare `502` instead.
+/// peer closed while idle, or the request was refused, because its body is over the limit, its end
+/// cannot be told, or it takes too long to arrive. A refusal is answered inline here, without
+/// waiting for the rest of the request, rather than left to the caller: the alternative (bailing
+/// with an `Err` and leaving the connection to just close) is indistinguishable from a crash to the
+/// client, and over a reverse proxy (Caddy in front of this in every deployment) surfaces as a bare
+/// `502` instead.
 ///
 /// A chunked body comes out decoded, and the headers then describe it as it is: with its length,
 /// and with no word of chunks that whoever replays the request would look for in it.
 ///
 /// # Errors
-/// I/O, a timeout, an oversized head, or a connection closed before the whole request arrived.
+/// I/O, a silent peer, an oversized head, or a connection closed before the whole request arrived.
 pub async fn read_request(
     stream: &mut TcpStream,
     max_body_bytes: u64,
 ) -> anyhow::Result<Option<Request>> {
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 2048];
-    let head_end = loop {
-        let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk)).await??;
-        if n == 0 {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            anyhow::bail!("connection closed mid-head");
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_head_end(&buf) {
-            break pos;
-        }
-        anyhow::ensure!(buf.len() <= MAX_HEAD, "request head too large");
+    let reading = read_head(stream, &mut buf);
+    let Ok(head) = tokio::time::timeout(HEAD_TIMEOUT, reading).await else {
+        let (method, path, _) = parse_head(&buf);
+        refuse(stream, &method, &path, &too_slow()).await?;
+        return Ok(None);
+    };
+    let Some(head_end) = head? else {
+        return Ok(None);
     };
 
     let (method, path, mut headers) = parse_head(&buf[..head_end]);
 
     let early = &buf[head_end + 4..]; // past the "\r\n\r\n"
     let incoming = BufReader::new(early.chain(&mut *stream));
-    let body = match read_body(&headers, incoming, max_body_bytes).await {
+    let reading = read_body(&headers, incoming, max_body_bytes);
+    let read = tokio::time::timeout(body_timeout(max_body_bytes), reading).await;
+    let body = match read.unwrap_or_else(|_| Err(BodyError::Refused(too_slow()))) {
         Ok(body) => body,
         Err(BodyError::Refused(refusal)) => {
-            // Only at debug, since anybody can have a request refused, and without its query, where a
-            // sender may have put a token.
-            let route = path.split('?').next().unwrap_or(&path);
-            tracing::debug!(
-                %method,
-                path = %route,
-                status = refusal.status,
-                answer = %refusal.body,
-                "refused a request"
-            );
-            refuse(stream, &refusal).await?;
+            refuse(stream, &method, &path, &refusal).await?;
             return Ok(None);
         }
         Err(BodyError::Lost(error)) => return Err(error),
@@ -131,6 +125,32 @@ pub async fn read_request(
         headers,
         body,
     }))
+}
+
+/// Read a head into `buf`, with whatever came right behind it, and say where it ends. `None` means
+/// that the peer closed without sending anything.
+async fn read_head(stream: &mut TcpStream, buf: &mut Vec<u8>) -> anyhow::Result<Option<usize>> {
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk)).await??;
+        if n == 0 {
+            anyhow::ensure!(buf.is_empty(), "connection closed mid-head");
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(end) = find_head_end(buf) {
+            return Ok(Some(end));
+        }
+        anyhow::ensure!(buf.len() <= MAX_HEAD, "request head too large");
+    }
+}
+
+/// How long a body may take in all on a relay that takes up to `max_body_bytes` of it. The
+/// 256 KiB of a public relay are in time for [`BODY_TIMEOUT`] at 4.3 KiB a second. A higher limit
+/// would leave its largest bodies ever less time for each byte, so from 960 KiB on they have as long
+/// as they need at [`SLOWEST_BODY`]: 128 s for 2 MiB.
+fn body_timeout(max_body_bytes: u64) -> Duration {
+    BODY_TIMEOUT.max(Duration::from_secs(max_body_bytes / SLOWEST_BODY))
 }
 
 /// Why there is no body to hand on.
@@ -164,6 +184,14 @@ fn too_large() -> BodyError {
     ))
 }
 
+fn too_slow() -> Response {
+    err(
+        408,
+        "request_timeout",
+        "the request did not arrive in the time that this relay gives it",
+    )
+}
+
 /// The body of a request with these `headers`, out of what is `incoming` after its head.
 ///
 /// A length that cannot be told is never taken for zero, nor a body that stops short for a whole
@@ -190,10 +218,7 @@ async fn read_body(
             Ok(body)
         }
         (None, Some(coding)) if coding.eq_ignore_ascii_case("chunked") => {
-            let decoding = read_chunks(&mut incoming, max_body_bytes);
-            tokio::time::timeout(CHUNKED_TIMEOUT, decoding)
-                .await
-                .map_err(anyhow::Error::from)?
+            read_chunks(&mut incoming, max_body_bytes).await
         }
         (None, Some(_)) => Err(BodyError::Refused(err(
             501,
@@ -299,11 +324,26 @@ async fn arrived(incoming: &mut (impl AsyncBufRead + Unpin)) -> anyhow::Result<&
     Ok(piece)
 }
 
-/// Answer a request that goes no further, then read and drop what its sender is still sending, up
-/// to [`MAX_UNREAD`] and [`READ_TIMEOUT`]. Closing a socket with bytes unread resets the
-/// connection, and a sender in the middle of its body would see that in place of the answer
+/// Log and answer a request that goes no further, then read and drop what its sender is still
+/// sending, up to [`MAX_UNREAD`] and [`READ_TIMEOUT`]. Closing a socket with bytes unread resets
+/// the connection, and a sender in the middle of its body would see that in place of the answer
 /// (RFC 9112 §9.6).
-async fn refuse(stream: &mut TcpStream, refusal: &Response) -> anyhow::Result<()> {
+async fn refuse(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    refusal: &Response,
+) -> anyhow::Result<()> {
+    // Only at debug, since anybody can have a request refused, and without its query, where a
+    // sender may have put a token.
+    let route = path.split('?').next().unwrap_or(path);
+    tracing::debug!(
+        %method,
+        path = %route,
+        status = refusal.status,
+        answer = %refusal.body,
+        "refused a request"
+    );
     write_json(stream, refusal.status, &refusal.body).await?;
     let mut unread = stream.take(MAX_UNREAD);
     let mut sink = tokio::io::sink();
@@ -423,6 +463,7 @@ fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -669,25 +710,130 @@ mod tests {
         }
     }
 
-    /// Every chunk is in time for [`READ_TIMEOUT`], and there could be ten thousand of them. The
-    /// clock is paused and both ends are in memory, so nothing here waits or races.
-    #[tokio::test(start_paused = true)]
-    async fn a_chunked_body_that_trickles_in_is_given_up_on() {
-        let (mut sender, incoming) = tokio::io::duplex(64);
-        let trickling = async {
-            loop {
-                sender.write_all(b"1\r\nx\r\n").await.expect("send");
-                tokio::time::sleep(READ_TIMEOUT / 2).await;
-            }
-        };
-        let headers = chunked();
+    /// Have a sender write each of `pieces` when it is due on a paused clock, and stay until it has
+    /// an answer or the relay is done with it: what is read of its request, how long the relay took
+    /// over that, and what the sender is answered.
+    async fn paced<'a>(
+        pieces: impl Iterator<Item = (Duration, &'a [u8])>,
+        max_body_bytes: u64,
+    ) -> (anyhow::Result<Option<Request>>, Duration, String) {
+        let (sender, stream) = connection().await;
+        let stream = stream.into_std().expect("a std socket");
+        let relays_end = stream.try_clone().expect("a second handle");
+        let mut stream = TcpStream::from_std(stream).expect("a tokio socket");
+        let (mut answers, mut sends) = sender.into_split();
         let began = tokio::time::Instant::now();
-        let read = tokio::select! {
-            read = read_body(&headers, BufReader::new(incoming), 10_000) => read,
-            () = trickling => unreachable!("it never stops"),
+
+        let reading = async {
+            let read = read_request(&mut stream, max_body_bytes).await;
+            let took = began.elapsed();
+            let _ = stream.shutdown().await;
+            (read, took)
         };
-        assert!(matches!(read, Err(BodyError::Lost(_))), "{read:?}");
-        assert!(began.elapsed() < CHUNKED_TIMEOUT + READ_TIMEOUT);
+        let sending = async move {
+            for (due, piece) in pieces {
+                tokio::time::sleep_until(began + due).await;
+                sends.write_all(piece).await.expect("send");
+                // The clock runs on as soon as nobody has anything to do, and it knows nothing of
+                // bytes that are still on their way. So nobody gets a turn until they are there.
+                let mut there = vec![0; piece.len()];
+                while !matches!(relays_end.peek(&mut there), Ok(n) if n == piece.len()) {
+                    std::thread::yield_now();
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        let asking = async move {
+            let mut answer = String::new();
+            tokio::select! {
+                read = answers.read_to_string(&mut answer) => read.expect("read the answer"),
+                () = sending => unreachable!("it does not leave by itself"),
+            };
+            answer
+        };
+        let ((read, took), answer) = tokio::join!(reading, asking);
+        (read, took, answer)
+    }
+
+    /// A byte now and then is in time for [`READ_TIMEOUT`] every time, and with only that to stop
+    /// it, a request can be made to last for weeks.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_trickles_in_is_answered_408_once_its_time_is_up() {
+        const HEAD: &str = "POST /h/wh_x HTTP/1.1\r\n";
+        for (start, more, limit) in [
+            ("X-Note: ", "x", 30),
+            ("Content-Length: 10000\r\n\r\n", "x", 60),
+            ("Transfer-Encoding: chunked\r\n\r\n", "1\r\nx\r\n", 60),
+        ] {
+            let pieces = [HEAD, start].into_iter().chain(std::iter::repeat(more));
+            let every = Duration::from_millis(100);
+            let pieces = (0..)
+                .zip(pieces)
+                .map(|(i, piece)| (every * i, piece.as_bytes()));
+            let (read, took, answer) = paced(pieces, 10_000).await;
+
+            let read = read.map(|request| request.is_some());
+            assert!(
+                answer.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+                "{start:?}: {answer:?} after {took:?}, {read:?}"
+            );
+            assert!(answer.contains("request_timeout"), "{answer}");
+            assert!(matches!(read, Ok(false)), "{start:?}: {read:?}");
+            // The sender may stay a while after its answer, but not for as long as it likes.
+            let limit = Duration::from_secs(limit);
+            assert!(took >= limit, "{start:?}: only had {took:?}");
+            assert!(
+                took < limit + READ_TIMEOUT + every * 5,
+                "{start:?}: had {took:?}"
+            );
+        }
+    }
+
+    /// A client may open a connection ahead of the request it is for, and would take a 408 for the
+    /// answer to that request.
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_that_goes_silent_is_let_go_without_an_answer() {
+        for sent in [
+            None,
+            Some("POST /h/wh_x HTTP/1.1\r\n"),
+            Some("POST /h/wh_x HTTP/1.1\r\nContent-Length: 10\r\n\r\nhell"),
+        ] {
+            let pieces = sent.map(|sent| (Duration::ZERO, sent.as_bytes()));
+            let (read, took, answer) = paced(pieces.into_iter(), 10).await;
+            assert!(read.is_err(), "{sent:?}: {read:?}");
+            assert_eq!(answer, "", "{sent:?}");
+            assert!(took < READ_TIMEOUT * 2, "{sent:?}: held for {took:?}");
+        }
+    }
+
+    /// `bytes`, a KiB at a time, with the last of them due at `end`.
+    fn evenly(bytes: &[u8], end: Duration) -> impl Iterator<Item = (Duration, &[u8])> {
+        let pieces = bytes.chunks(1024);
+        let gaps = u32::try_from(pieces.len()).expect("a few") - 1;
+        (0..).map(move |i| end * i / gaps).zip(pieces)
+    }
+
+    /// The limits are there for whoever sends slowly on purpose. A sender on a very slow line is
+    /// within them, even with the largest head and the largest body that are allowed.
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_that_is_slow_but_steady_is_not_cut_off() {
+        for (max_body_bytes, limit) in [(256 << 10, 60), (2 << 20, 128)] {
+            let head = format!(
+                "POST /h/wh_x HTTP/1.1\r\nContent-Length: {max_body_bytes}\r\n{:X<16000}: x\r\n\r\n",
+                ""
+            );
+            let head_sent = Duration::from_secs(29);
+            let body = vec![b'b'; max_body_bytes];
+            let body_took = Duration::from_secs(limit - 1);
+            let body_pieces = evenly(&body, body_took).map(|(due, piece)| (head_sent + due, piece));
+            let pieces = evenly(head.as_bytes(), head_sent).chain(body_pieces);
+
+            let (read, took, answer) = paced(pieces, max_body_bytes as u64).await;
+            assert_eq!(answer, "", "{max_body_bytes}");
+            let request = read.expect("read").expect("a request");
+            assert_eq!(request.body.len(), max_body_bytes);
+            assert!(took >= head_sent + body_took, "{took:?}");
+        }
     }
 
     #[test]
