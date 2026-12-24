@@ -5,8 +5,8 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 /// The store module ports state lives under, and the raw registry file within it.
-const PORTS_MODULE: &str = "ports";
-const REGISTRY_FILE: &str = "registry.json";
+pub(crate) const PORTS_MODULE: &str = "ports";
+pub(crate) const REGISTRY_FILE: &str = "registry.json";
 
 /// Default allocatable range — the 8000s, where the mono dev services already sit.
 const DEFAULT_RANGE: RangeInclusive<u16> = 8000..=9999;

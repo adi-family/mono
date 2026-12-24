@@ -7,6 +7,7 @@ mod error;
 mod lock;
 mod probe;
 mod registry;
+mod siblings;
 mod template;
 
 use std::collections::HashSet;
@@ -58,7 +59,9 @@ impl Ports {
 
     /// Reserve a **static** port for `(service, key)`, persisting it. Idempotent: an existing
     /// lease is returned from a lock-free read of the registry, and the cross-process lock is
-    /// taken only when that read yields none.
+    /// taken only when that read yields none. A new lease avoids the ports other installs on
+    /// this machine have leased; an existing one is returned unchanged, even where it already
+    /// collides with one of theirs.
     ///
     /// # Errors
     /// Fails if the lock times out, the range is exhausted, or the registry I/O fails.
@@ -77,7 +80,7 @@ impl Ports {
         if let Some(port) = registry.get(service, key) {
             return Ok(port);
         }
-        let taken = registry.ports();
+        let taken = self.promised(&registry);
         let port = self.find_free(&taken)?;
         registry.insert(service, key, port);
         registry.save(&self.config.registry_path)?;
@@ -121,7 +124,7 @@ impl Ports {
     /// Fails if the range is exhausted or the registry cannot be read.
     pub fn allocate_dynamic(&self) -> Result<u16> {
         // Read-only: honor static leases without taking the write lock.
-        let taken = Registry::load(&self.config.registry_path)?.ports();
+        let taken = self.promised(&Registry::load(&self.config.registry_path)?);
         self.find_free(&taken)
     }
 
@@ -137,6 +140,16 @@ impl Ports {
     #[must_use]
     pub fn is_reserved(&self, port: u16) -> bool {
         self.config.is_reserved(port)
+    }
+
+    /// Every port already promised to a service: `registry`'s own leases plus those of the
+    /// other installs on this machine, which lease from the same range in registries of their
+    /// own. A stopped service's port is bindable, so its lease is all that keeps it from being
+    /// handed out again.
+    fn promised(&self, registry: &Registry) -> HashSet<u16> {
+        let mut ports = registry.ports();
+        ports.extend(siblings::leased_ports(&self.config.registry_path));
+        ports
     }
 
     /// Scan the range for the first port that is not reserved, not in `taken`, and bindable.
@@ -330,6 +343,59 @@ mod tests {
         let dynamic = ports.allocate_dynamic().expect("dynamic");
         assert_ne!(dynamic, reserved, "dynamic must not stomp a static lease");
         cleanup(&path);
+    }
+
+    /// Two installs laid out as `adi_config` lays them out: one store directory each under a
+    /// shared home, each with its own registry, both leasing from the same range.
+    fn sibling_installs() -> (Ports, Ports, PathBuf) {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let home = std::env::temp_dir().join(format!("adi-ports-home-{}-{n}", std::process::id()));
+        // A run that failed left its leases behind, and a recycled pid would read them back.
+        let _ = std::fs::remove_dir_all(&home);
+        let install = |store: &str| {
+            Ports::with_config(Config {
+                range: 8000..=9000,
+                reserved: vec![],
+                registry_path: home
+                    .join(store)
+                    .join("mono")
+                    .join("ports")
+                    .join("registry.json"),
+            })
+        };
+        (install(".adi"), install(".adi-dev"), home)
+    }
+
+    #[test]
+    fn reserve_skips_a_port_leased_by_a_sibling_install() {
+        let (release, dev, home) = sibling_installs();
+        // Nothing listens on the leased port, as with an on-demand service that is idle, so the
+        // bind probe would hand it out again.
+        let leased = release
+            .reserve("llm-gateway/backend", "http")
+            .expect("release reserves");
+        let other = dev
+            .reserve("channels/client", "http")
+            .expect("dev reserves");
+        assert_ne!(other, leased, "dev was handed a port release has leased");
+
+        let third = release
+            .reserve("demo/app", "http")
+            .expect("release reserves again");
+        assert_ne!(third, other, "release was handed a port dev has leased");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn dynamic_allocation_avoids_a_sibling_installs_lease() {
+        let (release, dev, home) = sibling_installs();
+        let leased = release
+            .reserve("llm-gateway/backend", "http")
+            .expect("release reserves");
+        let dynamic = dev.allocate_dynamic().expect("dynamic");
+        assert_ne!(dynamic, leased, "dynamic must not stomp a sibling's lease");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

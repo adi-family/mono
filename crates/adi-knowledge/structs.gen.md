@@ -4,7 +4,7 @@
 
 > The knowledge base: scoped collections of text notes, embedded for meaning-ranked search. Pure library — `adi-mono knowledge` is its CLI.
 
-40 structs · 3 enums · 3 type aliases across 11 files.
+41 structs · 3 enums · 3 type aliases across 11 files.
 
 ## Index
 
@@ -18,7 +18,7 @@
 - [`src/note.rs`](#srcnoters) — `Knowledge`, `EmbeddingState`, `NewKnowledge`, `KnowledgePatch`, `Filter`, `Hit`
 - [`src/scope.rs`](#srcscopers) — `Scope`, `BaseId`, `Access`, `Reader`
 - [`src/similarity.rs`](#srcsimilarityrs) — `SimilarNotesResult`, `SimilarPair`, `SimilarPairsResult`, `SimilarityPoint`, `SimilarityEdge`, `SimilarityMapResult`, `IndexedNote`, `CorpusCacheKey`, `SqliteBaseFingerprint`, `CachedCorpus`, `CacheEntry`, `TopKPair`, `RawNoteVectors`
-- [`src/tests.rs`](#srctestsrs) — `CountingEmbedder`, `BrokenEmbedder`
+- [`src/tests.rs`](#srctestsrs) — `CountingEmbedder`, `BrokenEmbedder`, `MeetingEmbedder`
 
 ---
 
@@ -714,5 +714,18 @@ An embedder that refuses — a machine with no model on disk and no network to f
 ```rust
 #[derive(Debug)]
 struct BrokenEmbedder;
+```
+
+### struct `MeetingEmbedder`
+
+Holds every `embed` call until `writers` of them are waiting, then lets them all through.
+
+```rust
+#[derive(Debug)]
+struct MeetingEmbedder {
+    writers: usize,
+    waiting: Mutex<usize>,
+    arrived: Condvar,
+}
 ```
 

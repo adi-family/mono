@@ -27,7 +27,7 @@ pub enum Error {
 ```rust
 struct Session {
     _master: Box<dyn portable_pty::MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     parser: Arc<Mutex<vt100::Parser>>,
     alive: Arc<AtomicBool>,

@@ -11,7 +11,8 @@ Every port it hands out avoids three things:
    never be disturbed — see the repo `CLAUDE.md`).
 2. **Ports already live on the machine** — probed by trying to `bind` them on
    loopback.
-3. **Ports it has already promised** — tracked static leases.
+3. **Ports already promised** — its own tracked static leases, and those of every other
+   install on the machine (see [Other installs](#other-installs-on-the-same-machine)).
 
 ## Two allocation modes
 
@@ -45,6 +46,26 @@ there as a raw file. Dynamic allocations are computed on the fly and never recor
 
 The `(service, key)` keys mirror `hive.yaml`'s `rollout.recreate.ports` slots
 (`http`, `db`, …), so a future integration can populate those ports from here.
+
+## Other installs on the same machine
+
+Every install (`~/.adi`, `~/.adi-dev`, `~/.adi-<flavour>`) keeps its own registry but
+leases from the same range, and a leased service that is stopped — every idle on-demand
+service — passes the bind probe. So an allocation also skips the ports leased in the
+registries beside its own: when the registry is at
+`<home>/<.adi*>/mono/ports/registry.json`, every other
+`<home>/.adi*/mono/ports/registry.json` is read, without its lock, and one that cannot be
+read is ignored. The siblings come from the registry path itself, never from `$HOME`, so a
+registry anywhere else — a test's temp directory, a hand-placed file — has none. A store
+directory left behind by an install that is gone still counts until it is deleted.
+
+What this does not do:
+
+- Move a lease that already collides with another install's. `reserve` keeps returning
+  it; `release` it and `reserve` again to get a port clear of both.
+- See a store directory that lives under a different parent.
+- Stop two installs that reserve for the first time at the same instant from agreeing on
+  a port: each takes only its own lock.
 
 ## Configuration
 
