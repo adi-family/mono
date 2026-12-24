@@ -269,8 +269,8 @@ export async function queryDiagnostics(
   });
   if (!response.ok) {
     const where = machine || "This machine";
-    // The node proxy can translate a remote 404/connection failure into a 502 with an
-    // actionable explanation. Preserve it instead of reducing every case to "Bad Gateway".
+    // The text says what to do about a node, which the status cannot: a node without this endpoint
+    // and one that is not paired are both a 404. The hints below are for an answer without a text.
     const detail: unknown = await response.json().catch(() => null);
     if (
       detail &&

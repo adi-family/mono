@@ -79,11 +79,18 @@ test("node routing preserves filters and pagination without sending machine as p
     await assert.rejects(queryDiagnostics({}, "../bad"), /valid paired machine/);
     globalThis.fetch = (async () => new Response("", { status: 404 })) as typeof fetch;
     await assert.rejects(queryDiagnostics({}, "node"), /node:.*Update ADI/);
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ error: "The node runs an older ADI. Update it first." }), {
-        status: 502,
-      })) as typeof fetch;
-    await assert.rejects(queryDiagnostics({}, "node"), /older ADI.*Update it first/);
+    // An older node lacks the endpoint. Panels older than the relay of its 404 send a 502.
+    for (const status of [404, 502]) {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            error:
+              "node has no /api/diagnostics/query endpoint — its adi is older than this one, so update it first",
+          }),
+          { status },
+        )) as typeof fetch;
+      await assert.rejects(queryDiagnostics({}, "node"), /older than this one, so update it first/);
+    }
   } finally {
     globalThis.fetch = original;
   }

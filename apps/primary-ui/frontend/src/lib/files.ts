@@ -115,8 +115,9 @@ export class FsRequestError extends Error {
 const NOT_A_FILE_MESSAGE = /^(?:[^\s:]+ answered 400:\s*)?not a file:/i;
 
 /**
- * Detect a "not a file" refusal from `/fs/read` or `/fs/read-binary`, whether returned directly
- * by the local node (`400`) or wrapped by the node proxy (`502`, `"<node> answered 400: not a file: ..."`).
+ * Detect a "not a file" refusal from `/fs/read` or `/fs/read-binary`. It is a `400`, from this
+ * machine or relayed from a paired node as `"<node> answered 400: not a file: ..."`. Panels older
+ * than that relay send the node's refusal in the same words as a `502`.
  */
 export function isNotAFileError(error: unknown): boolean {
   return (

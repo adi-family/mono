@@ -345,43 +345,46 @@ test("loadKnowledgeAgents reads agent names from the same narrow catalog", async
   assert.deepEqual(agents, [{ name: "solver" }, { name: "reviewer" }]);
 });
 
-test("treats viewer.rs 502 missing /api/graphql as remote unavailable and avoids repeat calls", async () => {
-  let graphqlFetches = 0;
-  globalThis.fetch = (async (input: string | URL | Request) => {
-    const url = String(input);
-    if (url.endsWith("/health")) {
+// The node proxy relays the 404 of a node that is too old. Older panels send it as a 502.
+for (const status of [404, 502]) {
+  test(`treats a ${status} for a missing /api/graphql as remote unavailable and avoids repeat calls`, async () => {
+    let graphqlFetches = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({ ok: true, service: "adi-app", version: "0.1.0", uptime_secs: 10 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      graphqlFetches += 1;
       return new Response(
-        JSON.stringify({ ok: true, service: "adi-app", version: "0.1.0", uptime_secs: 10 }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
+        JSON.stringify({
+          ok: false,
+          error:
+            "hetzner-adi has no /api/graphql endpoint — its adi is older than this one, so update it first",
+        }),
+        { status, headers: { "Content-Type": "application/json" } },
       );
-    }
-    graphqlFetches += 1;
-    return new Response(
-      JSON.stringify({
-        ok: false,
-        error:
-          "hetzner-adi has no /api/graphql endpoint — its adi is older than this one, so update it first",
-      }),
-      { status: 502, headers: { "Content-Type": "application/json" } },
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => graphqlRequest("hetzner-adi", HealthDocument),
+      (err: unknown) => {
+        assert.equal(isRemoteGraphqlUnavailable("hetzner-adi", err), true);
+        assert.equal(isRemoteGraphqlUnavailable(undefined, err), false);
+        return true;
+      },
     );
-  }) as typeof fetch;
 
-  await assert.rejects(
-    () => graphqlRequest("hetzner-adi", HealthDocument),
-    (err: unknown) => {
-      assert.equal(isRemoteGraphqlUnavailable("hetzner-adi", err), true);
-      assert.equal(isRemoteGraphqlUnavailable(undefined, err), false);
-      return true;
-    },
-  );
-
-  // Second call within TTL short-circuits without hitting the network again.
-  await assert.rejects(
-    () => graphqlRequest("hetzner-adi", HealthDocument),
-    (err: unknown) => isRemoteGraphqlUnavailable("hetzner-adi", err),
-  );
-  assert.equal(graphqlFetches, 1);
-});
+    // Second call within TTL short-circuits without hitting the network again.
+    await assert.rejects(
+      () => graphqlRequest("hetzner-adi", HealthDocument),
+      (err: unknown) => isRemoteGraphqlUnavailable("hetzner-adi", err),
+    );
+    assert.equal(graphqlFetches, 1);
+  });
+}
 
 // What `crates/adi-app/src/node.rs` answers when a forwarded request dies between this machine and
 // the node. reqwest appends the URL it was sending to, so this text names the path just as the
@@ -403,8 +406,10 @@ test("a live frame says a node has no /api/graphql for a refusal, not for a fail
 
   const refused =
     "hetzner-adi has no /api/graphql endpoint — its adi is older than this one, so update it first";
-  assert.equal(isRemoteGraphqlUnavailableFrame("hetzner-adi", 502, refused), true);
-  assert.equal(isRemoteGraphqlUnavailableFrame(undefined, 502, refused), false);
+  for (const status of [404, 502]) {
+    assert.equal(isRemoteGraphqlUnavailableFrame("hetzner-adi", status, refused), true);
+    assert.equal(isRemoteGraphqlUnavailableFrame(undefined, status, refused), false);
+  }
   assert.equal(
     isRemoteGraphqlUnavailableFrame(
       "hetzner-adi",

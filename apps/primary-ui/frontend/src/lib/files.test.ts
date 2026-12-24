@@ -211,19 +211,24 @@ describe("agent file link parsing and auto-detection", () => {
       ),
       true,
     );
-    assert.equal(
-      isNotAFileError(
-        new FsRequestError(
-          "hetzner-adi answered 400: not a file: projects/adi-research/runs/competitor-news",
-          502,
+    // The proxy passes on the status that the node gave. Older panels made each of them a 502.
+    for (const status of [400, 502]) {
+      assert.equal(
+        isNotAFileError(
+          new FsRequestError(
+            "hetzner-adi answered 400: not a file: projects/adi-research/runs/competitor-news",
+            status,
+          ),
         ),
-      ),
-      true,
-    );
-    assert.equal(
-      isNotAFileError(new FsRequestError("hetzner-adi answered 404: not found", 502)),
-      false,
-    );
+        true,
+      );
+    }
+    for (const status of [404, 502]) {
+      assert.equal(
+        isNotAFileError(new FsRequestError("hetzner-adi answered 404: not found", status)),
+        false,
+      );
+    }
     assert.equal(
       isNotAFileError(new FsRequestError("file not found: projects/missing", 404)),
       false,

@@ -54,10 +54,12 @@ const REMOTE_UNAVAILABLE_TTL_MS = NODE_VERSION_TTL_MS;
 const remoteGraphqlUnavailableUntil = new Map<string, number>();
 
 /**
- * Whether an answer for a paired node's `/api/graphql` proves there is no such endpoint to ask:
- * a 404, the 502 that `refusal` in `crates/adi-app/src/node.rs` words for an older node's own
- * 404, or one of the 502s `graphqlRequest` throws without sending anything. `error` is the
- * answer's error text, which a live `/api/ws` frame carries as `data.error`.
+ * Whether an answer for a paired node's `/api/graphql` proves there is no such endpoint to ask.
+ * A 404 does: the node proxy relays it from a node that is too old, and the endpoint itself never
+ * answers one. A panel older than that relay sends a 502 with the same text, which `refusal` in
+ * `crates/adi-app/src/node.rs` words, and `graphqlRequest` throws 502s of its own without sending
+ * anything. `error` is the answer's error text, which a live `/api/ws` frame carries as
+ * `data.error`.
  *
  * On `true` the node is marked for `REMOTE_UNAVAILABLE_TTL_MS` and callers repeat the call over
  * REST, mutations included, so `true` must mean the node never ran the request. A 502 that only

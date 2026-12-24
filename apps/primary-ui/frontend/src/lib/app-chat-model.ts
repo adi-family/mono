@@ -12,6 +12,7 @@ import type {
   ConversationIndex,
   ConversationRef,
 } from "./app-chat";
+import { AppChatError } from "./app-chat/types";
 import { errorText } from "./app-chat-errors";
 import { matchesConversationFilter } from "./app-chat-sidebar";
 import {
@@ -212,6 +213,22 @@ export function machineFailure(
   if (index.error) return errorText(index.error);
   if (agents.isPending) return undefined;
   return agents.error ? errorText(agents.error) : null;
+}
+
+/**
+ * What a failed read of a custom chat says about it: `gone` when the machine looked for the chat and
+ * has none, `unsupported` when its ADI is too old to have custom chats, `null` when neither is known.
+ *
+ * Both are a 404, and so is the answer about a machine that is not paired, so only the words tell
+ * them apart. The page deletes its saved copy of a chat that is `gone`, so nothing else may pass for
+ * it. The words come from `custom_chats.rs` and `main.rs` in `crates/adi-app/src`, and from
+ * `refusal` in `node.rs` there, which names the endpoint a paired machine lacks.
+ */
+export function customChatFailure(error: unknown): "gone" | "unsupported" | null {
+  if (!(error instanceof AppChatError)) return null;
+  if (/^no such API endpoint$| has no \/api\/\S+ endpoint/.test(error.message))
+    return "unsupported";
+  return error.status === 404 && /custom chat .+ not found$/.test(error.message) ? "gone" : null;
 }
 
 function activeRowFrom(

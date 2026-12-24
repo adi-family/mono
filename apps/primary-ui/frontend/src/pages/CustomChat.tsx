@@ -43,7 +43,7 @@ import { copyAdiRef } from "../lib/adi-refs";
 import { AppChatError, stopConversation } from "../lib/app-chat";
 import { errorText } from "../lib/app-chat-errors";
 import { useChatList } from "../lib/app-chat-list";
-import { isLaunchable } from "../lib/app-chat-model";
+import { customChatFailure, isLaunchable } from "../lib/app-chat-model";
 import { chatQueryKeys } from "../lib/app-chat-queries";
 import { useChatSelection } from "../lib/app-chat-selection";
 import { sourceName } from "../lib/app-chat-sources";
@@ -238,6 +238,7 @@ export function CustomChat() {
     enabled: Boolean(roomId),
     retry: false,
     refetchInterval: (query) => {
+      // No 404 ends by itself: the chat is gone, or its machine needs an update or pairing.
       if (query.state.error instanceof AppChatError && query.state.error.status === 404) {
         return false;
       }
@@ -248,10 +249,14 @@ export function CustomChat() {
     initialDataUpdatedAt: () => (roomId ? savedCustomChat(roomId, source)?.savedAt : undefined),
   });
 
-  const isNotFound =
-    roomQuery.isError && roomQuery.error instanceof AppChatError && roomQuery.error.status === 404;
+  const roomFailure = customChatFailure(roomQuery.error);
+  const isNotFound = roomFailure === "gone";
+  const roomErrorText =
+    roomFailure === "unsupported"
+      ? `Update ADI on ${source ?? "this machine"}. It runs an older build without custom chats.`
+      : errorText(roomQuery.error);
 
-  // Evict stale cached copy when the server confirms the room was deleted (404).
+  // Evict the saved copy once the machine says that the room was deleted.
   useEffect(() => {
     if (!isNotFound || !roomId) return;
     removeSavedCustomChat(roomId, source);
@@ -815,7 +820,7 @@ export function CustomChat() {
           {isNotFound
             ? "This custom chat was deleted or not found."
             : roomQuery.error
-              ? errorText(roomQuery.error)
+              ? roomErrorText
               : "Custom chat not found."}
         </p>
         <Button type="button" variant="outline" size="sm" onClick={() => navigate("/chats")}>
@@ -1318,7 +1323,7 @@ export function CustomChat() {
         )}
       </header>
 
-      {/* Non-404 refresh error banner even when cached room exists */}
+      {/* Refresh error banner above the last copy of a room that was not deleted */}
       {roomQuery.isError && !isNotFound && (
         <div
           role="alert"
@@ -1326,7 +1331,7 @@ export function CustomChat() {
         >
           <span className="flex min-w-0 items-center gap-1.5">
             <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="truncate">Could not refresh chat: {errorText(roomQuery.error)}</span>
+            <span className="truncate">Could not refresh chat: {roomErrorText}</span>
           </span>
           <Button
             type="button"

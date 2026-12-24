@@ -388,7 +388,7 @@ test("a draft is checked for the problems that would fail or mislead", () => {
 test("the code hint says how the block is launched and where its input arrives", () => {
   assert.equal(
     codeHint("webhook", "sh"),
-    "Run as sh -c; the request body lands in $ADI_PAYLOAD_FILE, its headers in $ADI_HEADERS_FILE; settings arrive as $ADI_<KEY>.",
+    "Run as sh -c; the request body lands in $ADI_PAYLOAD_FILE, its headers in $ADI_HEADERS_FILE, both removed when the code block exits; settings arrive as $ADI_<KEY>.",
   );
   assert.equal(
     codeHint("event", "ts"),

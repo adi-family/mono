@@ -431,7 +431,7 @@ export function codeHint(kind: string, runtime: string): string {
   const how = runtimeOrDefault(runtime) === "ts" ? "Run with bun" : "Run as sh -c";
   const payload =
     kind === "webhook"
-      ? "the request body lands in $ADI_PAYLOAD_FILE, its headers in $ADI_HEADERS_FILE"
+      ? "the request body lands in $ADI_PAYLOAD_FILE, its headers in $ADI_HEADERS_FILE, both removed when the code block exits"
       : kind === "event"
         ? "the event lands in $ADI_PAYLOAD, its name in $ADI_EVENT"
         : "keep it running — the app restarts it if it exits";

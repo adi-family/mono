@@ -3,11 +3,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Agent, AgentPeek, AgentTurn, Conversation, ConversationIndex } from "./app-chat";
+import { AppChatError } from "./app-chat/types";
 import {
   buildSourceRows,
   chooseAgentName,
   clearOverlayField,
   confirmsReply,
+  customChatFailure,
   indexRows,
   latestTurnSeq,
   mergeAgentsInfo,
@@ -406,4 +408,23 @@ test("clearing one overlay field preserves other pending edits and removes empty
   const overlays = { chat: { title: "New", starred: true } };
   assert.deepEqual(clearOverlayField(overlays, "chat", "title"), { chat: { starred: true } });
   assert.deepEqual(clearOverlayField({ chat: { title: "New" } }, "chat", "title"), {});
+});
+
+test("a custom chat is gone only when its machine looked for it, not on every 404", () => {
+  const failure = (message: string, status = 404) =>
+    customChatFailure(new AppChatError(message, status));
+  assert.equal(failure("custom chat “cc-5f1c” not found"), "gone");
+  assert.equal(failure("studio answered 404: custom chat “cc-5f1c” not found"), "gone");
+
+  const tooOld =
+    "studio has no /api/custom-chats/get?id=cc-5f1c endpoint — its adi is older than this one, so update it first";
+  assert.equal(failure(tooOld), "unsupported");
+  assert.equal(failure(tooOld, 502), "unsupported", "as panels that send no 404 for it word it");
+  assert.equal(failure("no such API endpoint"), "unsupported", "this machine's own router");
+
+  assert.equal(failure('no node named "studio" is paired with this machine'), null);
+  assert.equal(failure("The app returned HTTP 404."), null);
+  assert.equal(failure("studio did not answer in time", 504), null);
+  assert.equal(customChatFailure(new TypeError("Load failed")), null);
+  assert.equal(customChatFailure(null), null);
 });
