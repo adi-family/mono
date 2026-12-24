@@ -135,6 +135,9 @@ struct Topic {
     due: Instant,
     /// Start of the outstanding read; expired claims can be retried after [`STALE`].
     computing: Option<Instant>,
+    /// Nudged while a read was out. That read may have started before the change, so
+    /// [`Hub::publish`] makes the topic due again at once rather than an interval later.
+    dirty: bool,
     /// Start of the retention window while no watchers remain.
     unwatched_since: Option<Instant>,
 }
@@ -339,6 +342,7 @@ impl Hub {
                 last: None,
                 due: now,
                 computing: None,
+                dirty: false,
                 unwatched_since: None,
             });
             if !topic.watchers.insert(id) {
@@ -368,11 +372,14 @@ impl Hub {
     }
 
     /// Wake all actively watched topics so the next tick recomputes them immediately.
-    /// Called after HTTP mutations so other tabs see changes within `TICK` (250ms).
+    /// Called after HTTP mutations so other tabs see changes within `TICK` (250ms), counted from
+    /// the end of the read that is out if there is one.
     pub fn nudge(&self) {
         let now = Instant::now();
         let mut inner = self.lock();
         for topic in inner.topics.values_mut() {
+            // Watched or not: whoever subscribes before that read returns is given its answer.
+            topic.dirty |= topic.computing.is_some();
             if !topic.watchers.is_empty() && topic.due > now {
                 topic.due = now;
             }
@@ -408,7 +415,9 @@ impl Hub {
             return; // let go while the read was out (see `LINGER`)
         };
         topic.computing = None;
-        topic.due = Instant::now() + topic.every;
+        let now = Instant::now();
+        let nudged = std::mem::take(&mut topic.dirty);
+        topic.due = if nudged { now } else { now + topic.every };
         if topic.last.as_deref() == Some(&message) {
             return;
         }
@@ -893,6 +902,57 @@ mod tests {
         assert!(hub.take_due(Instant::now()).is_empty());
         assert_eq!(hub.take_due(Instant::now() + SLOW).len(), 1);
         assert!(hub.take_due(Instant::now() + SLOW).is_empty());
+    }
+
+    #[test]
+    fn a_nudge_during_a_read_is_answered_by_a_read_that_starts_after_it() {
+        let hub = Hub::default();
+        let (a, _rx_a) = hub.attach();
+        let key = watch("GET", "/api/tasks", "").key();
+        hub.subscribe(a, vec![watch("GET", "/api/tasks", "")]);
+
+        hub.nudge();
+        assert!(
+            hub.take_due(Instant::now()).is_empty(),
+            "the read that is out keeps its claim"
+        );
+        hub.publish(&key, message(&key, 200, "{\"tasks\":1}"));
+        assert_eq!(
+            hub.take_due(Instant::now()).len(),
+            1,
+            "its answer may predate the change, so the topic is read again at once"
+        );
+
+        let before = Instant::now();
+        hub.publish(&key, message(&key, 200, "{\"tasks\":2}"));
+        assert!(
+            hub.lock().topics[&key].due >= before + SLOW,
+            "one nudge costs one more read, then the topic keeps its own interval"
+        );
+    }
+
+    #[test]
+    fn a_nudge_during_a_read_reaches_a_watcher_that_left_and_came_back() {
+        let hub = Hub::default();
+        let read = watch("GET", "/api/tasks", "");
+        let key = read.key();
+        let (a, _rx_a) = hub.attach();
+        hub.subscribe(a, vec![read.clone()]);
+
+        hub.subscribe(a, Vec::new());
+        hub.nudge();
+        let (_, fresh) = hub.subscribe(a, vec![read]);
+        assert!(
+            fresh.is_empty(),
+            "the returning watcher is given the read that is still out"
+        );
+
+        hub.publish(&key, message(&key, 200, "{}"));
+        assert_eq!(
+            hub.take_due(Instant::now()).len(),
+            1,
+            "that read started before the change, so the topic is read again at once"
+        );
     }
 
     #[test]
