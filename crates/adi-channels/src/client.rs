@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use adi_agents::Agents;
 use adi_events::Events;
@@ -48,10 +48,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 /// used.
 const DEDUP_CAPACITY: usize = 512;
 
-/// The backoff schedule: 1s, 2s, 4s, … capped at 60s (§2), reset to the start on every successful
-/// connect.
+/// The backoff schedule: 1s, 2s, 4s, … capped at 60s (§2).
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+/// The backoff starts over after a connection that was up this long. A shorter one counts as a
+/// failed dial: a router that takes the upgrade and then hangs up would otherwise be redialled
+/// every second.
+const HEALTHY_UPTIME: Duration = Duration::from_secs(60);
 
 /// Getting a socket up — DNS, TCP, TLS and the WebSocket upgrade together — has this long. Nothing
 /// else ends the wait for a TLS or upgrade answer that never comes, so a peer that accepts the
@@ -152,19 +156,21 @@ impl RouterClient {
         let mut backoff = BACKOFF_START;
         let mut dedup = DedupCache::default();
         loop {
-            let outcome = self.connect_and_serve(&mut dedup, &mut shutdown).await;
+            let mut up_since = None;
+            let outcome = self
+                .connect_and_serve(&mut dedup, &mut shutdown, &mut up_since)
+                .await;
             // Every path out of `connect_and_serve` means the socket is no longer up, whether it
             // ever got there or not — set unconditionally rather than only on the error arms.
             self.connected.store(false, Ordering::Relaxed);
+            backoff = next_backoff(backoff, up_since.map(UpSince::elapsed));
             match outcome {
                 Ok(true) => break, // told to shut down
                 Ok(false) => {
-                    // A clean close or a dropped socket: reconnect from the start of the backoff,
-                    // since the connection was actually up for a while.
-                    backoff = BACKOFF_START;
+                    info!(provider = %self.provider, ?backoff, "router connection closed");
                 }
                 Err(e) => {
-                    warn!(provider = %self.provider, error = %e, "router connection failed");
+                    warn!(provider = %self.provider, error = %e, ?backoff, "router connection failed");
                 }
             }
             tokio::select! {
@@ -180,10 +186,12 @@ impl RouterClient {
 
     /// One connection's worth of life: [`Self::handshake`], then [`Self::serve`] the socket.
     /// `Ok(true)` means shutdown was the reason it ended; `Ok(false)` means the peer side ended it.
+    /// `up_since` is set once the socket is up.
     async fn connect_and_serve(
         &self,
         dedup: &mut DedupCache,
         shutdown: &mut watch::Receiver<bool>,
+        up_since: &mut Option<UpSince>,
     ) -> Result<bool> {
         let (host, port) = parse_ws_url(&self.router_url)?;
         let (stream, leftover) = tokio::time::timeout(CONNECT_TIMEOUT, self.handshake(&host, port))
@@ -194,6 +202,7 @@ impl RouterClient {
                     CONNECT_TIMEOUT.as_secs()
                 ))
             })??;
+        *up_since = Some(UpSince::now());
         self.connected.store(true, Ordering::Relaxed);
         info!(provider = %self.provider, %host, port, "subscribed to the router");
         self.serve(stream, leftover, dedup, shutdown).await
@@ -385,6 +394,40 @@ async fn write_ping(stream: &mut Box<dyn Stream>) -> Result<()> {
         })?
 }
 
+/// How long to wait before the next dial, given how far the backoff has grown and how long the last
+/// connection was up, `None` when the router was never reached. How it ended is no measure: sleep
+/// and network changes break connections that were fine.
+fn next_backoff(current: Duration, up_for: Option<Duration>) -> Duration {
+    if up_for.is_some_and(|up_for| up_for >= HEALTHY_UPTIME) {
+        BACKOFF_START
+    } else {
+        current
+    }
+}
+
+/// When a connection came up, by two clocks. The monotonic one stands still while the machine
+/// sleeps (macOS, Linux), and a laptop can sleep through nearly all of a connection's life. The
+/// wall clock counts that time, but it can be set back.
+#[derive(Debug, Clone, Copy)]
+struct UpSince {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl UpSince {
+    fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    fn elapsed(self) -> Duration {
+        let wall = self.wall.elapsed().unwrap_or_default();
+        self.monotonic.elapsed().max(wall)
+    }
+}
+
 /// The walk [`TcpStream::connect`] makes over a name's addresses — in turn, keeping the last
 /// error — with [`ADDRESS_TIMEOUT`] on each.
 async fn first_to_connect<T>(
@@ -491,14 +534,18 @@ mod tests {
         (sock, key)
     }
 
+    async fn grant_upgrade(sock: &mut TcpStream, key: &str) {
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            ws::accept_key(key)
+        );
+        sock.write_all(response.as_bytes()).await.unwrap();
+    }
+
     /// The whole server half of the handshake, by hand.
     async fn accept_subscription(listener: &TcpListener) -> TcpStream {
         let (mut sock, key) = accept_upgrade_request(listener).await;
-        let response = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-            ws::accept_key(&key)
-        );
-        sock.write_all(response.as_bytes()).await.unwrap();
+        grant_upgrade(&mut sock, &key).await;
         sock
     }
 
@@ -752,6 +799,118 @@ mod tests {
             .expect("the client never subscribed again");
     }
 
+    /// Do real I/O with the clock paused, giving up after `limit` of real time. A paused clock runs
+    /// ahead only when every task is idle, so this one stays busy.
+    async fn real_io<T>(limit: Duration, io: impl Future<Output = T>) -> Option<T> {
+        let started = std::time::Instant::now();
+        let busy = async {
+            while started.elapsed() < limit {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            done = io => Some(done),
+            () = busy => None,
+        }
+    }
+
+    /// How long the client waits before a dial of its reaches `listener`, and that dial's socket
+    /// and key. The paused clock moves on a second at a time until it is there.
+    async fn next_dial(listener: &TcpListener) -> (Duration, TcpStream, String) {
+        let started = Instant::now();
+        while started.elapsed() < 2 * BACKOFF_CAP {
+            let dial = real_io(Duration::from_millis(50), accept_upgrade_request(listener));
+            if let Some((sock, key)) = dial.await {
+                return (started.elapsed(), sock, key);
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        panic!("the client has stopped dialling");
+    }
+
+    /// Sleep and network changes break connections that were fine, and a router can hang up on
+    /// every client it has just let in, so the way a connection ended does not count.
+    ///
+    /// The waits are bounded, not exact: on a machine short of free ports a dial can fail before it
+    /// gets to the listener, and the one that does get there comes later.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_connection_that_lasted_starts_the_backoff_over() {
+        const BRIEF: Duration = Duration::from_secs(5);
+        const REFUSAL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
+        const CLOSE_FRAME: &[u8] = &[0x88, 0];
+        /// Opcode 3 is one RFC 6455 reserves.
+        const BROKEN_FRAME: &[u8] = &[0x83, 0];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = idle_client(&format!("ws://{}", listener.local_addr().unwrap()));
+        let (_keep_running, shutdown) = watch::channel(false);
+        tokio::spawn(client.run(shutdown));
+
+        let (_, mut sock, mut key) = next_dial(&listener).await;
+        // `grown` is the wait, in seconds, that comes next unless the backoff starts over.
+        for (up_for, last_bytes, grown) in [
+            (None, REFUSAL, 1),
+            (Some(BRIEF), BROKEN_FRAME, 2),
+            (None, REFUSAL, 4),
+            (Some(HEALTHY_UPTIME), BROKEN_FRAME, 8),
+            (None, REFUSAL, 2),
+            (Some(BRIEF), CLOSE_FRAME, 4),
+            (Some(HEALTHY_UPTIME), CLOSE_FRAME, 8),
+        ] {
+            let ended = async {
+                if let Some(up_for) = up_for {
+                    grant_upgrade(&mut sock, &key).await;
+                    // Waits for an answer, and the client only gives one once it is up.
+                    deliver(&mut sock, &[]).await;
+                    tokio::time::advance(up_for).await;
+                }
+                sock.write_all(last_bytes).await?;
+                // The client drops the socket and starts its wait in one step, so once the stream
+                // has ended the wait has begun.
+                sock.read_to_end(&mut Vec::new()).await
+            };
+            let ended = real_io(Duration::from_secs(10), ended).await;
+            ended.expect("the socket is still open").unwrap();
+
+            let waited;
+            (waited, sock, key) = next_dial(&listener).await;
+            let started_over = waited < Duration::from_secs(grown);
+            assert_eq!(
+                started_over,
+                up_for == Some(HEALTHY_UPTIME),
+                "up for {up_for:?} with the backoff at {grown}s, redialled after {waited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dial_that_failed_or_did_not_last_keeps_the_backoff() {
+        let grown = Duration::from_secs(16);
+        assert_eq!(next_backoff(grown, None), grown);
+        assert_eq!(next_backoff(grown, Some(Duration::from_secs(5))), grown);
+        let hours = Duration::from_secs(2 * 60 * 60);
+        assert_eq!(next_backoff(grown, Some(hours)), BACKOFF_START);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn neither_sleep_nor_a_clock_set_back_shortens_the_time_up() {
+        let hour = Duration::from_secs(60 * 60);
+        let now = UpSince::now();
+        let slept_through = UpSince {
+            wall: now.wall - hour,
+            ..now
+        };
+        assert!(slept_through.elapsed() >= hour);
+
+        let set_back = UpSince {
+            wall: now.wall + hour,
+            ..now
+        };
+        tokio::time::advance(hour).await;
+        assert!(set_back.elapsed() >= hour);
+    }
+
     /// Run the frame loop over an in-memory socket for at most `limit` on the paused clock: how
     /// it ended (`None` if it was still serving), and how long it ran.
     async fn serve_over(socket: DuplexStream, limit: Duration) -> (Option<Result<bool>>, Duration) {
@@ -874,8 +1033,11 @@ mod tests {
         let client = idle_client(&format!("ws://{}", listener.local_addr().unwrap()));
         let mut dedup = DedupCache::default();
         let (_keep_running, mut shutdown) = watch::channel(false);
-        let attempt =
-            tokio::spawn(async move { client.connect_and_serve(&mut dedup, &mut shutdown).await });
+        let attempt = tokio::spawn(async move {
+            client
+                .connect_and_serve(&mut dedup, &mut shutdown, &mut None)
+                .await
+        });
         let _silent = accept_upgrade_request(&listener).await;
 
         tokio::time::pause();
