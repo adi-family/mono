@@ -384,7 +384,7 @@ impl Secrets {
     /// Blocks the calling thread until held. The lock file is a sibling of the secret's own
     /// manifest and touches nothing else about it — `set`/`get`/`reveal` themselves never take
     /// this lock, only a caller doing its own read-modify-write around a rotating credential
-    /// needs to.
+    /// needs to, and [`rename_project`](Self::rename_project), which moves one.
     ///
     /// # Errors
     /// [`Error::InvalidName`] for an unsafe name/id, or [`Error::Io`] on a filesystem failure.
@@ -416,14 +416,17 @@ impl Secrets {
     /// timestamps, the provider metadata — is preserved: the secret did not change, its address
     /// did.
     ///
+    /// A secret with a refresh token is moved under its [`lock`](Self::lock). When it is being
+    /// refreshed just then, this waits for that to finish and moves the token it stored.
+    ///
     /// The old scope's directory is removed if that leaves it empty. If something else is still in
     /// it, such as the file a [`lock`](Self::lock) leaves behind, it stays, and that is not an
     /// error. A `from` with no secrets is a no-op that touches neither the master key nor the disk.
     ///
     /// # Errors
     /// [`Error::InvalidName`] for an unsafe id on either side, [`Error::Decrypt`] if a value in
-    /// scope can't be decrypted, or [`Error::Config`]/[`Error::Crypto`]/[`Error::Io`] on a key or
-    /// write failure, or when a moved secret can't be deleted from the old scope.
+    /// scope can't be decrypted, or [`Error::Config`]/[`Error::Crypto`]/[`Error::Io`] on a key,
+    /// lock or write failure, or when a moved secret can't be deleted from the old scope.
     pub fn rename_project(&self, from: &str, to: &str) -> Result<usize> {
         validate_project(from)?;
         validate_project(to)?;
@@ -440,7 +443,19 @@ impl Secrets {
         let mut moved = 0;
         for secret in secrets {
             let name = secret.name.as_str();
+            // A refresh holds this from before it reads the refresh token until it has stored the
+            // one it got in return. A move in between would take along the spent token and leave
+            // the good one under the old id. The new address needs no lock, as nothing is there to
+            // refresh yet, and with one lock at a time two renames never wait for each other.
+            let _lock = match &secret.oauth {
+                Some(oauth) if oauth.has_refresh => Some(self.lock(Some(from), name)?),
+                _ => None,
+            };
             let source = self.manifest_file(Scope::Project(from), name)?;
+            // Deleted, or moved by the same rename asked for twice, while this one waited.
+            if !source.exists() {
+                continue;
+            }
             let manifest: Manifest = source.load()?;
 
             let value = crypto::decrypt(
@@ -1094,9 +1109,13 @@ mod tests {
         assert_eq!(oauth.expires_at, Some(1_800_000_000));
         assert!(oauth.has_refresh);
 
-        // The old scope is gone, and no other scope was touched.
-        assert!(store.list(Some("old")).expect("list old").is_empty());
-        assert!(!store.dir().join("projects/old").exists());
+        // The lock file of the login is all that is left of the old scope, and no other scope was
+        // touched.
+        let left: Vec<_> = std::fs::read_dir(store.dir().join("projects/old"))
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, ["GOOGLE_TOKEN.toml.lock"]);
         assert_eq!(
             store
                 .reveal(Some("other"), "API_KEY")
@@ -1122,6 +1141,17 @@ mod tests {
     }
 
     #[test]
+    fn rename_project_leaves_nothing_of_a_project_without_a_login() {
+        let store = scratch("rename-project-plain");
+        store
+            .set(Some("old"), "API_KEY", "s3cr3t", None)
+            .expect("set");
+        assert_eq!(store.rename_project("old", "new").expect("rename"), 1);
+        assert!(!store.dir().join("projects/old").exists());
+        std::fs::remove_dir_all(store.config().root()).ok();
+    }
+
+    #[test]
     fn rename_project_succeeds_when_a_lock_file_stays_in_the_old_scope() {
         let store = scratch("rename-project-leftover");
         store
@@ -1144,6 +1174,78 @@ mod tests {
             store.dir().join("projects/old/TOKEN.toml.lock").exists(),
             "a rename deleted a lock file that another process may be holding"
         );
+        std::fs::remove_dir_all(store.config().root()).ok();
+    }
+
+    fn relay_login(refresh_token: &str) -> OAuthToken {
+        OAuthToken {
+            provider: "x".to_string(),
+            access_token: "access".to_string(),
+            refresh_token: Some(refresh_token.to_string()),
+            expires_at: Some(1),
+            scope: None,
+            via_relay: true,
+        }
+    }
+
+    /// The provider retires a refresh token as it hands out the next one, so a copy of the old one
+    /// is a login that has to be made again.
+    #[test]
+    fn rename_project_waits_for_a_refresh_and_moves_the_token_it_stored() {
+        let store = scratch("rename-project-refresh");
+        store
+            .set_oauth(Some("old"), "TOKEN", &relay_login("retired"), None)
+            .expect("log in");
+
+        let refresh = store.lock(Some("old"), "TOKEN").expect("lock");
+        let (tx, renamed) = std::sync::mpsc::channel();
+        let renaming = store.clone();
+        std::thread::spawn(move || tx.send(renaming.rename_project("old", "new")));
+        assert!(
+            renamed
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the rename did not wait for the refresh"
+        );
+        store
+            .set_oauth(Some("old"), "TOKEN", &relay_login("rotated"), None)
+            .expect("store the new token");
+        drop(refresh);
+
+        let moved = renamed.recv().expect("the rename panicked");
+        assert_eq!(moved.expect("rename"), 1);
+        assert_eq!(
+            store
+                .reveal_refresh(Some("new"), "TOKEN")
+                .expect("reveal")
+                .as_deref(),
+            Some("rotated")
+        );
+        assert!(store.list(Some("old")).expect("list old").is_empty());
+        std::fs::remove_dir_all(store.config().root()).ok();
+    }
+
+    /// As when the same rename is asked for twice: the one that gets the lock second finds nothing.
+    #[test]
+    fn rename_project_passes_over_a_login_that_is_gone_once_it_has_the_lock() {
+        let store = scratch("rename-project-gone");
+        store
+            .set_oauth(Some("old"), "TOKEN", &relay_login("refresh"), None)
+            .expect("log in");
+
+        let held = store.lock(Some("old"), "TOKEN").expect("lock");
+        let renaming = store.clone();
+        let rename = std::thread::spawn(move || renaming.rename_project("old", "new"));
+        // By the time it makes this directory, it has listed the login.
+        while !store.dir().join("projects/new").exists() {
+            assert!(!rename.is_finished(), "the rename did not wait");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(store.remove(Some("old"), "TOKEN").expect("remove"));
+        drop(held);
+
+        let moved = rename.join().expect("the rename panicked");
+        assert_eq!(moved.expect("rename"), 0);
         std::fs::remove_dir_all(store.config().root()).ok();
     }
 

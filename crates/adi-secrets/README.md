@@ -74,7 +74,9 @@ provider id alone can't, since both can mint e.g. a `google` secret:**
   cross-process advisory lock (`Secrets::lock`, an OS `flock` beside the secret's manifest)
   serializes the refresh itself, so two concurrent readers of the same expired secret — in this
   process or another (`adi-app` and `adi-mono` are separate processes) — spend its rotating
-  refresh token exactly once; the second just re-reads what the first stored.
+  refresh token exactly once; the second just re-reads what the first stored. A project rename
+  takes the same lock for each secret that holds a refresh token, so it never moves one that is
+  being refreshed.
 
 This module itself never talks to a provider's token endpoint — `adi-oauth` is the only crate
 that does, reading/writing through `adi_secrets::Secrets` like any other caller.
