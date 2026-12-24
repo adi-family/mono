@@ -137,7 +137,8 @@ create table if not exists tx_sources (
 
 -- `fact` and `dropped` are what the rulings in `pending` have made of the batch so far. Every
 -- ruling works them out again from `original`, the sentence as it was sent, so that a second
--- ruling on a pair takes back what the first one did. An older build stages a row without it.
+-- ruling on a pair takes back what the first one did. An older build stages a row without it, and
+-- its second ruling takes nothing back, so a commit works them out once more.
 create table if not exists staged (
     tx text not null references transactions(id) on delete cascade,
     seq integer not null, fact text not null,

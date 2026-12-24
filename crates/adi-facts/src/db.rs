@@ -416,6 +416,8 @@ impl Db {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         require_open(&tx, tx_id)?;
+        // First, or a merge that an older build ruled before this would count as newer than it.
+        adopt_merges(&tx, tx_id)?;
         let confirmer_id = actor(&tx, confirmer)?;
         let last: i64 = tx.query_row(
             "select coalesce(max(resolved_at), 0) from pending where tx = ?1",
@@ -483,6 +485,9 @@ impl Db {
                     .join(", "),
             });
         }
+        // An older build may have given the last ruling, and it leaves the staged rows with the
+        // effect of every ruling that a pair ever had.
+        apply_rulings(&tx, tx_id)?;
 
         let (author, creator, note_id, kind): (i64, i64, Option<String>, String) = tx.query_row(
             "select author, creator, note_id, kind from transactions where id = ?1",
@@ -834,15 +839,7 @@ fn require_open(conn: &Connection, tx_id: &str) -> Result<()> {
 /// and when both sides were staged neither `merge` nor `supersede` retired anything at all, so
 /// both landed.
 fn apply_rulings(tx: &Transaction<'_>, tx_id: &str) -> Result<()> {
-    // An older build writes the sentence of a merge into the staged row and nowhere else, so it
-    // has to be taken from there before the row is put back to what was sent.
-    tx.execute(
-        "update pending set fact_at = resolved_at,
-                fact = (select s.fact from staged s
-                        where s.tx = pending.tx and s.seq = pending.new_seq)
-         where tx = ?1 and verdict = 'merge' and fact_at is not resolved_at",
-        params![tx_id],
-    )?;
+    adopt_merges(tx, tx_id)?;
     tx.execute(
         "update staged set dropped = 0,
                 original = coalesce(original, fact), fact = coalesce(original, fact)
@@ -887,6 +884,25 @@ fn apply_rulings(tx: &Transaction<'_>, tx_id: &str) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Take over the merges an older build has ruled since the last ruling given here.
+///
+/// That build writes the sentence into the staged row and nowhere else, so it has to be taken from
+/// there before the row is put back to what was sent. The time it writes down is what its own clock
+/// says. Whatever that is, these merges came after every ruling given here, because each of those
+/// took over the ones before it.
+fn adopt_merges(tx: &Transaction<'_>, tx_id: &str) -> Result<()> {
+    tx.execute(
+        "update pending set resolved_at = max(resolved_at, here.last + 1),
+                fact_at = max(resolved_at, here.last + 1),
+                fact = (select s.fact from staged s
+                        where s.tx = pending.tx and s.seq = pending.new_seq)
+         from (select coalesce(max(fact_at), 0) as last from pending where tx = ?1) here
+         where tx = ?1 and verdict = 'merge' and fact_at is not resolved_at",
+        params![tx_id],
+    )?;
     Ok(())
 }
 
@@ -1212,6 +1228,8 @@ mod tests {
         "The office is by the sea.",
     ];
 
+    const MERGED: &str = "The office is in Portugal.";
+
     /// A base with `facts` staged in it as `tx_1`, the first of them in a pair with each other one.
     fn in_review(path: &Path, facts: &[&str]) -> Db {
         let db = Db::open(path).expect("open");
@@ -1272,30 +1290,52 @@ mod tests {
     /// Rule on a pair of `tx_1`, and say what is due to land after that.
     fn rule(db: &Db, pair: i64, verdict: Verdict, fact: Option<&str>) -> Vec<String> {
         let pair = db.pair("tx_1", pair).expect("pair").expect("the pair");
-        db.resolve("tx_1", &pair, verdict, None, fact, "igor")
+        db.resolve("tx_1", &pair, verdict, Some(&pair.mine()), fact, "igor")
             .expect("resolve");
         db.staged("tx_1").expect("staged")
     }
 
+    /// Land `tx_1`, and say what that added to the base.
+    fn landed(db: &Db) -> Vec<String> {
+        let done = db.commit("tx_1").expect("commit");
+        done.added.into_iter().map(|(_, fact)| fact).collect()
+    }
+
     /// Two rulings can fall into one millisecond, and a clock can be set back. Neither may turn an
-    /// earlier ruling into the last one.
+    /// earlier ruling into the last one, whichever build either of them was given to.
     #[test]
     fn the_last_ruling_is_the_last_one_given_whatever_the_clock_says() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = in_review(&dir.path().join(DB_FILE), &SENT);
-        rule(&db, 1, Verdict::Merge, Some("Ruled first."));
-        db.conn()
-            .expect("conn")
-            .execute_batch(
-                "update pending set resolved_at = resolved_at + 3600000,
-                        fact_at = fact_at + 3600000
-                 where verdict is not null",
-            )
-            .expect("put the first ruling an hour ahead");
-        assert_eq!(
-            rule(&db, 0, Verdict::Merge, Some("Ruled second.")),
-            ["Ruled second."]
-        );
+        for second_by_an_older_build in [false, true] {
+            for ruled_once_more in [false, true] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join(DB_FILE);
+                let db = in_review(&path, &SENT);
+                rule(&db, 1, Verdict::Merge, Some("Ruled first."));
+                db.conn()
+                    .expect("conn")
+                    .execute_batch(
+                        "update pending set resolved_at = resolved_at + 3600000,
+                                fact_at = fact_at + 3600000
+                         where verdict is not null",
+                    )
+                    .expect("put the first ruling an hour ahead");
+                if second_by_an_older_build {
+                    rule_as_an_older_build(&path, 0, Verdict::Merge, "#0", now_ms());
+                } else {
+                    rule(&db, 0, Verdict::Merge, Some(MERGED));
+                }
+                let mut last = MERGED;
+                if ruled_once_more {
+                    last = "Ruled last.";
+                    rule(&db, 1, Verdict::Merge, Some(last));
+                }
+                assert_eq!(
+                    landed(&db),
+                    [last],
+                    "the second ruling by an older build: {second_by_an_older_build}"
+                );
+            }
+        }
     }
 
     /// Run what a build from before [`ADDED_COLUMNS`] would, word for word as it has it.
@@ -1309,6 +1349,61 @@ mod tests {
     fn before_the_upgrade(path: &Path) {
         for (table, column, _) in ADDED_COLUMNS {
             as_an_older_build(path, &format!("alter table {table} drop column {column}"));
+        }
+    }
+
+    /// Rule on a pair of `tx_1` as an older build does. The verdict goes on record without the
+    /// sentence of a merge, here [`MERGED`], and its effect goes on top of what the staged rows say.
+    fn rule_as_an_older_build(path: &Path, pair: i64, verdict: Verdict, keep: &str, at: i64) {
+        let drop =
+            |seq: i64| format!("update staged set dropped = 1 where tx = 'tx_1' and seq = {seq};");
+        let effect = match verdict {
+            Verdict::Coexist => String::new(),
+            Verdict::Merge => format!(
+                "update staged set fact = '{MERGED}' where tx = 'tx_1' and seq = 0; {}",
+                drop(pair + 1)
+            ),
+            Verdict::Supersede if keep == "#0" => drop(pair + 1),
+            Verdict::Supersede | Verdict::Drop => drop(0),
+        };
+        as_an_older_build(
+            path,
+            &format!(
+                "update pending set verdict = '{verdict}', keep = '{keep}', confirmer = 1,
+                        resolved_at = {at}
+                 where tx = 'tx_1' and pair = {pair};
+                 {effect}"
+            ),
+        );
+    }
+
+    /// An older build that rules on a pair again leaves the staged rows with the effect of both
+    /// rulings, and what happens to the batch next can be a commit by this one.
+    #[test]
+    fn a_batch_an_older_build_ruled_on_last_lands_as_the_rulings_say() {
+        let cases: [(Verdict, (Verdict, &str), &[&str]); 4] = [
+            (Verdict::Drop, (Verdict::Coexist, "#0"), &SENT[..2]),
+            (Verdict::Merge, (Verdict::Coexist, "#0"), &SENT[..2]),
+            (Verdict::Supersede, (Verdict::Supersede, "#1"), &SENT[1..2]),
+            (Verdict::Drop, (Verdict::Merge, "#0"), &[MERGED]),
+        ];
+        for (first, (last, keep), lands) in cases {
+            for ruled_here_first in [false, true] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join(DB_FILE);
+                let db = in_review(&path, &SENT[..2]);
+                if ruled_here_first {
+                    rule(&db, 0, first, Some("The office is in Iberia."));
+                } else {
+                    rule_as_an_older_build(&path, 0, first, "#0", now_ms());
+                }
+                rule_as_an_older_build(&path, 0, last, keep, now_ms() + 1000);
+                assert_eq!(
+                    landed(&db),
+                    lands,
+                    "{first}, then {last}; ruled here first: {ruled_here_first}"
+                );
+            }
         }
     }
 
@@ -1335,8 +1430,7 @@ mod tests {
             );
 
             let db = Db::open(&path).expect("open");
-            let merged = "The office is in Portugal.";
-            assert_eq!(rule(&db, 0, Verdict::Merge, Some(merged)), [merged]);
+            assert_eq!(rule(&db, 0, Verdict::Merge, Some(MERGED)), [MERGED]);
             assert_eq!(rule(&db, 0, Verdict::Coexist, None), SENT[..2]);
         }
     }
@@ -1353,21 +1447,10 @@ mod tests {
             if ruled_here_first {
                 rule(&db, 0, Verdict::Merge, Some("The office is in Iberia."));
             }
-            as_an_older_build(
-                &path,
-                &format!(
-                    "update pending set verdict = 'merge', keep = null, confirmer = 1,
-                            resolved_at = {a_second_later}
-                     where tx = 'tx_1' and pair = 0;
-                     update staged set fact = 'The office is in Portugal.'
-                     where tx = 'tx_1' and seq = 0;
-                     update staged set dropped = 1 where tx = 'tx_1' and seq = 1;",
-                    a_second_later = now_ms() + 1000
-                ),
-            );
+            rule_as_an_older_build(&path, 0, Verdict::Merge, "#0", now_ms() + 1000);
 
             let case = format!("ruled here first: {ruled_here_first}");
-            let merged = ["The office is in Portugal.", SENT[2]];
+            let merged = [MERGED, SENT[2]];
             assert_eq!(rule(&db, 1, Verdict::Coexist, None), merged, "{case}");
             assert_eq!(rule(&db, 0, Verdict::Coexist, None), SENT, "{case}");
         }
