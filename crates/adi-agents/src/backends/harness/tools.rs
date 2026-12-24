@@ -857,7 +857,7 @@ pub(crate) fn execute(
 /// The same tools, by the same code, with two differences. The code tools are not among them:
 /// the interpreter is busy running the cell that is asking. And nothing called from a cell may
 /// outlast it, so a command started through `Bash`, and a search by `Glob` or `Grep`, is given
-/// what is left of the cell's own `deadline` rather than a deadline of its own.
+/// what is left until the `deadline` of the cell's tools rather than a deadline of its own.
 ///
 /// # Errors
 /// The tool's own answer when it fails, exactly as [`execute`] hands it to a model — here it
@@ -1214,15 +1214,15 @@ fn cell(language: Language, input: &Value, ctx: &Ctx<'_>) -> std::result::Result
     let timeout = arg_u64(input, "timeout_ms").unwrap_or(DEFAULT_TIMEOUT_MS);
     let start = ctx.shell.start_dir(ctx.cwd);
     let restart = flag(input, "restart");
-    let run = |offered: Option<&Value>| {
+    let run = |tools: Option<&dyn Fn() -> Value>| {
         interpreter.run(
-            &ctx.shell, ctx.cwd, code, timeout, MAX_OUTPUT, restart, offered,
+            &ctx.shell, ctx.cwd, code, timeout, MAX_OUTPUT, restart, tools,
         )
     };
     let ran = if ctx.code.only {
         // The cell's functions are this agent's other tools, answered from here for as long as
         // the cell runs.
-        crate::backends::code_only::serving(ctx, timeout, |offered| run(Some(offered)))??
+        crate::backends::code_only::serving(ctx, timeout, |tools| run(Some(tools)))??
     } else {
         run(None)?
     };
@@ -4049,20 +4049,47 @@ print(','.join(offered), '|', said.split('\\n')[0], '|', counted['calls'], '|', 
 
         let began = std::time::Instant::now();
         let code = "Grep(pattern='wanted', path='endless.log')";
-        let ended = execute("PyCode", &json!({ "code": code, "timeout_ms": 700 }), &ctx);
+        let said = execute("PyCode", &json!({ "code": code, "timeout_ms": 700 }), &ctx)
+            .expect_err("a timeout fails the call");
         assert!(
             began.elapsed() < std::time::Duration::from_secs(12),
             "took {:?}",
             began.elapsed()
         );
-        // The cell and its search have one deadline, and either may be the first to act on it.
-        let (Ok(said) | Err(said)) = ended;
-        assert!(
-            said.contains("ran out of time") || said.contains("still running after 700ms"),
-            "{said}"
-        );
+        assert!(said.contains("still running after 700ms"), "{said}");
 
         python.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Before a cell is sent, an interpreter that does not answer may have to be waited for and
+    /// replaced, which can take longer than the cell itself is given. None of that is taken from the
+    /// cell's tools.
+    #[cfg(unix)]
+    #[test]
+    fn the_wait_for_an_interpreter_is_not_taken_from_the_cells_tools() {
+        use std::io::{BufRead as _, Write as _};
+
+        let dir = scratch("only-late");
+        let ctx = only_in(&dir, "only-late", CodeTools::ONLY_PYTHON, Hub::default());
+        std::fs::write(dir.join("a.txt"), "wanted\n").expect("write");
+
+        let said = crate::backends::code_only::serving(&ctx, 500, |tools| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let tools = tools();
+            let socket = tools["socket"].as_str().expect("where they are answered");
+            let mut door = std::os::unix::net::UnixStream::connect(socket).expect("connect");
+            let call = json!({ "tool": "Grep", "input": { "pattern": "wanted" } });
+            writeln!(door, "{call}").expect("call");
+            let mut answer = String::new();
+            std::io::BufReader::new(door)
+                .read_line(&mut answer)
+                .expect("an answer");
+            answer
+        })
+        .expect("the door opens");
+        assert!(said.contains("a.txt:1: wanted"), "{said}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

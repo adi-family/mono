@@ -24,6 +24,7 @@ tools, as functions" below.
 """
 
 import ast
+import faulthandler
 import io
 import json
 import linecache
@@ -51,6 +52,15 @@ MAX_CAPTURE = 64 << 20
 # holds it, and `(sleep 60 &)` exits at once having handed its stdout to an orphan — waiting for
 # end-of-file there is waiting for the orphan.
 DRAIN_GRACE = 0.2
+
+# How much processor time a cell uses before the other threads get a turn in spite of it (see
+# `_step_aside`).
+TICK = 0.25
+
+# How long past its deadline a cell can go on before the interpreter ends itself. More than the 15
+# seconds a caller gives it (`STOP_GRACE` in `interpreter.rs`): one who is still there should be the
+# one to end it, because only a caller can say why.
+OUTSTAYED = 20.0
 
 
 # ───────────────────────────── helpers the model calls ─────────────────────────────
@@ -161,6 +171,10 @@ class _Pump(threading.Thread):
         return b"".join(list(self.chunks)).decode("utf-8", "replace")
 
 
+# The commands `sh()` is waiting on right now.
+_RUNNING = set()
+
+
 def _stop(proc):
     """End a command and everything it started. It leads a session of its own, so the group is
     the whole tree — killing only the `sh` would leave the build it launched running."""
@@ -226,6 +240,7 @@ def sh(cmd, check=True, timeout=None, input=None, cwd=None, env=None, echo=False
     # die of the same Ctrl-C. This child leads its own session and was sent nothing, so that wait
     # is only a delay before `_stop` does the job.
     proc._sigint_wait_secs = 0
+    _RUNNING.add(proc)
     out = _Pump(proc.stdout, 1 if echo else None)
     err = _Pump(proc.stderr, 2 if echo else None)
 
@@ -255,6 +270,8 @@ def sh(cmd, check=True, timeout=None, input=None, cwd=None, env=None, echo=False
             sys.stdout.write(out.text())
             sys.stderr.write(err.text())
         raise
+    finally:
+        _RUNNING.discard(proc)
 
     got = result(code)
     if check and code != 0:
@@ -1030,10 +1047,21 @@ def _own_error(error, limit, started):
     )
 
 
+def _step_aside(_signum, _frame, pause=time.sleep):
+    """Let the other threads have a turn. One long call into C, such as a regular expression that
+    backtracks, holds the interpreter's lock from beginning to end, and what stops a cell, at its
+    deadline or because its caller hung up, is a thread that waits for that lock. But `re` looks
+    for signals as it goes, so this does get to run, and all it has to do is let go of the lock.
+
+    `pause` is bound here because a cell may put a mock in the place of `time.sleep`."""
+    pause(0.001)
+
+
 class Kernel:
     def __init__(self, args):
         global _SHARED
         _SHARED = args.get("shared")
+        self.pid = os.getpid()
         self.state = args["state"]
         self.idle = float(args["idle"])
         # Echoed back in the state file, so a newer binary can tell an interpreter it started
@@ -1121,7 +1149,22 @@ class Kernel:
             os.rmdir(self.dir)
         except OSError:
             pass
+        if why == "stuck":
+            self._end_commands()
         os._exit(0)
+
+    def _end_commands(self):
+        """End what a stuck cell is waiting on, and this process with it. A command of `sh()` leads
+        a session of its own; any other is in the group this process leads, and that goes as one,
+        as it does when a caller ends an interpreter. All of it outright and at once: given a
+        moment, the cell would start its next command."""
+        for proc in list(_RUNNING):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if os.getpgrp() == self.pid:
+            os.killpg(self.pid, signal.SIGKILL)
 
     def answer(self, conn):
         conn.settimeout(30)
@@ -1195,8 +1238,12 @@ class Kernel:
         timeout = request.get("timeout_ms")
         began = time.monotonic()
         self.shared.load(base)
-        # Put back in case a cell replaced it: the deadline is delivered through this handler.
+        # Put back in case a cell replaced them: the deadline is delivered through the first, and
+        # past a long call into C with the help of the second.
         signal.signal(signal.SIGINT, self.cells.on_sigint)
+        signal.signal(signal.SIGVTALRM, _step_aside)
+        # Without this a system call that a library makes could fail with EINTR.
+        signal.siginterrupt(signal.SIGVTALRM, False)
 
         # Captured at the descriptor rather than by swapping `sys.stdout`, so what a child
         # process or a C library writes is caught along with every `print`. A file rather than a
@@ -1214,6 +1261,15 @@ class Kernel:
         os.dup2(out, 2)
         try:
             watcher.start()
+            # Processor time, because a cell that waits has let go of the lock already. That also
+            # leaves SIGALRM to the cell, which may want it for a timeout of its own.
+            signal.setitimer(signal.ITIMER_VIRTUAL, TICK, TICK)
+            if timeout:
+                # For a call into C that does not look for signals either: this needs no lock. A
+                # caller who is still there ends the interpreter before it comes to that.
+                faulthandler.dump_traceback_later(
+                    min(timeout / 1000.0 + OUTSTAYED, threading.TIMEOUT_MAX), exit=True, file=saved[1]
+                )
             # A code-only agent's cell is told where its tools are answered. For as long as it runs.
             _offer(
                 self.cells.ns,
@@ -1225,6 +1281,13 @@ class Kernel:
             finally:
                 _offer(self.cells.ns, None)
         finally:
+            if os.getpid() != self.pid:
+                # A child that the cell forked and that has come to the end of the cell. It is not a
+                # second interpreter, and to disarm the parent's watchdog it would wait for ever, for
+                # a thread that is not there.
+                os._exit(0 if reply.get("status") == "ok" else 1)
+            signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+            faulthandler.cancel_dump_traceback_later()
             os.dup2(saved[0], 1)
             os.dup2(saved[1], 2)
             os.close(saved[0])

@@ -35,6 +35,7 @@ use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -348,23 +349,32 @@ impl Drop for Door {
     }
 }
 
-/// Run a cell with the door open: `run` is handed what the interpreter is to be told about its
-/// tools, and for as long as it takes, each function the cell calls is answered here.
+/// How much longer than their cell its tools have. The cell's own clock is the interpreter's, and
+/// starts a little after the one here. Were a tool the first to end, the model would be told about
+/// some odd number of milliseconds that were left for it, and not about the timeout it had set.
+const TOOL_GRACE: Duration = Duration::from_secs(1);
+
+/// Run a cell with the door open: `run` is handed what gives the interpreter its cell's tools, and
+/// for as long as it takes, each function the cell calls is answered here.
 ///
-/// `timeout_ms` is the cell's own deadline. A tool the cell calls cannot outlast it — a command
-/// started through `Bash` is given what is left of it, and so are a search by `Glob` or `Grep`
-/// and a call to an MCP server — so that a cell stopped at its deadline is not kept waiting on
-/// something it has stopped waiting for.
+/// `timeout_ms` is what the cell is given, counted from when `run` asks for the tools, which is when
+/// it sends the cell: until then it may have had an old interpreter to wait for and a new one to
+/// start. A tool the cell calls has [`TOOL_GRACE`] longer and no more — a command started through
+/// `Bash` is given what is left of that, and so are a search by `Glob` or `Grep` and a call to an
+/// MCP server — so that a cell stopped at its deadline is not kept waiting on something it has
+/// stopped waiting for.
 ///
 /// # Errors
 /// A message for the model when the door cannot be opened at all.
 pub(crate) fn serving<T>(
     ctx: &Ctx<'_>,
     timeout_ms: u64,
-    run: impl FnOnce(&Value) -> T,
+    run: impl FnOnce(&dyn Fn() -> Value) -> T,
 ) -> Result<T, String> {
     let door = Door::open()?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let sent = OnceLock::new();
+    let deadline =
+        || *sent.get_or_init(Instant::now) + Duration::from_millis(timeout_ms) + TOOL_GRACE;
     let offered = json!({
         "socket": door.path.to_string_lossy(),
         "names": tools::inner().map(|spec| spec.name).collect::<Vec<_>>(),
@@ -400,10 +410,14 @@ pub(crate) fn serving<T>(
                 }
                 // A thread per call: a cell is free to start several at once, and a slow MCP
                 // server must not stand in front of a `Read`.
+                let deadline = deadline();
                 scope.spawn(move || answer_on(conn, ctx, deadline));
             }
         });
-        let ran = run(&offered);
+        let ran = run(&|| {
+            sent.get_or_init(Instant::now);
+            offered.clone()
+        });
         // Connecting is what wakes the listener at once to see the flag. Should that fail, it
         // sees it within `POLL` anyway.
         closing.store(true, Ordering::SeqCst);

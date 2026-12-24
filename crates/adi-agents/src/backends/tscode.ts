@@ -2160,6 +2160,13 @@ class Kernel {
         fs.rmSync(stateDir, { recursive: true, force: true });
       } catch {}
     }
+    if (why === "stuck") {
+      // What the cell started on its own goes as well, because nobody is left to end it. It is in the
+      // group that this process leads. A command of `sh` leads its own, and has been stopped already.
+      try {
+        process.kill(-process.pid, "SIGKILL");
+      } catch {}
+    }
     this.exit(0);
   }
 

@@ -32,9 +32,9 @@
 //!   language's interpreter, and by this one's successor when it is restarted or lost. One file
 //!   per name rather than a directory, because the session's sweep removes files.
 //! - `<id>.py-kernel.log` — the interpreter process's own stdout and stderr. For Python that is
-//!   only what it says when it will not start; the TypeScript interpreter also reads what its
-//!   cells printed back out of it, because a JavaScript process cannot point its own stdout
-//!   somewhere else the way a Python one can.
+//!   only what it says when it will not start, or where a cell stood that nothing could stop; the
+//!   TypeScript interpreter also reads what its cells printed back out of it, because a JavaScript
+//!   process cannot point its own stdout somewhere else the way a Python one can.
 //!
 //! The state file is also how the interpreter is told to stop. It checks every couple of seconds
 //! that the file still names it: gone means the session was deleted, another pid means it was
@@ -72,10 +72,12 @@
 //! deadline (a C loop, a `while (true) {}`): it is given [`STOP_GRACE`] and then the interpreter
 //! is killed.
 //!
-//! A cell whose caller is gone has no such backstop. A Python one that goes on through every
-//! interrupt therefore costs its interpreter too, which leaves by itself; and the next call asks
-//! whether the interpreter is free before it hands over any code ([`Interpreter::reach_free`]),
-//! and ends one that does not say so.
+//! A cell whose caller is gone has no such backstop. An interpreter that cannot stop one therefore
+//! leaves by itself, and what the cell was waiting on goes with it. A Python cell in a C loop that
+//! looks at no signal keeps its interpreter from even that, and is ended by a timer a little after
+//! its deadline; a `while (true) {}` goes on until the next call. That call asks whether the
+//! interpreter is free before it hands over any code ([`Interpreter::reach_free`]), and ends one
+//! that does not say so.
 //!
 //! Unix only, like the session shell: the socket, the signals and the process group are all
 //! things Windows spells differently, and an untested second spelling would be worse than none.
@@ -129,6 +131,9 @@ const START_WAIT: Duration = Duration::from_secs(20);
 /// The interpreter acts at the deadline and needs a moment to kill what the cell was running. Past
 /// this it is not going to stop. An interpreter still at a cell nobody waits for is given as long,
 /// which is more than Python takes to give up on one (four interrupts, three seconds apart).
+///
+/// `OUTSTAYED` in `pycode.py` has to stay longer than this, or an interpreter would end itself while
+/// a caller is there to say why it is ended.
 const STOP_GRACE: Duration = Duration::from_secs(15);
 
 /// The longest one read of a reply waits before the deadline is looked at again.
@@ -291,10 +296,12 @@ impl Interpreter {
     /// Run `code` in the conversation's interpreter, starting one if there is none.
     ///
     /// `home` is the run's own directory, where a conversation that has not moved stands.
-    /// `max_output` is how many bytes of what the cell printed may come back. `tools` is what a
+    /// `max_output` is how many bytes of what the cell printed may come back. `tools` gives what a
     /// code-only agent's cell is told about the functions it may call — where they are answered,
     /// and what they are called (see [`super::code_only::serving`]); `None` for every other
-    /// agent, whose cells have none.
+    /// agent, whose cells have none. It is called as the cell is sent and no sooner, because the
+    /// time those functions have is counted from then, and getting an interpreter that is free can
+    /// take longer than the whole cell may.
     ///
     /// # Errors
     /// A message for the model when there is no interpreter to be had (its program is not on the
@@ -310,7 +317,7 @@ impl Interpreter {
         timeout_ms: u64,
         max_output: usize,
         restart: bool,
-        tools: Option<&Value>,
+        tools: Option<&dyn Fn() -> Value>,
     ) -> Result<Ran, String> {
         let name = self.language.name();
         // Asked before anything is started or stopped: a state file with nobody behind it is the
@@ -332,7 +339,7 @@ impl Interpreter {
             "env": launch_environment(),
         });
         if let Some(tools) = tools {
-            request["tools"] = tools.clone();
+            request["tools"] = tools();
         }
         let sent = writeln!(live.stream, "{request}").and_then(|()| live.stream.flush());
         if let Err(e) = sent {
@@ -793,8 +800,12 @@ mod tests {
         /// dropped, it is one that went away. No environment, so that the request fits into the
         /// socket even while the interpreter is not reading.
         fn send(&self, code: &str) -> Live {
+            self.send_for(code, 120_000)
+        }
+
+        fn send_for(&self, code: &str, timeout_ms: u64) -> Live {
             let mut live = self.code.reach().expect("it is running");
-            let request = json!({ "code": code, "timeout_ms": 120_000, "max_output": 32_000 });
+            let request = json!({ "code": code, "timeout_ms": timeout_ms, "max_output": 32_000 });
             writeln!(live.stream, "{request}").expect("send");
             live
         }
@@ -806,6 +817,12 @@ mod tests {
                 assert!(Instant::now() < deadline, "{file} never appeared");
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+
+        /// Whether a command whose pid a cell wrote to `file` has ended, or does in a moment.
+        fn has_ended(&self, file: &str) -> bool {
+            let pid = std::fs::read_to_string(self.home.join(file)).expect("its pid");
+            gone_within(pid.trim().parse().expect("a pid"), Duration::from_secs(5))
         }
 
         /// Something that passes for this conversation's interpreter until it is spoken to: a
@@ -843,6 +860,18 @@ mod tests {
                 .expect("sh");
             String::from_utf8_lossy(&out.stdout).into_owned()
         }
+    }
+
+    /// Whether a process is gone by the time `wait` is over.
+    fn gone_within(pid: u32, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        while adi_osext::pid_alive(pid) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
     }
 
     impl Drop for Conversation {
@@ -1345,31 +1374,127 @@ mod tests {
         );
     }
 
+    /// A regular expression that backtracks is one call into C, and holds the lock that the threads
+    /// which stop a cell need as well. It is interrupted all the same, at its deadline and when its
+    /// caller hangs up, and costs no variables.
+    #[test]
+    fn a_regular_expression_that_backtracks_is_interrupted_like_any_other_cell() {
+        let conv = Conversation::new("backtracks");
+        conv.run("import re\nkept = 1");
+        let endless = "open('started', 'w').close()\nre.match('(a+)+$', 'a' * 64 + 'b')";
+
+        let ran = conv.run_for(endless, 500);
+        assert_eq!(ran.ended, Ended::TimedOut);
+        assert!(ran.output.contains("line 2"), "{}", ran.output);
+        assert!(
+            !ran.output.contains("pycode.py"),
+            "the interpreter's own frames are not the model's business: {}",
+            ran.output
+        );
+        assert_eq!(conv.run("kept").output, "1\n");
+
+        std::fs::remove_file(conv.home.join("started")).expect("it had started");
+        let abandoned = conv.send(endless);
+        conv.wait_for("started");
+        drop(abandoned);
+        let next = conv.run("kept");
+        assert_eq!(next.output, "1\n");
+        assert!(!next.replaced, "the same interpreter answered");
+    }
+
+    /// A caller can leave when its cell is about to begin and there is nothing to interrupt yet. The
+    /// interpreter keeps at it, so the cell does not get to its end.
+    #[test]
+    fn a_cell_whose_caller_left_just_before_it_began_does_not_run_to_its_end() {
+        let conv = Conversation::new("about-to-begin");
+        conv.run("import time");
+        let (_, exported) = conv.shell.files();
+        for n in 1..=3 {
+            // The interpreter loads this before the cell, and here that takes long enough for the
+            // caller to be gone first.
+            let slow = format!("export N={n}\n: > loading\nsleep 0.3\n");
+            std::fs::write(exported, slow).expect("the exported variables");
+            let abandoned = conv.send("time.sleep(5)\nopen('ran', 'w').close()");
+            conv.wait_for("loading");
+            drop(abandoned);
+
+            assert_eq!(conv.run("'next'").output, "'next'\n");
+            assert!(!conv.home.join("ran").exists(), "nobody was waiting for it");
+            std::fs::remove_file(conv.home.join("loading")).expect("it was loaded");
+        }
+    }
+
     /// A cell that catches the interrupt has nobody left to end it once its caller is gone. The
-    /// interpreter gives up on it by itself, and the next call says what that cost.
+    /// interpreter gives up on it by itself, and the next call says what that cost. The commands the
+    /// cell was waiting on end as well: nobody is left to do that either.
     #[test]
     fn a_cell_that_outlasts_every_interrupt_costs_the_interpreter_once_its_caller_is_gone() {
         let conv = Conversation::new("swallows");
-        conv.run("import time\nkept = 1");
-        // It says that it is running from where an interrupt is caught already: one that came
-        // before the `try` would end it like any other cell.
+        conv.run("import subprocess, threading\nkept = 1");
+        // One command that no interrupt reaches, because they all go to the main thread, and one
+        // that is started again after each. It says that it is running from where an interrupt is
+        // caught already: one that came before the `try` would end the cell like any other.
         let abandoned = conv.send(
-            "while True:\n    try:\n        open('started', 'w').close()\n        \
-             time.sleep(60)\n    except BaseException: pass",
+            "threading.Thread(target=sh, args=('echo $$ > by-sh; exec sleep 60',)).start()\n\
+             while True:\n    \
+             try: subprocess.run('echo $$ > by-hand; exec sleep 60', shell=True)\n    \
+             except BaseException: pass",
+        );
+        conv.wait_for("by-sh");
+        conv.wait_for("by-hand");
+        let pid = abandoned.pid;
+        drop(abandoned);
+
+        assert!(
+            gone_within(pid, Duration::from_secs(30)),
+            "nothing else would end it"
+        );
+        assert!(conv.has_ended("by-sh"), "a command of `sh()` goes on");
+        assert!(conv.has_ended("by-hand"), "a command of its own goes on");
+
+        let next = conv.run("'kept' in globals()");
+        assert!(next.replaced, "the model is told its variables are gone");
+        assert_eq!(next.output, "False\n");
+    }
+
+    /// Nothing in the interpreter can stop a call into C that holds the lock and looks at no signal.
+    /// Where the caller is gone too, a timer ends the interpreter, a while after the cell's deadline.
+    #[test]
+    fn a_cell_that_nothing_can_interrupt_is_ended_a_while_after_its_deadline() {
+        let conv = Conversation::new("no-signals");
+        conv.run("import ctypes");
+        // `PyDLL` holds the lock while the function runs, where `CDLL` would let go of it.
+        let abandoned = conv.send_for(
+            "open('started', 'w').close()\nctypes.PyDLL(None).sleep(600)",
+            500,
         );
         conv.wait_for("started");
         let pid = abandoned.pid;
         drop(abandoned);
 
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while adi_osext::pid_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(!adi_osext::pid_alive(pid), "nothing else would end it");
-
-        let next = conv.run("'kept' in globals()");
+        assert!(
+            gone_within(pid, Duration::from_secs(40)),
+            "nothing else would end it"
+        );
+        let next = conv.run("'ctypes' in globals()");
         assert!(next.replaced, "the model is told its variables are gone");
         assert_eq!(next.output, "False\n");
+    }
+
+    /// A child that a cell forks can come to the end of the cell, just as its parent does. It ends
+    /// there, and the parent is the one that answers this call and the next.
+    #[test]
+    fn a_child_forked_by_a_cell_does_not_become_a_second_interpreter() {
+        let conv = Conversation::new("forked");
+        conv.run("import os\nkept = 1");
+        let ran = conv.run("child = os.fork()\nif child: print('ended', os.waitpid(child, 0)[1])");
+        assert_eq!(ran.ended, Ended::Completed, "{}", ran.output);
+        // Not all of the output: newer versions of Python warn about forking a process with threads.
+        assert!(ran.output.ends_with("ended 0\n"), "{}", ran.output);
+
+        let next = conv.run("kept");
+        assert_eq!(next.output, "1\n");
+        assert!(!next.replaced, "the same interpreter answered");
     }
 
     /// A turn can be cancelled while its call still waits in line. Nobody is left to want what the
@@ -1405,9 +1530,30 @@ mod tests {
         });
 
         // More than the socket holds, which is where a request blocks rather than waits.
-        let ran = conv.run(&format!("print('ran')  # {}", "x".repeat(20_000)));
-        assert_eq!(ran.output, "ran\n");
+        let code = format!("print(callable(Grep))  # {}", "x".repeat(20_000));
+        // The tools' time runs from when they are asked for. Asked for any sooner, this wait would
+        // use it up.
+        let began = Instant::now();
+        let asked = std::cell::Cell::new(Duration::ZERO);
+        let tools = || {
+            asked.set(began.elapsed());
+            json!({ "socket": "/nowhere", "names": ["Grep"], "servers": [], "docs": {} })
+        };
+        let ran = conv
+            .code
+            .run(
+                &conv.shell,
+                &conv.home,
+                &code,
+                30_000,
+                32_000,
+                false,
+                Some(&tools),
+            )
+            .expect("the interpreter runs the cell");
+        assert_eq!(ran.output, "True\n");
         assert!(ran.replaced, "the model is told its variables are gone");
+        assert!(asked.get() >= STOP_GRACE, "{asked:?}");
         let ended = stand_in.wait().expect("wait");
         assert_eq!(ended.signal(), Some(libc::SIGKILL), "{ended}");
     }
@@ -1964,20 +2110,24 @@ console.log(JSON.stringify([failed.code, failed.exitCode, failed.ok, failed.text
     }
 
     /// A call can arrive while the interpreter is giving up on a cell nobody waits for. It is not
-    /// sent to that one, only to be told that its own code was what ended it.
+    /// sent to that one, only to be told that its own code was what ended it. A command the cell
+    /// started by itself goes with the interpreter: nobody is left to end it.
     #[test]
     fn typescript_giving_up_on_an_abandoned_cell_is_not_given_the_next_one() {
         let conv = Conversation::ts("gives-up");
         conv.run("const kept = 1;");
         let abandoned = conv.send(
-            "await Bun.write('started', '');\nawait new Promise((r) => setTimeout(r, 60_000));",
+            "const waited = Bun.spawn(['/bin/sh', '-c', 'exec sleep 60']);\n\
+             await Bun.write('by-hand', String(waited.pid));\n\
+             await waited.exited;",
         );
-        conv.wait_for("started");
+        conv.wait_for("by-hand");
         drop(abandoned);
 
         let next = conv.run("typeof kept;");
         assert!(next.replaced, "the model is told its variables are gone");
         assert_eq!(next.output, "\"undefined\"\n");
+        assert!(conv.has_ended("by-hand"), "its command goes on");
     }
 
     /// Things that end an ordinary script — `process.exit`, an error in a callback, a promise
