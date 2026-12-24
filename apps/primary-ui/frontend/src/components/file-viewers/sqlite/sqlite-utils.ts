@@ -11,6 +11,8 @@ const SHOWN_START = new RegExp(`^.{${SHOWN_CHARS}}(?=.)`, "su");
 /** A decimal number in the forms that SQLite reads to the end. */
 const NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 
+const LINE_BREAK = /\r\n?|\n/g;
+
 export type SqliteTab = "data" | "sql" | "schema";
 
 /** A value of a table with its type, as `typedSql` reads it. */
@@ -169,6 +171,18 @@ export function cellInput(cell: SqliteCell): { value: string; isNull: boolean } 
   return { value: isNull ? "" : cellText(cell), isNull };
 }
 
+/** Whether the text of a cell has several lines. An input would drop its line breaks. */
+export function hasLines(cell: SqliteCell): boolean {
+  return cellText(cell).search(LINE_BREAK) >= 0;
+}
+
+/** A typed text with the line breaks that the one before it had, because a textarea gives only `\n`. */
+function withBreaksOf(before: string, typed: string): string {
+  const breaks = before.match(LINE_BREAK) ?? ["\n"];
+  let next = 0;
+  return typed.replace(LINE_BREAK, () => breaks[next++] ?? breaks[0]);
+}
+
 /**
  * Saves the text of a field, which is null for NULL. The answer is null when that is still the text
  * the field opened with: it may be less exact than the cell, or older than what the cell has now.
@@ -176,10 +190,11 @@ export function cellInput(cell: SqliteCell): { value: string; isNull: boolean } 
 export function updateSql(
   table: string,
   { key, colName, cell }: Pick<EditingCellState, "key" | "colName" | "cell">,
-  text: string | null,
+  typed: string | null,
   declType: string,
 ): { sql: string; params: unknown[] } | null {
   const before = cellInput(cell);
+  const text = typed === null ? null : withBreaksOf(before.value, typed);
   if (text === (before.isNull ? null : before.value)) return null;
   const param = `?${key.params.length + 1}`;
   const number = text?.trim() ?? "";

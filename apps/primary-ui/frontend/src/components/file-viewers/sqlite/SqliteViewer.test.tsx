@@ -15,10 +15,10 @@ import { SqliteViewer } from "../SqliteViewer";
 class FakeNode {
   namespaceURI = "http://www.w3.org/1999/xhtml";
   style = {};
-  value = "";
   attributes: Record<string, string> = {};
   parentNode?: FakeNode;
   childNodes: FakeNode[] = [];
+  private typed = "";
   constructor(
     readonly ownerDocument: { activeElement?: FakeNode },
     readonly tagName: string,
@@ -26,6 +26,17 @@ class FakeNode {
     public nodeValue = "",
   ) {}
   addEventListener() {}
+  get value() {
+    return this.typed;
+  }
+  /** A browser takes the line breaks out of an input, and makes all those of a textarea alike. */
+  set value(text: string) {
+    this.typed = text.replace(/\r\n?|\n/g, this.tagName === "textarea" ? "\n" : "");
+  }
+  /** What React puts into a new textarea. */
+  set defaultValue(text: string) {
+    if (this.tagName === "textarea") this.textContent = text;
+  }
   setAttribute(name: string, value: unknown) {
     this.attributes[name] = String(value);
   }
@@ -208,6 +219,8 @@ async function openViewer(context: TestContext, store: FakeStore) {
     await settle();
   }
   const byTag = (tag: string, within = page) => within.findAll((node) => node.tagName === tag);
+  const fields = (within: FakeNode) =>
+    within.findAll(({ tagName }) => tagName === "input" || tagName === "textarea");
   const cell = (row: number, column: string) => {
     const [head, body] = [byTag("thead")[0], byTag("tbody")[0]];
     const at = byTag("th", head).findIndex(({ textContent }) => textContent.startsWith(column));
@@ -247,13 +260,25 @@ async function openViewer(context: TestContext, store: FakeStore) {
     field: () => {
       const rows = byTag("tr", byTag("tbody")[0]);
       for (const [row, node] of rows.entries())
-        for (const { value } of byTag("input", node)) return { row, value };
+        for (const { value } of fields(node)) return { row, value };
     },
+    /** Types a new text into the open field. */
+    type: (value: string) =>
+      step(() => {
+        const [field] = fields(byTag("tbody")[0]);
+        field.value = value;
+        field.props.onChange({ target: field });
+      }),
+    /** Presses Enter in the open field, together with other keys if there are any. */
+    enter: (keys: { metaKey?: boolean; ctrlKey?: boolean } = {}) =>
+      step(() => {
+        const [field] = fields(byTag("tbody")[0]);
+        field.props.onKeyDown({ key: "Enter", ...keys, preventDefault() {} });
+      }),
     /** Saves the open field, after its text is changed if there is a new one. */
     async save(value?: string) {
-      const input = () => byTag("input", byTag("tbody")[0])[0];
-      if (value !== undefined) await step(() => input().props.onChange({ target: { value } }));
-      await step(() => input().props.onKeyDown({ key: "Enter" }));
+      if (value !== undefined) await viewer.type(value);
+      await viewer.enter();
     },
     document,
   };
@@ -566,5 +591,49 @@ test("the SQL tab says how many rows it got, and when there were more", async (c
     store.mostRows = mostRows;
     await viewer.press("Run Query (Read-only)");
     assert.equal(viewer.status(), count);
+  }
+});
+
+test("a text keeps its line breaks when somebody types in its field", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  for (const [stored, typed, saved] of [
+    ["one\ntwo\n\nthree", "one\ntwo!\n\nthree", "one\ntwo!\n\nthree"],
+    ["one\r\ntwo\r\n", "one\ntwo\nthree\n", "one\r\ntwo\r\nthree\r\n"],
+    // The table has only the start of this one, and no line break in it.
+    [`${long("one")}\r\ntwo`, `${long("one")}\ntwo!`, `${long("one")}\r\ntwo!`],
+    ["one\r\ntwo\nthree\r", "1\ntwo\n3\n", "1\r\ntwo\n3\r"],
+  ]) {
+    store.db.run("UPDATE notes SET body = ? WHERE id = 1", [stored]);
+    await viewer.press("Refresh tables");
+    await viewer.click(0, "body");
+    await viewer.type(typed);
+    await viewer.press("Save cell");
+    assert.equal(bodies(store)[0], saved);
+  }
+
+  const writes = store.writes().length;
+  await viewer.click(0, "body");
+  await viewer.type("1\ntwo\n3\n");
+  await viewer.press("Save cell");
+  assert.equal(viewer.field(), undefined);
+  assert.equal(store.writes().length, writes, "a text that is the same again is not written");
+});
+
+test("Enter breaks the line of a text that has several, and Cmd or Ctrl+Enter saves it", async (context) => {
+  const store = notes();
+  store.db.run("UPDATE notes SET body = ? WHERE id = 1", ["one\ntwo"]);
+  const viewer = await openViewer(context, store);
+  for (const [keys, text] of [
+    [{ metaKey: true }, "one\ntwo\nthree"],
+    [{ ctrlKey: true }, "one\ntwo\nthree\nfour"],
+  ] as const) {
+    await viewer.click(0, "body");
+    await viewer.type(text);
+    await viewer.enter();
+    assert.deepEqual(viewer.field(), { row: 0, value: text });
+    await viewer.enter(keys);
+    assert.equal(viewer.field(), undefined);
+    assert.equal(bodies(store)[0], text);
   }
 });

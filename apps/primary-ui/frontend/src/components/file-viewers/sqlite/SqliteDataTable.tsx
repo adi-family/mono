@@ -3,7 +3,7 @@ import { Check, KeyRound, LoaderCircle, Trash2, X } from "lucide-react";
 import { cn } from "@design-system/ui";
 
 import type { DbTableDto } from "../../../lib/files";
-import { shownCell, type EditingCellState, type SqliteCell } from "./sqlite-utils";
+import { hasLines, shownCell, type EditingCellState, type SqliteCell } from "./sqlite-utils";
 
 export interface SqliteDataTableProps {
   activeTableInfo: DbTableDto | undefined;
@@ -105,6 +105,7 @@ export function SqliteDataTable({
                       const canEdit =
                         isInteractive && activeTableInfo.kind === "table" && cell.type !== "blob";
                       const shown = shownCell(cell);
+                      const Field = isEditing && hasLines(editingCell.cell) ? "textarea" : "input";
                       return (
                         <td
                           key={colName}
@@ -119,8 +120,7 @@ export function SqliteDataTable({
                         >
                           {isEditing && editingCell.value !== undefined ? (
                             <div className="flex items-center gap-1">
-                              <input
-                                type="text"
+                              <Field
                                 autoFocus={editingCell.autoFocus}
                                 disabled={editingCell.isNull}
                                 value={editingCell.isNull ? "" : editingCell.value}
@@ -133,10 +133,18 @@ export function SqliteDataTable({
                                   })
                                 }
                                 onKeyDown={(e) => {
-                                  if (e.key === "Enter") onCommitCellEdit();
+                                  // Enter alone breaks the line in a textarea.
+                                  const saves = Field === "input" || e.metaKey || e.ctrlKey;
+                                  if (e.key === "Enter" && saves) {
+                                    e.preventDefault();
+                                    onCommitCellEdit();
+                                  }
                                   if (e.key === "Escape") onEditCellChange(null);
                                 }}
-                                className="border-primary bg-background min-w-[80px] flex-1 rounded border px-1.5 py-0.5 text-xs outline-none"
+                                className={cn(
+                                  "border-primary bg-background min-w-[80px] flex-1 rounded border px-1.5 py-0.5 text-xs outline-none",
+                                  Field === "textarea" && "field-sizing-content max-h-60",
+                                )}
                               />
                               <button
                                 type="button"
