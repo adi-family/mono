@@ -26,27 +26,44 @@ export function installBridge(handlers) {
 // --- the service worker --------------------------------------------------------------------
 
 function serviceWorkerBridge(handlers) {
-  if (!navigator.serviceWorker) return;
+  const workers = navigator.serviceWorker;
+  if (!workers) return;
 
-  const announce = () => {
-    const worker = navigator.serviceWorker.controller;
+  // The sinks of the requests in flight on the port that the worker uses, so a `cancel` can reach
+  // the right one. Each port has its own, because a worker that was stopped starts again with
+  // request 1.
+  let current = new Map();
+
+  const announce = (worker) => {
     if (!worker) return;
-    const channel = new MessageChannel();
-    channel.port1.onmessage = (event) => onWorkerMessage(handlers, channel.port1, event.data || {});
-    worker.postMessage({ type: "host" }, [channel.port2]);
+    const { port1, port2 } = new MessageChannel();
+    const inFlight = new Map();
+    port1.onmessage = (event) => {
+      const message = event.data || {};
+      if (message.type === "ready") {
+        // The worker takes a port only when it has none from this tab, so whoever read the
+        // answers on the last one is gone.
+        for (const sink of current.values()) sink.cancelled = true;
+        current = inFlight;
+      } else {
+        onWorkerMessage(handlers, port1, inFlight, message);
+      }
+    };
+    worker.postMessage({ type: "host", since: performance.timeOrigin }, [port2]);
   };
 
-  // Both, and in this order. On a first-ever load there is no controller until the worker
-  // activates and claims; on every load after that there is one immediately and the event never
-  // fires again.
-  announce();
-  navigator.serviceWorker.addEventListener("controllerchange", announce);
+  // `ready` and not `controller`, which a page has none of on a first-ever load and after a hard
+  // reload. A new version of the worker takes over with `controllerchange`.
+  workers.ready.then((registration) => announce(registration.active));
+  workers.addEventListener("controllerchange", () => announce(workers.controller));
+  // The browser stops an idle worker, and the one it starts later has no port. Nothing tells this
+  // tab so but the worker itself, when it needs one.
+  workers.addEventListener("message", (event) => {
+    if (event.data && event.data.type === "announce") announce(event.source);
+  });
 }
 
-// The sinks of requests currently in flight, so a `cancel` can reach the right one.
-const inFlight = new Map();
-
-function onWorkerMessage(handlers, port, message) {
+function onWorkerMessage(handlers, port, inFlight, message) {
   if (message.type === "fetch") {
     const sink = {
       cancelled: false,

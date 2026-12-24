@@ -16,7 +16,8 @@
 //      from the same node, whatever its path.
 //
 // The map is persisted, because a service worker is stopped whenever the browser feels like it and
-// a panel that lost its node on an idle timer would be a panel that breaks after lunch.
+// a panel that lost its node on an idle timer would be a panel that breaks after lunch. The port to
+// the tab that answers for the mesh cannot be, so a worker that has none asks the open tabs for one.
 //
 // This worker **caches the shell and never a node's bytes**. A control panel is live local state;
 // a cached port table would be worse than an error. And a node's response cached on this origin
@@ -44,9 +45,11 @@ const RESERVED = "/__adi/";
 // IndexedDB below.
 const nodeFor = new Map();
 
-// The port the host page answers mesh requests on. One at a time: whichever tab last announced
-// itself owns the endpoint, and a second tab announcing takes over.
-let host = null;
+// The tabs that announced themselves to this worker, by client id: the port each answers mesh
+// requests on, and `since`, when its page was opened. All of them have the same key, and the relay
+// delivers only to the endpoint that connected last, so the newest that is still open is the one
+// to ask.
+const hosts = new Map();
 let nextId = 1;
 const pending = new Map();
 
@@ -134,9 +137,16 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("message", (event) => {
   const message = event.data || {};
   if (message.type === "host" && event.ports[0]) {
-    host = event.ports[0];
-    host.onmessage = (reply) => deliver(reply.data);
-    host.postMessage({ type: "ready" });
+    // A tab that is asked while it announces itself does so twice. Its first port may carry a
+    // request by now, and `ready` on the second would make the tab give that up.
+    if (!hosts.has(event.source.id)) {
+      const port = event.ports[0];
+      port.onmessage = (reply) => deliver(reply.data);
+      port.postMessage({ type: "ready" });
+      // A page from before `since` was sent counts as the oldest.
+      hosts.set(event.source.id, { port, since: message.since || 0 });
+    }
+    announced();
   } else if (message.type === "claim") {
     // The shim, from inside a panel, naming its own node. `event.source.id` is the authority on
     // which client that is — the page cannot know its iframe's client id, and this covers the
@@ -144,6 +154,56 @@ self.addEventListener("message", (event) => {
     remember(event.source && event.source.id, message.node);
   }
 });
+
+let finding = null;
+
+/** The port to send a request to, or undefined when no tab answers. Asked for once at a time. */
+function hostPort() {
+  finding ??= findHost().finally(() => {
+    finding = null;
+  });
+  return finding;
+}
+
+async function findHost() {
+  const known = await newestHost();
+  if (known) return known;
+  await askTabs();
+  return newestHost();
+}
+
+/** The port of the newest host that is still open. What a closed one was asked for fails here. */
+async function newestHost() {
+  const newestFirst = [...hosts].sort(([, a], [, b]) => b.since - a.since);
+  for (const [clientId, { port }] of newestFirst) {
+    if (await self.clients.get(clientId)) return port;
+    hosts.delete(clientId);
+    for (const [id, waiting] of pending) {
+      if (waiting.port !== port) continue;
+      pending.delete(id);
+      // Never sent again to another tab: the node may have it already, and a POST would run twice.
+      waiting.fail("The tab that was holding the mesh open was closed. Try again.");
+    }
+  }
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let announced = () => {};
+
+/** Ask every tab to announce itself, and wait until one has. */
+async function askTabs() {
+  const answer = new Promise((resolve) => {
+    announced = resolve;
+  });
+  // Uncontrolled too: a page that was loaded past this worker, with a hard reload, can answer.
+  const tabs = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const tab of tabs) tab.postMessage({ type: "announce" });
+  await Promise.race([answer, delay(5000)]);
+  // The first to answer need not be the newest. Panels are left out, because they never do.
+  const silent = tabs.some(({ id }) => !hosts.has(id) && !nodeFor.has(id));
+  if (hosts.size && silent) await delay(100);
+}
 
 /** One message from the host page, routed to the request that is waiting for it. */
 function deliver(message) {
@@ -171,8 +231,9 @@ function deliver(message) {
  * exists: the panel's `/api/*` includes responses that do not end, and one that had to be complete
  * before it could be returned would be one the reader waits on forever.
  */
-function fromNode(request, node, path, inject) {
-  if (!host) {
+async function fromNode(request, node, path, inject) {
+  const port = await hostPort();
+  if (!port) {
     return offline(
       "This tab is not holding the mesh open. Open the adi mesh client and try again.",
     );
@@ -188,12 +249,13 @@ function fromNode(request, node, path, inject) {
       // The reader navigated away or the panel closed the connection. Telling the page is what
       // drops the QUIC stream, so the node stops writing into a feed nobody reads.
       pending.delete(id);
-      if (host) host.postMessage({ type: "cancel", id });
+      port.postMessage({ type: "cancel", id });
     },
   });
 
   const answered = new Promise((resolve) => {
     pending.set(id, {
+      port,
       head(message) {
         resolve(
           new Response(body, {
@@ -245,7 +307,7 @@ function fromNode(request, node, path, inject) {
         // with its own error — better than failing here with a message about ReadableStreams.
       }
     }
-    host.postMessage(
+    port.postMessage(
       {
         type: "fetch",
         id,

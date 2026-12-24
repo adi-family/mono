@@ -10,6 +10,7 @@ things that cost a day to find out.
 
 ```
 scripts/build-mesh-client.sh          # → dist/, the deployable artefact
+node --test harness/*.test.mjs        # the service worker and the page's side of it, in no browser
 harness/run.sh                        # the long-lived-stream measurement, against a real node
 harness/e2e.sh                        # pair → list → open → use, driven in a real browser
 harness/e2e.sh --scan                 # the same, with the invite arriving through a camera
