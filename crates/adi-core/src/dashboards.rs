@@ -21,15 +21,16 @@
 //!   because adi-hive requires an address to start.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use adi_config::Flavor;
+use serde::Deserialize;
 
 use crate::dns::sibling_binary;
 use crate::paths;
 use crate::service::Service;
-use crate::status::DaemonStatus;
+use crate::status::{self, DaemonStatus};
 
 pub(crate) fn label() -> String {
     Flavor::current().label("dashboards")
@@ -108,6 +109,25 @@ fn config_path() -> PathBuf {
 /// The bundled `adi-hive`, resolved as a sibling of the running executable.
 fn binary_path() -> String {
     sibling_binary("adi-hive", "ADI_HIVE_BIN")
+}
+
+/// The process that is the supervisor at present, by its own account. `None` also when there is one
+/// that could not write its status file, so an answering port says more about whether it is up.
+pub(crate) fn running_pid() -> Option<i32> {
+    live_pid(&Dashboards::new().status_path())
+}
+
+/// The pid in the status file of a hive, unless that process is gone.
+///
+/// Not [`status::read`], which wants the fields that only adi-dns writes.
+fn live_pid(status_file: &Path) -> Option<i32> {
+    #[derive(Deserialize)]
+    struct HiveStatus {
+        pid: i32,
+    }
+    let json = std::fs::read(status_file).ok()?;
+    let HiveStatus { pid } = serde_json::from_slice(&json).ok()?;
+    status::process_alive(pid).then_some(pid)
 }
 
 /// The dashboards supervisor service (`adi-mono dashboards …`).
@@ -252,5 +272,25 @@ mod tests {
             !(8000..=9999).contains(&port),
             "must sit outside the ports manager's allocation range, or a lease could take it"
         );
+    }
+
+    /// Written by the hive's own code: a field that is renamed over there has to fail here, and not
+    /// at an update.
+    #[test]
+    fn the_supervisor_is_known_by_the_pid_a_hive_writes() {
+        let dir = std::env::temp_dir().join(format!("adi-core-hive-pid-{}", std::process::id()));
+        let file = dir.join("status.json");
+        let mut status = adi_hive::status::Status::new(vec![bind()], 0);
+
+        adi_hive::status::write(&file, &status).expect("write the status of this process");
+        let running = live_pid(&file);
+        status.pid = i32::MAX.unsigned_abs();
+        adi_hive::status::write(&file, &status).expect("write the status of no process");
+        let gone = live_pid(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(running, i32::try_from(std::process::id()).ok());
+        assert_eq!(gone, None);
+        assert_eq!(live_pid(&file), None);
     }
 }

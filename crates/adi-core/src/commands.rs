@@ -288,7 +288,9 @@ impl Adi {
             .into_iter()
             .filter(|svc| svc.id() != "dns" && svc.is_running())
             .map(|svc| {
-                launchd::kickstart(&svc.label());
+                if let Err(error) = launchd::kickstart(&svc.label()) {
+                    eprintln!("adi: {error}");
+                }
                 svc.id().to_string()
             })
             .collect()

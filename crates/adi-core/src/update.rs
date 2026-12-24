@@ -4,6 +4,7 @@
 //! whole app bundle, so every bundled binary — including ones added by future
 //! releases — ships in a single artifact with no updater changes.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,18 +12,20 @@ use adi_update::{Check, Engine, Error as UpdateError, State};
 use serde::Serialize;
 
 use crate::commands::Adi;
+use crate::dashboards;
 use crate::dns::sibling_binary;
 use crate::launchd;
 use crate::paths;
 use crate::proc;
 use crate::service::{Action, Service};
-use crate::status::DaemonStatus;
+use crate::status::{self, DaemonStatus};
 
 const LABEL: &str = "family.adi.app.updater";
 
 /// How long the restarted stack gets to come back before the update is judged a failure and
 /// rolled back. Generous: a cold start compiles nothing but does bind ports, read the store and
-/// (on a node) wait for the mesh, and a false rollback is worse than a slow one.
+/// (on a node) wait for the mesh, the old dashboards supervisor may need half a minute to stop its
+/// services, and a false rollback is worse than a slow one.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How often the health check re-asks. Short enough that a healthy update finishes promptly.
@@ -112,8 +115,8 @@ impl Update {
             });
         }
 
-        restart_onto(&installed.path);
-        if let Err(why) = wait_healthy(&expected) {
+        let old_supervisor = restart_onto(&installed.path);
+        if let Err(why) = wait_healthy(&expected, old_supervisor) {
             engine.rollback(&installed, &why)?;
             // `installed.path` holds the previous version again — restart onto that.
             restart_onto(&installed.path);
@@ -142,35 +145,92 @@ fn running_services() -> Vec<String> {
 }
 
 /// Wait until every service in `expected` is running again, or give up after
-/// [`HEALTH_TIMEOUT`] and name the ones still down.
+/// [`HEALTH_TIMEOUT`] and name the ones still down. `old_supervisor` is what [`restart_onto`]
+/// returned.
 ///
 /// This is what stands between a bad release and a bricked machine: the supervisors restart a
 /// crashing binary forever, so without a verdict here a broken update would sit in a crash loop
 /// with no DNS, no front door, and no way left to deliver the fix.
-fn wait_healthy(expected: &[String]) -> Result<(), String> {
+fn wait_healthy(expected: &[String], old_supervisor: Option<i32>) -> Result<(), String> {
     if expected.is_empty() {
         return Ok(());
     }
-    let deadline = Instant::now() + HEALTH_TIMEOUT;
-    loop {
-        let down: Vec<String> = Adi::new()
-            .services()
+    let services = Adi::new().services();
+    let all_but = |up: &dyn Fn(&dyn Service) -> bool| -> Vec<String> {
+        services
             .iter()
-            .filter(|svc| expected.iter().any(|id| id == svc.id()) && !svc.is_running())
+            .filter(|svc| expected.iter().any(|id| id == svc.id()) && !up(svc.as_ref()))
             .map(|svc| svc.name().to_string())
-            .collect();
-        if down.is_empty() {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "{} did not come back within {}s of the restart",
-                down.join(", "),
-                HEALTH_TIMEOUT.as_secs()
-            ));
-        }
-        std::thread::sleep(HEALTH_POLL);
+            .collect()
+    };
+    let started = Instant::now();
+    let unchanged = wait_for_verdict(
+        || all_but(&|svc| is_back(svc, old_supervisor)),
+        || all_but(&|svc| svc.is_running()),
+        || started.elapsed(),
+        std::thread::sleep,
+    )?;
+    if !unchanged.is_empty() {
+        note(&format!(
+            "adi: {} still runs in its old process, which the update could not stop",
+            unchanged.join(", ")
+        ));
     }
+    Ok(())
+}
+
+/// The wait of [`wait_healthy`]. `not_back` names the services it is still waiting for, `down` the
+/// ones that do not answer. Returns those that answer, but from their old process.
+///
+/// Only the ones that are down are held against the release. An old supervisor that is still there
+/// holds the verdict up, but does not decide it: every OS kills a job that does not stop, long
+/// before [`HEALTH_TIMEOUT`]. What is left by then never was the job that this restarted, but for
+/// example a hive that somebody runs by hand, and it would survive a rollback as well.
+fn wait_for_verdict(
+    not_back: impl Fn() -> Vec<String>,
+    down: impl Fn() -> Vec<String>,
+    waited: impl Fn() -> Duration,
+    pause: impl Fn(Duration),
+) -> Result<Vec<String>, String> {
+    while !not_back().is_empty() {
+        if waited() < HEALTH_TIMEOUT {
+            pause(HEALTH_POLL);
+            continue;
+        }
+        let down = down();
+        if down.is_empty() {
+            return Ok(not_back());
+        }
+        return Err(format!(
+            "{} did not come back within {}s of the restart",
+            down.join(", "),
+            HEALTH_TIMEOUT.as_secs()
+        ));
+    }
+    Ok(Vec::new())
+}
+
+/// Whether `svc` is up after the restart, and if it is the supervisor, whether that is a new one.
+fn is_back(svc: &dyn Service, old_supervisor: Option<i32>) -> bool {
+    if svc.label() != dashboards::label() {
+        return svc.is_running();
+    }
+    // A hive deletes its status file a moment before it exits, hence the second look at the old one.
+    let now = dashboards::running_pid()
+        .or_else(|| old_supervisor.filter(|pid| status::process_alive(*pid)));
+    // After `now`: once the old process is gone, only a new one can answer.
+    let port_answers = svc.is_running();
+    came_back(old_supervisor, now, port_answers)
+}
+
+/// Whether the supervisor is up on the new build. `old` is the process that was told to stop, `now`
+/// the one there is.
+///
+/// An answering port is not enough, because `old` goes on answering until the last of its services
+/// has stopped. It has to do where one of the two is not known: a new supervisor that keeps its
+/// status file elsewhere, or could not write it, is no reason to roll a release back.
+fn came_back(old: Option<i32>, now: Option<i32>, port_answers: bool) -> bool {
+    port_answers && (old.is_none() || now != old)
 }
 
 /// The bundled CLI inside an install — `Contents/Resources/adi-mono` in a macOS bundle, or
@@ -186,34 +246,101 @@ fn mono_in(install: &Path) -> PathBuf {
 
 /// Move the running stack onto the freshly-swapped install:
 ///
-/// * kickstart the per-user services (DNS resolver + control panel) through whichever
-///   supervisor this OS uses — launchd, `systemd --user`, or Task Scheduler; no password;
+/// * kickstart the per-user services ([`labels_to_restart`]) through whichever supervisor this
+///   OS uses — launchd, `systemd --user`, or Task Scheduler; no password;
 /// * on macOS the root front door is **not** touched here — it watches its own binary
 ///   (`ADI_WATCH_SELF`, see `adi-hive`) and exits once the bundle changes, so
 ///   launchd's `KeepAlive` respawns the new build without an admin prompt;
 /// * relaunch the menu-bar app if it was running (macOS only — a node is headless);
 /// * run the **new** `adi-mono up` to reconcile — this is what enables services a
 ///   newer version introduces, so future additions need no updater changes.
-fn restart_onto(app: &Path) {
-    for label in [crate::dns::label(), crate::app::label()] {
-        if launchd::is_loaded(&label) {
-            launchd::kickstart(&label);
+///
+/// Returns the pid that the dashboards supervisor had until then, if it was restarted.
+fn restart_onto(app: &Path) -> Option<i32> {
+    let labels = labels_to_restart(
+        &Adi::new().services(),
+        app,
+        launchd::is_loaded,
+        launchd::installed_program,
+    );
+    let old_supervisor = restart_each(&labels, dashboards::running_pid, |label| {
+        if let Err(error) = launchd::kickstart(label) {
+            note(&format!("adi: {error}"));
         }
-    }
+    });
     if cfg!(target_os = "macos") {
         relaunch_menubar(app);
     }
     let mono = mono_in(app);
     if mono.exists() {
         let up = proc::run(&[mono.to_string_lossy().as_ref(), "up"]);
+        let said = up.text.trim();
         if !up.ok() {
-            eprintln!(
-                "adi: post-update `{} up` failed: {}",
-                crate::BIN_NAME,
-                up.text.trim()
-            );
+            note(&format!(
+                "adi: post-update `{} up` failed: {said}",
+                crate::BIN_NAME
+            ));
+        } else if !said.is_empty() {
+            note(said);
         }
     }
+    old_supervisor
+}
+
+/// The labels of the services to restart onto the update in `install`, in the order of `services`:
+/// the ones that are loaded and meant to stay up.
+///
+/// Not the updater: this code runs in that job, and would be killed before the health check. And
+/// not the supervisor if it runs a program from outside `install`, as on a machine with a build of
+/// its own: the update has not changed that program, and a restart takes every dashboard and dev
+/// server down with it. Where the program is not known, it is restarted.
+fn labels_to_restart(
+    services: &[Box<dyn Service>],
+    install: &Path,
+    is_loaded: impl Fn(&str) -> bool,
+    program: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<String> {
+    let runs_another_build = |label: &str| {
+        label == dashboards::label()
+            && program(label).is_some_and(|program| !is_inside(&program, install))
+    };
+    services
+        .iter()
+        .filter(|svc| !svc.is_periodic())
+        .map(|svc| svc.label())
+        .filter(|label| is_loaded(label) && !runs_another_build(label))
+        .collect()
+}
+
+/// Whether `program` is part of `install`, also if there is a link on the way to one of them.
+fn is_inside(program: &Path, install: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    program.starts_with(install) || real(program).starts_with(real(install))
+}
+
+/// Restart every one of `labels`, and return the pid that the supervisor among them had before.
+fn restart_each(
+    labels: &[String],
+    supervisor_pid: impl Fn() -> Option<i32>,
+    restart: impl Fn(&str),
+) -> Option<i32> {
+    let mut old_supervisor = None;
+    for label in labels {
+        if *label == dashboards::label() {
+            // Not after the loop, where this can be the pid of the new one.
+            old_supervisor = supervisor_pid();
+        }
+        restart(label);
+    }
+    old_supervisor
+}
+
+/// Print to stderr, which is the updater's log.
+///
+/// `eprintln!` would panic if nobody reads it any more, and end the update before its health check:
+/// when the menu-bar app has started this, [`relaunch_menubar`] has just made it quit.
+fn note(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 /// If the menu-bar app is running, terminate it (plain SIGTERM — never Apple Events,
@@ -288,6 +415,10 @@ impl Service for Updater {
         );
         self.on_enable();
         scheduled
+    }
+
+    fn is_periodic(&self) -> bool {
+        true
     }
 
     /// A one-shot job has no long-lived PID; scheduled == running.
@@ -375,8 +506,166 @@ mod tests {
         // Nothing was running before the update, so nothing has to come back — and the check
         // must not sit through its timeout deciding that.
         let started = std::time::Instant::now();
-        assert!(wait_healthy(&[]).is_ok());
+        assert!(wait_healthy(&[], None).is_ok());
         assert!(started.elapsed() < HEALTH_TIMEOUT);
+    }
+
+    const INSTALL: &str = "/Applications/ADI.app";
+
+    /// What [`restart_onto`] restarts after an update of [`INSTALL`], if `loaded` says which services
+    /// are loaded and all of them run `program`.
+    fn restarted(loaded: impl Fn(&str) -> bool, program: Option<&str>) -> Vec<String> {
+        let services: [Box<dyn Service>; 4] = [
+            Box::new(crate::dns::Dns::new()),
+            Box::new(crate::app::App::new()),
+            Box::new(dashboards::Dashboards::new()),
+            Box::new(Updater::new()),
+        ];
+        labels_to_restart(&services, Path::new(INSTALL), loaded, |_| {
+            program.map(PathBuf::from)
+        })
+    }
+
+    #[test]
+    fn an_update_restarts_all_that_stays_up_and_never_itself() {
+        let bundled = format!("{INSTALL}/Contents/Resources/adi-hive");
+        let all = [
+            crate::dns::label(),
+            crate::app::label(),
+            dashboards::label(),
+        ];
+        assert_eq!(restarted(|_| true, Some(&bundled)), all);
+        // An installed definition that cannot be read may well name the new build.
+        assert_eq!(restarted(|_| true, None), all);
+    }
+
+    #[test]
+    fn an_update_leaves_a_service_that_is_off_alone() {
+        let panel = crate::app::label();
+        assert_eq!(
+            restarted(|label| label != panel, None),
+            [crate::dns::label(), dashboards::label()]
+        );
+        assert!(restarted(|_| false, None).is_empty());
+    }
+
+    #[test]
+    fn an_update_leaves_a_supervisor_that_runs_another_build_alone() {
+        for program in [
+            "/Users/n/adi-family/target/release/adi-hive",
+            "/Applications/ADI.app.old/Contents/Resources/adi-hive",
+        ] {
+            assert_eq!(
+                restarted(|_| true, Some(program)),
+                [crate::dns::label(), crate::app::label()],
+                "{program}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_does_not_make_an_install_look_like_another_build() {
+        let dir = std::env::temp_dir().join(format!("adi-core-update-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (real, link) = (dir.join("adi-1.2"), dir.join("adi"));
+        std::fs::create_dir_all(&real).expect("the install");
+        std::fs::write(real.join("adi-hive"), "").expect("its adi-hive");
+        std::os::unix::fs::symlink(&real, &link).expect("a link to it");
+
+        let by_link = is_inside(&link.join("adi-hive"), &real);
+        let by_path = is_inside(&real.join("adi-hive"), &link);
+        let elsewhere = is_inside(&real.join("adi-hive"), &dir.join("other"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(by_link && by_path);
+        assert!(!elsewhere);
+    }
+
+    #[test]
+    fn the_old_supervisor_does_not_pass_for_the_new_one() {
+        let (old, new) = (Some(100), Some(200));
+        assert!(!came_back(old, old, true), "its port still answers");
+        assert!(came_back(old, new, true));
+        assert!(!came_back(old, new, false));
+        assert!(!came_back(old, None, false), "the new one did not start");
+    }
+
+    /// Otherwise a good release is rolled back, at every check for as long as it is the latest one.
+    #[test]
+    fn a_supervisor_with_an_unknown_pid_is_judged_by_its_port() {
+        let (old, new) = (Some(100), Some(200));
+        assert!(came_back(old, None, true), "the old one is gone");
+        for now in [new, None] {
+            assert!(came_back(None, now, true));
+            assert!(!came_back(None, now, false));
+        }
+    }
+
+    #[test]
+    fn the_supervisor_is_identified_before_it_is_told_to_stop() {
+        let labels = [crate::app::label(), dashboards::label()];
+        let pid = std::cell::Cell::new(100);
+        let old = restart_each(
+            &labels,
+            || Some(pid.get()),
+            |label| {
+                if label == dashboards::label() {
+                    pid.set(200);
+                }
+            },
+        );
+        assert_eq!(old, Some(100));
+
+        let old = restart_each(&labels[..1], || Some(100), |_| {});
+        assert_eq!(old, None, "the supervisor was not among them");
+    }
+
+    /// Run [`wait_for_verdict`] on a clock that only its own pauses move. `at` says what is not back
+    /// yet, and what is down, that long after the restart. Returns also when the verdict fell.
+    fn verdict<'a>(
+        at: impl Fn(Duration) -> (&'a [&'a str], &'a [&'a str]),
+    ) -> (Result<Vec<String>, String>, Duration) {
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let verdict = wait_for_verdict(
+            || names(at(clock.get()).0),
+            || names(at(clock.get()).1),
+            || clock.get(),
+            |pause| clock.set(clock.get() + pause),
+        );
+        (verdict, clock.get())
+    }
+
+    #[test]
+    fn an_update_is_healthy_as_soon_as_everything_is_back() {
+        let new_one_is_up = Duration::from_secs(20);
+        let (verdict, after) = verdict(|now| {
+            if now < new_one_is_up {
+                (&["Dashboards"], &[])
+            } else {
+                (&[], &[])
+            }
+        });
+        assert_eq!(verdict, Ok(Vec::new()));
+        assert_eq!(after, new_one_is_up);
+    }
+
+    #[test]
+    fn a_service_that_does_not_answer_condemns_the_update() {
+        let (verdict, after) = verdict(|_| (&["Dashboards", "Control panel"], &["Control panel"]));
+        let why = verdict.expect_err("the control panel is down");
+        assert!(why.starts_with("Control panel did not come back"), "{why}");
+        assert_eq!(after, HEALTH_TIMEOUT);
+    }
+
+    /// A hive that somebody started by hand has the port and the status file. No restart of the job
+    /// ends it, and no rollback either.
+    #[test]
+    fn an_old_supervisor_that_never_stops_does_not_condemn_the_update() {
+        let (verdict, after) = verdict(|_| (&["Dashboards"], &[]));
+        assert_eq!(verdict, Ok(vec!["Dashboards".to_string()]));
+        assert_eq!(after, HEALTH_TIMEOUT);
     }
 
     #[test]

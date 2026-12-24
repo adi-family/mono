@@ -146,6 +146,14 @@ pub trait Service {
         self.on_disable();
     }
 
+    /// Whether this is a job that runs every few hours and ends again, not a process that stays up.
+    ///
+    /// For such a job [`is_running`](Self::is_running) says that it is scheduled. And a restart is
+    /// not harmless: it starts one more run, and kills the one that may be in progress.
+    fn is_periodic(&self) -> bool {
+        false
+    }
+
     /// Whether the service is currently up. Defaults to "its status file names a live
     /// PID"; a service without a status file (e.g. the control panel) overrides this to
     /// probe differently (e.g. whether its port is listening).

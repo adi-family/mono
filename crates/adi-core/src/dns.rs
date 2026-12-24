@@ -2014,7 +2014,9 @@ impl Dns {
     #[cfg(windows)]
     pub fn update_frontdoor(self) {
         install_frontdoor_task();
-        launchd::kickstart(&frontdoor_label());
+        if let Err(error) = launchd::kickstart(&frontdoor_label()) {
+            eprintln!("adi: {error}");
+        }
     }
 
     /// Tear down both privileged bits, best-effort (incl. the `lo0` alias).

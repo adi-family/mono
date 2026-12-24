@@ -100,12 +100,17 @@ scheduled tasks:
 
     family.adi.app.dns.service             the resolver
     family.adi.app.control-panel.service   adi-app
+    family.adi.app.dashboards.service      adi-hive, which runs the dashboards and project services
     family.adi.app.updater.service         the auto-updater, driven by a .timer beside it
 
 They run as *you*, with no root anywhere. `Restart=always` with a short backoff and no start
 rate limit is the `KeepAlive` equivalent: a service that crash-loops keeps being retried instead
 of being given up on. Service output goes to files under `~/.adi/mono/logs/`, the same place
 every other platform puts it, so the control panel's log view works unchanged.
+
+An update restarts all of them except the updater. The dashboards are gone for a few seconds then,
+and an agent run that a chat channel or an MCP client had started ends: systemd stops everything in
+the dashboards unit.
 
     adi-mono up        Start everything (idempotent; safe to re-run).
     adi-mono status    Each service: enabled / running / detail.

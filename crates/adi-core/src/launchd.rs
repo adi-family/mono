@@ -11,9 +11,9 @@
 //!   LaunchAgent: it runs as the interactive user with no stored credentials and no admin rights.
 //!
 //! All three back-ends expose the same surface — [`enable`], [`enable_periodic`], [`disable`],
-//! [`is_loaded`], [`kickstart`], plus a path helper for the file they install — so the
-//! [`crate::service`] layer above never learns which OS it is on. The active implementation is
-//! re-exported from the per-OS submodule below.
+//! [`is_loaded`], [`installed_program`], [`kickstart`], plus a path helper for the file they
+//! install — so the [`crate::service`] layer above never learns which OS it is on. The active
+//! implementation is re-exported from the per-OS submodule below.
 //!
 //! The gating is per **`target_os`**, not `unix`. Linux *is* unix: while the macOS module carried
 //! `#[cfg(unix)]` a Linux build compiled cleanly and then shelled out to a `/bin/launchctl` that
@@ -59,7 +59,7 @@ fn uid() -> u32 {
 mod macos {
     use std::path::PathBuf;
 
-    use super::{job, uid};
+    use super::{job, plist, uid};
     use super::{plist_xml, plist_xml_periodic};
     use crate::paths;
     use crate::proc;
@@ -135,10 +135,30 @@ mod macos {
         plist_path(label).exists() && proc::run(&["/bin/launchctl", "print", &target(label)]).ok()
     }
 
+    /// The program that the installed `LaunchAgent` runs. `None` if its plist cannot be read, or
+    /// names it in a way that ours do not.
+    #[must_use]
+    pub fn installed_program(label: &str) -> Option<PathBuf> {
+        let xml = std::fs::read_to_string(plist_path(label)).ok()?;
+        plist::program(&xml).map(PathBuf::from)
+    }
+
     /// Atomically kill-and-restart a loaded `LaunchAgent` so it picks up a replaced binary
-    /// (`kickstart -k` — no bootout/bootstrap race). A no-op if the service isn't loaded.
-    pub fn kickstart(label: &str) {
-        let _ = proc::run(&["/bin/launchctl", "kickstart", "-k", &target(label)]);
+    /// (`kickstart -k` — no bootout/bootstrap race).
+    ///
+    /// # Errors
+    /// What `launchctl` said when it would not, for example because the service is not loaded.
+    pub fn kickstart(label: &str) -> Result<(), String> {
+        let out = proc::run(&["/bin/launchctl", "kickstart", "-k", &target(label)]);
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(format!(
+                "launchctl kickstart {label} failed ({}): {}",
+                out.status,
+                out.text.trim()
+            ))
+        }
     }
 }
 
@@ -380,10 +400,28 @@ mod plist {
         )
     }
 
+    /// The program that the job in `xml` runs: the first of its `ProgramArguments`, if that is an
+    /// absolute path.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn program(xml: &str) -> Option<String> {
+        let (_, arguments) = xml.split_once("<key>ProgramArguments</key>")?;
+        let (_, first) = arguments.split_once("<string>")?;
+        let (program, _) = first.split_once("</string>")?;
+        Some(xml_unescape(program)).filter(|program| program.starts_with('/'))
+    }
+
     pub(super) fn xml_escape(s: &str) -> String {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn xml_unescape(s: &str) -> String {
+        // The ampersand last, or `&amp;lt;` would become `<`.
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
     }
 }
 
@@ -670,6 +708,31 @@ ExecStopPost=-/bin/sh -c "pid=$$(systemctl --user show --property=ExecMainPID --
         format!("\"{}\"", escape(s).replace('"', "\\\""))
     }
 
+    /// The program that the unit in `text` runs: the first word of its `ExecStart=`, if that is an
+    /// absolute path in quotes, which is how [`quote`] has written it.
+    pub fn program(text: &str) -> Option<String> {
+        let mut chars = text
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart=\""))?
+            .chars();
+        let mut program = String::new();
+        loop {
+            let plain = match chars.next()? {
+                '"' => return Some(program).filter(|program| program.starts_with('/')),
+                '\\' => match chars.next()? {
+                    'n' => '\n',
+                    'r' => '\r',
+                    escaped @ ('\\' | '"') => escaped,
+                    _ => return None,
+                },
+                // Any other one is a specifier, such as `%h`, that only systemd can expand.
+                '%' => chars.next().filter(|next| *next == '%')?,
+                plain => plain,
+            };
+            program.push(plain);
+        }
+    }
+
     /// A label as a single-line free-text value (`Description=`, `SyslogIdentifier=`).
     ///
     /// Free text still has to be escaped: a newline would start a new directive outright, and a
@@ -802,12 +865,23 @@ mod linux {
         systemctl(&["is-active", "-q", &unit::service_name(label)]).ok()
     }
 
+    /// The program that the installed unit runs. `None` if its file cannot be read, or names it in
+    /// a way that ours do not.
+    #[must_use]
+    pub fn installed_program(label: &str) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(unit_path(label)).ok()?;
+        unit::program(&text).map(PathBuf::from)
+    }
+
     /// Restart a loaded unit so it picks up a replaced binary. A no-op if not installed.
-    pub fn kickstart(label: &str) {
+    ///
+    /// # Errors
+    /// What `systemctl` said when the unit did not come up again.
+    pub fn kickstart(label: &str) -> Result<(), String> {
         if !is_loaded(label) {
-            return;
+            return Ok(());
         }
-        let _ = systemctl(&["restart", &unit::service_name(label)]);
+        control("restart", label, &unit::service_name(label))
     }
 
     /// systemd caches unit files; one just written is invisible until this runs.
@@ -839,21 +913,26 @@ mod linux {
     fn enable_and_restart(label: &str, name: &str) -> Result<(), String> {
         let failures: Vec<String> = ["enable", "restart"]
             .into_iter()
-            .filter_map(|verb| {
-                let out = systemctl(&[verb, name]);
-                (!out.ok()).then(|| {
-                    format!(
-                        "systemctl --user {verb} {name} failed for {label} ({}): {}",
-                        out.status,
-                        out.text.trim()
-                    )
-                })
-            })
+            .filter_map(|verb| control(verb, label, name).err())
             .collect();
         if failures.is_empty() {
             Ok(())
         } else {
             Err(failures.join("\n"))
+        }
+    }
+
+    /// `systemctl --user <verb> <name>`, where the unit `name` is part of the service `label`.
+    fn control(verb: &str, label: &str, name: &str) -> Result<(), String> {
+        let out = systemctl(&[verb, name]);
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(format!(
+                "systemctl --user {verb} {name} failed for {label} ({}): {}",
+                out.status,
+                out.text.trim()
+            ))
         }
     }
 
@@ -999,13 +1078,32 @@ mod windows {
         proc::run(&["schtasks", "/Query", "/TN", label]).ok()
     }
 
+    /// Never known here: a task runs `ADI.exe --supervise` or a `cmd` line, with the program
+    /// somewhere among its arguments.
+    #[must_use]
+    pub fn installed_program(_label: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// Stop-and-restart the task so it picks up a replaced binary. A no-op if not registered.
-    pub fn kickstart(label: &str) {
+    ///
+    /// # Errors
+    /// What `schtasks` said when it would not start the task again.
+    pub fn kickstart(label: &str) -> Result<(), String> {
         if !is_loaded(label) {
-            return;
+            return Ok(());
         }
         let _ = proc::run(&["schtasks", "/End", "/TN", label]);
-        let _ = proc::run(&["schtasks", "/Run", "/TN", label]);
+        let run = proc::run(&["schtasks", "/Run", "/TN", label]);
+        if run.ok() {
+            Ok(())
+        } else {
+            Err(format!(
+                "schtasks /Run {label} failed ({}): {}",
+                run.status,
+                run.text.trim()
+            ))
+        }
     }
 
     /// Build a Task Scheduler 1.2 task definition. `repeat_secs = None` ⇒ a long-running service
@@ -1818,6 +1916,64 @@ mod tests {
 
         let error = result.expect_err("there is no file to load");
         assert!(error.contains("dashboards.plist"), "{error}");
+    }
+
+    // MARK: which program an installed definition runs
+
+    #[test]
+    fn a_plist_tells_which_program_it_runs() {
+        for program in [
+            "/Applications/ADI.app/Contents/Resources/adi-hive",
+            "/opt/R&D <&lt;new>/adi hive",
+        ] {
+            let xml = plist::plist_xml(
+                "family.adi.app.dashboards",
+                &argv(&[program, "/cfg/hive.yaml"]),
+                "/tmp/log",
+                &env(&[("HOME", "/Users/n")]),
+            );
+            assert_eq!(plist::program(&xml).as_deref(), Some(program));
+        }
+    }
+
+    #[test]
+    fn a_unit_tells_which_program_it_runs() {
+        for program in [
+            "/home/n/.adi/bin/adi-hive",
+            r#"/opt/100% "new"\now\%h/adi hive"#,
+        ] {
+            let text = unit::service_unit(
+                "family.adi.app.dashboards",
+                &argv(&[program, "/cfg/hive.yaml"]),
+                "/tmp/log",
+                &env(&[("HOME", "/home/n")]),
+            );
+            assert_eq!(unit::program(&text).as_deref(), Some(program));
+        }
+    }
+
+    /// Whoever asks takes `None` for "it may be any program". A wrong path would be taken at its
+    /// word.
+    #[test]
+    fn a_definition_that_somebody_rewrote_tells_nothing_rather_than_something_wrong() {
+        for xml in [
+            "",
+            "<key>Program</key><string>/opt/adi-hive</string>",
+            "<key>ProgramArguments</key><array><string>adi-hive</string></array>",
+        ] {
+            assert_eq!(plist::program(xml), None, "{xml}");
+        }
+        for text in [
+            "",
+            "[Service]\nType=simple\n",
+            "ExecStart=-/opt/adi-hive /cfg/hive.yaml\n",
+            "ExecStart=\"%h/.adi/bin/adi-hive\"\n",
+            "ExecStart=\"/home/%u/adi-hive\"\n",
+            "ExecStart=\"/opt/\\x61di-hive\"\n",
+            "ExecStart=\"/opt/adi-hive\n",
+        ] {
+            assert_eq!(unit::program(text), None, "{text}");
+        }
     }
 
     // MARK: systemd units (Linux)
