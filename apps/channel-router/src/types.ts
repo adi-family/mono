@@ -138,10 +138,15 @@ export interface ChannelAdapter {
    * for a provider with no such handshake (Telegram). */
   challengeResponse?(payload: unknown): string | null;
   /** An ephemeral provider-side indicator ("thinking…"), not a message -- Slack's
-   * `assistant.threads.setStatus` (§4, the Agents & AI Apps surface). `thread` is the
-   * connection's own thread key (§5: a channel id, or `channel:thread_ts`); absent for a
-   * provider with no such concept (Telegram). */
-  setThinking?(thread: string, credential: unknown, status: string): Promise<void>;
+   * `assistant.threads.setStatus` (§4, the Agents & AI Apps surface), Telegram's `sendChatAction`.
+   * Absent for a provider with no such concept. `thread` is meant to be one of the connection's own
+   * thread keys (§5: a channel id, or `channel:thread_ts`), but the node can send anything: where
+   * the credential opens more than the connection's own chat, the adapter has to refuse the rest. */
+  setThinking?(
+    chat: { routingKey: string; thread: string },
+    credential: unknown,
+    status: string,
+  ): Promise<void>;
   /** Resolve a sender id to a display name, using the same per-connection credential `send`
    * does -- `normalize` itself is given none, so `router.ts` calls this separately, after
    * `normalize`, once it has fetched the connection and resolved its credential anyway. `null` if

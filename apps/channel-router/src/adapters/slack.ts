@@ -276,7 +276,7 @@ export const slackAdapter: ChannelAdapter = {
     }
   },
 
-  async setThinking(thread: string, credential: unknown, status: string) {
+  async setThinking({ thread }, credential: unknown, status: string) {
     const { botToken } = credential as SlackCredential;
     const [channel, threadTs] = splitThread(thread);
     if (!threadTs) return; // setStatus is a per-thread indicator; a bare channel has none to set

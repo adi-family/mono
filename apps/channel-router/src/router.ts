@@ -602,9 +602,10 @@ async function handleSend(request: Request, env: Env, now: number): Promise<Resp
   const thread = typeof body.thread === "string" ? body.thread : undefined;
   try {
     if (status !== null) {
-      // Absent for a provider with no such concept (Telegram) -- a no-op, not a failure, the
-      // same tolerance the rest of this design gives an unrecognized optional thing.
-      if (thread) await adapter.setThinking?.(thread, credential, status);
+      // Absent for a provider with no such concept -- a no-op, not a failure, the same tolerance
+      // the rest of this design gives an unrecognized optional thing.
+      const routingKey = connection.routing_key;
+      if (thread) await adapter.setThinking?.({ routingKey, thread }, credential, status);
     } else {
       const reply: OutboundReply = { routingKey: connection.routing_key, text: text!, thread };
       await adapter.send(reply, credential);

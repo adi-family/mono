@@ -335,13 +335,15 @@ describe("telegram send -- replies over the 4096-character limit", () => {
 });
 
 describe("telegram setThinking", () => {
+  const chat = { routingKey: "555", thread: "555" };
+
   it("sends a typing chat action for a bare chat thread", async () => {
     const fetchMock = vi.fn(
       async (_url: string, _init?: RequestInit) => new Response("{}", { status: 200 }),
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await telegramAdapter.setThinking!("555", { botToken: "bot-token" }, "thinking…");
+    await telegramAdapter.setThinking!(chat, { botToken: "bot-token" }, "thinking…");
 
     expect(fetchMock).toHaveBeenCalledOnce();
     const [calledUrl, init] = fetchMock.mock.calls[0];
@@ -358,7 +360,8 @@ describe("telegram setThinking", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await telegramAdapter.setThinking!("555:7", { botToken: "bot-token" }, "thinking…");
+    const topic = { ...chat, thread: "555:7" };
+    await telegramAdapter.setThinking!(topic, { botToken: "bot-token" }, "thinking…");
 
     const [, init] = fetchMock.mock.calls[0];
     expect(JSON.parse((init as RequestInit).body as string)).toEqual({
@@ -368,10 +371,22 @@ describe("telegram setThinking", () => {
     });
   });
 
+  it.each(["556", "556:7", "5555", "@somebody"])(
+    "refuses thread %s, not in this chat",
+    async (thread) => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      await expect(
+        telegramAdapter.setThinking!({ ...chat, thread }, { botToken: "bot-token" }, "thinking…"),
+      ).rejects.toThrow("another chat");
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
   it("is a no-op when clearing -- there's no cancel call to make", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    await telegramAdapter.setThinking!("555", { botToken: "bot-token" }, "");
+    await telegramAdapter.setThinking!(chat, { botToken: "bot-token" }, "");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -381,17 +396,18 @@ describe("telegram setThinking", () => {
       vi.fn(async () => new Response("bad", { status: 400 })),
     );
     await expect(
-      telegramAdapter.setThinking!("555", { botToken: "bot-token" }, "thinking…"),
-    ).rejects.toThrow();
+      telegramAdapter.setThinking!(chat, { botToken: "bot-token" }, "thinking…"),
+    ).rejects.toThrow("http 400");
   });
 });
 
 describe("telegram requests that get no answer", () => {
   const credential = { botToken: "bot-token" };
+  const chat = { routingKey: "555", thread: "555" };
 
   it.each([
-    ["sendMessage", () => telegramAdapter.send({ routingKey: "555", text: "hi" }, credential)],
-    ["sendChatAction", () => telegramAdapter.setThinking!("555", credential, "thinking…")],
+    ["sendMessage", () => telegramAdapter.send({ ...chat, text: "hi" }, credential)],
+    ["sendChatAction", () => telegramAdapter.setThinking!(chat, credential, "thinking…")],
   ])("keep the address of %s out of the error", async (method, call) => {
     vi.stubGlobal(
       "fetch",

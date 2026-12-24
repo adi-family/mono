@@ -157,7 +157,10 @@ What the first live test found, none of it reachable by the local suite:
   issued-at, verified fresh on every use (see `src/state.ts`) -- except on `/disconnect`, which
   only gives access up.
 - **Token scopes.** A node token is scoped to exactly `(node id, provider)` -- it cannot read or
-  send on a different node's connections, and a Telegram token cannot open a Slack socket.
+  send on a different node's connections, and a Telegram token cannot open a Slack socket. The
+  `thread` a node sends with a `status` does not lead out of its connection either: one Telegram bot
+  is in everybody's chats, so a thread in any other chat is refused, and a Slack connection's bot
+  token opens its own workspace alone.
 - **`POST /register` is open, not admin-gated** (ADI-MONO-125) -- rate-limited per IP and capped
   per node on pending connections instead, since registering grants nothing by itself; the actual
   access-control boundary is linking, which still needs Start/Allow from the chat/workspace

@@ -765,6 +765,44 @@ describe("POST /send", () => {
     );
   });
 
+  it("shows typing in the connection's own chat, and refuses to in another node's", async () => {
+    const { token, connection, link_code } = await register(`node-typing-${Math.random()}`);
+    await startUpdate(9001, link_code, 1);
+    const other = await register(`node-typing-other-${Math.random()}`);
+    await startUpdate(9002, other.link_code, 2);
+    fetchMock.mockClear();
+
+    const sendStatus = async (thread: string): Promise<{ ok: boolean; answer: string }> => {
+      const res = await handle(
+        new Request("https://router.example/send", {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ connection, thread, status: "thinking…" }),
+        }),
+        env,
+        NOW,
+      );
+      return { ok: res.ok, answer: await res.text() };
+    };
+
+    for (const thread of ["9002", "9002:7"]) {
+      const { ok, answer } = await sendStatus(thread);
+      expect(ok, thread).toBe(false);
+      expect(answer).toContain("another chat");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    expect((await sendStatus("9001")).ok).toBe(true);
+    expect((await sendStatus("9001:7")).ok).toBe(true);
+    const sent = fetchMock.mock.calls.map(([, init]) =>
+      JSON.parse((init as RequestInit).body as string),
+    );
+    expect(sent).toEqual([
+      { chat_id: "9001", action: "typing" },
+      { chat_id: "9001", action: "typing", message_thread_id: 7 },
+    ]);
+  });
+
   it("posts to slack with the per-workspace bot token decrypted out of the connection", async () => {
     const node = `node-slack-send-${Math.random()}`;
     const registerRes = await handle(

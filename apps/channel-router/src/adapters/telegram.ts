@@ -246,11 +246,15 @@ export const telegramAdapter: ChannelAdapter = {
     }
   },
 
-  async setThinking(thread: string, credential: unknown, status: string) {
+  async setThinking({ routingKey, thread }, credential: unknown, status: string) {
+    const [chatId, messageThreadId] = thread.split(":");
+    // The thread is whatever the node sent, and this one bot is in every node's chats.
+    if (chatId !== routingKey) {
+      throw new Error("telegram sendChatAction refused: the thread is in another chat");
+    }
     if (!status) return; // nothing to cancel -- see the module doc's note on sendChatAction
     const { botToken } = credential as TelegramCredential;
-    const [chatId, messageThreadId] = thread.split(":");
-    const body: Record<string, unknown> = { chat_id: chatId, action: "typing" };
+    const body: Record<string, unknown> = { chat_id: routingKey, action: "typing" };
     if (messageThreadId) body.message_thread_id = Number(messageThreadId);
     const res = await callBotApi(botToken, "sendChatAction", body);
     if (!res.ok) {

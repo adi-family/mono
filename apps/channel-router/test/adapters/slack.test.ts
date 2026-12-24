@@ -373,7 +373,8 @@ describe("slack setThinking", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await slackAdapter.setThinking!("C222:1699999999.000100", { botToken: "xoxb-1" }, "thinking…");
+    const chat = { routingKey: "T0123", thread: "C222:1699999999.000100" };
+    await slackAdapter.setThinking!(chat, { botToken: "xoxb-1" }, "thinking…");
 
     const [calledUrl, init] = fetchMock.mock.calls[0];
     expect(calledUrl).toBe("https://slack.com/api/assistant.threads.setStatus");
@@ -387,7 +388,8 @@ describe("slack setThinking", () => {
   it("is a no-op for a bare channel -- there's no thread to set a status on", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    await slackAdapter.setThinking!("C222", { botToken: "xoxb-1" }, "thinking…");
+    const chat = { routingKey: "T0123", thread: "C222" };
+    await slackAdapter.setThinking!(chat, { botToken: "xoxb-1" }, "thinking…");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
