@@ -9,6 +9,7 @@ import { SystemPromptField } from "./SystemPromptField";
 
 const stored = "You review code.";
 const changed = "You review code. Be brief.";
+const theirs = "You review code. Run the tests first.";
 
 /** As much of a DOM node as React draws the editor with and a test fills in. */
 class FakeNode {
@@ -103,9 +104,11 @@ async function openEditor(context: TestContext) {
 
   const page = new FakeNode(document, "div");
   let prompt = "";
+  let setPrompt!: (prompt: string) => void;
   function Form() {
     const [value, setValue] = useState(stored);
     prompt = value;
+    setPrompt = setValue;
     return <SystemPromptField value={value} onChange={setValue} />;
   }
   const root = createRoot(page as unknown as Element);
@@ -132,6 +135,10 @@ async function openEditor(context: TestContext) {
   const opened = {
     /** The prompt that the form has. */
     prompt: () => prompt,
+    /** The form is filled in again, because somebody else has saved the agent. */
+    refill: (text: string) => act(async () => setPrompt(text)),
+    /** The prompt that the editor shows. */
+    text: () => textarea().value,
     isOpen: () => Boolean(editor()),
     isModal: () => editor()?.open,
     question: () => question()?.["aria-label"],
@@ -241,6 +248,35 @@ test("Cancel, Apply and ⌘↵ say what to do with the changes, so they ask noth
   await page.commandEnter();
   assert.equal(page.isOpen(), false);
   assert.equal(page.prompt(), stored);
+});
+
+test("an editor without changes follows the form when that is filled in again", async (context) => {
+  const page = await openEditor(context);
+  await page.refill(theirs);
+  assert.equal(page.text(), theirs);
+  await page.press("Close");
+  assert.equal(page.question(), undefined);
+  assert.equal(page.isOpen(), false);
+
+  // Changes that were undone are none.
+  await page.press("Edit prompt");
+  await page.type(changed);
+  await page.type(theirs);
+  await page.refill(stored);
+  await page.commandEnter();
+  assert.equal(page.prompt(), stored);
+});
+
+test("changes stay when the form is filled in again, and are asked about", async (context) => {
+  const page = await openEditor(context);
+  await page.type(changed);
+  await page.refill(theirs);
+  assert.equal(page.text(), changed);
+  await page.press("Close");
+  assert.equal(page.question(), "Discard your changes to the prompt?");
+  await page.press("Cancel");
+  await page.press("Apply");
+  assert.equal(page.prompt(), changed);
 });
 
 test("an editor that the browser closed by force is modal again after the question", async (context) => {

@@ -35,7 +35,11 @@ function PromptModal({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const [draft, setDraft] = useState(value);
+  // Null while there are no edits: the editor then shows what the form has, which is filled in again
+  // when somebody else saves the agent. A copy would count as changed, and applying it undo theirs.
+  const [edited, setEdited] = useState<string | null>(null);
+  const draft = edited ?? value;
+  const setDraft = (text: string) => setEdited(text === value ? null : text);
   const [mode, setMode] = useState<EditorMode>("edit");
   const [copied, setCopied] = useState(false);
   const [askingToDiscard, setAskingToDiscard] = useState(false);
