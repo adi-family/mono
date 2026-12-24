@@ -31,7 +31,9 @@ webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# `test-util` for the paused clock: src/bridge.rs's deadline tests cover minutes of a silent router
+# without waiting through them.
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
 
 [lints]
 workspace = true

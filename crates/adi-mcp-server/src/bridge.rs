@@ -27,6 +27,21 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(75);
+/// Getting a socket up — DNS, TCP, TLS and the websocket upgrade together — has this long. Nothing
+/// else ends the wait for a TLS or upgrade answer that never comes: a socket with nothing left to
+/// retransmit stays open for good.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How much of [`CONNECT_TIMEOUT`] any one of the router's addresses may use. The OS waits longer
+/// than all of it on an address that swallows the SYN (75 s on macOS), so a host whose IPv6 goes
+/// nowhere would never be tried over IPv4.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a connection that has ended may go on sending, and so how long [`LiveBridge::stop`]
+/// waits for one.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// What a connection runs over: a [`TcpStream`], or the TLS session around one.
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 /// Response from `POST <router>/node/pair`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,21 +436,40 @@ impl BridgeClient {
     }
 
     async fn connect_and_serve(&self, stop: &mut watch::Receiver<bool>) -> Result<()> {
-        let (addr, host, path) = parse_ws_target(&self.router_url)?;
-        let tcp = TcpStream::connect(&addr).await?;
-        if tls::wants_tls(&self.router_url) {
-            let mut stream = tls::connect(tcp, &host).await?;
-            let prefix = ws::connect(&mut stream, &host, &path, &self.node_token).await?;
-            self.connected.store(true, Ordering::Relaxed);
-            info!(router = %self.router_url, "connected to mcp-router over wss");
-            self.pump(stream, prefix, stop).await
+        let (stream, prefix) = tokio::select! {
+            _ = stop.changed() => return Ok(()),
+            handshake = tokio::time::timeout(CONNECT_TIMEOUT, self.handshake()) => {
+                handshake.map_err(|_| {
+                    Error::Protocol(format!(
+                        "mcp-router handshake timed out after {}s",
+                        CONNECT_TIMEOUT.as_secs()
+                    ))
+                })??
+            }
+        };
+        self.connected.store(true, Ordering::Relaxed);
+        let scheme = if tls::wants_tls(&self.router_url) {
+            "wss"
         } else {
-            let mut stream = tcp;
-            let prefix = ws::connect(&mut stream, &host, &path, &self.node_token).await?;
-            self.connected.store(true, Ordering::Relaxed);
-            info!(router = %self.router_url, "connected to mcp-router over ws");
-            self.pump(stream, prefix, stop).await
-        }
+            "ws"
+        };
+        info!(router = %self.router_url, "connected to mcp-router over {scheme}");
+        self.pump(stream, prefix, stop).await
+    }
+
+    /// Dial the router and upgrade the socket. Returns it with whatever was read past the upgrade
+    /// response, which is where the frames start.
+    async fn handshake(&self) -> Result<(Box<dyn Stream>, Vec<u8>)> {
+        let (addr, host, path) = parse_ws_target(&self.router_url)?;
+        let addresses = tokio::net::lookup_host(addr).await?;
+        let tcp = first_to_connect(addresses.map(TcpStream::connect)).await?;
+        let mut stream: Box<dyn Stream> = if tls::wants_tls(&self.router_url) {
+            Box::new(tls::connect(tcp, &host).await?)
+        } else {
+            Box::new(tcp)
+        };
+        let prefix = ws::connect(&mut stream, &host, &path, &self.node_token).await?;
+        Ok((stream, prefix))
     }
 
     async fn pump<S>(
@@ -488,55 +522,34 @@ impl BridgeClient {
         let ping_json = serde_json::to_string(&NodeRpcFrame::Ping)
             .unwrap_or_else(|_| r#"{"type":"ping"}"#.to_string());
 
-        loop {
+        let ended = loop {
             let next = tokio::select! {
-                _ = stop.changed() => {
-                    drop(text_tx);
-                    drop(tx);
-                    let _ = forwarder.await;
-                    let _ = writer_task.await;
-                    return Ok(());
-                }
+                _ = stop.changed() => break Ok(()),
                 _ = heartbeat.tick() => {
                     if last_activity.elapsed() >= LIVENESS_TIMEOUT {
                         warn!(router = %self.router_url, "mcp-router websocket heartbeat timed out; reconnecting");
-                        drop(text_tx);
-                        drop(tx);
-                        let _ = forwarder.await;
-                        let _ = writer_task.await;
-                        return Err(Error::Protocol("mcp-router websocket heartbeat timed out".into()));
+                        break Err(Error::Protocol("mcp-router websocket heartbeat timed out".into()));
                     }
                     // Send both an RFC 6455 control ping and an application-level JSON ping
                     // (answered at zero wake-up cost by Cloudflare's DO WebSocket auto-response).
                     if tx.send(Outbound::Ping(b"adi".to_vec())).await.is_err()
                         || tx.send(Outbound::Text(ping_json.clone())).await.is_err()
                     {
-                        drop(text_tx);
-                        drop(tx);
-                        let _ = forwarder.await;
-                        let _ = writer_task.await;
-                        return Err(Error::Protocol("mcp-router websocket writer closed".into()));
+                        break Err(Error::Protocol("mcp-router websocket writer closed".into()));
                     }
                     continue;
                 }
-                frame = reader.next(&mut read_half) => frame?,
+                frame = reader.next(&mut read_half) => match frame {
+                    Ok(next) => next,
+                    Err(error) => break Err(error),
+                },
             };
             let Some(frame) = next else {
-                drop(text_tx);
-                drop(tx);
-                let _ = forwarder.await;
-                let _ = writer_task.await;
-                return Ok(());
+                break Ok(());
             };
             last_activity = tokio::time::Instant::now();
             match frame {
-                ws::Frame::Close => {
-                    drop(text_tx);
-                    drop(tx);
-                    let _ = forwarder.await;
-                    let _ = writer_task.await;
-                    return Ok(());
-                }
+                ws::Frame::Close => break Ok(()),
                 ws::Frame::Pong => {}
                 ws::Frame::Ping(payload) => {
                     let _ = tx.send(Outbound::Pong(payload)).await;
@@ -549,7 +562,18 @@ impl BridgeClient {
                     self.handle_frame(parsed, text_tx.clone());
                 }
             }
+        };
+
+        self.connected.store(false, Ordering::Relaxed);
+        drop(text_tx);
+        drop(tx);
+        // Only a stop leaves a router to take the answers still being worked out. After any other
+        // end, waiting for them would just put off the reconnect.
+        if !*stop.borrow() {
+            forwarder.abort();
         }
+        wind_down(forwarder, writer_task).await;
+        ended
     }
 
     fn handle_frame(&self, frame: RouterRpcFrame, tx: mpsc::Sender<String>) {
@@ -643,6 +667,37 @@ impl BridgeClient {
     }
 }
 
+/// The walk [`TcpStream::connect`] makes over a name's addresses — in turn, keeping the last
+/// error — with [`ADDRESS_TIMEOUT`] on each.
+async fn first_to_connect<T>(
+    attempts: impl Iterator<Item = impl Future<Output = std::io::Result<T>>>,
+) -> std::io::Result<T> {
+    let mut failure = std::io::Error::other("the name has no addresses");
+    for attempt in attempts {
+        match tokio::time::timeout(ADDRESS_TIMEOUT, attempt).await {
+            Ok(Ok(connected)) => return Ok(connected),
+            Ok(Err(error)) => failure = error,
+            Err(elapsed) => failure = elapsed.into(),
+        }
+    }
+    Err(failure)
+}
+
+/// Let the tasks behind an ended connection finish: `forwarder` once the calls in flight have
+/// answered, `writer` once it has sent what is queued and a close frame. Neither is sure to — a
+/// call can take longer than anyone will wait, and a peer that stopped reading blocks the write —
+/// so both are cut off after [`CLOSE_GRACE`].
+async fn wind_down(
+    mut forwarder: tokio::task::JoinHandle<()>,
+    mut writer: tokio::task::JoinHandle<()>,
+) {
+    let finished = async { tokio::join!(&mut forwarder, &mut writer) };
+    if tokio::time::timeout(CLOSE_GRACE, finished).await.is_err() {
+        forwarder.abort();
+        writer.abort();
+    }
+}
+
 /// Manages the single live [`BridgeClient`] background task inside `adi-mcpd`.
 #[derive(Debug, Default)]
 pub struct LiveBridge {
@@ -708,7 +763,7 @@ impl LiveBridge {
         let mut guard = self.inner.lock().await;
         if let Some(old) = guard.take() {
             let _ = old.stop.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(2), old.handle).await;
+            let _ = tokio::time::timeout(CLOSE_GRACE, old.handle).await;
         }
     }
 }
@@ -742,7 +797,273 @@ fn parse_ws_target(router_url: &str) -> Result<(String, String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use adi_config::Config;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+    use tokio::net::TcpListener;
+    use tokio::task::{AbortHandle, JoinHandle};
+    use tokio::time::{Instant, timeout};
+
     use super::*;
+    use crate::grant::GrantManifest;
+    use crate::knowledge::AppKnowledgeClient;
+
+    /// A bridge whose knowledge tools ask the `adi-app` at `app`, and the directory its stores are
+    /// in.
+    fn bridge(router_url: &str, app: &str) -> (tempfile::TempDir, BridgeClient) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = Config::with_root(dir.path());
+        let knowledge = AppKnowledgeClient::with_endpoint(app, "app.test");
+        let client = BridgeClient {
+            router_url: router_url.to_string(),
+            node_token: "tok_1".to_string(),
+            server: McpServer::with_config(config.clone(), Arc::new(knowledge)),
+            grants: Grants::with_config(config),
+            connected: Arc::new(AtomicBool::new(false)),
+        };
+        (dir, client)
+    }
+
+    /// Accept one client and take in what it opens with, so an answer is all it is waiting for.
+    async fn accept_opening(listener: &TcpListener) -> (TcpStream, String) {
+        let dialled = timeout(Duration::from_secs(10), listener.accept()).await;
+        let (mut socket, _) = dialled.expect("nobody dialled").unwrap();
+        let mut opening = [0; 4096];
+        let read = socket.read(&mut opening).await.unwrap();
+        assert_ne!(read, 0, "the client hung up without a word");
+        let opening = String::from_utf8_lossy(&opening[..read]).into_owned();
+        (socket, opening)
+    }
+
+    /// Let every task get as far as it can without a timer or another thread.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The router accepts the connection, reads the client's opening and never says a word, which
+    /// is all that is left of it when the path dies mid-handshake.
+    async fn silence_in_the_handshake(scheme: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_url = format!("{scheme}://{}", listener.local_addr().unwrap());
+        let (_dir, client) = bridge(&router_url, "http://app.invalid");
+        let (stop, stopped) = watch::channel(false);
+        let running = tokio::spawn(client.run(stopped));
+        let _first = accept_opening(&listener).await;
+
+        // Paused only while no real I/O is due: a paused clock runs ahead of a real socket.
+        tokio::time::pause();
+        tokio::time::sleep(CONNECT_TIMEOUT + INITIAL_BACKOFF).await;
+        tokio::time::resume();
+        let _second = accept_opening(&listener).await;
+
+        tokio::time::pause();
+        stop.send(true).unwrap();
+        timeout(CONNECT_TIMEOUT / 2, running)
+            .await
+            .expect("a stop waited for the handshake")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_router_silent_in_the_tls_handshake_is_redialled_until_stopped() {
+        silence_in_the_handshake("wss").await;
+    }
+
+    #[tokio::test]
+    async fn a_router_silent_in_the_upgrade_is_redialled_until_stopped() {
+        silence_in_the_handshake("ws").await;
+    }
+
+    #[tokio::test]
+    async fn a_router_that_answers_is_served_until_stopped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_url = format!("ws://{}", listener.local_addr().unwrap());
+        let (_dir, client) = bridge(&router_url, "http://app.invalid");
+        let connected = Arc::clone(&client.connected);
+        let (stop, stopped) = watch::channel(false);
+        let running = tokio::spawn(client.run(stopped));
+
+        let (mut socket, request) = accept_opening(&listener).await;
+        let key = request
+            .lines()
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+            .expect("no key in the upgrade request");
+        // The first frame rides in with the upgrade response.
+        let mut answer = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            ws::accept_key(key)
+        )
+        .into_bytes();
+        ws::write_text(&mut answer, r#"{"type":"ping"}"#)
+            .await
+            .unwrap();
+        socket.write_all(&answer).await.unwrap();
+
+        let mut frames = ws::Reader::new(Vec::new());
+        let pong = frames.next(&mut socket).await.unwrap();
+        assert_eq!(pong, Some(ws::Frame::Text(r#"{"type":"pong"}"#.into())));
+        assert!(connected.load(Ordering::Relaxed));
+
+        stop.send(true).unwrap();
+        let farewell = frames.next(&mut socket).await.unwrap();
+        assert_eq!(farewell, Some(ws::Frame::Close));
+        running.await.unwrap();
+        assert!(!connected.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_never_answers_leaves_time_for_the_next() {
+        let attempts = [false, true].into_iter().map(|answers| async move {
+            if !answers {
+                std::future::pending::<()>().await;
+            }
+            Ok(answers)
+        });
+        let connected = timeout(CONNECT_TIMEOUT / 2, first_to_connect(attempts)).await;
+        assert!(connected.expect("stuck on the first address").unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn winding_down_cuts_off_tasks_that_never_finish() {
+        let [forwarder, writer] = [(); 2].map(|()| tokio::spawn(std::future::pending()));
+        let tasks = [forwarder.abort_handle(), writer.abort_handle()];
+        let started = Instant::now();
+        wind_down(forwarder, writer).await;
+        assert!(started.elapsed() < 2 * CLOSE_GRACE);
+        settle().await;
+        assert!(tasks.iter().all(AbortHandle::is_finished), "left running");
+    }
+
+    /// Nobody reads this one-byte pipe, so the writer never gets past the first ping.
+    #[tokio::test(start_paused = true)]
+    async fn a_router_that_stopped_reading_cannot_hold_the_teardown() {
+        let (_dir, client) = bridge("ws://router.invalid", "http://app.invalid");
+        let (_stop, mut stopped) = watch::channel(false);
+        let (socket, _never_read) = tokio::io::duplex(1);
+        let ended = timeout(
+            LIVENESS_TIMEOUT + HEARTBEAT_INTERVAL + CLOSE_GRACE,
+            client.pump(socket, Vec::new(), &mut stopped),
+        )
+        .await
+        .expect("the teardown waits for the router");
+        assert!(matches!(ended, Err(Error::Protocol(_))), "{ended:?}");
+    }
+
+    /// A connection over an in-memory socket with one tool call in flight, whose answer waits for
+    /// `app` to answer first.
+    struct Serving {
+        router: DuplexStream,
+        app: TcpStream,
+        stop: watch::Sender<bool>,
+        connected: Arc<AtomicBool>,
+        pump: JoinHandle<Result<()>>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn serving_a_call() -> Serving {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_url = format!("http://{}", listener.local_addr().unwrap());
+        let (dir, client) = bridge("ws://router.invalid", &app_url);
+        client
+            .grants
+            .save("grant", GrantManifest::local_dev())
+            .unwrap();
+        let connected = Arc::clone(&client.connected);
+        connected.store(true, Ordering::Relaxed);
+        let (stop, mut stopped) = watch::channel(false);
+        let (socket, mut router) = tokio::io::duplex(64 * 1024);
+        let pump = tokio::spawn(async move { client.pump(socket, Vec::new(), &mut stopped).await });
+
+        let call = RouterRpcFrame::RpcRequest {
+            id: "call".to_string(),
+            grant_id: "grant".to_string(),
+            scopes: String::new(),
+            body: json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "adi_knowledge_list_bases" }
+            }),
+        };
+        ws::write_text(&mut router, &serde_json::to_string(&call).unwrap())
+            .await
+            .unwrap();
+        let (app, _) = accept_opening(&listener).await;
+        Serving {
+            router,
+            app,
+            stop,
+            connected,
+            pump,
+            _dir: dir,
+        }
+    }
+
+    /// End the connection with `last_bytes` from the router while a call is in flight. Nobody is
+    /// left to take the answer, so the socket is closed without it.
+    async fn end_during_a_call(last_bytes: &[u8]) -> Result<()> {
+        let mut serving = serving_a_call().await;
+        // A call in flight freezes a paused clock, so whatever happens here took no wait.
+        tokio::time::pause();
+        serving.router.write_all(last_bytes).await.unwrap();
+        settle().await;
+        assert!(
+            serving.pump.is_finished(),
+            "the teardown waits for the call"
+        );
+        let mut sent = Vec::new();
+        tokio::select! {
+            biased;
+            read = serving.router.read_to_end(&mut sent) => { read.unwrap(); }
+            () = std::future::ready(()) => panic!("the socket is still open"),
+        }
+        let farewell = ws::Reader::new(sent).next(&mut tokio::io::empty()).await;
+        assert_eq!(farewell.unwrap(), Some(ws::Frame::Close));
+        serving.pump.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_close_frame_ends_the_connection_despite_a_call_in_flight() {
+        end_during_a_call(&[0x88, 0]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_broken_frame_ends_the_connection_despite_a_call_in_flight() {
+        // Opcode 3 is one RFC 6455 reserves.
+        let ended = end_during_a_call(&[0x83, 0]).await;
+        assert!(matches!(ended, Err(Error::Protocol(_))), "{ended:?}");
+    }
+
+    /// On a stop the router is still there, and an answer lost to it is a tool the model runs
+    /// again.
+    #[tokio::test]
+    async fn a_stop_lets_the_call_in_flight_answer() {
+        let mut serving = serving_a_call().await;
+        // A call in flight freezes a paused clock, so a slow machine cannot use up the grace.
+        tokio::time::pause();
+        serving.stop.send(true).unwrap();
+        settle().await;
+        assert!(
+            !serving.connected.load(Ordering::Relaxed),
+            "still claims to be connected"
+        );
+
+        serving
+            .app
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"bases\":[]}")
+            .await
+            .unwrap();
+        let mut frames = ws::Reader::new(Vec::new());
+        let answer = frames.next(&mut serving.router).await.unwrap();
+        assert!(
+            matches!(&answer, Some(ws::Frame::Text(text)) if text.contains("rpc_response")),
+            "{answer:?}"
+        );
+        let farewell = frames.next(&mut serving.router).await.unwrap();
+        assert_eq!(farewell, Some(ws::Frame::Close));
+        serving.pump.await.unwrap().unwrap();
+    }
 
     #[test]
     fn parses_router_urls_for_ws_dial() {
