@@ -4,7 +4,7 @@
 
 > The knowledge base: scoped collections of text notes, embedded for meaning-ranked search. Pure library — `adi-mono knowledge` is its CLI.
 
-47 structs · 3 enums · 4 type aliases across 11 files.
+48 structs · 3 enums · 3 type aliases across 11 files.
 
 ## Index
 
@@ -12,7 +12,7 @@
 - [`src/backend/mod.rs`](#srcbackendmodrs) — `Query`, `ChunkHit`, `BaseContext`, `Providers`
 - [`src/backend/sqlite.rs`](#srcbackendsqliters) — `SqliteProvider`, `SqliteBackend`
 - [`src/base.rs`](#srcbasers) — `BaseManifest`, `Base`, `BaseStatus`, `BaseRegistry`
-- [`src/embed.rs`](#srcembedrs) — `CachedEmbedder`, `EmbedderSlot`
+- [`src/embed.rs`](#srcembedrs) — `EmbedderSlot`, `CachedEmbedder`
 - [`src/error.rs`](#srcerrorrs) — `Error`, `Result`
 - [`src/lib.rs`](#srclibrs) — `Saved`, `ReembedReport`, `EmbedFailure`, `VisibleSearch`, `SkippedBase`, `KnowledgeStore`
 - [`src/note.rs`](#srcnoters) — `Knowledge`, `EmbeddingState`, `NewKnowledge`, `KnowledgePatch`, `Filter`, `Hit`
@@ -200,22 +200,30 @@ pub struct BaseRegistry {
 
 ## `src/embed.rs`
 
-### type `CachedEmbedder`
+### struct `EmbedderSlot`
 
 The embedder a store uses: whatever was injected, else a lazily built default.
-
-```rust
-type CachedEmbedder = std::result::Result<Arc<dyn Embedder>, String>;
-```
-
-### struct `EmbedderSlot`
 
 ```rust
 #[derive(Clone)]
 pub struct EmbedderSlot {
     injected: Option<Arc<dyn Embedder>>,
+    stamp: Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
     build: Arc<dyn Fn() -> Result<Arc<dyn Embedder>> + Send + Sync>,
     lazy: Arc<RwLock<Option<CachedEmbedder>>>,
+}
+```
+
+### struct `CachedEmbedder`
+
+What the last build came to.
+
+```rust
+#[derive(Clone)]
+struct CachedEmbedder {
+    built: std::result::Result<Arc<dyn Embedder>, String>,
+    stamp: Vec<u8>,
+    retry_at: Option<Instant>,
 }
 ```
 
@@ -666,7 +674,6 @@ struct CorpusCacheKey {
 struct SqliteBaseFingerprint {
     db_len: u64,
     db_mtime: Option<SystemTime>,
-    db_change_counter: u32,
     wal_len: u64,
     wal_mtime: Option<SystemTime>,
     wal_salt: [u8; 8],

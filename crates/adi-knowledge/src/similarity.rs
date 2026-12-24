@@ -181,7 +181,6 @@ struct CorpusCacheKey {
 struct SqliteBaseFingerprint {
     db_len: u64,
     db_mtime: Option<SystemTime>,
-    db_change_counter: u32,
     wal_len: u64,
     wal_mtime: Option<SystemTime>,
     wal_salt: [u8; 8],
@@ -208,11 +207,16 @@ fn similarity_cache() -> &'static Mutex<Vec<CacheEntry>> {
     SIMILARITY_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// What tells one state of a base's database from the next, from its files alone.
+///
+/// The database itself is only looked at, never opened. On Unix a process that closes any
+/// descriptor of a file loses every lock it holds on that file, those of its SQLite connections
+/// too. Another process may then take itself for the last user of the database, and delete the
+/// `-wal` that this one goes on writing to. Nothing is locked in the `-wal`, so that can be read.
 fn sqlite_base_fingerprint(db_path: &Path) -> SqliteBaseFingerprint {
     let mut fp = SqliteBaseFingerprint {
         db_len: 0,
         db_mtime: None,
-        db_change_counter: 0,
         wal_len: 0,
         wal_mtime: None,
         wal_salt: [0u8; 8],
@@ -221,15 +225,6 @@ fn sqlite_base_fingerprint(db_path: &Path) -> SqliteBaseFingerprint {
     if let Ok(meta) = std::fs::metadata(db_path) {
         fp.db_len = meta.len();
         fp.db_mtime = meta.modified().ok();
-        if fp.db_len >= 28
-            && let Ok(mut f) = std::fs::File::open(db_path)
-            && f.seek(SeekFrom::Start(24)).is_ok()
-        {
-            let mut buf = [0u8; 4];
-            if f.read_exact(&mut buf).is_ok() {
-                fp.db_change_counter = u32::from_be_bytes(buf);
-            }
-        }
     }
 
     let mut wal_os = db_path.as_os_str().to_os_string();
@@ -1827,6 +1822,57 @@ mod tests {
         assert_eq!(
             beta_count, 2,
             "expected 2 notes from beta, got {beta_count}"
+        );
+    }
+
+    /// The database for the other process of the next test; an ordinary run does not set it.
+    #[cfg(unix)]
+    const LEAVE_WAL: &str = "ADI_KNOWLEDGE_TEST_LEAVE_WAL";
+
+    /// The other process of the next test, which starts this one by its name.
+    #[cfg(unix)]
+    #[test]
+    fn another_process_leaves_wal() {
+        let Some(path) = std::env::var_os(LEAVE_WAL) else {
+            return;
+        };
+        let conn = Connection::open(path).unwrap();
+        let mode = conn.query_row("pragma journal_mode = delete", [], |r| {
+            r.get::<_, String>(0)
+        });
+        println!("journal mode: {mode:?}");
+    }
+
+    /// SQLite lets nobody leave WAL while another process has the database open, which it knows by
+    /// that process's lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_fingerprint_keeps_the_locks_of_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let ours = Connection::open(&path).unwrap();
+        ours.execute_batch(
+            "pragma journal_mode = wal; create table t (x); insert into t values (1)",
+        )
+        .unwrap();
+        let other_process_leaves_wal = || {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "similarity::tests::another_process_leaves_wal"])
+                .arg("--nocapture")
+                .env(LEAVE_WAL, &path)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(said.contains("journal mode: "), "{said}");
+            said.contains(r#"Ok("delete")"#)
+        };
+        assert!(!other_process_leaves_wal(), "before the fingerprint");
+        assert!(sqlite_base_fingerprint(&path).db_len > 0);
+        assert!(!other_process_leaves_wal(), "after the fingerprint");
+        drop(ours);
+        assert!(
+            other_process_leaves_wal(),
+            "once this process has closed it"
         );
     }
 
