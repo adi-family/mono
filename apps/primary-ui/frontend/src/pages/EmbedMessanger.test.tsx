@@ -84,6 +84,12 @@ const thread = { name: "helper", run_id: "r-1", caps: {}, turns: [], total_turns
 async function openMessenger(context: TestContext, address: string) {
   /** Each message the server got, after "new" for a new conversation or "reply". */
   const sent: string[] = [];
+  /** What the host page is told. */
+  const heard: object[] = [];
+  /** The runs that go on, those of which the list says so, and how often the page asked again. */
+  let running: string[] = [];
+  let listed = running;
+  let polls = 0;
   let answer!: (response: Response) => void;
   let listeners: [type: string, listener: Listener][] = [];
   const document = {
@@ -100,6 +106,7 @@ async function openMessenger(context: TestContext, address: string) {
     document,
     window: {
       HTMLIFrameElement: class {},
+      parent: { postMessage: (message: object) => heard.push(message) },
       getSelection: () => null,
       clearTimeout,
       addEventListener: (type: string, listener: Listener) => listeners.push([type, listener]),
@@ -114,8 +121,28 @@ async function openMessenger(context: TestContext, address: string) {
         sent.push(`${url.endsWith("/reply") ? "reply" : "new"}: ${message}`);
         return new Promise((resolve) => (answer = resolve));
       }
+      if (url.endsWith("/peek")) {
+        const { run_id } = JSON.parse(String(init?.body));
+        return Promise.resolve(
+          Response.json({
+            ...thread,
+            run_id,
+            running: running.includes(run_id),
+            total_turns: polls,
+          }),
+        );
+      }
+      const runs = ["r-1", "r-2"].map((run_id) => ({
+        run_id,
+        title: `Chat ${run_id}`,
+        running: listed.includes(run_id),
+      }));
       return Promise.resolve(
-        Response.json(url.endsWith("/peek") ? thread : { agents: [], tools: [], servers: [] }),
+        Response.json({
+          agents: url.includes("/runs/all") ? [{ name: "helper", runs }] : [],
+          tools: [],
+          servers: [],
+        }),
       );
     },
   };
@@ -164,6 +191,7 @@ async function openMessenger(context: TestContext, address: string) {
   await until(isIdle);
   return {
     sent,
+    heard,
     box: () => box().textContent,
     alert: () => page.find((node) => node.attributes.role === "alert")?.textContent,
     async type(text: string) {
@@ -178,6 +206,22 @@ async function openMessenger(context: TestContext, address: string) {
     },
     async accept() {
       answer(Response.json(thread));
+      await until(isIdle);
+    },
+    /** The page asks again for what it shows, as it does every few seconds. Only `runs` go on. */
+    async poll(runs: string[], runsInList = runs) {
+      running = runs;
+      listed = runsInList;
+      polls += 1;
+      await act(() => cache.refetchQueries({ type: "active" }));
+      await until(isIdle);
+    },
+    async open(title: string) {
+      const row = at(
+        title,
+        (node) => node.tagName === "button" && node.textContent.includes(title),
+      );
+      await act(async () => row.fire("click"));
       await until(isIdle);
     },
     async refuse(error: string) {
@@ -249,3 +293,66 @@ for (const [what, kind, address] of [
     });
   }
 }
+
+const finished = (runId: string) => ({ type: "adi:embed:run-finished", agent: "helper", runId });
+
+for (const [what, address] of [
+  ["first message", "/embed/messenger?agent=helper"],
+  ["reply", "/embed/messenger?agent=helper&run=r-1"],
+] as const) {
+  for (const newChat of [undefined, "while it is sent", "after the answer"] as const) {
+    const name = `the host page hears once that the run of a ${what} has ended`;
+    test(newChat ? `${name}, also if it opened a new chat ${newChat}` : name, async (context) => {
+      const page = await openMessenger(context, address);
+      await page.type("Check the notes.");
+      await page.send();
+      if (newChat === "while it is sent") await page.prefill("The next article");
+      // The page then asks about the run, and what it hears may be from before the message.
+      await page.accept();
+      await page.poll(["r-1"]);
+      if (newChat === "after the answer") await page.prefill("The next article");
+      await page.poll(["r-1"]);
+      assert.deepEqual(page.heard, []);
+
+      await page.poll([]);
+      await page.poll([]);
+      assert.deepEqual(page.heard, [finished("r-1")]);
+    });
+  }
+}
+
+test("a run that is left for another conversation has ended when it ends, not when it is left", async (context) => {
+  const page = await openMessenger(context, "/embed/messenger?agent=helper&run=r-1");
+  await page.poll(["r-1"]);
+  await page.open("Chat r-2");
+  assert.deepEqual(page.heard, []);
+  await page.poll([]);
+  await page.open("Chat r-1");
+  assert.deepEqual(page.heard, [finished("r-1")]);
+});
+
+test("a run that is open has not ended because an older list says so", async (context) => {
+  const page = await openMessenger(context, "/embed/messenger?agent=helper&run=r-1");
+  await page.poll(["r-1"]);
+  await page.poll(["r-1"], []);
+  assert.deepEqual(page.heard, []);
+  await page.poll([]);
+  assert.deepEqual(page.heard, [finished("r-1")]);
+});
+
+test("a run that is open has ended also if only the list showed that it went on", async (context) => {
+  const page = await openMessenger(context, "/embed/messenger?agent=helper&run=r-1");
+  await page.type("Check the notes.");
+  await page.send();
+  await page.accept();
+  await page.poll([], ["r-1"]);
+  await page.poll([]);
+  assert.deepEqual(page.heard, [finished("r-1")]);
+});
+
+test("the host page hears nothing of a run that was not open here", async (context) => {
+  const page = await openMessenger(context, "/embed/messenger?agent=helper&run=r-1");
+  await page.poll(["r-2"]);
+  await page.poll([]);
+  assert.deepEqual(page.heard, []);
+});

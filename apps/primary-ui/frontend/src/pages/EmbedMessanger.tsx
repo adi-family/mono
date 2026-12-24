@@ -25,10 +25,12 @@ import {
   startConversation,
   stopConversation,
   type Agent,
+  type AgentPeek,
   type Conversation,
   type ConversationRef,
 } from "../lib/app-chat";
 import { conversationAge } from "../lib/app-chat-sidebar";
+import { conversationKey, sameConversation } from "../lib/app-chat-sources";
 import { useChatPreferences } from "../lib/chat-preferences";
 import {
   loadMcpAppAgentCatalog,
@@ -218,24 +220,56 @@ export function EmbedMessanger() {
   const activeAppContexts = Object.entries(appContexts);
 
   const snapshot = threadQuery.data ?? null;
-  const wasRunningRef = useRef(false);
+  /** The runs whose end the parent frame is to hear of, and whether each was seen running yet. */
+  const awaitedRunsRef = useRef(new Map<string, boolean>());
 
-  // Notify parent frame whenever an agent turn completes so host dashboards can refresh their data.
+  /** For a run that just got a message: the next answers about it may be from before that. */
+  const awaitRun = (ref: ConversationRef) => {
+    const key = conversationKey(ref);
+    if (!awaitedRunsRef.current.has(key)) awaitedRunsRef.current.set(key, false);
+  };
+
+  /**
+   * Takes in whether a run goes on. Notifies the parent frame if this shows its end, so that host
+   * dashboards can refresh their data, and returns whether it does.
+   */
+  const noteRun = useCallback((ref: ConversationRef, running: boolean): boolean => {
+    const key = conversationKey(ref);
+    if (running) awaitedRunsRef.current.set(key, true);
+    if (running || !awaitedRunsRef.current.get(key)) return false;
+    awaitedRunsRef.current.delete(key);
+    try {
+      window.parent?.postMessage(
+        { type: "adi:embed:run-finished", agent: ref.agent, runId: ref.runId },
+        "*",
+      );
+    } catch {
+      // Ignore cross-origin postMessage restrictions if any.
+    }
+    return true;
+  }, []);
+
   useEffect(() => {
-    const isRunning = Boolean(snapshot?.running);
-    if (wasRunningRef.current && !isRunning && active) {
-      try {
-        window.parent?.postMessage(
-          { type: "adi:embed:run-finished", agent: active.agent, runId: active.runId },
-          "*",
-        );
-      } catch {
-        // Ignore cross-origin postMessage restrictions if any.
-      }
+    if (active && snapshot && noteRun(active, snapshot.running)) {
       void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
     }
-    wasRunningRef.current = isRunning;
-  }, [snapshot?.running, active, qc]);
+  }, [active, snapshot, noteRun, qc]);
+
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  // Once the user or the host page has opened another chat, only the list tells how a run goes on.
+  // The end of the open one is left to its thread, as the list may be older.
+  useEffect(() => {
+    for (const row of indexQuery.data?.conversations ?? []) {
+      if (!row.running && sameConversation(row, activeRef.current)) continue;
+      if (!awaitedRunsRef.current.has(conversationKey(row)) || !noteRun(row, row.running)) continue;
+      // Its thread was left as running, and would report the same end when it is opened again.
+      qc.setQueryData<AgentPeek>(
+        ["embed-thread", row.agent, row.runId],
+        (thread) => thread && { ...thread, running: false },
+      );
+    }
+  }, [indexQuery.data, noteRun, qc]);
 
   const openConversation = (ref: ConversationRef) => {
     setActive(ref);
@@ -299,6 +333,7 @@ export function EmbedMessanger() {
       if (active) {
         const updated = await replyToConversation(active, text);
         if (!isProgrammatic) setAppContexts({});
+        awaitRun(active);
         qc.setQueryData(["embed-thread", active.agent, active.runId], updated);
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
       } else {
@@ -306,6 +341,7 @@ export function EmbedMessanger() {
         if (!agentName) throw new Error("No agent selected.");
         const created = await startConversation(agentName, text);
         if (!isProgrammatic) setAppContexts({});
+        awaitRun(created);
         // If the host page has opened a new chat meanwhile, its draft would become a reply here.
         if (!hostOpenedChatRef.current) openConversation(created);
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
