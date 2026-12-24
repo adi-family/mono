@@ -48,5 +48,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 
+[dev-dependencies]
+# `test-util` for the paused clock: src/proxy.rs's timeout tests cover waits of ten seconds and
+# more without sitting through them.
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

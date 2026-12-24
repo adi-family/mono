@@ -662,7 +662,11 @@ async fn forward_closing_response_head_status<S: AsyncRead + Unpin, C: AsyncWrit
     let mut written: u64 = 0;
     loop {
         let Some(end) = head_end(&pending) else {
-            let more = read_head(server).await?;
+            // No limit, on purpose: `READ_TIMEOUT` is for a client that says nothing. An upstream
+            // answers once it has read the body and done the work, so a limit here turns a long
+            // upload or a slow service into an empty reply, while the upstream finishes the request
+            // for nobody. The splice of a host one service owns sets none either.
+            let more = read_head_within(server, None, "response").await?;
             if more.is_empty() {
                 // Upstream closed without a complete head; hand on what there is.
                 let status = extract_status_code(&pending);
@@ -713,16 +717,32 @@ fn is_informational(head: &[u8]) -> bool {
         .is_some_and(|code| code.starts_with('1') && code.len() == 3)
 }
 
-/// Read until the blank line ending the head, a size cap, or a timeout; the returned buffer is forwarded verbatim (may include first body bytes).
+/// Read a client's request head, giving up on a client that stays silent for [`READ_TIMEOUT`].
 async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
+    read_head_within(stream, Some(READ_TIMEOUT), "request").await
+}
+
+/// Read until the blank line ending the head, a size cap, or the end of the stream; the returned
+/// buffer is forwarded verbatim (may include first body bytes).
+///
+/// `silence` is how long any one read may wait before the peer is given up on; `None` waits for as
+/// long as the peer takes. `kind` names the head in the error: `request` or `response`.
+async fn read_head_within<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    silence: Option<Duration>,
+    kind: &str,
+) -> anyhow::Result<Vec<u8>> {
     use anyhow::Context as _;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
-        let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk))
-            .await
-            .context("timed out reading request head")?
-            .context("reading request head")?;
+        let n = match silence {
+            Some(limit) => tokio::time::timeout(limit, stream.read(&mut chunk))
+                .await
+                .with_context(|| format!("timed out reading {kind} head"))?,
+            None => stream.read(&mut chunk).await,
+        }
+        .with_context(|| format!("reading {kind} head"))?;
         if n == 0 {
             break;
         }
@@ -1529,6 +1549,61 @@ mod tests {
             b"HTTP/1.1 100 Continue\r\n\r\n\
               HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
                 .to_vec(),
+        );
+    }
+
+    /// A model-backed `/api` call, a dev server compiling its first page, a long upload: each keeps
+    /// the upstream silent for longer than a client may be. Held to [`READ_TIMEOUT`], the wait for
+    /// the response head ends every one of them with an empty reply.
+    ///
+    /// The clock is paused and both ends are in memory, so the wait is virtual and nothing races:
+    /// the runtime moves time on only once every task is parked.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_head_slower_than_the_request_head_timeout_still_reaches_the_client() {
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let thinking = READ_TIMEOUT * 3;
+
+        let (mut upstream, mut from_upstream) = tokio::io::duplex(1024);
+        let (mut to_client, mut client) = tokio::io::duplex(1024);
+        let answering = tokio::spawn(async move {
+            tokio::time::sleep(thinking).await;
+            upstream.write_all(RESPONSE).await.unwrap();
+        });
+
+        let asked = tokio::time::Instant::now();
+        let (status, written) =
+            forward_closing_response_head_status(&mut from_upstream, &mut to_client)
+                .await
+                .expect("a slow answer is still an answer");
+        assert!(asked.elapsed() >= thinking, "the head was waited for");
+        answering.await.unwrap();
+
+        drop(to_client);
+        let mut answered = Vec::new();
+        client.read_to_end(&mut answered).await.unwrap();
+        assert_eq!(status, Some(200));
+        assert_eq!(
+            answered,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        );
+        assert_eq!(written, answered.len() as u64);
+    }
+
+    /// What [`READ_TIMEOUT`] is for: a client that opens a socket and never sends a request head
+    /// must not hold its task. The outer timeout is only there so that a front door which waits
+    /// forever fails this test instead of hanging it.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_sends_its_request_head_is_still_given_up_on() {
+        let (_silent, front) = tokio::io::duplex(1024);
+        let router = Router::new(&[], None);
+        let demand = Demand::default();
+
+        let gave_up = tokio::time::timeout(READ_TIMEOUT * 2, handle(front, &router, &demand))
+            .await
+            .expect("a silent client is dropped once the read timeout has passed");
+        assert_eq!(
+            gave_up.expect_err("no request ever arrived").to_string(),
+            "timed out reading request head",
         );
     }
 

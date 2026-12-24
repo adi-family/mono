@@ -4,7 +4,7 @@
 
 > adi-family peer mesh over iroh: expose a machine's allow-listed local ports to authorized peers, and forward a local port to a peer's allowed port — peer-to-peer (QUIC + relay-assisted NAT traversal), no public IP required.
 
-34 structs · 10 enums · 1 type alias across 12 files.
+34 structs · 11 enums · 1 type alias across 12 files.
 
 ## Index
 
@@ -13,7 +13,7 @@
 - [`src/connections.rs`](#srcconnectionsrs) — `LeaseLength`, `Connection`, `SecretsSettings`, `Connections`
 - [`src/daemon.rs`](#srcdaemonrs) — `Daemon`
 - [`src/fleet.rs`](#srcfleetrs) — `Scope`, `Grant`, `Target`, `Role`, `NodeRecord`, `NameProblem`, `Pairing`, `NicknameChange`, `FleetRegistry`
-- [`src/gateway.rs`](#srcgatewayrs) — `Snapshot`, `Routes`, `Peer`, `Gateway`, `Admitted`, `Verified`, `IrohDialer`, `WakeDetector`, `Pool`, `Slot`, `SlotState`
+- [`src/gateway.rs`](#srcgatewayrs) — `Snapshot`, `Routes`, `Peer`, `Gateway`, `Admitted`, `Verified`, `IrohDialer`, `WakeDetector`, `Pool`, `Slot`, `SlotState`, `HeadProblem`
 - [`src/join.rs`](#srcjoinrs) — `Invite`, `InviteSpec`, `PendingInvite`, `ClaimError`, `InviteBook`, `JoinRequest`, `Accepted`, `JoinReply`, `Joined`
 - [`src/lease_seal.rs`](#srclease_sealrs) — `SessionKey`, `Sealed`
 - [`src/main.rs`](#srcmainrs) — `Cli`, `Command`
@@ -445,6 +445,19 @@ struct SlotState<C> {
     dialled_at: Instant,
     failures: u32,
     retry_after: Option<Instant>,
+}
+```
+
+### enum `HeadProblem`
+
+Why a request is answered here instead of being passed on: its head cannot be added to.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadProblem {
+    TooLarge,
+    CutShort,
+    Unattributable,
 }
 ```
 

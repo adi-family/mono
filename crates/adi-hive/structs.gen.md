@@ -4,11 +4,11 @@
 
 > adi-family reverse proxy: routes inbound HTTP by Host header to a local upstream (nginx-style), run in the foreground under a supervisor
 
-33 structs · 9 enums across 7 files.
+36 structs · 9 enums · 1 type alias across 7 files.
 
 ## Index
 
-- [`src/config.rs`](#srcconfigrs) — `Hive`, `ProxyBinds`, `ServiceSpec`, `ServiceProxy`, `Rollout`, `Recreate`, `Runner`, `Script`, `Docker`, `Environment`, `RestartPolicy`, `StartPolicy`, `RunnerSpec`, `ResolvedRoute`, `Resolved`
+- [`src/config.rs`](#srcconfigrs) — `Hive`, `ProxyBinds`, `ServiceSpec`, `ServiceProxy`, `Rollout`, `Recreate`, `Runner`, `Script`, `Docker`, `Environment`, `RestartPolicy`, `StartPolicy`, `RunnerSpec`, `LastGood`, `LastReads`, `Discovered`, `Pass`, `ResolvedRoute`, `Resolved`
 - [`src/demand.rs`](#srcdemandrs) — `Phase`, `Wanted`, `Demand`, `Bridge`, `Service`, `Handle`
 - [`src/proxy.rs`](#srcproxyrs) — `Route`, `Matched`, `Decision`, `Router`
 - [`src/runner.rs`](#srcrunnerrs) — `Running`, `Supervisor`, `Awake`, `Drained`, `Ended`, `Woke`
@@ -214,6 +214,50 @@ pub struct RunnerSpec {
     pub stop_grace: Duration,
     pub http_port: Option<u16>,
     pub route: Option<String>,
+}
+```
+
+### struct `LastGood`
+
+The last read of something that worked, and the error it is failing with now.
+
+```rust
+#[derive(Debug)]
+struct LastGood<T> {
+    value: Option<T>,
+    failing: Option<String>,
+}
+```
+
+### type `LastReads`
+
+What this process last read, by where it was read from. Kept here rather than by the caller, because there is more than one: a hive's reload loop, and the mesh gateway's.
+
+```rust
+type LastReads<K, T> = Mutex<BTreeMap<K, LastGood<T>>>;
+```
+
+### struct `Discovered`
+
+What an import pattern last resolved to.
+
+```rust
+#[derive(Debug, Clone)]
+struct Discovered {
+    at: Instant,
+    files: Vec<PathBuf>,
+    failing: Option<String>,
+}
+```
+
+### struct `Pass`
+
+One pass of import discovery, and the first path it could not look at.
+
+```rust
+#[derive(Debug, Default)]
+struct Pass {
+    cut_short: OnceCell<String>,
 }
 ```
 

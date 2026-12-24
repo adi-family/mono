@@ -26,7 +26,7 @@
 
 ### struct `DedupCache`
 
-The last `DEDUP_CAPACITY` delivered event ids, so a redelivery (§2) is recognized rather than dispatched twice. Pulled out of `RouterClient::connect_and_serve` so it's unit-testable on its own, with no socket involved.
+The last `DEDUP_CAPACITY` delivered event ids, so a redelivery (§2) is recognized rather than dispatched twice. Pulled out of `RouterClient::serve` so it's unit-testable on its own, with no socket involved.
 
 ```rust
 #[derive(Debug, Default)]
