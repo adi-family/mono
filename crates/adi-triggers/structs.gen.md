@@ -4,13 +4,13 @@
 
 > Triggers for the adi platform: named code blocks that launch one of two ways — as a webhook, or as a supervised long-lived background process. Each trigger is one TOML file (kind, runtime, code block, enabled flag, settings) under ~/.adi/mono/triggers, prefillable from a preset catalog. Code blocks run as shell or TypeScript, with settings exported as ADI_<KEY> and any event payload handed over via ADI_PAYLOAD_FILE; the optional `supervisor` feature keeps background triggers alive.
 
-16 structs · 3 enums · 3 type aliases across 10 files.
+17 structs · 4 enums · 3 type aliases across 10 files.
 
 ## Index
 
-- [`src/dispatch.rs`](#srcdispatchrs) — `EventObserver`, `EventDispatcher`
+- [`src/dispatch.rs`](#srcdispatchrs) — `EventObserver`, `Unfinished`, `EventDispatcher`
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
-- [`src/fire.rs`](#srcfirers) — `Firing`, `Launch`, `EventFiles`
+- [`src/fire.rs`](#srcfirers) — `Firing`, `NotFired`, `Launch`, `EventFiles`
 - [`src/hook_secret.rs`](#srchook_secretrs) — `HookSecret`, `Migrated`, `MigrateError`
 - [`src/lib.rs`](#srclibrs) — `Triggers`
 - [`src/listing.rs`](#srclistingrs) — `Listing`, `BrokenTrigger`
@@ -31,6 +31,19 @@ A callback handed every event this dispatcher catches up on, beside the triggers
 pub type EventObserver = Arc<dyn Fn(&EventRecord) + Send + Sync>;
 ```
 
+### struct `Unfinished`
+
+What has already been done about the event the cursor is on, for another attempt to leave out.
+
+```rust
+#[derive(Debug)]
+struct Unfinished {
+    seq: u64,
+    settled: BTreeSet<String>,
+    held_since: Option<Instant>,
+}
+```
+
 ### struct `EventDispatcher`
 
 Catches up on the event log and fires matching event triggers. Cheap to clone behind an `Arc`; hold one for as long as events should be delivered, and `stop` it on the way out.
@@ -41,6 +54,7 @@ pub struct EventDispatcher {
     events: Events,
     observer: Option<EventObserver>,
     told: Mutex<BTreeSet<String>>,
+    unfinished: Mutex<Option<Unfinished>>,
     shutdown: watch::Sender<bool>,
     done: watch::Sender<bool>,
 }
@@ -87,6 +101,18 @@ A successfully fired trigger: the spawned process and where its output lands.
 pub struct Firing {
     pub pid: u32,
     pub log: PathBuf,
+}
+```
+
+### enum `NotFired`
+
+Why a fire did not start, told apart by whether the same fire could work later.
+
+```rust
+#[derive(Debug)]
+pub(crate) enum NotFired {
+    Machine(Error),
+    Trigger(Error),
 }
 ```
 

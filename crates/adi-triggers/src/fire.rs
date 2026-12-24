@@ -9,9 +9,9 @@
 //! relaunch it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
@@ -47,6 +47,62 @@ pub struct Firing {
     pub pid: u32,
     /// The log file capturing the run's stdout+stderr.
     pub log: PathBuf,
+}
+
+/// Why a fire did not start, told apart by whether the same fire could work later.
+#[derive(Debug)]
+pub(crate) enum NotFired {
+    /// This machine is out of something that starting any trigger takes. That passes.
+    Machine(Error),
+    /// Something is wrong with this trigger, and will be until somebody puts it right.
+    Trigger(Error),
+}
+
+impl From<Error> for NotFired {
+    fn from(error: Error) -> Self {
+        match &error {
+            Error::Io(cause) | Error::Config(adi_config::Error::Io(cause))
+                if is_shortage(cause) =>
+            {
+                Self::Machine(error)
+            }
+            _ => Self::Trigger(error),
+        }
+    }
+}
+
+impl From<NotFired> for Error {
+    fn from(failed: NotFired) -> Self {
+        match failed {
+            NotFired::Machine(error) | NotFired::Trigger(error) => error,
+        }
+    }
+}
+
+/// What a refused spawn of `program` amounts to. Told here, because [`Error::Launch`] keeps no more
+/// of `cause` than its text.
+fn not_spawned(program: &str, cause: &std::io::Error) -> NotFired {
+    let error = Error::Launch(format!("couldn't spawn {program}: {cause}"));
+    if is_shortage(cause) {
+        NotFired::Machine(error)
+    } else {
+        NotFired::Trigger(error)
+    }
+}
+
+/// Whether `error` says that this machine has no disk, memory, processes or descriptors to give,
+/// and nothing about the file or the program that was asked for.
+fn is_shortage(error: &std::io::Error) -> bool {
+    match error.kind() {
+        ErrorKind::StorageFull
+        | ErrorKind::QuotaExceeded
+        | ErrorKind::ReadOnlyFilesystem
+        | ErrorKind::OutOfMemory
+        // EAGAIN: how one more process or thread is refused.
+        | ErrorKind::WouldBlock => true,
+        // ENFILE and EMFILE, which have no `ErrorKind`.
+        _ => cfg!(unix) && matches!(error.raw_os_error(), Some(23 | 24)),
+    }
 }
 
 /// A resolved, ready-to-spawn invocation of a trigger's code block: what to execute, where, and
@@ -323,7 +379,8 @@ pub(crate) fn open_log(module_dir: &Path, name: &str, append: bool) -> Result<st
 ///
 /// # Errors
 /// [`Error::NoCode`] when the trigger has no code block, [`Error::Io`] when the log/payload
-/// files can't be written, or [`Error::Launch`] when the interpreter can't be spawned.
+/// files can't be written or there is no thread to reap the process on, or [`Error::Launch`] when
+/// the interpreter can't be spawned.
 pub(crate) fn fire(
     module_dir: &Path,
     trigger: &Trigger,
@@ -331,10 +388,10 @@ pub(crate) fn fire(
     headers: Option<&HashMap<String, String>>,
     event: Option<&str>,
     run_env: &[(String, String)],
-) -> Result<Firing> {
+) -> std::result::Result<Firing, NotFired> {
     let spec = launch(module_dir, trigger, payload, headers, event, run_env)?;
     let log_file = open_log(module_dir, &trigger.name, false)?;
-    let errlog = log_file.try_clone()?;
+    let errlog = log_file.try_clone().map_err(Error::Io)?;
 
     let mut cmd = Command::new(spec.program);
     cmd.args(&spec.args)
@@ -350,19 +407,26 @@ pub(crate) fn fire(
         cmd.current_dir(home);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Error::Launch(format!("couldn't spawn {}: {e}", spec.program)))?;
-    let pid = child.id();
-    let event_files = spec.event_files;
     // Reaped on a thread of its own: this is the launch every event source funnels into
     // (`Triggers::fire`/`fire_event`), so on a long-running daemon a fire that is never waited
     // on is a zombie left behind on every matching event, not a one-off leak. The event files
     // are held across the wait because the block may open them at any point until it exits.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-        drop(event_files);
-    });
+    //
+    // The thread comes first because it can be refused as well. After the spawn that would be a
+    // failed fire whose block is running all the same, and to try it again is to run it twice.
+    let (started, to_reap) = std::sync::mpsc::channel::<(Child, EventFiles)>();
+    std::thread::Builder::new()
+        .spawn(move || {
+            if let Ok((mut child, event_files)) = to_reap.recv() {
+                let _ = child.wait();
+                drop(event_files);
+            }
+        })
+        .map_err(Error::Io)?;
+
+    let child = cmd.spawn().map_err(|e| not_spawned(spec.program, &e))?;
+    let pid = child.id();
+    let _ = started.send((child, spec.event_files));
     Ok(Firing {
         pid,
         log: log_path(module_dir, &trigger.name),
@@ -477,13 +541,59 @@ mod tests {
         names
     }
 
+    /// The event dispatcher stops the whole log for a shortage, so nothing else may pass for one,
+    /// wherever in a fire it comes up.
+    #[test]
+    fn a_shortage_of_this_machine_is_told_from_what_is_wrong_with_the_trigger() {
+        fn machines_fault(cause: impl Fn() -> std::io::Error) -> bool {
+            let filed = [
+                Error::Io(cause()).into(),
+                Error::Config(adi_config::Error::Io(cause())).into(),
+                not_spawned("sh", &cause()),
+            ];
+            let machine = filed.map(|failed| matches!(failed, NotFired::Machine(_)));
+            assert!(machine.iter().all(|m| *m == machine[0]), "{:?}", cause());
+            machine[0]
+        }
+
+        for kind in [
+            ErrorKind::StorageFull,
+            ErrorKind::QuotaExceeded,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::OutOfMemory,
+            ErrorKind::WouldBlock,
+        ] {
+            assert!(machines_fault(|| kind.into()), "{kind}");
+        }
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+            ErrorKind::IsADirectory,
+            ErrorKind::InvalidFilename,
+            ErrorKind::ArgumentListTooLong,
+        ] {
+            assert!(!machines_fault(|| kind.into()), "{kind}");
+        }
+        // What the system itself says: ENOMEM, ENFILE, EMFILE, ENOSPC and EROFS.
+        #[cfg(unix)]
+        for code in [12, 23, 24, 28, 30] {
+            let cause = || std::io::Error::from_raw_os_error(code);
+            assert!(machines_fault(cause), "{}", cause());
+        }
+
+        assert!(matches!(
+            Error::InvalidName("a/b".into()).into(),
+            NotFired::Trigger(_)
+        ));
+    }
+
     #[test]
     fn firing_without_code_is_refused() {
         let dir = scratch_dir("nocode");
         let t = trigger("empty", "   ");
         assert!(matches!(
             fire(&dir, &t, None, None, None, &[]),
-            Err(Error::NoCode(_))
+            Err(NotFired::Trigger(Error::NoCode(_)))
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -674,7 +784,7 @@ mod tests {
 
         assert!(matches!(
             fire(&dir, &t, Some(b"{}"), Some(&headers), None, &[]),
-            Err(Error::Io(_))
+            Err(NotFired::Trigger(Error::Io(_)))
         ));
         assert_eq!(event_files(&dir), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&dir);

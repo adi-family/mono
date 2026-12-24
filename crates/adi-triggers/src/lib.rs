@@ -305,7 +305,7 @@ impl Triggers {
             let _ = adi_sdk::ensure_client(&self.config);
         }
         let run_env = self.run_env(trigger.manifest.project.as_deref());
-        fire::fire(&self.dir(), &trigger, payload, headers, None, &run_env)
+        fire::fire(&self.dir(), &trigger, payload, headers, None, &run_env).map_err(Error::from)
     }
 
     /// Fire a registered trigger *because a platform event matched it*: like [`fire`](Self::fire),
@@ -316,8 +316,15 @@ impl Triggers {
     ///
     /// # Errors
     /// [`Error::NotFound`] for an unregistered name, plus everything the spawn can return
-    /// ([`Error::NoCode`], [`Error::Io`], [`Error::Launch`]).
-    pub fn fire_event(&self, name: &str, event: &str, payload: Option<&[u8]>) -> Result<Firing> {
+    /// ([`Error::NoCode`], [`Error::Io`], [`Error::Launch`]), each filed by whether the same fire
+    /// could work later.
+    #[cfg(feature = "supervisor")]
+    pub(crate) fn fire_event(
+        &self,
+        name: &str,
+        event: &str,
+        payload: Option<&[u8]>,
+    ) -> std::result::Result<Firing, fire::NotFired> {
         let trigger = self
             .get(name)?
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
