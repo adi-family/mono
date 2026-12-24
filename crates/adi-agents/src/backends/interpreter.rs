@@ -239,7 +239,8 @@ impl Interpreter {
 pub(crate) enum Ended {
     /// Ran to its last line.
     Completed,
-    /// An exception got out. The traceback is the end of the output.
+    /// An exception got out — of the cell, or of the interpreter itself, which then says that it
+    /// was its own. The traceback is the end of the output.
     Raised,
     /// Stopped at the call's deadline. The interpreter, and what it held, are intact.
     TimedOut,
@@ -344,6 +345,11 @@ impl Interpreter {
                 ));
             }
             Err(Unanswered::Gone(why)) => {
+                // Gone as far as this call can tell. One that only hung up still answers on its
+                // socket, and is ended, or the next call would not start a new one but find this.
+                if UnixStream::connect(&live.socket).is_ok() {
+                    kill(&live);
+                }
                 return Err(format!(
                     "the {name} interpreter went away while running this ({why}) — it exited or \
                      was killed, so {GONE}"
@@ -1000,6 +1006,112 @@ mod tests {
         assert_eq!(conv.run("kept").output.trim(), "7");
     }
 
+    /// A cell can close the streams its output goes through, put something in their place that is
+    /// no stream, or delete the directory it stands in. It is told what it raised all the same,
+    /// and the calls after it find the interpreter as good as before.
+    #[test]
+    fn a_cell_that_breaks_its_own_output_is_answered_and_so_is_every_later_one() {
+        let conv = Conversation::new("broken-streams");
+        conv.run("import io, os, sys, tempfile\nx = 1");
+        for breaking in [
+            "sys.stderr.close()",
+            "sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')",
+            "sys.stdout = None",
+            "sys.stderr = None",
+            "sys.stdout.detach()",
+            "with open('own.txt', 'w') as sys.stdout: print('to a file')",
+            "with open('own.txt', 'w') as sys.stderr: print('to a file', file=sys.stderr)",
+            "os.chdir(tempfile.mkdtemp())\nos.rmdir(os.getcwd())",
+        ] {
+            let broke = conv.run(&format!("{breaking}\nraise RuntimeError('boom')"));
+            assert_eq!(broke.ended, Ended::Raised, "{breaking}");
+            assert!(
+                broke.output.ends_with("RuntimeError: boom\n"),
+                "{breaking}: {}",
+                broke.output
+            );
+
+            let next = conv.run("print(x)");
+            assert_eq!(next.output, "1\n", "{breaking}");
+            assert!(!next.replaced, "{breaking}");
+        }
+
+        // The usual way to change an encoding, and it works in the cell that does it.
+        let wrapped = conv.run(
+            "print('before')\n\
+             sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')\n\
+             print('after')",
+        );
+        assert_eq!(wrapped.output, "before\nafter\n");
+    }
+
+    /// Output that cannot be written is the interpreter's own error, and is told as one, with
+    /// whatever had been written before it — not as an interpreter that went away. A limit on the
+    /// size of a file stands in for a full disk.
+    #[test]
+    fn output_that_cannot_be_written_is_an_error_and_costs_no_variables() {
+        let conv = Conversation::new("full-disk");
+        conv.run("import resource\nlimits = resource.getrlimit(resource.RLIMIT_FSIZE)\nx = 1");
+
+        let raised = conv.run(
+            "print('before', flush=True)\n\
+             resource.setrlimit(resource.RLIMIT_FSIZE, (0, limits[1]))\n\
+             raise RuntimeError('boom')",
+        );
+        assert_eq!(raised.ended, Ended::Raised);
+        for part in [
+            "before\n",
+            "RuntimeError: boom",
+            "File too large",
+            "your variables are intact",
+        ] {
+            assert!(raised.output.contains(part), "{part}: {}", raised.output);
+        }
+
+        let lost = conv.run("print('nobody will read this')");
+        assert_eq!(lost.ended, Ended::Raised, "not a cell that printed nothing");
+        assert!(lost.output.contains("File too large"), "{}", lost.output);
+
+        let after = conv.run("resource.setrlimit(resource.RLIMIT_FSIZE, limits)\nprint(x)");
+        assert_eq!(after.output, "1\n", "and nothing left over from the last");
+        assert!(!after.replaced);
+    }
+
+    /// The directory a run works in can be deleted under it. No cell can run then, and the reply
+    /// says which directory it is — at once, and without costing the interpreter.
+    #[test]
+    fn a_run_directory_that_is_gone_is_named_and_costs_no_variables() {
+        for (conv, set, get) in [
+            (Conversation::new("no-home"), "x = 1", "print(x)"),
+            (
+                Conversation::ts("no-home"),
+                "const x = 1;",
+                "console.log(x);",
+            ),
+        ] {
+            let home = conv.home.join("run");
+            let run = |code: &str| {
+                conv.code
+                    .run(&conv.shell, &home, code, 2_000, 32_000, false, None)
+                    .expect("an answer")
+            };
+            std::fs::create_dir(&home).expect("the run's directory");
+            run(set);
+
+            std::fs::remove_dir(&home).expect("delete it");
+            let refused = run(get);
+            assert_eq!(refused.ended, Ended::Raised, "{}", refused.output);
+            for part in [&*home.display().to_string(), "your code was not run"] {
+                assert!(refused.output.contains(part), "{part}: {}", refused.output);
+            }
+
+            std::fs::create_dir(&home).expect("put it back");
+            let back = run(get);
+            assert_eq!(back.output, "1\n");
+            assert!(!back.replaced, "the same interpreter answered");
+        }
+    }
+
     /// A failing command is an exception unless the cell said failing was an answer — so a script
     /// of several steps stops at the one that broke instead of running the rest on its wreckage.
     #[test]
@@ -1176,6 +1288,41 @@ mod tests {
             .expect("run");
         assert!(!asked.replaced, "it asked for this one");
         assert_eq!(asked.output.trim(), "False");
+    }
+
+    /// An interpreter that hangs up is reported as gone, and the next call as one that starts anew.
+    /// Where it only hung up and still serves its socket, that is made true.
+    #[test]
+    fn an_interpreter_that_hung_up_without_answering_is_ended() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let conv = Conversation::new("hung-up");
+        let mut stand_in = Command::new("sleep");
+        stand_in.arg("30");
+        adi_osext::detach_process_group(&mut stand_in);
+        let mut stand_in = stand_in.spawn().expect("sleep");
+        let socket = conv.home.join("k.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        let record = json!({ "pid": stand_in.id(), "socket": socket, "protocol": PROTOCOL });
+        std::fs::write(&conv.code.state, record.to_string()).expect("state file");
+
+        let serving = std::thread::spawn(move || {
+            let (caller, _) = listener.accept().expect("the call");
+            let mut request = String::new();
+            std::io::BufReader::new(caller)
+                .read_line(&mut request)
+                .expect("the request");
+            listener
+        });
+        let said = conv
+            .code
+            .run(&conv.shell, &conv.home, "1", 30_000, 32_000, false, None)
+            .expect_err("nothing answered");
+        assert!(said.contains("your next call starts a new one"), "{said}");
+        let ended = stand_in.wait().expect("wait");
+        assert_eq!(ended.signal(), Some(libc::SIGKILL), "{ended}");
+        drop(serving.join());
     }
 
     /// Output past the limit loses its middle, not its end: the end is where the traceback is.

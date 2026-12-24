@@ -38,8 +38,6 @@ import threading
 import time
 import types
 
-HERE = os.path.abspath(__file__)
-
 # Never carried between calls: the shell maintains these itself, and a copy frozen from an earlier
 # call would only ever be wrong. The same four `shell.rs` filters out of what Bash carries.
 UNCARRIED = ("PWD", "OLDPWD", "SHLVL", "_")
@@ -544,16 +542,46 @@ class _Unparsed(Exception):
         self.error = error
 
 
-class _Stderr(io.TextIOWrapper):
+def _emptied(stream):
+    """Flush stdout or stderr, and say whether that could be done. A cell may have closed it,
+    detached it, or put anything at all in its place — `None` included."""
+    try:
+        stream.flush()
+    except Exception:
+        return False
+    return True
+
+
+class _Stream(io.TextIOWrapper):
+    """Closing it only empties it. `sys.stdout = io.TextIOWrapper(sys.stdout.buffer, …)`, the usual
+    way to change an encoding, drops the wrapper it replaces, and a wrapper nobody holds closes
+    the file beneath it — the one the new wrapper is there to write to."""
+
+    def close(self):
+        self.flush()
+
+
+class _Stderr(_Stream):
     """Unbuffered, and it empties stdout first — so a traceback lands after the prints that led
     to it even though stdout is buffered."""
 
     def write(self, text):
-        try:
-            sys.stdout.flush()
-        except (OSError, ValueError):
-            pass
+        _emptied(sys.stdout)
         return super().write(text)
+
+
+def _open_stdout():
+    sys.stdout = _Stream(
+        io.BufferedWriter(io.FileIO(1, "w", closefd=False), 1 << 16),
+        encoding="utf-8", errors="backslashreplace",
+    )
+
+
+def _open_stderr():
+    sys.stderr = _Stderr(
+        io.FileIO(2, "w", closefd=False),
+        encoding="utf-8", errors="backslashreplace", write_through=True,
+    )
 
 
 def _buffer_output():
@@ -565,25 +593,39 @@ def _buffer_output():
     What buffering would cost is order, and two things keep that: stderr flushes stdout before
     it writes, and so does anything about to start a process that will write for itself.
     """
-    sys.stdout = io.TextIOWrapper(
-        io.BufferedWriter(io.FileIO(1, "w", closefd=False), 1 << 16),
-        encoding="utf-8", errors="backslashreplace",
-    )
-    sys.stderr = _Stderr(
-        io.FileIO(2, "w", closefd=False),
-        encoding="utf-8", errors="backslashreplace", write_through=True,
-    )
+    _open_stdout()
+    _open_stderr()
 
     spawning = ("subprocess.Popen", "os.system", "os.posix_spawn", "os.fork", "os.forkpty", "os.exec")
 
     def flush_before_a_child_writes(event, _args):
         if event in spawning:
-            try:
-                sys.stdout.flush()
-            except (OSError, ValueError):
-                pass
+            _emptied(sys.stdout)
 
     sys.addaudithook(flush_before_a_child_writes)
+
+
+def _settle_output():
+    """Hand the next cell both streams empty and in working order. One that cannot be flushed is
+    opened anew: an earlier cell set it to `None`, or to a file it then closed, or the disk was
+    full and it still holds what could not be written. Kept, it would fail every call from here
+    on."""
+    if not _emptied(sys.stdout):
+        _open_stdout()
+    if not _emptied(sys.stderr):
+        _open_stderr()
+
+
+def _tell(text):
+    """Put `text` behind what the cell printed, whatever the cell did to the streams."""
+    _emptied(sys.stdout)
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    except Exception:
+        # Past the stream, to the file under it. Where it is the file that cannot be written — a
+        # full disk — this raises too, and the call is answered with that.
+        os.write(2, text.encode("utf-8", "backslashreplace"))
 
 
 class Cells:
@@ -687,20 +729,24 @@ class Cells:
             import traceback
 
             status = "error"
-            sys.stderr.write("".join(traceback.format_exception_only(SyntaxError, unparsed.error)))
+            _tell("".join(traceback.format_exception_only(SyntaxError, unparsed.error)))
         except SystemExit as exit_:
             # `sys.exit()` in a cell ends the cell, not the conversation's interpreter.
             if exit_.code not in (None, 0):
                 status = "error"
-                print("SystemExit: %s" % (exit_.code,), file=sys.stderr)
+                _tell("SystemExit: %s\n" % (exit_.code,))
         except BaseException:
             status = "error"
             self._report(*sys.exc_info())
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        except (OSError, ValueError):
-            pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                # Raised, because what the cell printed is lost with it: passed over, the call
+                # would read as one that printed nothing.
+                raise
+            except Exception:
+                pass
         return status
 
     def _execute(self, code, name):
@@ -787,13 +833,13 @@ class Cells:
             kept = [
                 frame
                 for frame in item.stack
-                if (frame.filename.startswith("<cell ") if own_only else os.path.abspath(frame.filename) != HERE)
+                # Compared as it stands: making it absolute asks for the working directory, which
+                # a cell that failed may have deleted.
+                if (frame.filename.startswith("<cell ") if own_only else frame.filename != __file__)
             ]
             item.stack = traceback.StackSummary.from_list(kept)
             todo.extend((item.__cause__, item.__context__))
-        sys.stdout.flush()
-        sys.stderr.write("".join(report.format()))
-        sys.stderr.flush()
+        _tell("".join(report.format()))
 
 
 # ───────────────────────────── the conversation's state ─────────────────────────────
@@ -949,6 +995,30 @@ def _printed(fd, limit):
     )
 
 
+def _own_error(error, limit, started):
+    """What a call is told when what failed is this file and not its cell: the disk is full, the
+    run's directory is gone. Whether the code had started decides if it may simply be run again,
+    and that the variables are still there is said because a call that failed for no reason of its
+    own reads as an interpreter that was lost."""
+    try:
+        import traceback
+
+        text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    except Exception:
+        # Read from disk the first time it is needed, which an interpreter that has run out of
+        # descriptors cannot do.
+        text = "%s: %s\n" % (type(error).__name__, error)
+    # Half a surrogate pair, as in a file name that is not UTF-8, is something `json` writes and
+    # the reader of the reply refuses, reply and all.
+    text = text[-limit:].encode("utf-8", "backslashreplace").decode("utf-8")
+    return "%s\n(this error is the interpreter's own%s. The interpreter and your variables are intact.)\n" % (
+        text,
+        ", from after your code had started, so what the code did stands"
+        if started
+        else ", and your code was not run",
+    )
+
+
 class Kernel:
     def __init__(self, args):
         global _SHARED
@@ -1055,7 +1125,17 @@ class Kernel:
         if request.get("op") == "ping":
             reply = {"pid": os.getpid()}
         else:
-            reply = self.run(request, conn)
+            limit = int(request.get("max_output") or 32000)
+            reply = {"stopped_by": None, "output": ""}
+            before = self.cells.count
+            try:
+                self.run(request, conn, limit, reply)
+            except Exception as error:
+                # Answered like any other failure. A connection closed without a word is what an
+                # interpreter that died looks like, and the model is then told that everything
+                # this one still holds is gone.
+                reply["status"] = "error"
+                reply["output"] += _own_error(error, limit, self.cells.count > before)
         conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
 
     def _watch(self, conn, wake):
@@ -1080,10 +1160,11 @@ class Kernel:
                 return
             time.sleep(0.05)
 
-    def run(self, request, conn):
+    def run(self, request, conn, limit, reply):
+        """Run one cell, and put what comes of it in `reply` as it becomes known — so that what
+        was printed is there to be returned even where something after it fails."""
         base = {str(k): str(v) for k, v in (request.get("env") or {}).items()}
         timeout = request.get("timeout_ms")
-        limit = int(request.get("max_output") or 32000)
         began = time.monotonic()
         self.shared.load(base)
         # Put back in case a cell replaced it: the deadline is delivered through this handler.
@@ -1094,8 +1175,7 @@ class Kernel:
         # pipe: nothing has to read it while the cell runs, and a process the cell leaves behind
         # holding it cannot keep this call open. Unlinked at once and made anew per cell, so such
         # a process goes on writing into a file nobody reads instead of into a later call.
-        sys.stdout.flush()
-        sys.stderr.flush()
+        _settle_output()
         path = os.path.join(self.dir, "out")
         out = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
         os.unlink(path)
@@ -1113,7 +1193,7 @@ class Kernel:
                 (lambda: self.shared.save(base), lambda: self.shared.load(base)),
             )
             try:
-                status = self.cells.run(request.get("code") or "", timeout / 1000.0 if timeout else None)
+                reply["status"] = self.cells.run(request.get("code") or "", timeout / 1000.0 if timeout else None)
             finally:
                 _offer(self.cells.ns, None)
         finally:
@@ -1125,19 +1205,19 @@ class Kernel:
             watcher.join(2.0)
             os.close(wake_r)
             os.close(wake_w)
-        try:
-            text = _printed(out, limit)
-        finally:
-            os.close(out)
+            try:
+                reply["output"] = _printed(out, limit)
+            finally:
+                # However the cell went. The file is unlinked already, so this is what gives a full
+                # disk its space back.
+                os.close(out)
 
         self.shared.save(base)
-        return {
-            "status": status,
-            "stopped_by": self.cells.stopped_by,
-            "output": text,
-            "elapsed_ms": int((time.monotonic() - began) * 1000),
-            "cell": self.cells.count,
-        }
+        reply.update(
+            stopped_by=self.cells.stopped_by,
+            elapsed_ms=int((time.monotonic() - began) * 1000),
+            cell=self.cells.count,
+        )
 
 
 def _options(argv):

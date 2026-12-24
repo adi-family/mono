@@ -2196,13 +2196,33 @@ class Kernel {
     const call = this.waiting.shift();
     if (!call) return;
     this.busy = true;
+    const before = this.cells.count;
     void this.answer(call)
-      .catch((error) => console.error(`tscode: ${this.cells.describe(error)}`))
+      .catch((error) => this.failed(call, error, this.cells.count > before))
       .finally(() => {
         this.busy = false;
         this.last = Date.now();
         this.next();
       });
+  }
+
+  /**
+   * Say that what failed is this file and not the cell: the run's directory is gone, there are no
+   * descriptors left. Told to whoever is waiting, who would otherwise sit out the whole deadline
+   * and then end an interpreter that has nothing wrong with it. Whether the code had started
+   * decides if it may simply be run again.
+   */
+  private failed(call: Call, error: unknown, started: boolean) {
+    const what = this.cells.describe(error);
+    if (call.gone) {
+      console.error(`tscode: ${what}`);
+      return;
+    }
+    const ran = started
+      ? ", from after your code had started, so what the code did stands"
+      : ", and your code was not run";
+    const output = `${what}\n\n(this error is the interpreter's own${ran}. The interpreter and your variables are intact.)\n`;
+    call.conn.end(JSON.stringify({ status: "error", stopped_by: null, output }) + "\n");
   }
 
   private async answer(call: Call) {
@@ -2254,17 +2274,22 @@ class Kernel {
       call.onGone = () => giveUp("abandoned");
     });
 
-    // A code-only agent's cell is told where its tools are answered. For as long as it runs.
-    offer(request.tools, {
-      before: () => this.shared.save(base),
-      after: () => this.shared.load(base),
-    });
-    const outcome = await Promise.race([this.cells.run(request.code ?? ""), stuck]);
-    offer(undefined);
-    // Cleared with the cell: a deadline left armed would fire into whichever cell came next.
-    call.onGone = () => {};
-    for (const timer of timers) clearTimeout(timer);
-    stopping = undefined;
+    let outcome: "ok" | "error" | "stuck";
+    try {
+      // A code-only agent's cell is told where its tools are answered. For as long as it runs.
+      offer(request.tools, {
+        before: () => this.shared.save(base),
+        after: () => this.shared.load(base),
+      });
+      outcome = await Promise.race([this.cells.run(request.code ?? ""), stuck]);
+    } finally {
+      offer(undefined);
+      // Cleared with the cell, however it went: a deadline left armed would fire into whichever
+      // cell came next, and so would this caller hanging up once it has its answer.
+      call.onGone = () => {};
+      for (const timer of timers) clearTimeout(timer);
+      stopping = undefined;
+    }
 
     const size = fs.statSync(capture).size;
     let output = printed(capture, before, size - before, limit);
