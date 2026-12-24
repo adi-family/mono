@@ -4,7 +4,7 @@
 
 > The fact base: plain sentences an agent can write in bulk, with a derivation graph that makes anything built on a changed fact go stale. Pure library — `adi-mono facts` is its CLI.
 
-25 structs · 4 enums · 1 type alias across 8 files.
+26 structs · 4 enums · 1 type alias across 8 files.
 
 ## Index
 
@@ -15,7 +15,7 @@
 - [`src/lib.rs`](#srclibrs) — `Incoming`, `FactStore`, `Other`, `Pair`, `Provenance`
 - [`src/model.rs`](#srcmodelrs) — `Fact`, `Stale`, `Neighbour`, `Verdict`, `Pending`, `Staging`, `Truncation`, `Committed`, `Event`, `Reference`
 - [`src/ollama.rs`](#srcollamars) — `OllamaError`, `Ollama`
-- [`src/tests.rs`](#srctestsrs) — `StubJudge`, `UnreachableJudge`
+- [`src/tests.rs`](#srctestsrs) — `StubJudge`, `UnreachableJudge`, `SlowEmbedder`
 
 ---
 
@@ -501,5 +501,18 @@ A classifier that cannot be reached — a machine with no ollama running.
 ```rust
 #[derive(Debug)]
 struct UnreachableJudge;
+```
+
+### struct `SlowEmbedder`
+
+`HashEmbedder` under the name of a model nothing has been embedded with yet, which takes long enough over `sentence` for somebody else to land a batch.
+
+```rust
+#[derive(Debug)]
+struct SlowEmbedder {
+    sentence: &'static str,
+    takes_batches: bool,
+    landing: Mutex<Option<(FactStore, BaseId, String)>>,
+}
 ```
 

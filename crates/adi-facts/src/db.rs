@@ -193,18 +193,32 @@ impl Db {
             .map(|(_, vector)| vector))
     }
 
-    pub(crate) fn store_vector(&self, id: &str, model: &str, vector: &[f32]) -> Result<()> {
+    /// Cache the vector that `model` made of `fact`, and say whether that was still the sentence of
+    /// this node.
+    ///
+    /// Nothing is locked while the model works. A `commit` that gives the node another sentence in
+    /// that time throws its vector away, and this must not put one of the old sentence in the free
+    /// place: no reader could tell it from the right one.
+    pub(crate) fn store_vector(
+        &self,
+        id: &str,
+        fact: &str,
+        model: &str,
+        vector: &[f32],
+    ) -> Result<bool> {
         let conn = self.conn()?;
-        conn.execute(
-            "insert or replace into vectors (id, model, dims, vec) values (?1, ?2, ?3, ?4)",
+        let stored = conn.execute(
+            "insert or replace into vectors (id, model, dims, vec)
+             select id, ?3, ?4, ?5 from nodes where id = ?1 and fact = ?2",
             params![
                 id,
+                fact,
                 model,
                 i64::try_from(vector.len()).unwrap_or(0),
                 adi_knowledge::backend::encode_vector(vector)
             ],
         )?;
-        Ok(())
+        Ok(stored > 0)
     }
 
     /// Cheap SQL summary of stored vectors: total fact nodes and `(model, count)` pairs.

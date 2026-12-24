@@ -431,6 +431,9 @@ impl FactStore {
     /// Re-embed every fact in `id` whose cached vector is missing or was made by another model
     /// (or every fact when `force` is `true`).
     ///
+    /// A fact that a commit rewrites during the pass is not counted as embedded. It is left without
+    /// a vector, and the next read makes one of what it says by then.
+    ///
     /// # Errors
     /// [`Error::Denied`], [`Error::NoSuchBase`], [`Error::Embed`], or a backend error.
     pub fn reembed(&self, id: &BaseId, force: bool) -> Result<adi_knowledge::ReembedReport> {
@@ -460,8 +463,8 @@ impl FactStore {
             match embedder.embed(&texts) {
                 Ok(vectors) if vectors.len() == chunk.len() => {
                     for (node, vector) in chunk.iter().zip(vectors) {
-                        db.store_vector(&node.id, &model, &vector)?;
-                        embedded += 1;
+                        let stored = db.store_vector(&node.id, &node.fact, &model, &vector)?;
+                        embedded += usize::from(stored);
                     }
                 }
                 _ => {
@@ -469,8 +472,9 @@ impl FactStore {
                     for node in chunk {
                         match embed_one(embedder.as_ref(), &node.fact) {
                             Ok(vector) => {
-                                db.store_vector(&node.id, &model, &vector)?;
-                                embedded += 1;
+                                let stored =
+                                    db.store_vector(&node.id, &node.fact, &model, &vector)?;
+                                embedded += usize::from(stored);
                             }
                             Err(e) => failed.push(adi_knowledge::EmbedFailure {
                                 id: node.id.clone(),
@@ -1041,7 +1045,8 @@ fn staging_of(db: &Db, tx: &str) -> Result<Staging> {
     })
 }
 
-/// A node's vector: the cached one when this model made it, else a fresh one, cached as it goes.
+/// The vector of `text`, the sentence of a node: the cached one when this model made it, else a
+/// fresh one, cached as it goes.
 fn vector_of(
     db: &Db,
     embedder: &dyn Embedder,
@@ -1053,7 +1058,7 @@ fn vector_of(
         return Ok(vector);
     }
     let vector = embed_one(embedder, text)?;
-    db.store_vector(id, model, &vector)?;
+    db.store_vector(id, text, model, &vector)?;
     Ok(vector)
 }
 

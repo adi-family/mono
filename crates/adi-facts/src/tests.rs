@@ -7,10 +7,11 @@
 //! what happens to a pair once it *is* a candidate, and a threshold in the middle would make the
 //! fixtures depend on the stand-in embedder's word overlap.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use adi_config::Config;
+use adi_indexer::embed::{EmbedError, Embedder};
 use adi_knowledge::HashEmbedder;
 
 use crate::judge::{Judge, JudgeError, Judgement, Relation, Side};
@@ -1030,6 +1031,90 @@ fn rewriting_a_fact_in_place_throws_away_the_vector_of_what_it_used_to_say() {
     );
 }
 
+/// [`HashEmbedder`] under the name of a model nothing has been embedded with yet, which takes long
+/// enough over `sentence` for somebody else to land a batch.
+#[derive(Debug)]
+struct SlowEmbedder {
+    sentence: &'static str,
+    /// Off for a model that refuses more than one text at a time.
+    takes_batches: bool,
+    landing: Mutex<Option<(FactStore, BaseId, String)>>,
+}
+
+impl SlowEmbedder {
+    const MODEL: &str = "slow";
+}
+
+impl Embedder for SlowEmbedder {
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        if texts.contains(&self.sentence)
+            && let Some((store, id, tx)) = self.landing.lock().expect("lock").take()
+        {
+            store.commit(&id, &tx).expect("commit");
+        }
+        if texts.len() > 1 && !self.takes_batches {
+            return Err(EmbedError::Embedding("one at a time".into()));
+        }
+        HashEmbedder.embed(texts)
+    }
+
+    fn dimensions(&self) -> u32 {
+        HashEmbedder.dimensions()
+    }
+
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "the trait fixes the signature"
+    )]
+    fn model_name(&self) -> &str {
+        Self::MODEL
+    }
+}
+
+/// Embedding takes as long as a model takes, and nothing is locked meanwhile. When a commit gives
+/// the fact another sentence in that time, the vector that comes back is of the one it has lost.
+/// Cached, it would rank the fact by that for good: nothing later tells the two apart.
+#[test]
+fn a_fact_rewritten_while_it_is_being_embedded_is_not_ranked_by_its_old_sentence() {
+    type Read = fn(&FactStore, &BaseId) -> crate::Result<()>;
+    let search: Read = |store, id| store.search(id, "anything", 5).map(drop);
+    let reembed: Read = |store, id| {
+        let report = store.reembed(id, false)?;
+        assert_eq!((report.scanned, report.embedded, report.chunks), (2, 1, 1));
+        Ok(())
+    };
+    for (name, takes_batches, read) in [
+        ("search", true, search),
+        ("re-embedding", true, reembed),
+        ("re-embedding one by one", false, reembed),
+    ] {
+        let (_dir, store, id, seeded) = holding(&["alpha beta gamma.", "epsilon is small."]);
+        let staging = store
+            .add(&id, &writer(), vec!["delta epsilon zeta.".into()])
+            .expect("add");
+        let wins = [(0, &*seeded[0], Verdict::Supersede)];
+        rule(&store, &id, &staging, &wins).expect("rule");
+        let slow = store.clone().with_embedder(Arc::new(SlowEmbedder {
+            sentence: "alpha beta gamma.",
+            takes_batches,
+            landing: Mutex::new(Some((store, id.clone(), staging.tx))),
+        }));
+
+        read(&slow, &id).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let now = slow.fact(&id, &seeded[0]).expect("fact").expect("there");
+        assert_eq!(now.fact, "delta epsilon zeta.", "{name}: the batch landed");
+        let (facts, embedded, ..) = slow.embedding_summary(Some(SlowEmbedder::MODEL));
+        assert_eq!(
+            (facts, embedded),
+            (2, 1),
+            "{name}: only the other fact is embedded"
+        );
+        let found = slow.search(&id, "delta epsilon zeta.", 5).expect("search");
+        assert_eq!(found[0].id, seeded[0], "{name}: {found:?}");
+        assert!(found[0].strength > 0.99, "{name}: {found:?}");
+    }
+}
+
 #[test]
 fn a_note_is_a_node_so_the_facts_drawn_from_it_go_stale_when_it_changes() {
     let (_dir, store) = store(Relation::Independent);
@@ -1229,8 +1314,6 @@ fn a_reader_who_is_nobody_in_particular_is_the_owner_of_the_store() {
               part of the number it prints, and splitting it would hide the method."
 )]
 fn top_k_recall_on_the_measured_corpus() {
-    use adi_indexer::embed::Embedder;
-
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../experiment/knowledge-base/golden-flat.json");
     let golden: serde_json::Value =
@@ -1626,7 +1709,7 @@ fn a_fact_never_derives_from_itself() {
 
 // -------------------------------------- what a fact replaced in the base rests on
 
-/// Land `facts` as drawn from `sources`, and rule on them as [`settle`] does.
+/// Land `facts` as drawn from `sources`, after ruling on them as [`rule`] does.
 fn land(
     store: &FactStore,
     id: &BaseId,
@@ -1636,17 +1719,19 @@ fn land(
 ) -> crate::Result<Committed> {
     let incoming = writer().from_sources(sources.iter().map(ToString::to_string).collect());
     let facts = facts.iter().map(ToString::to_string).collect();
-    settle(store, id, &store.add(id, &incoming, facts)?, rulings)
+    let staging = store.add(id, &incoming, facts)?;
+    rule(store, id, &staging, rulings)?;
+    store.commit(id, &staging.tx)
 }
 
-/// Rule on every pair of a batch and commit it. Each of `rulings` is a staged fact, the base fact it
-/// is paired with, and the verdict, the staged one winning; the other pairs all coexist.
-fn settle(
+/// Rule on every pair of a batch. Each of `rulings` is a staged fact, the base fact it is paired
+/// with, and the verdict, the staged one winning; the other pairs all coexist.
+fn rule(
     store: &FactStore,
     id: &BaseId,
     staging: &Staging,
     rulings: &[(i64, &str, Verdict)],
-) -> crate::Result<Committed> {
+) -> crate::Result<()> {
     for pair in staging.open() {
         let verdict = rulings
             .iter()
@@ -1662,7 +1747,7 @@ fn settle(
             "igor",
         )?;
     }
-    store.commit(id, &staging.tx)
+    Ok(())
 }
 
 /// Change `source`, and say what that alone puts out of date.
@@ -1757,7 +1842,8 @@ fn a_base_fact_that_takes_a_sentence_from_a_note_goes_stale_with_the_note() {
         )
         .expect("add note");
     let moved = [(0, office, Verdict::Supersede)];
-    let done = settle(&store, &id, &staging, &moved).expect("commit");
+    rule(&store, &id, &staging, &moved).expect("rule");
+    let done = store.commit(&id, &staging.tx).expect("commit");
     assert_eq!((done.rewritten, done.linked), (vec![office.to_string()], 1));
     assert_eq!(outdated_by(&store, &id, "note_1"), [office]);
 }
@@ -2039,8 +2125,6 @@ fn list_shows_the_whole_base_most_recently_changed_first() {
 /// `duplicate`. A merge there deletes what somebody actually said.
 #[test]
 fn the_classifier_is_shown_who_said_each_side() {
-    use std::sync::Mutex;
-
     /// Records the provenance it was handed, so a test can assert the prompt carries it.
     #[derive(Debug, Default)]
     struct Recording {
