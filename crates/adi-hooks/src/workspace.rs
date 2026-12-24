@@ -454,14 +454,14 @@ mod tests {
         assert_eq!(first.kind, WorkspaceKind::Init);
         assert_eq!(first.hook.as_deref(), Some(HOOK_INIT));
         assert!(run.is_some());
-        assert!(wait_until(|| first.path.join("cwd").is_file()));
+        // To wait for `cwd` alone would not do: the shell creates it before `pwd` writes to it.
         assert!(wait_until(|| ws.status(&first) == WorkspaceStatus::Ready));
         let cwd = fs::read_to_string(first.path.join("cwd")).unwrap();
         assert!(cwd.trim().ends_with(WORKSPACES_DIR), "init cwd was {cwd:?}");
 
         let (second, _) = ws.create("feature", None, false, &env()).unwrap();
         assert_eq!(second.kind, WorkspaceKind::Workspace);
-        assert!(wait_until(|| second.path.join("cwd").is_file()));
+        assert!(wait_until(|| ws.status(&second) == WorkspaceStatus::Ready));
         let cwd = fs::read_to_string(second.path.join("cwd")).unwrap();
         let primary = first.path.canonicalize().unwrap();
         assert_eq!(cwd.trim(), primary.to_str().unwrap());
