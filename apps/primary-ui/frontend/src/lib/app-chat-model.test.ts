@@ -1,6 +1,7 @@
 /// <reference types="node" />
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { QueryClient } from "@tanstack/react-query";
 import type { Agent, AgentPeek, AgentTurn, Conversation, ConversationIndex } from "./app-chat";
 import {
   buildSourceRows,
@@ -9,6 +10,7 @@ import {
   confirmsReply,
   indexRows,
   latestTurnSeq,
+  mergeAgentsInfo,
   newChatHref,
   patchIndex,
   preferredAgentName,
@@ -18,6 +20,7 @@ import {
   selectionKeyOf,
   type SourceRowsInput,
 } from "./app-chat-model";
+import { chatQueryKeys } from "./app-chat-queries";
 import { conversationKey } from "./app-chat-sources";
 
 const agent = (name: string, extra: Partial<Agent> = {}): Agent => ({
@@ -68,6 +71,17 @@ const peek = (turns: AgentTurn[], extra: Partial<AgentPeek> = {}) =>
     interactive: true,
     ...extra,
   }) as AgentPeek;
+const catalogKey = chatQueryKeys.agents("studio");
+/** A machine's cached catalog after its latest poll failed; `agents` is what earlier ones read. */
+const failingCatalog = async (agents?: Agent[]) => {
+  const client = new QueryClient();
+  if (agents) client.setQueryData(catalogKey, agents);
+  await client
+    .fetchQuery({ queryKey: catalogKey, queryFn: () => Promise.reject(new Error("refused")) })
+    .catch(() => undefined);
+  assert.equal(client.getQueryState(catalogKey)?.status, "error");
+  return client;
+};
 const rows = (extra: Partial<SourceRowsInput>) =>
   buildSourceRows({
     agents: [],
@@ -184,6 +198,42 @@ test("index rows include both flat and grouped conversations", () => {
     ["flat", "grouped"],
   );
   assert.deepEqual(indexRows(undefined), []);
+});
+
+test("merging agents replaces and adds, keeps the ones left out, and skips a write that changes nothing", () => {
+  const client = new QueryClient();
+  mergeAgentsInfo(client, catalogKey, [agent("alpha"), agent("beta")]);
+  const seeded = client.getQueryState(catalogKey);
+  assert.deepEqual(seeded?.data, [agent("alpha"), agent("beta")]);
+
+  mergeAgentsInfo(client, catalogKey, [agent("beta")]);
+  // The same state object: the query was not touched, so its poll was not restarted either.
+  assert.equal(client.getQueryState(catalogKey), seeded);
+
+  mergeAgentsInfo(client, catalogKey, [agent("gamma"), agent("beta", { running: true })]);
+  assert.deepEqual(client.getQueryData(catalogKey), [
+    agent("alpha"),
+    agent("beta", { running: true }),
+    agent("gamma"),
+  ]);
+});
+
+test("merging agents never makes a failing catalog look recovered", async () => {
+  const known = [agent("alpha"), agent("beta")];
+  for (const incoming of [known, [agent("alpha", { running: true }), agent("gamma")]]) {
+    const client = await failingCatalog(known);
+    mergeAgentsInfo(client, catalogKey, incoming);
+    assert.equal(client.getQueryState(catalogKey)?.status, "error");
+    assert.deepEqual(client.getQueryData(catalogKey), known);
+  }
+
+  // With nothing read yet the chats' answer is all there is, so it is shown, failing or not.
+  for (const nothing of [undefined, []]) {
+    const client = await failingCatalog(nothing);
+    mergeAgentsInfo(client, catalogKey, known);
+    assert.deepEqual(client.getQueryData(catalogKey), known);
+    assert.equal(client.getQueryState(catalogKey)?.status, "error");
+  }
 });
 
 test("rows take the owning agent's details and local overlays, and hidden rows drop out", () => {

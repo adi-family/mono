@@ -1,3 +1,5 @@
+import { replaceEqualDeep, type QueryClient, type QueryKey } from "@tanstack/react-query";
+
 import type {
   Agent,
   AgentPeek,
@@ -133,6 +135,32 @@ export function indexRows(index: ConversationIndex | undefined): Conversation[] 
     ...(index?.conversations ?? []),
     ...(index?.groups ?? []).flatMap((group) => group.conversations),
   ];
+}
+
+/**
+ * Merges the agents a conversations answer carries into the machine's cached catalog.
+ *
+ * `setQueryData` counts as a successful answer to the catalog's own query: it clears that query's
+ * error and restarts its poll. So a merge that changes nothing writes nothing, and while the query
+ * is failing the catalog stays as last read until the machine answers it. Only an empty catalog is
+ * filled meanwhile, because the page has no other agents to show for the machine.
+ */
+export function mergeAgentsInfo(client: QueryClient, key: QueryKey, agentsInfo: Agent[]): void {
+  const state = client.getQueryState<Agent[]>(key);
+  const existing = state?.data ?? [];
+  if (state?.status === "error") {
+    // `setState` fills the data and leaves the error standing.
+    if (existing.length === 0)
+      client.getQueryCache().find({ queryKey: key })?.setState({ data: agentsInfo });
+    return;
+  }
+  const incomingByName = new Map(agentsInfo.map((a) => [a.name, a]));
+  const merged = existing.map((a) => incomingByName.get(a.name) ?? a);
+  const existingNames = new Set(existing.map((a) => a.name));
+  for (const a of agentsInfo) {
+    if (!existingNames.has(a.name)) merged.push(a);
+  }
+  if (replaceEqualDeep(existing, merged) !== existing) client.setQueryData<Agent[]>(key, merged);
 }
 
 function activeRowFrom(

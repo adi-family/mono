@@ -21,7 +21,6 @@ import {
   renameConversation,
   savedConversationIndex,
   starConversation,
-  type Agent,
   type AgentConversationsPage,
   type Conversation,
   type ConversationIndex,
@@ -36,6 +35,7 @@ import {
   buildSourceRows,
   clearOverlayField,
   indexRows,
+  mergeAgentsInfo,
   patchIndex,
   previewText,
   rememberRows,
@@ -257,16 +257,7 @@ function useListState() {
     sourceList.forEach((source, position) => {
       const agentsInfo = indexResults[position]?.data?.agentsInfo;
       if (!agentsInfo || agentsInfo.length === 0) return;
-      client.setQueryData<Agent[]>(chatQueryKeys.agents(source), (existing) => {
-        if (!existing || existing.length === 0) return agentsInfo;
-        const incomingByName = new Map(agentsInfo.map((a) => [a.name, a]));
-        const merged = existing.map((a) => incomingByName.get(a.name) ?? a);
-        const existingNames = new Set(existing.map((a) => a.name));
-        for (const a of agentsInfo) {
-          if (!existingNames.has(a.name)) merged.push(a);
-        }
-        return merged;
-      });
+      mergeAgentsInfo(client, chatQueryKeys.agents(source), agentsInfo);
     });
   }, [indexResults, activeThreadsResults, sourceList, client, active, rememberRunAgent]);
 
