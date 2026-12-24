@@ -69,6 +69,13 @@ const BIN_DIR: &str = ".bin";
 /// The parent of the per-agent bin dirs (`tools/.agent-bin/<agent>`). Dot-prefixed so
 /// [`Tools::list`] skips it, and separate from [`BIN_DIR`] so regenerating one never wipes the other.
 const AGENT_BIN_DIR: &str = ".agent-bin";
+/// How the file name of a shim that is still being written begins. A finished one is named by a
+/// slug or an id, and neither can hold a `#`, so no tool's shim is ever mistaken for one of these.
+const UNFINISHED_PREFIX: &str = ".#";
+/// The age at which an unfinished shim is taken for the leavings of a sync that died, and removed.
+/// A live one has its file renamed into place within an instant of writing it, and another sync
+/// of the same directory must not remove it before that.
+const UNFINISHED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 /// The word a tool's id falls back to when its name has nothing sluggable in it.
 const ID_FALLBACK: &str = "tool";
 
@@ -643,11 +650,11 @@ impl Tools {
     /// the seeded system tools plus any user tool that isn't filed under a project — each `exec`ing
     /// `adi-mono tools run <id>`. Project-scoped tools live only in their agents' bins (see
     /// [`sync_agent_bin`](Self::sync_agent_bin)), never here. Does not seed — call
-    /// [`seed_system`](Self::seed_system) first (the platform does, at startup). Returns the written
-    /// map (`shim name` → `tool id`); on a slug collision the lower id wins.
+    /// [`seed_system`](Self::seed_system) first (the platform does, at startup). Returns what the
+    /// directory now holds (`shim name` → `tool id`); on a slug collision the lower id wins.
     ///
     /// # Errors
-    /// [`Error::Io`] if the `.bin` directory can't be rebuilt.
+    /// [`Error::Io`] if a shim can't be written. A tool that stays keeps the shim it had.
     pub fn sync_bin(&self) -> Result<std::collections::BTreeMap<String, String>> {
         let tools: Vec<Tool> = self
             .list()?
@@ -669,8 +676,12 @@ impl Tools {
     /// registered and active. Nothing is force-fed: an agent gets a tool only when it's ticked on,
     /// system or user alike. An empty `enabled` yields an empty bin.
     ///
+    /// Sessions of the agent that are already running look their tools up in this same directory,
+    /// so it is updated in place: a tool that stays enabled is there for them throughout.
+    ///
     /// # Errors
-    /// [`Error::Io`] if the agent's bin dir can't be rebuilt, or [`Error::Config`] on a bad manifest.
+    /// [`Error::Io`] if a shim can't be written, or [`Error::Config`] on a bad manifest. Either way
+    /// a tool that stays enabled keeps the shim it had.
     pub fn sync_agent_bin(&self, agent_name: &str, enabled: &[String]) -> Result<PathBuf> {
         let dir = self.agent_bin_dir(agent_name);
         let enabled = self.enabled_set(enabled)?;
@@ -764,28 +775,43 @@ impl Tools {
         })
     }
 
-    /// Rebuild `dir` from scratch with one shim per tool in `tools` (assumed already filtered and
-    /// sorted by id), first-wins on a slug collision. Returns the written map (`shim name` → id).
+    /// Leave `dir` holding one shim per tool in `tools` (assumed already filtered and sorted by
+    /// id), first-wins on a slug collision, and nothing else. Returns the map of them (`shim name`
+    /// → id).
+    ///
+    /// Never by clearing it first, because the directory is in use: every running session of an
+    /// agent has it at the front of its `PATH`, and each launch and turn of that agent comes
+    /// through here. A shim that stays is at no moment missing or unfinished, one that is already
+    /// right is not written again, and syncs of one directory can overlap.
     fn write_shims(
         &self,
         dir: &Path,
         tools: &[Tool],
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        // Rebuild from scratch: remove any stale shims, then recreate the directory.
-        let _ = std::fs::remove_dir_all(dir);
+        // The sweep would go through a link and empty a directory that is not ours.
+        if dir.is_symlink() {
+            std::fs::remove_file(dir)?;
+        }
         std::fs::create_dir_all(dir)?;
 
-        let mut written = std::collections::BTreeMap::new();
+        let mut shims = std::collections::BTreeMap::new();
         for tool in tools {
-            let name = tool.bin_name();
-            // First (lowest-id) tool with a given shim name wins; skip a later collision.
-            if written.contains_key(&name) {
-                continue;
-            }
-            write_executable(&dir.join(&name), &shim(tool))?;
-            written.insert(name, tool.id.clone());
+            // First (lowest-id) tool with a given shim name wins; a later collision gets no shim.
+            shims.entry(tool.bin_name()).or_insert(tool);
         }
-        Ok(written)
+        // Ahead of the writes, not after them: where the file system ignores case, a shim renamed
+        // onto a stray `Graph` goes on being listed as `Graph`, and would be swept as the stray.
+        sweep_shims(dir, &shims);
+        // Every one is tried: a shim that can't be written must not cost the next tool its own.
+        let mut outcome = Ok(());
+        for (name, tool) in &shims {
+            outcome = outcome.and(put_shim(dir, name, &shim(tool)));
+        }
+        outcome?;
+        Ok(shims
+            .into_iter()
+            .map(|(name, tool)| (name, tool.id.clone()))
+            .collect())
     }
 
     /// Load a tool, turning absence into [`Error::NotFound`].
@@ -871,6 +897,76 @@ fn write_executable(path: &std::path::Path, content: &str) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+/// Whether `path` is already the file [`write_executable`] would make of `content`.
+fn is_executable_with(path: &Path, content: &str) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let runnable = {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o777 == 0o755
+    };
+    #[cfg(not(unix))]
+    let runnable = true;
+    meta.is_file() && runnable && std::fs::read(path).is_ok_and(|held| held == content.as_bytes())
+}
+
+/// Make `dir/<name>` the shim that says `content`, or leave it alone if it is that already.
+///
+/// The new one is finished under a name of its own and then renamed over the old. Whoever runs the
+/// shim meanwhile gets one or the other whole, and a shell that is still reading the old one goes
+/// on reading it.
+fn put_shim(dir: &Path, name: &str, content: &str) -> Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let path = dir.join(name);
+    if is_executable_with(&path, content) {
+        return Ok(());
+    }
+    // `name` is left out of it, or one near the limit on a file name's length would go over.
+    let unfinished = dir.join(format!(
+        "{UNFINISHED_PREFIX}{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let put = write_executable(&unfinished, content)
+        .and_then(|()| Ok(std::fs::rename(&unfinished, &path)?));
+    if put.is_err() {
+        let _ = std::fs::remove_file(&unfinished);
+    }
+    put
+}
+
+/// Remove from `dir` whatever is not one of `shims`, except a shim that another sync may still be
+/// writing. Best-effort: an entry that will not go must not cost an agent the tools it does have.
+fn sweep_shims(dir: &Path, shims: &std::collections::BTreeMap<String, &Tool>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let stays = if name.starts_with(UNFINISHED_PREFIX) {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+            let age = modified.and_then(|at| at.elapsed().ok());
+            // One whose age can't be told may still be in use.
+            age.is_none_or(|age| age <= UNFINISHED_MAX_AGE)
+        } else {
+            !is_dir && shims.contains_key(name.as_ref())
+        };
+        if stays {
+            continue;
+        }
+        let _ = if is_dir {
+            std::fs::remove_dir_all(entry.path())
+        } else {
+            std::fs::remove_file(entry.path())
+        };
+    }
 }
 
 #[cfg(test)]
@@ -1350,6 +1446,211 @@ mod tests {
         let empty = store.sync_agent_bin("bare", &[]).expect("empty");
         assert_eq!(std::fs::read_dir(&empty).expect("read").count(), 0);
         let _ = other;
+    }
+
+    /// A store with one tool per name, and their ids. Filed under a project, so that a shim of
+    /// theirs is only ever written into an agent's bin.
+    fn store_with(tag: &str, names: &[&str]) -> (Tools, Vec<String>) {
+        let store = scratch(tag);
+        let ids = names
+            .iter()
+            .map(|name| {
+                store
+                    .create_file(name, None, "sh", Some("acme".into()), None)
+                    .expect("create")
+                    .id
+            })
+            .collect();
+        (store, ids)
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .map(|name| name.into_string().expect("utf-8"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
+    }
+
+    /// A session's shell looks its tools up in this directory while other launches of the same
+    /// agent sync it. Whatever moment it looks at, each shim is there, whole and executable, and
+    /// no sync fails because of the one beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_shim_that_stays_enabled_is_there_throughout_every_sync() {
+        let store = scratch("overlap");
+        let dir = store.agent_bin_dir("solver");
+        // The same shims under two spellings of their tools' names: with the two syncs taking
+        // turns, each has every one of them to replace.
+        let spellings: [fn(&str) -> String; 2] = [str::to_lowercase, str::to_uppercase];
+        let [lower, upper] = spellings.map(|spell| {
+            (0..12)
+                .map(|n| Tool {
+                    id: format!("tool-{n}"),
+                    manifest: Manifest {
+                        name: spell(&format!("tool-{n}")),
+                        ..Manifest::default()
+                    },
+                    has_ui: false,
+                })
+                .collect::<Vec<_>>()
+        });
+        store.write_shims(&dir, &lower).expect("first sync");
+
+        std::thread::scope(|scope| {
+            let syncs = [&lower, &upper].map(|tools| {
+                let (store, dir) = (&store, &dir);
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        store.write_shims(dir, tools).expect("overlapping sync");
+                    }
+                })
+            });
+            while !syncs.iter().all(std::thread::ScopedJoinHandle::is_finished) {
+                for (a, b) in lower.iter().zip(&upper) {
+                    let path = dir.join(a.bin_name());
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    assert!(text == shim(a) || text == shim(b), "half a shim: {text:?}");
+                    assert_eq!(mode_of(&path), 0o755);
+                }
+            }
+        });
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// A tool whose shim cannot be written is an error, and no other tool's loss: neither of one a
+    /// running session already has nor of one that was enabled along with it.
+    #[test]
+    fn a_shim_that_cannot_be_written_costs_no_other_tool_its_own() {
+        // The longest file name there is room for, and one that is a character too long.
+        let (longest, unwritable) = ("a".repeat(255), "m".repeat(256));
+        let (store, ids) = store_with("failed-sync", &[&longest, &unwritable, "x", "z"]);
+        let before = [ids[0].clone(), ids[2].clone()];
+        let dir = store.sync_agent_bin("solver", &before).expect("agent bin");
+        assert_eq!(names_in(&dir), [longest.as_str(), "x"]);
+
+        assert!(matches!(
+            store.sync_agent_bin("solver", &ids),
+            Err(Error::Io(_))
+        ));
+        assert_eq!(names_in(&dir), [longest.as_str(), "x", "z"]);
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// Nearly every launch and turn finds the tools as the last one left them, and writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_sync_with_nothing_to_change_touches_nothing() {
+        let (store, ids) = store_with("untouched", &["greet"]);
+        let dir = store.sync_agent_bin("solver", &ids).expect("agent bin");
+
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        // The directory's own time moves with every entry made, renamed or removed in it, so it
+        // answers for files that came and went as well.
+        let watched = [dir.join("greet"), dir];
+        for path in &watched {
+            std::fs::File::open(path)
+                .and_then(|file| file.set_modified(long_ago))
+                .expect("backdate");
+        }
+        store.sync_agent_bin("solver", &ids).expect("second sync");
+        for path in &watched {
+            let modified = std::fs::metadata(path).and_then(|meta| meta.modified());
+            assert_eq!(modified.expect("mtime"), long_ago, "{}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// Updating the directory in place ends where building it from nothing would, whatever it was
+    /// found to hold.
+    #[test]
+    fn a_sync_leaves_the_enabled_shims_and_nothing_else() {
+        let names = ["blocked", "cased", "dropped", "edited", "kept", "unset"];
+        let (store, ids) = store_with("converge", &names);
+        let dir = store.sync_agent_bin("solver", &ids).expect("agent bin");
+        assert_eq!(names_in(&dir), names);
+
+        std::fs::remove_file(dir.join("blocked")).expect("rm");
+        std::fs::create_dir_all(dir.join("blocked").join("inner")).expect("mkdir");
+        std::fs::create_dir_all(dir.join("stray-dir").join("inner")).expect("mkdir");
+        std::fs::write(dir.join("stray"), "").expect("write");
+        std::fs::write(dir.join("edited"), "#!/bin/sh\nexit 1\n").expect("write");
+        // Where the file system ignores case, a file renamed onto this one keeps its spelling.
+        std::fs::remove_file(dir.join("cased")).expect("rm");
+        std::fs::write(dir.join("CASED"), "#!/bin/sh\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.join("unset"), std::fs::Permissions::from_mode(0o644))
+                .expect("chmod");
+        }
+
+        let enabled: Vec<String> = ids.into_iter().filter(|id| id != "dropped").collect();
+        store.sync_agent_bin("solver", &enabled).expect("sync");
+        assert_eq!(names_in(&dir), enabled);
+        for id in &enabled {
+            let tool = store.get(id).expect("get").expect("present");
+            let text = std::fs::read_to_string(dir.join(id)).expect("shim");
+            assert_eq!(text, shim(&tool));
+            #[cfg(unix)]
+            assert_eq!(mode_of(&dir.join(id)), 0o755, "{id}");
+        }
+
+        store.sync_agent_bin("solver", &[]).expect("empty sync");
+        assert!(names_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// Another sync may be about to rename the fresh one into place. Nobody will come back for the
+    /// old one, and nothing else would ever remove it.
+    #[test]
+    fn an_unfinished_shim_is_removed_only_once_it_is_old() {
+        let store = scratch("unfinished");
+        let dir = store.sync_agent_bin("solver", &[]).expect("agent bin");
+        let [fresh, old] = ["1.0", "1.1"].map(|n| format!("{UNFINISHED_PREFIX}{n}"));
+        for name in [&fresh, &old] {
+            std::fs::write(dir.join(name), "#!/bin/sh\n").expect("write");
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(&old))
+            .and_then(|file| {
+                file.set_modified(std::time::SystemTime::now() - UNFINISHED_MAX_AGE * 2)
+            })
+            .expect("backdate");
+
+        store.sync_agent_bin("solver", &[]).expect("sync");
+        assert_eq!(names_in(&dir), [fresh]);
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
+    /// What a sync removes is only ever its own directory's. A link standing in for that directory
+    /// is replaced, and the directory at its other end keeps everything it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_bin_directory_that_is_a_link_is_not_followed() {
+        let (store, ids) = store_with("linked-dir", &["greet"]);
+        let elsewhere = store.config().root().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("mkdir");
+        std::fs::write(elsewhere.join("mine"), "").expect("write");
+        let dir = store.agent_bin_dir("solver");
+        std::fs::create_dir_all(dir.parent().expect("parent")).expect("mkdir");
+        std::os::unix::fs::symlink(&elsewhere, &dir).expect("link");
+
+        store.sync_agent_bin("solver", &ids).expect("sync");
+        assert_eq!(names_in(&elsewhere), ["mine"]);
+        assert!(!dir.is_symlink());
+        assert_eq!(names_in(&dir), ["greet"]);
+        let _ = std::fs::remove_dir_all(store.config().root());
     }
 
     #[test]
