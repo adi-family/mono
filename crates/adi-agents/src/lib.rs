@@ -3912,8 +3912,18 @@ impl Agents {
             &with_knowledge_tool(&agent.manifest.bin_tools, &knowledge),
             &agent.manifest.can_spawn,
         );
-        // Best-effort: a sync failure (or no tools) just means no extra bin on PATH, never a blocked run.
-        let bin_dir = tools.sync_agent_bin(&agent.name, &bin_tools).ok();
+        // Best-effort: a sync failure never blocks a run. When the disk refuses a shim, the others
+        // are in the directory all the same, so it stays on `PATH`. A definition that can't be read
+        // stops the sync before the tools that were switched off are taken out, so then it does not.
+        let bin_dir = match tools.sync_agent_bin(&agent.name, &bin_tools) {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                tracing::warn!(agent = %agent.name, %error, "couldn't sync the agent's tools");
+                matches!(error, adi_tools::Error::Io(_))
+                    .then(|| tools.agent_bin_dir(&agent.name))
+                    .filter(|dir| dir.is_dir())
+            }
+        };
         // Allowlist only — nothing pulled in from a scope just for existing. Resolved against this
         // store's Config (test stores stay isolated). Best-effort: a missing/undecryptable secret is skipped.
         let mut env = attached_secret_env(&self.config, &agent.manifest.secrets);
@@ -9416,6 +9426,98 @@ mod tests {
             stored.manifest.arguments["system_prompt"].as_str(),
             Some("You are a careful operator.")
         );
+    }
+
+    /// The `PATH` a run of `agent` would get now, and what preparing it warned about.
+    fn path_and_warnings(store: &Agents, agent: &StoredAgent) -> (Vec<PathBuf>, String) {
+        struct Warnings(std::sync::Arc<Mutex<String>>);
+        impl tracing::Subscriber for Warnings {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut text = self.0.lock().expect("lock");
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        let _ = writeln!(text, "{field}: {value:?}");
+                    },
+                );
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let text = std::sync::Arc::new(Mutex::new(String::new()));
+        let spec = tracing::subscriber::with_default(Warnings(text.clone()), || {
+            store.spec_in(agent, PathBuf::from("/tmp"), None)
+        })
+        .expect("spec resolves");
+        let dirs = std::env::split_paths(&spec.path).collect();
+        let text = text.lock().expect("lock").clone();
+        (dirs, text)
+    }
+
+    /// A shim that cannot be written is one tool's loss. The agent's others are in the directory
+    /// all the same, and a run without it on `PATH` would have none of the tools its prompt goes
+    /// on describing.
+    #[cfg(unix)]
+    #[test]
+    fn a_shim_that_cannot_be_written_leaves_the_other_tools_on_the_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let store = scratch("failed-shim");
+        let greet = tool_answering_llm_help(&store, "greet", "Usage: greet <name>");
+        let late = tool_answering_llm_help(&store, "late", "Usage: late");
+        let bin = adi_tools::Tools::with_config(store.config.clone())
+            .sync_agent_bin("helper", std::slice::from_ref(&greet))
+            .expect("the first sync");
+        let agent = agent_with_tools(&store, "helper", "harness:claude-sdk", vec![greet, late]);
+        let chmod = |mode| {
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+
+        chmod(0o555);
+        let root_writes_anyway = std::fs::write(bin.join("probe"), "").is_ok();
+        let (path, warnings) = path_and_warnings(&store, &agent);
+        chmod(0o755);
+        let greets = bin.join("greet").is_file();
+        let _ = std::fs::remove_dir_all(store.config.root());
+        if root_writes_anyway {
+            return;
+        }
+
+        assert!(greets && path.contains(&bin), "{path:?}");
+        assert!(
+            warnings.contains("helper") && warnings.contains("denied"),
+            "{warnings}"
+        );
+    }
+
+    /// The other way for a sync to fail leaves a directory nobody has gone through: a tool that was
+    /// switched off since the last run is still in it.
+    #[test]
+    fn a_tool_definition_that_cannot_be_read_keeps_the_directory_off_the_path() {
+        let store = scratch("broken-tool");
+        let greet = tool_answering_llm_help(&store, "greet", "Usage: greet <name>");
+        let late = tool_answering_llm_help(&store, "late", "Usage: late");
+        let bin = adi_tools::Tools::with_config(store.config.clone())
+            .sync_agent_bin("helper", std::slice::from_ref(&greet))
+            .expect("the first sync");
+        let definition = store.config.root().join("tools").join(&late);
+        std::fs::write(definition.join("config.toml"), "not = [toml").expect("break it");
+        let agent = agent_with_tools(&store, "helper", "harness:claude-sdk", vec![late]);
+
+        let (path, warnings) = path_and_warnings(&store, &agent);
+
+        assert!(bin.join("greet").is_file());
+        assert!(!path.contains(&bin), "{path:?}");
+        assert!(warnings.contains("helper"), "{warnings}");
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// Every spec states where the run starts. An agent with no tools still gets it — having no
