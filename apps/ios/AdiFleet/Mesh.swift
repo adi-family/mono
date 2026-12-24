@@ -156,8 +156,8 @@ actor Mesh {
     /// password inside it exists in plaintext only in this one reply, so the caller must hand it
     /// to the Keychain and nowhere else.
     ///
-    /// Off the actor for the same reason as `dashboards`, and it can take longest of all: a
-    /// machine that is switched off costs the whole of the core's 45-second handshake.
+    /// Off the actor for the same reason as `dashboards`, and it can take longest of all: up to 57
+    /// seconds, when the machine does not answer.
     nonisolated func join(token: String) async throws -> Pairing {
         try await blocking {
             let value = try Self.callRaw { adi_mesh_join(token) }

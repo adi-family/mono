@@ -256,8 +256,9 @@ Who asks for which:
 A reconnect closes the old endpoint *before* binding the new one — two endpoints alive on one key
 race for the same relay session — and keeps every loopback port, so a page keeps its origin. A
 request that arrives during the swap waits for the new endpoint; one that was in flight on the old
-one starts over on the new one instead of failing (nothing had reached the service yet). Streams
-that were open are cut, which is why a reconnect is not done on every foregrounding.
+one starts over on the new one instead of failing (nothing had reached the service yet). So does an
+invite that was being spent, and it cannot pair twice, because a machine honours each invite once.
+Streams that were open are cut, which is why a reconnect is not done on every foregrounding.
 
 And the screens ask again on their own afterwards, which is the half that was missing longest: the
 apps grid is re-read on every foregrounding and network change and, for a machine that could not be

@@ -91,12 +91,20 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// this the second report would throw away the connections the first one had just made.
 const RECONNECT_QUIET: Duration = Duration::from_secs(2);
 
-/// How many times one request starts over because the endpoint was replaced under it.
+/// How many times a request or a pairing starts over because the endpoint was replaced under it.
 ///
 /// A request in flight when the phone changes network fails on the *old* transport, and that
 /// failure says nothing about the new one — so it is tried again there instead of being shown.
 /// Bounded, so two reconnects in a row cannot keep a request alive past its own timeout's intent.
 const REPLACED_RETRIES: u32 = 2;
+
+/// How long spending an invite may take in all, however many endpoints it goes through.
+///
+/// It is the most that one attempt can need: a [`STEP_TIMEOUT`] for an endpoint to dial from, and
+/// the 45 seconds that [`join::join_on`] gives a handshake (its `HANDSHAKE_TIMEOUT`). So it only
+/// ever cuts off an attempt after the first. `lib.rs` and `adi_mesh.h` name it to the caller,
+/// whose thread is held for as long.
+const JOIN_TIMEOUT: Duration = STEP_TIMEOUT.saturating_add(Duration::from_secs(45));
 
 /// How many requests in a row must fail before the viewer reconnects without being told to.
 const FAILURES_BEFORE_RECONNECT: u32 = 2;
@@ -573,6 +581,11 @@ impl Viewer {
     /// this viewer already holds. Binding a second one on the same key would race the first for
     /// its relay session — see that function's note.
     ///
+    /// If a [`reconnect`](Self::reconnect) replaces that endpoint meanwhile, the invite is spent
+    /// again over the new one, the way a request starts over. That cannot pair twice, because a
+    /// machine honours an invite once. Where it had done so and only its answer was lost, the
+    /// second attempt is refused as already used, and the person needs a fresh invite.
+    ///
     /// Answers a [`Paired`] and not just a name, for the reason that struct exists: the machine
     /// mints the password in this direction, `record_viewer` keeps only a *digest* of it in
     /// `fleet.toml`, and the plaintext is never recoverable afterwards. It crosses the FFI once,
@@ -585,13 +598,29 @@ impl Viewer {
     pub fn join(&self, token: &str) -> anyhow::Result<Paired> {
         let token = token.trim().to_string();
         let shared = Arc::clone(&self.shared);
-        let joined = self.rt.block_on(async move {
-            // Whichever endpoint is current — and the new one, if a reconnect is under way.
-            let transport = timeout(STEP_TIMEOUT, shared.transport())
-                .await
-                .context("the mesh is still reconnecting — try again in a moment")??;
-            join::join_on(&transport.endpoint, &token).await
-        })?;
+        let attempts = async move {
+            let mut again = REPLACED_RETRIES;
+            loop {
+                // Whichever endpoint is current — and the new one, if a reconnect is under way.
+                let transport = timeout(STEP_TIMEOUT, shared.transport())
+                    .await
+                    .context("the mesh is still reconnecting — try again in a moment")??;
+                match join::join_on(&transport.endpoint, &token).await {
+                    Err(e) if again > 0 && shared.rebound(transport.binding) => {
+                        again -= 1;
+                        debug!(error = %e, "the endpoint was replaced mid-pairing; going again");
+                    }
+                    ended => return ended,
+                }
+            }
+        };
+        let joined = self
+            .rt
+            .block_on(async { timeout(JOIN_TIMEOUT, attempts).await })
+            .context(
+                "the connection was replaced during the pairing, and the machine did not answer \
+                 in time — try again in a moment",
+            )??;
         Ok(Paired {
             // `viewer` is what *this* device now calls the machine; `petname` is what the machine
             // decided to call us. The Keychain is keyed by the former, because that is the name
@@ -1527,17 +1556,22 @@ mod tests {
     // A machine made up on the spot, and a viewer that knows where it is
     // -----------------------------------------------------------------------------------
 
-    /// A node that admits every request and answers it with `ok`. No relay and no discovery: it
-    /// is reached at the loopback address in [`at`], which is all of the network these tests use.
-    async fn node() -> Endpoint {
-        let endpoint = Endpoint::builder(presets::Minimal)
+    /// A machine that can be dialled for `alpn`. No relay and no discovery: it is reached at the
+    /// loopback address in [`at`], which is all of the network these tests use.
+    async fn machine(alpn: &[u8]) -> Endpoint {
+        Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
-            .alpns(vec![protocol::HTTP_ALPN.to_vec()])
+            .alpns(vec![alpn.to_vec()])
             .bind_addr(loopback(0))
             .expect("a loopback address")
             .bind()
             .await
-            .expect("the node binds");
+            .expect("the machine binds")
+    }
+
+    /// A node that admits every request and answers it with `ok`.
+    async fn node() -> Endpoint {
+        let endpoint = machine(protocol::HTTP_ALPN).await;
         let accepting = endpoint.clone();
         tokio::spawn(async move {
             while let Some(incoming) = accepting.accept().await {
@@ -1752,6 +1786,75 @@ mod tests {
         assert!(
             began.elapsed() < STEP_TIMEOUT,
             "it was answered because it was carried over, not because it timed out and was retried"
+        );
+    }
+
+    /// The same for an invite that is being spent: its dial is lost with the endpoint like any other.
+    #[test]
+    fn a_pairing_in_flight_is_carried_by_the_endpoint_that_replaces_its_own() {
+        if !in_a_home_of_its_own(
+            "viewer::tests::a_pairing_in_flight_is_carried_by_the_endpoint_that_replaces_its_own",
+        ) {
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        let minter = rt.block_on(machine(join::ALPN));
+        // Nothing to look up: an invite says where the machine that minted it is.
+        let shared = viewer(Vec::new);
+        let key = rt.block_on(started(&shared)).endpoint.id();
+        let phone = Viewer { rt, shared, key };
+        let invite = join::mint_invite_for(
+            &ticket::encode(&at(&minter)).expect("a ticket"),
+            INVITE_TTL,
+            &adi_config::Config::open(),
+            adi_config::now_unix(),
+        )
+        .expect("an invite");
+
+        // The first dial gets to the machine and no further. Those after it are answered.
+        let (reached, dialled) = tokio::sync::oneshot::channel();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (minting, counted) = (minter.clone(), Arc::clone(&answered));
+        phone.rt.spawn(async move {
+            let _held = minting.accept().await;
+            let _ = reached.send(());
+            while let Some(incoming) = minting.accept().await {
+                if let Ok(conn) = incoming.await {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    join::serve_join(conn).await;
+                }
+            }
+        });
+
+        let paired = std::thread::scope(|scope| {
+            let pairing = scope.spawn(|| phone.join(&invite));
+            phone
+                .rt
+                .block_on(soon("the first dial", dialled))
+                .expect("the machine is up");
+            phone.reconnect();
+            pairing.join().expect("the pairing ends")
+        })
+        .expect("the invite is spent over the new endpoint");
+        assert!(!paired.password.is_empty());
+        let nodes = phone.nodes().expect("the registry is read");
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node.petname == paired.petname && node.key == minter.id().to_string()),
+            "the machine is filed under the name the pairing answered with: {nodes:?}"
+        );
+
+        // A refusal is an answer, and the machine is not asked for it again.
+        let refused = phone.join(&invite).expect_err("an invite pairs once");
+        assert!(
+            format!("{refused:#}").contains("already been used"),
+            "{refused:#}"
+        );
+        assert_eq!(
+            answered.load(Ordering::Relaxed),
+            2,
+            "one dial for the pairing and one for the refusal"
         );
     }
 

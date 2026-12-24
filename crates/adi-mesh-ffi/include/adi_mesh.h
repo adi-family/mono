@@ -35,9 +35,8 @@ char *adi_mesh_invite(void);
 // of adi_mesh_invite, and the direction that works when the person holding the phone is not also
 // sitting at the machine. Carries the plaintext password ONCE, exactly as adi_mesh_take_pairings
 // does: put it in the Keychain, because only a digest of it is kept anywhere else.
-// Crosses the network and blocks until the machine answers. One that is switched off costs the whole
-// 45-second handshake, after up to 12 seconds more if the endpoint is being replaced, so call this
-// where nothing else has to wait behind it.
+// Crosses the network and blocks until the machine answers, or for up to 57 seconds when it does
+// not, so call this where nothing else has to wait behind it.
 // value: {"petname": "<what this device now calls it>", "username": "…", "password": "…"}
 char *adi_mesh_join(const char *token);
 

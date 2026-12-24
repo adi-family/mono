@@ -22,8 +22,8 @@
 //!
 //! Three of them cross the network, and hold the calling thread until the node answers or they give
 //! up. [`adi_mesh_dashboards`] and [`adi_mesh_allow`] ask it twice, for up to twelve seconds each
-//! time. [`adi_mesh_join`] may wait the same twelve seconds for an endpoint, if one is being
-//! replaced, and then 45 for the handshake. Call these where nothing else has to wait behind them.
+//! time. [`adi_mesh_join`] can take up to 57 seconds: twelve for an endpoint, if one is being
+//! replaced, and 45 for the handshake. Call these where nothing else has to wait behind them.
 //! [`adi_mesh_stop`], and a second [`adi_mesh_start`], do have to: they need the lock to themselves.
 //! None of the others blocks for longer than a store read except [`adi_mesh_open`], which binds a
 //! socket.
