@@ -54,10 +54,15 @@ pub(crate) struct Candidate {
 impl Db {
     /// Open (creating and migrating if needed) the base at `path`.
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        // Every transaction on this connection writes, and most of them read before they do.
+        // Take the write lock at `begin`, where SQLite still waits out `busy_timeout` for it: a
+        // deferred transaction that has already read gets BUSY at once when another connection
+        // is writing or has committed since that read.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -949,4 +954,47 @@ pub(crate) fn now_ms() -> i64 {
             .as_millis(),
     )
     .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `facts add` on a base that another process is in the middle of writing. The handler
+    /// stands in for `busy_timeout`, which SQLite consults at the same point, and ends the other
+    /// write the first time it is asked — so this passes only if `stage` asks for the write lock
+    /// while SQLite will still wait for it, which is before the transaction has read anything.
+    #[test]
+    fn staging_waits_for_another_writer_instead_of_failing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(DB_FILE);
+        let db = Db::open(&path).expect("open");
+
+        let other = Connection::open(&path).expect("second connection");
+        other
+            .execute_batch("begin immediate")
+            .expect("hold the write lock");
+        let mut other = Some(other);
+        db.conn()
+            .expect("conn")
+            .busy_handler(Some(move |_| {
+                other
+                    .take()
+                    .is_some_and(|held| held.execute_batch("commit").is_ok())
+            }))
+            .expect("busy handler");
+
+        let fact = "The office is in Lisbon.".to_string();
+        db.stage(
+            "tx_1",
+            "igor",
+            "agent:chat@1",
+            None,
+            std::slice::from_ref(&fact),
+            &[],
+            "fact",
+        )
+        .expect("the write should have waited for the lock");
+        assert_eq!(db.staged("tx_1").expect("staged"), vec![fact]);
+    }
 }

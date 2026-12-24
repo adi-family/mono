@@ -107,9 +107,14 @@ impl SqliteBackend {
     /// # Errors
     /// [`Error::Backend`] when SQLite cannot open the file or apply the schema.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
+        // Every transaction on this connection writes, and `set_vectors` reads before it does.
+        // Take the write lock at `begin`, where SQLite still waits out `busy_timeout` for it: a
+        // deferred transaction that has already read gets BUSY at once when another connection
+        // is writing or has committed since that read.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -153,8 +158,8 @@ impl SqliteBackend {
              on conflict(id) {on_conflict}"
         );
         // The conflict clause, not a `select` first, is what decides whether the id is taken:
-        // as the transaction's first statement the insert takes the write lock before it looks,
-        // so no other connection can claim the id between the look and the write.
+        // the insert looks and writes as one statement under the write lock, so no other
+        // connection can claim the id between the look and the write.
         let written = tx.execute(
             &sql,
             params![
@@ -683,6 +688,46 @@ mod tests {
             .set_vectors("ghost", &EmbeddingState::default(), &[vec![1.0]])
             .unwrap_err();
         assert!(matches!(err, Error::NoSuchKnowledge(_)), "{err:?}");
+    }
+
+    /// `knowledge reembed` on a base that another process is in the middle of writing. The
+    /// handler stands in for `busy_timeout`, which SQLite consults at the same point, and ends
+    /// the other write the first time it is asked — so this passes only if `set_vectors` asks
+    /// for the write lock while SQLite will still wait for it, which is before the transaction
+    /// has read anything.
+    #[test]
+    fn a_vector_write_waits_for_another_writer_instead_of_failing() {
+        let (dir, backend) = backend();
+        backend.put(&note("a", "A", "text", &[])).expect("put");
+
+        let other = Connection::open(dir.path().join(DB_FILE)).expect("second connection");
+        other
+            .execute_batch("begin immediate")
+            .expect("hold the write lock");
+        let mut other = Some(other);
+        backend
+            .conn()
+            .expect("conn")
+            .busy_handler(Some(move |_| {
+                other
+                    .take()
+                    .is_some_and(|held| held.execute_batch("commit").is_ok())
+            }))
+            .expect("busy handler");
+
+        let state = EmbeddingState {
+            model: Some("m".into()),
+            hash: Some("h".into()),
+            chunks: 1,
+            dimensions: 2,
+        };
+        backend
+            .set_vectors("a", &state, &[vec![1.0, 0.0]])
+            .expect("the write should have waited for the lock");
+        assert_eq!(
+            backend.get_vectors("a").expect("vectors"),
+            Some(("m".to_string(), vec![vec![1.0, 0.0]]))
+        );
     }
 
     #[test]
