@@ -51,6 +51,16 @@ function conversationTitle(c: Conversation): string {
   return (c.title || c.message || c.agent || "Untitled conversation").trim();
 }
 
+/** What a message tells the agent of a context that goes with it. */
+function contextBlock(ctx: McpAppModelContext): string {
+  const parts: string[] = [];
+  if (ctx.text.trim()) parts.push(ctx.text.trim());
+  if (ctx.structuredContent) {
+    parts.push(`\`\`\`json\n${JSON.stringify(ctx.structuredContent, null, 2)}\n\`\`\``);
+  }
+  return `[Context from MCP App ${ctx.toolName} (${ctx.serverId})]\n${parts.join("\n")}`;
+}
+
 export function EmbedMessanger() {
   const [params, setParams] = useSearchParams();
   const qc = useQueryClient();
@@ -71,8 +81,8 @@ export function EmbedMessanger() {
   const [draft, setDraft] = useState(initialDraft);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  /** Whether the host page has opened a new chat since the last message was sent. */
-  const hostOpenedChatRef = useRef(false);
+  /** Whether the user or the host page has left the chat since the last message was sent from it. */
+  const leftChatRef = useRef(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [appContexts, setAppContexts] = useState<Record<string, McpAppModelContext>>({});
   const [mobileView, setMobileView] = useState<"list" | "thread">(
@@ -123,7 +133,7 @@ export function EmbedMessanger() {
       if (!event.data || typeof event.data !== "object") return;
       if (event.data.type === "adi:embed:prefill" && typeof event.data.draft === "string") {
         if (event.data.newChat !== false) {
-          hostOpenedChatRef.current = true;
+          leftChatRef.current = true;
           setActive(null);
           setMobileView("thread");
         }
@@ -272,6 +282,7 @@ export function EmbedMessanger() {
   }, [indexQuery.data, noteRun, qc]);
 
   const openConversation = (ref: ConversationRef) => {
+    leftChatRef.current = true;
     setActive(ref);
     setSendError(null);
     setMobileView("thread");
@@ -282,6 +293,7 @@ export function EmbedMessanger() {
   };
 
   const startNewChat = () => {
+    leftChatRef.current = true;
     setActive(null);
     setSendError(null);
     setMobileView("thread");
@@ -313,26 +325,28 @@ export function EmbedMessanger() {
       restoreDraft();
       throw new Error("A message is already being sent.");
     }
-    let text = rawText;
-    if (!isProgrammatic && activeAppContexts.length > 0) {
-      const blocks = activeAppContexts.map(([, ctx]) => {
-        const parts: string[] = [];
-        if (ctx.text.trim()) parts.push(ctx.text.trim());
-        if (ctx.structuredContent) {
-          parts.push(`\`\`\`json\n${JSON.stringify(ctx.structuredContent, null, 2)}\n\`\`\``);
-        }
-        return `[Context from MCP App ${ctx.toolName} (${ctx.serverId})]\n${parts.join("\n")}`;
-      });
-      text = `${blocks.join("\n\n")}\n\n${rawText}`;
-    }
+    const sentContexts = new Map(
+      isProgrammatic ? [] : activeAppContexts.map(([key, ctx]) => [key, contextBlock(ctx)]),
+    );
+    const text = [...sentContexts.values(), rawText].join("\n\n");
     setSendError(null);
     sendingRef.current = true;
-    hostOpenedChatRef.current = false;
+    leftChatRef.current = false;
     setSending(true);
     try {
       if (active) {
         const updated = await replyToConversation(active, text);
-        if (!isProgrammatic) setAppContexts({});
+        // What an app has attached meanwhile is for the next message. So is all that is attached in
+        // another chat, if one was opened, even if it is the same as what was sent.
+        if (sameConversation(active, activeRef.current)) {
+          setAppContexts((current) =>
+            Object.fromEntries(
+              Object.entries(current).filter(
+                ([key, ctx]) => contextBlock(ctx) !== sentContexts.get(key),
+              ),
+            ),
+          );
+        }
         awaitRun(active);
         qc.setQueryData(["embed-thread", active.agent, active.runId], updated);
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
@@ -340,10 +354,10 @@ export function EmbedMessanger() {
         const agentName = selectedNewAgent || availableAgents[0]?.name || agentFilter[0];
         if (!agentName) throw new Error("No agent selected.");
         const created = await startConversation(agentName, text);
-        if (!isProgrammatic) setAppContexts({});
         awaitRun(created);
-        // If the host page has opened a new chat meanwhile, its draft would become a reply here.
-        if (!hostOpenedChatRef.current) openConversation(created);
+        // Whoever has gone elsewhere meanwhile stays there. A draft that the host page put into a
+        // new chat would even become a reply here.
+        if (!leftChatRef.current) openConversation(created);
         void qc.invalidateQueries({ queryKey: ["embed-conversations"] });
       }
     } catch (err) {
@@ -477,7 +491,10 @@ export function EmbedMessanger() {
               size="icon"
               variant="ghost"
               className="size-7 md:hidden"
-              onClick={() => setMobileView("list")}
+              onClick={() => {
+                leftChatRef.current = true;
+                setMobileView("list");
+              }}
               aria-label="Back to conversations"
             >
               <ArrowLeft className="size-4" />
