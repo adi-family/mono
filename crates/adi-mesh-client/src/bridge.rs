@@ -202,8 +202,8 @@ async fn serve(
         body: body.unwrap_or_default(),
     }
     .with_basic_auth(&record.username, &record.password);
-    // Keep-alive is the point of pooling, and a request that said `close` would cost a fresh
-    // bi-stream — and on a carved host a fresh TCP connection on the node — for every asset.
+    // What HTTP/1.1 takes for granted anyway, and the node answers it with `close`: a stream
+    // carries one request. What is pooled is the QUIC connection under the streams.
     request = request.with("Connection", "keep-alive");
     stream.write(&request.encode()).await?;
 

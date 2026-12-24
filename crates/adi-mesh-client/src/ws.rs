@@ -7,10 +7,10 @@
 //! mesh, *this* has to be the client — the tab speaks RFC 6455 itself over the QUIC stream, and the
 //! page's `new WebSocket()` is answered by a shim that talks to it (see `js/panel-shim.js`).
 //!
-//! The node needs no part in this. `adi/mesh/http/1` splices raw bytes both ways once a stream is
-//! admitted (`adi-mesh/src/tunnel.rs`), and `gateway::negotiate` explicitly exempts an upgrade from
-//! the `Connection: close` it forces on a carved host — so an upgrade handshake and everything
-//! after it is just bytes on a stream that was already going to carry bytes.
+//! The node has one part in this. A stream of `adi/mesh/http/1` carries one request, and the node
+//! (`adi-mesh/src/exchange.rs`) lets a WebSocket keep its stream once the service has answered the
+//! handshake with a `101`. From there on it passes bytes both ways and looks at none of them;
+//! frames sent any sooner wait for that answer.
 //!
 //! Only what a client needs is here: masked frames out (§5.3 requires it), any frame in,
 //! continuation reassembled, ping answered. There is no server half and no permessage-deflate.

@@ -11,11 +11,12 @@
 //! ambiguity. This is the path ssh, databases and anything not HTTP keep using.
 //!
 //! **[`HTTP_ALPN`] — `adi/mesh/http/1`, the fleet HTTP gateway**. One
-//! bi-stream is one HTTP connection. The caller sends a
+//! bi-stream is one HTTP request and its answer, or one WebSocket. The caller sends a
 //! [variable-length header](write_http_request) naming a **service** — one or more DNS labels,
 //! see [`is_service_name`] — the node answers with one [`HttpStatus`] byte, and on
-//! [`HttpStatus::Ok`] the raw HTTP bytes flow in both directions untouched — the `Host` header
-//! included, because the node cannot know what the viewer calls it. A name rather than a port,
+//! [`HttpStatus::Ok`] the caller sends the request as raw HTTP, its `Host` header untouched,
+//! because the node cannot know what the viewer calls it. What the caller sends behind the request
+//! is dropped, and the answer comes back saying `Connection: close`. A name rather than a port,
 //! because the mapping from a service name to a local port belongs to the node's own route
 //! table, not to the caller.
 //!

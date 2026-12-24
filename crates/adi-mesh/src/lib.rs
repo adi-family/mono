@@ -33,6 +33,7 @@ pub mod tunnel;
 
 mod client;
 mod daemon;
+mod exchange;
 mod host;
 mod roam;
 

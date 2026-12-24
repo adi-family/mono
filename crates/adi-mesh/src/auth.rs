@@ -64,7 +64,9 @@ pub const MESH_AUTH_HEADER_LOWER: &[u8] = b"x-adi-authorization";
 ///
 /// Attached on the node side ([`crate::gateway::negotiate`]), after the request is admitted and
 /// authenticated: any value the caller sent under this name is stripped first, so a peer cannot
-/// forge its own identity by sending the header itself.
+/// forge its own identity by sending the header itself. Nor can it send the header in a second
+/// request on the same stream, because only the first is carried to the service
+/// (`crate::exchange`).
 pub const FLEET_NODE_HEADER: &str = "X-Adi-Fleet-Node";
 
 /// [`FLEET_NODE_HEADER`] lowercased, for [`strip_header`].

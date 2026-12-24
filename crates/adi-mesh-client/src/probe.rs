@@ -9,10 +9,10 @@
 //! the UI exists.
 //!
 //! It stays in the shipped crate rather than living in a throwaway spike for one reason: it is a
-//! regression test for somebody else's code. The property being measured is that
-//! `gateway::negotiate` exempts an upgrade from `Connection: close` and that `tunnel::splice`
-//! pumps rather than buffers. Both are one careless edit away from becoming false, in a crate that
-//! has no browser in its own test suite. `harness/run.sh` runs this against a scratch node.
+//! regression test for somebody else's code. The property being measured is that the node
+//! (`adi-mesh/src/exchange.rs`) lets an accepted upgrade keep its stream, and that it pumps an
+//! answer rather than buffering it. Both are one careless edit away from becoming false, in a crate
+//! that has no browser in its own test suite. `harness/run.sh` runs this against a scratch node.
 //!
 //! Every case is a real dial to a real node over a real relay. There are no fakes here — a fake
 //! would answer the question about the fake.

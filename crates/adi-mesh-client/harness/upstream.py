@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The node's "local service" for the probe: a page, an event stream, and a websocket.
 
-The node's gateway resolves a service label to a local port and then splices raw bytes
-(`adi-mesh/src/tunnel.rs`). So whatever this answers with is what the browser tab sees, and the
-shapes below are the ones the client has to be able to carry:
+The node's gateway resolves a service label to a local port and passes one request there, and the
+answer back (`adi-mesh/src/exchange.rs`). So whatever this answers with is what the browser tab
+sees, and the shapes below are the ones the client has to be able to carry:
 
     GET /            a page with a Content-Length            — the case the spike already proved
     GET /sse         text/event-stream, one event a second   — a response that never ends
@@ -167,9 +167,8 @@ class Handler(socketserver.StreamRequestHandler):
     timeout = 120
 
     def handle(self):
-        # A loop, not one exchange: the mesh gateway splices one QUIC bi-stream to one TCP
-        # connection, and a panel sends its page request and then its `/api` calls down that same
-        # connection. Answering once and hanging up would make every asset after the first fail.
+        # A loop, not one exchange, as an HTTP/1.1 service has. The mesh gateway needs one round of
+        # it: every request comes on a connection of its own and says `Connection: close`.
         while True:
             if not self.exchange():
                 return
@@ -201,7 +200,7 @@ class Handler(socketserver.StreamRequestHandler):
             self.json(json.dumps(fleet_state()).encode())
         else:
             self.page()
-        # `Connection: close` is honoured, which is what the probe's first case asks for.
+        # `Connection: close` is honoured, and the gateway puts it into every request but an upgrade.
         return "close" not in headers.get("connection", "").lower()
 
     # --- reading -------------------------------------------------------------------------

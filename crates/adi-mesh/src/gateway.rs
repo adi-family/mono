@@ -10,9 +10,9 @@
 //!   opened on a **pooled** connection to that peer.
 //! - **The node side** ([`serve_peer`]) is what a peer reaches. It resolves the service label
 //!   against this machine's own hive route table, checks the peer's grants, enforces Basic auth,
-//!   and splices the HTTP bytes to the local service.
+//!   and carries the request to the local service and its answer back.
 //!
-//! Three decisions are worth stating, because each is a way this could have been wrong.
+//! These decisions are worth stating, because each is a way this could have been wrong.
 //!
 //! **Nothing in the head is rewritten.** Not `Host`, not the request target. The node cannot know
 //! what the viewer calls it, so a rewritten `Host` would send its absolute redirects to a
@@ -27,7 +27,15 @@
 //! case where *that* header is what verified as the mesh credential, so a fronted app's own
 //! `Bearer` token still arrives untouched ([`authenticated`]). A head with no end can have nothing
 //! added to it, and in a malformed one a service may find a header the gateway did not. Both are
-//! answered here and go no further ([`HeadProblem`]).
+//! answered here and go no further ([`HeadProblem`]). The one thing a head loses is what it says
+//! about the connection, for the next reason.
+//!
+//! **A stream carries one request.** The sender's identity is written into one head, and the local
+//! service is picked for one request, so whatever a peer sent after it would arrive there under an
+//! identity of the peer's own making. The node side forwards a request up to where it ends and no
+//! further (`crate::exchange`), and says `Connection: close` to both ends, so a browser opens
+//! another connection, and with it another stream, for what it asks next. A WebSocket keeps its
+//! stream once the service has accepted it, because no request follows on it.
 //!
 //! **Authorization comes before resolution.** [`admit`] asks "may this peer have `nosh`?" before
 //! it asks "do we serve `nosh`?", so an unpaired peer learns nothing about which services exist
@@ -77,7 +85,6 @@ use adi_hive::demand::{Demand, Wanted};
 use adi_hive::notfound::escape;
 use adi_hive::proxy::{
     Decision, Matched, Router as HiveRouter, START_WINDOW, connect_within, force_connection_close,
-    is_upgrade_request,
 };
 use anyhow::Context as _;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -89,6 +96,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use crate::exchange::{Admitted, Body, opens_websocket};
 use crate::fleet::{FleetRegistry, NodeRecord, Target};
 use crate::protocol::{self, HttpStatus};
 use crate::{activity, auth, tunnel};
@@ -348,14 +356,6 @@ impl Routes {
         }
     }
 
-    /// Whether this label's host is shared by two services on different path prefixes, asked of
-    /// the same table and the same rule the front door uses.
-    #[must_use]
-    pub fn carved(&self, service: &str) -> bool {
-        self.router
-            .host_is_carved(&format!("{service}.{LOCAL_ZONE}"))
-    }
-
     /// The route a request for `service` at `target` lands on, in the hive's own words — what
     /// [`Self::resolve`] would connect to, plus what demand needs to name the route
     /// ([`Matched::route_key`]). `None` for a service this node does not serve.
@@ -385,11 +385,6 @@ pub trait NodeSide: Send + Sync + 'static {
 
     /// Where `service` lives locally for this request target.
     fn resolve(&self, service: &str, target: &str) -> Option<SocketAddr>;
-
-    /// Whether `service`'s host is *carved up* — some route on it claims a path prefix, so which
-    /// upstream answers depends on the request and not merely on the label. Every dashboard is
-    /// (its backend claims `/api`).
-    fn carved(&self, service: &str) -> bool;
 
     /// The Basic-auth realm — this node's name, which is what a browser shows in its prompt.
     fn realm(&self) -> String;
@@ -564,10 +559,6 @@ impl NodeSide for Gateway {
         self.routes.get().resolve(service, target)
     }
 
-    fn carved(&self, service: &str) -> bool {
-        self.routes.get().carved(service)
-    }
-
     /// The realm a node challenges with: its own nickname, which is the same string it offered
     /// at pairing ([`crate::node::nickname`]).
     ///
@@ -647,7 +638,7 @@ pub async fn serve_peer<N: NodeSide>(conn: Connection, node: Arc<N>) {
     }
 }
 
-/// One bi-stream: one HTTP connection from a peer.
+/// One bi-stream: one request from a peer, or one WebSocket.
 async fn serve_stream<N: NodeSide>(
     peer: EndpointId,
     node: Arc<N>,
@@ -661,16 +652,12 @@ async fn serve_stream<N: NodeSide>(
         let _ = send.finish();
         return Ok(());
     };
-    if admitted.single_request {
-        tunnel::splice_closing(admitted.upstream, send, recv).await;
-    } else {
-        tunnel::splice(admitted.upstream, send, recv).await;
-    }
+    admitted.carry(send, recv).await;
     Ok(())
 }
 
 /// The node side up to the point where bytes flow: read the frame, authorize, resolve, connect,
-/// answer the status, gate on Basic auth, and hand over the head **verbatim**.
+/// answer the status, gate on Basic auth, and hand over the head with the sender's identity in it.
 ///
 /// Returns the connected local service with the request head already written to it, or `None`
 /// when it has answered the caller itself (a refusal status, a `401`, or a [`HeadProblem`]).
@@ -787,20 +774,21 @@ where
         }
     }
 
-    // On a carved host the upstream above was chosen from *this* request, and what follows is a
-    // byte splice — so every later request on this connection would land on it too. A browser
-    // makes that wrong at once: it loads the page, then sends the page's `/api` calls down the
-    // same keep-alive connection, where they reach the frontend that served `/` and the dashboard
-    // reports its own backend down. So the connection is told to end with this exchange, both
-    // ways: here in the request head, and in the response head by [`tunnel::splice_closing`].
-    //
-    // An upgrade is exempt for the reason splicing exists: past its handshake the connection stops
-    // being a sequence of requests and belongs to one upstream by definition.
-    let single_request = node.carved(&service) && !is_upgrade_request(&head);
-    let head = if single_request {
-        force_connection_close(&head)
-    } else {
+    // Only this request may cross on this stream: the upstream above was chosen for it, and the
+    // identity below goes into its head and no other ([`crate::exchange`]). So its end has to be
+    // beyond doubt, and it is told to be the last on its connection.
+    let Some(body) = Body::of(&head) else {
+        debug!(peer = %peer_record.petname, %service, "gateway: request with no certain end refused");
+        refuse_head(send, HeadProblem::Unframed).await?;
+        return Ok(None);
+    };
+    let upgrade = opens_websocket(&head);
+    let head = if upgrade {
         head
+    } else {
+        // An offer to switch to anything else comes out, and the service answers as if it had never
+        // been made.
+        force_connection_close(&auth::strip_header(&head, UPGRADE_LOWER))
     };
 
     // The credential has done its job at the gate. The service behind this node has no business
@@ -821,7 +809,7 @@ where
 
     // The sender's identity, attached now that the request has cleared both gates: it is a
     // paired node ([`admit`]) presenting a credential that peer holds ([`authenticated`]).
-    let Some(head) = with_identity(&head, &peer_record) else {
+    let Some(mut head) = with_identity(&head, &peer_record) else {
         warn!(
             petname = ?peer_record.petname,
             nickname = ?peer_record.record.nickname,
@@ -833,22 +821,14 @@ where
         return Ok(None);
     };
 
+    let early = head.split_off(head_end(&head).map_or(head.len(), |end| end + 4));
     upstream.write_all(&head).await?;
     Ok(Some(Admitted {
         upstream,
-        single_request,
+        body,
+        early,
+        upgrade,
     }))
-}
-
-/// A peer's request, admitted: the local service it goes to, and whether this connection carries
-/// only it.
-#[derive(Debug)]
-struct Admitted {
-    /// The local service, connected, with the request head already written to it.
-    upstream: TcpStream,
-    /// Whether the client must be told the connection ends with this request — true on a carved
-    /// host, where the next request may belong to the other service.
-    single_request: bool,
 }
 
 /// May this peer have this service, and where does it live?
@@ -879,6 +859,9 @@ fn admit<N: NodeSide + ?Sized>(
 /// `Authorization`, lowercased, for [`auth::strip_header`] — which matches by the same rules
 /// [`auth::parse_basic_credentials`] reads by, so a header it would have read is one it removes.
 const AUTHORIZATION_LOWER: &[u8] = b"authorization";
+
+/// `Upgrade`, lowercased, for [`auth::strip_header`].
+const UPGRADE_LOWER: &[u8] = b"upgrade";
 
 /// Which of the two headers carried credentials that verify against the peer's stored one.
 ///
@@ -1649,9 +1632,9 @@ fn backoff_delay(failures: u32, base: Duration, cap: Duration) -> Duration {
 
 /// Read until the blank line ending the head, a size cap, or a timeout.
 ///
-/// The buffer is returned as read — it may already hold the first body bytes — because it is
-/// forwarded verbatim, and slicing it at the blank line would mean re-assembling what the sender
-/// wrote. It may also have no blank line at all, which [`HeadProblem::of`] is there to ask.
+/// The buffer is returned as read, so it may already hold the first body bytes, and on the node side
+/// even something behind the body. It may also have no blank line at all, which [`HeadProblem::of`]
+/// is there to ask.
 ///
 /// # Errors
 /// Any read error, or [`std::io::ErrorKind::TimedOut`] if the sender stalls mid-head.
@@ -1728,6 +1711,8 @@ enum HeadProblem {
     CutShort,
     /// It arrived whole, and is not [`well_formed`].
     Malformed,
+    /// It arrived whole, and does not settle where the request ends ([`Body::of`]).
+    Unframed,
     /// It arrived whole, and still would not take the sender's identity ([`with_identity`]).
     Unattributable,
 }
@@ -1760,6 +1745,11 @@ impl HeadProblem {
                 "400 Bad Request",
                 "a line in the request's headers is not a header name directly followed by a \
                  colon, or holds a stray line break or a NUL.",
+            ),
+            Self::Unframed => (
+                "400 Bad Request",
+                "the request's Content-Length and Transfer-Encoding headers do not say for certain \
+                 where it ends.",
             ),
             Self::Unattributable => (
                 "400 Bad Request",
@@ -1836,9 +1826,9 @@ fn header_value(head: &[u8], name: &str) -> Option<String> {
 /// an un-updated one did before this existed.
 ///
 /// **Only the first head of a connection is ours to edit** — the rest is a byte splice. That is
-/// enough, because the node side reads one head per stream too: it authenticates the request it
-/// admits and splices what follows, so a connection that opened authenticated stays that way, and
-/// a browser opening a second connection sends a second head, which lands here.
+/// enough, because the node side carries one request per stream and tells the browser that the
+/// connection ends with it. What the browser asks next comes on a second connection, with a second
+/// head, which lands here.
 ///
 /// A free function taking the store rather than a [`Gateway`] method, for the reason [`NodeSide`]
 /// is a trait: the decision is testable against a stub, with nothing bound and nothing on disk.
@@ -2271,10 +2261,6 @@ mod tests {
             self.routes.resolve(service, target)
         }
 
-        fn carved(&self, service: &str) -> bool {
-            self.routes.carved(service)
-        }
-
         fn realm(&self) -> String {
             "laptop-b".to_string()
         }
@@ -2342,6 +2328,13 @@ mod tests {
             "{request_line}\r\n{}{rest}",
             fleet_headers(nickname, user, nickname)
         )
+    }
+
+    /// `head` as the service gets it: [`with_fleet_headers`], and for its last header the
+    /// `Connection: close` that every request but a WebSocket's carries.
+    fn as_forwarded(head: &str, nickname: &str, user: &str) -> String {
+        let closing = head.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1);
+        with_fleet_headers(&closing, nickname, user)
     }
 
     /// A listening socket nothing will ever answer on — enough for `connect` to succeed.
@@ -2552,10 +2545,10 @@ mod tests {
 
         // Everything except the credential, which verified and so is stripped at the gate rather
         // than handed on (`a_mesh_password_in_authorization_never_reaches_the_service`), plus the
-        // sender's identity the gate attaches once it admits the request. Sizing the read to the
-        // *original* head would block here for ever: the upstream stays open, so the bytes that
-        // were removed never arrive and never EOF either.
-        let expected = with_fleet_headers(
+        // sender's identity the gate attaches once it admits the request, and `Connection: close`.
+        // Sizing the read to the *original* head would block here for ever: the upstream stays
+        // open, so the bytes that were removed never arrive and never EOF either.
+        let expected = as_forwarded(
             &head.replace(&basic("igor", "hunter2"), ""),
             "laptop-a",
             "igor",
@@ -2671,14 +2664,21 @@ mod tests {
         let (reply, admitted) = negotiate_over(&node, key, "app", head).await;
         assert_eq!(reply[0], HttpStatus::Ok as u8, "the transport worked");
 
-        // Let go of first, so the read below ends whether or not the request was handed over.
-        drop(admitted);
-        let (mut served, _) = listener.accept().await.expect("connected before the head");
-        let mut forwarded = Vec::new();
-        served
-            .read_to_end(&mut forwarded)
-            .await
-            .expect("read what the service was sent");
+        let service = async {
+            let (mut served, _) = listener.accept().await.expect("connected before the head");
+            let mut forwarded = Vec::new();
+            served
+                .read_to_end(&mut forwarded)
+                .await
+                .expect("read what the service was sent");
+            forwarded
+        };
+        let carrying = async {
+            if let Some(admitted) = admitted {
+                admitted.carry(tokio::io::sink(), tokio::io::empty()).await;
+            }
+        };
+        let (forwarded, ()) = tokio::join!(service, carrying);
         (
             String::from_utf8_lossy(&reply[1..]).into_owned(),
             String::from_utf8_lossy(&forwarded).into_owned(),
@@ -2733,7 +2733,7 @@ mod tests {
             let head = head_of(size);
             let (answer, forwarded) = answered_and_forwarded(paired_peer(), &head).await;
             assert_eq!(answer, "", "{size}: forwarded, not answered");
-            let expected = with_fleet_headers(
+            let expected = as_forwarded(
                 &head.replace(&mesh_basic("igor", "hunter2"), ""),
                 "laptop-a",
                 "igor",
@@ -2797,7 +2797,8 @@ mod tests {
         }
     }
 
-    /// What refusing malformed heads must not cost anybody: these arrive byte for byte.
+    /// What refusing malformed heads must not cost anybody: these arrive byte for byte, but for
+    /// what they say about the connection.
     #[tokio::test]
     async fn a_well_formed_head_arrives_whole_with_the_senders_identity() {
         let credential = mesh_basic("igor", "hunter2");
@@ -2840,11 +2841,15 @@ mod tests {
             let request = get_head("app.laptop-b.n.adi", "/", &extra) + body;
             let (answer, forwarded) = answered_and_forwarded(paired_peer(), &request).await;
             assert_eq!(answer, "", "{what}: forwarded, not answered");
-            assert_eq!(
-                forwarded,
-                with_fleet_headers(&request.replace(&credential, ""), "laptop-a", "igor"),
-                "{what}"
-            );
+            let kept = request
+                .replace(&credential, "")
+                .replace("Connection: keep-alive\r\n", "");
+            let expected = if what == "a WebSocket handshake" {
+                with_fleet_headers(&kept, "laptop-a", "igor")
+            } else {
+                as_forwarded(&kept, "laptop-a", "igor")
+            };
+            assert_eq!(forwarded, expected, "{what}");
         }
     }
 
@@ -2866,7 +2871,7 @@ mod tests {
         assert_eq!(answer, "", "forwarded, not answered");
         assert_eq!(
             forwarded,
-            with_fleet_headers(&request("", ""), "laptop-a", "igor")
+            as_forwarded(&request("", ""), "laptop-a", "igor")
         );
     }
 
@@ -2900,6 +2905,46 @@ mod tests {
         }
     }
 
+    /// Where a request ends is where the identity it carries ends too. A service that found the end
+    /// earlier would read the rest of the body as a request from whoever it names.
+    #[tokio::test]
+    async fn a_request_with_no_certain_end_is_answered_and_not_forwarded() {
+        for framing in [
+            "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n",
+            "Content-Length: 4\r\nContent-Length: 0\r\n",
+            "Transfer-Encoding: gzip\r\n",
+        ] {
+            let extra = format!("{}{framing}", mesh_basic("igor", "hunter2"));
+            let request = get_head("app.laptop-b.n.adi", "/", &extra) + "0\r\n\r\n";
+            assert_refused(
+                framing,
+                "400 Bad Request",
+                answered_and_forwarded(paired_peer(), &request).await,
+            );
+        }
+    }
+
+    /// `h2c` is HTTP again, with a head for every request and none of them read here, so a service
+    /// that would switch to it is not told that it may.
+    #[tokio::test]
+    async fn an_offer_to_switch_to_anything_but_a_websocket_is_taken_out() {
+        for protocols in ["h2c", "websocket, h2c", "TLS/1.2"] {
+            let extra = |credential: &str, offer: &str| {
+                format!("{credential}{offer}HTTP2-Settings: AAMAAABkAAQAAP__\r\n")
+            };
+            let offer = format!("Connection: Upgrade, HTTP2-Settings\r\nUpgrade: {protocols}\r\n");
+            let request = |extra: &str| get_head("app.laptop-b.n.adi", "/", extra);
+            let sent = request(&extra(&mesh_basic("igor", "hunter2"), &offer));
+            let (answer, forwarded) = answered_and_forwarded(paired_peer(), &sent).await;
+            assert_eq!(answer, "", "{protocols}: forwarded, not answered");
+            assert_eq!(
+                forwarded,
+                as_forwarded(&request(&extra("", "")), "laptop-a", "igor"),
+                "{protocols}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_deep_fleet_host_reaches_its_service_end_to_end() {
         // The whole path for `app.nosh.<node>.n.adi`, from the name the browser typed: split it
@@ -2928,9 +2973,9 @@ mod tests {
         assert_eq!(reply, vec![HttpStatus::Ok as u8]);
         assert!(upstream.is_some(), "the local service was handed over");
 
-        // Minus the credential, plus the sender's identity — see
+        // Minus the credential, plus the sender's identity and `Connection: close` — see
         // `an_authorized_request_reaches_the_service_with_its_head_verbatim`.
-        let expected = with_fleet_headers(
+        let expected = as_forwarded(
             &head.replace(&basic("igor", "hunter2"), ""),
             "laptop-a",
             "igor",
@@ -3204,11 +3249,7 @@ mod tests {
         );
         let (reply, admitted) = negotiate_over(&node, key, "nosh", &head).await;
         assert_eq!(reply, vec![HttpStatus::Ok as u8]);
-        let admitted = admitted.expect("the backend was handed over");
-        assert!(
-            admitted.single_request,
-            "a carved host may not hand over the whole connection"
-        );
+        assert!(admitted.is_some(), "the backend was handed over");
 
         let (mut served, _) = backend.accept().await.expect("the backend was connected");
         let got = read_head(&mut served).await.expect("the head arrived");
@@ -3235,7 +3276,7 @@ mod tests {
         assert!(
             got.contains("Connection: close\r\n"),
             "the one rewrite: this connection carries this request and no other, or the page's \
-             next `/api` call would ride the same splice to the frontend — {got}"
+             next `/api` call would ride it to the frontend — {got}"
         );
         // The frontend was only probed (the fallback route) and dropped, never written to.
         let (mut probed, _) = frontend.accept().await.expect("probed");
@@ -3244,42 +3285,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_host_one_service_owns_end_to_end_keeps_its_head_verbatim() {
-        // The rewrite is scoped to the reason for it. A node's control panel owns `app.adi`
-        // whole, so every request on that connection resolves the same way and the connection may
-        // be handed over as it came — which is also what keeps a phone's listing cheap.
-        let key = some_key();
-        let (listener, port) = idle_upstream().await;
-        let node = StubNode::new(routes(&[("app", "app.adi", None, port)]))
-            .with_peer(key, peer_named("phone", &["http:app"], "adi", "hunter2"));
-
-        let head = get_head(
-            "app.laptop-b.n.adi",
-            "/api/dashboards",
-            &basic("adi", "hunter2"),
-        );
-        let (_, admitted) = negotiate_over(&node, key, "app", &head).await;
-        assert!(!admitted.expect("handed over").single_request);
-
-        // Everything the caller sent except the credential. It verified, which is what makes it
-        // this machine's mesh password rather than the app's own header, so the gate strips it —
-        // see `a_mesh_password_in_authorization_never_reaches_the_service`. "Verbatim" is about
-        // the rewrite this test exists for: no `Connection: close` is inserted and no other header
-        // is touched or reordered. It never meant that the gate hands its credentials on, or that
-        // it withholds the identity it attaches to every admitted request.
-        let expected =
-            with_fleet_headers(&head.replace(&basic("adi", "hunter2"), ""), "phone", "adi");
-        let (mut served, _) = listener.accept().await.expect("connected");
-        let mut got = vec![0u8; expected.len()];
-        served.read_exact(&mut got).await.expect("the head arrived");
-        assert_eq!(String::from_utf8_lossy(&got), expected, "byte for byte");
-    }
-
-    #[tokio::test]
-    async fn an_upgrade_on_a_carved_host_is_left_alone() {
+    async fn a_websocket_handshake_is_not_told_to_close() {
         // Past its handshake a WebSocket stops being a sequence of requests and belongs to one
-        // upstream by definition — which is the case splicing was written for. Telling it to
-        // close would break the very connection the client is trying to keep.
+        // upstream by definition. Telling it to close would break the very connection the client is
+        // trying to keep.
         let key = some_key();
         let (frontend, frontend_port) = idle_upstream().await;
         let (_backend, backend_port) = idle_upstream().await;
@@ -3302,7 +3311,7 @@ mod tests {
         );
         let (_, admitted) = negotiate_over(&node, key, "nosh", &head).await;
         assert!(
-            !admitted.expect("handed over").single_request,
+            admitted.expect("handed over").upgrade,
             "an upgrade keeps its connection"
         );
 
@@ -3840,6 +3849,27 @@ mod tests {
             .expect("bind a loopback endpoint")
     }
 
+    /// Where a [`loopback_endpoint`] can be dialled.
+    fn addr_of(endpoint: &Endpoint) -> iroh::EndpointAddr {
+        endpoint
+            .bound_sockets()
+            .into_iter()
+            .fold(iroh::EndpointAddr::new(endpoint.id()), |addr, socket| {
+                addr.with_ip_addr(socket)
+            })
+    }
+
+    /// Be a node at `endpoint` that lets [`paired_peer`], holding `key`, have the `app` at `port`.
+    fn serve_app(endpoint: Endpoint, key: EndpointId, port: u16) {
+        let node =
+            StubNode::new(routes(&[("app", "app.adi", None, port)])).with_peer(key, paired_peer());
+        tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("a connection arrives");
+            let conn = incoming.await.expect("the handshake completes");
+            serve_peer(conn, Arc::new(node)).await;
+        });
+    }
+
     /// A calling side paired with `node` as `laptop-b`, and holding the password
     /// [`paired_peer`] is checked against there.
     async fn calling_side(node: iroh::EndpointAddr) -> Arc<Gateway> {
@@ -3895,22 +3925,9 @@ mod tests {
     #[tokio::test]
     async fn a_browser_with_more_than_16_kib_of_cookies_is_let_in_by_the_stored_password() {
         let node_ep = loopback_endpoint(None).await;
-        let node_addr = node_ep
-            .bound_sockets()
-            .into_iter()
-            .fold(iroh::EndpointAddr::new(node_ep.id()), |addr, socket| {
-                addr.with_ip_addr(socket)
-            });
-        let gateway = calling_side(node_addr).await;
-
+        let gateway = calling_side(addr_of(&node_ep)).await;
         let (listener, port) = idle_upstream().await;
-        let node = StubNode::new(routes(&[("app", "app.adi", None, port)]))
-            .with_peer(gateway.local_key(), paired_peer());
-        tokio::spawn(async move {
-            let incoming = node_ep.accept().await.expect("a connection arrives");
-            let conn = incoming.await.expect("the handshake completes");
-            serve_peer(conn, Arc::new(node)).await;
-        });
+        serve_app(node_ep, gateway.local_key(), port);
         let service = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("connected");
             let head = read_head(&mut sock).await.expect("read the head");
@@ -3926,10 +3943,114 @@ mod tests {
         assert!(answer.ends_with("\r\n\r\nok"), "{answer:.200}");
         let forwarded = service.await.expect("the service answered");
         assert!(
-            forwarded == with_fleet_headers(&sent, "laptop-a", "igor"),
+            forwarded == as_forwarded(&sent, "laptop-a", "igor"),
             "{} bytes arrived: {forwarded:.200}",
             forwarded.len()
         );
+    }
+
+    /// A stream from [`paired_peer`] that a node serving `app` at `port` has let in.
+    ///
+    /// The endpoint and the connection come along because the stream ends with either.
+    async fn admitted_stream(port: u16) -> (Endpoint, Connection, SendStream, RecvStream) {
+        let node_ep = loopback_endpoint(None).await;
+        let node_addr = addr_of(&node_ep);
+        let peer_ep = loopback_endpoint(Some(node_addr.clone())).await;
+        serve_app(node_ep, peer_ep.id(), port);
+
+        let conn = peer_ep
+            .connect(node_addr, protocol::HTTP_ALPN)
+            .await
+            .expect("dial the node");
+        let (mut send, mut recv) = conn.open_bi().await.expect("open a stream");
+        protocol::write_http_request(&mut send, "app")
+            .await
+            .expect("write the frame");
+        let status = protocol::read_http_status(&mut recv)
+            .await
+            .expect("a status byte");
+        assert_eq!(status, HttpStatus::Ok);
+        (peer_ep, conn, send, recv)
+    }
+
+    /// The identity is written into one head, so a second request on the same stream would reach
+    /// the service with whatever its sender wrote there: another machine's petname, or none, which
+    /// `adi-app` reads as this machine itself. The service here is one that goes on reading requests
+    /// whatever it is told about the connection, as Bun's does.
+    #[tokio::test]
+    async fn a_second_request_on_one_stream_never_reaches_the_service() {
+        let (listener, port) = idle_upstream().await;
+        let service = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("connected");
+            let mut got = read_head(&mut sock).await.expect("read the request");
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("answer");
+            sock.read_to_end(&mut got)
+                .await
+                .expect("read what else comes");
+            String::from_utf8_lossy(&got).into_owned()
+        });
+
+        let credential = mesh_basic("igor", "hunter2");
+        let first = get_head("app.laptop-b.n.adi", "/", &credential);
+        let forged = get_head(
+            "app.laptop-b.n.adi",
+            "/forged",
+            &fleet_headers("owner", "root", "owner"),
+        );
+        let (_endpoint, _conn, mut send, mut recv) = admitted_stream(port).await;
+        send.write_all(format!("{first}{forged}").as_bytes())
+            .await
+            .expect("send both at once");
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\nok") {
+            let read = recv.read_buf(&mut answer).await.expect("read the answer");
+            assert_ne!(read, 0, "cut short: {}", String::from_utf8_lossy(&answer));
+        }
+        // And once more now that the first is answered, the way a browser reuses a connection.
+        send.write_all(forged.as_bytes()).await.expect("send again");
+        send.finish().expect("finish the write side");
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(20), service)
+            .await
+            .expect("the service saw the peer leave")
+            .expect("the service did not panic");
+        let expected = get_head("app.laptop-b.n.adi", "/", "");
+        assert_eq!(forwarded, as_forwarded(&expected, "laptop-a", "igor"));
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(
+            answer.contains("\r\nConnection: close\r\n"),
+            "the client is told to open another stream for its next request: {answer}"
+        );
+    }
+
+    /// An answer with no length, an event stream's for one, ends when its connection does. The
+    /// browser has to be given all of it first.
+    #[tokio::test]
+    async fn an_answer_that_ends_with_its_connection_reaches_the_browser_whole() {
+        let node_ep = loopback_endpoint(None).await;
+        let gateway = calling_side(addr_of(&node_ep)).await;
+        let (listener, port) = idle_upstream().await;
+        serve_app(node_ep, gateway.local_key(), port);
+        let events: Vec<_> = (0..100_000).map(|n| format!("data: {n}\n\n")).collect();
+        let events = events.concat();
+        let sent = events.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("connected");
+            read_head(&mut sock).await.expect("read the head");
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.expect("answer");
+            sock.write_all(sent.as_bytes()).await.expect("stream");
+        });
+
+        let answer = browse(&gateway, &get_head("app.laptop-b.n.adi", "/", "")).await;
+        let (head, body) = answer.split_once("\r\n\r\n").expect("a head");
+        assert_eq!(
+            head,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close"
+        );
+        assert!(body == events, "{} of {} bytes", body.len(), events.len());
     }
 
     /// Past the cap the calling side answers for itself. Forwarded, such a head would arrive without
@@ -4269,8 +4390,8 @@ mod tests {
     // -- throughput: isolating code limits from the network -------------------------------
 
     /// Two real, direct-only, loopback iroh endpoints driving the production `serve_peer` →
-    /// `negotiate` → `tunnel::splice` path, so the only things that can cap this transfer are
-    /// our own buffer sizes, flow-control windows, and the negotiate/splice code — never a real
+    /// `negotiate` → `Admitted::carry` path, so the only things that can cap this transfer are
+    /// our own buffer sizes, flow-control windows, and the negotiate/carry code — never a real
     /// network's RTT, loss, or a relay's rate limit. Slow mesh throughput traced to the network
     /// (a relay's `[limits.client.rx]`, `scripts/deploy-relay.sh`) should leave this fast; a
     /// regression in our own copy path should not.
@@ -4354,8 +4475,8 @@ mod tests {
         send.write_all(get_head("video.laptop-b.n.adi", "/", &basic("igor", "hunter2")).as_bytes())
             .await
             .expect("write the head");
-        // This request carries no body, so the write side is done — and the server's reverse
-        // pump (`tunnel::pump`'s `to_local`, copying this stream onto the upstream's write half)
+        // This request carries no body, so the write side is done — and the server
+        // (`Admitted::carry`, which reads this stream to its end before it lets the upstream go)
         // blocks on EOF from exactly this stream. A real browser eventually supplies that EOF by
         // closing its own TCP connection; nothing here ever will unless told to, so `serve_stream`
         // — and the `server.await` below — would hang forever without this.
@@ -4381,7 +4502,7 @@ mod tests {
         println!("loopback mesh throughput: {copied} bytes in {elapsed:?} ({mib_per_s:.1} MiB/s)");
         assert!(
             copied as usize >= PAYLOAD,
-            "the whole body, plus the response head splice copied along with it, arrived"
+            "the whole body, plus the response head copied along with it, arrived"
         );
     }
 }
