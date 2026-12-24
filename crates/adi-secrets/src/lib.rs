@@ -416,13 +416,14 @@ impl Secrets {
     /// timestamps, the provider metadata — is preserved: the secret did not change, its address
     /// did.
     ///
-    /// The old scope's directory is removed once it is empty. A `from` with no secrets is a no-op
-    /// that touches neither the master key nor the disk.
+    /// The old scope's directory is removed if that leaves it empty. If something else is still in
+    /// it, such as the file a [`lock`](Self::lock) leaves behind, it stays, and that is not an
+    /// error. A `from` with no secrets is a no-op that touches neither the master key nor the disk.
     ///
     /// # Errors
     /// [`Error::InvalidName`] for an unsafe id on either side, [`Error::Decrypt`] if a value in
-    /// scope can't be decrypted, or [`Error::Config`]/[`Error::Crypto`]/[`Error::Io`] on a key,
-    /// write, or removal failure.
+    /// scope can't be decrypted, or [`Error::Config`]/[`Error::Crypto`]/[`Error::Io`] on a key or
+    /// write failure, or when a moved secret can't be deleted from the old scope.
     pub fn rename_project(&self, from: &str, to: &str) -> Result<usize> {
         validate_project(from)?;
         validate_project(to)?;
@@ -471,9 +472,10 @@ impl Secrets {
             optional(std::fs::remove_file(source.path()))?;
             moved += 1;
         }
-        // Only when it is empty — anything left behind is somebody else's, and a rename is not a
-        // licence to delete it.
-        optional(std::fs::remove_dir(self.scope_dir(Scope::Project(from))?))?;
+        // Best-effort: every secret has moved by now, so no answer here makes the rename a failure.
+        // And only when it is empty — anything left behind is somebody else's (a lock file another
+        // process may be holding, say), and a rename is not a licence to delete it.
+        let _ = std::fs::remove_dir(self.scope_dir(Scope::Project(from))?);
         Ok(moved)
     }
 
@@ -1117,6 +1119,32 @@ mod tests {
                 .as_deref(),
             Some("s3cr3t")
         );
+    }
+
+    #[test]
+    fn rename_project_succeeds_when_a_lock_file_stays_in_the_old_scope() {
+        let store = scratch("rename-project-leftover");
+        store
+            .set(Some("old"), "TOKEN", "s3cr3t", None)
+            .expect("set");
+        // What refreshing an OAuth secret leaves behind: the file outlives the lock.
+        drop(store.lock(Some("old"), "TOKEN").expect("lock"));
+
+        assert_eq!(store.rename_project("old", "new").expect("rename"), 1);
+
+        assert_eq!(
+            store
+                .reveal(Some("new"), "TOKEN")
+                .expect("reveal")
+                .as_deref(),
+            Some("s3cr3t")
+        );
+        assert!(store.list(Some("old")).expect("list old").is_empty());
+        assert!(
+            store.dir().join("projects/old/TOKEN.toml.lock").exists(),
+            "a rename deleted a lock file that another process may be holding"
+        );
+        std::fs::remove_dir_all(store.config().root()).ok();
     }
 
     #[test]
