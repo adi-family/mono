@@ -64,7 +64,8 @@ impl RelayIdentity {
 /// return the same pair.
 ///
 /// # Errors
-/// Fails if either key file exists but is not exactly 32 bytes, or on any store I/O error.
+/// Fails if either key file exists but is not exactly 32 bytes, if it is a link to a file that is
+/// missing, or on any store I/O error.
 pub fn load_or_create() -> anyhow::Result<RelayIdentity> {
     load_or_create_in(&Config::open())
 }
@@ -72,11 +73,17 @@ pub fn load_or_create() -> anyhow::Result<RelayIdentity> {
 /// [`load_or_create`] against an explicit store — for tests and alternate installs.
 ///
 /// # Errors
-/// Fails if either key file exists but is not exactly 32 bytes, or on any store I/O error.
+/// Fails if either key file exists but is not exactly 32 bytes, if it is a link to a file that is
+/// missing, or on any store I/O error.
 pub fn load_or_create_in(store: &Config) -> anyhow::Result<RelayIdentity> {
     let module = store.module(MODULE);
-    let signing = load_or_create_32(&module, SIGNING_KEY_FILE).context("the relay signing key")?;
-    let sealing = load_or_create_32(&module, SEALING_KEY_FILE).context("the relay sealing key")?;
+    // Not a `context`: callers print the error with `{}`, which shows the outermost context only,
+    // and the reason would stay hidden behind the name of the key.
+    let load = |file, key| {
+        load_or_create_32(&module, file).map_err(|e| anyhow::anyhow!("the relay {key} key: {e}"))
+    };
+    let signing = load(SIGNING_KEY_FILE, "signing")?;
+    let sealing = load(SEALING_KEY_FILE, "sealing")?;
     Ok(RelayIdentity {
         signing: SigningKey::from_bytes(&signing),
         sealing: StaticSecret::from(sealing),
@@ -131,6 +138,8 @@ fn generate_32() -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
 
     fn scratch(tag: &str) -> Config {
@@ -190,6 +199,26 @@ mod tests {
         }
     }
 
+    /// Where there are no hard links, a key file has its name before the key is in it. The other
+    /// first user here has got as far as the name.
+    #[test]
+    fn a_key_that_another_first_user_is_still_writing_is_waited_for() {
+        let store = scratch("being-written");
+        let module = store.module(MODULE);
+        module.ensure_dir().expect("module dir");
+        let mut theirs =
+            std::fs::File::create_new(module.raw_path(SIGNING_KEY_FILE)).expect("create");
+        let ours = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                theirs.write_all(&[7; 32]).expect("write");
+            });
+            load_or_create_in(&store).expect("load")
+        });
+        assert_eq!(ours.signing.to_bytes(), [7; 32]);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
     #[test]
     fn two_stores_mint_different_pairs() {
         let a = load_or_create_in(&scratch("a")).expect("a");
@@ -241,7 +270,11 @@ mod tests {
         module.ensure_dir().expect("module dir");
         let link = module.raw_path(SIGNING_KEY_FILE);
         std::os::unix::fs::symlink(module.raw_path("elsewhere.key"), &link).expect("link");
-        assert!(load_or_create_in(&store).is_err());
+        let error = load_or_create_in(&store).expect_err("there is no key");
+        assert!(
+            error.to_string().contains(&link.display().to_string()),
+            "what callers print does not name the file: {error}"
+        );
         assert!(link.is_symlink(), "the link was replaced");
         let _ = std::fs::remove_dir_all(store.root());
     }
