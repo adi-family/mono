@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useQueryClient, type QueryKey } from "@tanstack/react-query";
+import { useQueryClient, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 
 import type { TypedDocumentString } from "../graphql/generated/graphql";
 import { IS_PRIMARY_APP } from "./app-api";
@@ -235,6 +235,37 @@ export function useLiveConnected(): boolean {
   return useSyncExternalStore(liveHub.subscribeConnection, liveHub.isConnected, () => false);
 }
 
+/** The queries whose last live answer was a failure. */
+const failedLive = new WeakSet<Query>();
+
+function storeLiveAnswer(cache: QueryClient, queryKey: QueryKey, data: unknown): void {
+  const query = cache.getQueryCache().find({ queryKey });
+  // The read that a failure started can take longer to fail than the machine takes to come back.
+  // Its error would then stay on the page, because the hub pushes nothing until the answer changes.
+  if (query && failedLive.delete(query)) void query.cancel({ revert: true });
+  cache.setQueryData(queryKey, data);
+}
+
+/**
+ * Reads a query over HTTP once, because its live answer failed. The hub sends the same failure only
+ * once, so dropped here it would leave old data looking current for as long as the machine is down.
+ * The read puts the error where the page looks for one, as a failed poll does, and keeps the data
+ * that is loaded.
+ *
+ * Once is enough: the hub goes on asking every few seconds and pushes the first good answer, which
+ * clears the error. A page that polled meanwhile would mostly wait for requests that take up to
+ * 30 s to fail.
+ */
+function readAfterFailedLive(cache: QueryClient, queryKey: QueryKey): void {
+  const query = cache.getQueryCache().find({ queryKey });
+  if (!query) return;
+  failedLive.add(query);
+  // A page with nothing loaded shows the failure already. Another read would take it down and show
+  // the page as loading until that read failed too.
+  if (query.state.status === "error" && query.state.data === undefined) return;
+  void cache.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
+}
+
 /**
  * How often `useLiveGraphql` looks again at a node it found to have no GraphQL. A look only reads
  * the caches until `NODE_VERSION_TTL_MS` is over; the first one after that asks the node.
@@ -247,8 +278,9 @@ const REMOTE_RECHECK_MS = 45_000;
 
 /**
  * Subscribe a TanStack Query cache entry to live server-pushed updates over `/api/ws`
- * for a read-only GraphQL document. Returns `true` while live push is active so callers
- * can disable HTTP `refetchInterval` polling and fall back automatically if disconnected.
+ * for a read-only GraphQL document. Returns `true` while the hub on the server owns the refresh, so
+ * callers can disable HTTP `refetchInterval` polling and fall back automatically if disconnected.
+ * It does not mean that the last answer was good: a failure is the query's `error`, as in a poll.
  */
 export function useLiveGraphql<TResult, TVariables, TData>(options: {
   enabled?: boolean;
@@ -335,9 +367,9 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
           payload.data != null &&
           (!Array.isArray(payload.errors) || payload.errors.length === 0)
         ) {
-          cache.setQueryData(queryKeyRef.current, transformRef.current(payload.data));
+          storeLiveAnswer(cache, queryKeyRef.current, transformRef.current(payload.data));
+          return;
         }
-        return;
       }
       if (
         source !== undefined &&
@@ -349,7 +381,9 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
       ) {
         markRemoteGraphqlUnavailable(source);
         setRemoteState("unsupported");
+        return;
       }
+      readAfterFailedLive(cache, queryKeyRef.current);
     });
   }, [active, body, cache, source]);
 
@@ -462,7 +496,7 @@ export interface LiveGraphqlEntry<TResult, TVariables, TData> {
 /**
  * Subscribe multiple read-only instances of a GraphQL document (e.g. one per machine in
  * `sourceList`) to live server-pushed updates over `/api/ws`. Returns a boolean array aligned
- * with `entries` indicating whether each entry is currently receiving live updates.
+ * with `entries`, each meaning what the boolean of `useLiveGraphql` does.
  */
 export function useLiveGraphqlMany<TResult, TVariables, TData>(
   document: TypedDocumentString<TResult, TVariables>,
@@ -512,9 +546,9 @@ export function useLiveGraphqlMany<TResult, TVariables, TData>(
             payload.data != null &&
             (!Array.isArray(payload.errors) || payload.errors.length === 0)
           ) {
-            cache.setQueryData(entry.queryKey, entry.transform(payload.data));
+            storeLiveAnswer(cache, entry.queryKey, entry.transform(payload.data));
+            return;
           }
-          return;
         }
         if (
           entry.source !== undefined &&
@@ -525,7 +559,9 @@ export function useLiveGraphqlMany<TResult, TVariables, TData>(
           )
         ) {
           markUnsupported(entry.source);
+          return;
         }
+        readAfterFailedLive(cache, entry.queryKey);
       }),
     );
 
@@ -546,7 +582,8 @@ export interface LiveEndpointEntry<TData> {
 
 /**
  * Subscribe multiple read-only GET endpoints to live server-pushed updates over `/api/ws`.
- * Returns a boolean array aligned with `entries` indicating whether each entry is live.
+ * Returns a boolean array aligned with `entries`, each meaning what the boolean of
+ * `useLiveGraphql` does.
  */
 export function useLiveEndpoints<TData>(entries: readonly LiveEndpointEntry<TData>[]): boolean[] {
   const cache = useQueryClient();
@@ -571,8 +608,10 @@ export function useLiveEndpoints<TData>(entries: readonly LiveEndpointEntry<TDat
         const entry = entriesRef.current[index];
         if (!entry) return;
         if (frame.status === 200 && frame.data !== undefined) {
-          cache.setQueryData(entry.queryKey, entry.transform(frame.data));
+          storeLiveAnswer(cache, entry.queryKey, entry.transform(frame.data));
+          return;
         }
+        readAfterFailedLive(cache, entry.queryKey);
       }),
     );
 
