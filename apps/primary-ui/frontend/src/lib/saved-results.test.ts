@@ -162,6 +162,7 @@ test("a result too large to be worth the quota is left out, along with its older
 test("a family keeps its most recently saved members, counting those left by earlier visits", () => {
   const family: SavedFamily = { prefix: "thread:", keep: 3 };
   const storage = memoryStorage();
+  const page = openPage(storage);
   // Left behind by an earlier page: this page has never written them.
   storage.setItem("thread:old-1", `{"savedAt":100,"payload":["old one"]}`);
   storage.setItem("thread:old-2", `{"savedAt":200,"payload":["old two"]}`);
@@ -191,13 +192,43 @@ test("a family keeps its most recently saved members, counting those left by ear
   assert.deepEqual(readSavedIn(family, "c", words, storage)?.data, ["c"]);
   assert.deepEqual(readSavedIn(family, "d", words, storage)?.data, ["d"]);
   assert.equal(storage.getItem("other:kept") !== null, true);
-  // A member that was dropped is stored again when it comes back.
-  assert.equal(writeSavedIn(family, "b", ["b"], storage, 6000), true);
+  // A member that was dropped is saved again when it comes back, and is then one of the newest.
+  assert.equal(writeSavedIn(family, "b", ["b"], storage, 6000), false);
   assert.deepEqual(readSavedIn(family, "b", words, storage)?.data, ["b"]);
+  page.runTimers();
+  assert.deepEqual(readSaved("thread:b", words, storage)?.data, ["b"]);
   assert.equal(readSavedIn(family, "c", words, storage), undefined);
+  // One this page dropped without ever having saved it is still new to the page.
+  assert.equal(writeSavedIn(family, "old-1", ["old one", "again"], storage, 7000), true);
 });
 
 const lists: SavedFamily = { prefix: "list:", keep: 3 };
+
+test("more live members than a family keeps are stored once each, and then only the newest per hold", () => {
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  const ids = ["a", "b", "c", "d", "e"];
+  let now = 0;
+  const pollAll = (word: string) => {
+    for (const id of ids) writeSavedIn(lists, id, [word], storage, (now += 1000));
+  };
+  for (let round = 1; round <= 30; round++) pollAll(`round ${round}`);
+  assert.deepEqual(storage.writes, ["list:a", "list:b", "list:c", "list:d", "list:e"]);
+  assert.deepEqual(
+    ids.map((id) => readSavedIn(lists, id, words, storage)?.data[0]),
+    ids.map(() => "round 30"),
+    "the page reads back even a member the store has no room for",
+  );
+
+  storage.writes.length = 0;
+  page.runTimers();
+  assert.deepEqual(storage.writes, ["list:c", "list:d", "list:e"], "the others are not written");
+  assert.equal(storage.length, 3);
+
+  pollAll("round 30");
+  page.runTimers();
+  assert.equal(storage.writes.length, 3, "a poll that changed nothing still writes nothing");
+});
 
 test("a member that keeps changing is stored at once, and then only as it was when the hold ends", () => {
   const storage = memoryStorage();
@@ -338,4 +369,22 @@ test("a store that is full when the hold ends keeps its older copy and still tak
   page.runTimers();
   assert.deepEqual(readSavedIn(lists, "a", words, storage), { data: ["first"], savedAt: 1000 });
   assert.deepEqual(readSavedIn(lists, "b", words, storage), { data: ["second"], savedAt: 2000 });
+});
+
+test("a store that cannot be listed drops nothing and still takes what was held", () => {
+  const storage = memoryStorage();
+  const page = openPage(storage);
+  storage.key = () => {
+    throw new Error("denied");
+  };
+  const ids = ["a", "b", "c", "d"];
+  for (const id of ids) {
+    assert.equal(writeSavedIn(lists, id, ["first"], storage, 1000), true);
+    writeSavedIn(lists, id, ["second"], storage, 2000);
+  }
+  page.runTimers();
+  assert.deepEqual(
+    ids.map((id) => readSaved(`list:${id}`, words, storage)?.data[0]),
+    ids.map(() => "second"),
+  );
 });

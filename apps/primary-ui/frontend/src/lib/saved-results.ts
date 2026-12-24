@@ -27,13 +27,20 @@ const maxEntryChars = 400_000;
  * minute still left two fifths of the volume, and five minutes left a sixth.
  */
 const holdMs = 5 * 60_000;
-/** What this page last stored under each key, so a poll that changed nothing writes nothing. */
+/**
+ * What this page last stored under each key, so a poll that changed nothing writes nothing. It is
+ * "" for a member that was dropped since: gone from the store, but not new to this page.
+ */
 const written = new WeakMap<Storage, Map<string, string>>();
+
+interface Held extends Saved<unknown> {
+  family: SavedFamily;
+}
 
 /** The newest result of each member this page has yet to store, and the timer that will. */
 const held = new WeakMap<
   Storage,
-  { results: Map<string, Saved<unknown>>; timer: ReturnType<typeof setTimeout> }
+  { results: Map<string, Held>; timer: ReturnType<typeof setTimeout> }
 >();
 
 export function browserStorage(): Storage | undefined {
@@ -118,7 +125,7 @@ function isOvertaken(key: string, result: Saved<unknown>, storage: Storage): boo
   }
 }
 
-function hold(key: string, result: Saved<unknown>, storage: Storage) {
+function hold(key: string, result: Held, storage: Storage) {
   const waiting = held.get(storage);
   if (waiting) {
     waiting.results.set(key, result);
@@ -135,12 +142,15 @@ function hold(key: string, result: Saved<unknown>, storage: Storage) {
   }
 }
 
-/** Stores everything held, each result under the time it was read. */
+/** Stores everything held that its family has room for, each result under the time it was read. */
 function storeHeld(storage: Storage) {
   const waiting = held.get(storage);
   if (!waiting) return;
-  held.delete(storage);
   clearTimeout(waiting.timer);
+  // Room is made first, or a member there is none for would be written only to be dropped.
+  for (const family of new Set([...waiting.results.values()].map((result) => result.family)))
+    prune(family, storage);
+  held.delete(storage);
   for (const [key, result] of waiting.results)
     if (!isOvertaken(key, result, storage)) writeSaved(key, result.data, storage, result.savedAt);
 }
@@ -151,21 +161,28 @@ function storeOnLeaving(event: Event) {
   if (storage) storeHeld(storage);
 }
 
+/** Drops the members of a family beyond its newest `keep`, counting those held but not stored. */
 function prune({ prefix, keep }: SavedFamily, storage: Storage) {
   const results = held.get(storage)?.results;
+  const seen = seenBy(storage);
+  const keys = new Set(results?.keys());
   const entries: { key: string; savedAt: number }[] = [];
-  for (let index = 0; index < storage.length; index++) {
-    const key = storage.key(index);
-    if (!key?.startsWith(prefix)) continue;
-    // The stored copy of a member that is held looks older than the member is.
-    const savedAt = Math.max(storedAt(key, storage), results?.get(key)?.savedAt ?? 0);
-    entries.push({ key, savedAt });
-  }
-  entries.sort((a, b) => b.savedAt - a.savedAt);
-  for (const { key } of entries.slice(keep)) {
-    storage.removeItem(key);
-    seenBy(storage).delete(key);
-    results?.delete(key);
+  try {
+    for (let index = 0; index < storage.length; index++) keys.add(storage.key(index) ?? "");
+    for (const key of keys) {
+      if (!key.startsWith(prefix)) continue;
+      // The stored copy of a member that is held looks older than the member is.
+      const savedAt = Math.max(storedAt(key, storage), results?.get(key)?.savedAt ?? 0);
+      entries.push({ key, savedAt });
+    }
+    entries.sort((a, b) => b.savedAt - a.savedAt);
+    for (const { key } of entries.slice(keep)) {
+      storage.removeItem(key);
+      if (seen.has(key)) seen.set(key, "");
+      results?.delete(key);
+    }
+  } catch {
+    /* A store that cannot be listed keeps what it has. */
   }
 }
 
@@ -191,7 +208,9 @@ export function readSavedIn<T>(
  * Saves one member of a family. The first time this page does, it is stored at once and the
  * family's oldest beyond `keep` are dropped. Every later result is held in place of the one before,
  * and stored after `holdMs` or when the page is left or hidden, so `payload` must not be changed
- * once it is passed. Answers whether this call stored anything.
+ * once it is passed. A member that was dropped is held too when it comes back: stored at once, it
+ * would drop the next one, and a family with more live members than it keeps would write a whole
+ * list on every poll. Answers whether this call stored anything.
  */
 export function writeSavedIn(
   family: SavedFamily,
@@ -203,16 +222,10 @@ export function writeSavedIn(
   if (!storage) return false;
   const key = family.prefix + id;
   if (seenBy(storage).has(key)) {
-    hold(key, { data: payload, savedAt: Math.floor(now) }, storage);
+    hold(key, { data: payload, savedAt: Math.floor(now), family }, storage);
     return false;
   }
   const stored = writeSaved(key, payload, storage, now);
-  if (stored) {
-    try {
-      prune(family, storage);
-    } catch {
-      /* A store that cannot be listed keeps what it has. */
-    }
-  }
+  if (stored) prune(family, storage);
   return stored;
 }
