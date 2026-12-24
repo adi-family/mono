@@ -4,7 +4,7 @@
 // **1. Give the panel back the root.** The iframe is opened at `/n/<petname>/` so the worker can
 // learn which node this client belongs to. The panel is a single-page app that reads
 // `location.pathname` to route and writes root-absolute paths with `pushState`
-// (`adi-webapp/src/routing.rs`), so it must not see that prefix. Rewriting the URL here — before
+// (`adi-webapp/src/routing.rs`), so it must not see that prefix. Taking it off here — before
 // the panel boots, and after the worker has recorded the client id — means the panel behaves
 // byte for byte as it does at `app.adi`: its router works, its links work, the back button works.
 //
@@ -27,7 +27,13 @@
   }
 
   try {
-    history.replaceState(null, "", "/");
+    // Only the prefix, because the rest names the page that the panel is to open. A URL without one
+    // is left alone: it is a reload, and `history.state` is what the panel's router put there.
+    const prefix = `/n/${node}`;
+    if (location.pathname.startsWith(`${prefix}/`)) {
+      const { pathname, search, hash } = location;
+      history.replaceState(null, "", pathname.slice(prefix.length) + search + hash);
+    }
   } catch {
     // A browser that refuses the rewrite leaves the panel on `/n/<node>/`, where its router lands
     // on its home view and everything else still works. Worth degrading to, not worth failing on.

@@ -2,6 +2,23 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<script>
+// Inside a panel's frame this page is a mistake: the frame was opened at `/n/<petname>/`, and when
+// the panel asked for a page again, the service worker could not tell that it was the panel. Ahead
+// of all but the encoding, because nothing below is wanted then. `start` in `src/lib.rs` knows too.
+(() => {
+  const frame = window.frameElement;
+  const panel = frame && /^\/n\/[^/]+/.exec(new URL(frame.src, location.href).pathname);
+  if (!panel) return;
+  if (!location.pathname.startsWith("/n/")) {
+    location.replace(panel[0] + location.pathname + location.search + location.hash);
+  } else if (navigator.serviceWorker) {
+    // The right address, answered by the static host, as there was no worker yet. Asking again
+    // before there is one would only bring this page back.
+    navigator.serviceWorker.addEventListener("controllerchange", () => location.reload());
+  }
+})();
+</script>
 <!-- `viewport-fit=cover` plus the safe-area insets in the stylesheet: installed on an iPhone this
      runs full-bleed, and without both the list ends under the home indicator. -->
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">

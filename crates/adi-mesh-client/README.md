@@ -67,11 +67,13 @@ one origin cannot host two of them by URL. The client id does it instead:
    dashboards that machine runs, which is the same mechanism with the service named.
 2. The service worker sees that navigation, records `resultingClientId → petname`, and answers it
    from the node — with `js/panel-shim.js` injected as the first thing in its `<head>`.
-3. The shim rewrites the iframe's URL to `/`, so the panel's own router, its `pushState` and the
-   back button behave exactly as they do at `app.adi`.
+3. The shim takes `/n/<petname>` off the iframe's URL, so the panel's own router, its `pushState`
+   and the back button behave exactly as they do at `app.adi`.
 4. Every later request from that client id — `/api/health`, a wasm chunk, a font — goes to the same
    node, whatever its path. `/__adi/` is the one reserved exception, because that is where the shim
    itself lives and a panel has to be able to load it.
+5. A page that the panel asks for, because it reloads, is a new client id and gets step 2 again.
+   Should the frame be given this client instead, a script in `index.html` leads it back to step 1.
 
 `new WebSocket()` is the one thing no service worker can see — it is not a `fetch`, and no `fetch`
 event ever fires for it. The shim replaces the constructor with one that asks the shell, and the

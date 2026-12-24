@@ -13,6 +13,16 @@ const WORKER = source("sw.js");
 // Run as a classic script, one context for each tab, because a module would be shared by them all.
 const BRIDGE = source("js/bridge.js").replace(/^export /gm, "");
 
+/** What a machine has, by path: the type and the chunks. For any other path it says who answers. */
+const FILES = {
+  "/page": ["text/html; charset=utf-8", "<html><head>", "<title>a page</title>"],
+  "/page-without-type": [undefined, "<html><head>", "<title>a page</title>"],
+  // Not text in any encoding, so that reading it as such would show.
+  "/picture": ["image/png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00])],
+};
+const SHIMMED =
+  '<html><head><script src="/__adi/panel-shim.js" data-node="box"></script><title>a page</title>';
+
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
 /** Delivers in microtasks, so that one turn of the event loop settles whatever was started. */
@@ -95,8 +105,9 @@ class Browser {
   }
 
   /** What `client` gets for `path`. */
-  fetch(path, client, { resulting = "", mode = "cors", method = "GET" } = {}) {
+  fetch(path, client, { resulting = "", mode = "cors", method = "GET", ...more } = {}) {
     const request = {
+      ...more,
       url: ORIGIN + path,
       method,
       mode,
@@ -140,8 +151,12 @@ class Browser {
     const handlers = {
       fetch(node, method, path, headers, body, sink) {
         tab.requests.push({ path, sink });
-        sink.head(200, "OK", '{"content-type":"text/plain"}');
-        sink.chunk(new TextEncoder().encode(`${id}: ${method} ${node} ${path}`));
+        const said = `${id}: ${method} ${node} ${path}`;
+        const [type, ...parts] = FILES[path] ?? ["text/plain", said];
+        const chunks = parts.map((part) => Uint8Array.from(Buffer.from(part)));
+        const length = String(Buffer.concat(chunks).length);
+        sink.head(200, "OK", JSON.stringify({ "content-type": type, "content-length": length }));
+        for (const chunk of chunks) sink.chunk(chunk);
         if (!path.startsWith("/open")) sink.end();
       },
     };
@@ -301,4 +316,46 @@ test("a page from before a deploy serves a panel until there is a newer one", as
   await settled();
   const second = await browser.fetch("/api/health", panel);
   assert.equal(await second.text(), "new: GET box /api/health");
+});
+
+test("a panel that is loaded again is still its machine's", async () => {
+  const browser = new Browser();
+  browser.openTab("tab");
+  const panel = await browser.openPanel("box");
+
+  const page = await browser.fetch("/page", panel, { mode: "navigate", resulting: "reloaded" });
+  assert.equal(await page.text(), SHIMMED);
+  const answer = await browser.fetch("/api/health", "reloaded");
+  assert.equal(await answer.text(), "tab: GET box /api/health");
+});
+
+test("this client's address leads out of a panel, and the panel's own link home does not", async () => {
+  const browser = new Browser();
+  browser.openTab("tab");
+  const panel = await browser.openPanel("box");
+  const open = async (request) =>
+    (await browser.fetch("/", panel, { mode: "navigate", resulting: "next", ...request })).text();
+
+  assert.equal(await open({ destination: "document", referrer: "" }), "the client's own page");
+  const home = { destination: "document", referrer: `${ORIGIN}/files` };
+  assert.equal(await open(home), "tab: GET box /");
+  assert.equal(await open({ destination: "iframe", referrer: "" }), "tab: GET box /");
+});
+
+test("a page gets the shim, and a file that a panel opens arrives as it is", async () => {
+  const browser = new Browser();
+  browser.openTab("tab");
+  const panel = await browser.openPanel("box");
+  const open = (path) => browser.fetch(path, panel, { mode: "navigate", resulting: path });
+
+  // The length no longer fits, and the browser would cut the page off there.
+  const page = await open("/page");
+  assert.equal(page.headers.get("content-length"), null);
+  // The browser takes this one for a page, too.
+  const untyped = await open("/page-without-type");
+  assert.equal(await untyped.text(), SHIMMED);
+
+  const picture = await open("/picture");
+  assert.equal(picture.headers.get("content-length"), "6");
+  assert.deepEqual(Buffer.from(await picture.arrayBuffer()), FILES["/picture"][1]);
 });

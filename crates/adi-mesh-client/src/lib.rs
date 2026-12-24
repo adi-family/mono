@@ -39,8 +39,16 @@ pub mod ws;
 ///
 /// Everything asynchronous — reading the key out of `IndexedDB`, binding the endpoint — happens
 /// inside the shell, so the list renders before the relay session is up rather than after it.
+///
+/// Not in a frame. This page is in one only until `index.html` has led it back to the panel that
+/// belongs there, and an endpoint started meanwhile would have this browser's key too: the relay
+/// would deliver to it, and no longer to the tab around the frame.
 #[wasm_bindgen(start)]
 pub fn start() {
+    let frame = web_sys::window().and_then(|window| window.frame_element().ok().flatten());
+    if frame.is_some() {
+        return;
+    }
     init_logging();
     ui::mount();
 }

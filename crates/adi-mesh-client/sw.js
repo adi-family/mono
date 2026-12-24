@@ -10,10 +10,12 @@
 //      dashboards that node runs, which is the same app served from the same origin root.
 //   2. This worker sees a navigation there, remembers `resultingClientId -> target`, and answers
 //      it from the node — with `js/panel-shim.js` injected into the head.
-//   3. That shim immediately rewrites the iframe's URL to `/`, so the panel's own router, its
-//      pushState and the browser's back button behave exactly as they do at `app.adi`.
+//   3. That shim immediately takes `/n/<petname>` off the iframe's URL, so the panel's own router,
+//      its pushState and the browser's back button behave exactly as they do at `app.adi`.
 //   4. Every later request from that client id — `/api/health`, a wasm chunk, a font — is answered
-//      from the same node, whatever its path.
+//      from the same node, whatever its path. When that request is for a page, because the panel
+//      reloads, the page is a new client, and gets step 2 again. A browser that does not say which
+//      client a page replaces is given the shell instead, and `index.html` leads it back to step 1.
 //
 // The map is persisted, because a service worker is stopped whenever the browser feels like it and
 // a panel that lost its node on an idle timer would be a panel that breaks after lunch. The port to
@@ -240,7 +242,6 @@ async function fromNode(request, node, path, inject) {
   }
   const id = nextId++;
   let controller;
-  let injected = !inject;
   const body = new ReadableStream({
     start(c) {
       controller = c;
@@ -257,6 +258,10 @@ async function fromNode(request, node, path, inject) {
     pending.set(id, {
       port,
       head(message) {
+        // A panel can open a picture the way it opens a page, and the tag would break that one. An
+        // answer without a type counts as a page: the browser looks inside, and may well find one.
+        const type = (message.headers && message.headers["content-type"]) || "text/html";
+        inject = inject && /^text\/html/i.test(type);
         resolve(
           new Response(body, {
             status: message.status,
@@ -266,9 +271,9 @@ async function fromNode(request, node, path, inject) {
         );
       },
       chunk(bytes) {
-        if (!injected) {
+        if (inject) {
           bytes = injectShim(bytes, node);
-          injected = true;
+          inject = false;
         }
         try {
           controller.enqueue(bytes);
@@ -463,21 +468,25 @@ self.addEventListener("fetch", (event) => {
     (async () => {
       await ready;
       const node = nodeFor.get(event.clientId);
+      const navigates = event.request.mode === "navigate";
+      // The address of this client, opened in a tab that shows a panel or the error one left there:
+      // the way back to the list of machines. A link home in the panel comes with a referrer.
+      const { destination, referrer } = event.request;
+      const typed = destination === "document" && url.pathname === "/" && !referrer;
       // `/__adi/` is this origin's own, even inside a panel — it holds the shim, and the shim is
       // requested *by* the panel, whose client id is mapped to a node. Without this exception the
       // worker would faithfully forward the request for the shim to the node, get a 404, and the
       // panel would run with no shim at all: its `new WebSocket()` would go to the real network
       // and its URL would keep the `/n/<petname>/` prefix its own router cannot read. That failure
       // is silent everywhere except in the panel, which is why the reservation is stated here.
-      if (node && !url.pathname.startsWith(RESERVED)) {
+      if (node && !typed && !url.pathname.startsWith(RESERVED)) {
         // A panel asking for something on its own origin — which, for a panel, is its node.
-        return fromNode(event.request, node, url.pathname + url.search, false);
+        if (navigates) remember(event.resultingClientId, node);
+        return fromNode(event.request, node, url.pathname + url.search, navigates);
       }
       if (event.request.method !== "GET") return fetch(event.request);
       if (url.pathname === "/sw.js") return fetch(event.request);
-      return event.request.mode === "navigate"
-        ? shellFirstFromNetwork(event.request)
-        : staleWhileRevalidate(event.request);
+      return navigates ? shellFirstFromNetwork(event.request) : staleWhileRevalidate(event.request);
     })(),
   );
 });
