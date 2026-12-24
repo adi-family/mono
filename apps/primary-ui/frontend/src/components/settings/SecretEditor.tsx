@@ -32,6 +32,7 @@ import {
   type PendingOAuth,
   type Secret,
   type SetSecret,
+  type StartedOAuthFlow,
 } from "../../lib/secrets";
 import { loadSettingsProjects, settingsProjectsKey } from "../../lib/settings-api";
 
@@ -159,7 +160,11 @@ export function NewSecretForm({
   const [opened, setOpened] = useState<string | null>(null);
   const [relayBusy, setRelayBusy] = useState(false);
   const [relayStatus, setRelayStatus] = useState<string | null>(null);
-  const [relayFlowId, setRelayFlowId] = useState<string | null>(null);
+  /**
+   * The sign-in being waited for. The form links to its address until it ends, because its tab can
+   * be blocked, or closed by mistake.
+   */
+  const [relayFlow, setRelayFlow] = useState<StartedOAuthFlow | null>(null);
   const kind = watch("kind");
   const name = watch("name");
   const project = watch("project");
@@ -178,7 +183,7 @@ export function NewSecretForm({
 
   useEffect(() => {
     setRelayStatus(null);
-    setRelayFlowId(null);
+    setRelayFlow(null);
     setRelayBusy(false);
   }, [kind]);
 
@@ -186,7 +191,7 @@ export function NewSecretForm({
   // secrets list on success — starting a flow doesn't change what's stored until `status` says
   // `done`, unlike every other secrets mutation which answers with a fresh list itself.
   useEffect(() => {
-    if (!relayFlowId) return;
+    if (!relayFlow) return;
     let cancelled = false;
     async function poll() {
       while (!cancelled) {
@@ -194,14 +199,14 @@ export function NewSecretForm({
         if (cancelled) return;
         let result: OAuthFlowStatus;
         try {
-          result = await oauthFlowStatus(source, relayFlowId!);
+          result = await oauthFlowStatus(source, relayFlow!.flow_id);
         } catch (cause) {
           if (cancelled) return;
           setRelayStatus(
             `Error: ${cause instanceof Error ? cause.message : "The request failed."}`,
           );
           setRelayBusy(false);
-          setRelayFlowId(null);
+          setRelayFlow(null);
           return;
         }
         if (cancelled) return;
@@ -214,7 +219,7 @@ export function NewSecretForm({
           continue;
         }
         setRelayBusy(false);
-        setRelayFlowId(null);
+        setRelayFlow(null);
         if (result.status === "done") {
           setRelayStatus(`Connected — stored as ${result.name}.`);
           void queryClient.invalidateQueries({ queryKey: secretsKey(source) });
@@ -230,7 +235,7 @@ export function NewSecretForm({
     return () => {
       cancelled = true;
     };
-  }, [relayFlowId, source, queryClient]);
+  }, [relayFlow, source, queryClient]);
 
   async function handleShowRelayCallbackUrl() {
     const trimmedName = name.trim();
@@ -269,9 +274,16 @@ export function NewSecretForm({
         project: project || null,
         description: description.trim() || null,
       });
-      if (opened) opened.location.href = started.authorize_url;
+      if (opened) {
+        opened.location.href = started.authorize_url;
+      } else {
+        // The Mac app opens no tab for a page. It hands the address to the default browser, which
+        // needs the real one. With `noopener` the answer is null even then, so a pop-up that was
+        // blocked goes unnoticed here.
+        window.open(started.authorize_url, "_blank", "noopener");
+      }
       setRelayStatus("Waiting for sign-in…");
-      setRelayFlowId(started.flow_id);
+      setRelayFlow(started);
     } catch (cause) {
       opened?.close();
       setRelayStatus(`Error: ${cause instanceof Error ? cause.message : "The request failed."}`);
@@ -483,6 +495,21 @@ export function NewSecretForm({
                 className="bg-muted rounded-lg border p-3 text-sm sm:col-span-2"
               >
                 {relayStatus}
+                {relayFlow && (
+                  <>
+                    {" "}
+                    <a
+                      href={relayFlow.authorize_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-slot="secret-relay-link"
+                      className="inline-flex items-center gap-1 underline underline-offset-4"
+                    >
+                      Open the sign-in page
+                      <ArrowUpRight className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
+                    </a>
+                  </>
+                )}
               </p>
             )}
             <p className="text-muted-foreground text-xs leading-relaxed sm:col-span-2">
