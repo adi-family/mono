@@ -80,10 +80,15 @@ async fn tick(secrets: &Secrets, gateway: SocketAddr, epochs: &mut HashMap<Strin
 /// Renew `petname`'s lease if this worker already knows its current epoch and the server still
 /// recognizes it; unlock from scratch otherwise — the first tick for a connection, or any tick
 /// after the server answered "unknown epoch" (a restart) or "no live lease" (the lease ran out its
-/// own grace and was evicted). Either answer is final for the cached epoch, so it is forgotten even
-/// if the unlock then fails. Any other failure (the node unreachable, most often) is left for the
-/// next tick, with the cached epoch kept: there is nothing wrong with it, only with reaching the
-/// node right now.
+/// own grace, or `adi-mono mesh lock` revoked it). Either answer is final for the cached epoch, so
+/// it is forgotten even if the unlock then fails. Any other failure (the node unreachable, most
+/// often) is left for the next tick, with the cached epoch kept: there is nothing wrong with it,
+/// only with reaching the node right now.
+///
+/// So a lock stops the runs on the lease, but keeps the server locked only until the next tick.
+/// That is intended: `auto_unlock` is the user's standing wish, and a lock does not change it. To
+/// keep a server locked, turn `auto_unlock` off first and lock second: turning it off only stops
+/// the renewing, and leaves a lease that is already open to last its full length.
 async fn ensure_unlocked(
     secrets: &Secrets,
     gateway: SocketAddr,
@@ -110,7 +115,7 @@ async fn ensure_unlocked(
         .await;
         match renewed {
             Ok(_) => return Ok(()),
-            // "no live lease" (evicted) or "unknown epoch" (a restart) — re-unlock below.
+            // "no live lease" (lapsed or locked) or "unknown epoch" (a restart) — re-unlock below.
             Err(error) if matches!(error.node_status, Some(404 | 409)) => {
                 epochs.remove(petname);
             }
@@ -398,6 +403,18 @@ mod tests {
             let boot = self.boot.lock().expect("boot");
             adi_agents::LeaseValues::value(&boot.leases, USER, "K")
         }
+
+        /// What the server does when the user runs `mesh lock`.
+        fn lock(&self) {
+            let config = self.secrets.config();
+            let revoked = leases::revoke(
+                &self.boot.lock().expect("boot").leases,
+                &adi_agents::Agents::with_config(config.clone()),
+                &Events::with_config(config.clone()),
+                Some(USER),
+            );
+            assert_eq!(revoked.status, 200, "{}", revoked.body);
+        }
     }
 
     fn take_user_secrets(server: &Secrets, enabled: bool) {
@@ -501,6 +518,41 @@ mod tests {
 
         tick(&device, server.node.gateway, &mut epochs).await;
         assert_eq!(server.node.served(), ["POST /api/leases/renew 200"]);
+    }
+
+    #[tokio::test]
+    async fn a_lock_lasts_only_with_auto_unlock_off() {
+        let stores = [
+            fake::Store::new("lease-lock-device"),
+            fake::Store::new("lease-lock-server"),
+        ];
+        let device = device(&stores[0]);
+        let server = Server::start(&stores[1], &device).await;
+        let mut epochs = HashMap::new();
+        tick(&device, server.node.gateway, &mut epochs).await;
+
+        server.lock();
+        assert_eq!(server.leased_k(), None);
+        tick(&device, server.node.gateway, &mut epochs).await;
+        assert_eq!(
+            server.leased_k().as_deref(),
+            Some("sk-ivy"),
+            "a lock leaves auto_unlock on, so the next tick opens the server again"
+        );
+
+        let mut connections = Connections::load_from(device.config()).expect("load");
+        connections.edit_secrets(SERVER, |s| s.auto_unlock = false);
+        connections.save_to(device.config()).expect("save");
+        tick(&device, server.node.gateway, &mut epochs).await;
+        assert_eq!(
+            server.leased_k().as_deref(),
+            Some("sk-ivy"),
+            "turning auto_unlock off does not close the lease it opened"
+        );
+
+        server.lock();
+        tick(&device, server.node.gateway, &mut epochs).await;
+        assert_eq!(server.leased_k(), None);
     }
 
     #[tokio::test]

@@ -326,12 +326,14 @@ fn refused(node: &str, path: &str, status: u16, html: bool, body: &str) -> CallE
 
 /// The status a caller is given for a node's answer that was not a `200`.
 ///
-/// A 4xx from the node's own API is the answer to the request (a file that is not there, a stale
-/// lease epoch, a refused grant), and callers branch on it: the lease worker re-unlocks on
-/// 404/409, a custom chat starts a fresh run on 404. A route the node lacks stays a 404 too,
-/// because that is the only status some of primary-ui's fallbacks for older nodes accept. An HTML
-/// page is a gateway reporting that the request never reached that API, and a 5xx is the node
-/// failing; from here both are a bad gateway.
+/// This is what the browser is answered with, and primary-ui branches on it. A 4xx from the node's
+/// own API is the answer to the request (a file that is not there, a refused grant), so it is
+/// passed on. A route the node lacks stays a 404 too, because that is the only status some of
+/// primary-ui's fallbacks for older nodes accept. An HTML page is a gateway reporting that the
+/// request never reached that API, and a 5xx is the node failing; from here both are a bad gateway.
+///
+/// Code in this crate that acts on what the node said (launches a run, unlocks a server) goes by
+/// [`CallError::node_status`] instead: a 404 from here may mean only that the route is missing.
 fn relayed_status(status: u16, html: bool) -> u16 {
     match status {
         401 => 401,
