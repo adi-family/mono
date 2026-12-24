@@ -106,7 +106,8 @@ pub struct SessionRecord {
     /// existed and on any opened without a chain in hand; those answer on whatever their own
     /// [`backend`](Self::backend) says, which is what they have always done.
     pub chain: Option<crate::llm::PinnedChain>,
-    /// The runner's own scratch space — runner-written, store-opaque, never interpreted here.
+    /// The runner's own scratch space — runner-written, and opaque to the store but for the child
+    /// it names: the store lists sessions by its pid, and strikes a dead one out.
     ///
     /// A local-process runner keeps its pid in it, a pty runner its session name, and a runner whose
     /// engine lives behind an API keeps nothing at all. That last case is why this is an untyped

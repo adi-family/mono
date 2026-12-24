@@ -1499,8 +1499,8 @@ impl Agents {
     /// Atomically clear a dead detached child's `pid`/`started` from `runner_state` so historical
     /// or crashed sessions do not stay in `list_potentially_live()` forever.
     ///
-    /// Uses `compare_and_set_runner_state` against the exact value read when `session_is_alive`
-    /// returned `false`, so a concurrent new turn that already wrote a fresh PID is never touched.
+    /// Clears exactly the child for which `session_is_alive` returned `false`, so a concurrent new
+    /// turn that already wrote a fresh PID is never touched.
     fn clear_stale_pid(store: &SessionStore, record: &SessionRecord) {
         if record.launching {
             return;
@@ -1512,24 +1512,11 @@ impl Agents {
         {
             return;
         }
-        let Some(observed) = record.runner_state.as_ref() else {
+        let number = |key: &str| record.runner_state.as_ref()?.get(key)?.as_u64();
+        let Some(pid) = number("pid").and_then(|pid| u32::try_from(pid).ok()) else {
             return;
         };
-        let Some(obj) = observed.as_object() else {
-            return;
-        };
-        if obj.get("pid").is_none_or(serde_json::Value::is_null) {
-            return;
-        }
-        let mut updated = obj.clone();
-        updated.remove("pid");
-        updated.remove("started");
-        let _ = store.compare_and_set_runner_state(
-            &record.agent,
-            &record.id,
-            observed,
-            serde_json::Value::Object(updated),
-        );
+        let _ = store.clear_runner_pid(&record.agent, &record.id, pid, number("started"));
     }
 
     /// Batched liveness and pending-wake snapshot for `GET /api/agents` and `agentsState`.
@@ -9660,6 +9647,34 @@ mod tests {
             .set_state(serde_json::json!({ "pid": 4_294_967_294u32 }))
             .expect("a pid naming nothing");
         assert_eq!(store.running_count(), 3);
+    }
+
+    /// The rows imported from before the store was a database are spaced as another writer spaced
+    /// them, and none of them says when its child started. A dead pid that is not cleared there is
+    /// probed again by every poll of the panel, for good.
+    #[test]
+    fn a_dead_pid_is_cleared_from_a_row_the_import_wrote() {
+        let store = scratch("stale-pid-import");
+        let sessions = store.sessions();
+        let id = seed_conversation(&store, "chatty", "harness:claude-sdk", "/tmp");
+        let slot = format!(r#"{{"pid": {}, "session_id": "x"}}"#, dead_pid());
+        rusqlite::Connection::open(sessions.db_path())
+            .and_then(|conn| conn.execute("UPDATE sessions SET runner_state = ?1", [slot]))
+            .expect("write the slot");
+        assert_eq!(sessions.list_potentially_live().len(), 1);
+
+        assert_eq!(store.run_load().total(), 0);
+
+        assert!(
+            sessions.list_potentially_live().is_empty(),
+            "the next poll has nothing left to probe",
+        );
+        assert_eq!(
+            sessions.runner_state("chatty", &id),
+            Some(serde_json::json!({ "session_id": "x" })),
+            "and the engine's session is still there to resume",
+        );
+        let _ = std::fs::remove_dir_all(store.config.root());
     }
 
     /// The cap refuses a launch before anything is spawned — and `force` is the way past it. The

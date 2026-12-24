@@ -1101,7 +1101,7 @@ impl SessionStore {
         text.and_then(|t| serde_json::from_str(&t).ok())
     }
 
-    /// Replace the runner's scratch space. Opaque here: the store never looks inside it, and never
+    /// Replace the runner's scratch space. Opaque here: this never looks inside it, and never
     /// merges — a runner rewrites its whole slot, which is the only way it can be sure what is in it.
     ///
     /// # Errors
@@ -1126,6 +1126,10 @@ impl SessionStore {
     /// The comparison belongs in the same SQL statement as the write. A read/check/write sequence
     /// lets an older child reaper erase the pid a newer turn recorded between its check and write.
     ///
+    /// What is compared is the text, so a slot that was written anywhere else may never match,
+    /// however equal its value: the rows imported from the files this database replaced are spaced
+    /// differently.
+    ///
     /// # Errors
     /// Returns database errors. A missing session is reported as a failed comparison, just like a
     /// session whose state changed concurrently: in either case there is no longer anything for
@@ -1145,6 +1149,34 @@ impl SessionStore {
                 rusqlite::params![agent, id, value.to_string(), expected.to_string()],
             )
             .map_err(|e| db::sql_err("conditionally write runner state to", e))?;
+        Ok(changed > 0)
+    }
+
+    /// Strike a dead child from the runner's scratch space, leaving the rest of it: what the next
+    /// turn resumes is kept in there too. Returns whether the slot still named that child.
+    ///
+    /// `pid` and `started` are what the caller judged dead, and the statement asks for both again.
+    /// The next turn may have written a child of its own since, and that one is alive.
+    ///
+    /// # Errors
+    /// Returns database errors.
+    pub(crate) fn clear_runner_pid(
+        &self,
+        agent: &str,
+        id: &str,
+        pid: u32,
+        started: Option<u64>,
+    ) -> Result<bool> {
+        let changed = self
+            .conn()?
+            .execute(
+                "UPDATE sessions SET runner_state = json_remove(runner_state, '$.pid', '$.started')
+                 WHERE agent = ?1 AND id = ?2
+                   AND json_extract(runner_state, '$.pid') = ?3
+                   AND json_extract(runner_state, '$.started') IS ?4",
+                rusqlite::params![agent, id, pid, started],
+            )
+            .map_err(|e| db::sql_err("clear a dead child from", e))?;
         Ok(changed > 0)
     }
 

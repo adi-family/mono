@@ -250,6 +250,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
+    /// Whoever strikes a child out judged it dead from a listing read a moment earlier. The slot may
+    /// name the next turn's child by now, and without its pid that one could be neither listed nor
+    /// stopped.
+    #[test]
+    fn a_dead_child_is_struck_only_from_a_slot_that_still_names_it() {
+        let store = scratch("clear-pid");
+        let id = store
+            .create("solver", Backend::HarnessAdi, "/tmp", "go")
+            .expect("create")
+            .id;
+        let view = store.session("solver", &id);
+        let slot = serde_json::json!({ "pid": 11, "started": 200, "session_id": "kept" });
+        view.set_state(slot.clone()).expect("write the next turn");
+
+        for (pid, started) in [(11, Some(100)), (11, None), (10, Some(200))] {
+            assert!(
+                !store
+                    .clear_runner_pid("solver", &id, pid, started)
+                    .expect("clear another child"),
+                "pid {pid} started at {started:?} is not the child in the slot",
+            );
+            assert_eq!(view.state().as_ref(), Some(&slot));
+        }
+
+        assert!(
+            store
+                .clear_runner_pid("solver", &id, 11, Some(200))
+                .expect("clear the child in the slot"),
+        );
+        assert_eq!(
+            view.state(),
+            Some(serde_json::json!({ "session_id": "kept" })),
+        );
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
     /// A runner writing into a session that has been deleted must be told, not quietly resurrect it
     /// as a record with nothing but a state slot in it.
     #[test]
