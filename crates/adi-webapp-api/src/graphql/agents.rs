@@ -3,13 +3,12 @@
 use async_graphql::{Context, Error as GqlError, InputObject, Json, Object, SimpleObject};
 
 use crate::handlers::{
-    RunFilter, agent_runs, agents_state, all_agent_runs, answer_run, delete_agent, delete_run,
-    hide_run, ignore_await, peek_run, rename_run, reply_run, rewind_conversation, run_agent,
-    run_steps, save_agent, set_agent_avatar, star_run, stop_run, unqueue_run,
+    RunFilter, agent_runs, agents_state, agents_state_among, all_agent_runs_among, answer_run,
+    delete_agent, delete_run, hide_run, ignore_await, peek_run, rename_run, reply_run,
+    rewind_conversation, run_agent, run_steps, save_agent, set_agent_avatar, star_run, stop_run,
+    unqueue_run,
 };
-use crate::types::{
-    AgentDto, AgentPeek, AgentRunInfo, AgentRuns, AgentTurn, AgentsState, AllAgentRuns,
-};
+use crate::types::{AgentDto, AgentPeek, AgentRunInfo, AgentRuns, AgentTurn, AgentsState};
 
 use super::{app_ctx, caller_opt, decode_handler, decode_handler_ok, run_blocking};
 
@@ -883,8 +882,8 @@ impl AgentsQuery {
             Vec<AgentDto>,
             std::collections::HashMap<String, AgentRuns>,
         ) = run_blocking(move || {
-            let state: AgentsState = agents_state(&store).map_err(|e| e.to_string())?;
-            let filtered_by_ids = ids.is_some();
+            let mut definitions = store.list().map_err(|e| e.to_string())?;
+            let state = agents_state_among(&store, &definitions);
             let selected: Vec<AgentDto> = if let Some(wanted) = ids {
                 let mut by_name: std::collections::HashMap<String, AgentDto> = state
                     .agents
@@ -904,23 +903,16 @@ impl AgentsQuery {
 
             let mut runs_by_agent = std::collections::HashMap::new();
             if needs_runs {
-                if filtered_by_ids {
-                    for dto in &selected {
-                        let payload = serde_json::json!({ "name": dto.name });
-                        if let Ok(body) = serde_json::to_vec(&payload)
-                            && let Ok(group) =
-                                decode_handler::<AgentRuns>(agent_runs(&store, &body))
-                        {
-                            runs_by_agent.insert(dto.name.clone(), group);
-                        }
-                    }
-                } else {
-                    let sender = caller.as_ref().map(super::GraphqlCaller::as_fleet_sender);
-                    let all: AllAgentRuns =
-                        decode_handler(all_agent_runs(&store, None, None, None, None, sender))?;
-                    for g in all.agents {
-                        runs_by_agent.insert(g.name.clone(), g);
-                    }
+                // The answer is the same without this, only dearer: listing an agent's runs reads
+                // its whole history, and `ids` asks for a few agents.
+                let names: std::collections::HashSet<&str> =
+                    selected.iter().map(|dto| dto.name.as_str()).collect();
+                definitions.retain(|agent| names.contains(agent.name.as_str()));
+                let sender = caller.as_ref().map(super::GraphqlCaller::as_fleet_sender);
+                let all =
+                    all_agent_runs_among(&store, &definitions, None, None, None, None, sender);
+                for g in all.agents {
+                    runs_by_agent.insert(g.name.clone(), g);
                 }
             }
             Ok::<_, String>((selected, runs_by_agent))
@@ -956,7 +948,8 @@ impl AgentsQuery {
         let window_ms = recent_ms.unwrap_or(DEFAULT_ACTIVE_THREAD_RECENT_MS);
 
         let threads: Vec<ConversationGql> = run_blocking(move || {
-            let state: AgentsState = agents_state(&store).map_err(|e| e.to_string())?;
+            let definitions = store.list().map_err(|e| e.to_string())?;
+            let state = agents_state_among(&store, &definitions);
             let agents_by_name: std::collections::HashMap<String, AgentGql> = state
                 .agents
                 .into_iter()
@@ -965,9 +958,8 @@ impl AgentsQuery {
 
             let run_filter = filter.as_deref().and_then(RunFilter::from_query);
             let sender = caller.as_ref().map(super::GraphqlCaller::as_fleet_sender);
-            let all: AllAgentRuns = decode_handler(all_agent_runs(
-                &store, None, hidden, run_filter, None, sender,
-            ))?;
+            let all =
+                all_agent_runs_among(&store, &definitions, None, hidden, run_filter, None, sender);
 
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1468,14 +1460,14 @@ impl AgentsMutation {
 
 #[cfg(test)]
 mod tests {
-    use adi_agents::store::SessionStore;
-    use adi_agents::{Agents, Backend};
+    use adi_agents::store::{AskRequest, Choice, Question, SessionStore};
+    use adi_agents::{Agents, Backend, RunOverrides, awaits};
     use adi_config::Config;
 
     use super::super::test_support::test_schema;
     use super::super::{AppSchema, execute_http};
-    use crate::handlers::{agents, save_agent};
-    use crate::types::{AgentDto, AgentsState};
+    use crate::handlers::{agents, all_agent_runs, save_agent};
+    use crate::types::{AgentDto, AgentRunInfo, AgentsState, AllAgentRuns};
 
     /// Every `Agent` field a REST row carries too, aliased to the name it has there, so a row of a
     /// GraphQL answer decodes as the [`AgentDto`] it was built from and the two compare whole.
@@ -1485,6 +1477,11 @@ mod tests {
         created_by: createdBy created_at: createdAt updated_at: updatedAt unattended pycode tscode \
         code_only: codeOnly adi_reports: adiReports runnable running state \
         at_run_limit: atRunLimit caps";
+
+    /// [`AGENT_ROW`]'s counterpart for a run, decoding as the [`AgentRunInfo`] it was built from.
+    const RUN_ROW: &str = "run_id: id caps started_at: startedAt last_activity: lastActivity \
+        message title agent_title: agentTitle running state hidden starred \
+        launched_by: launchedBy overrides pending_question: pendingQuestion outcome awaits";
 
     /// A second handle on the store `test_schema` built its schema over: the registry is the
     /// directory, so what this one saves is what the resolvers list.
@@ -1545,8 +1542,8 @@ mod tests {
         answer["data"].take()
     }
 
-    /// The agent rows at `at` in a GraphQL answer: one, a list of them, or none.
-    fn rows(data: &serde_json::Value, at: &str) -> Vec<AgentDto> {
+    /// The rows at `at` in a GraphQL answer: one, a list of them, or none.
+    fn rows<T: serde::de::DeserializeOwned>(data: &serde_json::Value, at: &str) -> Vec<T> {
         let found = match data.pointer(at).cloned().unwrap_or_default() {
             serde_json::Value::Array(rows) => rows,
             serde_json::Value::Null => Vec::new(),
@@ -1554,7 +1551,9 @@ mod tests {
         };
         found
             .into_iter()
-            .map(|row| serde_json::from_value(row).expect("an Agent decodes as its AgentDto"))
+            .map(|row| {
+                serde_json::from_value(row).expect("a row decodes as what it was built from")
+            })
             .collect()
     }
 
@@ -1634,7 +1633,7 @@ mod tests {
         ];
         let mut diverged = Vec::new();
         for (resolver, query, at, want) in cases {
-            let got = rows(&data(&schema, &query).await, at);
+            let got: Vec<AgentDto> = rows(&data(&schema, &query).await, at);
             if got != want {
                 diverged.push((resolver, got, want));
             }
@@ -1642,6 +1641,177 @@ mod tests {
         assert!(
             diverged.is_empty(),
             "rows that differ from REST's, as (resolver, got, want): {diverged:#?}"
+        );
+    }
+
+    /// Wherever a run is listed it is the row `GET /api/agents/runs/all` answers, whole. One of
+    /// `worker`'s runs here is over and the other is waiting on a person and on a clock, so
+    /// between them every optional part of a row is filled in.
+    #[tokio::test]
+    async fn every_resolver_answers_a_run_as_the_row_rest_answers() {
+        let (dir, schema) = test_schema();
+        let store = store_in(&dir);
+        seed(&store);
+        let sessions = SessionStore::new(store.config().module("sessions").dir());
+        let waiting = sessions
+            .create_as(
+                "worker",
+                Backend::from("harness:adi"),
+                None,
+                store.dir(),
+                "bump the version",
+                "agent:lead",
+            )
+            .expect("open a session")
+            .id;
+        let overrides = RunOverrides {
+            arguments: [("model".to_string(), "opus".into())].into(),
+            unattended: None,
+        };
+        let ask = AskRequest {
+            note: "Both builds are green.".to_string(),
+            questions: vec![Question {
+                header: "Rollout".to_string(),
+                question: "Now or on Monday?".to_string(),
+                options: vec![Choice {
+                    label: "Now".to_string(),
+                    description: "Ships tonight".to_string(),
+                }],
+                multi_select: false,
+            }],
+            ..AskRequest::default()
+        };
+        let wake = awaits::Request {
+            note: "the nightly build".to_string(),
+            after_seconds: Some(3600),
+            ..awaits::Request::default()
+        };
+        let pending = awaits::Awaits::with_config(store.config().clone());
+        sessions
+            .set_hidden("worker", &waiting, true)
+            .and_then(|_| sessions.set_starred("worker", &waiting, true))
+            .and_then(|_| sessions.set_title("worker", &waiting, Some("Release")))
+            .and_then(|_| sessions.set_agent_title("worker", &waiting, Some("Version bump")))
+            .and_then(|_| sessions.set_overrides("worker", &waiting, &overrides))
+            .and_then(|_| sessions.ask("worker", &waiting, &ask))
+            .and_then(|_| awaits::register(&pending, "worker", &waiting, &wake))
+            .expect("fill in the waiting run");
+
+        let rest = all_agent_runs(&store, None, None, None, None, None);
+        let rest: AllAgentRuns = serde_json::from_str(&rest.body).expect("the REST index");
+        let by_id = |mut runs: Vec<AgentRunInfo>| {
+            runs.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+            runs
+        };
+        let want = by_id(rest.agents.into_iter().flat_map(|a| a.runs).collect());
+        assert!(
+            matches!(&want[..], [over, held] if over.outcome.is_some()
+                && held.pending_question.is_some()
+                && !held.awaits.is_empty()),
+            "the fixture has to fill in what a run's own state decides: {want:#?}"
+        );
+
+        for (query, at) in [
+            (
+                format!("{{ agents {{ conversations {{ items {{ {RUN_ROW} }} }} }} }}"),
+                "/agents/1/conversations/items",
+            ),
+            (
+                format!(
+                    r#"{{ agents(ids: ["worker"]) {{ conversations {{ items {{ {RUN_ROW} }} }} }} }}"#
+                ),
+                "/agents/0/conversations/items",
+            ),
+            (
+                format!("{{ activeThreads {{ {RUN_ROW} }} }}"),
+                "/activeThreads",
+            ),
+        ] {
+            let got = by_id(rows(&data(&schema, &query).await, at));
+            assert_eq!(got, want, "{query}");
+        }
+    }
+
+    /// `agents(ids:)` reads the runs of the agents it names and of no others. The answer cannot
+    /// show which it read, but the store can: a run's ending is recorded by the first listing to
+    /// come across it.
+    #[tokio::test]
+    async fn agents_by_id_leaves_every_other_agents_runs_unread() {
+        let (dir, schema) = test_schema();
+        let store = store_in(&dir);
+        let run_id = seed(&store);
+        let sessions = SessionStore::new(store.config().module("sessions").dir());
+
+        for (id, read) in [("lead", false), ("worker", true)] {
+            let query = format!(r#"{{ agents(ids: ["{id}"]) {{ conversations {{ total }} }} }}"#);
+            data(&schema, &query).await;
+            let run = sessions.get("worker", &run_id).expect("the seeded run");
+            assert_eq!(run.outcome.is_some(), read, "after {query}");
+        }
+    }
+
+    /// Asks `query` and deletes `worker`'s definition in the middle of it: after the resolver has
+    /// listed the definitions, before it has read any runs.
+    ///
+    /// The moment is held by a named pipe where a pending await would be: the awaits are read
+    /// between the two, and neither end of a pipe opens until the other does. The pipe is
+    /// unlinked before it is let go of, or the next read of the awaits would wait on it for a
+    /// writer that never comes.
+    #[cfg(unix)]
+    async fn ask_while_worker_is_deleted(
+        schema: &AppSchema,
+        store: &Agents,
+        query: &str,
+    ) -> serde_json::Value {
+        let awaits = store.config().module("awaits");
+        std::fs::create_dir_all(awaits.dir()).expect("the awaits directory");
+        let gate = awaits.raw_path("gate.json");
+        let made = std::process::Command::new("mkfifo").arg(&gate).status();
+        assert!(made.expect("run mkfifo").success());
+
+        let definition = store.dir().join("worker.toml");
+        let (deleted, was_deleted) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let held = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&gate)
+                .expect("open the gate");
+            std::fs::remove_file(&definition).expect("delete the definition");
+            std::fs::remove_file(&gate).expect("unlink the gate");
+            deleted.send(()).expect("the test is still asking");
+            drop(held);
+        });
+        let answer = ask(schema, query).await;
+        was_deleted
+            .try_recv()
+            .expect("the awaits were never read, so nothing was deleted mid-request");
+        answer
+    }
+
+    /// An answer that carries runs is built from one reading of the definitions. A resolver that
+    /// went back to the store for the runs would find `worker` gone: `agents` would answer with an
+    /// error where its conversations belong, and `activeThreads` without its thread.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_with_runs_reads_the_definitions_once() {
+        let mut reread = Vec::new();
+        for query in [
+            "{ agents { name conversations { total } } }",
+            r#"{ agents(ids: ["worker"]) { name conversations { total } } }"#,
+            "{ activeThreads { agent { name backend } } }",
+        ] {
+            let (dir, schema) = test_schema();
+            let store = store_in(&dir);
+            seed(&store);
+            let want = serde_json::json!({ "data": data(&schema, query).await });
+            let got = ask_while_worker_is_deleted(&schema, &store, query).await;
+            if got != want {
+                reread.push((query, got, want));
+            }
+        }
+        assert!(
+            reread.is_empty(),
+            "answers a second reading changed, as (query, got, want): {reread:#?}"
         );
     }
 

@@ -144,12 +144,18 @@ pub fn agents(store: &Agents) -> Response {
 /// and with the GraphQL resolvers: those are polled, so they take the listing typed rather than
 /// through the JSON body [`agents`] answers with.
 pub(crate) fn agents_state(store: &Agents) -> Result<AgentsState, AgentStoreError> {
+    Ok(agents_state_among(store, &store.list()?))
+}
+
+/// [`agents_state`] for a caller that already holds [`Agents::list`]'s result: an answer that
+/// carries runs as well hands the same definitions to [`all_agent_runs_among`], since listing them
+/// parses every one again.
+pub(crate) fn agents_state_among(store: &Agents, all: &[StoredAgent]) -> AgentsState {
     let sessions = adi_agents::running_sessions();
-    // Read once and reused per row for `spawned_by` — the reverse of everyone's `can_spawn` — and
-    // for `status_snapshot`, so a page of N agents costs one directory read and one batched
+    // `all` is reused per row for `spawned_by` — the reverse of everyone's `can_spawn` — and for
+    // `status_snapshot`, so a page of N agents costs one directory read and one batched
     // session/await/queue/question snapshot instead of N× per-agent scans.
-    let all = store.list()?;
-    let snapshot = store.status_snapshot(&all);
+    let snapshot = store.status_snapshot(all);
     // Both caps and the load behind them, taken once: every row's "would this be refused?" and the
     // per-project rows below are answered from this one snapshot.
     let caps = RunCaps {
@@ -157,11 +163,11 @@ pub(crate) fn agents_state(store: &Agents) -> Result<AgentsState, AgentStoreErro
         load: snapshot.load.clone(),
     };
     let project_run_limits = caps.rows();
-    Ok(AgentsState {
+    AgentsState {
         agents: all
             .iter()
             .cloned()
-            .map(|a| agent_dto(a, &sessions, &caps, &snapshot, &all))
+            .map(|a| agent_dto(a, &sessions, &caps, &snapshot, all))
             .collect(),
         form: agent_form_spec(),
         max_concurrent_runs: caps.limits.max_concurrent_runs,
@@ -170,7 +176,7 @@ pub(crate) fn agents_state(store: &Agents) -> Result<AgentsState, AgentStoreErro
         auto_title_enabled: store.auto_title_enabled(),
         spawn_policy: caps.limits.spawn_policy.to_string(),
         spawn_refusals: store
-            .spawn_refusals_among(&all)
+            .spawn_refusals_among(all)
             .into_iter()
             .map(|r| SpawnRefusalDto {
                 caller: r.caller,
@@ -179,7 +185,7 @@ pub(crate) fn agents_state(store: &Agents) -> Result<AgentsState, AgentStoreErro
                 last_at: r.last_at,
             })
             .collect(),
-    })
+    }
 }
 
 /// The run caps as one page render sees them: what is allowed, and what is live.
@@ -1540,76 +1546,89 @@ pub fn all_agent_runs(
     sender: Option<FleetSender<'_>>,
 ) -> Response {
     match store.list() {
-        Ok(agents) => {
-            // Which agents are starred, read off the manifests before `agents` is remapped into
-            // `AgentRuns` (which does not carry the agent-level mark) — the set `RunFilter::Starred`
-            // narrows by. The Agents page's ★ is a fact about the agent, not the run.
-            let starred: std::collections::HashSet<&str> = agents
-                .iter()
-                .filter(|a| a.manifest.starred)
-                .map(|a| a.name.as_str())
-                .collect();
-            // One question query for the whole answer rather than one per agent: the index is
-            // partial and the usual row count is zero, but this endpoint is the chat rail's poll
-            // and everything on its path is paid for on every tick.
-            let waiting = Waiting::of(store);
-            let awaiting = Awaiting::of(store);
-            let mut runs: Vec<AgentRuns> = agents
-                .iter()
-                .map(|a| runs_response_with(store, a, &waiting, &awaiting))
-                .collect();
-            if let Some(only_hidden) = hidden {
-                runs = filter_by_hidden(runs, only_hidden);
-            }
-            // Who is asking, by the same identity a human launch is named with (`asking_user`) —
-            // computed whether or not `filter` narrows by it, because it also rides along in the
-            // answer for the client to mirror `?filter=me` over `watch.runs`, which never asks the
-            // server.
-            let who = asking_user(sender);
-            if let Some(filter) = filter {
-                runs = filter_by_run(runs, filter, &starred, who);
-            }
-            // Counted after the `hidden` and `filter` narrowings and before the `limit` cut, so the
-            // rail's "N older", the Hidden band's count and a narrowed view's count each describe the
-            // population that was actually asked for, not the whole store.
-            let total = runs.iter().map(|a| a.runs.len()).sum();
-            let groups = match group {
-                Some(grouping) => match grouping.kind {
-                    RunGroupKind::Project => {
-                        let names = project_names(grouping.projects);
-                        let (cut, groups) = project_groups(
-                            &agents,
-                            runs,
-                            &names,
-                            grouping.per_group,
-                            &grouping.more,
-                            limit,
-                        );
-                        runs = cut;
-                        groups
-                    }
-                    RunGroupKind::Agent => {
-                        let (cut, groups) =
-                            agent_groups(runs, grouping.per_group, &grouping.more, limit);
-                        runs = cut;
-                        groups
-                    }
-                },
-                None => {
-                    if let Some(limit) = limit {
-                        runs = newest(runs, limit);
-                    }
-                    Vec::new()
-                }
-            };
-            ok_json(&AllAgentRuns {
-                agents: runs,
-                total,
-                asking_user: who.map(ToString::to_string),
-                groups,
-            })
-        }
+        Ok(agents) => ok_json(&all_agent_runs_among(
+            store, &agents, limit, hidden, filter, group, sender,
+        )),
         Err(e) => Response::from(&e),
+    }
+}
+
+/// [`all_agent_runs`] as a value, for a caller that already holds [`Agents::list`]'s result — the
+/// counterpart of [`agents_state_among`]. Covers the agents it is handed, which may be a selection.
+pub(crate) fn all_agent_runs_among(
+    store: &Agents,
+    agents: &[StoredAgent],
+    limit: Option<usize>,
+    hidden: Option<bool>,
+    filter: Option<RunFilter>,
+    group: Option<ProjectGrouping<'_>>,
+    sender: Option<FleetSender<'_>>,
+) -> AllAgentRuns {
+    // Which agents are starred, read off the manifests before `agents` is remapped into
+    // `AgentRuns` (which does not carry the agent-level mark) — the set `RunFilter::Starred`
+    // narrows by. The Agents page's ★ is a fact about the agent, not the run.
+    let starred: std::collections::HashSet<&str> = agents
+        .iter()
+        .filter(|a| a.manifest.starred)
+        .map(|a| a.name.as_str())
+        .collect();
+    // One question query for the whole answer rather than one per agent: the index is
+    // partial and the usual row count is zero, but this endpoint is the chat rail's poll
+    // and everything on its path is paid for on every tick.
+    let waiting = Waiting::of(store);
+    let awaiting = Awaiting::of(store);
+    let mut runs: Vec<AgentRuns> = agents
+        .iter()
+        .map(|a| runs_response_with(store, a, &waiting, &awaiting))
+        .collect();
+    if let Some(only_hidden) = hidden {
+        runs = filter_by_hidden(runs, only_hidden);
+    }
+    // Who is asking, by the same identity a human launch is named with (`asking_user`) —
+    // computed whether or not `filter` narrows by it, because it also rides along in the
+    // answer for the client to mirror `?filter=me` over `watch.runs`, which never asks the
+    // server.
+    let who = asking_user(sender);
+    if let Some(filter) = filter {
+        runs = filter_by_run(runs, filter, &starred, who);
+    }
+    // Counted after the `hidden` and `filter` narrowings and before the `limit` cut, so the
+    // rail's "N older", the Hidden band's count and a narrowed view's count each describe the
+    // population that was actually asked for, not the whole store.
+    let total = runs.iter().map(|a| a.runs.len()).sum();
+    let groups = match group {
+        Some(grouping) => match grouping.kind {
+            RunGroupKind::Project => {
+                let names = project_names(grouping.projects);
+                let (cut, groups) = project_groups(
+                    agents,
+                    runs,
+                    &names,
+                    grouping.per_group,
+                    &grouping.more,
+                    limit,
+                );
+                runs = cut;
+                groups
+            }
+            RunGroupKind::Agent => {
+                let (cut, groups) = agent_groups(runs, grouping.per_group, &grouping.more, limit);
+                runs = cut;
+                groups
+            }
+        },
+        None => {
+            if let Some(limit) = limit {
+                runs = newest(runs, limit);
+            }
+            Vec::new()
+        }
+    };
+    AllAgentRuns {
+        agents: runs,
+        total,
+        asking_user: who.map(ToString::to_string),
+        groups,
     }
 }
 

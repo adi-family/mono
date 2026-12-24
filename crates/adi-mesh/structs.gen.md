@@ -450,13 +450,14 @@ struct SlotState<C> {
 
 ### enum `HeadProblem`
 
-Why the gateway answers a request itself instead of passing it on: its head cannot carry what has to be added to it — the sender's identity on the node side, the stored password on the calling side.
+Why the gateway answers a request itself instead of passing it on: its head cannot carry what has to be added to it — the sender's identity on the node side, the stored password on the calling side — or would not mean the same to the service as it does here.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeadProblem {
     TooLarge,
     CutShort,
+    Malformed,
     Unattributable,
 }
 ```
