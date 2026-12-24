@@ -29,6 +29,7 @@ use adi_relay::seal::Sealed;
 use adi_triggers::{Listing, Supervisor, Trigger, Triggers};
 use adi_webapp_api::handlers::{self, Response};
 use base64::Engine as _;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tracing::{debug, warn};
 
 /// This node's relay keypair, generated on first use and shared by every relay-backed
@@ -103,10 +104,57 @@ struct SenderRequest {
     body_b64: String,
 }
 
-/// Headers a request's own client sets for itself from the URL/body/connection it's actually
-/// making — forwarding the sender's original copy of these would either be rejected outright or
-/// lie about the loopback call that's really happening.
-const HOP_BY_HOP: &[&str] = &["host", "content-length", "connection", "transfer-encoding"];
+/// Headers that describe one hop (RFC 9110 §7.6.1), and those a request's own client sets for
+/// itself from the URL/body/connection it's actually making — forwarding the sender's original
+/// copy of these would either be rejected outright or lie about the loopback call that's really
+/// happening.
+const HOP_BY_HOP: [&str; 10] = [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "host",
+    "content-length",
+    "expect",
+];
+
+/// Whether the panel takes a header, named in lowercase, as saying who is calling it. On a replay
+/// that is this node, whatever the sender wrote.
+///
+/// `Origin` and Fetch Metadata name the page a browser sent the webhook from. The relay takes one
+/// from any page, but [`adi_webapp_api::origin::check`] refuses a call from another site's page to
+/// an API that has no login. `X-Adi-Fleet-*` is the mesh gateway's word on which peer is calling,
+/// and no gateway vouched for the sender's.
+fn names_the_caller(header: &str) -> bool {
+    header == "origin" || header.starts_with("sec-fetch-") || header.starts_with("x-adi-fleet-")
+}
+
+/// The headers of a replay: the ones the relay `captured`, byte for byte, without those that would
+/// make a false claim about the replay itself. The trigger's code is handed the headers of the
+/// replay, so it does not see those either.
+///
+/// A name or a value that HTTP cannot carry is left out too. The relay keeps whatever stood on
+/// either side of a line's first colon, and the request builder would refuse the whole request for
+/// it: the webhook would be lost, since the relay has already deleted its own copy.
+fn replayed_headers(trigger: &str, captured: &HashMap<String, String>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in captured {
+        let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) else {
+            debug!(%trigger, header = ?name, "replaying a webhook without a header that HTTP cannot carry");
+            continue;
+        };
+        if !HOP_BY_HOP.contains(&name.as_str()) && !names_the_caller(name.as_str()) {
+            headers.append(name, value);
+        }
+    }
+    headers
+}
 
 /// Open `record` with this node's sealing secret and replay it into the local loopback listener
 /// — never an in-process call straight into `handlers::hook_trigger`, so a relay-delivered
@@ -166,13 +214,11 @@ async fn replay(
         .method
         .parse::<reqwest::Method>()
         .unwrap_or(reqwest::Method::POST);
-    let mut req = http_client().request(method, &url);
-    for (k, v) in &sender.headers {
-        if !HOP_BY_HOP.contains(&k.to_ascii_lowercase().as_str()) {
-            req = req.header(k, v);
-        }
-    }
-    match req.body(body).send().await {
+    let req = http_client()
+        .request(method, &url)
+        .headers(replayed_headers(&trigger.name, &sender.headers))
+        .body(body);
+    match req.send().await {
         Ok(resp) if resp.status().is_success() => {
             debug!(trigger = %trigger.name, endpoint_id = %record.endpoint_id, "replayed a relay-delivered webhook");
         }
@@ -428,7 +474,7 @@ pub fn relay_key() -> Response {
 mod tests {
     use std::sync::Mutex;
 
-    use adi_webapp_api::http;
+    use adi_webapp_api::{http, origin};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -671,8 +717,8 @@ mod tests {
             .expect("this should have happened by now")
     }
 
-    /// Answer the next request made of `server`, and say what it was.
-    async fn answer(server: &TcpListener, body: &str) -> String {
+    /// Answer the next request made of `server`, and hand it over.
+    async fn answer(server: &TcpListener, body: &str) -> http::Request {
         let (mut stream, _) = in_time(server.accept()).await.expect("accept");
         let request = http::read_request(&mut stream)
             .await
@@ -681,7 +727,143 @@ mod tests {
         http::write_json(&mut stream, 200, body)
             .await
             .expect("answer");
+        request
+    }
+
+    fn request_line(request: &http::Request) -> String {
         format!("{} {}", request.method, request.path)
+    }
+
+    /// What the panel is sent when a webhook the relay captured with `headers` is replayed to it.
+    async fn replayed_with(method: &str, headers: &[(&str, &str)]) -> http::Request {
+        let identity = scratch_identity("replay-headers");
+        let trigger = Trigger {
+            name: "hook".to_string(),
+            manifest: manifest_with(&[]),
+        };
+        let captured = serde_json::json!({
+            "method": method,
+            "headers": headers.iter().copied().collect::<HashMap<_, _>>(),
+            "query": "",
+            "body_b64": "",
+        })
+        .to_string();
+        let to = identity.sealing_public();
+        let record = PulledRecord {
+            id: 1,
+            endpoint_id: "wh_test".to_string(),
+            sealed: adi_relay::seal::seal(&to, "wh_test", 1, captured.as_bytes()),
+        };
+        let panel = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", panel.local_addr().expect("addr"));
+        let replaying = replay(&base, &identity, &trigger, None, &record);
+        let ((), request) = tokio::join!(replaying, answer(&panel, "{}"));
+        request
+    }
+
+    /// The relay takes a webhook from any page, and it is this node, not that page, that sends the
+    /// replay. The panel's own check is what these are held against.
+    #[tokio::test]
+    async fn a_webhook_sent_from_a_browser_passes_the_panels_origin_check() {
+        let sent = [
+            // A browser extension's fetch.
+            (
+                "POST",
+                vec![
+                    ("content-type", "application/json"),
+                    ("host", "eu.webhooks.withadi.dev"),
+                    (
+                        "origin",
+                        "chrome-extension://aapbdbdomjkkjkaonfhkkikfgjllcleb",
+                    ),
+                    ("sec-fetch-dest", "empty"),
+                    ("sec-fetch-mode", "cors"),
+                    ("sec-fetch-site", "none"),
+                ],
+            ),
+            // An image on a page of another site.
+            (
+                "GET",
+                vec![
+                    ("host", "eu.webhooks.withadi.dev"),
+                    ("referer", "https://shop.example/"),
+                    ("sec-fetch-dest", "image"),
+                    ("sec-fetch-mode", "no-cors"),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+            ),
+        ];
+        for (method, headers) in sent {
+            let request = replayed_with(method, &headers).await;
+            assert_eq!(origin::check(&request), Ok(()), "{headers:?}");
+        }
+    }
+
+    fn captured<const N: usize>(headers: [(&str, &str); N]) -> HashMap<String, String> {
+        headers
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into()
+    }
+
+    #[test]
+    fn a_replay_repeats_nothing_about_the_senders_connection_or_who_is_calling() {
+        use adi_mesh::auth::{FLEET_NODE_HEADER, FLEET_PETNAME_HEADER, FLEET_USER_HEADER};
+        let sent = [
+            "connection",
+            "Proxy-Connection",
+            "keep-alive",
+            "Transfer-Encoding",
+            "TE",
+            "trailer",
+            "Upgrade",
+            "host",
+            "Content-Length",
+            "expect",
+            "origin",
+            "Origin",
+            "sec-fetch-site",
+            "Sec-Fetch-Mode",
+            "SEC-FETCH-DEST",
+            "sec-fetch-user",
+            "x-adi-fleet-petname",
+            "X-ADI-FLEET-PETNAME",
+            "x-adi-fleet-peer",
+            FLEET_NODE_HEADER,
+            FLEET_PETNAME_HEADER,
+            FLEET_USER_HEADER,
+        ];
+        let replayed = replayed_headers("hook", &captured(sent.map(|name| (name, "1"))));
+        assert!(replayed.is_empty(), "{replayed:?}");
+    }
+
+    #[test]
+    fn a_replay_repeats_every_other_header_byte_for_byte() {
+        let sent = [
+            ("content-type", "application/json; charset=utf-8"),
+            ("x-hub-signature-256", "sha256=757107ea0eb2509fc211221c"),
+            ("x-adi-hook-secret", "s3cr3t"),
+            (
+                "sec-ch-ua",
+                "\"Chromium\";v=\"159\", \"Not/A)Brand\";v=\"8\"",
+            ),
+            ("x-customer", "Олена\t– 10 € \u{fffd}"),
+        ];
+        let replayed = replayed_headers("hook", &captured(sent));
+        assert_eq!(replayed.len(), sent.len(), "{replayed:?}");
+        for (name, value) in sent {
+            assert_eq!(replayed[name].as_bytes(), value.as_bytes(), "{name}");
+        }
+    }
+
+    /// The relay keeps whatever a header line holds, and its copy is the only one left.
+    #[tokio::test]
+    async fn a_header_that_http_cannot_carry_does_not_cost_the_webhook() {
+        for unsendable in [("x note", "a"), ("", "a"), ("x-note", "a\u{7}b")] {
+            let headers = [("x-customer", "Олена"), unsendable];
+            let request = replayed_with("POST", &headers).await;
+            assert_eq!(request.header("x-customer"), Some("Олена"), "{headers:?}");
+            assert_eq!(request.header(unsendable.0), None, "{headers:?}");
+        }
     }
 
     /// A [`poll_loop`] over a store of its own, between a relay and a control panel that do only
@@ -737,7 +919,8 @@ mod tests {
                 })
                 .collect();
             let body = serde_json::json!({ "records": records }).to_string();
-            assert_eq!(answer(&self.relay, &body).await, "GET /v1/pull");
+            let pull = answer(&self.relay, &body).await;
+            assert_eq!(request_line(&pull), "GET /v1/pull");
         }
 
         /// Wait for `event`, which has to come before the loop asks the relay for more: by then it
@@ -752,7 +935,7 @@ mod tests {
 
         /// The webhook the loop replays next, before it asks the relay for more.
         async fn replayed(&self) -> String {
-            self.before_the_next_pull(answer(&self.panel, "{}")).await
+            request_line(&self.before_the_next_pull(answer(&self.panel, "{}")).await)
         }
     }
 
