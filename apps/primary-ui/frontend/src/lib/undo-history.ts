@@ -9,7 +9,18 @@ export interface UndoHistory<T> {
 }
 
 const MAX_HISTORY = 200;
+/**
+ * What the steps of a text may add up to, in characters of one or two bytes. Each step is a copy of
+ * the whole text, and a Word file's text has its pictures inside as base64: with 3 MB of them, 200
+ * steps would take 800 MB. A browser short of memory reloads the page, and unsaved edits are gone.
+ */
+const MAX_HISTORY_CHARS = 60_000_000;
 const COALESCE_MS = 450;
+
+/** Workbooks and decks count for nothing here: their steps share the strings they are made of. */
+function charsIn(step: unknown): number {
+  return typeof step === "string" ? step.length : 0;
+}
 
 export function createHistory<T>(initial: T): UndoHistory<T> {
   return { past: [], present: initial, future: [], revision: 0 };
@@ -36,6 +47,9 @@ export function pushHistory<T>(
     state.past.length >= MAX_HISTORY
       ? [...state.past.slice(state.past.length - MAX_HISTORY + 1), state.present]
       : [...state.past, state.present];
+  let chars = past.reduce((sum, step) => sum + charsIn(step), 0);
+  // The last edit can be undone however large the text is.
+  while (chars > MAX_HISTORY_CHARS && past.length > 1) chars -= charsIn(past.shift());
 
   return {
     past,
