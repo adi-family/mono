@@ -2166,9 +2166,9 @@ addEventListener("message", ({ data }) => {
         assert.equal(await evaluate(`getComputedStyle(${q('[data-slot="app-topbar"]')}).display`), "none", "inbox uses its own header instead of the outer topbar");
         assert.equal(await evaluate(`${q('[data-slot="app-chat-sidebar"]')}.getBoundingClientRect().top < 20`), true);
         assert.equal(await evaluate(`${q('[data-slot="app-chat-sidebar"] nav')}.getBoundingClientRect().height > 400`), true);
-        const tabs = await evaluate(`Array.from(document.querySelectorAll('[data-slot="global-navigation"] a, [data-slot="global-navigation"] button')).map(a => ({ href: a.getAttribute('href'), bottom: a.getBoundingClientRect().bottom }))`);
+        const tabs = await evaluate(`Array.from(document.querySelectorAll('[data-slot="global-navigation"] a, [data-slot="global-navigation"] button')).map(a => { const r = a.getBoundingClientRect(); return { href: a.getAttribute('href'), width: r.width, bottom: r.bottom }; })`);
         assert.deepEqual(["/", "/chats", "/marketplace", "/events", "/settings"].filter((href) => !tabs.some((tab) => tab.href === href)), [], "Home, Chats, Marketplace, Events and Settings share the tab bar");
-        assert.ok(tabs.every(tab => Math.abs(tab.bottom - 900) < 1), JSON.stringify(tabs));
+        assert.ok(tabs.every(tab => tab.width >= 64 && Math.abs(tab.bottom - 900) < 1), JSON.stringify(tabs));
         await click('[aria-label="Filter conversations"]');
         await key("Escape");
         assert.equal(await evaluate(`document.querySelector('[data-slot="app-chat-menu"]') === null`), true);
