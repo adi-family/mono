@@ -1532,21 +1532,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.config().root());
     }
 
+    /// Any text can be a tool's name, and no file can be called `..` or by more than 255 characters.
+    /// Such a tool has a command all the same, and every other tool keeps its own. Registering a
+    /// global tool syncs the common directory and fails if that does, so there it is tried for the
+    /// tool itself and for the next one.
+    #[test]
+    fn a_name_no_file_can_have_costs_no_tool_its_command() {
+        let too_long = "m".repeat(256);
+        for (name, command) in [
+            (".", "tool"),
+            ("..", "tool"),
+            (too_long.as_str(), &too_long[..255]),
+        ] {
+            let (store, ids) = store_with("unusable-name", &[name, "greet"]);
+            let dir = store
+                .sync_agent_bin("solver", &ids)
+                .unwrap_or_else(|e| panic!("{name:?}: {e}"));
+            assert_eq!(names_in(&dir), ["greet", command]);
+
+            for registered in [name, "greet"] {
+                store
+                    .create_file(registered, None, "sh", None, None)
+                    .unwrap_or_else(|e| panic!("{registered:?} after {name:?}: {e}"));
+            }
+            assert_eq!(names_in(&store.bin_dir()), ["greet", command]);
+            let _ = std::fs::remove_dir_all(store.config().root());
+        }
+    }
+
     /// A tool whose shim cannot be written is an error, and no other tool's loss: neither of one a
     /// running session already has nor of one that was enabled along with it.
     #[test]
     fn a_shim_that_cannot_be_written_costs_no_other_tool_its_own() {
-        // The longest file name there is room for, and one that is a character too long.
+        // The longest file name there is room for, and one that is a character too long. A name is
+        // cut before it gets to be the second, so that one is an id, which is what a tool with
+        // nothing usable in its name goes by.
         let (longest, unwritable) = ("a".repeat(255), "m".repeat(256));
-        let (store, ids) = store_with("failed-sync", &[&longest, &unwritable, "x", "z"]);
-        let before = [ids[0].clone(), ids[2].clone()];
-        let dir = store.sync_agent_bin("solver", &before).expect("agent bin");
+        let named = [
+            ("1", longest.as_str()),
+            (&unwritable, "!"),
+            ("3", "x"),
+            ("4", "z"),
+        ];
+        let tools = named.map(|(id, name)| Tool {
+            id: id.to_string(),
+            manifest: Manifest {
+                name: name.to_string(),
+                ..Manifest::default()
+            },
+            has_ui: false,
+        });
+        let store = scratch("failed-sync");
+        let dir = store.agent_bin_dir("solver");
+        let before = [tools[0].clone(), tools[2].clone()];
+        store.write_shims(&dir, &before).expect("first sync");
         assert_eq!(names_in(&dir), [longest.as_str(), "x"]);
 
-        assert!(matches!(
-            store.sync_agent_bin("solver", &ids),
-            Err(Error::Io(_))
-        ));
+        assert!(matches!(store.write_shims(&dir, &tools), Err(Error::Io(_))));
         assert_eq!(names_in(&dir), [longest.as_str(), "x", "z"]);
         let _ = std::fs::remove_dir_all(store.config().root());
     }

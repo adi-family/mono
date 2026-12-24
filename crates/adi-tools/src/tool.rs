@@ -10,6 +10,10 @@ pub const RUNTIME_SH: &str = "sh";
 /// TypeScript, run as `bun run <script> <args…>`.
 pub const RUNTIME_TS: &str = "ts";
 
+/// The longest name a file can have, in ASCII characters: the same on APFS, NTFS and the usual
+/// Linux file systems.
+const MAX_FILE_NAME: usize = 255;
+
 /// Map a stored/incoming `runtime` onto one this build understands, defaulting to [`RUNTIME_SH`]
 /// so an unknown value written by a newer build still runs as a shell script rather than failing.
 #[must_use]
@@ -138,7 +142,7 @@ impl Tool {
     }
 
     /// The `.bin` shim file name agents invoke this tool by — a filesystem-safe slug of its name,
-    /// falling back to the short id when the name has no usable characters.
+    /// falling back to the short id when the name has no usable characters, or only dots.
     #[must_use]
     pub fn bin_name(&self) -> String {
         let slug = bin_slug(self.display_name());
@@ -157,16 +161,23 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
     adi_config::validate_name(id, Error::InvalidId)
 }
 
-/// The leading segment of a uuid — enough to recognize a tool without its full id.
+/// The leading segment of a uuid — enough to recognize a tool without its full id. An id that
+/// starts with a dash has an empty one, and is taken whole.
 #[must_use]
 pub(crate) fn short_id(id: &str) -> String {
-    id.split('-').next().unwrap_or(id).to_string()
+    id.split('-')
+        .next()
+        .filter(|head| !head.is_empty())
+        .unwrap_or(id)
+        .to_string()
 }
 
 /// Fold a display name into a filesystem-safe `.bin` shim name: lowercased, whitespace and any
 /// character that isn't `[a-z0-9._-]` collapsed to a single `-`, with leading/trailing `-`
-/// trimmed. Two tools whose names slug to the same value collide in `.bin`; the store resolves
-/// that deterministically when it regenerates the directory.
+/// trimmed, and cut to the longest name a file can have. Empty when that leaves nothing, or nothing
+/// but dots: `.` and `..` are the `.bin` directory itself and the one above it, and one shim that
+/// can't be written fails the whole sync. Two tools whose names slug to the same value collide in
+/// `.bin`; the store resolves that deterministically when it regenerates the directory.
 #[must_use]
 pub(crate) fn bin_slug(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -181,7 +192,15 @@ pub(crate) fn bin_slug(name: &str) -> String {
             last_dash = true;
         }
     }
-    out.trim_matches('-').to_string()
+    let slug = out.trim_matches('-');
+    let slug = slug
+        .get(..MAX_FILE_NAME)
+        .unwrap_or(slug)
+        .trim_end_matches('-');
+    if slug.trim_matches('.').is_empty() {
+        return String::new();
+    }
+    slug.to_string()
 }
 
 #[cfg(test)]
@@ -230,19 +249,44 @@ mod tests {
         assert_eq!(bin_slug("!!!"), "");
     }
 
+    /// A conversation goes on using the command names it was told when it began, so a name that
+    /// makes a command has to go on making the same one.
+    #[test]
+    fn bin_slug_keeps_an_odd_name_that_makes_a_command() {
+        let longest = "a".repeat(255);
+        for name in [".env", "a.", "_", "._.", ".-.", &longest] {
+            assert_eq!(bin_slug(name), name);
+        }
+        // What is trimmed off takes none of the room.
+        assert_eq!(bin_slug(&format!("!{longest}!")), longest);
+    }
+
+    #[test]
+    fn bin_slug_cuts_a_name_too_long_for_a_file() {
+        assert_eq!(bin_slug(&"a".repeat(256)), "a".repeat(255));
+        // The dash the cut would leave at the end goes as well.
+        let words = format!("{} tail", "a".repeat(254));
+        assert_eq!(bin_slug(&words), "a".repeat(254));
+    }
+
     #[test]
     fn bin_name_falls_back_to_short_id_when_name_is_unusable() {
-        let tool = Tool {
+        let mut tool = Tool {
             id: "abcd1234-5678-90ab-cdef-1234567890ab".to_string(),
-            manifest: Manifest {
-                name: "!!!".to_string(),
-                ..Manifest::default()
-            },
+            manifest: Manifest::default(),
             has_ui: false,
         };
-        assert_eq!(tool.bin_name(), "abcd1234");
+        let long = ".".repeat(256);
+        for name in ["!!!", ".", "..", "...", "(..)", &long] {
+            tool.manifest.name = name.to_string();
+            assert_eq!(tool.bin_name(), "abcd1234", "{name:?}");
+        }
         assert!(!tool.is_archived());
         assert!(!tool.is_linked());
         assert_eq!(tool.runtime(), RUNTIME_SH);
+
+        // Nothing comes before the first dash of this one, and a shim can't be called nothing.
+        tool.id = "-x".to_string();
+        assert_eq!(tool.bin_name(), "-x");
     }
 }
