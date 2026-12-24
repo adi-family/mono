@@ -75,6 +75,7 @@ fn watchable(method: &str, path: &str, body: &str) -> Option<Duration> {
             | "/api/secrets"
             | "/api/settings/shared-assets"
             | "/api/tasks"
+            | "/api/tasks/comments"
             | "/api/tasks/conversations"
             | "/api/tasks/detail"
             | "/api/tools"

@@ -79,10 +79,24 @@ export interface TaskActivity {
   run_id?: string | null;
 }
 
+export interface TaskComment {
+  id: string;
+  task_id: string;
+  author?: string | null;
+  body: string;
+  created_at: number;
+}
+
+export interface TaskCommentsState {
+  id: string;
+  comments: TaskComment[];
+}
+
 export interface TaskDetailState {
   id: string;
   conversations: TaskConversation[];
   activity: TaskActivity[];
+  comments: TaskComment[];
 }
 
 export interface EnrichedTask {

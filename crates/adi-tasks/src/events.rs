@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::task::{TaskDeleted, TaskView};
+use crate::task::{TaskComment, TaskCommentDeleted, TaskDeleted, TaskView};
 
 /// `adi.tasks.created` — a task was created, carrying its resulting view.
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
@@ -119,6 +119,27 @@ impl Event for TaskGaveUp<'_> {
     const NAME: &'static str = "adi.tasks.gave_up";
 }
 
+/// `adi.tasks.commented` — a comment was posted on a task.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct TaskCommented<'a>(pub &'a TaskComment);
+
+impl<'a> TaskCommented<'a> {
+    /// Wrap the created comment without copying it.
+    #[must_use]
+    pub fn new(comment: &'a TaskComment) -> Self {
+        Self(comment)
+    }
+}
+
+impl Event for TaskCommented<'_> {
+    const NAME: &'static str = "adi.tasks.commented";
+}
+
+impl Event for TaskCommentDeleted {
+    const NAME: &'static str = "adi.tasks.comment_deleted";
+}
+
 /// The `adi.tasks.*` catalog entries, in reading order. Every mutation but `deleted` carries the
 /// resulting [`TaskView`]; `deleted` carries only the id via [`TaskDeleted`].
 #[must_use]
@@ -161,6 +182,16 @@ pub fn event_types() -> Vec<EventType> {
             "A task was permanently deleted (only its id survives).",
             serde_json::to_value(schemars::schema_for!(TaskDeleted)).unwrap_or(Value::Null),
             &TaskDeleted::new("t1"),
+        ),
+        EventType::of_event(
+            "A comment was added to a task.",
+            serde_json::to_value(schemars::schema_for!(TaskComment)).unwrap_or(Value::Null),
+            &TaskCommented::new(&TaskComment::example()),
+        ),
+        EventType::of_event(
+            "A comment was deleted from a task.",
+            serde_json::to_value(schemars::schema_for!(TaskCommentDeleted)).unwrap_or(Value::Null),
+            &TaskCommentDeleted::new("c1", "t1"),
         ),
     ]
 }

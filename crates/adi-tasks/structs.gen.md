@@ -4,14 +4,14 @@
 
 > The adi task tree: a persistent tree of work items (SQLite under ~/.adi/mono/tasks) with a minimal stored status and a computed effective status. Pure library.
 
-13 structs · 4 enums · 2 type aliases across 4 files.
+16 structs · 4 enums · 2 type aliases across 4 files.
 
 ## Index
 
 - [`src/error.rs`](#srcerrorrs) — `Result`, `Error`
-- [`src/events.rs`](#srceventsrs) — `TaskCreated`, `TaskUpdated`, `TaskCompleted`, `TaskArchived`, `TaskReopened`, `TaskGaveUp`
+- [`src/events.rs`](#srceventsrs) — `TaskCreated`, `TaskUpdated`, `TaskCompleted`, `TaskArchived`, `TaskReopened`, `TaskGaveUp`, `TaskCommented`
 - [`src/lib.rs`](#srclibrs) — `TaskSignatureRow`, `Tasks`
-- [`src/task.rs`](#srctaskrs) — `TaskStatus`, `EffectiveStatus`, `Task`, `TaskView`, `TaskDeleted`, `TasksDoc`, `NewTask`, `TaskPatch`, `ParentChange`
+- [`src/task.rs`](#srctaskrs) — `TaskStatus`, `EffectiveStatus`, `Task`, `TaskView`, `TaskDeleted`, `TaskComment`, `TaskCommentDeleted`, `TasksDoc`, `NewTask`, `TaskPatch`, `ParentChange`
 
 ---
 
@@ -45,6 +45,8 @@ pub enum Error {
     },
     DuplicateStepId(String),
     NotOpen(String),
+    CommentNotFound(String),
+    EmptyComment,
 }
 ```
 
@@ -110,6 +112,16 @@ pub struct TaskReopened<'a>(pub &'a TaskView);
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct TaskGaveUp<'a>(pub &'a TaskView);
+```
+
+### struct `TaskCommented`
+
+`adi.tasks.commented` — a comment was posted on a task.
+
+```rust
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct TaskCommented<'a>(pub &'a TaskComment);
 ```
 
 ---
@@ -232,6 +244,34 @@ The `adi.tasks.deleted` payload: only the id of the removed task — the task it
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TaskDeleted {
     pub id: String,
+}
+```
+
+### struct `TaskComment`
+
+One comment attached to a task — append-only discussion, root-cause notes, or status updates kept separate from the task's mutable `details` body.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskComment {
+    pub id: String,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub body: String,
+    pub created_at: u64,
+}
+```
+
+### struct `TaskCommentDeleted`
+
+The `adi.tasks.comment_deleted` payload: ids of the removed comment and its task.
+
+```rust
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TaskCommentDeleted {
+    pub id: String,
+    pub task_id: String,
 }
 ```
 

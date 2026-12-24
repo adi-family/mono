@@ -865,6 +865,7 @@ const SHARED_GETS: &[&str] = &[
     "/api/software",
     "/api/system",
     "/api/tasks",
+    "/api/tasks/comments",
     "/api/tasks/conversations",
     "/api/tasks/detail",
     "/api/tools",
@@ -1203,6 +1204,9 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
             handlers::fleet_dismiss_nickname(projects.config(), &req.body)
         }
         ("GET", "/api/tasks") => handlers::tasks(tasks),
+        ("GET", "/api/tasks/comments") => {
+            handlers::task_comments(tasks, req.query_param("id").as_deref().unwrap_or_default())
+        }
         ("GET", "/api/tasks/conversations") => handlers::task_conversations(tasks, agents),
         ("GET", "/api/tasks/detail") => handlers::task_detail(
             tasks,
@@ -1217,6 +1221,13 @@ fn dispatch(app: &App, req: &http::Request) -> Response {
         ("POST", "/api/tasks/delete") => handlers::delete_task(tasks, &req.body),
         ("POST", "/api/tasks/complete") => handlers::complete_task(tasks, &req.body),
         ("POST", "/api/tasks/give-up") => handlers::give_up_task(tasks, &req.body),
+        ("POST", "/api/tasks/comments/add") => handlers::add_task_comment(
+            tasks,
+            &req.body,
+            req.header("x-adi-fleet-user")
+                .or_else(|| req.header("x-adi-fleet-peer")),
+        ),
+        ("POST", "/api/tasks/comments/delete") => handlers::delete_task_comment(tasks, &req.body),
         ("GET", "/api/tools") => handlers::tools(tools),
         ("POST", "/api/tools/create") => handlers::create_tool(tools, &req.body),
         ("POST", "/api/tools/link") => handlers::link_tool(tools, &req.body),

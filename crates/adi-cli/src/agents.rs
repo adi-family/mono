@@ -400,8 +400,13 @@ pub(crate) enum AgentsCommand {
         #[arg(long)]
         ask: Option<String>,
     },
-    /// Stop a running agent using its executor's lifecycle.
-    Stop { name: String },
+    /// Stop a running agent (one run with `--run-id`, or all live runs of the agent if omitted).
+    Stop {
+        name: String,
+        /// Stop only this specific run id instead of every live run of the agent.
+        #[arg(long)]
+        run_id: Option<String>,
+    },
     /// Delete an agent definition.
     Rm { name: String },
     /// Delete an agent definition.
@@ -1090,8 +1095,19 @@ pub(crate) fn run_agents(adi: Adi, command: AgentsCommand) -> Result<(), String>
                 }
             }
         }
-        AgentsCommand::Stop { name } => {
-            if store.stop(&name).map_err(|e| e.to_string())? {
+        AgentsCommand::Stop { name, run_id } => {
+            if let Some(run_id) = run_id {
+                if store.stop_run(&name, &run_id).map_err(|e| e.to_string())? {
+                    store.push_event_for_caller(
+                        format!("Agent {name} run {run_id} stopped"),
+                        "agent.stopped",
+                        serde_json::json!({ "agent": name, "run_id": run_id }),
+                    );
+                    println!("Stopped agent {name} run {run_id}.");
+                } else {
+                    println!("Agent {name} run {run_id} wasn't running.");
+                }
+            } else if store.stop(&name).map_err(|e| e.to_string())? {
                 store.push_event_for_caller(
                     format!("Agent {name} stopped"),
                     "agent.stopped",

@@ -275,6 +275,9 @@ fn fold_outcome(row: &mut DispatchRow, info: &RunInfo) {
         .and_then(|o| o.terminal_reason.as_deref())
     {
         None | Some("api_error") => {}
+        // Process vanished mid-turn without a verdict (kill / restart / OOM, ADI-46): same
+        // platform-lost treatment as `None` so it doesn't burn the task's retry budget.
+        Some(reason) if reason == crate::EXITED_WITHOUT_RESULT => {}
         // Neither ever reached an engine: `launch_failed` means `send` ran and said why,
         // `launch_lost` means the launcher died before `send` was even called. Both are the
         // platform failing to start the task rather than the task itself failing, so both are

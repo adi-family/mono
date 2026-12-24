@@ -1,7 +1,9 @@
 import {
+  AddTaskCommentDocument,
   ArchiveTaskDocument,
   CompleteTaskDocument,
   CreateTaskDocument,
+  DeleteTaskCommentDocument,
   DeleteTaskDocument,
   GiveUpTaskDocument,
   ProjectsDocument,
@@ -21,6 +23,8 @@ import { graphqlRequest, isRemoteGraphqlUnavailable } from "../graphql-client";
 import { loadSettingsProjects, type SettingsProject } from "../settings-api";
 import type {
   NewTaskInput,
+  TaskComment,
+  TaskCommentsState,
   TaskConversationsState,
   TaskDetailState,
   TaskRow,
@@ -144,6 +148,13 @@ export function mapTaskDetail(data: TaskDetailQuery): TaskDetailState {
       agent: a.agent,
       run_id: a.runId,
     })),
+    comments: (taskDetail.comments ?? []).map((c) => ({
+      id: c.id,
+      task_id: c.taskId,
+      author: c.author,
+      body: c.body,
+      created_at: c.createdAt,
+    })),
   };
 }
 
@@ -223,15 +234,21 @@ export const loadTaskDetail =
     } catch (cause) {
       if (isRemoteGraphqlUnavailable(source, cause)) {
         try {
-          return await tasksRequest<TaskDetailState>(
+          const rest = await tasksRequest<Partial<TaskDetailState> & { id: string }>(
             source,
             `/tasks/detail?id=${encodeURIComponent(id)}`,
             undefined,
             signal,
           );
+          return {
+            id: rest.id,
+            conversations: rest.conversations ?? [],
+            activity: rest.activity ?? [],
+            comments: rest.comments ?? [],
+          };
         } catch (restCause) {
           if (restCause instanceof TasksApiError && restCause.status === 404) {
-            return { id, conversations: [], activity: [] };
+            return { id, conversations: [], activity: [], comments: [] };
           }
           throw restCause;
         }
@@ -345,6 +362,64 @@ export async function deleteTask(source: string | undefined, id: string): Promis
   } catch (cause) {
     if (isRemoteGraphqlUnavailable(source, cause)) {
       return tasksRequest<TasksState>(source, "/tasks/delete", { id });
+    }
+    throw cause;
+  }
+}
+
+export async function addTaskComment(
+  source: string | undefined,
+  id: string,
+  body: string,
+  author?: string,
+): Promise<TaskComment[]> {
+  try {
+    const data = await graphqlRequest(
+      source,
+      AddTaskCommentDocument,
+      author ? { id, body, author } : { id, body },
+    );
+    return data.addTaskComment.map((c) => ({
+      id: c.id,
+      task_id: c.taskId,
+      author: c.author,
+      body: c.body,
+      created_at: c.createdAt,
+    }));
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      const res = await tasksRequest<TaskCommentsState>(source, "/tasks/comments/add", {
+        id,
+        body,
+        ...(author ? { author } : {}),
+      });
+      return res.comments;
+    }
+    throw cause;
+  }
+}
+
+export async function deleteTaskComment(
+  source: string | undefined,
+  id: string,
+  commentId: string,
+): Promise<TaskComment[]> {
+  try {
+    const data = await graphqlRequest(source, DeleteTaskCommentDocument, { id, commentId });
+    return data.deleteTaskComment.map((c) => ({
+      id: c.id,
+      task_id: c.taskId,
+      author: c.author,
+      body: c.body,
+      created_at: c.createdAt,
+    }));
+  } catch (cause) {
+    if (isRemoteGraphqlUnavailable(source, cause)) {
+      const res = await tasksRequest<TaskCommentsState>(source, "/tasks/comments/delete", {
+        id,
+        comment_id: commentId,
+      });
+      return res.comments;
     }
     throw cause;
   }

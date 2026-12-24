@@ -550,6 +550,91 @@ fn a_note_that_could_not_be_embedded_is_still_stored_and_says_so() {
     assert_eq!(fixed.search(&[id], "body", 5).expect("search").len(), 1);
 }
 
+/// ADI-50: retrying `edit` with identical text on an unembedded note heals its missing embedding
+/// rather than silently returning `embedded: false, embed_error: None`.
+#[test]
+fn retrying_edit_on_unembedded_note_heals_embedding() {
+    let (dir, _) = store();
+    let broken = KnowledgeStore::with_config(Config::with_root(dir.path()))
+        .with_embedder(Arc::new(BrokenEmbedder));
+    let id = base("global/notes");
+    broken.ensure_base(&id).expect("ensure");
+
+    let initial = broken
+        .add(&id, NewKnowledge::new("Handoff", "shared contract"))
+        .expect("add");
+    assert!(!initial.embedded);
+
+    // Retry the exact same edit once the embedder is back: must embed instead of short-circuiting.
+    let working = KnowledgeStore::with_config(Config::with_root(dir.path()))
+        .with_embedder(Arc::new(HashEmbedder));
+    let retried = working
+        .update(
+            &id,
+            "handoff",
+            KnowledgePatch {
+                body: Some("shared contract".into()),
+                ..KnowledgePatch::default()
+            },
+        )
+        .expect("retry update");
+    assert!(retried.embedded, "retry should heal missing embedding");
+    assert!(retried.embed_error.is_none());
+    assert_eq!(
+        working
+            .search(&[id], "shared contract", 5)
+            .expect("search")
+            .len(),
+        1
+    );
+}
+
+/// ADI-50: embedding runs BEFORE mutating storage, so an abrupt interruption during embedding
+/// leaves the prior note text and vectors intact.
+#[test]
+fn edit_embeds_before_touching_storage_so_interruption_leaves_prior_note_intact() {
+    #[derive(Debug)]
+    struct PanickingEmbedder;
+    impl Embedder for PanickingEmbedder {
+        fn embed(&self, _texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+            panic!("simulated timeout/kill during embedding");
+        }
+        fn dimensions(&self) -> u32 {
+            8
+        }
+        fn model_name(&self) -> &str {
+            "panic-model"
+        }
+    }
+
+    let (dir, store) = store();
+    let id = base("global/notes");
+    store.ensure_base(&id).expect("ensure");
+    store
+        .add(&id, NewKnowledge::new("Contract", "alpha alpha"))
+        .expect("add");
+
+    let interrupted = KnowledgeStore::with_config(Config::with_root(dir.path()))
+        .with_embedder(Arc::new(PanickingEmbedder));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = interrupted.update(
+            &id,
+            "contract",
+            KnowledgePatch {
+                body: Some("beta beta".into()),
+                ..KnowledgePatch::default()
+            },
+        );
+    }));
+    assert!(res.is_err(), "embedder panic should abort before write");
+
+    // Prior text AND prior vectors must both still be intact and searchable.
+    let note = store.get(&id, "contract").expect("get").expect("present");
+    assert_eq!(note.body, "alpha alpha");
+    assert!(note.is_embedded());
+    assert_eq!(store.search(&[id], "alpha", 5).expect("search").len(), 1);
+}
+
 #[test]
 fn re_embedding_an_up_to_date_base_embeds_nothing() {
     let (dir, _) = store();

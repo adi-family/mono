@@ -1,7 +1,7 @@
 import { findAdiRefMatches, type AdiRef } from "../adi-refs";
 import type { Agent } from "../app-chat";
 import { isLaunchable } from "../app-chat-model";
-import type { TaskActivity, TaskConversation } from "./types";
+import type { TaskActivity, TaskComment, TaskConversation } from "./types";
 
 export type TaskFeedItem =
   | {
@@ -9,6 +9,12 @@ export type TaskFeedItem =
       key: string;
       atMs: number;
       conversation: TaskConversation;
+    }
+  | {
+      type: "comment";
+      key: string;
+      atMs: number;
+      comment: TaskComment;
     }
   | {
       type: "event";
@@ -30,6 +36,7 @@ export function buildTaskFeedItems(
   conversations: readonly TaskConversation[],
   activity: readonly TaskActivity[],
   optimisticConversations: readonly TaskConversation[] = [],
+  comments: readonly TaskComment[] = [],
 ): TaskFeedItem[] {
   const byRun = new Map<string, TaskConversation>();
   for (const conv of conversations) {
@@ -50,6 +57,15 @@ export function buildTaskFeedItems(
       key: `conv:${key}`,
       atMs: toMillis(conv.last_activity),
       conversation: conv,
+    });
+  }
+
+  for (const comment of comments) {
+    items.push({
+      type: "comment",
+      key: `comment:${comment.id}`,
+      atMs: toMillis(comment.created_at),
+      comment,
     });
   }
 

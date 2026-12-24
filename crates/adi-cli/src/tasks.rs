@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use adi_core::{Adi, TaskPatch, TaskView};
+use adi_core::{Adi, TaskComment, TaskPatch, TaskView};
 use clap::Subcommand;
 
 use crate::format::{parse_effective_status_opt, parse_task_status_opt, print_json};
@@ -121,6 +121,24 @@ pub(crate) enum TasksCommand {
     Rm { id: String },
     /// Permanently delete a task.
     Delete { id: String },
+    /// Add a comment to a task. Pass `-` as body to read from stdin.
+    Comment {
+        id: String,
+        body: String,
+        /// Optional author label (defaults to `$ADI_AGENT` when running inside an agent).
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List comments attached to a task.
+    Comments {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete one comment from a task.
+    CommentRm { id: String, comment_id: String },
     /// Help written for a language model rather than for a person. Bare `llm` prints it too.
     Llm(crate::llm_help::LlmHelp),
 }
@@ -178,7 +196,8 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
             if json {
                 print_json(&task);
             } else {
-                print_task_show(&task);
+                let comments = store.list_comments(&id).unwrap_or_default();
+                print_task_show(&task, &comments);
             }
         }
         TasksCommand::Edit {
@@ -273,6 +292,65 @@ pub(crate) fn run_tasks(adi: Adi, command: TasksCommand) -> Result<(), String> {
             );
             println!("Deleted task {id}.");
         }
+        TasksCommand::Comment {
+            id,
+            body,
+            author,
+            json,
+        } => {
+            let body = if body == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("couldn't read comment body from stdin: {e}"))?;
+                buf
+            } else {
+                body
+            };
+            let author = author.or_else(|| {
+                std::env::var("ADI_AGENT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let comment = store
+                .add_comment(&id, body, author)
+                .map_err(|e| e.to_string())?;
+            adi.agents().push_event_for_caller(
+                format!("Comment {} added to task {id}", comment.id),
+                "task.commented",
+                serde_json::json!({ "id": id, "comment_id": comment.id }),
+            );
+            if json {
+                print_json(&comment);
+            } else {
+                println!("Added comment {} to task {id}.", comment.id);
+                print_comment(&comment);
+            }
+        }
+        TasksCommand::Comments { id, json } => {
+            let comments = store.list_comments(&id).map_err(|e| e.to_string())?;
+            if json {
+                print_json(&comments);
+            } else if comments.is_empty() {
+                println!("No comments on task {id}.");
+            } else {
+                for comment in &comments {
+                    print_comment(comment);
+                }
+            }
+        }
+        TasksCommand::CommentRm { id, comment_id } => {
+            store
+                .delete_comment(&id, &comment_id)
+                .map_err(|e| e.to_string())?;
+            adi.agents().push_event_for_caller(
+                format!("Comment {comment_id} deleted from task {id}"),
+                "task.comment_deleted",
+                serde_json::json!({ "id": id, "comment_id": comment_id }),
+            );
+            println!("Deleted comment {comment_id} from task {id}.");
+        }
     }
     Ok(())
 }
@@ -365,8 +443,9 @@ fn task_meta_line(task: &TaskView) -> String {
 }
 
 /// Print a task the way `tasks show` does: the compact summary, then its instructions, its
-/// input, the output shape a result must satisfy, and the exact commands to finish or give up.
-fn print_task_show(task: &TaskView) {
+/// input, the output shape a result must satisfy, any comments, and the exact commands to finish
+/// or give up.
+fn print_task_show(task: &TaskView, comments: &[TaskComment]) {
     print_task(task);
     println!();
     println!("Instructions:");
@@ -384,6 +463,13 @@ fn print_task_show(task: &TaskView) {
         println!("Required output shape:");
         print_indented_json(schema);
     }
+    if !comments.is_empty() {
+        println!();
+        println!("Comments ({}):", comments.len());
+        for comment in comments {
+            print_comment(comment);
+        }
+    }
     println!();
     println!("To finish:");
     if task.task.output_schema.is_some() {
@@ -399,6 +485,14 @@ fn print_task_show(task: &TaskView) {
         "  adi-mono tasks give-up {} --reason \"<why>\"",
         task.task.id
     );
+}
+
+fn print_comment(comment: &TaskComment) {
+    let who = comment.author.as_deref().unwrap_or("anonymous");
+    println!("  [{}] {} (unix {}):", comment.id, who, comment.created_at);
+    for line in comment.body.lines() {
+        println!("    {line}");
+    }
 }
 
 /// Pretty-print `value` indented two spaces, for the blocks `print_task_show` shows under

@@ -1,10 +1,13 @@
 use adi_agents::Agents;
 use adi_events::Events;
-use adi_tasks::{Error as TaskStoreError, NewTask as StoreNewTask, TaskPatch, TaskView, Tasks};
+use adi_tasks::{
+    Error as TaskStoreError, NewTask as StoreNewTask, TaskComment, TaskPatch, TaskView, Tasks,
+};
 
 use crate::types::{
-    CompleteTask, GiveUpTask, NewTask, TaskActivityDto, TaskConversationDto,
-    TaskConversationsState, TaskDetailState, TaskRef, TaskRow, TasksState, UpdateTask,
+    AddTaskComment, CompleteTask, DeleteTaskComment, GiveUpTask, NewTask, TaskActivityDto,
+    TaskCommentDto, TaskCommentsState, TaskConversationDto, TaskConversationsState,
+    TaskDetailState, TaskRef, TaskRow, TasksState, UpdateTask,
 };
 
 use super::response::{FromBody, Response, error, mutate, ok_json};
@@ -239,13 +242,99 @@ pub fn task_detail_state(
         });
     }
 
+    let comments: Vec<TaskCommentDto> = store
+        .list_comments(id)?
+        .into_iter()
+        .map(task_comment_dto)
+        .collect();
+
     activity.sort_by(|a, b| a.at.cmp(&b.at));
 
     Ok(TaskDetailState {
         id: id.to_string(),
         conversations,
         activity,
+        comments,
     })
+}
+
+/// `GET /api/tasks/comments?id=<id>` — comments attached to one task in chronological order.
+#[must_use]
+pub fn task_comments(store: &Tasks, id: &str) -> Response {
+    let id = id.trim();
+    if id.is_empty() {
+        return error(400, "query parameter `id` is required");
+    }
+    match task_comments_state(store, id) {
+        Ok(state) => ok_json(&state),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// Comments for one task as data, shared by REST and GraphQL.
+///
+/// # Errors
+/// Whatever [`Tasks::list_comments`] returns.
+pub fn task_comments_state(store: &Tasks, id: &str) -> Result<TaskCommentsState, TaskStoreError> {
+    let comments = store
+        .list_comments(id)?
+        .into_iter()
+        .map(task_comment_dto)
+        .collect();
+    Ok(TaskCommentsState {
+        id: id.to_string(),
+        comments,
+    })
+}
+
+/// `POST /api/tasks/comments/add` — append a comment to a task and return the fresh comment list.
+#[must_use]
+pub fn add_task_comment(store: &Tasks, body: &[u8], default_author: Option<&str>) -> Response {
+    let req = match serde_json::from_slice::<AddTaskComment>(body) {
+        Ok(r) if r.is_complete() => r,
+        _ => return error(400, AddTaskComment::EXPECTED),
+    };
+    let id = req.id.trim().to_string();
+    let author = req
+        .author
+        .and_then(|a| {
+            let trimmed = a.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .or_else(|| {
+            default_author
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+    match store.add_comment(&id, req.body, author) {
+        Ok(_) => task_comments(store, &id),
+        Err(e) => Response::from(&e),
+    }
+}
+
+/// `POST /api/tasks/comments/delete` — remove a comment from a task and return the fresh list.
+#[must_use]
+pub fn delete_task_comment(store: &Tasks, body: &[u8]) -> Response {
+    let req = match serde_json::from_slice::<DeleteTaskComment>(body) {
+        Ok(r) if r.is_complete() => r,
+        _ => return error(400, DeleteTaskComment::EXPECTED),
+    };
+    let id = req.id.trim().to_string();
+    match store.delete_comment(&id, req.comment_id.trim()) {
+        Ok(()) => task_comments(store, &id),
+        Err(e) => Response::from(&e),
+    }
+}
+
+pub(crate) fn task_comment_dto(c: TaskComment) -> TaskCommentDto {
+    TaskCommentDto {
+        id: c.id,
+        task_id: c.task_id,
+        author: c.author,
+        body: c.body,
+        created_at: c.created_at,
+    }
 }
 
 /// `POST /api/tasks/archive` — archive a task (stored status `archived`), then report the fresh
@@ -337,12 +426,13 @@ pub(crate) fn task_row(view: &TaskView) -> TaskRow {
 impl From<&TaskStoreError> for Response {
     fn from(e: &TaskStoreError) -> Self {
         let status = match e {
-            TaskStoreError::NotFound(_) => 404,
+            TaskStoreError::NotFound(_) | TaskStoreError::CommentNotFound(_) => 404,
             TaskStoreError::ParentMissing(_)
             | TaskStoreError::Cycle
             | TaskStoreError::InvalidOutputSchema(_)
             | TaskStoreError::ResultRequired
-            | TaskStoreError::ResultInvalid { .. } => 400,
+            | TaskStoreError::ResultInvalid { .. }
+            | TaskStoreError::EmptyComment => 400,
             TaskStoreError::ReopenFirst
             | TaskStoreError::DuplicateStepId(_)
             | TaskStoreError::NotOpen(_) => 409,
@@ -392,6 +482,24 @@ impl FromBody for GiveUpTask {
 
     fn is_complete(&self) -> bool {
         !self.id.trim().is_empty() && !self.reason.trim().is_empty()
+    }
+}
+
+impl FromBody for AddTaskComment {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"id\": \"…\", \"body\": \"…\" } with both non-empty";
+
+    fn is_complete(&self) -> bool {
+        !self.id.trim().is_empty() && !self.body.trim().is_empty()
+    }
+}
+
+impl FromBody for DeleteTaskComment {
+    const EXPECTED: &'static str =
+        "expected JSON body { \"id\": \"…\", \"comment_id\": \"…\" } with both non-empty";
+
+    fn is_complete(&self) -> bool {
+        !self.id.trim().is_empty() && !self.comment_id.trim().is_empty()
     }
 }
 

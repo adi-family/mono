@@ -579,8 +579,7 @@ impl KnowledgeStore {
         if let Some(existing) = backend.get(&note.id)? {
             note.created_at = existing.created_at;
         }
-        backend.put(&note)?;
-        Ok(self.embed_note(&*backend, base, note))
+        self.embed_and_put(&*backend, base, note)
     }
 
     /// One note, or `None`.
@@ -633,19 +632,23 @@ impl KnowledgeStore {
 
         note.content_hash = content_hash(&note.embed_text());
         if note == existing {
-            // Nothing moved. Don't bump `updated_at` — an edit that changed nothing is not an
-            // edit, and a listing sorted by recency should not reorder because someone looked.
-            return Ok(self.saved(base, note));
+            if existing.is_embedded() {
+                // Nothing moved and vectors are present. Don't bump `updated_at` — an edit that
+                // changed nothing is not an edit, and a listing sorted by recency should not
+                // reorder because someone looked.
+                return Ok(self.saved(base, note));
+            }
+            // Retrying an edit on an unembedded note heals the missing embedding instead of
+            // silently succeeding with `embedded: false, embed_error: None` (ADI-50).
+            return self.embed_and_put(&*backend, base, note);
         }
         note.updated_at = now_unix();
-        if note.content_hash == existing.content_hash {
-            // The embedded text is untouched, so the vectors still describe it: carry them.
+        if note.content_hash == existing.content_hash && existing.is_embedded() {
+            // The embedded text is untouched and vectors exist, so they still describe it: carry them.
             backend.put(&note)?;
             return Ok(self.saved(base, note));
         }
-        note.embedding = EmbeddingState::default();
-        backend.put(&note)?;
-        Ok(self.embed_note(&*backend, base, note))
+        self.embed_and_put(&*backend, base, note)
     }
 
     /// Delete a note. `false` if it wasn't there.
@@ -796,26 +799,37 @@ impl KnowledgeStore {
 
     // ------------------------------------------------------------- internals
 
-    /// Embed one note straight after it was written, folding failure into the result.
-    fn embed_note(&self, backend: &dyn Backend, base: &BaseId, mut note: Knowledge) -> Saved {
-        let outcome = self
+    /// Compute embeddings BEFORE writing to storage, then commit note + vectors atomically in
+    /// one backend operation (ADI-50).
+    ///
+    /// Ordering embed-before-write ensures that if the process is timed out, killed, or OOM'd
+    /// while waiting on an embedder, nothing has been mutated in SQLite — old text and old
+    /// vectors remain intact and exit status agrees with whether a write happened. If the
+    /// embedder returns a clean error, the note is still stored unembedded and `embed_error` is
+    /// populated so callers know to re-embed.
+    fn embed_and_put(
+        &self,
+        backend: &dyn Backend,
+        base: &BaseId,
+        mut note: Knowledge,
+    ) -> Result<Saved> {
+        let embedded = self
             .embedder
             .get()
-            .and_then(|embedder| embed_chunks(&*embedder, &note))
-            .and_then(|(state, vectors)| {
-                backend.set_vectors(&note.id, &state, &vectors)?;
-                Ok(state)
-            });
-        match outcome {
-            Ok(state) => {
+            .and_then(|embedder| embed_chunks(&*embedder, &note));
+        match embedded {
+            Ok((state, vectors)) => {
                 note.embedding = state;
-                self.saved(base, note)
+                backend.put_with_vectors(&note, Some(&vectors))?;
+                Ok(self.saved(base, note))
             }
             Err(e) => {
+                note.embedding = EmbeddingState::default();
+                backend.put_with_vectors(&note, None)?;
                 tracing::warn!(id = %note.id, base = %base, error = %e, "stored unembedded");
                 let mut saved = self.saved(base, note);
                 saved.embed_error = Some(e.to_string());
-                saved
+                Ok(saved)
             }
         }
     }

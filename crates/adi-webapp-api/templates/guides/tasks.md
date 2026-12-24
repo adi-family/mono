@@ -8,6 +8,7 @@ the user agree on, so progress survives across runs.
 - Create: `POST /api/tasks/create` (`{ "title", "project", "parent", "tag", "details" }`).
   `project` and `parent` are optional ids — a task can belong to a project and nest under
   another task.
+- Comments: `{{cli}} tasks comment <id> "<body>"` / `{{cli}} tasks comments <id>`, or `GET /api/tasks/comments?id=<id>` · `POST /api/tasks/comments/add` · `/comments/delete`.
 - Close / reopen / archive / delete: `POST /api/tasks/archive` · `/reopen` · `/delete`.
 
 ## Notes

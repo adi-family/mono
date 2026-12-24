@@ -104,7 +104,8 @@ pub use adi_hooks::{
 };
 
 pub use adi_tasks::{
-    EffectiveStatus, Error as TasksError, NewTask, TaskPatch, TaskStatus, TaskView, Tasks,
+    EffectiveStatus, Error as TasksError, NewTask, TaskComment, TaskPatch, TaskStatus, TaskView,
+    Tasks,
 };
 
 pub use adi_tools::{

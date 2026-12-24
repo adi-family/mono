@@ -1265,12 +1265,49 @@ pub struct TaskActivityDto {
     pub run_id: Option<String>,
 }
 
-/// `GET /api/tasks/detail?id=<id>` — linked conversations and activity timeline for one task.
+/// One comment attached to a task, for `GET /api/tasks/detail` and `GET /api/tasks/comments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCommentDto {
+    pub id: String,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub body: String,
+    /// Unix seconds when the comment was created.
+    pub created_at: u64,
+}
+
+/// `GET /api/tasks/comments?id=<id>` — comments on one task in chronological order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCommentsState {
+    pub id: String,
+    pub comments: Vec<TaskCommentDto>,
+}
+
+/// Request body for `POST /api/tasks/comments/add`. Returns a fresh [`TaskCommentsState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddTaskComment {
+    pub id: String,
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+/// Request body for `POST /api/tasks/comments/delete`. Returns a fresh [`TaskCommentsState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteTaskComment {
+    pub id: String,
+    pub comment_id: String,
+}
+
+/// `GET /api/tasks/detail?id=<id>` — linked conversations, comments, and activity timeline for one task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDetailState {
     pub id: String,
     pub conversations: Vec<TaskConversationDto>,
     pub activity: Vec<TaskActivityDto>,
+    #[serde(default)]
+    pub comments: Vec<TaskCommentDto>,
 }
 
 /// Request body naming one task — `POST /api/tasks/archive` and `POST /api/tasks/reopen`. Both

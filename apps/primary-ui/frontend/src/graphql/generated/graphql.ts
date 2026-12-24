@@ -1539,7 +1539,28 @@ export type TaskDetailQuery = {
       agent: string | null;
       runId: string | null;
     }>;
+    comments: Array<{
+      id: string;
+      taskId: string;
+      author: string | null;
+      body: string;
+      createdAt: number;
+    }>;
   };
+};
+
+export type TaskCommentsQueryVariables = Exact<{
+  id: string;
+}>;
+
+export type TaskCommentsQuery = {
+  taskComments: Array<{
+    id: string;
+    taskId: string;
+    author: string | null;
+    body: string;
+    createdAt: number;
+  }>;
 };
 
 export type CreateTaskMutationVariables = Exact<{
@@ -1738,6 +1759,37 @@ export type DeleteTaskMutation = {
     result: unknown;
     giveUpReason: string | null;
     workflowRun: string | null;
+  }>;
+};
+
+export type AddTaskCommentMutationVariables = Exact<{
+  id: string;
+  body: string;
+  author?: string | null | undefined;
+}>;
+
+export type AddTaskCommentMutation = {
+  addTaskComment: Array<{
+    id: string;
+    taskId: string;
+    author: string | null;
+    body: string;
+    createdAt: number;
+  }>;
+};
+
+export type DeleteTaskCommentMutationVariables = Exact<{
+  id: string;
+  commentId: string;
+}>;
+
+export type DeleteTaskCommentMutation = {
+  deleteTaskComment: Array<{
+    id: string;
+    taskId: string;
+    author: string | null;
+    body: string;
+    createdAt: number;
   }>;
 };
 
@@ -3263,9 +3315,27 @@ export const TaskDetailDocument = new TypedDocumentString(`
       agent
       runId
     }
+    comments {
+      id
+      taskId
+      author
+      body
+      createdAt
+    }
   }
 }
     `) as unknown as TypedDocumentString<TaskDetailQuery, TaskDetailQueryVariables>;
+export const TaskCommentsDocument = new TypedDocumentString(`
+    query TaskComments($id: String!) {
+  taskComments(id: $id) {
+    id
+    taskId
+    author
+    body
+    createdAt
+  }
+}
+    `) as unknown as TypedDocumentString<TaskCommentsQuery, TaskCommentsQueryVariables>;
 export const CreateTaskDocument = new TypedDocumentString(`
     mutation CreateTask($input: CreateTaskInput!) {
   createTask(input: $input) {
@@ -3455,3 +3525,28 @@ export const DeleteTaskDocument = new TypedDocumentString(`
   giveUpReason
   workflowRun
 }`) as unknown as TypedDocumentString<DeleteTaskMutation, DeleteTaskMutationVariables>;
+export const AddTaskCommentDocument = new TypedDocumentString(`
+    mutation AddTaskComment($id: String!, $body: String!, $author: String) {
+  addTaskComment(id: $id, body: $body, author: $author) {
+    id
+    taskId
+    author
+    body
+    createdAt
+  }
+}
+    `) as unknown as TypedDocumentString<AddTaskCommentMutation, AddTaskCommentMutationVariables>;
+export const DeleteTaskCommentDocument = new TypedDocumentString(`
+    mutation DeleteTaskComment($id: String!, $commentId: String!) {
+  deleteTaskComment(id: $id, commentId: $commentId) {
+    id
+    taskId
+    author
+    body
+    createdAt
+  }
+}
+    `) as unknown as TypedDocumentString<
+  DeleteTaskCommentMutation,
+  DeleteTaskCommentMutationVariables
+>;

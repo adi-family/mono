@@ -34,6 +34,10 @@ pub enum Error {
     DuplicateStepId(String),
     /// Tried to give up on a task that is not open (already `done` or `archived`).
     NotOpen(String),
+    /// No comment with this id on the given task.
+    CommentNotFound(String),
+    /// Tried to post a blank comment.
+    EmptyComment,
 }
 
 impl From<anyhow::Error> for Error {
@@ -66,6 +70,8 @@ impl fmt::Display for Error {
                 write!(f, "step {step_id:?} already exists for this run")
             }
             Error::NotOpen(status) => write!(f, "task is {status}; cannot give up on it"),
+            Error::CommentNotFound(id) => write!(f, "no comment with id {id:?}"),
+            Error::EmptyComment => write!(f, "comment body cannot be empty"),
         }
     }
 }

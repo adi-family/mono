@@ -51,6 +51,17 @@ pub trait Backend: std::fmt::Debug + Send + Sync {
     /// alone (a new `source`, say) keeps its vectors instead of paying to make them again.
     fn put(&self, note: &Knowledge) -> Result<()>;
 
+    /// Atomically insert or replace a note together with its chunk vectors (or clear its vectors
+    /// when `vectors` is `None`). Backends backed by a transactional store override this so text,
+    /// FTS, and vectors commit together in one transaction (ADI-50).
+    fn put_with_vectors(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<()> {
+        self.put(note)?;
+        if let Some(vectors) = vectors {
+            self.set_vectors(&note.id, &note.embedding, vectors)?;
+        }
+        Ok(())
+    }
+
     /// One note by id, or `None`.
     fn get(&self, id: &str) -> Result<Option<Knowledge>>;
 

@@ -121,21 +121,13 @@ impl SqliteBackend {
             .lock()
             .map_err(|e| Error::Backend(format!("knowledge base lock poisoned: {e}")))
     }
-}
 
-impl Backend for SqliteBackend {
-    fn provider(&self) -> &str {
-        SQLITE
-    }
-
-    fn put(&self, note: &Knowledge) -> Result<()> {
+    /// Upsert the note, update FTS, and optionally replace its vectors in one SQLite transaction.
+    /// When `vectors` is `Some(vecs)`, vectors are inserted atomically alongside the note; when
+    /// `vectors` is `None` and `note.embedding.hash.is_none()`, any stale vectors are deleted.
+    fn put_inner(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<()> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
-        // The contract: an empty embedding state means the vectors are no longer valid. Doing
-        // the delete *here* is what makes it impossible for a row to outlive its vectors' truth.
-        if note.embedding.hash.is_none() {
-            tx.execute("delete from vectors where note_id = ?1", params![note.id])?;
-        }
         tx.execute(
             "insert into notes (id, title, body, tags, source, content_hash,
                                 embed_model, embed_hash, chunks, dimensions, created_at, updated_at)
@@ -161,6 +153,18 @@ impl Backend for SqliteBackend {
                 note.updated_at,
             ],
         )?;
+        if let Some(vectors) = vectors {
+            tx.execute("delete from vectors where note_id = ?1", params![note.id])?;
+            let mut insert =
+                tx.prepare("insert into vectors (note_id, chunk, vector) values (?1, ?2, ?3)")?;
+            for (ix, vector) in vectors.iter().enumerate() {
+                insert.execute(params![note.id, ix as i64, encode_vector(vector)])?;
+            }
+        } else if note.embedding.hash.is_none() {
+            // The contract: an empty embedding state means the vectors are no longer valid. Doing
+            // the delete *here* is what makes it impossible for a row to outlive its vectors' truth.
+            tx.execute("delete from vectors where note_id = ?1", params![note.id])?;
+        }
         tx.execute("delete from notes_fts where id = ?1", params![note.id])?;
         tx.execute(
             "insert into notes_fts (id, title, body, tags) values (?1, ?2, ?3, ?4)",
@@ -168,6 +172,20 @@ impl Backend for SqliteBackend {
         )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+impl Backend for SqliteBackend {
+    fn provider(&self) -> &str {
+        SQLITE
+    }
+
+    fn put(&self, note: &Knowledge) -> Result<()> {
+        self.put_inner(note, None)
+    }
+
+    fn put_with_vectors(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<()> {
+        self.put_inner(note, vectors)
     }
 
     fn get(&self, id: &str) -> Result<Option<Knowledge>> {

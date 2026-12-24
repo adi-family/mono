@@ -416,6 +416,42 @@ export function createClient(options: SdkOptions = {}) {
         },
       );
     },
+
+    /** List comments attached to a task. */
+    async comments<T = unknown>(id: string): Promise<T> {
+      return withFallback(
+        () => request<T>("GET", `/api/tasks/comments?id=${encodeURIComponent(id)}`),
+        () => runCliJson<T>(["tasks", "comments", id, "--json"]),
+      );
+    },
+
+    /** Append a comment to a task. */
+    async comment<T = unknown>(id: string, body: string, author?: string): Promise<T> {
+      return withFallback(
+        () =>
+          request<T>("POST", "/api/tasks/comments/add", {
+            id,
+            body,
+            ...(author ? { author } : {}),
+          }),
+        () => {
+          const args = ["tasks", "comment", id, body, "--json"];
+          if (author) args.push("--author", author);
+          return runCliJson<T>(args);
+        },
+      );
+    },
+
+    /** Delete one comment from a task. */
+    async deleteComment<T = unknown>(id: string, commentId: string): Promise<T> {
+      return withFallback(
+        () => request<T>("POST", "/api/tasks/comments/delete", { id, comment_id: commentId }),
+        async () => {
+          await runCli(["tasks", "comment-rm", id, commentId]);
+          return { ok: true, id, comment_id: commentId } as T;
+        },
+      );
+    },
   };
 
   // -------------------------------------------------------------------------

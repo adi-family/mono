@@ -226,6 +226,8 @@ pub(crate) enum AgentsCommand {
     },
     Stop {
         name: String,
+        #[arg(long)]
+        run_id: Option<String>,
     },
     Rm {
         name: String,
@@ -2216,6 +2218,23 @@ pub(crate) enum TasksCommand {
     },
     Delete {
         id: String,
+    },
+    Comment {
+        id: String,
+        body: String,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Comments {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    CommentRm {
+        id: String,
+        comment_id: String,
     },
     Llm(crate::llm_help::LlmHelp),
 }

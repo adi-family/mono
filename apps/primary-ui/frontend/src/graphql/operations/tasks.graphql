@@ -66,6 +66,23 @@ query TaskDetail($id: String!) {
       agent
       runId
     }
+    comments {
+      id
+      taskId
+      author
+      body
+      createdAt
+    }
+  }
+}
+
+query TaskComments($id: String!) {
+  taskComments(id: $id) {
+    id
+    taskId
+    author
+    body
+    createdAt
   }
 }
 
@@ -108,5 +125,25 @@ mutation GiveUpTask($id: String!, $reason: String!) {
 mutation DeleteTask($id: String!) {
   deleteTask(id: $id) {
     ...TaskFields
+  }
+}
+
+mutation AddTaskComment($id: String!, $body: String!, $author: String) {
+  addTaskComment(id: $id, body: $body, author: $author) {
+    id
+    taskId
+    author
+    body
+    createdAt
+  }
+}
+
+mutation DeleteTaskComment($id: String!, $commentId: String!) {
+  deleteTaskComment(id: $id, commentId: $commentId) {
+    id
+    taskId
+    author
+    body
+    createdAt
   }
 }

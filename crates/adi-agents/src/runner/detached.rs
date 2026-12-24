@@ -798,10 +798,20 @@ impl Runner for DetachedRunner {
         cursor.offset = offset;
 
         let content = self.parse(&bytes);
-        let failed = content.metrics.as_ref().is_some_and(|m| m.is_error);
-        let error = failed
-            .then(|| content.text.trim().to_string())
-            .filter(|text| !text.is_empty());
+        let missing_terminal = done
+            && whole
+            && self.emits().metrics
+            && content.metrics.is_none()
+            && content.text.trim().is_empty();
+        let failed = content.metrics.as_ref().is_some_and(|m| m.is_error) || missing_terminal;
+        let error = if content.metrics.as_ref().is_some_and(|m| m.is_error) {
+            let trimmed = content.text.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        } else if missing_terminal {
+            Some("run exited without a terminal result record".to_string())
+        } else {
+            None
+        };
 
         let mut events = translate(content);
         if done && !cursor.finished {

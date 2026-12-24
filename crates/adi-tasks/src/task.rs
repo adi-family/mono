@@ -251,6 +251,57 @@ impl TaskDeleted {
     }
 }
 
+/// One comment attached to a task — append-only discussion, root-cause notes, or status updates
+/// kept separate from the task's mutable [`details`](Task::details) body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskComment {
+    /// Stable comment id, assigned on creation (e.g. `c1`).
+    pub id: String,
+    /// The task this comment belongs to.
+    pub task_id: String,
+    /// Optional author (agent name, peer/user label, or omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Comment markdown/plain-text body (non-empty).
+    pub body: String,
+    /// Creation time (Unix epoch seconds).
+    pub created_at: u64,
+}
+
+impl TaskComment {
+    /// Representative comment for the event catalog's example payload.
+    #[must_use]
+    pub(crate) fn example() -> Self {
+        Self {
+            id: "c1".into(),
+            task_id: "t1".into(),
+            author: Some("operator".into()),
+            body: "Root cause identified.".into(),
+            created_at: 1_700_000_000,
+        }
+    }
+}
+
+/// The `adi.tasks.comment_deleted` payload: ids of the removed comment and its task.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TaskCommentDeleted {
+    /// The id of the deleted comment.
+    pub id: String,
+    /// The id of the task the comment belonged to.
+    pub task_id: String,
+}
+
+impl TaskCommentDeleted {
+    /// Build the event for a removed comment.
+    #[must_use]
+    pub fn new(id: impl Into<String>, task_id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            task_id: task_id.into(),
+        }
+    }
+}
+
 /// The id counters plus the task list — the whole-table working set [`crate::db`] loads from
 /// SQLite and saves back inside one transaction, and (via `Deserialize`) the shape a legacy
 /// `tasks.json` is parsed into on a one-time migration. `next_id` numbers project-less tasks

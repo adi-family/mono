@@ -80,25 +80,29 @@ pub(crate) fn start(
     let log = agent_dir.join(format!("{conv}.{id}.log"));
     let exit = agent_dir.join(format!("{conv}.{id}.exit"));
 
-    // The status hangs off an `EXIT` trap rather than a line after the command, and that is
-    // load-bearing: a command ending in `exit 7` — or failing under `set -e`, or dying on a syntax
-    // error in what the model wrote — never reaches a line placed after it, and would leave a job
-    // that runs, finishes, and reports nothing. The trap fires however the shell ends. `$?` is the
-    // trap's first act, so what it records is the command's status and not its own.
-    let script = shell.inherit(&format!(
-        "__adi_job_done() {{ printf '%s' \"$?\" > {}; }}\ntrap __adi_job_done EXIT\n{command}",
-        quote(&exit)
-    ));
+    // Isolate the command in an inner `sh -c` so nothing the command does — `exec ...` replacing
+    // its shell image, `trap - EXIT`, `exit 7`, `set -e`, or a shell syntax error — can ever
+    // prevent the outer wrapper from recording its exit status (ADI-47). Write to a sibling temp
+    // file and `mv -f` into place so a concurrent poll never reads a half-written empty `.exit`.
+    let inner = shell.inherit(command);
 
     let log_file = std::fs::File::create(&log)?;
     let errlog = log_file.try_clone()?;
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(&script);
+        c.arg("/C").arg(&inner);
         c
     } else {
         let mut c = Command::new("sh");
-        c.arg("-c").arg(&script);
+        c.arg("-c")
+            .arg(
+                "sh -c \"$1\"; __adi_s=$?; \
+                 printf '%s' \"$__adi_s\" > \"$2.tmp\" && mv -f \"$2.tmp\" \"$2\"; \
+                 exit \"$__adi_s\"",
+            )
+            .arg("sh")
+            .arg(&inner)
+            .arg(&exit);
         c
     };
     cmd.current_dir(start_dir)
@@ -141,9 +145,12 @@ pub(crate) fn start(
 #[must_use]
 pub(crate) fn done_check(job: &Job) -> String {
     let (log, exit, pid) = (quote(&job.log), quote(&job.exit), job.pid);
+    // Re-check `[ -f {exit} ]` after `kill -0` fails to close the TOCTOU race where the job writes
+    // `.exit` and exits between the first `[ -f ]` check and `kill -0`.
     format!(
         "if [ -f {exit} ]; then printf 'job {id} finished — exit %s\\n\\n' \"$(cat {exit})\"; \
          elif kill -0 {pid} 2>/dev/null; then exit 1; \
+         elif [ -f {exit} ]; then printf 'job {id} finished — exit %s\\n\\n' \"$(cat {exit})\"; \
          else printf 'job {id} is gone without recording a status — it was killed\\n\\n'; fi; \
          tail -c {WAKE_TAIL_BYTES} {log} 2>/dev/null; exit 0",
         id = job.id,
@@ -425,6 +432,39 @@ mod tests {
             .arg("-9")
             .arg(job.pid.to_string())
             .status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ADI-47: commands using `exec`, clearing `trap - EXIT`, or containing shell syntax errors
+    /// must still record their real exit status into `.exit` instead of looking killed.
+    #[cfg(unix)]
+    #[test]
+    fn exec_trap_reset_and_syntax_errors_still_record_exit_status() {
+        let dir = scratch("adi47");
+        let shell = Shell::new(&dir, "conv-1");
+
+        let exec_job = start(&dir, "conv-1", &shell, &dir, "exec echo exec-ok").expect("exec job");
+        settle(&exec_job);
+        let (fired, said) = check(&exec_job);
+        assert!(
+            fired && said.contains("exit 0") && said.contains("exec-ok"),
+            "{said}"
+        );
+        assert!(!said.contains("killed"), "{said}");
+
+        let trap_job =
+            start(&dir, "conv-1", &shell, &dir, "trap - EXIT; exit 7").expect("trap job");
+        settle(&trap_job);
+        let (fired, said) = check(&trap_job);
+        assert!(fired && said.contains("exit 7"), "{said}");
+        assert!(!said.contains("killed"), "{said}");
+
+        let syntax_job = start(&dir, "conv-1", &shell, &dir, "if then").expect("syntax job");
+        settle(&syntax_job);
+        let (fired, said) = check(&syntax_job);
+        assert!(fired && said.contains("finished — exit "), "{said}");
+        assert!(!said.contains("killed"), "{said}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

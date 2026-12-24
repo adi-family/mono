@@ -142,6 +142,12 @@ const LAUNCH_FAILED: &str = "launch_failed";
 /// [`create_as`](store::SessionStore::create_as) and the runner's first pid write.
 const LAUNCH_LOST: &str = "launch_lost";
 
+/// The `terminal_reason` of a run whose process exited without writing a terminal result/metrics
+/// record even though its runner always emits metrics on normal completion (ADI-46) — e.g. killed
+/// mid-turn, OOM, or crashed before emitting `"type":"result"`. Ensures `adi.agents.run.finished`
+/// reports `is_error: true` rather than looking like a clean completion.
+pub(crate) const EXITED_WITHOUT_RESULT: &str = "exited_without_result";
+
 /// How long a session may sit [`launching`](store::SessionRecord::launching) with no pid before
 /// [`note_finished`](Agents::note_finished) gives up on it and records [`LAUNCH_LOST`] rather than
 /// waiting forever (ADI-MONO-218). The window the race actually needs is the time to spawn a
@@ -4133,12 +4139,18 @@ impl Agents {
             };
             let session = store.session(&agent.name, &run.run_id);
             let content = live_content(&self.config, runner.as_ref(), &session, false);
-            let outcome = store::RunOutcome::of(
+            let mut outcome = store::RunOutcome::of(
                 content.metrics.as_ref(),
                 &content.text,
                 run.started_at,
                 store::now_ms(),
             );
+            // A runner that always emits terminal metrics exiting without any reported outcome
+            // died mid-turn (crash, kill, OOM) — never announce that as `is_error: false` (ADI-46).
+            if runner.emits().metrics && !outcome.is_reported() {
+                outcome.is_error = true;
+                outcome.terminal_reason = Some(EXITED_WITHOUT_RESULT.to_string());
+            }
             let recorded = self.record_and_announce(&store, &agent.name, &run.run_id, &outcome);
             if recorded {
                 // Hung off the same `true`, and that is the point: the one process that recorded the
@@ -10955,6 +10967,53 @@ mod tests {
                 .any(|e| e.record.name == AgentRunFinished::NAME),
             "now it really is",
         );
+    }
+
+    /// ADI-46: a detached run whose process dies mid-turn without writing a terminal result record
+    /// must NOT fire `adi.agents.run.finished` with `is_error: false` and no `terminal_reason`.
+    #[test]
+    fn a_run_that_dies_mid_turn_without_result_fires_error_finished_event() {
+        let store = scratch("adi46-mid-turn-death");
+        store
+            .save("backend-2", spec("process:claude"))
+            .expect("save");
+        let agent = store.get("backend-2").expect("get").expect("present");
+        let sessions = store.sessions();
+        let conv = sessions
+            .create("backend-2", Backend::ProcessClaude, "/tmp", "do work")
+            .expect("create")
+            .id;
+
+        // Simulate a truncated stream-json log ending abruptly after a tool_result (no result entry).
+        let session = sessions.session("backend-2", &conv);
+        let log_path = session.log_path();
+        std::fs::create_dir_all(log_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &log_path,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"content\":\"ok\"}]}}\n",
+        )
+        .expect("write log");
+
+        let runs = store.runs(&agent);
+        assert_eq!(runs.len(), 1);
+        let outcome = runs[0].outcome.as_ref().expect("outcome recorded");
+        assert!(outcome.is_error, "missing terminal result must be an error");
+        assert_eq!(
+            outcome.terminal_reason.as_deref(),
+            Some(EXITED_WITHOUT_RESULT)
+        );
+
+        let events = adi_events::Events::with_config(store.config().clone())
+            .catch_up("test", 100)
+            .expect("catch up");
+        let finished = events
+            .iter()
+            .find(|e| e.record.name == AgentRunFinished::NAME)
+            .expect("run.finished emitted");
+        let payload: serde_json::Value =
+            serde_json::from_str(&finished.record.payload).expect("payload json");
+        assert_eq!(payload["is_error"], true);
+        assert_eq!(payload["terminal_reason"], EXITED_WITHOUT_RESULT);
     }
 
     /// ADI-MONO-218: the race `launch_run` leaves open between `create_as` and a runner's first

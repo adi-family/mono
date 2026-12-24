@@ -24,11 +24,12 @@ use async_graphql::{
 use serde::de::DeserializeOwned;
 
 use crate::handlers::{
-    FleetSender, Response, error, ok_json, projects_state, task_conversations_state,
-    task_detail_state, tasks_state,
+    FleetSender, Response, error, ok_json, projects_state, task_comments_state,
+    task_conversations_state, task_detail_state, tasks_state,
 };
 use crate::types::{
-    Project as ProjectDto, TaskActivityDto, TaskConversationDto, TaskDetailState, TaskRow,
+    Project as ProjectDto, TaskActivityDto, TaskCommentDto, TaskConversationDto, TaskDetailState,
+    TaskRow,
 };
 
 pub use agents::{
@@ -515,13 +516,37 @@ impl From<TaskActivityDto> for TaskActivityGql {
     }
 }
 
-/// Linked conversations and activity timeline for one task.
+/// One comment attached to a task.
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "TaskComment")]
+pub struct TaskCommentGql {
+    pub id: String,
+    pub task_id: String,
+    pub author: Option<String>,
+    pub body: String,
+    pub created_at: u64,
+}
+
+impl From<TaskCommentDto> for TaskCommentGql {
+    fn from(c: TaskCommentDto) -> Self {
+        Self {
+            id: c.id,
+            task_id: c.task_id,
+            author: c.author,
+            body: c.body,
+            created_at: c.created_at,
+        }
+    }
+}
+
+/// Linked conversations, comments, and activity timeline for one task.
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(name = "TaskDetail")]
 pub struct TaskDetailGql {
     pub id: String,
     pub conversations: Vec<TaskConversationGql>,
     pub activity: Vec<TaskActivityGql>,
+    pub comments: Vec<TaskCommentGql>,
 }
 
 impl From<TaskDetailState> for TaskDetailGql {
@@ -534,6 +559,7 @@ impl From<TaskDetailState> for TaskDetailGql {
                 .map(TaskConversationGql::from)
                 .collect(),
             activity: d.activity.into_iter().map(TaskActivityGql::from).collect(),
+            comments: d.comments.into_iter().map(TaskCommentGql::from).collect(),
         }
     }
 }
@@ -674,6 +700,26 @@ impl CoreQuery {
         let state =
             run_blocking(move || task_detail_state(&tasks, &agents, &events, &trimmed)).await?;
         Ok(TaskDetailGql::from(state))
+    }
+
+    /// Comments attached to one task in chronological order.
+    async fn task_comments(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+    ) -> async_graphql::Result<Vec<TaskCommentGql>> {
+        require_acl(ctx, false, "taskComments", None)?;
+        let trimmed = id.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(GqlError::new("task id is required"));
+        }
+        let store = app_ctx(ctx)?.tasks.clone();
+        let state = run_blocking(move || task_comments_state(&store, &trimmed)).await?;
+        Ok(state
+            .comments
+            .into_iter()
+            .map(TaskCommentGql::from)
+            .collect())
     }
 }
 
@@ -926,6 +972,75 @@ impl CoreMutation {
         .await?;
         Ok(state.tasks.into_iter().map(TaskGql::from).collect())
     }
+
+    /// Append a comment to a task and return the task's refreshed comments list.
+    async fn add_task_comment(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        body: String,
+        author: Option<String>,
+    ) -> async_graphql::Result<Vec<TaskCommentGql>> {
+        require_acl(ctx, true, "addTaskComment", None)?;
+        let id = id.trim().to_string();
+        if id.is_empty() || body.trim().is_empty() {
+            return Err(GqlError::new("task id and comment body are required"));
+        }
+        let default_author = caller_opt(ctx).and_then(|c| {
+            let candidate = if !c.user.trim().is_empty() {
+                c.user
+            } else if !c.nickname.trim().is_empty() {
+                c.nickname
+            } else {
+                c.petname
+            };
+            let trimmed = candidate.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        let resolved_author = author
+            .and_then(|a| {
+                let trimmed = a.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            })
+            .or(default_author);
+        let store = app_ctx(ctx)?.tasks.clone();
+        let state = run_blocking(move || {
+            store.add_comment(&id, body, resolved_author)?;
+            task_comments_state(&store, &id)
+        })
+        .await?;
+        Ok(state
+            .comments
+            .into_iter()
+            .map(TaskCommentGql::from)
+            .collect())
+    }
+
+    /// Remove a comment from a task and return the task's refreshed comments list.
+    async fn delete_task_comment(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        comment_id: String,
+    ) -> async_graphql::Result<Vec<TaskCommentGql>> {
+        require_acl(ctx, true, "deleteTaskComment", None)?;
+        let id = id.trim().to_string();
+        let comment_id = comment_id.trim().to_string();
+        if id.is_empty() || comment_id.is_empty() {
+            return Err(GqlError::new("task id and comment id are required"));
+        }
+        let store = app_ctx(ctx)?.tasks.clone();
+        let state = run_blocking(move || {
+            store.delete_comment(&id, &comment_id)?;
+            task_comments_state(&store, &id)
+        })
+        .await?;
+        Ok(state
+            .comments
+            .into_iter()
+            .map(TaskCommentGql::from)
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -964,6 +1079,7 @@ mod tests {
             "type Health",
             "type Project",
             "type Task",
+            "type TaskComment",
             "type TaskDetail",
             "type KnowledgeBase",
             "type KnowledgeNote",
@@ -1029,8 +1145,23 @@ mod tests {
         assert!(completed.get("errors").is_none(), "{}", complete.body);
         assert_eq!(completed["data"]["completeTask"][0]["status"], "done");
 
+        let comment_body = serde_json::json!({
+            "query": "mutation($id: String!, $body: String!, $author: String) { addTaskComment(id: $id, body: $body, author: $author) { id taskId author body createdAt } }",
+            "variables": { "id": id, "body": "Root cause note", "author": "operator" },
+        });
+        let commented = execute_http(&schema, comment_body.to_string().as_bytes(), None).await;
+        assert_eq!(commented.status, 200);
+        let commented_json: serde_json::Value =
+            serde_json::from_str(&commented.body).expect("json");
+        assert!(commented_json.get("errors").is_none(), "{}", commented.body);
+        assert_eq!(commented_json["data"]["addTaskComment"][0]["id"], "c1");
+        assert_eq!(
+            commented_json["data"]["addTaskComment"][0]["body"],
+            "Root cause note"
+        );
+
         let detail_body = serde_json::json!({
-            "query": "query($id: String!) { taskDetail(id: $id) { id conversations { runId } activity { kind what } } }",
+            "query": "query($id: String!) { taskDetail(id: $id) { id conversations { runId } activity { kind what } comments { id author body } } }",
             "variables": { "id": id },
         });
         let detail = execute_http(&schema, detail_body.to_string().as_bytes(), None).await;
@@ -1038,6 +1169,18 @@ mod tests {
         let detail_json: serde_json::Value = serde_json::from_str(&detail.body).expect("json");
         assert!(detail_json.get("errors").is_none(), "{}", detail.body);
         assert_eq!(detail_json["data"]["taskDetail"]["id"], id);
+        assert_eq!(detail_json["data"]["taskDetail"]["comments"][0]["id"], "c1");
+
+        let del_comment_body = serde_json::json!({
+            "query": "mutation($id: String!, $commentId: String!) { deleteTaskComment(id: $id, commentId: $commentId) { id } }",
+            "variables": { "id": id, "commentId": "c1" },
+        });
+        let del_comment =
+            execute_http(&schema, del_comment_body.to_string().as_bytes(), None).await;
+        assert_eq!(del_comment.status, 200);
+        let del_json: serde_json::Value = serde_json::from_str(&del_comment.body).expect("json");
+        assert!(del_json.get("errors").is_none(), "{}", del_comment.body);
+        assert_eq!(del_json["data"]["deleteTaskComment"], serde_json::json!([]));
     }
 
     #[tokio::test]

@@ -278,7 +278,22 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
         tools.push(ToolDefinition {
             name: "adi_tasks_show".into(),
             title: "Show Task".into(),
-            description: "Inspect a single ADI task in full, including details, status, assignee, and result.".into(),
+            description: "Inspect a single ADI task in full, including details, status, assignee, comments, and result.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task id (e.g. `ADI-12`)." }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+            annotations: READ_ONLY,
+            meta: Some(app_accessible()),
+        });
+        tools.push(ToolDefinition {
+            name: "adi_tasks_comments".into(),
+            title: "List Task Comments".into(),
+            description: "List comments attached to an ADI task in chronological order.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -352,6 +367,23 @@ pub fn list_for_grant(grant: &GrantManifest) -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: WRITE_IDEMPOTENT,
+            meta: Some(app_accessible()),
+        });
+        tools.push(ToolDefinition {
+            name: "adi_tasks_comment".into(),
+            title: "Comment on Task".into(),
+            description: "Append a comment to an ADI task (e.g. root-cause analysis or status note).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Task id (e.g. `ADI-12`)." },
+                    "body": { "type": "string", "description": "Comment body text (markdown allowed)." },
+                    "author": { "type": "string", "description": "Optional author name." }
+                },
+                "required": ["id", "body"],
+                "additionalProperties": false
+            }),
+            annotations: WRITE_NON_DESTRUCTIVE,
             meta: Some(app_accessible()),
         });
     }
@@ -527,9 +559,11 @@ fn dispatch(
         "fetch" => handle_connector_fetch(ctx, grant, args),
         "adi_tasks_list" => handle_tasks_list(ctx, grant, args),
         "adi_tasks_show" => handle_tasks_show(ctx, grant, args),
+        "adi_tasks_comments" => handle_tasks_comments(ctx, grant, args),
         "adi_tasks_create" => handle_tasks_create(ctx, grant, args),
         "adi_tasks_update" => handle_tasks_update(ctx, grant, args),
         "adi_tasks_complete" => handle_tasks_complete(ctx, grant, args),
+        "adi_tasks_comment" => handle_tasks_comment(ctx, grant, args),
         "adi_agents_list" => handle_agents_list(ctx, grant, args),
         "adi_agent_runs" => handle_agent_runs(ctx, grant, args),
         "adi_agent_status" => handle_agent_status(ctx, grant, args),
@@ -837,10 +871,20 @@ fn handle_knowledge_add(
         .and_then(|n| n.get("id"))
         .and_then(Value::as_str)
         .or_else(|| saved.get("id").and_then(Value::as_str));
-    let summary = match note_id {
+    let mut summary = match note_id {
         Some(id) => format!("Saved note `{title}` (id: `{id}`) into `{base}`."),
         None => format!("Saved note `{title}` into `{base}`."),
     };
+    if saved.get("embedded").and_then(Value::as_bool) == Some(false) {
+        let reason = saved
+            .get("embed_error")
+            .and_then(Value::as_str)
+            .unwrap_or("embedding unavailable");
+        let _ = write!(
+            summary,
+            "\nWarning: note was NOT embedded ({reason}); it will not appear in semantic search until `adi-mono knowledge reembed {base}` is run."
+        );
+    }
     Ok(CallToolResult::ok(summary, saved))
 }
 
@@ -860,10 +904,18 @@ fn handle_knowledge_edit(
     let saved = ctx
         .knowledge
         .edit_note(base, id, title, body, tags.as_deref(), source)?;
-    Ok(CallToolResult::ok(
-        format!("Updated note `{id}` in `{base}`."),
-        saved,
-    ))
+    let mut summary = format!("Updated note `{id}` in `{base}`.");
+    if saved.get("embedded").and_then(Value::as_bool) == Some(false) {
+        let reason = saved
+            .get("embed_error")
+            .and_then(Value::as_str)
+            .unwrap_or("embedding unavailable");
+        let _ = write!(
+            summary,
+            "\nWarning: note `{id}` was NOT re-embedded ({reason}); it will not appear in semantic search until `adi-mono knowledge reembed {base}` is run."
+        );
+    }
+    Ok(CallToolResult::ok(summary, saved))
 }
 
 fn handle_connector_search(
@@ -1127,10 +1179,60 @@ fn handle_tasks_show(
             serde_json::to_string_pretty(res).unwrap_or_else(|_| res.to_string())
         );
     }
+    let comments = ctx.tasks.list_comments(id)?;
+    if !comments.is_empty() {
+        let _ = write!(summary, "\n\nComments ({}):", comments.len());
+        for c in &comments {
+            let who = c.author.as_deref().unwrap_or("anonymous");
+            let _ = write!(summary, "\n- [{}] {}: {}", c.id, who, c.body);
+        }
+    }
     Ok(CallToolResult::ok(
         summary,
-        json!({ "task": task_json(&view) }),
+        json!({ "task": task_json(&view), "comments": comments }),
     ))
+}
+
+fn handle_tasks_comments(
+    ctx: &ToolContext<'_>,
+    grant: &GrantManifest,
+    args: &Value,
+) -> Result<CallToolResult> {
+    grant.require_capability(Capability::TasksRead)?;
+    let id = req_str(args, "id")?;
+    let view = ctx.tasks.get(id)?;
+    grant.require_project(view.task.project.as_deref())?;
+    let comments = ctx.tasks.list_comments(id)?;
+    let summary = if comments.is_empty() {
+        format!("No comments on task `{id}`.")
+    } else {
+        let mut s = format!("{} comment(s) on task `{id}`:", comments.len());
+        for c in &comments {
+            let who = c.author.as_deref().unwrap_or("anonymous");
+            let _ = write!(s, "\n- [{}] {}: {}", c.id, who, c.body);
+        }
+        s
+    };
+    Ok(CallToolResult::ok(
+        summary,
+        json!({ "id": id, "comments": comments }),
+    ))
+}
+
+fn handle_tasks_comment(
+    ctx: &ToolContext<'_>,
+    grant: &GrantManifest,
+    args: &Value,
+) -> Result<CallToolResult> {
+    grant.require_capability(Capability::TasksWrite)?;
+    let id = req_str(args, "id")?;
+    let body = req_str(args, "body")?;
+    let author = opt_str(args, "author").map(ToString::to_string);
+    let view = ctx.tasks.get(id)?;
+    grant.require_project(view.task.project.as_deref())?;
+    let comment = ctx.tasks.add_comment(id, body.to_string(), author)?;
+    let summary = format!("Added comment `{}` to task `{id}`.", comment.id);
+    Ok(CallToolResult::ok(summary, json!({ "comment": comment })))
 }
 
 fn handle_tasks_create(

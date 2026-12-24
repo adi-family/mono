@@ -7,23 +7,28 @@ import {
   ListTree,
   LoaderCircle,
   MessageSquare,
+  MessageSquareText,
   Pencil,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { ChatMarkdown } from "../ChatMarkdown";
 import type { TaskAdiRef } from "../../lib/adi-refs";
 import { conversationHref } from "../../lib/app-chat-transcript";
 import {
+  addTaskComment,
   buildTaskFeedItems,
+  deleteTaskComment,
   formatFullTimestamp,
   formatTimelineStamp,
   parseAssignees,
   taskConversationsKey,
   taskDetailKey,
   tasksWorkspaceKey,
-  updateTask,
   type TaskActivity,
+  type TaskComment,
   type TaskConversation,
   type TaskRow,
 } from "../../lib/tasks";
@@ -56,6 +61,7 @@ export interface TaskActivityFeedProps {
   source?: string;
   conversations: readonly TaskConversation[];
   activity: readonly TaskActivity[];
+  comments?: readonly TaskComment[];
   detailLoading: boolean;
   newChatUrl: string;
   onOpenSubtask: (id: string) => void;
@@ -63,8 +69,8 @@ export interface TaskActivityFeedProps {
 
 /**
  * Comment-thread-style unified task activity log + inline `@agent` prompt composer.
- * Shows lifecycle events and rich conversation cards in reverse-chronological order, lets
- * the user kick off a new linked conversation via `@agent <prompt>` or append a plain note,
+ * Shows lifecycle events, comments, and rich conversation cards in reverse-chronological order,
+ * lets the user kick off a new linked conversation via `@agent <prompt>` or post a comment,
  * and polls while runs are active.
  */
 export function TaskActivityFeed({
@@ -73,12 +79,14 @@ export function TaskActivityFeed({
   source,
   conversations,
   activity,
+  comments = [],
   detailLoading,
   newChatUrl,
   onOpenSubtask,
 }: TaskActivityFeedProps) {
   const queryClient = useQueryClient();
   const [optimisticConvs, setOptimisticConvs] = useState<TaskConversation[]>([]);
+  const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(FEED_PAGE_SIZE);
 
   useEffect(() => {
@@ -89,13 +97,14 @@ export function TaskActivityFeed({
   const { agents, launchableAgents, agentsByName } = useSourceAgents(source);
 
   const feedItems = useMemo(
-    () => buildTaskFeedItems(conversations, activity, optimisticConvs),
-    [conversations, activity, optimisticConvs],
+    () => buildTaskFeedItems(conversations, activity, optimisticConvs, comments),
+    [conversations, activity, optimisticConvs, comments],
   );
   const conversationCount = useMemo(
     () => feedItems.filter((item) => item.type === "conversation").length,
     [feedItems],
   );
+  const commentCount = comments.length;
   const hasRunning = useMemo(
     () => feedItems.some((item) => item.type === "conversation" && item.conversation.running),
     [feedItems],
@@ -114,13 +123,19 @@ export function TaskActivityFeed({
   const remainingCount = Math.max(0, feedItems.length - visibleItems.length);
 
   async function handleAddNote(noteText: string) {
-    const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
-    const entry = `**Note (${stamp} UTC):** ${noteText}`;
-    const existing = row.details?.trimEnd() ?? "";
-    const nextDetails = existing ? `${existing}\n\n${entry}` : entry;
-    await updateTask(source, { id: row.id, details: nextDetails });
+    await addTaskComment(source, row.id, noteText);
     void queryClient.invalidateQueries({ queryKey: tasksWorkspaceKey(source) });
     void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
+  }
+
+  async function handleDeleteComment(commentId: string) {
+    setDeletingCommentId(commentId);
+    try {
+      await deleteTaskComment(source, row.id, commentId);
+      void queryClient.invalidateQueries({ queryKey: taskDetailKey(source, row.id) });
+    } finally {
+      setDeletingCommentId((cur) => (cur === commentId ? null : cur));
+    }
   }
 
   return (
@@ -137,6 +152,12 @@ export function TaskActivityFeed({
           <span className="bg-muted text-muted-foreground inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums">
             <MessageSquare aria-hidden="true" className="size-2.5" />
             {conversationCount}
+          </span>
+        )}
+        {commentCount > 0 && (
+          <span className="bg-muted text-muted-foreground inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums">
+            <MessageSquareText aria-hidden="true" className="size-2.5" />
+            {commentCount}
           </span>
         )}
         <Link
@@ -169,7 +190,7 @@ export function TaskActivityFeed({
             ? `@${agent} what can we do next? (type @ to pick an agent)`
             : "Type @agent and your question…"
         }
-        notePlaceholder="Add a plain note to this task's details (no agent run)…"
+        notePlaceholder="Add a comment to this task (no agent run)…"
         dataSlot="task-comment-composer"
         menuPlacement="below"
         onAddNote={handleAddNote}
@@ -215,6 +236,39 @@ export function TaskActivityFeed({
                   void queryClient.invalidateQueries({ queryKey: taskConversationsKey(source) });
                 }}
               />
+            ) : item.type === "comment" ? (
+              <article
+                key={item.key}
+                data-slot="task-comment-card"
+                className="border-border/80 bg-card/60 rounded-lg border px-3 py-2.5 text-xs"
+              >
+                <div className="text-muted-foreground mb-1.5 flex items-center gap-2">
+                  <MessageSquareText aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="text-foreground font-medium">
+                    {item.comment.author?.trim() || "Comment"}
+                  </span>
+                  <span className="font-mono text-[11px] opacity-70">{item.comment.id}</span>
+                  <span
+                    className="ml-auto font-mono text-[11px] tabular-nums"
+                    title={formatFullTimestamp(item.comment.created_at)}
+                  >
+                    {formatTimelineStamp(item.comment.created_at)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteComment(item.comment.id)}
+                    disabled={deletingCommentId === item.comment.id}
+                    aria-label={`Delete comment ${item.comment.id}`}
+                    className="text-muted-foreground/70 hover:text-destructive inline-flex size-5 items-center justify-center rounded transition-colors disabled:opacity-40"
+                    title="Delete comment"
+                  >
+                    <Trash2 aria-hidden="true" className="size-3" />
+                  </button>
+                </div>
+                <div className="text-foreground text-[13px] leading-relaxed">
+                  <ChatMarkdown text={item.comment.body} />
+                </div>
+              </article>
             ) : (
               <div
                 key={item.key}

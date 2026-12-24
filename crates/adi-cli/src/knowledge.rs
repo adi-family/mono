@@ -344,9 +344,16 @@ pub(crate) fn run_knowledge(
                 println!("Added {} to {base_id}.", saved.knowledge.id);
                 // Never silent about an unembedded note: it is findable by word and not by
                 // meaning until something re-embeds it, and the operator has to know that.
-                if let Some(reason) = &saved.embed_error {
-                    println!("  not embedded: {reason}");
-                    println!("  run `adi-mono knowledge reembed {base_id}` once that is fixed.");
+                if !saved.embedded {
+                    let reason = saved
+                        .embed_error
+                        .as_deref()
+                        .unwrap_or("embedding unavailable");
+                    eprintln!(
+                        "warning: note {} was NOT embedded ({reason}); \
+                         run `adi-mono knowledge reembed {base_id}` once that is fixed.",
+                        saved.knowledge.id
+                    );
                 }
             }
         }
@@ -425,8 +432,16 @@ pub(crate) fn run_knowledge(
                 print_json(&saved);
             } else {
                 println!("Updated {} in {base_id}.", saved.knowledge.id);
-                if let Some(reason) = &saved.embed_error {
-                    println!("  not re-embedded: {reason}");
+                if !saved.embedded {
+                    let reason = saved
+                        .embed_error
+                        .as_deref()
+                        .unwrap_or("embedding unavailable");
+                    eprintln!(
+                        "warning: note {} was NOT re-embedded ({reason}); \
+                         run `adi-mono knowledge reembed {base_id}` once that is fixed.",
+                        saved.knowledge.id
+                    );
                 }
             }
         }

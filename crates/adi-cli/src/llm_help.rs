@@ -224,6 +224,7 @@ parent, a project, a tag and a working directory (`--cwd`, inherited by its subt
   `complete` finishes a task. If the task declares an output shape, the call is
   refused unless `--result '<json>'` (or `--result-file`) fits it; the error names the path.
   `give-up <ID> --reason "…"` records why you stopped, and leaves the task open.
+  `comment <ID> "<TEXT>"` appends a comment (use `-` to read from stdin); `comments <ID>` lists them.
   `edit` with an empty string clears an optional field. `rm` is permanent; prefer `archive`.
 "#;
 

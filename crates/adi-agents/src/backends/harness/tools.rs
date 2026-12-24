@@ -2585,17 +2585,32 @@ mod tests {
             pending[0]
         );
 
-        // The job really ran the cell: its log ends up holding what the code printed.
+        // The job really ran the cell: its log ends up holding what the code printed AND the
+        // await's check reports the real exit 0 status rather than "killed" (ADI-47).
         let log = said
             .lines()
             .find_map(|line| line.trim().strip_prefix("log: "))
             .expect("the log path is in the reply");
+        let check_cmd = pending[0].check.as_deref().expect("job await has a check");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !std::fs::read_to_string(log).is_ok_and(|text| text.contains("from the job"))
-            && std::time::Instant::now() < deadline
-        {
+        let mut wake_out = String::new();
+        while std::time::Instant::now() < deadline {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(check_cmd)
+                .output()
+                .expect("run check");
+            if out.status.success() {
+                wake_out = String::from_utf8_lossy(&out.stdout).into_owned();
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        assert!(
+            wake_out.contains("finished — exit 0"),
+            "expected clean exit 0 wake, got: {wake_out}"
+        );
+        assert!(!wake_out.contains("killed"), "{wake_out}");
         assert_eq!(
             std::fs::read_to_string(log).expect("log").trim(),
             "from the job"

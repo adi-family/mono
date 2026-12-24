@@ -464,6 +464,14 @@ type MutationRoot {
 	"""
 	giveUpTask(id: String!, reason: String!): [Task!]!
 	"""
+	Append a comment to a task and return the task's refreshed comments list.
+	"""
+	addTaskComment(id: String!, body: String!, author: String): [TaskComment!]!
+	"""
+	Remove a comment from a task and return the task's refreshed comments list.
+	"""
+	deleteTaskComment(id: String!, commentId: String!): [TaskComment!]!
+	"""
 	Create a knowledge base and return the refreshed knowledge state.
 	"""
 	createKnowledgeBase(input: CreateKnowledgeBaseInput!): KnowledgeState!
@@ -589,6 +597,10 @@ type QueryRoot {
 	Linked conversations and activity timeline for one task.
 	"""
 	taskDetail(id: String!): TaskDetail!
+	"""
+	Comments attached to one task in chronological order.
+	"""
+	taskComments(id: String!): [TaskComment!]!
 	"""
 	Every knowledge base, supported providers, and the active embedding model.
 	"""
@@ -748,6 +760,17 @@ type TaskActivity {
 }
 
 """
+One comment attached to a task.
+"""
+type TaskComment {
+	id: String!
+	taskId: String!
+	author: String
+	body: String!
+	createdAt: Int!
+}
+
+"""
 An agent conversation linked to a task.
 """
 type TaskConversation {
@@ -769,12 +792,13 @@ type TaskConversationCount {
 }
 
 """
-Linked conversations and activity timeline for one task.
+Linked conversations, comments, and activity timeline for one task.
 """
 type TaskDetail {
 	id: String!
 	conversations: [TaskConversation!]!
 	activity: [TaskActivity!]!
+	comments: [TaskComment!]!
 }
 
 """

@@ -52,9 +52,13 @@ use rusqlite::Connection;
 
 pub use error::{Error, Result};
 pub use events::{
-    TaskArchived, TaskCompleted, TaskCreated, TaskGaveUp, TaskReopened, TaskUpdated, event_types,
+    TaskArchived, TaskCommented, TaskCompleted, TaskCreated, TaskGaveUp, TaskReopened, TaskUpdated,
+    event_types,
 };
-pub use task::{EffectiveStatus, NewTask, Task, TaskDeleted, TaskPatch, TaskStatus, TaskView};
+pub use task::{
+    EffectiveStatus, NewTask, Task, TaskComment, TaskCommentDeleted, TaskDeleted, TaskPatch,
+    TaskStatus, TaskView,
+};
 
 use task::{ParentChange, TasksDoc, clean, descendants, max_num_for_key, project_key, would_cycle};
 
@@ -690,25 +694,115 @@ impl Tasks {
     }
 
     /// Hard-delete a task, reparenting its direct children to the deleted task's parent so no
-    /// dangling parent references remain.
+    /// dangling parent references remain, and removing any comments attached to it.
     ///
     /// # Errors
     /// [`Error::NotFound`] if there is no such task, or [`Error::Store`] on an I/O failure.
     pub fn delete(&self, id: &str) -> Result<()> {
-        self.with_doc(|doc| {
-            let Some(idx) = doc.tasks.iter().position(|t| t.id == id) else {
-                return Err(Error::NotFound(id.to_string()));
-            };
-            let orphan_parent = doc.tasks[idx].parent.clone();
-            for t in &mut doc.tasks {
-                if t.parent.as_deref() == Some(id) {
-                    t.parent.clone_from(&orphan_parent);
-                }
+        let conn = self.conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| db::sql_err("begin a transaction in", e))?;
+        self.migrate(&tx)?;
+        let mut doc = db::load(&tx)?;
+        let Some(idx) = doc.tasks.iter().position(|t| t.id == id) else {
+            return Err(Error::NotFound(id.to_string()));
+        };
+        let orphan_parent = doc.tasks[idx].parent.clone();
+        for t in &mut doc.tasks {
+            if t.parent.as_deref() == Some(id) {
+                t.parent.clone_from(&orphan_parent);
             }
-            doc.tasks.remove(idx);
-            let record = Self::record_of(&TaskDeleted::new(id))?;
-            Ok(((), record))
-        })
+        }
+        doc.tasks.remove(idx);
+        db::save(&tx, &doc)?;
+        db::delete_comments_for_task(&tx, id)?;
+        let record = Self::record_of(&TaskDeleted::new(id))?;
+        adi_events::outbox::write(&tx, &record.name, &record.payload)
+            .map_err(|e| Error::Store(e.into()))?;
+        tx.commit()
+            .map_err(|e| db::sql_err("commit a transaction in", e))?;
+        let _ = self.relay_pending_events();
+        Ok(())
+    }
+
+    /// Append a comment to a task and emit `adi.tasks.commented`.
+    ///
+    /// # Errors
+    /// [`Error::EmptyComment`] if `body` is blank, [`Error::NotFound`] if the task does not exist,
+    /// or [`Error::Store`] on an I/O failure.
+    pub fn add_comment(
+        &self,
+        task_id: &str,
+        body: String,
+        author: Option<String>,
+    ) -> Result<TaskComment> {
+        let body = body.trim().to_string();
+        if body.is_empty() {
+            return Err(Error::EmptyComment);
+        }
+        let author = clean(author);
+        let conn = self.conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| db::sql_err("begin a transaction in", e))?;
+        self.migrate(&tx)?;
+        if !db::task_exists(&tx, task_id)? {
+            return Err(Error::NotFound(task_id.to_string()));
+        }
+        let comment = db::insert_comment(&tx, task_id, author, body, now_unix())?;
+        let record = Self::record_of(&TaskCommented::new(&comment))?;
+        adi_events::outbox::write(&tx, &record.name, &record.payload)
+            .map_err(|e| Error::Store(e.into()))?;
+        tx.commit()
+            .map_err(|e| db::sql_err("commit a transaction in", e))?;
+        let _ = self.relay_pending_events();
+        Ok(comment)
+    }
+
+    /// List all comments on a task in chronological order (`created_at ASC, id ASC`).
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the task does not exist, or [`Error::Store`] on an I/O failure.
+    pub fn list_comments(&self, task_id: &str) -> Result<Vec<TaskComment>> {
+        let conn = self.conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| db::sql_err("begin a transaction in", e))?;
+        self.migrate(&tx)?;
+        if !db::task_exists(&tx, task_id)? {
+            return Err(Error::NotFound(task_id.to_string()));
+        }
+        let comments = db::list_comments(&tx, task_id)?;
+        tx.commit()
+            .map_err(|e| db::sql_err("commit a transaction in", e))?;
+        Ok(comments)
+    }
+
+    /// Delete one comment from a task and emit `adi.tasks.comment_deleted`.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the task does not exist, [`Error::CommentNotFound`] if the comment
+    /// does not exist on that task, or [`Error::Store`] on an I/O failure.
+    pub fn delete_comment(&self, task_id: &str, comment_id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| db::sql_err("begin a transaction in", e))?;
+        self.migrate(&tx)?;
+        if !db::task_exists(&tx, task_id)? {
+            return Err(Error::NotFound(task_id.to_string()));
+        }
+        if !db::delete_comment(&tx, task_id, comment_id)? {
+            return Err(Error::CommentNotFound(comment_id.to_string()));
+        }
+        let record = Self::record_of(&TaskCommentDeleted::new(comment_id, task_id))?;
+        adi_events::outbox::write(&tx, &record.name, &record.payload)
+            .map_err(|e| Error::Store(e.into()))?;
+        tx.commit()
+            .map_err(|e| db::sql_err("commit a transaction in", e))?;
+        let _ = self.relay_pending_events();
+        Ok(())
     }
 }
 
@@ -1322,5 +1416,57 @@ mod tests {
             store.give_up("t2", "too late"),
             Err(Error::NotOpen(_))
         ));
+    }
+
+    #[test]
+    fn comments_round_trip_survive_task_updates_and_clean_up_on_task_delete() {
+        let store = scratch("comments");
+        let task = mk(&store, "investigate bug", None);
+        let id = &task.task.id;
+
+        assert!(matches!(
+            store.add_comment(id, "   ".into(), None),
+            Err(Error::EmptyComment)
+        ));
+        assert!(matches!(
+            store.add_comment("missing", "hi".into(), None),
+            Err(Error::NotFound(_))
+        ));
+
+        let c1 = store
+            .add_comment(id, "Root cause found".into(), Some("agent-1".into()))
+            .expect("c1");
+        let c2 = store
+            .add_comment(id, "Fix verified".into(), None)
+            .expect("c2");
+        assert_eq!(c1.id, "c1");
+        assert_eq!(c2.id, "c2");
+        assert_eq!(c1.author.as_deref(), Some("agent-1"));
+        assert_eq!(c2.author, None);
+
+        // Editing the task runs db::save (DELETE FROM tasks + reinsert); comments must survive.
+        store
+            .update(
+                id,
+                TaskPatch {
+                    title: Some("investigate bug (updated)".into()),
+                    ..TaskPatch::default()
+                },
+            )
+            .expect("update");
+        let listed = store.list_comments(id).expect("list");
+        assert_eq!(listed, vec![c1.clone(), c2.clone()]);
+
+        // Deleting one comment removes only that comment.
+        store.delete_comment(id, &c1.id).expect("delete c1");
+        assert!(matches!(
+            store.delete_comment(id, &c1.id),
+            Err(Error::CommentNotFound(_))
+        ));
+        assert_eq!(store.list_comments(id).expect("list after rm"), vec![c2]);
+
+        // Deleting the task removes its remaining comments too.
+        store.delete(id).expect("delete task");
+        assert!(matches!(store.list_comments(id), Err(Error::NotFound(_))));
     }
 }

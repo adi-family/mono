@@ -16,7 +16,7 @@ use std::rc::Rc;
 use rusqlite::{Connection, Row};
 
 use crate::error::Error;
-use crate::task::{Task, TasksDoc};
+use crate::task::{Task, TaskComment, TasksDoc};
 
 /// Applied to every connection, in this order. `busy_timeout` must lead — switching journal mode
 /// takes a lock of its own, and would otherwise fail outright against a store another process is
@@ -70,6 +70,19 @@ CREATE TABLE IF NOT EXISTS task_seq (
     key   TEXT    NOT NULL PRIMARY KEY,
     value INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_comments (
+    id         TEXT    NOT NULL PRIMARY KEY,
+    task_id    TEXT    NOT NULL,
+    author     TEXT,
+    body       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS task_comments_task ON task_comments (task_id, created_at, id);
+CREATE TABLE IF NOT EXISTS task_comment_next_id (
+    id    INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+    value INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO task_comment_next_id (id, value) VALUES (1, 0);
 ";
 
 /// The local outbox table — see [`adi_events::outbox`]. Concatenated onto [`SCHEMA`] rather than
@@ -266,4 +279,99 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         step_key: row.get(15)?,
         give_up_reason: row.get(16)?,
     })
+}
+
+pub(crate) fn task_exists(tx: &Connection, id: &str) -> Result<bool, Error> {
+    let found: Option<i64> = tx
+        .query_row("SELECT 1 FROM tasks WHERE id = ?1", [id], |row| row.get(0))
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+        .map_err(|e| sql_err("check a task in", e))?;
+    Ok(found.is_some())
+}
+
+pub(crate) fn insert_comment(
+    tx: &Connection,
+    task_id: &str,
+    author: Option<String>,
+    body: String,
+    created_at: u64,
+) -> Result<TaskComment, Error> {
+    let prev: u64 = tx
+        .query_row(
+            "SELECT value FROM task_comment_next_id WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| sql_err("read the comment next-id counter in", e))?;
+    let next = prev + 1;
+    tx.execute(
+        "UPDATE task_comment_next_id SET value = ?1 WHERE id = 1",
+        [next],
+    )
+    .map_err(|e| sql_err("write the comment next-id counter in", e))?;
+    let id = format!("c{next}");
+    tx.execute(
+        "INSERT INTO task_comments (id, task_id, author, body, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![id, task_id, author, body, created_at],
+    )
+    .map_err(|e| sql_err("insert a comment into", e))?;
+    tx.execute(
+        "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+        rusqlite::params![created_at, task_id],
+    )
+    .map_err(|e| sql_err("touch updated_at in", e))?;
+    Ok(TaskComment {
+        id,
+        task_id: task_id.to_string(),
+        author,
+        body,
+        created_at,
+    })
+}
+
+pub(crate) fn list_comments(tx: &Connection, task_id: &str) -> Result<Vec<TaskComment>, Error> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT id, task_id, author, body, created_at FROM task_comments \
+             WHERE task_id = ?1 ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(|e| sql_err("read comments from", e))?;
+    let rows = stmt
+        .query_map([task_id], |row| {
+            Ok(TaskComment {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                author: row.get(2)?,
+                body: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|e| sql_err("read comments from", e))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| sql_err("read a comment row from", e))
+}
+
+pub(crate) fn delete_comment(
+    tx: &Connection,
+    task_id: &str,
+    comment_id: &str,
+) -> Result<bool, Error> {
+    let removed = tx
+        .execute(
+            "DELETE FROM task_comments WHERE id = ?1 AND task_id = ?2",
+            rusqlite::params![comment_id, task_id],
+        )
+        .map_err(|e| sql_err("delete a comment from", e))?;
+    Ok(removed > 0)
+}
+
+pub(crate) fn delete_comments_for_task(tx: &Connection, task_id: &str) -> Result<(), Error> {
+    tx.execute("DELETE FROM task_comments WHERE task_id = ?1", [task_id])
+        .map_err(|e| sql_err("delete comments for a task from", e))?;
+    Ok(())
 }

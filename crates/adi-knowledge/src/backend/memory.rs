@@ -95,6 +95,28 @@ impl Backend for MemoryBackend {
         Ok(())
     }
 
+    fn put_with_vectors(&self, note: &Knowledge, vectors: Option<&[Vec<f32>]>) -> Result<()> {
+        let mut notes = self.notes()?;
+        let mut stored = note.clone();
+        stored.base = None;
+        let next_vectors = match vectors {
+            Some(v) => v.to_vec(),
+            None if note.embedding.hash.is_some() => notes
+                .get(&note.id)
+                .map(|e| e.vectors.clone())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        notes.insert(
+            note.id.clone(),
+            Entry {
+                note: stored,
+                vectors: next_vectors,
+            },
+        );
+        Ok(())
+    }
+
     fn get(&self, id: &str) -> Result<Option<Knowledge>> {
         Ok(self.notes()?.get(id).map(|e| e.note.clone()))
     }

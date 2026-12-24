@@ -429,11 +429,13 @@ impl Interpreter {
         Ok(match self.language {
             // `-u`: a job's output is a log somebody may read while it runs, so it is written
             // through as it happens rather than when a buffer fills.
+            // Do NOT prefix with `exec`: `jobs::start` runs this inside a wrapper shell that
+            // records the exit status into `<conv>.<id>.exit` after the command returns (ADI-47).
             Language::Python => {
-                format!("exec {program} -u {script} run {cell} --shared {shared}{absent}")
+                format!("{program} -u {script} run {cell} --shared {shared}{absent}")
             }
             Language::TypeScript => {
-                format!("exec {program} {script} run {cell} --shared {shared}{absent}")
+                format!("{program} {script} run {cell} --shared {shared}{absent}")
             }
         })
     }

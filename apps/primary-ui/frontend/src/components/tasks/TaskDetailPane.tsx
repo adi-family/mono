@@ -208,6 +208,7 @@ export function TaskDetailPane({
   const isLongDetails = detailsText.length > 480 || detailsText.split("\n").length > 8;
 
   const conversations = detail?.conversations ?? [];
+  const comments = detail?.comments ?? [];
   const activity: TaskActivity[] =
     detail?.activity && detail.activity.length > 0
       ? detail.activity
@@ -653,6 +654,7 @@ export function TaskDetailPane({
         source={source}
         conversations={conversations}
         activity={activity}
+        comments={comments}
         detailLoading={detailLoading}
         newChatUrl={newChatUrl}
         onOpenSubtask={onOpenSubtask}
