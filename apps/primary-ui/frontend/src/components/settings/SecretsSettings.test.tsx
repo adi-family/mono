@@ -7,8 +7,14 @@ import { act, Fragment, StrictMode, type ExoticComponent, type ReactNode } from 
 import { createRoot, type Root } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 
-import { appApiBase } from "../../lib/app-api";
-import { parkOAuth, type PendingOAuth, type Secret, type SetOAuthSecret } from "../../lib/secrets";
+import { appApiBase, IS_PRIMARY_APP } from "../../lib/app-api";
+import {
+  parkOAuth,
+  secretId,
+  type PendingOAuth,
+  type Secret,
+  type SetOAuthSecret,
+} from "../../lib/secrets";
 import { readSettingsSource, setSettingsSource } from "../../lib/settings-source";
 import { useSecretActions, type SecretActions } from "./secrets/useSecretActions";
 import { SecretsSettings } from "./SecretsSettings";
@@ -91,10 +97,10 @@ class FakeNode {
   save() {
     return this.find("a form", ({ slot }) => slot === "secret-form").send("onSubmit", {});
   }
-  follow(label: string) {
+  click(label: string) {
     this.find(
-      `a link ${label}`,
-      ({ tagName, textContent }) => tagName === "a" && textContent === label,
+      `a link or a button ${label}`,
+      ({ tagName, textContent }) => /^(a|button)$/.test(tagName) && textContent === label,
     ).send("onClick", { button: 0 });
   }
 }
@@ -119,17 +125,20 @@ function startBrowser(context: TestContext, picked?: string) {
     location: new URL("http://app.adi/"),
     history: {
       state: null as unknown,
-      replaceState(state: unknown, _title: string, url?: string) {
-        window.history.state = state;
-        if (url !== undefined) window.location = new URL(url, window.location);
-      },
+      pushState: goTo,
+      replaceState: goTo,
     },
+    open() {},
     addEventListener() {},
     removeEventListener() {},
     setTimeout: () => 0,
     clearTimeout() {},
     HTMLIFrameElement: class {},
   };
+  function goTo(state: unknown, _title: string, url?: string) {
+    window.history.state = state;
+    if (url !== undefined) window.location = new URL(url, window.location);
+  }
   const roots: Root[] = [];
   let asked = 0;
   let answered = 0;
@@ -151,6 +160,8 @@ function startBrowser(context: TestContext, picked?: string) {
     sent: undefined as SetOAuthSecret | undefined,
     /** What every machine answers a change with, instead of making it. */
     refusal: undefined as string | undefined,
+    /** The machines that do not list their secrets. */
+    offline: new Set<string>(),
     address: () => window.location.pathname + window.location.search + window.location.hash,
     pick: (machine?: string) => step(() => setSettingsSource(machine)),
     /** Opens a page in a new tab. */
@@ -189,7 +200,7 @@ function startBrowser(context: TestContext, picked?: string) {
     },
   };
 
-  const stored: Record<string, Map<string, Secret>> = {};
+  const stored: Record<string, Map<string, { secret: Secret; value: string }>> = {};
   const globals: Record<string, unknown> = {
     IS_REACT_ACT_ENVIRONMENT: true,
     document: undefined,
@@ -202,21 +213,35 @@ function startBrowser(context: TestContext, picked?: string) {
       const path = url.slice(appApiBase(node).length);
       const secrets = (stored[machine] ??= new Map());
       let error: string | undefined;
+      let value: string | undefined;
       if (init?.body) {
         const body = JSON.parse(String(init.body)) as SetOAuthSecret;
         const { name, project, description } = body;
-        browser.writes.push({ machine, path, name });
-        error = browser.refusal;
+        if (path === "/secrets/reveal") value = secrets.get(secretId(body))?.value;
+        else {
+          browser.writes.push({ machine, path, name });
+          error = browser.refusal;
+        }
         if (!error && path === "/secrets/set-oauth") {
           browser.sent = body;
-          secrets.set(name, { name, project, description, created_at: 1, updated_at: 2 });
+          secrets.set(secretId(body), {
+            secret: { name, project, description, created_at: 1, updated_at: 2 },
+            value: body.access_token,
+          });
         }
+      } else if (path === "/secrets" && browser.offline.has(machine)) {
+        error = "No answer.";
       }
       return {
         ok: !error,
         json: async () => {
           answered += 1;
-          return error ? { error } : { secrets: [...secrets.values()], projects: [] };
+          if (error) return { error };
+          return {
+            value,
+            secrets: Array.from(secrets.values(), ({ secret }) => secret),
+            projects: [{ id: "project-one", name: "One" }],
+          };
         },
       };
     },
@@ -340,6 +365,12 @@ test("a sign-in given up in the old single slot names no secret an hour after Se
 /** Where a sign-in returns to that was started in another browser, such as the Mac app's window. */
 const startedElsewhere = `/settings/secrets?signin=${"0a".repeat(16)}#${granted}`;
 
+/** Tells the page which secret such a sign-in is for. */
+function nameSecret(tab: FakeNode, project = "") {
+  tab.fill("name", "GMAIL_TOKEN");
+  tab.fill("project", project);
+}
+
 for (const machine of [undefined, "studio"])
   test(`a sign-in started elsewhere is stored on ${machine ?? here} once the person has named it`, async (context) => {
     const browser = startBrowser(context, machine);
@@ -359,6 +390,11 @@ for (const machine of [undefined, "studio"])
       tab.fill("description", "Inbox");
     });
     await browser.step(() => tab.save());
+    assert.deepEqual(tab.texts("secret-form-error"), ["Choose a scope."]);
+    assert.deepEqual(browser.writes, [], "no token goes to every run unasked");
+
+    await browser.step(() => tab.fill("project", ""));
+    await browser.step(() => tab.save());
     assert.deepEqual(browser.writes, [
       { machine: machine ?? here, path: "/secrets/set-oauth", name: "GMAIL_TOKEN" },
     ]);
@@ -373,7 +409,7 @@ for (const machine of [undefined, "studio"])
       scope: "email",
     });
     assert.deepEqual(tab.texts("secret-notice"), [
-      `Stored GMAIL_TOKEN from Google on ${machine ?? here}.`,
+      `Stored GMAIL_TOKEN from Google in the global scope on ${machine ?? here}.`,
     ]);
     assert.match(tab.texts("secret-row").join(), /^GMAIL_TOKEN/);
 
@@ -384,13 +420,17 @@ for (const machine of [undefined, "studio"])
 
 test("a link that somebody made up names no secret, and nothing is left of it after Cancel", async (context) => {
   const browser = startBrowser(context);
+  const named = "secret=GMAIL_TOKEN&name=GMAIL_TOKEN&project=project-one";
   const tab = await browser.open(
-    "/settings/secrets?new=1&secret=GMAIL_TOKEN&name=GMAIL_TOKEN#access_token=theirs&provider=google&name=GMAIL_TOKEN",
+    `/settings/secrets?new=1&${named}#access_token=theirs&provider=google&${named}`,
   );
   await browser.step(() => tab.save());
   assert.deepEqual(tab.texts("secret-form-error"), ["A secret name is required."]);
+  await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
+  await browser.step(() => tab.save());
+  assert.deepEqual(tab.texts("secret-form-error"), ["Choose a scope."]);
 
-  await browser.step(() => tab.follow("Cancel"));
+  await browser.step(() => tab.click("Cancel"));
   assert.deepEqual(tab.texts("secret-form"), []);
   assert.equal(tab.texts("settings-secrets").length, 1, "the list is back");
   await browser.pick("studio");
@@ -411,32 +451,113 @@ test("a sign-in started elsewhere waits while another machine is picked, and aft
   const browser = startBrowser(context);
   const tab = await browser.open(startedElsewhere);
   await browser.pick("studio");
-  await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
+  await browser.step(() => nameSecret(tab));
   browser.refusal = "encryption failed: key unavailable";
   await browser.step(() => tab.save());
   assert.deepEqual(tab.texts("secret-form-error"), [browser.refusal]);
 
   browser.refusal = undefined;
   await browser.step(() => tab.save());
-  assert.deepEqual(tab.texts("secret-notice"), ["Stored GMAIL_TOKEN from Google on studio."]);
+  assert.deepEqual(tab.texts("secret-notice"), [
+    "Stored GMAIL_TOKEN from Google in the global scope on studio.",
+  ]);
   assert.deepEqual(
     browser.writes.map(({ machine }) => machine),
     ["studio", "studio"],
   );
 });
 
-test("a sign-in started elsewhere can renew a secret, which keeps its description", async (context) => {
+test("a sign-in given up after a refusal leaves no error on the list", async (context) => {
   const browser = startBrowser(context);
-  await browser.open(`${parkOAuth({ ...gmail, description: "Inbox" })}#${granted}`);
   const tab = await browser.open(startedElsewhere);
-  await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
-  assert.match(
-    tab.texts("secret-exists").join(),
-    /GMAIL_TOKEN already exists in the global scope\. Saving replaces its value\./,
-  );
+  await browser.step(() => nameSecret(tab));
+  browser.refusal = "encryption failed: key unavailable";
   await browser.step(() => tab.save());
-  assert.equal(browser.writes.length, 2);
-  assert.equal(browser.sent?.description, "Inbox");
+  await browser.step(() => tab.click("Cancel"));
+  assert.equal(tab.texts("settings-secrets").length, 1, "the list is back");
+  assert.deepEqual(tab.texts("secret-error"), []);
+});
+
+for (const { project, scope } of [
+  { project: null, scope: "the global scope" },
+  { project: "project-one", scope: "One" },
+])
+  test(`a sign-in started elsewhere can renew a secret in ${scope}, which keeps its description`, async (context) => {
+    const browser = startBrowser(context);
+    await browser.open(`${parkOAuth({ ...gmail, project, description: "Inbox" })}#${granted}`);
+    const tab = await browser.open(startedElsewhere);
+    const hint = `GMAIL_TOKEN already exists in ${scope}. If the sign-in is for that secret, choose its scope.`;
+    await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
+    assert.deepEqual(tab.texts("secret-elsewhere"), [hint]);
+    await browser.step(() => tab.fill("project", project ? "" : "project-one"));
+    assert.deepEqual(tab.texts("secret-elsewhere"), [hint], "another scope would add a secret");
+
+    await browser.step(() => tab.fill("project", project ?? ""));
+    assert.deepEqual(tab.texts("secret-elsewhere"), []);
+    assert.match(
+      tab.texts("secret-exists").join(),
+      new RegExp(`^GMAIL_TOKEN already exists in ${scope}\\. Saving replaces its value\\.`),
+    );
+    await browser.step(() => tab.save());
+    assert.equal(browser.writes.length, 2);
+    assert.equal(browser.sent?.project, project);
+    assert.equal(browser.sent?.description, "Inbox");
+    assert.deepEqual(tab.texts("secret-notice"), [
+      `Stored GMAIL_TOKEN from Google in ${scope} on this machine.`,
+    ]);
+    assert.equal(tab.texts("secret-row").length, 1);
+  });
+
+test("a sign-in started elsewhere can be for a secret of an archived project", async (context) => {
+  const browser = startBrowser(context);
+  for (const project of [null, "archived-one"])
+    await browser.open(`${parkOAuth({ ...gmail, project })}#${granted}`);
+  const tab = await browser.open(startedElsewhere);
+  const offered = () => tab.texts("select").join();
+  assert.equal(offered(), "Choose a scopeGlobal — available to every runOne");
+  await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
+  assert.deepEqual(tab.texts("secret-elsewhere"), [
+    "GMAIL_TOKEN already exists in the global scope and archived-one. If the sign-in is for one of them, choose its scope.",
+  ]);
+  assert.match(offered(), /archived-one$/);
+  await browser.step(() => tab.fill("project", "archived-one"));
+  await browser.step(() => tab.save());
+  assert.equal(browser.sent?.project, "archived-one");
+});
+
+test("a sign-in started elsewhere waits while a machine does not list its secrets", async (context) => {
+  const browser = startBrowser(context, "studio");
+  browser.offline.add("studio");
+  const tab = await browser.open(startedElsewhere);
+  const waits = /The sign-in waits here until the secrets on studio have loaded\./;
+  assert.match(tab.textContent, /Which secret is this Google sign-in for\?/);
+  assert.match(tab.textContent, waits);
+  assert.match(tab.textContent, /Couldn’t load the secrets on studio\.No answer\./);
+
+  await browser.pick();
+  assert.equal(tab.texts("secret-form").length, 1, "it can be for another machine");
+  await browser.pick("studio");
+  assert.match(tab.textContent, waits);
+
+  browser.offline.clear();
+  await browser.step(() => tab.click("Try again"));
+  assert.doesNotMatch(tab.textContent, waits);
+  await browser.step(() => nameSecret(tab));
+  await browser.step(() => tab.save());
+  assert.deepEqual(
+    browser.writes.map(({ machine }) => machine),
+    ["studio"],
+  );
+});
+
+test("a sign-in can be given up on a machine that does not list its secrets", async (context) => {
+  const browser = startBrowser(context);
+  browser.offline.add(here);
+  const tab = await browser.open(startedElsewhere);
+  await browser.step(() => tab.click("Cancel"));
+  assert.equal(tab.texts("settings-secrets").length, 1, "the list is back, with its own problem");
+  await browser.pick("studio");
+  assert.deepEqual(tab.texts("secret-form"), []);
 });
 
 test("a token expires no later for having waited until its secret was named", async (context) => {
@@ -450,11 +571,46 @@ test("a token expires no later for having waited until its secret was named", as
   ]) {
     Date.now = () => opened;
     const tab = await browser.open(startedElsewhere);
-    await browser.step(() => tab.fill("name", "GMAIL_TOKEN"));
+    await browser.step(() => nameSecret(tab));
     Date.now = () => opened + minutes * 60_000;
     await browser.step(() => tab.save());
     assert.equal(browser.sent?.expires_in, left);
   }
+});
+
+// Only the ADI app itself reveals values, so this takes a run with `VITE_APP_API_BASE=/api`.
+const primaryTest = IS_PRIMARY_APP ? test : test.skip;
+
+primaryTest("a secret that a sign-in renewed no longer shows its old value", async (context) => {
+  const browser = startBrowser(context);
+  await browser.open(`${parkOAuth(gmail)}#${granted}`);
+  const tab = await browser.open(startedElsewhere.replace("at-1", "at-9"));
+  await browser.step(() => nameSecret(tab));
+  await browser.step(() => tab.click("Open it"));
+  await browser.step(() => tab.click("Reveal"));
+  assert.deepEqual(tab.texts("secret-value"), ["at-1"]);
+
+  await browser.step(() => tab.click("All secrets"));
+  await browser.step(() => nameSecret(tab));
+  await browser.step(() => tab.save());
+  assert.equal(browser.sent?.access_token, "at-9");
+  assert.equal(tab.texts("secret-row").length, 1);
+  assert.deepEqual(tab.texts("secret-value"), []);
+});
+
+test("the form that starts a sign-in says what to enter where it returns without a record", async (context) => {
+  const browser = startBrowser(context);
+  const tab = await browser.open("/settings/secrets?new=1&project=project-one");
+  await browser.step(() => tab.click("OAuth sign-in"));
+  await browser.step(() => {
+    tab.fill("provider", "github");
+    tab.fill("name", "GITHUB_TOKEN");
+  });
+  await browser.step(() => tab.save());
+  assert.match(
+    tab.texts("secret-oauth-opened").join(),
+    /asks which secret it is for: GITHUB_TOKEN in One\.$/,
+  );
 });
 
 test("Secrets opens in a browser that keeps nothing, and a sign-in started elsewhere can return there", async (context) => {

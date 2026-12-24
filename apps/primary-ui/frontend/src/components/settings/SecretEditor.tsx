@@ -34,7 +34,11 @@ import {
   type SetSecret,
   type StartedOAuthFlow,
 } from "../../lib/secrets";
-import { loadSettingsProjects, settingsProjectsKey } from "../../lib/settings-api";
+import {
+  loadSettingsProjects,
+  settingsProjectsKey,
+  type SettingsProject,
+} from "../../lib/settings-api";
 
 /**
  * A value being typed in: masked like a password, but a textarea, so a multi-line value — a
@@ -90,6 +94,11 @@ export function SecretValueInput({
 const oauthOnlyHere = "Sign-in returns to the ADI app itself. Open this page there to authorize.";
 const relayBusyReason = "A sign-in is already in progress.";
 
+/** The scope of a returned sign-in until one is chosen. No project can have this id. */
+const noScope = "?";
+const scopeName = (project: string | null | undefined, projects: SettingsProject[]) =>
+  project ? projectName(project, projects) : "the global scope";
+
 type NewSecretValues = {
   kind: "typed" | "oauth" | "relay" | "returned";
   name: string;
@@ -121,7 +130,8 @@ export function NewSecretForm({
   error: string | null;
   /**
    * The value is that of a sign-in which is already back. The form then asks only where to store it,
-   * and `onSave` gets no value: the page that holds the token adds it.
+   * and `onSave` gets no value: the page that holds the token adds it. No scope is chosen at first:
+   * the sign-in may have been started for a project, and a token stored globally reaches every run.
    */
   returned?: boolean;
   onSave: (body: SetSecret) => Promise<boolean>;
@@ -141,7 +151,7 @@ export function NewSecretForm({
     defaultValues: {
       kind: returned ? "returned" : "typed",
       name: "",
-      project: initialProject ?? "",
+      project: returned ? noScope : (initialProject ?? ""),
       description: "",
       value: "",
       provider: oauthProviders[0].value,
@@ -154,11 +164,13 @@ export function NewSecretForm({
       const currentAccesses = providerAccesses(values.provider);
       const found =
         secretNameProblem(values.name) ??
-        (values.kind === "typed" && !values.value
-          ? "Enter the value to store."
-          : values.kind === "oauth" && currentAccesses.length > 0 && values.scopes.length === 0
-            ? "Select at least one access."
-            : null);
+        (values.project === noScope
+          ? "Choose a scope."
+          : values.kind === "typed" && !values.value
+            ? "Enter the value to store."
+            : values.kind === "oauth" && currentAccesses.length > 0 && values.scopes.length === 0
+              ? "Select at least one access."
+              : null);
       if (found)
         return { values: {}, errors: { root: { validate: { type: "validate", message: found } } } };
       return { values, errors: {} };
@@ -306,17 +318,24 @@ export function NewSecretForm({
     retry: false,
   });
   const known = projects.data ?? [];
-  const scopeOptions = [
-    { value: "", label: "Global — available to every run" },
-    ...known.map((item) => ({ value: item.id, label: item.name })),
-    ...(project && !known.some((item) => item.id === project)
-      ? [{ value: project, label: project }]
-      : []),
-  ];
   const trimmed = name.trim();
   const existing = secrets.find(
     (secret) => secretId(secret) === secretId({ name: trimmed, project }),
   );
+  /** The secrets that a returned sign-in may be for, whichever scope is chosen. */
+  const namesakes = returned ? secrets.filter((secret) => secret.name === trimmed) : [];
+  // An archived project takes no new secrets, but a sign-in can renew one that it has.
+  const unlisted = new Set(
+    [project, ...namesakes.map((secret) => secret.project ?? "")].filter(
+      (id) => id && id !== noScope && !known.some((item) => item.id === id),
+    ),
+  );
+  const scopeOptions = [
+    ...(returned ? [{ value: noScope, label: "Choose a scope", disabled: true }] : []),
+    { value: "", label: "Global — available to every run" },
+    ...known.map((item) => ({ value: item.id, label: item.name })),
+    ...Array.from(unlisted, (id) => ({ value: id, label: id })),
+  ];
   const accesses = providerAccesses(provider);
 
   return (
@@ -601,8 +620,7 @@ export function NewSecretForm({
           className="bg-muted rounded-lg border p-3 text-sm"
         >
           <span className="font-mono">{trimmed}</span> already exists in{" "}
-          {existing.project ? projectName(existing.project, known) : "the global scope"}. Saving
-          replaces its value
+          {scopeName(existing.project, known)}. Saving replaces its value
           {existing.oauth && kind === "typed"
             ? ` and drops its ${providerLabel(existing.oauth.provider)} sign-in`
             : ""}
@@ -610,6 +628,17 @@ export function NewSecretForm({
           <Link to={secretHref(existing)} className="underline underline-offset-4">
             Open it
           </Link>
+        </p>
+      )}
+      {!existing && namesakes.length > 0 && (
+        <p
+          role="status"
+          data-slot="secret-elsewhere"
+          className="bg-muted rounded-lg border p-3 text-sm"
+        >
+          <span className="font-mono">{trimmed}</span> already exists in{" "}
+          {namesakes.map((secret) => scopeName(secret.project, known)).join(" and ")}. If the
+          sign-in is for {namesakes.length > 1 ? "one of them" : "that secret"}, choose its scope.
         </p>
       )}
       {opened && (
@@ -621,7 +650,8 @@ export function NewSecretForm({
           The {providerLabel(opened)} sign-in opened in a new tab. When it finishes, that tab
           returns here with <span className="font-mono">{trimmed}</span> stored, and this list picks
           it up. From the ADI app it opens in your browser instead, and the page it returns to there
-          asks which secret it is for.
+          asks which secret it is for: <span className="font-mono">{trimmed}</span> in{" "}
+          {scopeName(project, known)}.
         </p>
       )}
 

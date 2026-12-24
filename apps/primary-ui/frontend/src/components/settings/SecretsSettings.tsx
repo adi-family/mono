@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { SettingsSection } from "@design-system/ui";
+import { Button, SettingsSection } from "@design-system/ui";
 
 import { sourceName } from "../../lib/app-chat-sources";
 import {
@@ -10,6 +10,7 @@ import {
   oauthProviders,
   oauthSecretBody,
   parseOAuthReturn,
+  projectName,
   providerLabel,
   secretHref,
   secretId,
@@ -23,8 +24,9 @@ import {
 } from "../../lib/secrets";
 import { loadSettingsProjects, settingsProjectsKey } from "../../lib/settings-api";
 import { useSettingsSource } from "../../lib/settings-source";
+import { PageLoader } from "../PageLoader";
 import { NewSecretForm } from "./SecretEditor";
-import { Fact } from "./shared";
+import { Fact, LoadProblem } from "./shared";
 import { SecretDetail } from "./secrets/SecretDetail";
 import { SecretList } from "./secrets/SecretList";
 import { useSecretActions } from "./secrets/useSecretActions";
@@ -140,9 +142,20 @@ function SecretsSection({
       ),
     );
     if (!state) return false;
+    // What was revealed of this secret is the old token now, and `setOAuth` does not put it away.
+    actions.hide(secretId(secret));
     onSettled();
-    actions.announce(`Stored ${secret.name} from ${providerLabel(token.provider)} on ${machine}.`);
+    const scope = secret.project ? projectName(secret.project, projects.data) : "the global scope";
+    actions.announce(
+      `Stored ${secret.name} from ${providerLabel(token.provider)} in ${scope} on ${machine}.`,
+    );
     return true;
+  }
+
+  function giveUp() {
+    // `setOAuth` reports a refused save as the page's own error, and the list would go on showing it.
+    actions.clear();
+    onSettled();
   }
 
   function authorize(pending: PendingOAuth, scope: string | null) {
@@ -164,13 +177,12 @@ function SecretsSection({
         authorize={authorize}
       />
     );
-  // Not before the list is there: without it, the form cannot say that a name is taken.
-  if (unclaimed && query.data)
+  if (unclaimed)
     return (
       <SettingsSection
         data-slot="settings-secret-returned"
         title={`Which secret is this ${providerLabel(unclaimed.provider)} sign-in for?`}
-        description={`This browser has no record of it, which is usual for a sign-in started in the ADI app or in another browser. Name the secret to store it on ${machine}. If you did not start this sign-in, cancel: your agents would work with somebody else’s account.`}
+        description={`This browser has no record of it, which is usual for a sign-in started in the ADI app or in another browser. Enter the same name and scope as there to store it on ${machine}, or first pick another machine at the top of the page. If you did not start this sign-in, cancel: your agents would work with somebody else’s account.`}
       >
         {unclaimed.scope && (
           <dl className="mb-6">
@@ -179,17 +191,35 @@ function SecretsSection({
             </Fact>
           </dl>
         )}
-        <NewSecretForm
-          source={source}
-          secrets={query.data.secrets}
-          initialProject={null}
-          busy={actions.busy !== null}
-          error={actions.error}
-          returned
-          onSave={(body) => claim(unclaimed, body)}
-          onAuthorize={authorize}
-          onCancel={onSettled}
-        />
+        {query.data ? (
+          <NewSecretForm
+            source={source}
+            secrets={query.data.secrets}
+            initialProject={null}
+            busy={actions.busy !== null}
+            error={actions.error}
+            returned
+            onSave={(body) => claim(unclaimed, body)}
+            onAuthorize={authorize}
+            onCancel={giveUp}
+          />
+        ) : (
+          // The form cannot come first: without the list, it does not know which names are taken.
+          <>
+            <p className="text-muted-foreground mb-4 text-sm">
+              The sign-in waits here until the secrets on {machine} have loaded. Leaving this page
+              drops it.
+            </p>
+            {query.isPending ? (
+              <PageLoader variant="compact" label="Loading secrets…" />
+            ) : (
+              <LoadProblem subject="secrets" machine={machine} query={query} />
+            )}
+            <Button variant="ghost" className="mt-5" onClick={giveUp}>
+              Cancel
+            </Button>
+          </>
+        )}
       </SettingsSection>
     );
   return <SecretList machine={machine} query={query} projects={known} actions={actions} />;
