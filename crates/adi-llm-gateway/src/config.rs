@@ -1,8 +1,12 @@
-//! Which upstream each path prefix belongs to, how much of a body the journal keeps, and whether
-//! placeholder substitution is available at all.
+//! Which upstream each path prefix belongs to, how much of a body the journal keeps and for how
+//! long, and whether placeholder substitution is available at all.
 //!
 //! Written out with its defaults on first start (`~/.adi/mono/llm-gateway/config.toml`), so the
 //! route table is a file the operator can read and extend rather than a list compiled in here.
+//! The file is written once and never rewritten: a setting added after it was takes its default
+//! without appearing there. One set by hand goes above the first `[table]` header, because TOML
+//! gives every key below a header to that table, and `[placeholders]` ignores a key it does not
+//! know.
 
 use std::collections::BTreeMap;
 
@@ -40,6 +44,17 @@ const DEFAULT_ROUTES: [(&str, &str); 4] = [
 /// the store.
 const DEFAULT_MAX_LOGGED_BODY: usize = 1 << 20;
 
+/// How many rows the journal keeps unless told otherwise.
+///
+/// A row is its two bodies, and they are what fills the store. Measured on one machine's traffic,
+/// three months of rows that nothing deleted (121,881 of them, about 327 KB each) came to 39.9 GB.
+/// Twenty thousand rows is about two weeks of that traffic and about 6.5 GB.
+const DEFAULT_JOURNAL_MAX_ROWS: u64 = 20_000;
+
+/// How many days a journal row is kept unless told otherwise, for the machine too quiet to reach
+/// the row limit.
+const DEFAULT_JOURNAL_MAX_AGE_DAYS: u64 = 30;
+
 /// The gateway's settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -48,6 +63,10 @@ pub struct Settings {
     pub routes: BTreeMap<String, String>,
     /// Bodies longer than this are journalled truncated, with a marker saying so.
     pub max_logged_body: usize,
+    /// The journal keeps this many of its newest rows and deletes the rest; `0` is no limit.
+    pub journal_max_rows: u64,
+    /// The journal deletes a row this many days after its request started; `0` is no limit.
+    pub journal_max_age_days: u64,
     /// Placeholder substitution (`crate::placeholders`) — off unless switched on here.
     pub placeholders: Placeholders,
 }
@@ -82,6 +101,8 @@ impl Default for Settings {
                 .map(|(prefix, base)| ((*prefix).to_string(), (*base).to_string()))
                 .collect(),
             max_logged_body: DEFAULT_MAX_LOGGED_BODY,
+            journal_max_rows: DEFAULT_JOURNAL_MAX_ROWS,
+            journal_max_age_days: DEFAULT_JOURNAL_MAX_AGE_DAYS,
             placeholders: Placeholders::default(),
         }
     }
@@ -169,6 +190,29 @@ mod tests {
     fn a_fresh_install_rewrites_nothing() {
         assert!(!settings().placeholders.enabled);
         assert!(settings().placeholders.default_mode.is_empty());
+    }
+
+    #[test]
+    fn a_config_written_before_the_journal_had_limits_gets_the_default_ones() {
+        let root =
+            std::env::temp_dir().join(format!("adi-llm-gateway-config-{}", std::process::id()));
+        let file = Config::with_root(&root)
+            .module(MODULE)
+            .file::<Settings>(FILE);
+        std::fs::create_dir_all(root.join(MODULE)).unwrap();
+        std::fs::write(
+            file.path(),
+            "max_logged_body = 4096\n\n[routes]\nanthropic = \"https://api.anthropic.com\"\n",
+        )
+        .unwrap();
+
+        let loaded = file.load();
+        std::fs::remove_dir_all(&root).ok();
+        let settings = loaded.unwrap();
+
+        assert_eq!(settings.max_logged_body, 4096);
+        assert_eq!(settings.journal_max_rows, 20_000);
+        assert_eq!(settings.journal_max_age_days, 30);
     }
 
     #[test]

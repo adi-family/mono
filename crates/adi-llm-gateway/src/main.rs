@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adi_llm_gateway::config::{self, Settings};
-use adi_llm_gateway::journal::Journal;
+use adi_llm_gateway::journal::{Journal, Retention};
 use adi_llm_gateway::proxy::Gateway;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -30,14 +30,21 @@ async fn main() -> anyhow::Result<()> {
     let settings = Arc::new(Settings::load()?);
     // Before the listener: a gateway that cannot write its journal is just a proxy, and starting
     // one silently is how a day of traffic goes unrecorded.
-    let journal = Journal::open()?;
+    let journal = Journal::open(Retention {
+        max_rows: settings.journal_max_rows,
+        max_age_days: settings.journal_max_age_days,
+    })?;
     let gateway = Gateway::new(Arc::clone(&settings), journal.clone())?;
 
     let addr = SocketAddr::new(BIND_IP, port()?);
     let listener = TcpListener::bind(addr).await?;
+    // The journal's limits are said here, before the first pass deletes anything: a config file
+    // written by an older build has neither key, so this line is the only place its defaults show.
     info!(
         %addr,
         providers = ?settings.prefixes(),
+        journal_max_rows = settings.journal_max_rows,
+        journal_max_age_days = settings.journal_max_age_days,
         "adi-llm-gateway listening"
     );
     // Loud on purpose. An operator reading this log after a model started behaving oddly should
