@@ -37,6 +37,11 @@ pub struct DispatchRow {
     /// [`attempts`](Self::attempts), because a launch that cannot even start rarely fixes itself
     /// on a bare retry.
     pub launch_failures: u32,
+    /// Endings in a row that did **not** count toward [`attempts`](Self::attempts), reset by the
+    /// first one that does. Not the task's failure, so not its budget — but a cause that never
+    /// clears (an engine logged out, a provider down) has to end somewhere too, and this is the
+    /// only thing that sees it.
+    pub uncounted_streak: u32,
     /// Unix seconds of the last dispatch attempt — what the 30s floor and the derived backoff are
     /// measured from.
     pub last_attempt_at: u64,
@@ -50,7 +55,7 @@ pub struct DispatchRow {
 }
 
 const COLUMNS: &str = "task_id, agent, run_id, counted_run_id, attempts, launch_failures, \
-                       last_attempt_at, stuck_ask_id, silence_ask_id";
+                       last_attempt_at, stuck_ask_id, silence_ask_id, uncounted_streak";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRow> {
     Ok(DispatchRow {
@@ -63,6 +68,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchRow> {
         last_attempt_at: row.get(6)?,
         stuck_ask_id: row.get(7)?,
         silence_ask_id: row.get(8)?,
+        uncounted_streak: row.get(9)?,
     })
 }
 
@@ -83,8 +89,8 @@ pub(super) fn get(conn: &Connection, task_id: &str) -> Result<Option<DispatchRow
 pub(super) fn save(conn: &Connection, row: &DispatchRow) -> Result<()> {
     conn.execute(
         "INSERT INTO task_dispatch (task_id, agent, run_id, counted_run_id, attempts, \
-             launch_failures, last_attempt_at, stuck_ask_id, silence_ask_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             launch_failures, last_attempt_at, stuck_ask_id, silence_ask_id, uncounted_streak)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (task_id) DO UPDATE SET
              agent = excluded.agent,
              run_id = excluded.run_id,
@@ -93,7 +99,8 @@ pub(super) fn save(conn: &Connection, row: &DispatchRow) -> Result<()> {
              launch_failures = excluded.launch_failures,
              last_attempt_at = excluded.last_attempt_at,
              stuck_ask_id = excluded.stuck_ask_id,
-             silence_ask_id = excluded.silence_ask_id",
+             silence_ask_id = excluded.silence_ask_id,
+             uncounted_streak = excluded.uncounted_streak",
         rusqlite::params![
             row.task_id,
             row.agent,
@@ -104,6 +111,7 @@ pub(super) fn save(conn: &Connection, row: &DispatchRow) -> Result<()> {
             row.last_attempt_at,
             row.stuck_ask_id,
             row.silence_ask_id,
+            row.uncounted_streak,
         ],
     )
     .map_err(|e| sql_err("write a dispatch row to", e))?;
@@ -146,17 +154,56 @@ mod tests {
             last_attempt_at: 1_700,
             stuck_ask_id: String::new(),
             silence_ask_id: String::new(),
+            uncounted_streak: 3,
         };
         store.save_dispatch_row(&row).expect("save");
         assert_eq!(store.dispatch_row("t1").expect("read"), Some(row.clone()));
 
         let updated = DispatchRow {
             attempts: 2,
+            uncounted_streak: 0,
             counted_run_id: "r1".into(),
             ..row
         };
         store.save_dispatch_row(&updated).expect("save again");
         assert_eq!(store.dispatch_row("t1").expect("read"), Some(updated));
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// `CREATE TABLE IF NOT EXISTS` leaves a table that is already there as it is, so a store that
+    /// was dispatching before the streak existed only gets the column from the migration — and
+    /// keeps what its rows had already counted.
+    #[test]
+    fn a_store_from_before_the_streak_gains_it_and_keeps_its_rows() {
+        let store = scratch("before-the-streak");
+        std::fs::create_dir_all(store.dir()).expect("store dir");
+        Connection::open(store.dir().join(super::super::DB_FILE))
+            .expect("open")
+            .execute_batch(
+                "CREATE TABLE task_dispatch (
+                     task_id         TEXT    NOT NULL PRIMARY KEY,
+                     agent           TEXT    NOT NULL DEFAULT '',
+                     run_id          TEXT    NOT NULL DEFAULT '',
+                     counted_run_id  TEXT    NOT NULL DEFAULT '',
+                     attempts        INTEGER NOT NULL DEFAULT 0,
+                     launch_failures INTEGER NOT NULL DEFAULT 0,
+                     last_attempt_at INTEGER NOT NULL DEFAULT 0,
+                     stuck_ask_id    TEXT    NOT NULL DEFAULT '',
+                     silence_ask_id  TEXT    NOT NULL DEFAULT ''
+                 );
+                 INSERT INTO task_dispatch (task_id, run_id, attempts) VALUES ('t1', 'r1', 2);",
+            )
+            .expect("a store as an older build left it");
+
+        let mut row = store.dispatch_row("t1").expect("read").expect("row");
+        assert_eq!(row.run_id, "r1");
+        assert_eq!(row.attempts, 2);
+        assert_eq!(row.uncounted_streak, 0, "nobody was keeping it");
+
+        row.uncounted_streak = 1;
+        store.save_dispatch_row(&row).expect("save");
+        assert_eq!(store.dispatch_row("t1").expect("read"), Some(row));
 
         let _ = std::fs::remove_dir_all(store.dir());
     }

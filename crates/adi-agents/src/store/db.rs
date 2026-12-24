@@ -168,7 +168,8 @@ CREATE TABLE IF NOT EXISTS task_dispatch (
     launch_failures INTEGER NOT NULL DEFAULT 0,
     last_attempt_at INTEGER NOT NULL DEFAULT 0,
     stuck_ask_id    TEXT    NOT NULL DEFAULT '',
-    silence_ask_id  TEXT    NOT NULL DEFAULT ''
+    silence_ask_id  TEXT    NOT NULL DEFAULT '',
+    uncounted_streak INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS attachments (
     id         TEXT    NOT NULL PRIMARY KEY,
@@ -289,6 +290,10 @@ const MIGRATIONS: &[&str] = &[
     // user's custom `title` so a human rename always wins in the UI without losing what the agent
     // named the conversation (and clearing the custom name reveals it). NULL until named.
     "ALTER TABLE sessions ADD COLUMN agent_title TEXT",
+    // How many of a task's runs have ended in a row without counting toward its budget. `NOT NULL
+    // DEFAULT 0`: nobody was keeping this before the column existed, so a task already in such a
+    // run of endings starts its count here rather than being called stuck on the first look.
+    "ALTER TABLE task_dispatch ADD COLUMN uncounted_streak INTEGER NOT NULL DEFAULT 0",
 ];
 
 // One connection per thread per database.

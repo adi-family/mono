@@ -286,6 +286,7 @@ pub struct Supervisor {
     store: Triggers,
     wake: Notify,
     epochs: std::sync::Mutex<BTreeMap<String, u64>>,
+    standing_by: AtomicBool,
     shutdown: watch::Sender<bool>,
     done: watch::Sender<bool>,
 }

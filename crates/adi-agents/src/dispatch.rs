@@ -24,7 +24,7 @@
 //! The goal is retired the moment the run itself is evaluated below (whatever that evaluation
 //! decides), rather than left open until the nudge cap reaches it minutes later — its only job was
 //! giving a run the chance to self-report while its conversation was still quiet, and a run with
-//! no process left to answer never will. That is what lets an *uncounted* ending retry
+//! no process left to answer never will. That is what lets a first *uncounted* ending retry
 //! immediately. A run that is still genuinely `Waiting` (a pending await, queue, or question) is
 //! never evaluated at all, which is what leaves the nudge cap, below, as its own separate path —
 //! for exactly the case the goal cannot resolve the ordinary way: a run that keeps ending turns
@@ -36,13 +36,15 @@
 //! be. [`DispatchRow`] is the counter row the dispatcher owns: `attempts` (toward a budget
 //! of [`ATTEMPT_BUDGET`]) and `launch_failures` (a tighter [`LAUNCH_FAILURE_BUDGET`], since a
 //! launch that cannot even start rarely fixes itself on a bare retry). A platform kill/restart —
-//! no engine verdict at all, because nothing survived to write one — and a bare `api_error` do
-//! **not** count; see [`fold_outcome`]. Backoff is derived from `attempts`, never stored
-//! ([`backoff_secs`]).
+//! nothing reported at all, because nothing survived to report it — and a bare `api_error` do
+//! **not** count; see [`fold_outcome`]. They are not free, either: an engine that is logged out or
+//! a provider that is down ends every run that way, so `uncounted_streak` holds how many came in a
+//! row, with an [`UNCOUNTED_BUDGET`] of its own. Backoff is derived from these, never stored
+//! ([`retry_gap_secs`]).
 //!
 //! # Stuck
 //!
-//! A task is stuck when it gave up, hit either budget above, or — independently of all of that —
+//! A task is stuck when it gave up, hit any budget above, or — independently of all of that —
 //! its conversation's goal has been nudged [`NUDGE_CAP`] times with nothing to show for it (a live
 //! loop that is not going anywhere is still stuck, even though it is still "working" and must not
 //! be redispatched out from under it). Stuck raises exactly one [`Ask`](crate::store::Ask) — retry
@@ -66,6 +68,12 @@ const ATTEMPT_BUDGET: u32 = 3;
 /// even start (a missing binary, a bad spec) rarely starts working on the third try the way a
 /// run that merely crashed sometimes does.
 const LAUNCH_FAILURE_BUDGET: u32 = 2;
+
+/// Uncounted endings in a row before the task is stuck after all. None of them is the task's
+/// fault, but this many together mean the cause is not passing by itself, and relaunching into it
+/// tells nobody. Wider than [`ATTEMPT_BUDGET`] because most such causes do pass: at the gaps
+/// [`retry_gap_secs`] leaves, five of them take over twenty minutes.
+const UNCOUNTED_BUDGET: u32 = 5;
 
 /// Nudges with no change to the task before its own goal is read as stuck, independent of whether
 /// the conversation is still technically "working".
@@ -165,14 +173,12 @@ fn process_one(
     now: u64,
 ) -> Option<Dispatched> {
     let store = agents.sessions();
-    let mut row = store
-        .dispatch_row(&task.id)
-        .ok()
-        .flatten()
-        .unwrap_or(DispatchRow {
-            task_id: task.id.clone(),
-            ..DispatchRow::default()
-        });
+    // An error here is not a task nobody has tried: launching on that guess would skip every
+    // budget the row holds, once a tick, for as long as the read keeps failing.
+    let mut row = store.dispatch_row(&task.id).ok()?.unwrap_or(DispatchRow {
+        task_id: task.id.clone(),
+        ..DispatchRow::default()
+    });
 
     // The last attempt's own lifecycle, read once — `None` for a task never yet attempted, or one
     // whose run has aged out of the listing (pruned past `MAX_SESSIONS`) before this got to read
@@ -200,8 +206,8 @@ fn process_one(
     // open by a run that is otherwise genuinely finished is retired right here, rather than left
     // for the nudge cap to reach minutes later: its only job was giving the run a chance to
     // self-report while its conversation was still quiet, and a run with no process left to answer
-    // it never will. Retiring it immediately is what lets an *uncounted* ending (a platform kill,
-    // an `api_error`) retry at once instead of waiting out several minutes of nudges into a
+    // it never will. Retiring it immediately is what lets a first *uncounted* ending (a platform
+    // kill, an `api_error`) retry at once instead of waiting out several minutes of nudges into a
     // conversation nothing will ever answer; a genuinely still-cycling run (`Waiting`) never
     // reaches this at all, which is exactly what leaves the nudge cap as its own, separate path.
     if let Some(info) = &info
@@ -228,11 +234,15 @@ fn process_one(
         || nudge_capped
         || row.attempts >= ATTEMPT_BUDGET
         || row.launch_failures >= LAUNCH_FAILURE_BUDGET
+        || row.uncounted_streak >= UNCOUNTED_BUDGET
     {
         let reason = if task.give_up_reason.is_some() {
             "the agent gave up"
         } else if nudge_capped {
             "its goal has been asked about more than a dozen times with nothing to show for it"
+        } else if row.uncounted_streak >= UNCOUNTED_BUDGET {
+            "its runs keep dying before they can finish — check that the agent's engine is logged \
+             in, starts, and can reach its provider"
         } else {
             "it has failed as many times as it is allowed to"
         };
@@ -256,7 +266,7 @@ fn process_one(
         }
     }
 
-    if now.saturating_sub(row.last_attempt_at) < backoff_secs(row.attempts) {
+    if now.saturating_sub(row.last_attempt_at) < retry_gap_secs(&row) {
         return None;
     }
     if agents.at_capacity_for(agent) {
@@ -278,34 +288,44 @@ fn backoff_secs(attempts: u32) -> u64 {
     }
 }
 
-/// Fold one finished run's outcome into the counters, by the engine's own verdict (or the lack of
-/// one).
+/// How long after its last attempt this task may be tried again.
 ///
-/// No verdict at all — [`RunInfo::outcome`] absent, or present with no `terminal_reason` — is read
-/// as the platform having lost the run out from under it (a kill, a restart) rather than the task's
-/// own doing, because an engine that actually got to finish always leaves one. `api_error` is the
-/// platform's load, not the task's fault, either. Everything else, `launch_failed` and
-/// `launch_lost` (ADI-MONO-218) above all, counts.
+/// The first uncounted ending in a row costs nothing past the floor: a kill or a restart is over
+/// by the time anybody notices it. A second one is a cause that is still there, and from then on
+/// each widens the gap exactly as a counted failure would.
+fn retry_gap_secs(row: &DispatchRow) -> u64 {
+    backoff_secs(row.attempts.max(row.uncounted_streak.saturating_sub(1)))
+}
+
+/// Fold one finished run's outcome into the counters, by what its engine reported (or that it
+/// reported nothing).
+///
+/// Nothing reported — [`RunInfo::outcome`] absent, holding nothing an engine said, or marked
+/// `exited_without_result` (ADI-46) — is read as the platform having lost the run out from under it
+/// (a kill, a restart, a crash) rather than the task's own doing. `api_error` is the provider's
+/// load, not the task's fault, either. Both leave the budget alone and lengthen the uncounted
+/// streak. Everything else, `launch_failed` and `launch_lost` (ADI-MONO-218) above all, counts, and
+/// ends that streak.
+///
+/// A missing `terminal_reason` on its own is *not* a lost run: `harness:adi` and
+/// `process:antigravity` finish an ordinary one without naming any, which is why this asks
+/// [`is_reported`](crate::store::RunOutcome::is_reported) first.
 fn fold_outcome(row: &mut DispatchRow, info: &RunInfo) {
-    match info
-        .outcome
-        .as_ref()
-        .and_then(|o| o.terminal_reason.as_deref())
-    {
-        None | Some("api_error") => {}
-        // Process vanished mid-turn without a verdict (kill / restart / OOM, ADI-46): same
-        // platform-lost treatment as `None` so it doesn't burn the task's retry budget.
-        Some(reason) if reason == crate::EXITED_WITHOUT_RESULT => {}
+    let reported = info.outcome.as_ref().filter(|o| o.is_reported());
+    match reported.map(|o| o.terminal_reason.as_deref()) {
+        None | Some(Some("api_error" | crate::EXITED_WITHOUT_RESULT)) => {
+            row.uncounted_streak += 1;
+            return;
+        }
         // Neither ever reached an engine: `launch_failed` means `send` ran and said why,
         // `launch_lost` means the launcher died before `send` was even called. Both are the
         // platform failing to start the task rather than the task itself failing, so both are
         // weighed against the tighter budget.
-        Some(reason) if reason == crate::LAUNCH_FAILED || reason == crate::LAUNCH_LOST => {
-            row.attempts += 1;
-            row.launch_failures += 1;
-        }
-        Some(_) => row.attempts += 1,
+        Some(Some(crate::LAUNCH_FAILED | crate::LAUNCH_LOST)) => row.launch_failures += 1,
+        Some(_) => {}
     }
+    row.attempts += 1;
+    row.uncounted_streak = 0;
 }
 
 /// Launch a fresh attempt: `adi-mono tasks show <id>` as the pre-run, the task's own `cwd`, stamped
@@ -367,10 +387,11 @@ fn dispatch(
         Err(Error::TooManyRunning { .. }) => None,
         Err(e) => {
             // Nothing was created to carry this outcome through the ordinary evaluation path above
-            // — there is no run at all — so it is counted here, synchronously, the same two ways a
+            // — there is no run at all — so it is counted here, synchronously, the same way a
             // `launch_failed` ending folds in once a session exists to report one.
             row.attempts += 1;
             row.launch_failures += 1;
+            row.uncounted_streak = 0;
             row.last_attempt_at = now;
             let _ = store.save_dispatch_row(row);
             tracing::warn!(task = %task.id, agent = %agent.name, error = %e, "dispatch could not launch");
@@ -467,6 +488,7 @@ fn act_on_stuck_answer(
         "retry once" => {
             row.attempts = 0;
             row.launch_failures = 0;
+            row.uncounted_streak = 0;
             row.stuck_ask_id.clear();
         }
         "reassign" => {
@@ -477,6 +499,10 @@ fn act_on_stuck_answer(
                     ..adi_tasks::TaskPatch::default()
                 },
             );
+            // It was this agent's engine that kept dying, and whoever is given the task next has
+            // their own: left standing, the streak would call the task stuck again before that
+            // engine was ever tried.
+            row.uncounted_streak = 0;
             row.stuck_ask_id.clear();
         }
         "archive" => {
@@ -572,6 +598,61 @@ mod tests {
 
     fn cleanup(agents: &Agents) {
         let _ = std::fs::remove_dir_all(agents.config().root());
+    }
+
+    /// A task already assigned to `solver`, by id.
+    fn assigned(tasks: &adi_tasks::Tasks) -> String {
+        let task = tasks
+            .create("ship it".into(), None, None, None, None, None)
+            .expect("create")
+            .task;
+        tasks
+            .update(
+                &task.id,
+                adi_tasks::TaskPatch {
+                    assignee: Some("solver".into()),
+                    ..adi_tasks::TaskPatch::default()
+                },
+            )
+            .expect("assign");
+        task.id
+    }
+
+    /// Make a run that has already ended the task's last attempt, launched `ago` seconds back, with
+    /// `log` as everything its engine wrote. No process is behind it, so what the next tick judges
+    /// is exactly this log.
+    fn attempt_ended(store: &crate::store::SessionStore, task_id: &str, log: &[u8], ago: u64) {
+        let run_id = store
+            .create("solver", Backend::HarnessAdi, "/tmp", "work")
+            .expect("create session")
+            .id;
+        std::fs::write(store.log_path("solver", &run_id), log).expect("write the log");
+        let row = store.dispatch_row(task_id).expect("read");
+        store
+            .save_dispatch_row(&DispatchRow {
+                task_id: task_id.to_string(),
+                agent: "solver".into(),
+                run_id,
+                last_attempt_at: now_unix() - ago,
+                ..row.unwrap_or_default()
+            })
+            .expect("save row");
+    }
+
+    /// The log of a turn whose engine got to report: an answer, a round count, and `reason` for how
+    /// it ended. `None` is what the `harness:adi` loop really writes after an ordinary turn.
+    fn reported_log(reason: Option<&str>) -> Vec<u8> {
+        let mut log = Vec::new();
+        crate::backends::adi_events::answer(&mut log, "got some of the way");
+        crate::backends::adi_events::metrics(
+            &mut log,
+            &crate::TurnMetrics {
+                num_turns: Some(4),
+                terminal_reason: reason.map(str::to_string),
+                ..crate::TurnMetrics::default()
+            },
+        );
+        log
     }
 
     #[test]
@@ -793,7 +874,8 @@ mod tests {
                 task_id: task.id.clone(),
                 agent: "solver".into(),
                 run_id: run_id.clone(),
-                last_attempt_at: 0,
+                // The floor and not a second more: one lost run widens nothing.
+                last_attempt_at: now_unix() - DISPATCH_FLOOR_SECS,
                 ..DispatchRow::default()
             })
             .expect("save row");
@@ -810,6 +892,131 @@ mod tests {
         );
         let row = store.dispatch_row(&task.id).expect("read").expect("row");
         assert_eq!(row.attempts, 0, "the vanished run was never counted");
+
+        cleanup(&agents);
+    }
+
+    /// An engine that finished and reported it has had its attempt, whether or not it has a word
+    /// for how it ended. Read as a lost run instead, a `harness:adi` task would be relaunched back
+    /// to back for as long as it stayed open.
+    #[test]
+    fn a_run_that_finished_without_naming_a_reason_spends_the_budget() {
+        let (agents, tasks) = scratch("reported-no-reason");
+        worker(&agents, "solver", true);
+        let task_id = assigned(&tasks);
+        let store = agents.sessions();
+
+        for n in 1..=ATTEMPT_BUDGET {
+            attempt_ended(&store, &task_id, &reported_log(None), 0);
+            assert!(tick(&agents).is_empty(), "still inside the floor");
+            let row = store.dispatch_row(&task_id).expect("read").expect("row");
+            assert_eq!(row.attempts, n);
+            assert_eq!(
+                !row.stuck_ask_id.is_empty(),
+                n == ATTEMPT_BUDGET,
+                "after ending {n}"
+            );
+        }
+
+        cleanup(&agents);
+    }
+
+    /// An engine that is logged out, or a provider that is down, ends every run without spending
+    /// the task's budget. It is not relaunched at the floor for ever either: the second such
+    /// ending in a row already waits longer, the last one raises the stuck ask, and both answers
+    /// that keep the task alive let it start over.
+    #[test]
+    fn runs_that_keep_dying_back_off_and_then_raise_the_stuck_ask() {
+        for (tag, reply) in [("streak-retry", "retry once"), ("streak-pass", "reassign")] {
+            let (agents, tasks) = scratch(tag);
+            worker(&agents, "solver", true);
+            let task_id = assigned(&tasks);
+            let store = agents.sessions();
+            let row = || store.dispatch_row(&task_id).expect("read").expect("row");
+
+            for n in 1..=UNCOUNTED_BUDGET {
+                let log = if n % 2 == 0 {
+                    reported_log(Some("api_error"))
+                } else {
+                    Vec::new()
+                };
+                // The first is judged inside the floor and every later one past it, where only a
+                // wider gap keeps the same tick from launching again.
+                let ago = if n == 1 { 0 } else { DISPATCH_FLOOR_SECS };
+                attempt_ended(&store, &task_id, &log, ago);
+                assert!(
+                    tick(&agents).is_empty(),
+                    "ending {n} must not relaunch at the floor"
+                );
+                assert_eq!(row().attempts, 0, "none of this is the task's failure");
+                assert_eq!(
+                    !row().stuck_ask_id.is_empty(),
+                    n == UNCOUNTED_BUDGET,
+                    "after ending {n}"
+                );
+            }
+
+            let stuck = row();
+            store
+                .resolve_question(
+                    "solver",
+                    &stuck.run_id,
+                    Some(&stuck.stuck_ask_id),
+                    &Answer {
+                        at: crate::store::now_ms(),
+                        by: crate::store::AnsweredBy::Human,
+                        replies: vec![reply.into()],
+                    },
+                )
+                .expect("answer");
+            assert!(
+                tick(&agents).is_empty(),
+                "this tick only acts on the answer"
+            );
+            assert_eq!(row().uncounted_streak, 0, "{reply} starts over");
+            assert!(row().stuck_ask_id.is_empty());
+
+            cleanup(&agents);
+        }
+    }
+
+    /// Only an unbroken run of lost endings says the engine is down, so one that counts starts the
+    /// streak over.
+    #[test]
+    fn a_counted_ending_ends_the_uncounted_streak() {
+        let (agents, tasks) = scratch("streak-broken");
+        worker(&agents, "solver", true);
+        let task_id = assigned(&tasks);
+        let store = agents.sessions();
+
+        let mut seen = Vec::new();
+        for log in [Vec::new(), Vec::new(), reported_log(None), Vec::new()] {
+            attempt_ended(&store, &task_id, &log, 0);
+            assert!(tick(&agents).is_empty(), "still inside the floor");
+            let row = store.dispatch_row(&task_id).expect("read").expect("row");
+            seen.push((row.attempts, row.uncounted_streak));
+        }
+        assert_eq!(seen, [(0, 1), (0, 2), (1, 0), (1, 1)]);
+
+        cleanup(&agents);
+    }
+
+    /// A row that cannot be read is not a task nobody has tried. Launching on that guess would
+    /// repeat every tick, outside every budget the row holds.
+    #[test]
+    fn a_task_whose_row_cannot_be_read_waits() {
+        let (agents, tasks) = scratch("unreadable-row");
+        worker(&agents, "solver", true);
+        let task_id = assigned(&tasks);
+        let store = agents.sessions();
+        assert_eq!(store.dispatch_row(&task_id).expect("read"), None);
+        rusqlite::Connection::open(store.dir().join("sessions.db"))
+            .expect("open")
+            .execute_batch("ALTER TABLE task_dispatch DROP COLUMN uncounted_streak")
+            .expect("a store the migration never reached");
+        assert!(store.dispatch_row(&task_id).is_err());
+
+        assert!(tick(&agents).is_empty());
 
         cleanup(&agents);
     }
@@ -1204,5 +1411,25 @@ mod tests {
         assert_eq!(backoff_secs(1), BACKOFF_FIRST_SECS);
         assert_eq!(backoff_secs(2), BACKOFF_SECOND_SECS);
         assert_eq!(backoff_secs(10), BACKOFF_SECOND_SECS);
+    }
+
+    #[test]
+    fn the_first_uncounted_ending_waits_only_the_floor_and_later_ones_widen_the_gap() {
+        let gap = |attempts, uncounted_streak| {
+            retry_gap_secs(&DispatchRow {
+                attempts,
+                uncounted_streak,
+                ..DispatchRow::default()
+            })
+        };
+        assert_eq!(gap(0, 1), DISPATCH_FLOOR_SECS);
+        assert_eq!(gap(0, 2), BACKOFF_FIRST_SECS);
+        assert_eq!(gap(0, 3), BACKOFF_SECOND_SECS);
+        assert_eq!(gap(0, 4), BACKOFF_SECOND_SECS);
+        assert_eq!(
+            gap(2, 1),
+            BACKOFF_SECOND_SECS,
+            "a lost run never shortens the wait counted failures already earned"
+        );
     }
 }

@@ -461,6 +461,7 @@ struct EmbeddedHit {
 pub(crate) struct CallError {
     pub(crate) status: u16,
     pub(crate) message: String,
+    pub(crate) node_status: Option<u16>,
 }
 ```
 

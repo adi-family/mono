@@ -138,7 +138,7 @@ struct RunningBridge {
     token: String,
     connected: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
-    handle: JoinHandle<()>,
+    handle: tokio::task::JoinHandle<()>,
 }
 ```
 
