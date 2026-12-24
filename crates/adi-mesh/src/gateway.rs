@@ -1175,8 +1175,10 @@ async fn handle_client(mut tcp: TcpStream, gateway: &Arc<Gateway>) -> anyhow::Re
         let (conn, reused) = match gateway.pool.acquire(key).await {
             Ok(acquired) => acquired,
             Err(e) => {
-                warn!(%host, %node, error = %e, "gateway: cannot reach the node");
-                let page = unreachable_page(&host, &node, &key.to_string(), &e.to_string());
+                // `{e}` alone is the line the pool puts over the dialer's error.
+                let detail = format!("{e:#}");
+                warn!(%host, %node, error = %detail, "gateway: cannot reach the node");
+                let page = unreachable_page(&host, &node, &key.to_string(), &detail);
                 return Ok(respond(&mut tcp, 502, "Bad Gateway", &page).await?);
             }
         };
@@ -1475,8 +1477,9 @@ impl<D: Dialer> Pool<D> {
     /// The live connection to `peer`, dialling one if there is none or the last one died.
     ///
     /// # Errors
-    /// The dial's own error, or a refusal while this peer is in backoff — a caller that gets one
-    /// should render an error page, not retry in a loop.
+    /// The dial's own error, under a line about the attempt: `{}` prints that line alone, and
+    /// `{:#}` the cause as well. Or a refusal while this peer is in backoff. A caller that gets
+    /// either should render an error page, not retry in a loop.
     pub async fn get(&self, peer: EndpointId) -> anyhow::Result<Arc<D::Conn>> {
         self.acquire(peer).await.map(|(conn, _)| conn)
     }
@@ -4246,6 +4249,54 @@ mod tests {
             "{answer:.200}"
         );
         assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+    }
+
+    /// What is logged on the test's own thread, the only one a `#[tokio::test]` runs its tasks on.
+    #[derive(Clone, Default)]
+    struct Log(Arc<SyncMutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("the log").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The line the pool puts over a failed dial is the same for every cause, so on its own it
+    /// leaves nobody able to tell a node with no known address from one that hung up.
+    #[tokio::test]
+    async fn an_unreachable_nodes_page_and_log_record_say_why_the_dial_failed() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
+
+        let peer = some_key();
+        let gateway = calling_side(iroh::EndpointAddr::new(peer)).await;
+        let dialled = gateway.pool.dialer.dial(peer).await;
+        let why = dialled
+            .expect_err("nobody has an address for it")
+            .to_string();
+
+        let page = browse(&gateway, &get_head("app.laptop-b.n.adi", "/", "")).await;
+        let (_, facts) = page
+            .split_once("class=\"facts\"")
+            .expect("the page's facts");
+        let log = String::from_utf8_lossy(&log.0.lock().expect("the log")).into_owned();
+        let (_, record) = log
+            .split_once("gateway: cannot reach the node")
+            .expect("a record of the failure");
+        for said in [facts, record] {
+            assert!(said.contains(&format!("dialling {peer}")), "{said}");
+            assert!(said.contains(&why), "{why:?} is missing: {said}");
+        }
     }
 
     #[test]
