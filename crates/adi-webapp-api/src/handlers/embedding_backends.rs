@@ -38,6 +38,7 @@ use crate::types::{
     SaveEmbeddingSettings, TestEmbeddingBackend, TestResultDto,
 };
 
+use super::knowledge::reembed_base;
 use super::response::{FromBody, Response, error, ok_json};
 
 /// Every consumer this build knows to ask, in the order the page shows them — not alphabetical:
@@ -195,6 +196,9 @@ pub fn test_embedding_backend(store: &Agents, body: &[u8]) -> Response {
 /// Refused with a 409 while an earlier run for the same consumer is still going. A run takes
 /// minutes and does not end when its client gives up on it (a request proxied to a paired node is
 /// cut off long before), so a client that asks again must not start a second one beside it.
+///
+/// This does not apply to a run over a single knowledge base (`POST /api/knowledge/reembed`):
+/// whichever of the two gets to that base second waits for the other.
 #[must_use]
 pub fn reembed_consumer(store: &Agents, body: &[u8]) -> Response {
     let req = require!(body, ReembedConsumerRequest);
@@ -274,7 +278,7 @@ fn reembed_knowledge_all(store: &Agents, force: bool) -> Response {
     let mut failed = 0usize;
     let mut model = String::new();
     for base in &bases {
-        match kb.reembed(&base.id, force) {
+        match reembed_base(&kb, &base.id, force) {
             Ok(report) => {
                 embedded += report.embedded;
                 skipped += report.unchanged;
@@ -779,11 +783,15 @@ impl FromBody for ReembedConsumerRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
 
     use super::*;
+    use crate::handlers::knowledge::{reembed_knowledge, reembed_turn};
     use adi_knowledge::{HashEmbedder, NewKnowledge};
     use serde_json::{Value, json};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
 
     fn scratch() -> Agents {
         let root = std::env::temp_dir().join(format!(
@@ -1056,14 +1064,10 @@ mod tests {
         knowledge["index_status"]["reembedding"] == true
     }
 
-    /// The first run is caught inside its embedder: an ollama that has been asked for a vector and
-    /// has not answered. The second request therefore always arrives in the middle of it.
-    #[test]
-    fn a_second_reembed_is_refused_while_the_first_is_running() {
-        let _turn = reembeds_take_turns();
-        let dir = tempfile::tempdir().unwrap();
-        let store = Agents::with_config(adi_config::Config::with_root(dir.path()));
-
+    /// A store whose one base, `global/notes`, holds one note. Any model but [`HashEmbedder`]'s finds
+    /// that note stale.
+    fn store_with_a_note(root: &Path) -> Agents {
+        let store = Agents::with_config(adi_config::Config::with_root(root));
         let notes = KnowledgeStore::with_config(store.config().clone())
             .with_embedder(Arc::new(HashEmbedder));
         let base = "global/notes".parse().unwrap();
@@ -1073,36 +1077,67 @@ mod tests {
             ..NewKnowledge::default()
         };
         notes.add(&base, note).unwrap();
+        store
+    }
 
-        let reembed = || {
-            let store = store.clone();
-            tokio::task::spawn_blocking(move || {
-                reembed_consumer(&store, br#"{"consumer":"knowledge"}"#)
-            })
+    /// Assigns `knowledge` to an ollama that answers when the test does. A run is held inside its
+    /// embedder until then, so whatever is asked for next always arrives in the middle of it.
+    async fn assign_held_ollama(store: &Agents) -> TcpListener {
+        let ollama = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = json!({
+            "id": "ollama",
+            "runtime": "ollama",
+            "model": "nomic-embed-text",
+            "dimensions": 1,
+            "base_url": format!("http://{}", ollama.local_addr().unwrap()),
+        });
+        let saved = save_embedding_backend(store, backend.to_string().as_bytes());
+        assert_eq!(saved.status, 200, "{}", saved.body);
+        let assigned = save_embedding_settings(store, br#"{"assignments":{"knowledge":"ollama"}}"#);
+        assert_eq!(assigned.status, 200, "{}", assigned.body);
+        ollama
+    }
+
+    fn reembed_every_base(store: &Agents) -> JoinHandle<Response> {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            reembed_consumer(&store, br#"{"consumer":"knowledge"}"#)
+        })
+    }
+
+    /// A run over every base, and the connection on which it is waiting for its vector.
+    async fn held_run(store: &Agents, ollama: &TcpListener) -> (JoinHandle<Response>, TcpStream) {
+        let mut run = reembed_every_base(store);
+        let asked = tokio::select! {
+            connection = ollama.accept() => connection.unwrap().0,
+            ended = &mut run => panic!("the first run never asked for a vector: {ended:?}"),
         };
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let ollama = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let backend = json!({
-                "id": "ollama",
-                "runtime": "ollama",
-                "model": "nomic-embed-text",
-                "dimensions": 1,
-                "base_url": format!("http://{}", ollama.local_addr().unwrap()),
-            });
-            let saved = save_embedding_backend(&store, backend.to_string().as_bytes());
-            assert_eq!(saved.status, 200, "{}", saved.body);
-            let assigned =
-                save_embedding_settings(&store, br#"{"assignments":{"knowledge":"ollama"}}"#);
-            assert_eq!(assigned.status, 200, "{}", assigned.body);
+        (run, asked)
+    }
 
-            let mut first = reembed();
-            let mut asked = tokio::select! {
-                connection = ollama.accept() => connection.unwrap().0,
-                ended = &mut first => panic!("the first run never asked for a vector: {ended:?}"),
-            };
+    /// Gives a [`held_run`] its vector, which is all it needs to end.
+    async fn let_go((run, mut asked): (JoinHandle<Response>, TcpStream)) {
+        crate::http::read_request(&mut asked).await.unwrap();
+        crate::http::write_json(&mut asked, 200, r#"{"embeddings":[[1.0]]}"#)
+            .await
+            .unwrap();
+        let Response { status, body } = run.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["embedded"], 1, "{body}");
+    }
+
+    #[test]
+    fn a_second_reembed_is_refused_while_the_first_is_running() {
+        let _turn = reembeds_take_turns();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_a_note(dir.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let ollama = assign_held_ollama(&store).await;
+            let first = held_run(&store, &ollama).await;
 
             let Response { status, body } = tokio::select! {
-                second = reembed() => second.unwrap(),
+                second = reembed_every_base(&store) => second.unwrap(),
                 _ = ollama.accept() => panic!("a second run is embedding beside the first"),
             };
             assert_eq!(status, 409, "{body}");
@@ -1115,17 +1150,46 @@ mod tests {
                 "the refused request cleared the running one's mark"
             );
 
-            crate::http::read_request(&mut asked).await.unwrap();
-            crate::http::write_json(&mut asked, 200, r#"{"embeddings":[[1.0]]}"#)
-                .await
-                .unwrap();
-            let Response { status, body } = first.await.unwrap();
+            let_go(first).await;
+            assert!(!reported_as_reembedding(&store));
+            let next = reembed_every_base(&store).await.unwrap();
+            assert_eq!(next.status, 200, "the next run starts");
+        });
+    }
+
+    /// The knowledge page re-embeds one base through an endpoint of its own, over the same notes.
+    #[test]
+    fn a_base_asked_for_by_name_waits_for_the_run_over_every_base() {
+        let _turn = reembeds_take_turns();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_a_note(dir.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let ollama = assign_held_ollama(&store).await;
+            let every_base = held_run(&store, &ollama).await;
+
+            let notes = KnowledgeStore::with_config(store.config().clone());
+            let one_base = tokio::task::spawn_blocking(move || {
+                reembed_knowledge(&notes, br#"{"base":"global/notes"}"#)
+            });
+            let turn = reembed_turn(&"global/notes".parse().unwrap());
+            // Held by this test, by the run, and by the request once it has come to wait.
+            let waiting = async {
+                while Arc::strong_count(&turn) < 3 {
+                    assert!(!one_base.is_finished(), "the request did not wait");
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                () = waiting => {}
+                _ = ollama.accept() => panic!("a second run is embedding beside the first"),
+            }
+
+            let_go(every_base).await;
+            let Response { status, body } = one_base.await.unwrap();
             assert_eq!(status, 200, "{body}");
             let v: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(v["embedded"], 1, "{body}");
-
-            assert!(!reported_as_reembedding(&store));
-            assert_eq!(reembed().await.unwrap().status, 200, "the next run starts");
+            assert_eq!(v["embedded"], 0, "{body}");
+            assert_eq!(v["unchanged"], 1, "{body}");
         });
     }
 }

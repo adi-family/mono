@@ -10,10 +10,13 @@
 //! which is what keeps the embedding model resident. A handler that opened its own store per
 //! request would reload ~300MB of weights on every search.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
 use adi_knowledge::{
     BaseId, DEFAULT_MAP_MAX_POINTS, DEFAULT_MAP_MIN_SCORE, DEFAULT_PAIR_LIMIT,
     DEFAULT_PAIR_MIN_SCORE, DEFAULT_SIMILAR_LIMIT, Error as KnowledgeStoreError, Filter, Knowledge,
-    KnowledgePatch, KnowledgeStore, NewKnowledge, Saved,
+    KnowledgePatch, KnowledgeStore, NewKnowledge, ReembedReport, Saved,
 };
 
 use crate::types::{
@@ -74,7 +77,7 @@ pub fn create_knowledge_base(store: &KnowledgeStore, body: &[u8]) -> Response {
         &id,
         clean(req.provider).as_deref(),
         clean(req.description).as_deref(),
-        std::collections::BTreeMap::new(),
+        BTreeMap::new(),
     ) {
         Ok(_) => knowledge(store),
         Err(e) => Response::from(&e),
@@ -97,8 +100,9 @@ pub fn remove_knowledge_base(store: &KnowledgeStore, body: &[u8]) -> Response {
 
 /// `POST /api/knowledge/reembed` — embed everything in a base that needs it.
 ///
-/// This is the one endpoint that can take a while: it loads the model if nothing has yet, then
-/// embeds every stale note. The page calls it deliberately, from a button, and shows the report.
+/// This is the one endpoint that can take a while: it waits for any other run over the same base,
+/// loads the model if nothing has yet, then embeds every note that is still stale. The page calls
+/// it deliberately, from a button, and shows the report.
 #[must_use]
 pub fn reembed_knowledge(store: &KnowledgeStore, body: &[u8]) -> Response {
     let req = require!(body, KnowledgeBaseRef);
@@ -106,7 +110,7 @@ pub fn reembed_knowledge(store: &KnowledgeStore, body: &[u8]) -> Response {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    match store.reembed(&id, false) {
+    match reembed_base(store, &id, false) {
         Ok(report) => ok_json(&KnowledgeReembed {
             base: id.to_string(),
             scanned: report.scanned,
@@ -121,6 +125,43 @@ pub fn reembed_knowledge(store: &KnowledgeStore, body: &[u8]) -> Response {
         }),
         Err(e) => Response::from(&e),
     }
+}
+
+/// Re-embed one base, once no other run in this process is going over it.
+///
+/// A run embeds every note that was stale when it listed the base, so two at once would put the
+/// same notes through the model twice. The later one waits, and then finds them current. A request
+/// for one base and the run over all of them ([`reembed_consumer`](super::reembed_consumer)) both
+/// come through here.
+///
+/// It waits rather than being refused, because the run over all of them can neither skip a base
+/// that is busy nor fail on it.
+pub(super) fn reembed_base(
+    store: &KnowledgeStore,
+    base: &BaseId,
+    force: bool,
+) -> adi_knowledge::Result<ReembedReport> {
+    let turn = reembed_turn(base);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    store.reembed(base, force)
+}
+
+/// The locks that [`reembed_turn`] has given out, each for as long as somebody has it.
+static REEMBED_TURNS: Mutex<BTreeMap<BaseId, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// The lock that every run over `base` takes.
+///
+/// Entries whose lock nobody has any more are cleared out on the way: a request can name any base,
+/// even one that does not exist, so they would add up.
+pub(super) fn reembed_turn(base: &BaseId) -> Arc<Mutex<()>> {
+    let mut turns = REEMBED_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    turns.retain(|_, turn| turn.strong_count() > 0);
+    if let Some(turn) = turns.get(base).and_then(Weak::upgrade) {
+        return turn;
+    }
+    let turn = Arc::new(Mutex::new(()));
+    turns.insert(base.clone(), Arc::downgrade(&turn));
+    turn
 }
 
 /// `POST /api/knowledge/notes` — the notes in one base, newest first.
@@ -572,9 +613,12 @@ impl From<&KnowledgeStoreError> for Response {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use super::*;
-    use adi_knowledge::{HashEmbedder, Providers};
-    use std::sync::Arc;
+    use adi_indexer::embed::EmbedError;
+    use adi_knowledge::{Embedder, HashEmbedder, Providers};
 
     /// A store on a scratch root with a stand-in embedder — the handlers are what is under test,
     /// not the model. Same rooting convention as the other handler tests here.
@@ -774,6 +818,96 @@ mod tests {
             assert_eq!(resp.status, 400);
             assert!(resp.body.contains("expected JSON body"), "{}", resp.body);
         }
+    }
+
+    /// Says when a run has asked it for vectors, and gives them once it is told to.
+    #[derive(Debug)]
+    struct HeldEmbedder {
+        asked: mpsc::Sender<()>,
+        told: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Embedder for HeldEmbedder {
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.asked.send(()).expect("the test listens");
+            let told = self.told.lock().expect("no run has failed here");
+            told.recv().expect("the test lets this run go on");
+            HashEmbedder.embed(texts)
+        }
+
+        fn dimensions(&self) -> u32 {
+            HashEmbedder.dimensions()
+        }
+
+        fn model_name(&self) -> &'static str {
+            "held"
+        }
+    }
+
+    /// The second run is asked for while the first is inside its embedder with nothing written yet,
+    /// so it would find the same note stale if it did not wait.
+    #[test]
+    fn a_second_run_over_a_base_waits_and_finds_its_notes_current() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = KnowledgeStore::with_config(adi_config::Config::with_root(dir.path()))
+            .with_embedder(Arc::new(HashEmbedder));
+        let base: BaseId = "global/turns".parse().expect("base id");
+        let request = body(&serde_json::json!({ "base": "global/turns" }));
+        must(create_knowledge_base(&store, &request));
+        must(add_knowledge_note(
+            &store,
+            &body(&serde_json::json!({ "base": "global/turns", "title": "A" })),
+        ));
+
+        let (asked, runs) = mpsc::channel();
+        let (tell, told) = mpsc::channel();
+        let told = Mutex::new(told);
+        let store = store.with_embedder(Arc::new(HeldEmbedder { asked, told }));
+        let reembed = || json(&reembed_knowledge(&store, &request));
+
+        std::thread::scope(|scope| {
+            // Owned here, so that a failed assertion drops it and leaves no run waiting to be told.
+            let tell = tell;
+            let first = scope.spawn(reembed);
+            runs.recv_timeout(Duration::from_secs(60))
+                .expect("the first run asks for a vector");
+
+            let second = scope.spawn(reembed);
+            let turn = reembed_turn(&base);
+            // Held by this test, by the first run, and by the second once it has come to wait.
+            while Arc::strong_count(&turn) < 3 {
+                assert!(
+                    runs.try_recv().is_err() && !second.is_finished(),
+                    "the second run did not wait for the first"
+                );
+                std::thread::yield_now();
+            }
+            let other = "global/other".parse().expect("base id");
+            assert!(
+                !Arc::ptr_eq(&turn, &reembed_turn(&other)),
+                "bases do not wait for each other"
+            );
+
+            tell.send(()).expect("the first run is waiting to be told");
+            drop(tell);
+            let first = first.join().expect("the first run ends");
+            assert_eq!(first["embedded"], 1, "{first}");
+            let second = second.join().expect("the second run embeds nothing");
+            assert_eq!(second["embedded"], 0, "{second}");
+            assert_eq!(second["unchanged"], 1, "{second}");
+        });
+    }
+
+    #[test]
+    fn a_base_that_no_run_is_going_over_is_forgotten() {
+        let gone = "global/gone".parse().expect("base id");
+        let next = "global/next".parse().expect("base id");
+        drop(reembed_turn(&gone));
+        let _next = reembed_turn(&next);
+
+        let turns = REEMBED_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(turns.contains_key(&next));
+        assert!(!turns.contains_key(&gone));
     }
 
     #[test]
