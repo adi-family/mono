@@ -25,7 +25,8 @@
 //! `Authorization` is left alone. The password travels in [`auth::MESH_AUTH_HEADER`], and the
 //! node strips it again before the service sees it — along with `Authorization`, but only in the
 //! case where *that* header is what verified as the mesh credential, so a fronted app's own
-//! `Bearer` token still arrives untouched ([`authenticated`]).
+//! `Bearer` token still arrives untouched ([`authenticated`]). A head with no end can have nothing
+//! added to it, so it is answered here and goes no further ([`HeadProblem`]).
 //!
 //! **Authorization comes before resolution.** [`admit`] asks "may this peer have `nosh`?" before
 //! it asks "do we serve `nosh`?", so an unpaired peer learns nothing about which services exist
@@ -124,7 +125,11 @@ pub const ADDR_ENV: &str = "ADI_MESH_GATEWAY_ADDR";
 pub const PREFILL_AUTHORIZATION_ENV: &str = "ADI_MESH_PREFILL_AUTHORIZATION";
 
 /// Caps per-connection memory against a client that never sends the blank line.
-const MAX_HEAD: usize = 16 * 1024;
+///
+/// The same number as `adi-app`'s own cap (`adi-webapp-api/src/http.rs`): a lower one refuses, on
+/// the way to the control panel, a browser the panel would have answered — one site's cookies are
+/// enough to pass 16 KiB.
+const MAX_HEAD: usize = 32 * 1024;
 
 /// So a silent client (or peer) cannot tie up a task forever.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -667,7 +672,7 @@ async fn serve_stream<N: NodeSide>(
 /// answer the status, gate on Basic auth, and hand over the head **verbatim**.
 ///
 /// Returns the connected local service with the request head already written to it, or `None`
-/// when it has answered the caller itself (a refusal status, or a `401`).
+/// when it has answered the caller itself (a refusal status, a `401`, or a [`HeadProblem`]).
 ///
 /// # Errors
 /// Any stream I/O error; a malformed request frame.
@@ -719,6 +724,13 @@ where
     protocol::write_http_status(send, HttpStatus::Ok).await?;
 
     let head = read_head(recv).await?;
+    // Before the credentials are looked for: they may be in the part that was never read, and a
+    // `401` would then prompt for a password that had been sent.
+    if let Some(problem) = HeadProblem::of(&head) {
+        debug!(peer = %peer_record.petname, %service, ?problem, "gateway: request head refused");
+        refuse_head(send, problem).await?;
+        return Ok(None);
+    }
     let verified = authenticated(&head, &peer_record);
     if !verified.any() {
         debug!(peer = %peer_record.petname, %service, "gateway: 401 — no usable credentials");
@@ -807,22 +819,18 @@ where
     };
 
     // The sender's identity, attached now that the request has cleared both gates: it is a
-    // paired node ([`admit`]) presenting a credential that peer holds ([`authenticated`]). Any
-    // value the peer sent under these names is stripped first — the service must never be able
-    // to mistake a caller's own header for one the gateway vouches for.
-    let head = auth::strip_header(&head, auth::FLEET_NODE_HEADER_LOWER);
-    let head = auth::strip_header(&head, auth::FLEET_USER_HEADER_LOWER);
-    let head = auth::strip_header(&head, auth::FLEET_PETNAME_HEADER_LOWER);
-    // `with_header` inserts right after the request line each time, so the *last* call lands
-    // *first* on the wire — insert in reverse of the order they should appear: Node, User,
-    // Petname.
-    let head = with_header(&head, auth::FLEET_PETNAME_HEADER, &peer_record.petname);
-    let head = with_header(
-        &head,
-        auth::FLEET_USER_HEADER,
-        &peer_record.record.auth.user,
-    );
-    let head = with_header(&head, auth::FLEET_NODE_HEADER, &peer_record.record.nickname);
+    // paired node ([`admit`]) presenting a credential that peer holds ([`authenticated`]).
+    let Some(head) = with_identity(&head, &peer_record) else {
+        warn!(
+            petname = ?peer_record.petname,
+            nickname = ?peer_record.record.nickname,
+            user = ?peer_record.record.auth.user,
+            %service,
+            "gateway: refusing a request the sender's identity could not be attached to"
+        );
+        refuse_head(send, HeadProblem::Unattributable).await?;
+        return Ok(None);
+    };
 
     upstream.write_all(&head).await?;
     Ok(Some(Admitted {
@@ -919,6 +927,24 @@ fn authenticated(head: &[u8], peer: &Peer) -> Verified {
         mesh,
         authorization,
     }
+}
+
+/// The head carrying who sent it, as this node has the peer filed — or `None` when it cannot be
+/// made to, and then the request must not be forwarded: `adi-app` reads a request without these
+/// headers as this machine's own, and answers it as the local superuser.
+///
+/// Any value the peer sent under these names is stripped first — the service must never be able to
+/// mistake a caller's own header for one the gateway vouches for.
+fn with_identity(head: &[u8], peer: &Peer) -> Option<Vec<u8>> {
+    let head = auth::strip_header(head, auth::FLEET_NODE_HEADER_LOWER);
+    let head = auth::strip_header(&head, auth::FLEET_USER_HEADER_LOWER);
+    let head = auth::strip_header(&head, auth::FLEET_PETNAME_HEADER_LOWER);
+    // `with_header` inserts right after the request line each time, so the *last* call lands
+    // *first* on the wire — insert in reverse of the order they should appear: Node, User,
+    // Petname.
+    let head = with_header(&head, auth::FLEET_PETNAME_HEADER, &peer.petname)?;
+    let head = with_header(&head, auth::FLEET_USER_HEADER, &peer.record.auth.user)?;
+    with_header(&head, auth::FLEET_NODE_HEADER, &peer.record.nickname)
 }
 
 /// The plain `502` a node sends when a path-routed upstream turns out to be dead *after* the
@@ -1119,6 +1145,13 @@ async fn handle_client(mut tcp: TcpStream, gateway: &Arc<Gateway>) -> anyhow::Re
     let head = read_head(&mut tcp).await?;
     if head.is_empty() {
         return Ok(()); // The client hung up before sending anything.
+    }
+    // The stored password cannot be attached to it, and the node would refuse it anyway.
+    if let Some(problem) = HeadProblem::of(&head) {
+        debug!(?problem, "gateway: request head refused");
+        refuse_head(&mut tcp, problem).await?;
+        let _ = tcp.shutdown().await;
+        return Ok(());
     }
     let Some(host) = header_value(&head, "host") else {
         return Ok(respond(&mut tcp, 400, "Bad Request", &bad_request_page("")).await?);
@@ -1617,7 +1650,7 @@ fn backoff_delay(failures: u32, base: Duration, cap: Duration) -> Duration {
 ///
 /// The buffer is returned as read — it may already hold the first body bytes — because it is
 /// forwarded verbatim, and slicing it at the blank line would mean re-assembling what the sender
-/// wrote.
+/// wrote. It may also have no blank line at all, which [`HeadProblem::of`] is there to ask.
 ///
 /// # Errors
 /// Any read error, or [`std::io::ErrorKind::TimedOut`] if the sender stalls mid-head.
@@ -1648,6 +1681,74 @@ async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Vec<u8>> 
 /// split across two reads still counts.
 fn head_complete(buf: &[u8]) -> bool {
     buf.windows(4).any(|w| w == b"\r\n\r\n")
+}
+
+/// Why the gateway answers a request itself instead of passing it on: its head cannot carry what
+/// has to be added to it — the sender's identity on the node side, the stored password on the
+/// calling side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadProblem {
+    /// No blank line within [`MAX_HEAD`].
+    TooLarge,
+    /// The sender stopped before the blank line.
+    CutShort,
+    /// It arrived whole, and still would not take the sender's identity ([`with_identity`]).
+    Unattributable,
+}
+
+impl HeadProblem {
+    /// What is wrong with `head` as [`read_head`] returned it; `None` when it has its end.
+    fn of(head: &[u8]) -> Option<Self> {
+        if head_complete(head) {
+            None
+        } else if head.len() >= MAX_HEAD {
+            Some(Self::TooLarge)
+        } else {
+            Some(Self::CutShort)
+        }
+    }
+
+    /// The answer the sender gets. `Connection: close` because whatever is still on its way
+    /// belongs to a request nobody will read.
+    fn response(self) -> String {
+        let (status, why) = match self {
+            Self::TooLarge => (
+                "431 Request Header Fields Too Large",
+                "the request's headers are larger than the mesh gateway reads. Clearing the site's \
+                 cookies usually fixes it.",
+            ),
+            Self::CutShort => (
+                "400 Bad Request",
+                "the request stopped before its headers ended.",
+            ),
+            Self::Unattributable => (
+                "400 Bad Request",
+                "the mesh gateway could not mark the request with the machine that sent it.",
+            ),
+        };
+        let body = format!("{status}: {why}\n");
+        format!(
+            "HTTP/1.1 {status}\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             Content-Length: {len}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {body}",
+            len = body.len()
+        )
+    }
+}
+
+/// Answer a request that goes no further because of its head.
+///
+/// # Errors
+/// Any write error on the stream.
+async fn refuse_head<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    problem: HeadProblem,
+) -> std::io::Result<()> {
+    w.write_all(problem.response().as_bytes()).await?;
+    w.flush().await
 }
 
 /// A header's value, matched case-insensitively as HTTP requires.
@@ -1715,8 +1816,12 @@ fn prefill_auth(
     let Some(value) = credentials.authorization(node) else {
         return head;
     };
+    // Going on without it is safe, unlike without the sender's identity on the node side: the node
+    // prompts, as it does for a machine that holds no password.
+    let Some(head) = with_header(&head, auth::MESH_AUTH_HEADER, &value) else {
+        return head;
+    };
     debug!(%node, "gateway: attaching this machine's stored credential");
-    let head = with_header(&head, auth::MESH_AUTH_HEADER, &value);
     // And in `Authorization` too — but only on request, and only when the client sent none. The
     // *client's* header is never overwritten either way: it may be the browser's answer to a
     // challenge, and on a fronted app it is far more often a token that is none of the mesh's
@@ -1724,7 +1829,7 @@ fn prefill_auth(
     if !prefill_authorization_enabled() || header_value(&head, "authorization").is_some() {
         return head;
     }
-    with_header(&head, "Authorization", &value)
+    with_header(&head, "Authorization", &value).unwrap_or(head)
 }
 
 /// Whether the compatibility write into `Authorization` is switched on
@@ -1743,28 +1848,28 @@ fn truthy(raw: Option<&str>) -> bool {
     })
 }
 
-/// The head with one header inserted directly below the request line.
+/// The head with one header inserted directly below the request line, or `None` when it cannot
+/// carry one.
+///
+/// That is a head whose terminating blank line never arrived (a client that stopped mid-headers,
+/// or one that ran past [`MAX_HEAD`]), and a `value` holding a CR, an LF or a NUL, which would end
+/// the header early and leave the rest of it to be read as headers, or as the end of them. `None`
+/// rather than the head as it came, because nothing downstream can tell that a header is missing.
 ///
 /// Everything else is copied byte for byte — the request line, the other headers in their order,
-/// and any body bytes that arrived with the head. Directly below the request line rather than at
-/// the end because the end is not a fixed place: a head whose terminating blank line never arrived
-/// (a client that stopped mid-headers, or one that ran past [`MAX_HEAD`]) has no end to append to,
-/// and it is returned untouched by the same rule [`force_connection_close`](adi_hive::proxy::force_connection_close)
-/// uses.
-fn with_header(head: &[u8], name: &str, value: &str) -> Vec<u8> {
-    let Some(eol) = head.windows(2).position(|w| w == b"\r\n") else {
-        return head.to_vec();
-    };
-    if !head_complete(head) {
-        return head.to_vec();
+/// and any body bytes that arrived with the head. Directly below the request line, so that no line
+/// of the sender's comes first and ends the head early for a service that reads bare LFs.
+fn with_header(head: &[u8], name: &str, value: &str) -> Option<Vec<u8>> {
+    if !head_complete(head) || value.contains(['\r', '\n', '\0']) {
+        return None;
     }
-    let at = eol + 2;
+    let at = head.windows(2).position(|w| w == b"\r\n")? + 2;
     let line = format!("{name}: {value}\r\n");
     let mut out = Vec::with_capacity(head.len() + line.len());
     out.extend_from_slice(&head[..at]);
     out.extend_from_slice(line.as_bytes());
     out.extend_from_slice(&head[at..]);
-    out
+    Some(out)
 }
 
 /// The request target off the request line (`METHOD SP target SP HTTP/1.1`), used only to pick
@@ -2238,6 +2343,9 @@ mod tests {
             .write_all(head.as_bytes())
             .await
             .expect("write the head");
+        // The peer is done sending, so a head with no end reads as one that stopped there rather
+        // than as one `read_head` sits out `HEAD_TIMEOUT` for.
+        client.shutdown().await.expect("finish the write side");
         let upstream = negotiate(peer, node, &mut send, &mut recv)
             .await
             .expect("negotiate");
@@ -2497,6 +2605,149 @@ mod tests {
             !got.contains("someone-else") && !got.contains("root") && !got.contains("not-laptop-a"),
             "nothing the peer sent under these names survives: {got}"
         );
+    }
+
+    /// An authenticated request for `app` whose head is exactly `size` bytes, most of them one
+    /// `Cookie` header — which is what makes a real browser's head large.
+    fn head_of(size: usize) -> String {
+        let credential = mesh_basic("igor", "hunter2");
+        let head = |cookie: &str| {
+            let extra = format!("{credential}Cookie: {cookie}\r\n");
+            get_head("app.laptop-b.n.adi", "/", &extra)
+        };
+        head(&"c".repeat(size - head("").len()))
+    }
+
+    /// The peer [`head_of`] authenticates as, holding the one grant a fresh pairing gets.
+    fn paired_peer() -> Peer {
+        peer_named("laptop-a", &["http:app"], "igor", "hunter2")
+    }
+
+    /// Send `head` from `peer` to a node serving `app`: what the node answered by itself, and
+    /// everything the service was sent.
+    async fn answered_and_forwarded(peer: Peer, head: &str) -> (String, String) {
+        let key = some_key();
+        let (listener, port) = idle_upstream().await;
+        let node = StubNode::new(routes(&[("app", "app.adi", None, port)])).with_peer(key, peer);
+        let (reply, admitted) = negotiate_over(&node, key, "app", head).await;
+        assert_eq!(reply[0], HttpStatus::Ok as u8, "the transport worked");
+
+        // Let go of first, so the read below ends whether or not the request was handed over.
+        drop(admitted);
+        let (mut served, _) = listener.accept().await.expect("connected before the head");
+        let mut forwarded = Vec::new();
+        served
+            .read_to_end(&mut forwarded)
+            .await
+            .expect("read what the service was sent");
+        (
+            String::from_utf8_lossy(&reply[1..]).into_owned(),
+            String::from_utf8_lossy(&forwarded).into_owned(),
+        )
+    }
+
+    /// Nothing of the request reached the service, and the peer was told so with `status`.
+    fn assert_refused(what: &str, status: &str, (answer, forwarded): (String, String)) {
+        assert!(
+            forwarded.is_empty(),
+            "{what}: {} bytes reached the service: {forwarded:.200}",
+            forwarded.len()
+        );
+        let (head, body) = answer.split_once("\r\n\r\n").expect("a whole response");
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{what}: {head}"
+        );
+        assert!(head.contains("\r\nConnection: close"), "{what}: {head}");
+        assert!(
+            head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+            "{what}: {head}"
+        );
+    }
+
+    /// `adi-app` reads a request without the identity headers as this machine's own and answers it
+    /// as the local superuser. A head with no end can carry none, so whatever credential is in the
+    /// part that arrived, none of it may reach the service.
+    #[tokio::test]
+    async fn a_head_that_never_ends_is_answered_and_not_forwarded() {
+        let too_large = head_of(MAX_HEAD + 8 * 1024);
+        assert_refused(
+            "past the cap",
+            "431 Request Header Fields Too Large",
+            answered_and_forwarded(paired_peer(), &too_large).await,
+        );
+
+        let whole = head_of(1024);
+        let cut_short = whole.strip_suffix("\r\n").expect("a blank line");
+        assert_refused(
+            "stopped before the blank line",
+            "400 Bad Request",
+            answered_and_forwarded(paired_peer(), cut_short).await,
+        );
+    }
+
+    /// The other side of the cap: a head `adi-app` itself would read crosses the gateway whole,
+    /// and says who sent it.
+    #[tokio::test]
+    async fn a_large_head_within_the_cap_arrives_whole_with_the_senders_identity() {
+        for size in [15 * 1024, 20 * 1024, MAX_HEAD] {
+            let head = head_of(size);
+            let (answer, forwarded) = answered_and_forwarded(paired_peer(), &head).await;
+            assert_eq!(answer, "", "{size}: forwarded, not answered");
+            let expected = with_fleet_headers(
+                &head.replace(&mesh_basic("igor", "hunter2"), ""),
+                "laptop-a",
+                "igor",
+            );
+            assert!(
+                forwarded == expected,
+                "{size}: {} bytes arrived, not {}: {forwarded:.200}",
+                forwarded.len(),
+                expected.len()
+            );
+        }
+    }
+
+    /// A head that arrived whole can still fail to take the identity, and failing has to mean the
+    /// request is refused: a service cannot tell "not attached" from "nobody to attach".
+    #[tokio::test]
+    async fn a_request_the_identity_cannot_be_attached_to_is_not_forwarded() {
+        // The credential's line is the last one, and the line above it ends in a bare LF — so
+        // taking the credential out takes the end of the head with it.
+        let unended_by_the_strip = format!(
+            "GET / HTTP/1.1\r\nHost: app.laptop-b.n.adi\n{}\r\n",
+            mesh_basic("igor", "hunter2")
+        );
+        assert_refused(
+            "a head the strip leaves without an end",
+            "400 Bad Request",
+            answered_and_forwarded(paired_peer(), &unended_by_the_strip).await,
+        );
+
+        // A nickname is whatever the peer declared at pairing and a username whatever the minting
+        // side chose, and neither is held to being a label. A line break in one would end the head
+        // above the petname.
+        let mut by_nickname = paired_peer();
+        by_nickname.record.nickname = "laptop-a\r\n\r\n".to_string();
+        let mut by_petname = paired_peer();
+        by_petname.petname = "laptop-a\r\n\r\n".to_string();
+        let by_user = peer_named("laptop-a", &["http:app"], "igor\r\n\r\n", "hunter2");
+        let user_head = get_head(
+            "app.laptop-b.n.adi",
+            "/",
+            &mesh_basic("igor\r\n\r\n", "hunter2"),
+        );
+        for (what, peer, head) in [
+            ("a nickname with a line break", by_nickname, head_of(1024)),
+            ("a petname with a line break", by_petname, head_of(1024)),
+            ("a username with a line break", by_user, user_head),
+        ] {
+            assert_refused(
+                what,
+                "400 Bad Request",
+                answered_and_forwarded(peer, &head).await,
+            );
+        }
     }
 
     #[tokio::test]
@@ -3410,16 +3661,141 @@ mod tests {
 
     /// A store holding one node's credential, so the decision can be exercised with nothing bound.
     #[derive(Debug)]
-    struct Held(&'static str);
+    struct Held(&'static str, String);
 
     impl NodeCredentials for Held {
         fn authorization(&self, node: &str) -> Option<String> {
-            (node == self.0).then(|| "Basic held".to_string())
+            (node == self.0).then(|| self.1.clone())
         }
     }
 
     fn held() -> Arc<dyn NodeCredentials> {
-        Arc::new(Held("laptop-b"))
+        Arc::new(Held("laptop-b", "Basic held".to_string()))
+    }
+
+    /// An endpoint on loopback alone — no relay, no discovery, no port mapping — that already
+    /// knows how to reach `known`.
+    async fn loopback_endpoint(known: Option<iroh::EndpointAddr>) -> Endpoint {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("a loopback address")
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .address_lookup(iroh::address_lookup::MemoryLookup::from_endpoint_info(
+                known,
+            ))
+            .alpns(vec![protocol::HTTP_ALPN.to_vec()])
+            .bind()
+            .await
+            .expect("bind a loopback endpoint")
+    }
+
+    /// A calling side paired with `node` as `laptop-b`, and holding the password
+    /// [`paired_peer`] is checked against there.
+    async fn calling_side(node: iroh::EndpointAddr) -> Arc<Gateway> {
+        let mut registry = FleetRegistry::default();
+        let _ = registry.pair(&node.id, "laptop-b");
+        let credential = basic("igor", "hunter2");
+        let credential = credential.trim_end().strip_prefix("Authorization: ");
+        let endpoint = loopback_endpoint(Some(node)).await;
+        Arc::new(Gateway {
+            local_key: endpoint.id(),
+            realm: Snapshot::new("laptop-a".to_string()),
+            registry: Snapshot::new(registry),
+            routes: Snapshot::new(Routes::default()),
+            pool: Pool::new(IrohDialer { endpoint }),
+            credentials: Some(Arc::new(Held(
+                "laptop-b",
+                credential.expect("a Basic credential").to_string(),
+            ))),
+            demand: Arc::new(Demand::new(None, None)),
+        })
+    }
+
+    /// What a browser is answered when it sends `request` to the calling side's port.
+    async fn browse(gateway: &Arc<Gateway>, request: &str) -> String {
+        let (listener, port) = idle_upstream().await;
+        let mut browser = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect");
+        let (accepted, _) = listener.accept().await.expect("accept");
+        let gateway = Arc::clone(gateway);
+        let handling = tokio::spawn(async move { handle_client(accepted, &gateway).await });
+
+        browser
+            .write_all(request.as_bytes())
+            .await
+            .expect("send the request");
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), browser.read_to_end(&mut answer))
+            .await
+            .expect("an answer within the timeout")
+            .expect("read the answer");
+        drop(browser);
+        handling
+            .await
+            .expect("the handler did not panic")
+            .expect("the connection ended cleanly");
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    /// Both sides on one large head, from the browser's socket to the service's: the calling side
+    /// has to read all of it to attach the stored password, without which the node prompts for one,
+    /// and the node has to read all of it to attach the sender.
+    #[tokio::test]
+    async fn a_browser_with_more_than_16_kib_of_cookies_is_let_in_by_the_stored_password() {
+        let node_ep = loopback_endpoint(None).await;
+        let node_addr = node_ep
+            .bound_sockets()
+            .into_iter()
+            .fold(iroh::EndpointAddr::new(node_ep.id()), |addr, socket| {
+                addr.with_ip_addr(socket)
+            });
+        let gateway = calling_side(node_addr).await;
+
+        let (listener, port) = idle_upstream().await;
+        let node = StubNode::new(routes(&[("app", "app.adi", None, port)]))
+            .with_peer(gateway.local_key(), paired_peer());
+        tokio::spawn(async move {
+            let incoming = node_ep.accept().await.expect("a connection arrives");
+            let conn = incoming.await.expect("the handshake completes");
+            serve_peer(conn, Arc::new(node)).await;
+        });
+        let service = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("connected");
+            let head = read_head(&mut sock).await.expect("read the head");
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("answer");
+            String::from_utf8_lossy(&head).into_owned()
+        });
+
+        let sent = head_of(20 * 1024).replace(&mesh_basic("igor", "hunter2"), "");
+        let answer = browse(&gateway, &sent).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer:.200}");
+        assert!(answer.ends_with("\r\n\r\nok"), "{answer:.200}");
+        let forwarded = service.await.expect("the service answered");
+        assert!(
+            forwarded == with_fleet_headers(&sent, "laptop-a", "igor"),
+            "{} bytes arrived: {forwarded:.200}",
+            forwarded.len()
+        );
+    }
+
+    /// Past the cap the calling side answers for itself. Forwarded, such a head would arrive without
+    /// the stored password, and an older node would answer it with a password prompt.
+    #[tokio::test]
+    async fn the_calling_side_refuses_a_head_past_the_cap_itself() {
+        // Nothing listens at this key, so any answer but the calling side's own is a failure to dial.
+        let gateway = calling_side(iroh::EndpointAddr::new(some_key())).await;
+        // Exactly as much as is read before giving up, so the connection closes with nothing unread.
+        let unending = &head_of(MAX_HEAD + 8 * 1024)[..MAX_HEAD];
+        let answer = browse(&gateway, unending).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "{answer:.200}"
+        );
+        assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
     }
 
     #[test]
@@ -3521,12 +3897,26 @@ mod tests {
     }
 
     #[test]
-    fn a_head_that_never_finished_is_left_alone() {
-        // Truncated at MAX_HEAD or by a client that stopped: there is no head to edit safely, and
-        // forwarding it verbatim is what happened before this existed.
-        let head = b"GET / HTTP/1.1\r\nHost: app.laptop-b.n.adi\r\n".to_vec();
-        assert_eq!(prefill_auth(Some(&held()), "laptop-b", head.clone()), head);
-        assert_eq!(with_header(b"no-crlf-at-all", "A", "b"), b"no-crlf-at-all");
+    fn a_header_that_cannot_be_attached_is_reported_and_not_skipped() {
+        for unended in [
+            "no-crlf-at-all",
+            "GET / HTTP/1.1\r\nHost: app.laptop-b.n.adi\r\n",
+        ] {
+            assert_eq!(
+                with_header(unended.as_bytes(), "A", "b"),
+                None,
+                "{unended:?}"
+            );
+        }
+        let head = b"GET / HTTP/1.1\r\nHost: app.laptop-b.n.adi\r\n\r\n";
+        for value in ["b\r\n\r\n", "b\nC: d", "b\rC: d", "b\0"] {
+            assert_eq!(with_header(head, "A", value), None, "{value:?}");
+        }
+
+        // The stored password is the one addition a request may go on without.
+        let broken: Arc<dyn NodeCredentials> =
+            Arc::new(Held("laptop-b", "Basic a\r\nb".to_string()));
+        assert_eq!(prefill_auth(Some(&broken), "laptop-b", head.to_vec()), head);
     }
 
     // -- pages and wiring -----------------------------------------------------------------
