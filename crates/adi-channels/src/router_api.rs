@@ -107,11 +107,15 @@ pub enum Disconnected {
     /// This call dropped it.
     Dropped,
     /// An earlier call did, and this node never got to finish its own half.
+    ///
+    /// The router may not have finished either. It deletes the chat's D1 routing row last, and once
+    /// the connection is gone no repeat gets that far. A row that is left behind keeps every other
+    /// node from linking the chat, until this one has linked and disconnected it once more.
     AlreadyGone,
 }
 
-/// Whether a refused `/disconnect` means there is nothing left at the router to drop: it says so,
-/// or it has revoked the token, which it does only when the last connection using it goes.
+/// Whether a refused `/disconnect` means the router no longer has the connection: it says so, or it
+/// has revoked the token, which it does only when the last connection using it goes.
 ///
 /// The texts are `handleDisconnect`'s own (`apps/channel-router/src/router.ts`). The status alone
 /// would not do: a mistyped router URL answers 404 as well, and a token whose signature doesn't

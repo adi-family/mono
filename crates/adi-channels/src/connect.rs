@@ -93,7 +93,8 @@ pub fn connect(
 /// [`token::remove`] return. A router failure aborts before any local state is touched — the
 /// alternative (dropping it locally regardless) would desync this node's mirror from the
 /// router's own record of whether the chat/workspace still reaches here. A connection the router
-/// has already dropped is no failure: an earlier attempt got that far, and this one does the rest.
+/// has already dropped is no failure: an earlier attempt got that far, and this one does what is
+/// left to do here.
 pub fn disconnect(
     connections: &Connections,
     secrets: &adi_secrets::Secrets,
