@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::embed::Embedder;
 use crate::error::{Error, Result};
 use crate::parser::Parser;
-use crate::search::VectorIndex;
+use crate::search::{VectorIndex, same_model};
 use crate::storage::{PendingRef, Storage};
 use crate::types::{
     File, FileId, IndexProgress, Language, Location, ParsedReference, ParsedSymbol, Status, Symbol,
@@ -47,10 +47,10 @@ struct FileProcessResult {
 /// * 4 — corrected language parsing, dialect-aware cache keys, and file selection.
 /// * 5 — scoped reference resolution, exported/callable symbols, and retryable file writes.
 ///
-/// A swapped embedding model forces the same full pass independently of this number — see
-/// `index_project`'s own `model_changed` check — because the model is a property of the *run*,
-/// not of the pipeline's shape, and the same "an unchanged file is never reprocessed" rule that
-/// this constant exists to override would otherwise apply to it too.
+/// A swapped embedding model forces the same full pass without a bump, by taking this number off
+/// the index (see `start_over`): the model is a property of the *run*, not of the pipeline's
+/// shape, and the same "an unchanged file is never reprocessed" rule that this constant exists to
+/// override would otherwise apply to it too.
 pub const PIPELINE_VERSION: u32 = 5;
 
 /// Serialize loading, replay, and saving across independently opened project handles.
@@ -133,6 +133,14 @@ pub(crate) fn flush_vector_updates(storage: &dyn Storage, index: &dyn VectorInde
     if updates.is_empty() {
         return Ok(());
     }
+    // A first run cut short before its first save leaves its vectors here and no index file, so
+    // the index was opened at the width of an embedder that may not be the one that made them.
+    if index.count() == 0
+        && let Some(vector) = updates.iter().find_map(|update| update.vector.as_ref())
+        && vector.len() != index.dimensions()
+    {
+        index.reset(vector.len())?;
+    }
     for update in &updates {
         index.remove(update.symbol_id.0)?;
         if let Some(vector) = &update.vector {
@@ -146,6 +154,53 @@ pub(crate) fn flush_vector_updates(storage: &dyn Storage, index: &dyn VectorInde
             .map(|update| update.symbol_id)
             .collect::<Vec<_>>(),
     )
+}
+
+/// Give the vector index to `embedder`: empty, as wide as its vectors, with its model on record.
+///
+/// All the old vectors go at once, because a file this run cannot process would keep its own and
+/// be ranked against another model's queries. And they go before anything is embedded, because a
+/// vector journaled at a width the index file does not have could never be replayed.
+///
+/// An interruption after any of the three steps leaves an index the next run can finish, for this
+/// model or for another. The pipeline version goes first, or that run would take the files whose
+/// vectors are gone for up to date; the new model is recorded last, so that the record never
+/// claims vectors an earlier model made.
+fn start_over(
+    storage: &dyn Storage,
+    index: &dyn VectorIndex,
+    embedder: &Arc<dyn Embedder>,
+    mut status: Status,
+) -> Result<()> {
+    let dimensions = match embedder.dimensions() as usize {
+        0 => index.dimensions(),
+        dimensions => dimensions,
+    };
+    let holds_vectors = index.count() > 0;
+    if holds_vectors && embedder.dimensions() != 0 {
+        // An unreachable backend must not cost the project the vectors it has.
+        embed_batch(embedder, &["fn main() {}"])?;
+    }
+
+    status.pipeline_version = 0;
+    storage.update_status(&status)?;
+
+    if holds_vectors || index.dimensions() != dimensions {
+        info!(
+            old_model = status.embedding_model,
+            old_dimensions = index.dimensions(),
+            new_model = embedder.model_name(),
+            new_dimensions = dimensions,
+            "the stored vectors are not of the current embedding model — dropping them"
+        );
+        index.reset(dimensions)?;
+    }
+
+    status.embedding_model = embedder.model_name().to_string();
+    status.embedding_dimensions = embedder.dimensions();
+    // `search` believes the model on record only once this is set.
+    status.last_indexed.get_or_insert_with(chrono_now);
+    storage.update_status(&status)
 }
 
 pub async fn index_project(
@@ -163,40 +218,29 @@ pub async fn index_project(
     let _project_lock = lock_project(project_path)?;
     recover_index(storage.as_ref(), index.as_ref())?;
 
-    let stored_status = storage.get_status().ok();
-    let stored_version = stored_status.as_ref().map_or(0, |s| s.pipeline_version);
-    // An unchanged file never reaches `process_file`'s cache lookup — the file-hash check just
-    // below short-circuits first — so a model swap with no file touched would otherwise leave
-    // every untouched file's vectors from the *old* model sitting in the ANN index forever,
-    // silently mixed with whatever this run does re-embed. Forcing the same full `rebuild` a
-    // `PIPELINE_VERSION` bump forces is the existing machinery for exactly this: every file is
-    // reprocessed, and `cache.get` (already keyed on the embedder's model) recomputes each one's
-    // vectors fresh rather than serving what the old model made.
-    let model_changed = stored_version == PIPELINE_VERSION
-        && stored_status
-            .as_ref()
-            .is_some_and(|s| s.embedding_model != embedder.model_name());
-    let rebuild = stored_version != PIPELINE_VERSION || model_changed;
-    if stored_version != PIPELINE_VERSION {
-        info!(
-            "Index was built by pipeline {stored_version}, this is {PIPELINE_VERSION} — \
-             reindexing every file once"
-        );
-    } else if model_changed {
-        info!(
-            old_model = stored_status
-                .as_ref()
-                .map_or("?", |s| s.embedding_model.as_str()),
-            new_model = embedder.model_name(),
-            "embedding backend changed — reindexing every file so the old model's vectors are \
-             not silently mixed with the new one"
-        );
-    }
-
+    // The walk comes first: a bad ignore rule has to fail the run before `start_over` has emptied
+    // anything.
     let walk = collect_files(project_path, config, parser.as_ref())?;
     let total = walk.files.len() as u64;
 
     info!("Found {} files to index", total);
+
+    let status = storage.get_status()?;
+    let stored_version = if status.last_indexed.is_some()
+        && same_model(&status, index.as_ref(), embedder.as_ref())
+    {
+        status.pipeline_version
+    } else {
+        start_over(storage.as_ref(), index.as_ref(), &embedder, status)?;
+        0
+    };
+    let rebuild = stored_version != PIPELINE_VERSION;
+    if rebuild {
+        info!(
+            "Index was built by pipeline {stored_version}, this is {PIPELINE_VERSION} — \
+             reindexing every file once"
+        );
+    }
 
     let mut progress = IndexProgress {
         files_processed: 0,
@@ -263,25 +307,14 @@ pub async fn index_project(
     // A failed upgrade must remain eligible for a rebuild when the file becomes readable.
     // Its old content hash cannot tell a later run that its parser/model is still outdated.
     let complete = progress.errors.is_empty() && !walk.blind && walk.unreachable.is_empty();
-    let retain_previous = rebuild && !complete;
     let status = Status {
         indexed_files: progress.files_processed,
         indexed_symbols: progress.symbols_indexed,
-        embedding_dimensions: if retain_previous {
-            stored_status.as_ref().map_or(0, |s| s.embedding_dimensions)
-        } else {
-            embedder.dimensions()
-        },
-        embedding_model: if retain_previous {
-            stored_status
-                .as_ref()
-                .map_or_else(String::new, |s| s.embedding_model.clone())
-        } else {
-            embedder.model_name().to_string()
-        },
+        embedding_dimensions: embedder.dimensions(),
+        embedding_model: embedder.model_name().to_string(),
         last_indexed: Some(chrono_now()),
         storage_size_bytes: 0,
-        pipeline_version: if retain_previous {
+        pipeline_version: if rebuild && !complete {
             stored_version
         } else {
             PIPELINE_VERSION
@@ -371,7 +404,7 @@ pub async fn reindex_paths(
             .is_some_and(|name| name == ".gitignore" || name == ".ignore")
     });
     if status.pipeline_version != PIPELINE_VERSION
-        || status.embedding_model != embedder.model_name()
+        || !same_model(&status, index.as_ref(), embedder.as_ref())
         || ignore_rules_changed
     {
         drop(project_lock);

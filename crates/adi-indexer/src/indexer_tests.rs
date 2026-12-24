@@ -7,7 +7,7 @@ mod tests {
     use crate::cache::GlobalCache;
     use crate::config::Config;
     use crate::embed::{EmbedError, Embedder};
-    use crate::error::Result;
+    use crate::error::{Error, Result};
     use crate::indexer::index_project;
     use crate::parser::{Parser, TreeSitterParser};
     use crate::search::VectorIndex;
@@ -16,7 +16,7 @@ mod tests {
     use crate::types::{IndexProgress, Symbol};
     use std::collections::HashMap;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
@@ -39,15 +39,35 @@ mod tests {
         }
     }
 
+    /// The model a project is switched to: its name, its width, and what it fills a vector with.
+    #[derive(Debug)]
+    struct OtherEmbedder(&'static str, u32, f32);
+
+    impl Embedder for OtherEmbedder {
+        fn embed(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+            Ok(vec![vec![self.2; self.1 as usize]; texts.len()])
+        }
+
+        fn dimensions(&self) -> u32 {
+            self.1
+        }
+
+        fn model_name(&self) -> &'static str {
+            self.0
+        }
+    }
+
     /// A vector index that is just the map it was told to hold, so a test can ask whether a
     /// pruned symbol's embedding went with its rows.
     #[derive(Debug, Default)]
     struct RecordingIndex {
         vectors: Mutex<HashMap<i64, Vec<f32>>>,
         saved: Mutex<HashMap<i64, Vec<f32>>>,
+        dimensions: AtomicUsize,
         fail_add: AtomicBool,
         fail_save: AtomicBool,
         fail_remove: AtomicBool,
+        fail_reset: AtomicBool,
     }
 
     impl VectorIndex for RecordingIndex {
@@ -55,6 +75,21 @@ mod tests {
             *self.vectors.lock().unwrap() = self.saved.lock().unwrap().clone();
             Ok(())
         }
+
+        fn dimensions(&self) -> usize {
+            self.dimensions.load(Ordering::SeqCst)
+        }
+
+        fn reset(&self, dimensions: usize) -> Result<()> {
+            if self.fail_reset.swap(false, Ordering::SeqCst) {
+                return Err(crate::Error::Index("injected reset failure".into()));
+            }
+            self.vectors.lock().unwrap().clear();
+            self.saved.lock().unwrap().clear();
+            self.dimensions.store(dimensions, Ordering::SeqCst);
+            Ok(())
+        }
+
         fn add(&self, id: i64, vector: &[f32]) -> Result<()> {
             if self.fail_add.swap(false, Ordering::SeqCst) {
                 return Err(crate::Error::Index("injected add failure".into()));
@@ -171,6 +206,11 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .next()
+        }
+
+        fn vector(&self, name: &str) -> Option<Vec<f32>> {
+            let symbol = self.symbol(name).expect("the symbol is indexed");
+            self.index.get_vector(symbol.id.0).unwrap()
         }
 
         fn indexed(&self, relative: &str) -> bool {
@@ -797,6 +837,120 @@ mod tests {
             vec![0.9; 4],
             "an untouched file must still be re-embedded when the model changes"
         );
+    }
+
+    /// The file's old vector has to go although nothing replaces it yet, and the new model has to
+    /// be on record although the run is not finished, or `search` would refuse it for good.
+    #[test]
+    fn a_model_swap_that_cannot_read_a_file_keeps_no_old_vector_and_is_finished_later() {
+        let fixture = Fixture::new();
+        fixture.write("good.rs", "fn good() {}\n");
+        fixture.write("bad.rs", "fn bad() {}\n");
+        let config = Config::default();
+        fixture.run(&config);
+
+        std::fs::write(fixture.project.path().join("bad.rs"), [0xff]).unwrap();
+        let second: Arc<dyn Embedder> = Arc::new(OtherEmbedder("second", 4, 0.9));
+        let progress = fixture.run_with_embedder(&config, second.clone());
+        assert_eq!(progress.errors.len(), 1);
+        assert_eq!(fixture.vector("good"), Some(vec![0.9; 4]));
+        assert_eq!(fixture.vector("bad"), None, "the old model's vector stayed");
+        let status = fixture.storage.get_status().unwrap();
+        assert_eq!(status.embedding_model, "second");
+        assert_eq!(status.pipeline_version, 0, "nothing would retry the file");
+
+        fixture.write("bad.rs", "fn bad() {}\n");
+        assert!(fixture.run_with_embedder(&config, second).errors.is_empty());
+        assert_eq!(fixture.vector("bad"), Some(vec![0.9; 4]));
+        assert_eq!(
+            fixture.storage.get_status().unwrap().pipeline_version,
+            crate::indexer::PIPELINE_VERSION
+        );
+    }
+
+    #[test]
+    fn a_model_swap_that_cannot_start_leaves_the_index_as_it_was() {
+        #[derive(Debug)]
+        struct Unreachable;
+        impl Embedder for Unreachable {
+            fn embed(&self, _: &[&str]) -> std::result::Result<Vec<Vec<f32>>, EmbedError> {
+                Err(EmbedError::Embedding("connection refused".into()))
+            }
+            fn dimensions(&self) -> u32 {
+                8
+            }
+            fn model_name(&self) -> &'static str {
+                "unreachable"
+            }
+        }
+
+        let fixture = Fixture::new();
+        fixture.write("lib.rs", "fn kept() {}\n");
+        let config = Config::default();
+        fixture.run(&config);
+        let before = fixture.symbol("kept").unwrap();
+
+        let mut bad_ignore = Config::default();
+        bad_ignore.ignore.patterns.push("{a,b".into());
+        let second = Arc::new(OtherEmbedder("second", 8, 0.9));
+        assert!(matches!(
+            fixture.try_run(&config, Arc::new(Unreachable)),
+            Err(Error::Embed(_))
+        ));
+        assert!(matches!(
+            fixture.try_run(&bad_ignore, second),
+            Err(Error::Config(_))
+        ));
+
+        assert_eq!(fixture.vector("kept"), Some(vec![0.5; 4]));
+        let status = fixture.storage.get_status().unwrap();
+        assert_eq!(status.embedding_model, "stub");
+        assert_eq!(status.pipeline_version, crate::indexer::PIPELINE_VERSION);
+        fixture.run(&config);
+        assert_eq!(fixture.symbol("kept").unwrap().id, before.id);
+    }
+
+    /// The model on record has to stay the old one until its vectors are gone, and no file may
+    /// pass for up to date from then on, whichever model the next run brings.
+    #[test]
+    fn a_model_swap_interrupted_before_the_reset_is_taken_up_by_either_model() {
+        let first: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let second: Arc<dyn Embedder> = Arc::new(OtherEmbedder("second", 4, 0.9));
+        for (next, expected) in [(first, 0.5), (second.clone(), 0.9)] {
+            let fixture = Fixture::new();
+            fixture.write("lib.rs", "fn kept() {}\n");
+            let config = Config::default();
+            fixture.run(&config);
+            let before = fixture.symbol("kept").unwrap();
+
+            fixture.index.fail_reset.store(true, Ordering::SeqCst);
+            assert!(fixture.try_run(&config, second.clone()).is_err());
+            assert_eq!(fixture.vector("kept"), Some(vec![0.5; 4]));
+            let status = fixture.storage.get_status().unwrap();
+            assert_eq!(status.embedding_model, "stub");
+            assert_eq!(status.pipeline_version, 0);
+
+            assert!(fixture.run_with_embedder(&config, next).errors.is_empty());
+            assert_eq!(fixture.vector("kept"), Some(vec![expected; 4]));
+            assert_ne!(fixture.symbol("kept").unwrap().id, before.id);
+            assert_eq!(fixture.index.count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_watch_update_after_a_width_change_embeds_the_whole_tree_again() {
+        let mut fixture = Fixture::new();
+        fixture.write("changed.rs", "fn changed() {}\n");
+        fixture.write("untouched.rs", "fn untouched() {}\n");
+        let config = Config::default();
+        fixture.run(&config);
+
+        // One name at two widths is what a model with a configurable vector size looks like.
+        fixture.embedder = Arc::new(OtherEmbedder("stub", 8, 0.9));
+        fixture.reindex(&["changed.rs"], &config).unwrap();
+        assert_eq!(fixture.vector("changed"), Some(vec![0.9; 8]));
+        assert_eq!(fixture.vector("untouched"), Some(vec![0.9; 8]));
+        assert_eq!(fixture.index.dimensions(), 8);
     }
 
     /// Reprocessing a file gives its symbols new ids, and every edge pointing into it dies with

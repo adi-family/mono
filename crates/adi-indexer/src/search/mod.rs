@@ -8,9 +8,9 @@ pub mod usearch;
 mod tests;
 
 use crate::embed::Embedder;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::storage::Storage;
-use crate::types::{File, SearchResult, Symbol, SymbolId, SymbolKind};
+use crate::types::{File, SearchResult, Status, Symbol, SymbolId, SymbolKind};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -44,6 +44,13 @@ impl Default for SearchOptions {
 pub trait VectorIndex: std::fmt::Debug + Send + Sync {
     /// Refresh the last durable snapshot while the caller holds the project writer lock.
     fn reload(&self) -> Result<()>;
+    /// Width of the vectors held here, which is not the current embedder's once that has changed.
+    fn dimensions(&self) -> usize;
+    /// Replace the index with an empty one of this width.
+    ///
+    /// Durable on return. A vector of the new width that was journaled beside a file of the old
+    /// one could never be replayed, and the replay is part of opening the index.
+    fn reset(&self, dimensions: usize) -> Result<()>;
     fn add(&self, id: i64, vector: &[f32]) -> Result<()>;
     fn remove(&self, id: i64) -> Result<()>;
     fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(i64, f32)>>;
@@ -54,6 +61,22 @@ pub trait VectorIndex: std::fmt::Debug + Send + Sync {
     fn get_vector(&self, id: i64) -> Result<Option<Vec<f32>>>;
     fn save(&self) -> Result<()>;
     fn count(&self) -> usize;
+}
+
+/// Whether the vectors in `index`, made by the model `status` has on record, are of `embedder`'s
+/// kind.
+///
+/// Vectors of two models share no space, and with equal widths nothing else would say so: ranking
+/// one against the other yields ordinary scores. An embedder of width 0 makes no vectors and so
+/// has no quarrel with any width.
+pub(crate) fn same_model(
+    status: &Status,
+    index: &dyn VectorIndex,
+    embedder: &dyn Embedder,
+) -> bool {
+    let dimensions = embedder.dimensions() as usize;
+    status.embedding_model == embedder.model_name()
+        && (dimensions == 0 || dimensions == index.dimensions())
 }
 
 /// Whether `path` is a dedicated unit/integration test file.
@@ -131,6 +154,11 @@ pub async fn search(
     search_with_options(query, SearchOptions::new(limit), storage, embedder, index).await
 }
 
+/// Rank the indexed symbols by how close their vectors are to `query`'s.
+///
+/// An index another model built is refused with an [`Error::Index`] that names both models. One
+/// that was never indexed has no model on record, and an embedder of width 0 reports for itself
+/// that it cannot embed.
 pub async fn search_with_options(
     query: &str,
     options: SearchOptions,
@@ -140,6 +168,21 @@ pub async fn search_with_options(
 ) -> Result<Vec<SearchResult>> {
     if options.limit == 0 {
         return Ok(vec![]);
+    }
+
+    if embedder.dimensions() != 0 {
+        let status = storage.get_status()?;
+        if status.last_indexed.is_some() && !same_model(&status, index.as_ref(), embedder.as_ref())
+        {
+            return Err(Error::Index(format!(
+                "the index was built with embedding model {} ({} dimensions), but the current \
+                 one is {} ({}); run `adi-mono indexer index` to rebuild it",
+                status.embedding_model,
+                status.embedding_dimensions,
+                embedder.model_name(),
+                embedder.dimensions()
+            )));
+        }
     }
 
     // Generate query embedding using the asymmetric query hook.

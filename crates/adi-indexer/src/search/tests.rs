@@ -133,6 +133,33 @@ mod tests {
         );
     }
 
+    /// An empty index is a file of its own kind to usearch, and one `reset` leaves behind for as
+    /// long as nothing has been embedded: it has to load, keep its width and take vectors.
+    #[test]
+    fn reset_leaves_an_empty_file_of_the_new_width_that_can_be_filled() {
+        let dir = tempdir().unwrap();
+        let index = UsearchIndex::with_config(dir.path(), 4, 16, 200, 100).unwrap();
+        index.add(1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        index.save().unwrap();
+
+        index.reset(8).unwrap();
+        assert_eq!((index.dimensions(), index.count()), (8, 0));
+        index.add(1, &[1.0; 8]).unwrap();
+        drop(index);
+
+        let index = UsearchIndex::open_stored(dir.path(), 4, 16, 200, 100).unwrap();
+        assert_eq!((index.dimensions(), index.count()), (8, 0));
+        for id in 0..100 {
+            index.add(id, &[1.0; 8]).unwrap();
+        }
+        index.save().unwrap();
+        index.reload().unwrap();
+        assert_eq!((index.dimensions(), index.count()), (8, 100));
+        assert_eq!(index.get_vector(99).unwrap(), Some(vec![1.0; 8]));
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, 1, "a temporary file was left behind");
+    }
+
     #[test]
     fn vectors_can_be_added_beyond_initial_capacity_and_after_reload() {
         let dir = tempdir().unwrap();

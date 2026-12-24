@@ -247,7 +247,8 @@ pub struct Status {
     pub last_indexed: Option<String>,
     pub storage_size_bytes: u64,
     /// Which version of the indexing pipeline wrote what is stored — see
-    /// [`crate::indexer::PIPELINE_VERSION`]. 0 for an index written before this was recorded.
+    /// [`crate::indexer::PIPELINE_VERSION`]. 0 for an index written before this was recorded, and
+    /// for one whose rebuild for `embedding_model` has not got through every file yet.
     pub pipeline_version: u32,
 }
 

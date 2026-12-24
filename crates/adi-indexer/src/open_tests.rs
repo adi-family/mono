@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug)]
 struct SmallEmbedder;
@@ -188,4 +189,238 @@ fn no_embedder_rejects_a_zero_width_vector_index() {
             .to_string()
             .contains("embedding.dimensions")
     );
+}
+
+/// An embedder of any model and width, which dies once it has answered `left` calls.
+#[derive(Debug)]
+struct Model {
+    name: &'static str,
+    dimensions: u32,
+    left: AtomicUsize,
+}
+
+impl Model {
+    fn new(name: &'static str, dimensions: u32) -> Self {
+        Self::dying_after(usize::MAX, name, dimensions)
+    }
+
+    fn dying_after(left: usize, name: &'static str, dimensions: u32) -> Self {
+        Self {
+            name,
+            dimensions,
+            left: left.into(),
+        }
+    }
+}
+
+impl Embedder for Model {
+    fn embed(&self, texts: &[&str]) -> embed::Result<Vec<Vec<f32>>> {
+        assert_ne!(self.left.fetch_sub(1, Ordering::SeqCst), 0, "killed");
+        Ok(vec![vec![1.0; self.dimensions as usize]; texts.len()])
+    }
+
+    fn dimensions(&self) -> u32 {
+        self.dimensions
+    }
+
+    fn model_name(&self) -> &'static str {
+        self.name
+    }
+}
+
+/// A project that is opened with one model after another.
+struct Reopened {
+    dir: tempfile::TempDir,
+    cache: tempfile::TempDir,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Reopened {
+    fn new() -> Self {
+        Self {
+            dir: project(),
+            cache: tempfile::tempdir().unwrap(),
+            runtime: tokio::runtime::Runtime::new().unwrap(),
+        }
+    }
+
+    fn open(&self, embedder: impl Embedder + 'static) -> Indexer {
+        let cache = GlobalCache::open_at(self.cache.path()).unwrap();
+        Indexer::open_with_cache(self.dir.path(), Arc::new(embedder), cache)
+            .expect("no change of model may lock the project")
+    }
+
+    fn index(&self, indexer: &Indexer) {
+        let progress = self.runtime.block_on(indexer.index()).unwrap();
+        assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+    }
+
+    /// Runs `index`, which is expected not to live to its end.
+    fn index_and_die(&self, indexer: &Indexer) {
+        let run = std::panic::AssertUnwindSafe(|| self.runtime.block_on(indexer.index()));
+        assert!(!matches!(std::panic::catch_unwind(run), Ok(Ok(_))));
+    }
+
+    fn search(&self, indexer: &Indexer) -> Result<Vec<String>> {
+        let results = self.runtime.block_on(indexer.search("example", 5))?;
+        Ok(results.into_iter().map(|r| r.symbol.name).collect())
+    }
+
+    fn database(&self) -> rusqlite::Connection {
+        let path = paths::index_dir(self.dir.path()).join("index.sqlite");
+        rusqlite::Connection::open(path).unwrap()
+    }
+}
+
+#[track_caller]
+fn assert_refused(result: Result<Vec<String>>, stored: &str, current: &str) {
+    let error = result.expect_err("vectors of two models were ranked against each other");
+    let message = error.to_string();
+    for expected in [
+        format!("built with embedding model {stored} "),
+        format!("the current one is {current} "),
+        "run `adi-mono indexer index`".into(),
+    ] {
+        assert!(
+            message.contains(&expected),
+            "no {expected:?} in {message:?}"
+        );
+    }
+}
+
+#[test]
+fn search_refuses_the_vectors_of_another_model_of_the_same_width() {
+    let project = Reopened::new();
+    project.index(&project.open(Model::new("model-a", 4)));
+
+    // The backend is not even asked: were it down, its error would hide the reason.
+    let indexer = project.open(Model::dying_after(0, "model-b", 4));
+    assert_refused(project.search(&indexer), "model-a", "model-b");
+
+    let indexer = project.open(Model::new("model-b", 4));
+    project.index(&indexer);
+    assert_eq!(project.search(&indexer).unwrap(), ["example"]);
+}
+
+#[test]
+fn a_model_of_another_width_opens_the_index_and_can_rebuild_it() {
+    let project = Reopened::new();
+    project.index(&project.open(Model::new("model-a", 4)));
+
+    let indexer = project.open(Model::new("model-c", 8));
+    let symbols = project
+        .runtime
+        .block_on(indexer.search_symbols("example", 5))
+        .unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_refused(project.search(&indexer), "model-a", "model-c");
+    project.index(&indexer);
+
+    let indexer = project.open(Model::new("model-c", 8));
+    assert_eq!(project.search(&indexer).unwrap(), ["example"]);
+    assert_eq!(indexer.index.count(), 1);
+    assert_eq!(indexer.status().unwrap().embedding_dimensions, 8);
+}
+
+#[test]
+fn handles_of_different_models_can_take_turns() {
+    let project = Reopened::new();
+    let narrow = project.open(Model::new("model-a", 4));
+    project.index(&narrow);
+    let wide = project.open(Model::new("model-c", 8));
+    project.index(&wide);
+
+    assert_refused(project.search(&narrow), "model-c", "model-a");
+    project.index(&narrow);
+    assert_eq!(project.search(&narrow).unwrap(), ["example"]);
+    assert_refused(project.search(&wide), "model-a", "model-c");
+}
+
+#[test]
+fn no_embedder_opens_an_index_of_any_width_and_still_says_it_cannot_embed() {
+    let project = Reopened::new();
+    project.index(&project.open(Model::new("model-a", 4)));
+
+    let indexer = project.open(embed::NoEmbedder);
+    assert_eq!(indexer.find_symbols_by_name("example").unwrap().len(), 1);
+    // Telling this caller to run `index` would do harm: without an embedder it drops the vectors.
+    assert!(matches!(
+        project.search(&indexer),
+        Err(Error::Embed(embed::EmbedError::Unavailable(_)))
+    ));
+}
+
+#[test]
+fn a_change_of_model_that_dies_half_way_can_be_finished_or_taken_back() {
+    // Recording the new model, or embedding the first file with it: the index is empty by then.
+    for (dies_recording, on_record) in [(true, "model-a"), (false, "model-c")] {
+        for next in [("model-c", 8), ("model-a", 4)] {
+            let project = Reopened::new();
+            project.index(&project.open(Model::new("model-a", 4)));
+
+            if dies_recording {
+                project
+                    .database()
+                    .execute_batch(
+                        "CREATE TRIGGER die BEFORE INSERT ON status WHEN NEW.value = 'model-c' \
+                         BEGIN SELECT RAISE(FAIL, 'killed'); END;",
+                    )
+                    .unwrap();
+            }
+            // The one call it answers is the question whether the backend works.
+            project.index_and_die(&project.open(Model::dying_after(1, "model-c", 8)));
+            project
+                .database()
+                .execute_batch("DROP TRIGGER IF EXISTS die;")
+                .unwrap();
+
+            let indexer = project.open(Model::new(next.0, next.1));
+            let status = indexer.status().unwrap();
+            assert_eq!(status.embedding_model, on_record);
+            assert_eq!(status.pipeline_version, 0);
+            assert_eq!((indexer.index.dimensions(), indexer.index.count()), (8, 0));
+
+            project.index(&indexer);
+            assert_eq!(project.search(&indexer).unwrap(), ["example"]);
+            assert_eq!(indexer.index.count(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_first_run_that_dies_has_left_its_model_on_record() {
+    // The built-in model is also what an index with nothing on record is reported to have.
+    for name in ["model-a", embed::CANDLE_MODEL_ID] {
+        let project = Reopened::new();
+        project.index_and_die(&project.open(Model::dying_after(0, name, 4)));
+
+        let indexer = project.open(Model::new("model-b", 4));
+        assert_refused(project.search(&indexer), name, "model-b");
+    }
+}
+
+#[test]
+fn vectors_a_first_run_left_in_the_journal_do_not_lock_out_another_width() {
+    let project = Reopened::new();
+    let indexer = project.open(Model::new("model-a", 4));
+    project.index(&indexer);
+    let symbol = indexer.find_symbols_by_name("example").unwrap().remove(0);
+
+    // As a build that records nothing before the end leaves it, killed while it was filling the
+    // index: symbols and vectors are committed, and there is no index file.
+    let storage = indexer.storage();
+    storage
+        .queue_vector_update(symbol.id, Some(&[1.0; 4]))
+        .unwrap();
+    project
+        .database()
+        .execute("DELETE FROM status", [])
+        .unwrap();
+    let embeddings = paths::index_dir(project.dir.path()).join("embeddings");
+    std::fs::remove_file(embeddings.join("symbols.idx")).unwrap();
+
+    let indexer = project.open(Model::new("model-c", 8));
+    project.index(&indexer);
+    assert_eq!(project.search(&indexer).unwrap(), ["example"]);
+    assert_eq!(indexer.index.count(), 1);
 }

@@ -144,6 +144,9 @@ impl Indexer {
 
     /// Open the index with an embedder you supply — what the tests use, and the seam for any
     /// other embedding source. Its model and width take precedence over embedding configuration.
+    ///
+    /// An index another model built opens too, whatever its width: only [`search`](Self::search)
+    /// needs the two to match, and [`index`](Self::index) rebuilds it for this embedder.
     pub async fn open_with_embedder(
         project_path: &Path,
         embedder: Arc<dyn Embedder>,
@@ -237,7 +240,7 @@ impl Indexer {
 
         let storage = SqliteStorage::open(&tree_dir.join("index.sqlite"))?;
         let parser = parser::TreeSitterParser::new();
-        let index = search::usearch::UsearchIndex::with_config(
+        let index = search::usearch::UsearchIndex::open_stored(
             &tree_dir.join("embeddings"),
             dimensions as usize,
             config.index.hnsw_m,

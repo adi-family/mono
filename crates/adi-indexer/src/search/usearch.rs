@@ -11,7 +11,8 @@ use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 pub struct UsearchIndex {
     index: Mutex<Index>,
     path: PathBuf,
-    dimensions: usize,
+    /// What an empty index is made from. The width in force is the loaded index's own.
+    options: IndexOptions,
 }
 
 /// `usearch::Index` is not `Debug`; report what identifies this one instead of its contents.
@@ -19,7 +20,6 @@ impl std::fmt::Debug for UsearchIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UsearchIndex")
             .field("path", &self.path)
-            .field("dimensions", &self.dimensions)
             .finish_non_exhaustive()
     }
 }
@@ -39,8 +39,33 @@ impl UsearchIndex {
     ///
     /// # Errors
     /// [`Error::Index`] if usearch cannot build the index, load an existing file, or reserve
-    /// capacity for a new one.
+    /// capacity for a new one, or if an existing file holds vectors of another width.
     pub fn with_config(
+        embeddings_dir: &Path,
+        dimensions: usize,
+        m: usize,
+        ef_construction: usize,
+        ef_search: usize,
+    ) -> Result<Self> {
+        let index = Self::open_stored(embeddings_dir, dimensions, m, ef_construction, ef_search)?;
+        let stored = index.dimensions();
+        if stored != dimensions {
+            return Err(Error::Index(format!(
+                "Stored vector dimension mismatch: expected {dimensions}, got {stored}"
+            )));
+        }
+        Ok(index)
+    }
+
+    /// Open the index at the width its file has; `dimensions` is only the width of a new one.
+    ///
+    /// For a caller whose embedder may not be the one that filled the file: everything that does
+    /// not embed still works on it, and [`reset`](VectorIndex::reset) makes room for the new one.
+    ///
+    /// # Errors
+    /// [`Error::Index`] if usearch cannot build the index, load an existing file, or reserve
+    /// capacity for a new one.
+    pub fn open_stored(
         embeddings_dir: &Path,
         dimensions: usize,
         m: usize,
@@ -59,31 +84,56 @@ impl UsearchIndex {
             multi: false,
         };
 
-        let index = Index::new(&options)
-            .map_err(|e| Error::Index(format!("Failed to create index: {e}")))?;
-
+        let index = Self::empty(&options)?;
         if index_path.exists() {
             index
                 .load(index_path.to_str().unwrap_or(""))
                 .map_err(|e| Error::Index(format!("Failed to load index: {e}")))?;
-            if index.dimensions() != dimensions {
-                return Err(Error::Index(format!(
-                    "Stored vector dimension mismatch: expected {dimensions}, got {}",
-                    index.dimensions()
-                )));
-            }
-        } else {
-            // Reserve initial capacity for new index
-            index
-                .reserve(10000)
-                .map_err(|e| Error::Index(format!("Failed to reserve index capacity: {e}")))?;
         }
 
         Ok(Self {
             index: Mutex::new(index),
             path: index_path,
-            dimensions,
+            options,
         })
+    }
+
+    fn empty(options: &IndexOptions) -> Result<Index> {
+        let index = Index::new(options)
+            .map_err(|e| Error::Index(format!("Failed to create index: {e}")))?;
+        index
+            .reserve(10000)
+            .map_err(|e| Error::Index(format!("Failed to reserve index capacity: {e}")))?;
+        Ok(index)
+    }
+
+    fn write(&self, index: &Index) -> Result<()> {
+        // A torn in-place save would corrupt the previously durable vectors, which the
+        // pending-update journal cannot reconstruct. Replace only after writing a full file.
+        static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temporary = self.path.with_extension(format!(
+            "idx.{}.{}.tmp",
+            std::process::id(),
+            NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let path = temporary
+                .to_str()
+                .ok_or_else(|| Error::InvalidPath(temporary.display().to_string()))?;
+            index
+                .save(path)
+                .map_err(|error| Error::Index(format!("Failed to save index: {error}")))?;
+            std::fs::File::open(&temporary)?.sync_all()?;
+            std::fs::rename(&temporary, &self.path)?;
+            if let Some(parent) = self.path.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
     }
 }
 
@@ -101,25 +151,35 @@ impl VectorIndex for UsearchIndex {
             index
                 .load(path)
                 .map_err(|error| Error::Index(format!("Failed to reload index: {error}")))?;
-            if index.dimensions() != self.dimensions {
-                return Err(Error::Index(
-                    "Stored vector dimensions changed; reopen the index with a matching embedder"
-                        .into(),
-                ));
-            }
         }
         Ok(())
     }
+
+    fn dimensions(&self) -> usize {
+        self.index.lock().map(|idx| idx.dimensions()).unwrap_or(0)
+    }
+
+    fn reset(&self, dimensions: usize) -> Result<()> {
+        let empty = Self::empty(&IndexOptions {
+            dimensions,
+            ..self.options.clone()
+        })?;
+        let mut index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
+        self.write(&empty)?;
+        *index = empty;
+        Ok(())
+    }
+
     fn add(&self, id: i64, vector: &[f32]) -> Result<()> {
-        if vector.len() != self.dimensions {
+        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
+
+        if vector.len() != index.dimensions() {
             return Err(Error::Index(format!(
                 "Vector dimension mismatch: expected {}, got {}",
-                self.dimensions,
+                index.dimensions(),
                 vector.len()
             )));
         }
-
-        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
 
         // Loading restores the saved vectors without spare insertion capacity. Grow here so
         // an incremental run can add symbols, and large fresh indexes can exceed the initial
@@ -149,15 +209,15 @@ impl VectorIndex for UsearchIndex {
     }
 
     fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(i64, f32)>> {
-        if query.len() != self.dimensions {
+        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
+
+        if query.len() != index.dimensions() {
             return Err(Error::Index(format!(
                 "Query dimension mismatch: expected {}, got {}",
-                self.dimensions,
+                index.dimensions(),
                 query.len()
             )));
         }
-
-        let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
 
         let results = index
             .search(query, limit)
@@ -174,7 +234,7 @@ impl VectorIndex for UsearchIndex {
     fn get_vector(&self, id: i64) -> Result<Option<Vec<f32>>> {
         let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
 
-        let mut vector = vec![0f32; self.dimensions];
+        let mut vector = vec![0f32; index.dimensions()];
         let found = index
             .get(id as u64, &mut vector[..])
             .map_err(|e| Error::Index(format!("Failed to read vector: {e}")))?;
@@ -185,32 +245,7 @@ impl VectorIndex for UsearchIndex {
 
     fn save(&self) -> Result<()> {
         let index = self.index.lock().map_err(|e| Error::Index(e.to_string()))?;
-        // A torn in-place save would corrupt the previously durable vectors, which the
-        // pending-update journal cannot reconstruct. Replace only after writing a full file.
-        static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temporary = self.path.with_extension(format!(
-            "idx.{}.{}.tmp",
-            std::process::id(),
-            NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let path = temporary
-                .to_str()
-                .ok_or_else(|| Error::InvalidPath(temporary.display().to_string()))?;
-            index
-                .save(path)
-                .map_err(|error| Error::Index(format!("Failed to save index: {error}")))?;
-            std::fs::File::open(&temporary)?.sync_all()?;
-            std::fs::rename(&temporary, &self.path)?;
-            if let Some(parent) = self.path.parent() {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result
+        self.write(&index)
     }
 
     fn count(&self) -> usize {
