@@ -15,7 +15,10 @@ environment's root agent); everything else is an ordinary definition.
 ## Do it
 - List: `{{cli}} agents list` (one line per agent) or `GET /api/agents`; one agent's full
   definition — chain, tools, secrets, memory, env — with `{{cli}} agents show <name>`. Panel: `/agents`.
-- Create / update: `POST /api/agents/save` — the same call the onboarding and Meta page use.
+- Create / update: `POST /api/agents/save` — the same call the onboarding and Meta page use. An
+  update is `name` plus what changes: a field left out keeps what the agent has, a field sent
+  replaces it whole. That goes for `arguments` too — the system prompt and the engine's settings —
+  so to change one of them, send the others along; `{}` clears them all.
 - Run: `POST /api/agents/run`; reply into a conversation with `/api/agents/run/reply`; peek at
   a live run with `/api/agents/run/peek`.
 - Sessions land under `~/.adi/mono/sessions/{process,harness}/<agent>/`.
@@ -29,7 +32,8 @@ an agent to have it is the common mistake: create it, then enable it.
 - Panel: `/agents` → the agent → tick the tool, save.
 - CLI: `{{cli}} agents save <name> --backend <b> --tool <tool-id>` (repeatable / comma-separated).
 - API: `POST /api/agents/save` with `"bin_tools": [...]` — a **top-level** field, not one of the
-  backend `arguments`. A save that omits it clears the agent's tools.
+  backend `arguments`. Like `--tool`, it is the whole set, so list the tools the agent already has
+  as well; a save that omits it keeps them.
 
 The set is resolved at launch, so a running agent keeps the bin it started with; the next run
 picks up the change. `adi-agent` is saved with every active tool enabled — it operates the whole
@@ -98,7 +102,7 @@ NODE_ENV = "development"
 - Panel: `/agents` → the agent → **Extra PATH dirs** / **Extra environment** (one per line).
 - CLI: `{{cli}} agents save <name> --backend <b> --path <dir> --env KEY=VALUE` (both repeatable;
   `--no-path` / `--no-env` clear them).
-- API: `POST /api/agents/save` with `"path": [...]` / `"env": {...}`. Unlike `bin_tools`, **omitting
+- API: `POST /api/agents/save` with `"path": [...]` / `"env": {...}`. As with `bin_tools`, **omitting
   these keeps what the agent has** — only the full agent form states them — so send `[]` / `{}` to
   clear.
 

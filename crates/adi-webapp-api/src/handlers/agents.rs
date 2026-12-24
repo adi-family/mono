@@ -2414,8 +2414,9 @@ fn agent_metrics(m: adi_agents::TurnMetrics) -> AgentTurnMetrics {
 }
 
 /// `POST /api/agents/save` — create or update an agent definition (an upsert keyed by `name`),
-/// then report the fresh list. `name` and `backend` are required. Passing `rename_from` renames an
-/// existing agent to `name` before applying the edit, instead of leaving the old manifest behind.
+/// then report the fresh list. Only `name` is required: a field the request leaves out keeps what
+/// the agent already has. Passing `rename_from` renames an existing agent to `name` before applying
+/// the edit, instead of leaving the old manifest behind.
 ///
 /// A member peer (ADI-MONO-171 G3) may only edit an agent it created — see
 /// [`member_agent_refusal`]. `sender` is `None` for a local caller and every admin peer's request
@@ -2423,7 +2424,11 @@ fn agent_metrics(m: adi_agents::TurnMetrics) -> AgentTurnMetrics {
 #[must_use]
 pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) -> Response {
     let req = require!(body, SaveAgent);
-    if req.arguments.values().any(contains_json_null) {
+    if req
+        .arguments
+        .as_ref()
+        .is_some_and(|arguments| arguments.values().any(contains_json_null))
+    {
         return error(
             400,
             "agent arguments cannot contain null (the manifest store is TOML)",
@@ -2493,7 +2498,16 @@ pub fn save_agent(store: &Agents, body: &[u8], sender: Option<FleetSender<'_>>) 
             Some(backend) => Some(Backend::from(backend.trim())),
             None => stored.as_ref().and_then(|m| m.backend.clone()),
         },
-        arguments: clean_arguments(req.arguments),
+        // The system prompt is in here, which makes this the costliest field to lose to silence.
+        // Stated, the map is taken whole and not merged: the agent editor removes a key by leaving
+        // it out.
+        arguments: match req.arguments {
+            Some(arguments) => clean_arguments(arguments),
+            None => stored
+                .as_ref()
+                .map(|m| m.arguments.clone())
+                .unwrap_or_default(),
+        },
         // Tags, star, and project are omit-to-keep for the reason `bin_tools` and `path` are: the
         // meta setup and the project panel don't offer them, and a save from a form that never
         // showed a field must not be how that field gets taken away.
@@ -4864,6 +4878,45 @@ mod tests {
         assert!(saved(&store).bin_tools.is_empty());
     }
 
+    /// The system prompt lives in `arguments`, so a save that says nothing about them must not be
+    /// how an agent loses its instructions. The body that enables a tool, as the guides show it,
+    /// is a name and `bin_tools`.
+    #[test]
+    fn a_save_that_omits_the_arguments_keeps_them() {
+        let store = scratch("arguments");
+        let save = |request: serde_json::Value| {
+            let answer = save_agent(&store, request.to_string().as_bytes(), None);
+            assert_eq!(answer.status, 200, "{request}: {}", answer.body);
+        };
+        let arguments_of = |name: &str| {
+            let agent = store.get(name).expect("get").expect("agent");
+            serde_json::to_value(agent.manifest.arguments).expect("json")
+        };
+        let written = serde_json::json!({ "system_prompt": "Solve it.", "max_turns": 12 });
+        save(serde_json::json!({
+            "name": "solver", "backend": "harness:claude-sdk", "arguments": written,
+        }));
+
+        save(serde_json::json!({ "name": "solver", "bin_tools": ["sys-tasks"] }));
+        assert_eq!(saved(&store).bin_tools, ["sys-tasks"]);
+        assert_eq!(arguments_of("solver"), written);
+
+        save(serde_json::json!({ "name": "solver", "arguments": null }));
+        assert_eq!(arguments_of("solver"), written, "null says nothing either");
+
+        save(serde_json::json!({ "name": "planner", "rename_from": "solver" }));
+        assert_eq!(arguments_of("planner"), written, "kept under the new name");
+
+        // Stated, they are the whole map: the agent editor removes a key by leaving it out.
+        let fewer = serde_json::json!({ "max_turns": 3 });
+        save(serde_json::json!({ "name": "planner", "arguments": fewer }));
+        assert_eq!(arguments_of("planner"), fewer);
+        save(serde_json::json!({ "name": "planner", "arguments": {} }));
+        assert_eq!(arguments_of("planner"), serde_json::json!({}));
+
+        let _ = std::fs::remove_dir_all(store.config().root());
+    }
+
     /// The knowledge fields are omit-to-keep for the same reason the tool checkboxes are: a save
     /// from a form that never rendered them must not cut the agent off from what it knows, or
     /// take away the memory somebody deliberately gave it.
@@ -4899,10 +4952,9 @@ mod tests {
     }
 
     /// The reason `POST /api/agents/spawn-rule` exists instead of routing the Allow button through
-    /// `save_agent`: that endpoint states `arguments` outright (it is not omit-to-keep, unlike
-    /// `bin_tools`/`knowledge` above), so a caller holding only a rule would clear the model
-    /// configuration. This adds the rule and confirms `arguments` — and every other field — is
-    /// untouched.
+    /// `save_agent`: that endpoint takes `can_spawn` as the whole list, so a caller holding only a
+    /// rule would drop all the others. This adds the rule and confirms `arguments` — and every other
+    /// field — is untouched.
     #[test]
     fn set_spawn_rule_adds_a_rule_without_touching_arguments() {
         let store = scratch("spawn-rule-add");

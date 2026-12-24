@@ -2207,8 +2207,12 @@ pub struct SaveAgent {
     /// write a field it derives. **Omit to keep whatever the agent already has.**
     #[serde(default)]
     pub backend: Option<String>,
+    /// The system prompt and the engine's settings: its allowed tools, permission mode, turn cap.
+    /// **Omit to keep whatever the agent already has**, exactly as for `bin_tools` below; send an
+    /// empty map to actually clear. A stated map replaces the stored one and is never merged into
+    /// it, because leaving a key out is how the agent editor removes one.
     #[serde(default)]
-    pub arguments: BTreeMap<String, serde_json::Value>,
+    pub arguments: Option<BTreeMap<String, serde_json::Value>>,
     /// **Omit to keep whatever the agent already has**, exactly as for `bin_tools` below; send an
     /// empty list to actually clear. Only the full agent editor and onboarding offer the field,
     /// and a save from a form that doesn't must not strip an agent's tags by saying nothing.

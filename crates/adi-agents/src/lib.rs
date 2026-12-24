@@ -717,11 +717,11 @@ impl Agents {
     /// button sends, and what editing "Can be launched by" from a target's own page sends (there,
     /// `name` is the *caller* the rule is added to, not the page a person is looking at).
     ///
-    /// Deliberately narrower than [`Self::save`]: that endpoint's request omits-to-keep most
-    /// fields but still states `arguments` outright, so a caller holding only a rule and an agent
-    /// name — never having loaded the rest of the form — would clear it. This reads the agent,
-    /// changes just the one field, and writes the whole manifest back through `save`, which is
-    /// also where the human-only guard on `can_spawn` still applies.
+    /// Deliberately narrower than [`Self::save`], and than the panel's save endpoint, which takes
+    /// `can_spawn` as the whole list: a caller holding only a rule and an agent name — never having
+    /// loaded the rest of the form — would drop every other rule. This reads the agent, changes
+    /// just the one field, and writes the whole manifest back through `save`, which is also where
+    /// the human-only guard on `can_spawn` still applies.
     ///
     /// Adding dedups on the exact string; removing drops every rule that equals `rule` exactly — a
     /// caller reached only through a pattern (`dr-*`, `project:<id>`, `*`) is not removable this
@@ -10080,9 +10080,8 @@ mod tests {
         );
     }
 
-    /// The reason this is its own method rather than a caller building a `SaveAgent`-shaped
-    /// request with only `can_spawn` stated: every other field on the definition — including ones
-    /// no form the caller is looking at ever loaded — must survive untouched.
+    /// It takes a rule and writes back a whole definition, so every other field on it — including
+    /// ones no form the caller is looking at ever loaded — must survive untouched.
     #[test]
     fn set_can_spawn_rule_leaves_every_other_field_alone() {
         let store = scratch("spawn-rule-preserve");

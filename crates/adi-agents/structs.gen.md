@@ -4,7 +4,7 @@
 
 > Agent definitions and run adapters for the adi platform: reusable executor:engine manifests under ~/.adi/mono/agents, interactive tmux Claude/Codex sessions, and detached headless process Claude/Codex runs.
 
-207 structs · 60 enums · 6 type aliases across 74 files.
+208 structs · 60 enums · 8 type aliases across 74 files.
 
 ## Index
 
@@ -27,7 +27,7 @@
 - [`src/backends/interpreter.rs`](#srcbackendsinterpreterrs) — `Language`, `Interpreter`, `Ended`, `Ran`, `Live`, `Unanswered`
 - [`src/backends/jobs.rs`](#srcbackendsjobsrs) — `Job`
 - [`src/backends/mcp.rs`](#srcbackendsmcprs) — `ToolScope`, `Standing`
-- [`src/backends/mcp_hub.rs`](#srcbackendsmcp_hubrs) — `Hub`, `Inner`, `Outcome`, `Client`, `Link`, `Failed`, `StdioLink`, `HttpLink`
+- [`src/backends/mcp_hub.rs`](#srcbackendsmcp_hubrs) — `Hub`, `Inner`, `Outcome`, `Client`, `Link`, `Failed`, `Launch`, `Line`, `StdioLink`, `Leaving`, `HttpLink`
 - [`src/backends/mod.rs`](#srcbackendsmodrs) — `ResolvedCli`
 - [`src/backends/process/antigravity.rs`](#srcbackendsprocessantigravityrs) — `Continuation`
 - [`src/backends/process/codex.rs`](#srcbackendsprocesscodexrs) — `Continuation`
@@ -1590,17 +1590,45 @@ enum Failed {
 }
 ```
 
+### type `Launch`
+
+What a stdio server was started as: command, arguments, directory. Two processes that agree on these are the same server twice. The environment is left out, because the same server with a new token in it is still the same server.
+
+```rust
+type Launch = (String, Vec<String>, PathBuf);
+```
+
+### type `Line`
+
+A line for a server's stdin, and where to say how writing it went.
+
+```rust
+type Line = (String, mpsc::Sender<std::io::Result<()>>);
+```
+
 ### struct `StdioLink`
 
 A server that is a child process.
 
 ```rust
 struct StdioLink {
-    child: Child,
-    stdin: ChildStdin,
+    launch: Launch,
+    child: Option<Child>,
+    outgoing: mpsc::Sender<Line>,
     incoming: mpsc::Receiver<Value>,
     stderr: Arc<Mutex<String>>,
     next: u64,
+}
+```
+
+### struct `Leaving`
+
+A server that was let go of, and the thread seeing it out.
+
+```rust
+struct Leaving {
+    launch: Launch,
+    escort: JoinHandle<()>,
 }
 ```
 

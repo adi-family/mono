@@ -44,7 +44,8 @@ So after creating a tool, do the second half:
 - API: `POST /api/agents/save` with `"bin_tools": ["<tool-id>", …]`.
 
 Two things worth knowing: `bin_tools` is a **top-level field** on a save, not one of the backend
-`arguments` — a save that omits it un-ticks every tool the agent had. And the enabled set is read
+`arguments`, and like `--tool` it is the whole set — list the tools the agent already has beside
+the new one, or they are un-ticked. A save that omits it keeps them. And the enabled set is read
 at **launch**, so an agent already running keeps the bin it started with; the next run picks up
 the change. (`adi-agent`, the environment's meta-agent, is the exception by design: it is saved
 with every active tool enabled.)

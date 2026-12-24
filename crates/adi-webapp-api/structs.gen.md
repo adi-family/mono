@@ -3588,7 +3588,7 @@ pub struct SaveAgent {
     #[serde(default)]
     pub backend: Option<String>,
     #[serde(default)]
-    pub arguments: BTreeMap<String, serde_json::Value>,
+    pub arguments: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
     #[serde(default)]
