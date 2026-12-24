@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use crate::backends::harness::adi_loop::adi_mono_program;
-use crate::backends::mcp::SERVER as ADI_MCP_SERVER;
+use crate::backends::mcp::{CALL_TIMEOUT_SECS, SERVER as ADI_MCP_SERVER};
 use crate::error::Result;
 use crate::mcp_servers::{ResolvedHeader, ResolvedMcpServer, ResolvedTransport};
 
@@ -82,6 +82,7 @@ pub(crate) fn adi_server_flags(agent: &str, session_id: &str, cwd: &str) -> Vec<
     vec![
         format!("{prefix}.command={}", toml_string(&adi_mono_program())),
         format!("{prefix}.args={}", toml_array(&args)),
+        format!("{prefix}.tool_timeout_sec={CALL_TIMEOUT_SECS}"),
     ]
 }
 
@@ -324,12 +325,13 @@ mod tests {
     #[test]
     fn adi_server_flags_register_adi_mcp_serve() {
         let flags = adi_server_flags("worker", "sess-1", "/tmp/work");
-        assert_eq!(flags.len(), 2);
+        assert_eq!(flags.len(), 3);
         assert!(flags[0].starts_with("mcp_servers.adi.command="));
         assert_eq!(
             flags[1],
             "mcp_servers.adi.args=[\"mcp-serve\",\"--agent\",\"worker\",\"--session\",\"sess-1\",\"--dir\",\"/tmp/work\"]"
         );
+        assert_eq!(flags[2], "mcp_servers.adi.tool_timeout_sec=86400");
     }
 
     #[test]

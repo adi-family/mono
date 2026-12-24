@@ -68,6 +68,16 @@ use crate::store::SessionStore;
 /// cannot disagree about the spelling.
 pub(crate) const SERVER: &str = "adi";
 
+/// How many seconds an engine is told to wait for one call to this server: a day, longer than a
+/// call has reason to take. Each tool answers at once or has a deadline of its own, which a model
+/// sets as far out as its work needs.
+///
+/// Left to itself an engine gives up much sooner — Claude Code 2.1 after 30 minutes without a word,
+/// Codex 0.160 after five minutes — and giving up stops nothing. [`serve`] runs one call at a time
+/// and cannot hear that one was given up, so the work goes on, its result reaches nobody, and the
+/// turn's next call waits behind it.
+pub(crate) const CALL_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// The protocol version answered when a client names none. Clients send their own, and this server
 /// echoes it back: it implements the parts of MCP that have not changed across these revisions —
 /// initialize, list, call — so agreeing with the client is both honest and the most compatible
@@ -110,6 +120,8 @@ pub(crate) fn config(spec: &RunSpec, session: &dyn Session) -> String {
             "--session", session.id(),
             "--dir", spec.cwd.to_string_lossy(),
         ],
+        // In milliseconds. The CLI's limit on a silent call gives way to it too.
+        "timeout": CALL_TIMEOUT_SECS * 1000,
     });
     let mut servers = serde_json::Map::new();
     servers.insert(SERVER.to_string(), server);
@@ -916,6 +928,46 @@ mod tests {
             ["adi"],
             "its servers are reached from code, not by the engine"
         );
+    }
+
+    /// The engine is told to wait for this server as long as a call may take. Only for this one:
+    /// how long an agent's own servers may take is not ADI's to say.
+    #[test]
+    fn only_adis_own_server_is_registered_with_a_timeout() {
+        let spec = RunSpec {
+            credential: None,
+            cwd: std::env::temp_dir(),
+            path: String::new(),
+            env: Vec::new(),
+            inherited_strip: Vec::new(),
+            arguments: Value::Null,
+            tools: Vec::new(),
+            tool_help: None,
+            system_prompt: None,
+            workspace_note: None,
+            knowledge_note: None,
+            spawn_note: None,
+            marker_note: None,
+            mcp_servers: vec![crate::mcp_servers::ResolvedMcpServer {
+                id: "n8n".to_string(),
+                transport: crate::mcp_servers::ResolvedTransport::Stdio {
+                    command: "npx".to_string(),
+                    args: vec!["n8n-mcp".to_string()],
+                    env: std::collections::BTreeMap::new(),
+                },
+            }],
+            code: CodeTools::default(),
+            cli: None,
+            image_paths: Vec::new(),
+        };
+        let session = FakeSession {
+            log: std::env::temp_dir().join("conv-1.log"),
+        };
+        let config: Value = serde_json::from_str(&config(&spec, &session)).expect("json");
+        let servers = &config["mcpServers"];
+        assert_eq!(servers["adi"]["timeout"], 86_400_000, "a day: {servers}");
+        assert_eq!(servers["n8n"]["command"], "npx", "{servers}");
+        assert!(servers["n8n"].get("timeout").is_none(), "{servers}");
     }
 
     /// A backend that cannot take every tool but one away refuses a code-only agent, rather than
