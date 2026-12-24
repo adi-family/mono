@@ -29,7 +29,7 @@ const nextTask = () => act(() => new Promise<void>((resolve) => setTimeout(resol
  */
 async function openConversation(
   context: TestContext,
-  answer?: (url: string, init?: RequestInit) => Response | undefined,
+  answer?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined,
 ) {
   const page = {} as {
     selection: ReturnType<typeof useChatSelection>;
@@ -212,6 +212,89 @@ test("a star click does what its label said, also when no user config has been r
   // A menu that has been open since then still offers to unstar the designer.
   await click(asOpened.slice(0, 1));
   assert.deepEqual(featured, ["planner", "writer"]);
+});
+
+/** Opens the chat on a machine that leaves a sent message unanswered until `fail` refuses it. */
+async function openWithSlowSend(context: TestContext) {
+  let refuse: (() => void) | undefined;
+  let uploads = 0;
+  const { page, readBy } = await openConversation(context, (url) => {
+    if (url.endsWith("/agents/attachment")) return Response.json({ id: `file-${++uploads}` });
+    if (!url.endsWith("/agents/run/reply")) return undefined;
+    return new Promise((resolve) => {
+      refuse = () => resolve(Response.json({ ok: false, error: "no route" }, { status: 502 }));
+    });
+  });
+  const type = (text: string) => act(async () => page.composer.setDraft(text));
+  return {
+    page,
+    type,
+    attach: async (...names: string[]) => {
+      await act(async () => page.composer.addImages(names.map((name) => new File(["x"], name))));
+      while (page.composer.images.some((image) => image.status === "uploading")) await nextTask();
+    },
+    /** What the composer on the page does: it empties its box and hands over a message. */
+    submit: async (typed: string, message = typed) => {
+      await type(typed);
+      await act(async () => {
+        page.composer.setDraft("");
+        await page.composer.sendMessage(message);
+      });
+    },
+    fail: async () => {
+      while (!refuse) await nextTask();
+      await readBy(refuse);
+      refuse = undefined;
+      assert.equal(page.composer.pendingSend, null);
+      assert.equal(page.composer.sendError, "no route");
+    },
+  };
+}
+
+test("a message that was not delivered returns above what has been typed since", async (context) => {
+  const { page, type, submit, fail } = await openWithSlowSend(context);
+  for (const [since, draft] of [
+    ["two", "one\n\ntwo"],
+    ["", "one"],
+    [" \n", "one"],
+  ]) {
+    await submit("one");
+    await type(since);
+    await fail();
+    assert.equal(page.composer.draft, draft);
+  }
+
+  // With the context of an MCP app, which the page takes off the composer as it sends.
+  const withContext = "[Context from MCP App map (maps)]\nKyiv\n\none";
+  await submit("one", withContext);
+  await fail();
+  assert.equal(page.composer.draft, withContext);
+});
+
+test("a live voice call that was not delivered returns above the draft that waited in the box", async (context) => {
+  const { page, type, fail } = await openWithSlowSend(context);
+  await type("typed");
+  await act(() => page.composer.sendMessage("spoken"));
+  await fail();
+  assert.equal(page.composer.draft, "spoken\n\ntyped");
+});
+
+test("files return with their message, before those attached since and up to six", async (context) => {
+  const { page, attach, submit, fail } = await openWithSlowSend(context);
+  const files = () => page.composer.images.map((image) => image.name).join(" ");
+  await attach("a", "b");
+  await submit("");
+  await attach("c");
+  await fail();
+  assert.equal(files(), "a b c");
+  assert.equal(page.composer.imageError, null);
+
+  await submit("");
+  await attach("d", "e", "f", "g");
+  assert.equal(page.composer.imageError, null);
+  await fail();
+  assert.equal(files(), "a b c d e f");
+  assert.match(page.composer.imageError ?? "", /up to six/);
 });
 
 /** What the page asks a paired machine for: its list of chats, and its agents. */

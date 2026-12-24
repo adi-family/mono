@@ -259,9 +259,18 @@ function useComposerState() {
           delete next[key];
           return next;
         });
-        setDrafts((current) => (current[key] ? current : { ...current, [key]: submittedDraft }));
+        // `message` can hold more than the draft, as the page moves the contexts of MCP apps into
+        // it. It can also have nothing to do with the draft: a live voice call sends what was said,
+        // and the draft that was cleared for it has to come back too.
+        const unsentDraft = message.includes(submittedDraft.trim()) ? "" : submittedDraft;
+        setDrafts((current) => ({
+          ...current,
+          [key]: [message, unsentDraft, current[key]].filter((text) => text?.trim()).join("\n\n"),
+        }));
         if (images.length) {
-          updateImages(key, (current) => (current.length ? current : images));
+          const restored = [...images, ...(imageDraftsRef.current[key] ?? [])];
+          if (restored.length > maxImagesPerMessage) imageErrors.report(key, tooManyImagesMessage);
+          updateImages(key, () => restored.slice(0, maxImagesPerMessage));
         }
         sendErrors.report(key, errorText(error));
       } finally {
