@@ -33,6 +33,8 @@
 //! the lock, held by the database rather than by any one process's memory, and the loser sees zero
 //! rows changed and does nothing.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -479,6 +481,19 @@ pub(super) fn all_pending(conn: &Connection) -> Vec<Ask> {
         .unwrap_or_default()
 }
 
+/// Every conversation of an agent that is still waiting for an answer.
+///
+/// The caller deletes what this leaves out ([`prune_old`](super::SessionStore::prune_old)), so a
+/// failure to read is an error here and not, as in the listings above, an empty answer.
+///
+/// # Errors
+/// Returns database errors.
+pub(super) fn unanswered(conn: &Connection, agent: &str) -> Result<HashSet<String>> {
+    conn.prepare_cached("SELECT session FROM questions WHERE agent = ?1 AND answer IS NULL")
+        .and_then(|mut stmt| stmt.query_map([agent], |row| row.get(0))?.collect())
+        .map_err(|e| sql_err("read the open questions in", e))
+}
+
 /// Every pending ask whose deadline has passed, paired with the default answer to settle it with.
 ///
 /// The default is computed here rather than by the caller so the sweep cannot invent one: an ask
@@ -521,7 +536,16 @@ pub(super) fn forget_agent(conn: &Connection, agent: &str) -> usize {
     .unwrap_or(0)
 }
 
-fn load_one(conn: &Connection, agent: &str, conv: &str, id: &str) -> Result<Option<Ask>> {
+/// One ask by its id, settled or not.
+///
+/// # Errors
+/// Returns database errors.
+pub(super) fn load_one(
+    conn: &Connection,
+    agent: &str,
+    conv: &str,
+    id: &str,
+) -> Result<Option<Ask>> {
     conn.query_row(
         "SELECT json, answer FROM questions WHERE agent = ?1 AND session = ?2 AND id = ?3",
         [agent, conv, id],

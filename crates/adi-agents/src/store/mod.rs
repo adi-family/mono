@@ -401,6 +401,21 @@ impl SessionStore {
         .ok()
     }
 
+    /// Whether there is anything filed under that id, for a caller that would act on there being
+    /// nothing: [`get`](Self::get) says the same of a store it could not read.
+    ///
+    /// # Errors
+    /// Returns database errors.
+    pub(crate) fn exists(&self, agent: &str, id: &str) -> Result<bool> {
+        self.conn()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE agent = ?1 AND id = ?2)",
+                [agent, id],
+                |row| row.get(0),
+            )
+            .map_err(|e| db::sql_err("look for a session in", e))
+    }
+
     /// Look up the owning agent of a session by `id` alone (e.g. for `/chats/<runId>` routes).
     /// When multiple agents share an id, prefers the most recently started session.
     #[must_use]
@@ -1219,15 +1234,26 @@ impl SessionStore {
     /// keep it. That is the whole difference between starring and hiding — hiding changes what a
     /// rail draws, starring changes what survives — and a cap that swept a starred conversation
     /// anyway would undo the one thing the mark is for, silently, days after it was made.
+    ///
+    /// Nor is a session with an **unanswered question**, until somebody answers it. Deleting a
+    /// conversation deletes what it asked, and something can be held up on the answer for as long
+    /// as it takes: a [stuck task](crate::dispatch) is asked about nowhere else.
     pub fn prune_old(&self, agent: &str, is_live: impl Fn(&SessionRecord) -> bool) -> usize {
         let sessions = self.list(agent);
         if sessions.len() <= MAX_SESSIONS {
             return 0;
         }
+        // The next launch sweeps again, so not knowing is a reason to leave everything.
+        let Ok(asked) = self
+            .conn()
+            .and_then(|conn| questions::unanswered(&conn, agent))
+        else {
+            return 0;
+        };
         let mut removed = 0;
         // `list` is newest first, so everything past the cap is what ages out.
         for session in sessions.into_iter().skip(MAX_SESSIONS) {
-            if session.starred || is_live(&session) {
+            if session.starred || asked.contains(&session.id) || is_live(&session) {
                 continue;
             }
             if self.delete(agent, &session.id).unwrap_or(false) {
@@ -1442,6 +1468,16 @@ impl SessionStore {
     pub fn pending_question(&self, agent: &str, id: &str) -> Option<Ask> {
         let conn = self.conn().ok()?;
         questions::pending(&conn, agent, id)
+    }
+
+    /// One ask of this conversation, settled or not, for a caller that would act on its being gone:
+    /// [`question_history`](Self::question_history) is as empty when the store cannot be read.
+    ///
+    /// # Errors
+    /// Returns database errors.
+    pub(crate) fn question(&self, agent: &str, id: &str, ask_id: &str) -> Result<Option<Ask>> {
+        let conn = self.conn()?;
+        questions::load_one(&conn, agent, id, ask_id)
     }
 
     /// Every ask this conversation has made, oldest first.
@@ -2600,6 +2636,57 @@ mod tests {
         );
 
         store.set_starred("solver", &oldest, false).expect("unstar");
+        assert_eq!(store.prune_old("solver", |_| false), 1);
+        assert!(store.get("solver", &oldest).is_none());
+
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// Deleting a conversation deletes what it asked, so one that still waits for an answer has to
+    /// stay. Once it has its answer, it ages out like any other.
+    #[test]
+    fn pruning_keeps_a_session_until_its_question_is_answered() {
+        let store = scratch("prune-asked");
+        for i in 0..MAX_SESSIONS + 2 {
+            seed(
+                &store,
+                "solver",
+                &format!("{:013}-0001", 1_000_000 + i),
+                "task",
+            );
+        }
+        let oldest = format!("{:013}-0001", 1_000_000);
+        let ask = store
+            .ask(
+                "solver",
+                &oldest,
+                &AskRequest {
+                    questions: vec![Question {
+                        header: String::new(),
+                        question: "which one?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    }],
+                    ..AskRequest::default()
+                },
+            )
+            .expect("ask");
+
+        assert_eq!(store.prune_old("solver", |_| false), 1, "only the other");
+        assert_eq!(
+            store.pending_question("solver", &oldest).map(|a| a.id),
+            Some(ask.id)
+        );
+
+        let answer = Answer {
+            at: now_ms(),
+            by: AnsweredBy::Human,
+            replies: vec!["that one".into()],
+        };
+        store
+            .resolve_question("solver", &oldest, None, &answer)
+            .expect("answer")
+            .expect("it was waiting");
         assert_eq!(store.prune_old("solver", |_| false), 1);
         assert!(store.get("solver", &oldest).is_none());
 

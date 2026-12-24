@@ -19,12 +19,14 @@ use super::db::sql_err;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DispatchRow {
     pub task_id: String,
-    /// The agent most recently dispatched to — the task's own `assignee` at the moment of
-    /// [`run_id`](Self::run_id)'s launch.
+    /// The agent all of this was counted against — the task's own `assignee` when the row was
+    /// started. Another assignee gets a row of its own, so an empty name, which is what taking the
+    /// task off its agent leaves, has whoever is named next start over, that agent included.
     pub agent: String,
-    /// The most recent attempt's run id. Never cleared once set, even after that run finishes:
-    /// it is also the conversation a stuck ask is raised into, and a finished run is still the
-    /// right one to ask through until a fresh attempt replaces it.
+    /// The most recent attempt's run id. Kept after that run finishes: it is also the conversation
+    /// a stuck ask is raised into, and a finished run is still the right one to ask through until a
+    /// fresh attempt replaces it. Empty until an attempt gets as far as opening one, and again once
+    /// the conversation a stuck ask was in turns out to be deleted.
     pub run_id: String,
     /// Which `run_id` has already had its outcome folded into [`attempts`](Self::attempts) /
     /// [`launch_failures`](Self::launch_failures) — so a run that is finished but not yet
@@ -46,7 +48,8 @@ pub struct DispatchRow {
     /// measured from.
     pub last_attempt_at: u64,
     /// The pending ask raised for this task while stuck, if one is out. Read back on the next tick
-    /// to see whether it has been answered, rather than raising a second one.
+    /// to see whether it has been answered, rather than raising a second one. It lives in the
+    /// conversation of [`run_id`](Self::run_id), so it is cleared whenever that changes.
     pub stuck_ask_id: String,
     /// The silence alarm already raised for [`run_id`](Self::run_id), if one has been — at most one
     /// per run, however long it stays silent after being answered. Cleared whenever `run_id`

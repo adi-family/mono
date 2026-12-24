@@ -42,6 +42,9 @@
 //! row, with an [`UNCOUNTED_BUDGET`] of its own. Backoff is derived from these, never stored
 //! ([`retry_gap_secs`]).
 //!
+//! All of it is counted against one agent. A task assigned to another starts on a fresh row, and
+//! what the last one left open is wound up ([`hand_over`]).
+//!
 //! # Stuck
 //!
 //! A task is stuck when it gave up, hit any budget above, or — independently of all of that —
@@ -49,7 +52,9 @@
 //! loop that is not going anywhere is still stuck, even though it is still "working" and must not
 //! be redispatched out from under it). Stuck raises exactly one [`Ask`](crate::store::Ask) — retry
 //! once, reassign, or archive — read back and acted on, never repeated while one is already
-//! pending. A `Running` task whose log has gone silent for an hour gets its own, separate ask
+//! pending. The task waits for that answer however long it takes, so the conversation holding the
+//! ask is not pruned until it comes, and an ask that is lost all the same is raised again. A
+//! `Running` task whose log has gone silent for an hour gets its own, separate ask
 //! ([`SILENCE_ALARM_SECS`]) and is never auto-relaunched.
 
 use std::collections::{BTreeMap, HashMap};
@@ -58,7 +63,7 @@ use adi_config::now_unix;
 
 use crate::launcher;
 use crate::progress::capabilities;
-use crate::store::{Answer, AskRequest, Choice, DispatchRow, Question, SetBy};
+use crate::store::{Answer, AnsweredBy, AskRequest, Choice, DispatchRow, Question, SetBy, now_ms};
 use crate::{Agents, Error, Launch, LaunchOptions, RunInfo, RunLifecycle, StoredAgent};
 
 /// Counted attempts a task may be launched before it is stuck.
@@ -173,12 +178,33 @@ fn process_one(
     now: u64,
 ) -> Option<Dispatched> {
     let store = agents.sessions();
-    // An error here is not a task nobody has tried: launching on that guess would skip every
-    // budget the row holds, once a tick, for as long as the read keeps failing.
-    let mut row = store.dispatch_row(&task.id).ok()?.unwrap_or(DispatchRow {
+    let mut row = DispatchRow {
         task_id: task.id.clone(),
+        agent: agent.name.clone(),
         ..DispatchRow::default()
-    });
+    };
+    let mut gave_up = task.give_up_reason.is_some();
+    match store.dispatch_row(&task.id) {
+        Ok(None) => {}
+        Ok(Some(stored)) if stored.agent == agent.name => row = stored,
+        Ok(Some(last)) => {
+            if let Err(e) = hand_over(agents, tasks, &last, &row) {
+                tracing::warn!(
+                    task = %task.id, agent = %agent.name, error = %e,
+                    "could not take the task over from the agent that had it"
+                );
+                return None;
+            }
+            // `task` was listed before the handover, which has taken this back.
+            gave_up = false;
+        }
+        // Not a task nobody has tried: launching on that guess would skip every budget the row
+        // holds, once a tick, for as long as the read keeps failing.
+        Err(e) => {
+            tracing::warn!(task = %task.id, error = %e, "could not read the task's dispatch row");
+            return None;
+        }
+    }
 
     // The last attempt's own lifecycle, read once — `None` for a task never yet attempted, or one
     // whose run has aged out of the listing (pruned past `MAX_SESSIONS`) before this got to read
@@ -230,13 +256,13 @@ fn process_one(
     // Gave up, nudged past the cap with nothing to show for it, or burned through its budget:
     // stuck, independent of whether the conversation still reads as "working" below — a live loop
     // going nowhere, or a budget already spent, is worth Igor's attention regardless.
-    if task.give_up_reason.is_some()
+    if gave_up
         || nudge_capped
         || row.attempts >= ATTEMPT_BUDGET
         || row.launch_failures >= LAUNCH_FAILURE_BUDGET
         || row.uncounted_streak >= UNCOUNTED_BUDGET
     {
-        let reason = if task.give_up_reason.is_some() {
+        let reason = if gave_up {
             "the agent gave up"
         } else if nudge_capped {
             "its goal has been asked about more than a dozen times with nothing to show for it"
@@ -246,7 +272,7 @@ fn process_one(
         } else {
             "it has failed as many times as it is allowed to"
         };
-        handle_stuck(tasks, task, &store, &mut row, reason);
+        handle_stuck(agents, tasks, task, &store, &mut row, reason);
         let _ = store.save_dispatch_row(&row);
         return None;
     }
@@ -276,6 +302,72 @@ fn process_one(
     }
 
     dispatch(agents, &store, task, agent, &mut row, now)
+}
+
+/// Start a task on `fresh`, the row of the agent it is assigned to now, and wind up what the one
+/// before it, by its row `last`, left open.
+///
+/// An assignee can be changed at any moment, on a stuck task above all. Nothing the last agent used
+/// up, gave up on or was asked about is a reason to hold the next one back, and that agent may well
+/// be deleted, with nobody left to answer for it. A run of its that is still going is not stopped.
+///
+/// # Errors
+/// Whichever step failed. Every one of them can be taken again, and is, on the next tick.
+fn hand_over(
+    agents: &Agents,
+    tasks: &adi_tasks::Tasks,
+    last: &DispatchRow,
+    fresh: &DispatchRow,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let store = agents.sessions();
+    retire_goals(agents, last, "the task went to another agent")?;
+    if !last.stuck_ask_id.is_empty() {
+        // In the store alone. `Agents::answer` would start the old agent on a turn about it.
+        let answer = Answer {
+            at: now_ms(),
+            by: AnsweredBy::Human,
+            replies: vec!["reassign".into()],
+        };
+        store.resolve_question(&last.agent, &last.run_id, Some(&last.stuck_ask_id), &answer)?;
+    }
+    take_back_give_up(tasks, &last.task_id)?;
+    // Last, because it is the old row that brings a handover that failed back here.
+    store.save_dispatch_row(fresh)?;
+    Ok(())
+}
+
+/// Close the goal the row's run was launched with, and any other of its conversation that is past
+/// the nudge cap, once somebody has decided how the task goes on.
+///
+/// The goal sweep has no limit of its own. The cap is the dispatch tick's, which looks only at the
+/// run a ready task is on. Left open, a goal of a run that is not that one any more would be nudged
+/// for good, and a goal of one that still is would have the task stuck again at once.
+fn retire_goals(agents: &Agents, row: &DispatchRow, why: &str) -> crate::error::Result<()> {
+    for goal in crate::goals::of_conversation(agents, &row.agent, &row.run_id) {
+        if goal.open() && (goal.set_by == SetBy::Automation || goal.nudges >= NUDGE_CAP) {
+            crate::goals::give_up(agents, &goal.id, why)?;
+        }
+    }
+    Ok(())
+}
+
+/// Clear a give-up, when somebody has decided that the task is to be worked again.
+fn take_back_give_up(tasks: &adi_tasks::Tasks, task_id: &str) -> adi_tasks::Result<()> {
+    // Read again, because this tick's listing can be seconds old, and `reopen` would also bring
+    // back a task that has been finished since.
+    let task = tasks.get(task_id)?.task;
+    if task.status == adi_tasks::TaskStatus::Open && task.give_up_reason.is_some() {
+        tasks.reopen(task_id)?;
+    }
+    Ok(())
+}
+
+/// Give a task its whole budget back, and let go of the ask that was raised about it.
+fn start_over(row: &mut DispatchRow) {
+    row.attempts = 0;
+    row.launch_failures = 0;
+    row.uncounted_streak = 0;
+    row.stuck_ask_id.clear();
 }
 
 /// Backoff after `attempts` counted failures: none yet is the floor alone, one is two minutes, two
@@ -328,6 +420,15 @@ fn fold_outcome(row: &mut DispatchRow, info: &RunInfo) {
     row.uncounted_streak = 0;
 }
 
+/// Point the row at the run of a new attempt. Both asks were about the one before it: a task can
+/// stop being stuck with its ask still out, when a give-up is taken back on the task itself.
+fn track(row: &mut DispatchRow, run_id: String, now: u64) {
+    row.run_id = run_id;
+    row.last_attempt_at = now;
+    row.stuck_ask_id.clear();
+    row.silence_ask_id.clear();
+}
+
 /// Launch a fresh attempt: `adi-mono tasks show <id>` as the pre-run, the task's own `cwd`, stamped
 /// as automation, with a goal of finishing it.
 fn dispatch(
@@ -340,6 +441,7 @@ fn dispatch(
 ) -> Option<Dispatched> {
     let pre_run = [format!("adi-mono tasks show {}", task.id)];
     let message = format!("Work task {}: {}", task.id, task.title);
+    let before = now_ms();
     let result = agents.launch(
         &agent.name,
         &message,
@@ -352,10 +454,7 @@ fn dispatch(
     );
     match result {
         Ok(Launch::Process { run_id, .. }) => {
-            row.agent.clone_from(&agent.name);
-            row.run_id.clone_from(&run_id);
-            row.last_attempt_at = now;
-            row.silence_ask_id.clear();
+            track(row, run_id.clone(), now);
             let _ = store.save_dispatch_row(row);
             let _ = crate::goals::create(
                 agents,
@@ -386,15 +485,26 @@ fn dispatch(
         // one had not been tried at all.
         Err(Error::TooManyRunning { .. }) => None,
         Err(e) => {
-            // Nothing was created to carry this outcome through the ordinary evaluation path above
-            // — there is no run at all — so it is counted here, synchronously, the same way a
-            // `launch_failed` ending folds in once a session exists to report one.
-            row.attempts += 1;
-            row.launch_failures += 1;
-            row.uncounted_streak = 0;
-            row.last_attempt_at = now;
-            let _ = store.save_dispatch_row(row);
             tracing::warn!(task = %task.id, agent = %agent.name, error = %e, "dispatch could not launch");
+            // The error does not say so, but by the time an engine fails to start, its run exists
+            // and has recorded why. That run is the only one a task stuck on this can be asked
+            // about in, and the next tick counts how it ended like any other ending.
+            let left_behind = store
+                .list(&agent.name)
+                .into_iter()
+                .find(|run| run.started_at >= before && run.message == message);
+            if let Some(run) = left_behind {
+                track(row, run.id, now);
+            } else {
+                // Nothing was created to carry this outcome through the ordinary evaluation path
+                // above — there is no run at all — so it is counted here, synchronously, the same
+                // way a `launch_failed` ending folds in once a session exists to report one.
+                row.attempts += 1;
+                row.launch_failures += 1;
+                row.uncounted_streak = 0;
+                row.last_attempt_at = now;
+            }
+            let _ = store.save_dispatch_row(row);
             None
         }
     }
@@ -412,8 +522,10 @@ fn choice(label: &str, description: &str) -> Choice {
 ///
 /// Idempotent by construction: a pending ask (this one or, for the `run_id` is empty case, none at
 /// all) is left exactly as it is, an answered one is acted on and cleared, and nothing here is
-/// asked twice for the same reason.
+/// asked twice for the same reason. An ask that is gone was never answered, so it is raised again.
+/// If its conversation is gone too, the task starts over, and its next run can be asked through.
 fn handle_stuck(
+    agents: &Agents,
     tasks: &adi_tasks::Tasks,
     task: &adi_tasks::Task,
     store: &crate::store::SessionStore,
@@ -422,23 +534,45 @@ fn handle_stuck(
 ) {
     if row.run_id.is_empty() {
         // Every real attempt opens a conversation, even one that fails before the engine starts
-        // (`send_or_note_failure` still appends to the session it just created) — the one way
-        // there is none at all is a launch that was refused before a session ever existed (an
-        // unrunnable agent's config). Rare, and there is nowhere to ask: say so in the log and
-        // leave the task to a human reading it, rather than inventing a conversation from nothing.
+        // (`send_or_note_failure` still appends to the session it just created) — there is none at
+        // all when every launch was refused before a session ever existed (an unrunnable agent's
+        // config), or when the one a give-up came from was deleted. Rare, and there is nowhere to
+        // ask: say so in the log and leave the task to a human reading it, rather than inventing a
+        // conversation from nothing.
         tracing::warn!(task = %task.id, %reason, "task is stuck with no run to ask through");
         return;
     }
-    if !row.stuck_ask_id.is_empty() {
-        if let Some(ask) = store
-            .question_history(&row.agent, &row.run_id)
-            .into_iter()
-            .find(|a| a.id == row.stuck_ask_id)
-            && let Some(answer) = &ask.answer
-        {
-            act_on_stuck_answer(tasks, task, row, answer);
+    let found = store
+        .question(&row.agent, &row.run_id, &row.stuck_ask_id)
+        .and_then(|ask| Ok((ask, store.exists(&row.agent, &row.run_id)?)));
+    match found {
+        Ok((Some(ask), _)) => {
+            if let Some(answer) = &ask.answer
+                && let Err(e) = act_on_stuck_answer(agents, tasks, task, row, answer)
+            {
+                // The ask is still on the row, so the next tick reads the same answer.
+                tracing::warn!(
+                    task = %task.id, error = %e,
+                    "could not act on the answer to the stuck ask"
+                );
+            }
+            return;
         }
-        return;
+        Ok((None, true)) => row.stuck_ask_id.clear(),
+        Ok((None, false)) => {
+            tracing::info!(
+                task = %task.id, run = %row.run_id,
+                "a stuck task's run was deleted, and the ask about it with it — its budget starts over"
+            );
+            start_over(row);
+            row.run_id.clear();
+            return;
+        }
+        // Not a lost ask: forgetting one that is still out would lose the answer to it.
+        Err(e) => {
+            tracing::warn!(task = %task.id, error = %e, "could not look for the stuck ask");
+            return;
+        }
     }
     // A different ask is already pending on this conversation — the silence alarm, most likely.
     // Wait for it rather than erroring on a second `ask`.
@@ -473,12 +607,20 @@ fn handle_stuck(
 
 /// Act on Igor's answer to a stuck ask, by its label — anything else (free text typed instead of a
 /// tap) is left stuck and logged rather than guessed at.
+///
+/// An answer that keeps the task alive has to lift everything the task can be stuck on, whichever
+/// of it the ask was raised over. What is left standing has the next tick raise the same ask again.
+///
+/// # Errors
+/// Whatever kept the answer from being carried out, with the row left as it was: a budget given
+/// back all the same would launch the task again for the agent it was to be taken off.
 fn act_on_stuck_answer(
+    agents: &Agents,
     tasks: &adi_tasks::Tasks,
     task: &adi_tasks::Task,
     row: &mut DispatchRow,
     answer: &Answer,
-) {
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let reply = answer
         .replies
         .first()
@@ -486,27 +628,30 @@ fn act_on_stuck_answer(
         .unwrap_or_default();
     match reply.as_str() {
         "retry once" => {
-            row.attempts = 0;
-            row.launch_failures = 0;
-            row.uncounted_streak = 0;
-            row.stuck_ask_id.clear();
+            retire_goals(agents, row, "the task is being tried again")?;
+            take_back_give_up(tasks, &task.id)?;
+            start_over(row);
         }
         "reassign" => {
-            let _ = tasks.update(
+            retire_goals(agents, row, "the task was taken off this agent")?;
+            tasks.update(
                 &task.id,
                 adi_tasks::TaskPatch {
                     assignee: Some(String::new()),
                     ..adi_tasks::TaskPatch::default()
                 },
-            );
-            // It was this agent's engine that kept dying, and whoever is given the task next has
-            // their own: left standing, the streak would call the task stuck again before that
-            // engine was ever tried.
-            row.uncounted_streak = 0;
-            row.stuck_ask_id.clear();
+            )?;
+            // Nobody's row, so that whoever is named next has the task handed over to them, this
+            // same agent included. A give-up stays on the task until then: why it was given up is
+            // worth reading for whoever does the naming.
+            *row = DispatchRow {
+                task_id: task.id.clone(),
+                ..DispatchRow::default()
+            };
         }
         "archive" => {
-            let _ = tasks.archive(&task.id, false);
+            retire_goals(agents, row, "the task was archived")?;
+            tasks.archive(&task.id, false)?;
             row.stuck_ask_id.clear();
         }
         _ => tracing::warn!(
@@ -515,6 +660,7 @@ fn act_on_stuck_answer(
              is answered with one of them"
         ),
     }
+    Ok(())
 }
 
 /// One ask, ever, for a `Running` task whose log has gone silent — never a relaunch, and never a
@@ -613,16 +759,37 @@ mod tests {
             .create("ship it".into(), None, None, None, None, None)
             .expect("create")
             .task;
+        assign(tasks, &task.id, "solver");
+        task.id
+    }
+
+    fn assign(tasks: &adi_tasks::Tasks, task_id: &str, assignee: &str) {
         tasks
             .update(
-                &task.id,
+                task_id,
                 adi_tasks::TaskPatch {
-                    assignee: Some("solver".into()),
+                    assignee: Some(assignee.into()),
                     ..adi_tasks::TaskPatch::default()
                 },
             )
             .expect("assign");
-        task.id
+    }
+
+    fn row_of(agents: &Agents, task_id: &str) -> DispatchRow {
+        agents
+            .sessions()
+            .dispatch_row(task_id)
+            .expect("read")
+            .expect("row")
+    }
+
+    /// Move the last attempt far enough back that no gap is left to wait out.
+    fn past_the_gap(agents: &Agents, task_id: &str) {
+        let row = DispatchRow {
+            last_attempt_at: now_unix() - 2 * BACKOFF_SECOND_SECS,
+            ..row_of(agents, task_id)
+        };
+        agents.sessions().save_dispatch_row(&row).expect("backdate");
     }
 
     /// Make a run that has already ended the task's last attempt, launched `ago` seconds back, with
@@ -660,6 +827,99 @@ mod tests {
             },
         );
         log
+    }
+
+    /// Every way for a task to end up stuck.
+    const WAYS_TO_STICK: [&str; 5] = [
+        "attempts",
+        "launch-failures",
+        "uncounted",
+        "nudges",
+        "give-up",
+    ];
+
+    /// A task `solver` has left stuck in one of [`WAYS_TO_STICK`], with the ask about it out.
+    fn stuck(tag: &str, way: &str) -> (Agents, adi_tasks::Tasks, String) {
+        let (agents, tasks) = scratch(&format!("{tag}-{way}"));
+        worker(&agents, "solver", true);
+        let task_id = assigned(&tasks);
+        let store = agents.sessions();
+        let ended = |log: &[u8], times: u32| {
+            for _ in 0..times {
+                attempt_ended(&store, &task_id, log, 0);
+                assert!(tick(&agents).is_empty(), "{way}: still inside the floor");
+            }
+        };
+        match way {
+            "attempts" => ended(&reported_log(None), ATTEMPT_BUDGET),
+            "launch-failures" => ended(
+                &reported_log(Some(crate::LAUNCH_FAILED)),
+                LAUNCH_FAILURE_BUDGET,
+            ),
+            "uncounted" => ended(&[], UNCOUNTED_BUDGET),
+            // The other two happen to a run that is still going, with its goal still open.
+            _ => {
+                let Launch::Process { run_id, .. } =
+                    agents.simulate("solver", "work").expect("simulate")
+                else {
+                    panic!("a simulated run is not a pane");
+                };
+                let text = format!("task {task_id} is done");
+                crate::goals::create(&agents, "solver", &run_id, &text, StoreSetBy::Automation)
+                    .expect("goal");
+                store
+                    .save_dispatch_row(&DispatchRow {
+                        task_id: task_id.clone(),
+                        agent: "solver".into(),
+                        run_id: run_id.clone(),
+                        last_attempt_at: now_unix(),
+                        ..DispatchRow::default()
+                    })
+                    .expect("save row");
+                if way == "nudges" {
+                    // A nudge is about every open goal of the conversation, a person's included.
+                    crate::goals::create(
+                        &agents,
+                        "solver",
+                        &run_id,
+                        "and say so",
+                        StoreSetBy::Human,
+                    )
+                    .expect("goal");
+                    for n in 1..=NUDGE_CAP {
+                        store
+                            .mark_goals_nudged("solver", &run_id, n)
+                            .expect("nudge");
+                    }
+                } else {
+                    tasks.give_up(&task_id, "no route").expect("give up");
+                }
+                assert!(tick(&agents).is_empty(), "{way}: it is still running");
+            }
+        }
+        let row = row_of(&agents, &task_id);
+        let ask = store.pending_question("solver", &row.run_id);
+        assert_eq!(ask.expect("the stuck ask").id, row.stuck_ask_id, "{way}");
+        (agents, tasks, task_id)
+    }
+
+    /// Settle the stuck ask with one of its labels.
+    fn answer(agents: &Agents, task_id: &str, reply: &str) {
+        let row = row_of(agents, task_id);
+        agents
+            .sessions()
+            .resolve_question(
+                &row.agent,
+                &row.run_id,
+                Some(&row.stuck_ask_id),
+                &Answer {
+                    at: crate::store::now_ms(),
+                    by: crate::store::AnsweredBy::Human,
+                    replies: vec![reply.into()],
+                },
+            )
+            .expect("answer")
+            .expect("the ask was still open");
     }
 
     #[test]
@@ -1008,8 +1268,49 @@ mod tests {
         cleanup(&agents);
     }
 
+    /// What this thread warns about while `f` runs: each message and its fields.
+    fn warnings(f: impl FnOnce()) -> Vec<String> {
+        use std::fmt::Write as _;
+        use std::sync::{Arc, Mutex};
+
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+
+        struct Warnings(Arc<Mutex<Vec<String>>>);
+        impl tracing::Subscriber for Warnings {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.is_event() && *metadata.level() == tracing::Level::WARN
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut line = Line(String::new());
+                event.record(&mut line);
+                self.0.lock().expect("lines").push(line.0);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        // A second dispatcher, which hears nothing. With only one registered, `tracing` settles
+        // whether a line is wanted by asking the thread that reaches it first, so a test on
+        // another thread, with no subscriber, could switch the line off for this one too.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Warnings(Arc::clone(&lines)), f);
+        lines.lock().expect("lines").clone()
+    }
+
     /// A row that cannot be read is not a task nobody has tried. Launching on that guess would
-    /// repeat every tick, outside every budget the row holds.
+    /// repeat every tick, outside every budget the row holds. The log is the only place to find out
+    /// why the task is not being worked, so it names the task and the error.
     #[test]
     fn a_task_whose_row_cannot_be_read_waits() {
         let (agents, tasks) = scratch("unreadable-row");
@@ -1021,10 +1322,433 @@ mod tests {
             .expect("open")
             .execute_batch("ALTER TABLE task_dispatch DROP COLUMN uncounted_streak")
             .expect("a store the migration never reached");
-        assert!(store.dispatch_row(&task_id).is_err());
+        let error = store.dispatch_row(&task_id).expect_err("unreadable");
+
+        let warned = warnings(|| assert!(tick(&agents).is_empty()));
+
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains(&task_id), "{warned:?}");
+        assert!(warned[0].contains(&error.to_string()), "{warned:?}");
+        cleanup(&agents);
+    }
+
+    /// A refused launch leaves no run behind, so the row is all there is to say whose budget it
+    /// came out of. A row that named nobody would read as one the task had just been taken from,
+    /// and the count would start again on every tick.
+    #[test]
+    fn a_refused_launch_is_counted_against_the_agent_it_was_for() {
+        let (agents, tasks) = scratch("refused");
+        agents
+            .save(
+                "solver",
+                AgentManifest::<serde_json::Value> {
+                    // With no provider named, there is nothing to launch.
+                    backend: Some(Backend::HarnessAdi),
+                    arguments: serde_json::json!({}),
+                    dispatch: true,
+                    ..AgentManifest::default()
+                },
+            )
+            .expect("save");
+        let task_id = assigned(&tasks);
+
+        for n in 1..=LAUNCH_FAILURE_BUDGET {
+            assert!(tick(&agents).is_empty(), "refused");
+            let row = row_of(&agents, &task_id);
+            assert_eq!(
+                (row.agent.as_str(), row.run_id.as_str()),
+                ("solver", ""),
+                "no session was ever opened"
+            );
+            assert_eq!(row.launch_failures, n);
+            past_the_gap(&agents, &task_id);
+        }
+        let spent = row_of(&agents, &task_id);
+        assert!(tick(&agents).is_empty());
+        let now = row_of(&agents, &task_id);
+        assert_eq!(now, spent, "not launched a third time");
+
+        cleanup(&agents);
+    }
+
+    /// An engine that cannot be started fails the launch, but by then there is a run, and what it
+    /// says went wrong is what somebody has to read to answer for the task.
+    #[test]
+    fn a_task_whose_engine_cannot_start_is_asked_about_in_the_run_that_failed() {
+        let (agents, tasks) = scratch("cannot-start");
+        worker(&agents, "solver", true);
+        let nowhere = agents.config().root().join("no-such-directory");
+        let task_id = tasks
+            .create(
+                "ship it".into(),
+                None,
+                None,
+                None,
+                None,
+                Some(nowhere.to_string_lossy().into_owned()),
+            )
+            .expect("create")
+            .task
+            .id;
+        assign(&tasks, &task_id, "solver");
+
+        for _ in 0..LAUNCH_FAILURE_BUDGET {
+            assert!(tick(&agents).is_empty(), "no engine was started");
+            past_the_gap(&agents, &task_id);
+        }
+        assert!(tick(&agents).is_empty(), "stuck");
+
+        let row = row_of(&agents, &task_id);
+        assert_eq!(row.launch_failures, LAUNCH_FAILURE_BUDGET);
+        let store = agents.sessions();
+        assert_eq!(store.list("solver").len(), LAUNCH_FAILURE_BUDGET as usize);
+        let ask = store.pending_question("solver", &row.run_id);
+        assert_eq!(ask.expect("the stuck ask").id, row.stuck_ask_id);
+        cleanup(&agents);
+    }
+
+    /// What one agent used up, was asked about, or gave up on says nothing about the next one. The
+    /// ask it left goes with it, because nothing reads an answer to it any more, and so does the
+    /// goal it was launched with: with the ask settled, the goal sweep would go on putting a task
+    /// that is somebody else's by now to the old conversation.
+    #[test]
+    fn a_task_given_to_another_agent_starts_over_with_it() {
+        for way in WAYS_TO_STICK {
+            let (agents, tasks, task_id) = stuck("handed-over", way);
+            worker(&agents, "second", true);
+            let store = agents.sessions();
+            let old_run = row_of(&agents, &task_id).run_id;
+            let own = crate::goals::create(
+                &agents,
+                "solver",
+                &old_run,
+                "keep the notes tidy",
+                StoreSetBy::Human,
+            )
+            .expect("a goal that is not about the task");
+
+            assign(&tasks, &task_id, "second");
+            let launched = tick(&agents);
+
+            assert_eq!(launched.len(), 1, "{way}");
+            assert_eq!(launched[0].agent, "second", "{way}");
+            let row = row_of(&agents, &task_id);
+            assert_eq!(
+                row,
+                DispatchRow {
+                    task_id: task_id.clone(),
+                    agent: "second".into(),
+                    run_id: launched[0].run_id.clone(),
+                    last_attempt_at: row.last_attempt_at,
+                    ..DispatchRow::default()
+                },
+                "{way}"
+            );
+            assert!(store.all_pending_questions().is_empty(), "{way}");
+            let open: Vec<String> = crate::goals::of_conversation(&agents, "solver", &old_run)
+                .into_iter()
+                .filter(crate::store::Goal::open)
+                .map(|goal| goal.id)
+                .collect();
+            assert_eq!(open, [own.id], "{way}");
+            let given_up = tasks.get(&task_id).expect("read").task.give_up_reason;
+            assert_eq!(given_up, None, "{way}");
+            assert!(tick(&agents).is_empty(), "{way}: it is being worked on");
+            assert!(!agents.task_is_stuck(&task_id), "{way}");
+
+            cleanup(&agents);
+        }
+    }
+
+    /// Nor does the new agent wait out a gap somebody else earned.
+    #[test]
+    fn a_task_given_to_another_agent_does_not_wait_out_the_last_ones_backoff() {
+        let (agents, tasks) = scratch("handed-over-backoff");
+        worker(&agents, "solver", true);
+        worker(&agents, "second", true);
+        let task_id = assigned(&tasks);
+        attempt_ended(&agents.sessions(), &task_id, &reported_log(None), 0);
+        assert!(tick(&agents).is_empty(), "backing off");
+
+        assign(&tasks, &task_id, "second");
+
+        assert_eq!(tick(&agents).len(), 1);
+        cleanup(&agents);
+    }
+
+    /// Deleting an agent drops its open asks, so there is nothing left to answer about a task it
+    /// was stuck on.
+    #[test]
+    fn a_task_left_stuck_by_a_deleted_agent_can_be_given_to_another() {
+        let (agents, tasks, task_id) = stuck("deleted-agent", "attempts");
+        assert!(agents.delete("solver").expect("delete"));
+        assert!(tick(&agents).is_empty(), "nobody has it now");
+        worker(&agents, "second", true);
+
+        assign(&tasks, &task_id, "second");
+        let launched = tick(&agents);
+
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0].agent, "second");
+        cleanup(&agents);
+    }
+
+    /// The row is also what tells a waiting workflow run that its task is stuck, so it changes
+    /// hands with the task and not with the first launch, which can be a long time coming.
+    #[test]
+    fn a_task_handed_over_at_the_cap_is_no_longer_stuck() {
+        let (agents, tasks, task_id) = stuck("handed-over-at-cap", "attempts");
+        worker(&agents, "second", true);
+        agents
+            .set_limits(crate::RunLimits {
+                max_concurrent_runs: 1,
+                ..crate::RunLimits::default()
+            })
+            .expect("limits");
+        agents
+            .force_run_in("second", "stay busy", None)
+            .expect("force");
+        assert!(agents.task_is_stuck(&task_id));
+
+        assign(&tasks, &task_id, "second");
+
+        assert!(tick(&agents).is_empty(), "the cap is full");
+        assert!(!agents.task_is_stuck(&task_id));
+        agents
+            .set_limits(crate::RunLimits::default())
+            .expect("limits");
+        assert_eq!(tick(&agents).len(), 1);
+        cleanup(&agents);
+    }
+
+    /// "Reassign" leaves nothing for the next one to be stuck on, and the next one can be the agent
+    /// it was taken from. Until then there is no run the task waits for, so nothing is nudged about
+    /// it, and an agent's reason for giving up can still be read on the task.
+    #[test]
+    fn a_reassigned_task_is_launched_for_whoever_gets_it_next() {
+        for way in WAYS_TO_STICK {
+            for next in ["second", "solver"] {
+                let (agents, tasks, task_id) = stuck(&format!("reassign-{next}"), way);
+                worker(&agents, "second", true);
+                answer(&agents, &task_id, "reassign");
+                assert!(tick(&agents).is_empty(), "this tick only acts on it");
+                let task = tasks.get(&task_id).expect("read").task;
+                assert_eq!(task.assignee, None, "{way}");
+                assert_eq!(task.give_up_reason.is_some(), way == "give-up");
+                assert!(crate::goals::all_open(&agents).is_empty(), "{way}");
+
+                assign(&tasks, &task_id, next);
+                let launched = tick(&agents);
+
+                assert_eq!(launched.len(), 1, "{way}, then {next}");
+                assert_eq!(launched[0].agent, next, "{way}");
+                assert!(tick(&agents).is_empty(), "{way}: it is being worked on");
+                assert!(agents.sessions().all_pending_questions().is_empty());
+                cleanup(&agents);
+            }
+        }
+    }
+
+    /// Whatever the ask was raised over is still there when the answer comes. Only half lifted, it
+    /// would have the next tick raise the same ask again.
+    #[test]
+    fn retry_once_lifts_whatever_had_the_task_stuck() {
+        for way in WAYS_TO_STICK {
+            let (agents, tasks, task_id) = stuck("retry", way);
+            let run_id = row_of(&agents, &task_id).run_id;
+            answer(&agents, &task_id, "retry once");
+
+            assert!(tick(&agents).is_empty(), "this tick only acts on it");
+            assert!(tick(&agents).is_empty(), "{way}: not launched at once");
+            assert!(agents.sessions().all_pending_questions().is_empty());
+            let task = tasks.get(&task_id).expect("read").task;
+            assert_eq!(task.assignee.as_deref(), Some("solver"), "{way}");
+
+            let _ = agents.stop_run("solver", &run_id);
+            past_the_gap(&agents, &task_id);
+            assert_eq!(tick(&agents).len(), 1, "{way}");
+            cleanup(&agents);
+        }
+    }
+
+    /// A give-up can also be taken back on the task itself, with the ask about it still out. The
+    /// run that follows has nothing to do with that ask, and one of its own has to be raised when
+    /// the task is stuck again.
+    #[test]
+    fn a_new_run_does_not_inherit_the_ask_of_the_last_one() {
+        let (agents, tasks, task_id) = stuck("overtaken", "give-up");
+        let old = row_of(&agents, &task_id);
+        tasks.reopen(&task_id).expect("reopen");
+        answer(&agents, &task_id, "no need, go on");
+        agents.stop_run("solver", &old.run_id).expect("stop");
+        past_the_gap(&agents, &task_id);
+
+        assert_eq!(tick(&agents).len(), 1);
+        assert!(!agents.task_is_stuck(&task_id));
+
+        let store = agents.sessions();
+        for _ in 0..ATTEMPT_BUDGET {
+            attempt_ended(&store, &task_id, &reported_log(None), 0);
+            assert!(tick(&agents).is_empty(), "still inside the floor");
+        }
+        let row = row_of(&agents, &task_id);
+        let ask = store.pending_question("solver", &row.run_id);
+        assert_eq!(ask.expect("a new ask").id, row.stuck_ask_id);
+        cleanup(&agents);
+    }
+
+    /// The budget goes back only with the answer carried out. Without that, an agent the task was
+    /// to be taken off would be launched on it again.
+    #[test]
+    fn an_answer_that_cannot_be_carried_out_is_read_again() {
+        for reply in ["retry once", "reassign", "archive"] {
+            let (agents, tasks, task_id) = stuck("answer-kept", "attempts");
+            let task = tasks.get(&task_id).expect("read").task;
+            answer(&agents, &task_id, reply);
+            let answered = row_of(&agents, &task_id);
+            let elsewhere = adi_tasks::Tasks::with_config(Config::with_root(
+                agents.config().root().join("no-such-task-here"),
+            ));
+
+            let mut row = answered.clone();
+            let store = agents.sessions();
+            handle_stuck(&agents, &elsewhere, &task, &store, &mut row, "it failed");
+            assert_eq!(row, answered, "{reply}");
+
+            assert!(tick(&agents).is_empty(), "this tick only acts on it");
+            assert_eq!(row_of(&agents, &task_id).stuck_ask_id, "", "{reply}");
+            cleanup(&agents);
+        }
+    }
+
+    /// A tick works from one listing, and a launch in it can take seconds. Reopening brings a
+    /// finished task back as readily as one that was given up on, so whatever became of the task
+    /// since has to be looked at first.
+    #[test]
+    fn taking_a_give_up_back_leaves_a_task_finished_meanwhile_alone() {
+        let (agents, tasks, task_id) = stuck("finished-since", "give-up");
+        tasks.complete(&task_id, None).expect("complete");
+
+        take_back_give_up(&tasks, &task_id).expect("take back");
+
+        assert_eq!(
+            tasks.get(&task_id).expect("read").task.status,
+            adi_tasks::TaskStatus::Done
+        );
+        cleanup(&agents);
+    }
+
+    /// A stuck task moves again only when its ask is answered, so the conversation holding it has
+    /// to last until then, however many runs the agent has had since.
+    #[test]
+    fn a_stuck_ask_outlives_every_newer_run_and_can_still_be_answered() {
+        let (agents, _tasks, task_id) = stuck("ask-outlives", "attempts");
+        let store = agents.sessions();
+        let asked = row_of(&agents, &task_id);
+        for _ in 0..crate::store::MAX_SESSIONS {
+            store
+                .create("solver", Backend::HarnessAdi, "/tmp", "something else")
+                .expect("create session");
+        }
+        agents
+            .simulate("solver", "the launch that prunes")
+            .expect("simulate");
+
+        assert!(tick(&agents).is_empty(), "still waiting for an answer");
+        assert_eq!(row_of(&agents, &task_id), asked);
+        answer(&agents, &task_id, "retry once");
+        assert!(tick(&agents).is_empty(), "this tick only acts on it");
+        past_the_gap(&agents, &task_id);
+        assert_eq!(tick(&agents).len(), 1);
+        cleanup(&agents);
+    }
+
+    /// Somebody can still delete the conversation, and its ask with it. There is nowhere to raise
+    /// another, so the task goes round again, and the run that starts can be asked through.
+    #[test]
+    fn a_stuck_task_whose_run_was_deleted_starts_over() {
+        let (agents, _tasks, task_id) = stuck("run-deleted", "attempts");
+        let run_id = row_of(&agents, &task_id).run_id;
+        assert!(agents.delete_run("solver", &run_id).expect("delete"));
+
+        assert!(tick(&agents).is_empty(), "still inside the floor");
+        assert!(!agents.task_is_stuck(&task_id));
+        past_the_gap(&agents, &task_id);
+        let launched = tick(&agents);
+
+        assert_eq!(launched.len(), 1);
+        let row = row_of(&agents, &task_id);
+        assert_eq!((row.attempts, &row.run_id), (0, &launched[0].run_id));
+        cleanup(&agents);
+    }
+
+    /// A deleted conversation decides nothing about a give-up: that stands, on the task, until
+    /// somebody takes it back.
+    #[test]
+    fn a_give_up_outlasts_the_run_it_came_from() {
+        let (agents, tasks, task_id) = stuck("run-deleted", "give-up");
+        let run_id = row_of(&agents, &task_id).run_id;
+        assert!(agents.delete_run("solver", &run_id).expect("delete"));
+
+        for _ in 0..2 {
+            assert!(tick(&agents).is_empty());
+            past_the_gap(&agents, &task_id);
+        }
+        assert!(
+            tasks
+                .get(&task_id)
+                .expect("read")
+                .task
+                .give_up_reason
+                .is_some()
+        );
+        assert!(!agents.task_is_stuck(&task_id), "no ask is out");
+
+        tasks.reopen(&task_id).expect("reopen");
+        assert_eq!(tick(&agents).len(), 1);
+        cleanup(&agents);
+    }
+
+    /// An agent deleted and made again under its old name has its conversations back, but not what
+    /// they were asking.
+    #[test]
+    fn a_stuck_ask_that_was_dropped_is_raised_again() {
+        let (agents, _tasks, task_id) = stuck("ask-dropped", "attempts");
+        let dropped = row_of(&agents, &task_id);
+        assert!(agents.delete("solver").expect("delete"));
+        worker(&agents, "solver", true);
+        let store = agents.sessions();
+        assert!(store.all_pending_questions().is_empty());
 
         assert!(tick(&agents).is_empty());
 
+        let row = row_of(&agents, &task_id);
+        assert_eq!(row.run_id, dropped.run_id);
+        assert_ne!(row.stuck_ask_id, dropped.stuck_ask_id);
+        let ask = store.pending_question("solver", &row.run_id);
+        assert_eq!(ask.expect("asked again").id, row.stuck_ask_id);
+        cleanup(&agents);
+    }
+
+    /// Not finding the ask and not being able to look are two things. Taken for a lost one, the
+    /// ask that is still out would be forgotten here, and so would the answer to it.
+    #[test]
+    fn a_stuck_ask_that_cannot_be_read_is_not_taken_for_a_lost_one() {
+        let (agents, _tasks, task_id) = stuck("ask-unreadable", "attempts");
+        let asked = row_of(&agents, &task_id);
+        let db = rusqlite::Connection::open(agents.sessions().dir().join("sessions.db"))
+            .expect("open the store");
+        db.execute_batch("ALTER TABLE questions RENAME TO out_of_reach")
+            .expect("hide the asks");
+
+        assert!(tick(&agents).is_empty());
+        assert_eq!(row_of(&agents, &task_id), asked);
+
+        db.execute_batch("ALTER TABLE out_of_reach RENAME TO questions")
+            .expect("and bring them back");
+        answer(&agents, &task_id, "retry once");
+        assert!(tick(&agents).is_empty(), "this tick only acts on it");
+        assert_eq!(row_of(&agents, &task_id).attempts, 0);
         cleanup(&agents);
     }
 
@@ -1194,7 +1918,8 @@ mod tests {
         cleanup(&agents);
     }
 
-    /// Answering a stuck ask with "archive" drops the task out of the ready list for good.
+    /// Answering a stuck ask with "archive" drops the task out of the ready list for good, and the
+    /// run that had it is not asked about it any more either.
     #[test]
     fn archive_on_a_stuck_ask_takes_the_task_out_of_the_ready_list() {
         let (agents, tasks) = scratch("stuck-archive");
@@ -1236,11 +1961,13 @@ mod tests {
             )
             .expect("answer");
 
+        assert_eq!(crate::goals::all_open(&agents).len(), 1);
         assert!(tick(&agents).is_empty());
         assert_eq!(
             tasks.get(&task.id).expect("read").task.status,
             adi_tasks::TaskStatus::Archived
         );
+        assert!(crate::goals::all_open(&agents).is_empty());
 
         cleanup(&agents);
     }
