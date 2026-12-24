@@ -253,9 +253,14 @@ function exchangeCode(
  * A redirect is not followed, and is an error like any other status. A token endpoint has none to
  * give. `fetch` would take the answer of whatever host it names for the provider's, and on a 307 or
  * 308 send the client secret there.
+ *
+ * Never throws. No caller would catch it, and a sign-in that fails still has to return to the app.
+ * The body is read in the same `try` as the request, since the connection can be lost after the
+ * status has come.
  */
 async function postToken(provider: ResolvedProvider, body: URLSearchParams): Promise<TokenResult> {
   let res: Response;
+  let text: string;
   try {
     res = await fetch(provider.tokenUrl, {
       method: "POST",
@@ -268,21 +273,21 @@ async function postToken(provider: ResolvedProvider, body: URLSearchParams): Pro
       body,
       redirect: "manual",
     });
+    text = await res.text();
   } catch (e) {
     return { ok: false, error: `network error: ${String(e)}` };
   }
 
-  const text = await res.text();
-  let token: TokenResponse;
+  let token: TokenResponse | null;
   try {
-    token = JSON.parse(text) as TokenResponse;
+    token = JSON.parse(text) as TokenResponse | null;
   } catch {
     return { ok: false, error: `non-JSON token response (http ${res.status})` };
   }
-  if (!res.ok || token.error) {
-    return { ok: false, error: token.error_description || token.error || `http ${res.status}` };
+  if (!res.ok || token?.error) {
+    return { ok: false, error: token?.error_description || token?.error || `http ${res.status}` };
   }
-  if (!token.access_token) return { ok: false, error: "token response had no access_token" };
+  if (!token?.access_token) return { ok: false, error: "token response had no access_token" };
   return { ok: true, token };
 }
 

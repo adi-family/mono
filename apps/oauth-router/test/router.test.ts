@@ -87,8 +87,36 @@ function tokenResponse(body: unknown, status = 200): Response {
   });
 }
 
+const realFetch = globalThis.fetch;
+const servers: { close(): void; closeAllConnections(): void }[] = [];
+
+/** A server on this machine that plays one host. Returns its address. */
+async function host(answer: (received: string) => Response): Promise<string> {
+  const server = createServer(async (req: any, res: any) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const response = answer(`${req.method} ${body}`);
+    res.writeHead(response.status, Object.fromEntries(response.headers));
+    res.end(await response.text());
+  });
+  servers.push(server);
+  await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
+  return `http://127.0.0.1:${server.address().port}/`;
+}
+
+/** Put a host with this answer in the provider's place. The `fetch` is Node's own, since a stubbed
+ * one would follow no redirect and lose no connection. */
+async function playTokenEndpoint(answer: () => Response): Promise<void> {
+  const provider = await host(answer);
+  vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => realFetch(provider, init));
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
+  for (const server of servers.splice(0)) {
+    server.close();
+    server.closeAllConnections();
+  }
 });
 
 describe("health", () => {
@@ -568,41 +596,18 @@ describe("refresh", () => {
 });
 
 describe("a token endpoint that redirects to another host", () => {
-  const realFetch = globalThis.fetch;
-  const servers: { close(): void; closeAllConnections(): void }[] = [];
   /** What reached the other host. */
   let elsewhere: string[] = [];
 
-  /** A server on this machine that plays one host. Returns its address. */
-  async function host(answer: (received: string) => Response): Promise<string> {
-    const server = createServer(async (req: any, res: any) => {
-      let body = "";
-      for await (const chunk of req) body += chunk;
-      const response = answer(`${req.method} ${body}`);
-      res.writeHead(response.status, Object.fromEntries(response.headers));
-      res.end(await response.text());
-    });
-    servers.push(server);
-    await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
-    return `http://127.0.0.1:${server.address().port}/`;
-  }
-
-  /** Put such an endpoint in the provider's place. The `fetch` is Node's own, since a stubbed one
-   * would follow nothing. */
   async function redirectTokenEndpoint(status: number) {
     const other = await host((received) => {
       elsewhere.push(received);
       return tokenResponse({ access_token: "not from the provider" });
     });
-    const provider = await host(() => Response.redirect(other, status));
-    vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => realFetch(provider, init));
+    await playTokenEndpoint(() => Response.redirect(other, status));
   }
 
   afterEach(() => {
-    for (const server of servers.splice(0)) {
-      server.close();
-      server.closeAllConnections();
-    }
     elsewhere = [];
   });
 
@@ -636,6 +641,50 @@ describe("a token endpoint that redirects to another host", () => {
     expect([res.status, await res.text()]).toEqual([
       502,
       `token refresh failed: non-JSON token response (http ${status})\n`,
+    ]);
+  });
+});
+
+/** An answer that announces more than it sends before the connection closes. */
+function cutOff(status: number): Response {
+  return new Response("{", { status, headers: { "content-length": "100", connection: "close" } });
+}
+
+describe.each([
+  ["a token response that breaks off", () => cutOff(200), "network error: "],
+  ["a redirect that breaks off", () => cutOff(307), "network error: "],
+  ["the JSON value null", () => tokenResponse(null), "token response had no access_token"],
+  ["a redirect whose body is null", () => tokenResponse(null, 307), "http 307"],
+])("a token endpoint that answers with %s", (_name, answer, reason) => {
+  it("ends a sign-in in the app, with the reason", async () => {
+    await playTokenEndpoint(answer);
+    const person = browser(env());
+    const res = await person.open(await person.signIn());
+
+    expect(res.status).toBe(302);
+    const { hash } = new URL(res.headers.get("location")!);
+    expect(Object.fromEntries(new URLSearchParams(hash.slice(1)))).toEqual({
+      provider: "google",
+      error: "token_exchange_failed",
+      error_description: expect.stringMatching(`^${reason}`),
+    });
+    expect(person.cookies.size).toBe(0);
+  });
+
+  it("fails a refresh with the reason", async () => {
+    await playTokenEndpoint(answer);
+    const res = await handle(
+      new Request("https://router.example/refresh/google", {
+        method: "POST",
+        body: JSON.stringify({ refresh_token: "RT" }),
+      }),
+      env(),
+      NOW,
+    );
+
+    expect([res.status, await res.text()]).toEqual([
+      502,
+      expect.stringMatching(`^token refresh failed: ${reason}`),
     ]);
   });
 });
