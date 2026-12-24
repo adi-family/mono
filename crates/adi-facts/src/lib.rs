@@ -166,7 +166,9 @@ pub struct Incoming {
     pub creator: String,
     /// What every fact in this batch was derived from: committed fact ids, or `#N` for a fact
     /// staged in this same batch. Each becomes an edge at commit, stamped with the source's
-    /// version **at commit**.
+    /// version **at commit** — to a new node, and just the same to a base fact that a `merge` or
+    /// `supersede` gave this batch's sentence. Facts named as `#N` rest on the other sources and
+    /// not on each other.
     pub sources: Vec<String>,
     /// What the batch becomes: `fact` for something stated, `artifact` for something derived and
     /// regenerable.
@@ -819,7 +821,8 @@ impl FactStore {
     /// # Errors
     /// [`Error::StillOpen`] while any pair is undecided, naming them;
     /// [`Error::TransactionClosed`] when it has already landed or been aborted, even if another
-    /// caller did that while this one waited to write; [`Error::Denied`];
+    /// caller did that while this one waited to write; [`Error::SourceDropped`] when a fact that
+    /// lands was derived from a `#N` that a verdict threw away; [`Error::Denied`];
     /// [`Error::NoSuchTransaction`].
     pub fn commit(&self, base: &BaseId, tx: &str) -> Result<Committed> {
         self.reader.require_write(base)?;

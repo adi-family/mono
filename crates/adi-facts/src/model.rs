@@ -60,7 +60,8 @@ pub struct Neighbour {
 /// `merge` and `supersede` are **one mechanism**: both rewrite the losing node in place and bump
 /// its version, so anything derived from it goes stale, and neither ever leaves two rows. They
 /// differ only in where the winning sentence comes from — `merge` takes it from `--fact`,
-/// `supersede` from whichever side won.
+/// `supersede` from whichever side won — and so in what it rests on: a merged one on the sources
+/// of both sides, one that won outright on its own, if it names any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// Both stand. **This is a decision, not a skip** — it records that somebody knows the two
@@ -201,7 +202,8 @@ pub struct Truncation {
 pub struct Committed {
     /// The facts that landed, in order: id and sentence.
     pub added: Vec<(String, String)>,
-    /// How many provenance edges were written — one per source per landed fact.
+    /// How many provenance edges were written — one per source per fact that landed, as a new row
+    /// or in place of a base fact.
     pub linked: usize,
     /// Base facts rewritten in place by a `merge` or `supersede`.
     pub rewritten: Vec<String>,

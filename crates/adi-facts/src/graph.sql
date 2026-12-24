@@ -127,9 +127,9 @@ create table if not exists transactions (
 -- `add` twice; that is cheap, and it reads better than an encoded line syntax.
 --
 -- `src` is a committed node id, or `#N` for a fact staged in this same batch — resolved to the
--- id that fact receives at commit. It is deliberately NOT a foreign key: `#N` is not a node id
--- yet, and a source that has gone missing must be reported by name rather than refused by a
--- constraint that cannot say which row it was.
+-- id that fact receives at commit, or to those of the base facts it replaced. It is deliberately
+-- NOT a foreign key: `#N` is not a node id yet, and a source that has gone missing must be
+-- reported by name rather than refused by a constraint that cannot say which row it was.
 create table if not exists tx_sources (
     tx  text not null references transactions(id) on delete cascade,
     src text not null,

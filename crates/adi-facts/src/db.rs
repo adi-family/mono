@@ -11,6 +11,7 @@
 //! Every SQL statement in this crate lives in this file, so the shape of the data has one place
 //! to be read.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -517,7 +518,7 @@ impl Db {
         };
 
         let mut rewritten = Vec::new();
-        for (seq, base_id, verdict, confirmer) in rewrites {
+        for (seq, base_id, verdict, confirmer) in &rewrites {
             let winner: String = tx.query_row(
                 "select fact from staged where tx = ?1 and seq = ?2",
                 params![tx_id, seq],
@@ -541,16 +542,16 @@ impl Db {
             )?;
             log(
                 &tx,
-                &base_id,
+                base_id,
                 version + 1,
-                &verdict,
+                verdict,
                 &was,
                 &winner,
                 "",
-                confirmer,
+                *confirmer,
                 tx_id,
             )?;
-            rewritten.push(base_id);
+            rewritten.push(base_id.clone());
         }
 
         // A pair whose two halves are both in this batch: the loser never reaches the base, so it
@@ -632,13 +633,21 @@ impl Db {
             ids_by_seq.push((seq, id.clone()));
             added.push((id, fact));
         }
+        // The rest are in the base facts they replaced. A base fact that two of them replaced says
+        // what the second one made it say, and only that one is found there.
+        let replaced: BTreeMap<&String, (i64, &str)> = rewrites
+            .iter()
+            .map(|(seq, base_id, verdict, _)| (base_id, (*seq, verdict.as_str())))
+            .collect();
+        ids_by_seq.extend(replaced.iter().map(|(id, (seq, _))| (*seq, (*id).clone())));
 
         // Every edge is stamped with its source's version **as of now**, not as of staging. A
         // source that moved while the transaction was open would otherwise be recorded at the
         // version it had when the caller started typing, and the derived node would be born
         // claiming to be current when it never saw that text.
         let now = now_ms();
-        if let Some(note_id) = &note_id {
+        let mut given = BTreeSet::new();
+        if let Some(note_id) = note_id {
             // The note is a node so that editing it makes every fact drawn from it stale — the
             // same mechanism as `--from`, with no special case for "came from prose".
             tx.execute(
@@ -646,32 +655,34 @@ impl Db {
                  values (?1, '(source note)', ?2, ?3, 1, ?4, 'note')",
                 params![note_id, author, creator, now],
             )?;
+            given.insert(note_id);
         }
+        // `--from #0` on a batch that includes #0 is the readable way to say "everything else here
+        // follows from that one". With `#1` named as well the two are premises side by side: both
+        // rest on the batch's other sources, and neither rests on the other.
+        let mut premises = BTreeSet::new();
+        // When nothing landed there is nothing to link, and a dropped `#N` is no error.
+        if !ids_by_seq.is_empty() {
+            for source in &sources {
+                let ids = resolve_source(&tx, source, 0, Some(&ids_by_seq))?;
+                if source.starts_with('#') {
+                    premises.extend(ids);
+                } else {
+                    given.extend(ids);
+                }
+            }
+        }
+        // Premises first: replacing one can cut it loose from a base fact that the rest of the batch
+        // rewrites, and `link` refuses that fact an edge from it for as long as it is built on it.
+        ids_by_seq.sort_by_key(|(_, id)| !premises.contains(id));
+        let all = &given | &premises;
         let mut linked = 0usize;
         for (_, dst) in &ids_by_seq {
-            let mut srcs: Vec<String> = Vec::new();
-            if let Some(note_id) = &note_id {
-                srcs.push(note_id.clone());
-            }
-            for source in &sources {
-                srcs.push(resolve_source(&tx, source, 0, Some(&ids_by_seq))?);
-            }
-            for src in srcs {
-                // A node never derives from itself. `--from #0` on a batch that includes #0 is
-                // the readable way to say "everything else here follows from that one", so the
-                // self-edge is skipped rather than made an error.
-                if &src == dst {
-                    continue;
-                }
-                let version =
-                    node_version(&tx, &src)?.ok_or_else(|| Error::NoSuchFact(src.clone()))?;
-                tx.execute(
-                    "insert or replace into edges (src, dst, src_version, created_at)
-                     values (?1, ?2, ?3, ?4)",
-                    params![src, dst, version, now],
-                )?;
-                linked += 1;
-            }
+            let srcs = if premises.contains(dst) { &given } else { &all };
+            let superseded = replaced
+                .get(dst)
+                .is_some_and(|(_, verdict)| *verdict == "supersede");
+            linked += link(&tx, srcs, dst, superseded, now)?;
         }
 
         let dropped: i64 = tx.query_row(
@@ -891,7 +902,7 @@ fn actor(tx: &Transaction<'_>, name: &str) -> Result<i64> {
     Ok(tx.last_insert_rowid())
 }
 
-/// Turn one `--from` argument into the node id its edge will point at.
+/// Turn one `--from` argument into the node ids its edges will start from.
 ///
 /// Two forms, and both can go wrong quietly if nobody checks:
 ///
@@ -900,19 +911,20 @@ fn actor(tx: &Transaction<'_>, name: &str) -> Result<i64> {
 ///   whole design exists to prevent, arriving as silence;
 /// * **`#N`**, a fact staged in this same batch. `staged` is `Some` at commit, when every
 ///   surviving row has an id; `None` at staging, when the only thing checkable is that `N` is in
-///   range. A `#N` that was dropped by a verdict has no id to point at, and saying so is the
-///   difference between a refused commit and a dangling edge.
+///   range. One that replaced base facts is found under their ids, and there can be several. A
+///   `#N` that was dropped by a verdict has no id to point at, and saying so is the difference
+///   between a refused commit and a dangling edge.
 fn resolve_source(
     tx: &Transaction<'_>,
     source: &str,
     staged_len: usize,
     staged: Option<&[(i64, String)]>,
-) -> Result<String> {
+) -> Result<Vec<String>> {
     let Some(n) = source.strip_prefix('#') else {
         if node_version(tx, source)?.is_none() {
             return Err(Error::NoSuchFact(source.to_string()));
         }
-        return Ok(source.to_string());
+        return Ok(vec![source.to_string()]);
     };
     let seq: i64 = n
         .trim()
@@ -922,12 +934,65 @@ fn resolve_source(
         if seq < 0 || usize::try_from(seq).unwrap_or(usize::MAX) >= staged_len {
             return Err(Error::BadSource(source.to_string()));
         }
-        return Ok(source.to_string());
+        return Ok(vec![source.to_string()]);
     };
-    rows.iter()
-        .find(|(s, _)| *s == seq)
+    let ids: Vec<String> = rows
+        .iter()
+        .filter(|(s, _)| *s == seq)
         .map(|(_, id)| id.clone())
-        .ok_or_else(|| Error::SourceDropped(source.to_string()))
+        .collect();
+    if ids.is_empty() {
+        return Err(Error::SourceDropped(source.to_string()));
+    }
+    Ok(ids)
+}
+
+/// Record that `dst` was derived from `srcs`, and count the edges that took.
+///
+/// A source that was itself built on `dst` gets none. A base fact that was rewritten can have a
+/// whole tree under it, and an edge back from there would close a loop: refreshing either side puts
+/// the other out of date, so `stale` could never be emptied again.
+///
+/// `superseded` says that the old sentence of `dst` is gone, and what it rested on goes with it,
+/// but only when the new one names sources and all of them come from elsewhere. Without any, `dst`
+/// would never be out of date again. And a source that is `dst` itself, or was built on it, still
+/// rests on what the old sentence did.
+fn link(
+    tx: &Transaction<'_>,
+    srcs: &BTreeSet<String>,
+    dst: &str,
+    superseded: bool,
+    now: i64,
+) -> Result<usize> {
+    if srcs.is_empty() {
+        return Ok(0);
+    }
+    let built_on_dst: BTreeSet<String> = {
+        let mut stmt = tx.prepare(
+            "with recursive below(id) as (
+                 select ?1
+                 union
+                 select e.dst from edges e join below b on b.id = e.src
+             )
+             select id from below",
+        )?;
+        let rows = stmt.query_map(params![dst], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if superseded && srcs.is_disjoint(&built_on_dst) {
+        tx.execute("delete from edges where dst = ?1", params![dst])?;
+    }
+    let mut linked = 0;
+    for src in srcs.difference(&built_on_dst) {
+        let version = node_version(tx, src)?.ok_or_else(|| Error::NoSuchFact(src.clone()))?;
+        tx.execute(
+            "insert or replace into edges (src, dst, src_version, created_at)
+             values (?1, ?2, ?3, ?4)",
+            params![src, dst, version, now],
+        )?;
+        linked += 1;
+    }
+    Ok(linked)
 }
 
 /// Columns `graph.sql` has gained since bases were first created: table, name, definition.
