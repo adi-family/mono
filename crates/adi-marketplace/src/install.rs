@@ -21,7 +21,7 @@
 //! That is not tidiness: `dashboards/*/.adi/hive.yaml` is the supervisor's import glob, so a
 //! repository that ships one of its own would have a few seconds in which its runner — any
 //! script, any container — was live before this code could overwrite it. Nothing a clone carries
-//! at `.adi/` or `hive.yaml` survives staging.
+//! at `.adi/` or `hive.yaml` survives staging, and no update writes it into the tree later.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -457,13 +457,11 @@ fn stage(market: &Marketplace, id: &str, entry: &BundleEntry) -> Result<(git::Pi
         let mut notes = Vec::new();
         for name in STRIPPED_ON_ARRIVAL {
             let path = dest.join(name);
-            if !path.exists() {
-                continue;
-            }
-            if path.is_dir() {
-                std::fs::remove_dir_all(&path)?;
-            } else {
-                std::fs::remove_file(&path)?;
+            // Not `exists`, which follows a link and so misses one whose target is yet to appear.
+            match path.symlink_metadata() {
+                Err(_) => continue,
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path)?,
+                Ok(_) => std::fs::remove_file(&path)?,
             }
             notes.push(format!(
                 "the repository ships a {name} of its own — dropped, because the hive file and the \
@@ -473,9 +471,11 @@ fn stage(market: &Marketplace, id: &str, entry: &BundleEntry) -> Result<(git::Pi
         // Written before anything of the store's is: the point is that `git status` in this copy
         // never shows the store's files as work the operator forgot to commit. The excludes cover
         // what the store *adds*; the skip covers what it *rewrites* — the generated entry points,
-        // which the panel restamps in place whenever its templates move on.
+        // which the panel restamps in place whenever its templates move on — and what it has just
+        // *dropped*.
         git::exclude_store_files(&dest)?;
         git::ignore_generated(&dest);
+        git::withhold(&dest, "HEAD").map_err(Error::Git)?;
         if git::tracks(&dest, "config.toml") {
             notes.push(
                 "the repository versions config.toml, which is this dashboard's own manifest — a \
@@ -660,7 +660,13 @@ pub fn update(market: &Marketplace, id: &str, force: bool) -> Result<Updated> {
             started: is_started(&dir),
         });
     }
-    // Settled before the first write, so that a refusal leaves the tree exactly as it was.
+    // Ahead of every question below: a hive file missing from this copy is not an edit, and one that
+    // git wrote into it is running until it goes.
+    let parked = read_manifest(&dir).archived_at.is_some();
+    git::withhold(&dir, "HEAD")
+        .and_then(|()| git::strip(&dir, &from, parked))
+        .map_err(Error::Git)?;
+    // Settled before anything moves, so that a refusal leaves the app exactly as it was.
     let goes_back = !force && git::withdrawn(&dir, &from, &to);
     if goes_back && (git::dirty(&dir) || git::head(&dir).as_deref() != Some(from.as_str())) {
         let (from, to) = (git::short(&from), git::short(&to));
@@ -680,11 +686,14 @@ pub fn update(market: &Marketplace, id: &str, force: bool) -> Result<Updated> {
         .or(record.branch.as_deref())
         .map(str::to_string);
     let pin = if goes_back {
-        git::go_back(&dir, &to).map_err(git::MoveError::Git)
+        git::settle_on(&dir, &to).map_err(git::MoveError::Git)
     } else {
         git::move_to(&dir, &to, branch.as_deref(), force)
     };
     git::ignore_generated(&dir);
+    // The index holds these paths as the pin has them, which is not how `HEAD` does after a move
+    // that failed.
+    let _ = git::withhold(&dir, "HEAD");
     let pin = pin.map_err(|e| match e {
         git::MoveError::Conflict(_) => Error::MergeConflict(id.to_string()),
         git::MoveError::Git(msg) => Error::Git(msg),
@@ -995,16 +1004,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 
-    /// Run git in `dir` as the operator who installed the copy there.
-    fn operator_git(dir: &Path, args: &[&str]) {
+    /// Run git in `dir`, with somebody to commit as, and answer what it printed.
+    fn git_in(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)
-            .args(["-c", "user.name=The Operator"])
-            .args(["-c", "user.email=operator@example"])
+            .args(["-c", "user.name=Somebody"])
+            .args(["-c", "user.email=somebody@example"])
             .args(args)
             .output()
             .expect("git runs");
         assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     /// [`fixture`], installed at the second commit as `crm`, with the marketplace then pinning the
@@ -1075,7 +1085,7 @@ mod tests {
 
         std::fs::write(&panel, "mine\n").expect("edit");
         refused("an uncommitted edit");
-        operator_git(&dir, &["commit", "--quiet", "-am", "mine"]);
+        git_in(&dir, &["commit", "--quiet", "-am", "mine"]);
         refused("a local commit");
 
         let done = update(&market, "crm", true).unwrap_or_else(|e| panic!("{e}"));
@@ -1092,12 +1102,12 @@ mod tests {
         let (market, dir, first, second) = withdrawn("withdrawn-moved");
         let note = dir.join("custom-note.txt");
         std::fs::write(&note, "keep me\n").expect("edit");
-        operator_git(&dir, &["add", "custom-note.txt"]);
-        operator_git(&dir, &["commit", "--quiet", "-m", "mine"]);
+        git_in(&dir, &["add", "custom-note.txt"]);
+        git_in(&dir, &["commit", "--quiet", "-m", "mine"]);
         update(&market, "crm", false).expect_err("refused while it sits on the withdrawn release");
 
         git::unignore_generated(&dir);
-        operator_git(&dir, &["rebase", "--quiet", "--onto", &first, &second]);
+        git_in(&dir, &["rebase", "--quiet", "--onto", &first, &second]);
         let mine = git::head(&dir);
         let done = update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(done.to, first);
@@ -1196,6 +1206,285 @@ mod tests {
             "and the operator is told: {:?}",
             done.notes
         );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// The two places the supervisor imports a dashboard's hive file from, as a repository would
+    /// ship them.
+    const HIVES: [&str; 2] = ["hive.yaml", ".adi/hive.yaml"];
+
+    /// Leaves [`HIVES`] the way an older build did, which only deleted what it dropped: as far as git
+    /// can tell, edits like any other.
+    const UNMARK: [&str; 4] = ["update-index", "--no-skip-worktree", HIVES[0], HIVES[1]];
+
+    /// Commit `files` to the repository [`fixture`] published, `None` for one it drops, and pin the
+    /// result. Answers the commit.
+    fn publish(market: &Marketplace, files: &[(&str, Option<&str>)]) -> String {
+        let dir = market.config().root().join("publisher").join("upstream");
+        for (path, text) in files {
+            let path = dir.join(path);
+            match text {
+                Some(text) => {
+                    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+                    std::fs::write(&path, text).expect("write");
+                }
+                None => std::fs::remove_file(&path).expect("drop"),
+            }
+        }
+        git_in(&dir, &["add", "-A", "-f"]);
+        git_in(&dir, &["commit", "--quiet", "-m", "release"]);
+        let commit = head_of(&dir);
+        synced(market, &format!("file://{}", dir.display()), &commit);
+        commit
+    }
+
+    /// Both [`HIVES`] with the same `text`, for [`publish`].
+    fn hives(text: Option<&str>) -> Vec<(&'static str, Option<&str>)> {
+        HIVES.map(|path| (path, text)).to_vec()
+    }
+
+    /// Have git note down every hive file it writes into the copy at `dir`. The supervisor reads
+    /// these places every few seconds, so one that is deleted again right away was still there.
+    fn log_hive_writes(dir: &Path) {
+        let log = dir.join(".git").join("hive-writes");
+        let filter = format!("echo \"$PWD\"/%f >> '{}'; cat", log.display());
+        git_in(dir, &["config", "filter.log.smudge", &filter]);
+        let attributes = dir.join(".git").join("info").join("attributes");
+        std::fs::write(attributes, "hive.yaml filter=log\n").expect("attributes");
+    }
+
+    /// Nothing the repository ships is where the supervisor looks, nor was since
+    /// [`log_hive_writes`]: no root hive file, and `own` still in `.adi/`.
+    fn assert_no_hive_landed(dir: &Path, own: Option<&[u8]>, what: &str) {
+        assert!(!dir.join(HIVES[0]).exists(), "{what}: a root hive file");
+        assert_eq!(
+            std::fs::read(dir.join(HIVES[1])).ok().as_deref(),
+            own,
+            "{what}: this machine's own"
+        );
+        let log = std::fs::read_to_string(dir.join(".git").join("hive-writes")).unwrap_or_default();
+        let landed: Vec<&str> = log.lines().filter(|at| !at.contains("/.git/")).collect();
+        assert!(
+            landed.is_empty(),
+            "{what}: written for a moment: {landed:?}"
+        );
+    }
+
+    /// Take a copy nobody touched through everything a release can do with [`HIVES`], and back again.
+    fn no_release_lands_a_hive(tag: &str, started: bool) {
+        let (market, _first, _second) = fixture(tag);
+        let first = publish(&market, &hives(Some("services: {}\n")));
+        install(&market, "adi/crm", "CRM", started).expect("install");
+        let dir = market.dashboards_dir().join("crm");
+        log_hive_writes(&dir);
+        let own = std::fs::read(dir.join(HIVES[1])).ok();
+        assert_eq!(own.is_some(), started);
+        let update_to = |pin: &str, force: bool, what: &str| {
+            update(&market, "crm", force).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_no_hive_landed(&dir, own.as_deref(), what);
+            assert!(!git::dirty(&dir), "{what}: nobody edited this copy");
+            assert_eq!(git::head(&dir).as_deref(), Some(pin), "{what}");
+        };
+        update_to(&first, false, "installed");
+        git_in(&dir, &UNMARK);
+        let pin = publish(&market, &[("README.md", Some("2\n"))]);
+        update_to(&pin, false, "installed by an older build");
+
+        let mut pins = Vec::new();
+        for force in [false, true] {
+            for step in ["leaves", "changes", "drops", "adds"] {
+                let what = format!("a release that {step} them, force: {force}");
+                let text = format!("services: {{}} # {what}\n");
+                let pin = match step {
+                    "leaves" => publish(&market, &[("README.md", Some(&text))]),
+                    "drops" => publish(&market, &hives(None)),
+                    _ => publish(&market, &hives(Some(&text))),
+                };
+                update_to(&pin, force, &what);
+                pins.push(pin);
+            }
+        }
+
+        let repo = cached_apps(market.config())[0].repo.clone();
+        for (pin, what) in [(&pins[6], "back to none"), (&pins[5], "back to others")] {
+            synced(&market, &repo, pin);
+            update_to(pin, false, what);
+        }
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn no_update_writes_a_shipped_hive_file_into_an_app_nobody_started() {
+        no_release_lands_a_hive("ships-hive-parked", false);
+    }
+
+    #[test]
+    fn no_update_writes_a_shipped_hive_file_over_the_one_an_app_runs_on() {
+        no_release_lands_a_hive("ships-hive-started", true);
+    }
+
+    #[test]
+    fn local_work_on_an_app_that_ships_hive_files_is_carried_over() {
+        let (market, _first, _second) = fixture("ships-hive-edited");
+        publish(&market, &hives(Some("services: {}\n")));
+        install(&market, "adi/crm", "CRM", true).expect("install");
+        let dir = market.dashboards_dir().join("crm");
+        log_hive_writes(&dir);
+        let own = std::fs::read(dir.join(HIVES[1])).ok();
+        let panel = dir.join("frontend").join("modules").join("contacts.ts");
+        let read = |path: &Path| std::fs::read_to_string(path).expect("read");
+
+        std::fs::write(dir.join("note.txt"), "committed\n").expect("note");
+        git_in(&dir, &["add", "note.txt"]);
+        git_in(&dir, &["commit", "--quiet", "-m", "mine"]);
+        std::fs::write(dir.join("README.md"), "edited\n").expect("edit");
+        assert!(git::dirty(&dir), "a real edit counts");
+
+        let mut release = hives(Some("services: {} # 2\n"));
+        release.push(("frontend/modules/contacts.ts", Some("v3\n")));
+        let pin = publish(&market, &release);
+        let done = update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(done.to, pin);
+        assert_eq!(read(&panel), "v3\n");
+        assert_eq!(read(&dir.join("note.txt")), "committed\n");
+        assert_eq!(read(&dir.join("README.md")), "edited\n");
+        assert_no_hive_landed(&dir, own.as_deref(), "local work carried over");
+
+        let mut release = hives(Some("services: {} # 3\n"));
+        release.push(("frontend/modules/contacts.ts", Some("v4\n")));
+        publish(&market, &release);
+        let refused = |status: &str| {
+            let head = git::head(&dir);
+            let err = update(&market, "crm", false).expect_err("both changed the panel");
+            assert!(matches!(err, Error::MergeConflict(_)), "{err}");
+            assert_eq!(read(&panel), "mine\n");
+            assert_eq!(git::head(&dir), head);
+            assert_eq!(git_in(&dir, &["status", "--porcelain"]), status);
+            assert_no_hive_landed(&dir, own.as_deref(), "refused");
+        };
+        std::fs::write(&panel, "mine\n").expect("edit");
+        refused(" M frontend/modules/contacts.ts\n");
+        git_in(&dir, &["commit", "--quiet", "-am", "mine"]);
+        refused("");
+
+        update(&market, "crm", true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read(&panel), "v4\n");
+        assert!(!git::dirty(&dir));
+        assert_no_hive_landed(&dir, own.as_deref(), "forced");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// What git wrote into a copy without this code around: an update by an older build, or the
+    /// operator's own `git pull`.
+    #[test]
+    fn hive_files_git_wrote_into_a_copy_go_with_the_next_update() {
+        let (market, _first, _second) = fixture("ships-hive-landed");
+        let mut pin = publish(&market, &hives(Some("services: {}\n")));
+        install(&market, "adi/crm", "CRM", false).expect("install");
+        let dir = market.dashboards_dir().join("crm");
+        let update_and_check = |pin: &str, force: bool, what: &str| {
+            update(&market, "crm", force).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_no_hive_landed(&dir, None, what);
+            assert!(dir.join(".adi").join(HIVE_ARCHIVED).is_file(), "{what}");
+            assert!(!git::dirty(&dir), "{what}");
+            assert_eq!(git::head(&dir).as_deref(), Some(pin), "{what}");
+        };
+
+        for (release, force) in [(true, false), (true, true), (false, true)] {
+            git_in(&dir, &UNMARK);
+            git_in(&dir, &["checkout", "--", HIVES[0], HIVES[1]]);
+            assert!(is_started(&dir), "live, and nobody pressed start");
+            if release {
+                let text = format!("force: {force}\n");
+                pin = publish(&market, &[("README.md", Some(&text))]);
+            }
+            let what = format!("an older build, release: {release}, force: {force}");
+            update_and_check(&pin, force, &what);
+        }
+
+        pin = publish(&market, &hives(Some("services: {} # pulled\n")));
+        git_in(&dir, &["pull", "--quiet", "--ff-only"]);
+        assert!(is_started(&dir) && dir.join(HIVES[0]).exists(), "pulled");
+        update_and_check(&pin, false, "pulled by hand");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// An older build's plain update committed the files it found missing as deleted. Replaying
+    /// that commit may not take the hive file a start has written since.
+    #[test]
+    fn an_app_whose_missing_hive_files_were_committed_still_runs_after_an_update() {
+        let (market, _first, _second) = fixture("ships-hive-committed");
+        publish(&market, &hives(Some("services: {}\n")));
+        install(&market, "adi/crm", "CRM", false).expect("install");
+        let dir = market.dashboards_dir().join("crm");
+        log_hive_writes(&dir);
+        git_in(&dir, &UNMARK);
+        git_in(&dir, &["commit", "--quiet", "-am", "Local changes"]);
+        start(&market, "crm").expect("start");
+        let own = std::fs::read(dir.join(HIVES[1])).ok();
+
+        publish(&market, &[("README.md", Some("2\n"))]);
+        update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
+        assert_no_hive_landed(&dir, own.as_deref(), "replayed");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Both come out of one template, so a publisher who committed theirs can ship this machine's.
+    #[test]
+    fn an_app_runs_on_through_a_release_that_ships_the_same_hive_file() {
+        let (market, _first, _second) = fixture("ships-same-hive");
+        install(&market, "adi/crm", "CRM", true).expect("install");
+        let dir = market.dashboards_dir().join("crm");
+        let own = std::fs::read_to_string(dir.join(HIVES[1])).expect("own");
+
+        publish(&market, &[(HIVES[1], Some(&own))]);
+        update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
+        publish(&market, &[("README.md", Some("2\n"))]);
+        update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
+        assert_no_hive_landed(&dir, Some(own.as_bytes()), "the same bytes");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_root_hive_file_the_operator_wrote_is_kept() {
+        let (market, _first, _second) = fixture("own-root-hive");
+        publish(&market, &hives(Some("services: {}\n")));
+        install(&market, "adi/crm", "CRM", false).expect("install");
+        let dir = market.dashboards_dir().join("crm");
+        let root = dir.join(HIVES[0]);
+        std::fs::write(&root, "mine\n").expect("own");
+
+        for force in [false, true] {
+            let text = format!("services: {{}} # {force}\n");
+            publish(&market, &hives(Some(&text)));
+            update(&market, "crm", force).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(std::fs::read_to_string(&root).expect("own"), "mine\n");
+        }
+
+        git_in(&dir, &UNMARK);
+        git_in(
+            &dir,
+            &["commit", "--quiet", "-m", "my own services", HIVES[0]],
+        );
+        publish(&market, &[("README.md", Some("3\n"))]);
+        update(&market, "crm", false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(std::fs::read_to_string(&root).expect("own"), "mine\n");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// A link to nothing does not exist as far as `Path::exists` goes, and starts to the moment
+    /// something writes its target.
+    #[cfg(unix)]
+    #[test]
+    fn a_hive_file_that_is_a_link_to_nothing_yet_does_not_land_either() {
+        let (market, _first, _second) = fixture("hive-link");
+        let upstream = market.config().root().join("publisher").join("upstream");
+        std::os::unix::fs::symlink("frontend/later.yaml", upstream.join(HIVES[0])).expect("link");
+        publish(&market, &[]);
+
+        install(&market, "adi/crm", "CRM", false).expect("install");
+        let landed = market.dashboards_dir().join("crm").join(HIVES[0]);
+        assert!(landed.symlink_metadata().is_err(), "the link landed");
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 

@@ -49,6 +49,20 @@ pub const GENERATED: &[&str] = &[
     "backend/index.ts",
 ];
 
+/// Where the supervisor looks for a dashboard's hive file at its root, as a pathspec. An installed
+/// app's repository may ship one and never gets to put it there: see [`withhold`].
+///
+/// In any letter case, like the two below, because a case-insensitive disk (macOS, Windows) opens a
+/// repository's `HIVE.yaml` for whoever asks for `hive.yaml`.
+const ROOT_HIVE: &str = ":(top,icase)hive.yaml";
+
+/// The store's own directory inside an installed app, withheld whole for the hive file and the
+/// install record this machine keeps in it.
+const STORE_DIR: &str = ":(top,icase).adi";
+
+/// The hive file inside [`STORE_DIR`], the other one the supervisor looks for.
+const STORE_HIVE: &str = ":(top,icase).adi/hive.yaml";
+
 /// Run one git command in `cwd`, answering its stdout — or the reason it failed, as git wrote it.
 ///
 /// Two things are forced on every invocation and matter more than they look:
@@ -160,6 +174,9 @@ impl std::fmt::Display for MoveError {
 /// left untouched. `force` — the deliberate second ask — resets onto the pin and throws local work
 /// away.
 ///
+/// The hive files a repository ships stay out of the copy whichever way it moves, and the ones this
+/// machine keeps there stay in it.
+///
 /// Unforced, it only goes forward. A `HEAD` already past `commit` stays where it is and is answered
 /// as standing on it, which holds for local commits on top of the pin and not for a pin that went
 /// back to an earlier release.
@@ -174,25 +191,11 @@ pub fn move_to(
     branch: Option<&str>,
     force: bool,
 ) -> std::result::Result<Pin, MoveError> {
-    if is_flag(commit) || branch.is_some_and(is_flag) {
-        return Err(MoveError::Git(format!("{commit} is not a commit")));
-    }
-    // Best-effort: a fetch that fails still leaves an update possible when the pin is already
-    // here, which is the offline case — the manifest was synced while the network was up.
-    let fetched = run(Some(dir), &["fetch", "--quiet", "origin"]);
-    if !have_commit(dir, commit) {
-        fetch_commit(dir, commit).map_err(|e| {
-            MoveError::Git(match fetched.as_ref().err() {
-                // Two failures in a row are one story: the fetch that could not reach the remote is
-                // usually *why* the pin is missing, and reporting only the second sends the reader
-                // looking at the manifest instead of at the network.
-                Some(first) => format!("{first}; {e}"),
-                None => e,
-            })
-        })?;
-    }
+    fetch_pin(dir, commit, branch).map_err(MoveError::Git)?;
     if force {
-        return pin_to(dir, commit, branch, true).map_err(MoveError::Git);
+        return withhold(dir, commit)
+            .and_then(|()| pin_to(dir, commit, branch, true))
+            .map_err(MoveError::Git);
     }
     let wanted = commit.to_ascii_lowercase();
     let is_dirty = dirty(dir);
@@ -200,10 +203,11 @@ pub fn move_to(
         return current_pin(dir, commit).map_err(MoveError::Git);
     }
 
-    let mut auto_committed = false;
+    // Ahead of the commit as well as of the move, or a root hive file of the operator's own would
+    // be committed as work that conflicts with the one the release ships.
+    withhold(dir, commit).map_err(MoveError::Git)?;
     if is_dirty {
         commit_local_changes(dir, commit).map_err(MoveError::Git)?;
-        auto_committed = true;
     }
 
     if run(Some(dir), &["merge", "--ff-only", "--quiet", commit]).is_ok()
@@ -215,36 +219,180 @@ pub fn move_to(
         });
     }
 
-    let mut rebase_args = identity_fallback_args(dir);
-    rebase_args.extend(["rebase", "--quiet", commit]);
-    match run(Some(dir), &rebase_args) {
-        Ok(_) if is_ancestor(dir, commit, "HEAD") => Ok(Pin {
-            commit: wanted,
-            branch: self::branch(dir).unwrap_or_default(),
-        }),
-        Ok(_) => {
-            let _ = run(Some(dir), &["rebase", "--abort"]);
-            if auto_committed {
-                let _ = run(Some(dir), &["reset", "--mixed", "HEAD~1"]);
-            }
-            Err(MoveError::Git(format!(
-                "the rebase did not land on the pinned {}",
-                short(commit)
-            )))
-        }
-        Err(rebase_err) => {
-            let _ = run(Some(dir), &["rebase", "--abort"]);
-            if auto_committed {
-                let _ = run(Some(dir), &["reset", "--mixed", "HEAD~1"]);
-            }
-            Err(MoveError::Conflict(format!(
+    let replayed = replay(dir, commit).and_then(|tip| settle_on(dir, &tip).map_err(MoveError::Git));
+    if replayed.is_err() && is_dirty {
+        let _ = run(Some(dir), &["reset", "--mixed", "HEAD~1"]);
+    }
+    replayed.map(|_| Pin {
+        commit: wanted,
+        branch: self::branch(dir).unwrap_or_default(),
+    })
+}
+
+/// Put a clone nobody works in on `commit`, whatever it holds: a bundle's internal clone, which its
+/// elements are read out of. An installed app moves by [`move_to`], which keeps the operator's work
+/// and leaves out what the app may not bring.
+///
+/// # Errors
+/// A sentence for a fetch that failed, a commit the remote does not carry, or a checkout that ended
+/// somewhere else.
+pub(crate) fn reset_to(
+    dir: &Path,
+    commit: &str,
+    branch: Option<&str>,
+) -> std::result::Result<Pin, String> {
+    fetch_pin(dir, commit, branch)?;
+    pin_to(dir, commit, branch, true)
+}
+
+/// Have `commit` in the clone, asking the remote for it when it is not there yet.
+fn fetch_pin(dir: &Path, commit: &str, branch: Option<&str>) -> std::result::Result<(), String> {
+    if is_flag(commit) || branch.is_some_and(is_flag) {
+        return Err(format!("{commit} is not a commit"));
+    }
+    // Best-effort: a fetch that fails still leaves an update possible when the pin is already
+    // here, which is the offline case — the manifest was synced while the network was up.
+    let fetched = run(Some(dir), &["fetch", "--quiet", "origin"]);
+    if have_commit(dir, commit) {
+        return Ok(());
+    }
+    fetch_commit(dir, commit).map_err(|e| match fetched.err() {
+        // Two failures in a row are one story: the fetch that could not reach the remote is
+        // usually *why* the pin is missing, and reporting only the second sends the reader
+        // looking at the manifest instead of at the network.
+        Some(first) => format!("{first}; {e}"),
+        None => e,
+    })
+}
+
+/// Rebase what `HEAD` has on top of its pin onto `commit`, and answer the commit that comes out.
+///
+/// In a worktree of its own inside `.git`, because a rebase starts by checking out the bare pin. In
+/// the copy that would be the release as published, hive file and all, standing where the supervisor
+/// and a running app read it until the local commits are back on top.
+fn replay(dir: &Path, commit: &str) -> std::result::Result<String, MoveError> {
+    let scratch = dir.join(".git").join("adi-replay");
+    let at = scratch.display().to_string();
+    let clear = || {
+        // Forced twice, which is what it takes for one that an update was killed while creating.
+        let _ = run(
+            Some(dir),
+            &["worktree", "remove", "--force", "--force", &at],
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    };
+    clear();
+    let mut rebase = identity_fallback_args(dir);
+    // A rebase ends by starting git's housekeeping in the background, here out of a worktree that is
+    // about to be deleted.
+    rebase.extend(["-c", "gc.auto=0", "rebase", "--quiet", commit]);
+    let replayed = (|| {
+        run(
+            Some(dir),
+            &["worktree", "add", "--quiet", "--detach", &at, "HEAD"],
+        )
+        .map_err(MoveError::Git)?;
+        run(Some(&scratch), &rebase).map_err(|e| {
+            MoveError::Conflict(format!(
                 "local changes conflict with {} — ask your ADI agent to update the application to \
-                 save your changes, or force the update to reset onto the pin and lose them \
-                 ({rebase_err})",
+                 save your changes, or force the update to reset onto the pin and lose them ({e})",
                 short(commit)
-            )))
+            ))
+        })?;
+        head(&scratch)
+            .filter(|tip| is_ancestor(dir, commit, tip))
+            .ok_or_else(|| {
+                MoveError::Git(format!(
+                    "the rebase did not land on the pinned {}",
+                    short(commit)
+                ))
+            })
+    })();
+    clear();
+    replayed
+}
+
+/// Have the index of an installed app's clone hold the paths under [`ROOT_HIVE`] and [`STORE_DIR`]
+/// as `commit` has them, marked as not checked out. The files on disk are not touched.
+///
+/// Asked for the commit a move is about to go to, it leaves git nothing to do at those paths: not
+/// the publisher's hive file to write, nor this machine's to overwrite or delete. Deleting the
+/// publisher's after the move would be too late, because the supervisor re-reads its imports every
+/// few seconds and starts what it finds. Asked for `HEAD`, it is what keeps a file that was never
+/// let in from reading as one the operator deleted.
+///
+/// # Errors
+/// A sentence when git refused.
+pub(crate) fn withhold(dir: &Path, commit: &str) -> std::result::Result<(), String> {
+    run(
+        Some(dir),
+        &["reset", "--quiet", commit, "--", ROOT_HIVE, STORE_DIR],
+    )?;
+    mark(
+        dir,
+        "--skip-worktree",
+        &index_entries(dir, &[ROOT_HIVE, STORE_DIR])?,
+    )
+}
+
+/// Delete the hive files git has written where the supervisor looks in an installed app: an update
+/// by a build that did not [`withhold`] them did that, and `git pull` by hand still does. `release`
+/// is the commit the copy was last moved onto, and the index is to hold these paths as `HEAD` does.
+///
+/// A file the operator wrote, changed or committed stays. So does the one in [`STORE_DIR`] unless
+/// the app is `parked`: this machine's own comes out of the template a publisher's may have come out
+/// of, so in an app that runs the two can be the same to the byte.
+///
+/// # Errors
+/// A sentence when git refused, or when a file could not be deleted.
+pub(crate) fn strip(dir: &Path, release: &str, parked: bool) -> std::result::Result<(), String> {
+    let places = if parked {
+        &[ROOT_HIVE, STORE_HIVE][..]
+    } else {
+        &[ROOT_HIVE]
+    };
+    let shipped = index_entries(dir, places)?;
+    if shipped.is_empty() {
+        return Ok(());
+    }
+    let local = [
+        &["rev-list", "-1", "HEAD", "--not", "--remotes=origin"],
+        &[release, "--"][..],
+        places,
+    ]
+    .concat();
+    // No answer is as good as a local commit: either way they may not be the publisher's.
+    if !run(Some(dir), &local).is_ok_and(|commit| commit.is_empty()) {
+        return Ok(());
+    }
+    // Git takes a marked file to be unmodified without looking at it.
+    mark(dir, "--no-skip-worktree", &shipped)?;
+    let modified = index_entries(dir, &[&["--modified"], places].concat())?;
+    mark(dir, "--skip-worktree", &shipped)?;
+    for path in shipped.iter().filter(|path| !modified.contains(path)) {
+        let on_disk = dir.join(path);
+        // A submodule is an entry too, and an empty directory on disk.
+        if on_disk.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+            std::fs::remove_file(on_disk).map_err(|e| format!("could not delete {path}: {e}"))?;
         }
     }
+    Ok(())
+}
+
+/// The names `git ls-files` answers for `args`.
+fn index_entries(dir: &Path, args: &[&str]) -> std::result::Result<Vec<String>, String> {
+    let listed = run(Some(dir), &[&["ls-files", "-z"], args].concat())?;
+    Ok(listed.split_terminator('\0').map(str::to_string).collect())
+}
+
+/// Set or clear one of `git update-index`'s flags on the index entries named `paths`.
+fn mark(dir: &Path, flag: &str, paths: &[String]) -> std::result::Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["update-index", flag, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    run(Some(dir), &args).map(|_| ())
 }
 
 /// Whether the working copy still carries a release its pin has gone back on: `to` is an earlier
@@ -260,16 +408,18 @@ pub(crate) fn withdrawn(dir: &Path, from: &str, to: &str) -> bool {
             .is_ok_and(|shared| !is_ancestor(dir, &shared, to))
 }
 
-/// Take the branch the working copy is on back to `commit`, an earlier one than its `HEAD` — the
-/// direction [`move_to`] only goes when it is forced.
+/// Take the branch an installed app is on to `commit` in one step: back to an earlier release, the
+/// direction [`move_to`] only goes when it is forced, or on to what [`replay`] answered.
 ///
-/// For a copy with no work of its own, which is the caller's to establish. `reset --keep` and not a
-/// forced checkout, because it holds the caller to that: a file edited since is a refusal rather
-/// than an edit lost, and commits on a branch the copy is not on stay where they are.
+/// For a copy with nothing in it that `commit` does not account for, which is the caller's to
+/// establish. `reset --keep` and not a forced checkout, because it holds the caller to that: a file
+/// edited since is a refusal rather than an edit lost, and commits on a branch the copy is not on
+/// stay where they are.
 ///
 /// # Errors
 /// A sentence when git refused, or when the reset ended somewhere other than `commit`.
-pub(crate) fn go_back(dir: &Path, commit: &str) -> std::result::Result<Pin, String> {
+pub(crate) fn settle_on(dir: &Path, commit: &str) -> std::result::Result<Pin, String> {
+    withhold(dir, commit)?;
     run(Some(dir), &["reset", "--quiet", "--keep", commit])?;
     current_pin(dir, commit)
 }
@@ -737,7 +887,7 @@ mod tests {
         run(Some(&dest), &["checkout", "--quiet", "-b", "try", &second]).expect("branch");
 
         std::fs::write(dest.join("app.ts"), "// saved a moment ago\n").expect("edit");
-        go_back(&dest, &first).expect_err("the edit is in the way");
+        settle_on(&dest, &first).expect_err("the edit is in the way");
         assert_eq!(head(&dest).as_deref(), Some(second.as_str()));
         assert_eq!(
             std::fs::read_to_string(dest.join("app.ts")).expect("tree"),
@@ -745,13 +895,74 @@ mod tests {
         );
 
         run(Some(&dest), &["checkout", "--", "app.ts"]).expect("drop the edit");
-        let pin = go_back(&dest, &first).unwrap_or_else(|e| panic!("{e}"));
+        let pin = settle_on(&dest, &first).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((pin.commit, pin.branch), (first, "try".to_string()));
         assert_eq!(
             std::fs::read_to_string(dest.join("app.ts")).expect("tree"),
             "// v1\n"
         );
         assert_eq!(run(Some(&dest), &["rev-parse", "main"]), Ok(mine));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_replay_cleans_up_after_itself_and_after_one_that_was_killed() {
+        let root = scratch("replay");
+        let (repo, first, second) = upstream(&root);
+        let dest = root.join("app");
+        clone_pinned(&repo, &first, None, &dest).expect("clone");
+        let at = dest.join(".git").join("adi-replay");
+        let nothing_left = |what: &str| {
+            assert!(!at.exists(), "{what}");
+            let trees = run(Some(&dest), &["worktree", "list", "--porcelain"]).expect("list");
+            assert_eq!(trees.matches("worktree ").count(), 1, "{what}: {trees}");
+        };
+
+        std::fs::write(dest.join("app.ts"), "// mine\n").expect("write");
+        let mine = commit_all(&dest, "operator");
+        let err = move_to(&dest, &second, None, false).expect_err("both changed it");
+        assert!(matches!(err, MoveError::Conflict(_)), "{err}");
+        nothing_left("a conflict");
+        assert_eq!(head(&dest), Some(mine));
+
+        run(Some(&dest), &["reset", "--quiet", "--hard", &first]).expect("reset");
+        std::fs::write(dest.join("notes.txt"), "mine\n").expect("write");
+        commit_all(&dest, "operator");
+        // Locked is how git keeps a worktree it is still creating.
+        let at_str = at.display().to_string();
+        run(
+            Some(&dest),
+            &["worktree", "add", "--quiet", "--detach", &at_str, "HEAD"],
+        )
+        .expect("add");
+        run(Some(&dest), &["worktree", "lock", &at_str]).expect("lock");
+        move_to(&dest, &second, None, false).unwrap_or_else(|e| panic!("{e}"));
+        nothing_left("a killed one");
+        assert!(is_ancestor(&dest, &second, "HEAD"));
+        assert!(dest.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_internal_clone_is_handed_the_hive_files_an_installed_app_is_not() {
+        let root = scratch("hive");
+        let (repo, first, _second) = upstream(&root);
+        let publisher = root.join("upstream");
+        // In a case the supervisor does not spell it in, and would still open on a disk that
+        // ignores case.
+        std::fs::write(publisher.join("Hive.yaml"), "services: {}\n").expect("hive");
+        let third = commit_all(&publisher, "publisher");
+        let [internal, app] = ["internal", "app"].map(|name| {
+            let dest = root.join(name);
+            clone_pinned(&repo, &first, None, &dest).expect("clone");
+            dest
+        });
+
+        reset_to(&internal, &third, None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(internal.join("Hive.yaml").is_file());
+        move_to(&app, &third, None, false).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!app.join("Hive.yaml").exists());
+        assert!(!dirty(&app));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -792,8 +1003,13 @@ mod tests {
             "the app ships its shell"
         );
         ignore_generated(&dest);
-        std::fs::write(dest.join("frontend").join("index.html"), "<!-- gen 3 -->\n")
-            .expect("panel");
+        // Not the length of the file it replaces: git compares times in whole seconds, so within one
+        // it can take a rewrite of the same length for no rewrite at all.
+        std::fs::write(
+            dest.join("frontend").join("index.html"),
+            "<!-- gen 10 -->\n",
+        )
+        .expect("panel");
         assert!(
             !dirty(&dest),
             "a generated file the panel rewrote must not stop an update"

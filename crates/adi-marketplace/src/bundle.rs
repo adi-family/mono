@@ -732,8 +732,7 @@ pub fn update(
         .branch()
         .or(ledger.branch.as_deref())
         .map(str::to_string);
-    let pin = git::move_to(&clone_dir, &to, branch.as_deref(), true)
-        .map_err(|e| Error::Git(e.to_string()))?;
+    let pin = git::reset_to(&clone_dir, &to, branch.as_deref()).map_err(Error::Git)?;
 
     if pin.commit.eq_ignore_ascii_case(&from) {
         // Nothing moved, so nothing was re-read from the tree: every element answers exactly as
@@ -1738,11 +1737,11 @@ fn ensure_clone(
                 behind: None,
             }
         } else {
-            match git::move_to(dest, &target, entry.branch(), true) {
+            match git::reset_to(dest, &target, entry.branch()) {
                 Ok(pin) => Standing { pin, behind: None },
                 Err(why) => Standing {
                     pin: standing_at(commit),
-                    behind: Some(why.to_string()),
+                    behind: Some(why),
                 },
             }
         };
