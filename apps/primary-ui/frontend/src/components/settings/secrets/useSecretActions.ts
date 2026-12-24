@@ -74,12 +74,16 @@ export function useSecretActions(source?: string) {
       setBusy(null);
     }
   }
-  /** A write on `machine` (this page's, unless a sign-in was started for another). */
+  /**
+   * A write on `machine`. It has no default, because `undefined` already names a machine, this one:
+   * with a default, a sign-in started here is stored on whichever machine the page it returns to
+   * shows.
+   */
   async function write(
     label: string,
     path: string,
     body: unknown,
-    machine = source,
+    machine: string | undefined,
   ): Promise<SecretsState | null> {
     return run(label, async () => {
       const state = await settingsRequest<SecretsState>(machine, path, body);
@@ -128,14 +132,23 @@ export function useSecretActions(source?: string) {
       setNotice(null);
     },
     set: async (body: SetSecret) => {
-      const state = await write(`set:${secretId(body)}`, "/secrets/set", body);
+      const state = await write(`set:${secretId(body)}`, "/secrets/set", body, source);
       if (state) hide(secretId(body));
       return state;
     },
-    setOAuth: (machine: string | undefined, body: ReturnType<typeof oauthSecretBody>) =>
-      write(`set:${secretId(body)}`, "/secrets/set-oauth", body, machine),
+    setOAuth: async (machine: string | undefined, body: ReturnType<typeof oauthSecretBody>) => {
+      const state = await write(`set:${secretId(body)}`, "/secrets/set-oauth", body, machine);
+      // No form sent this, so a refusal must not wait for one to show it.
+      if (!state) setFailed(null);
+      return state;
+    },
     remove: async (secret: Secret) => {
-      const state = await write(`remove:${secretId(secret)}`, "/secrets/remove", secretRef(secret));
+      const state = await write(
+        `remove:${secretId(secret)}`,
+        "/secrets/remove",
+        secretRef(secret),
+        source,
+      );
       if (state) hide(secretId(secret));
       return state;
     },
@@ -144,6 +157,7 @@ export function useSecretActions(source?: string) {
         `refresh:${secretId(secret)}`,
         "/secrets/refresh",
         secretRef(secret),
+        source,
       );
       if (state) hide(secretId(secret));
       return state;

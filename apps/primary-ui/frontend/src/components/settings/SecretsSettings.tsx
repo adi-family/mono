@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
@@ -13,6 +13,7 @@ import {
   secretHref,
   secretsKey,
   takeOAuth,
+  type OAuthReturn,
   type PendingOAuth,
 } from "../../lib/secrets";
 import { loadSettingsProjects, settingsProjectsKey } from "../../lib/settings-api";
@@ -21,8 +22,21 @@ import { SecretDetail } from "./secrets/SecretDetail";
 import { SecretList } from "./secrets/SecretList";
 import { useSecretActions } from "./secrets/useSecretActions";
 
-function SecretsSection({ source }: { source?: string }) {
-  const navigate = useNavigate();
+/** A sign-in that came back from the provider, on its way to the section that stores it. */
+type ReturnedSignIn = {
+  result: Exclude<OAuthReturn, { kind: "none" }>;
+  pending: PendingOAuth | null;
+  /** Whether the tab had to leave the machine it opened on for the one the sign-in is for. */
+  switched: boolean;
+};
+
+function SecretsSection({
+  source,
+  signIn,
+}: {
+  source?: string;
+  signIn: RefObject<ReturnedSignIn | null>;
+}) {
   const [params] = useSearchParams();
   const name = params.get("secret");
   const project = params.get("project") || null;
@@ -52,19 +66,13 @@ function SecretsSection({ source }: { source?: string }) {
     actions.moved();
   }, [place]);
 
-  // A sign-in returning from the provider: the token is in this address's fragment. It is taken
-  // out of the address before anything else, stored against the intent that was parked when the
-  // sign-in started, and never kept in this page.
+  // The ref is emptied as it is read: this section starts over on every machine picked later, and
+  // must not store the token again.
   useEffect(() => {
-    const result = parseOAuthReturn(window.location.hash);
-    if (result.kind === "none") return;
-    const pending = takeOAuth();
-    window.history.replaceState(
-      window.history.state,
-      "",
-      `${window.location.pathname}${window.location.search}`,
-    );
-    navigate(secretHref(), { replace: true });
+    const returned = signIn.current;
+    signIn.current = null;
+    if (!returned) return;
+    const { result, pending, switched } = returned;
     if (result.kind === "error") {
       actions.fail(`The sign-in did not finish: ${result.message}`);
       return;
@@ -78,7 +86,7 @@ function SecretsSection({ source }: { source?: string }) {
     void actions.setOAuth(pending.source, oauthSecretBody(pending, result)).then((state) => {
       if (state)
         actions.announce(
-          `Stored ${pending.name} from ${providerLabel(result.provider ?? pending.provider)}${pending.source && pending.source !== source ? ` on ${sourceName(pending.source)}` : ""}.`,
+          `Stored ${pending.name} from ${providerLabel(result.provider ?? pending.provider)}${switched ? ` on ${machine}` : ""}.`,
         );
     });
   }, []);
@@ -111,7 +119,36 @@ function SecretsSection({ source }: { source?: string }) {
 }
 
 export function SecretsSettings() {
-  const [source] = useSettingsSource();
+  const navigate = useNavigate();
+  const [source, choose] = useSettingsSource();
+  const signIn = useRef<ReturnedSignIn | null>(null);
+  const [returning, setReturning] = useState(
+    () => parseOAuthReturn(window.location.hash).kind !== "none",
+  );
+
+  // A sign-in returning from the provider: the token is in this address's fragment. It is taken
+  // out of the address before anything else, stored against the intent that was parked when the
+  // sign-in started, and never kept in this page. That intent also names the machine, while this
+  // tab has opened on the one picked last in any tab.
+  useEffect(() => {
+    const result = parseOAuthReturn(window.location.hash);
+    if (result.kind !== "none") {
+      const pending = takeOAuth();
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${window.location.pathname}${window.location.search}`,
+      );
+      navigate(secretHref(), { replace: true });
+      const switched = pending !== null && pending.source !== source;
+      signIn.current = { result, pending, switched };
+      if (switched) choose(pending.source);
+    }
+    setReturning(false);
+  }, []);
+
+  // The section opens once the machine is settled, or the switch would drop its message.
+  if (returning) return null;
   // Another machine has other secrets, and nothing revealed on one may linger on the next.
-  return <SecretsSection key={source ?? ""} source={source} />;
+  return <SecretsSection key={source ?? ""} source={source} signIn={signIn} />;
 }
