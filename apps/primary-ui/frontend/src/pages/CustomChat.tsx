@@ -67,6 +67,7 @@ import {
   type CustomChatMessage,
   type CustomChatParticipant,
 } from "../lib/custom-chats";
+import { useLinkedMessageScroll } from "../lib/linked-message-scroll";
 import {
   formatDayDivider,
   formatFullTimestamp,
@@ -307,11 +308,16 @@ export function CustomChat() {
     if (room?.title) document.title = `${room.title} — ADI`;
   }, [room?.title]);
 
-  useEffect(() => {
-    if (!highlightedMessageId || !room) return;
-    const target = document.getElementById(highlightedMessageId);
-    target?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [highlightedMessageId, room?.id, room?.messages.length]);
+  const followsLatest = useLinkedMessageScroll({
+    link: room?.messages.some((msg) => msg.id === highlightedMessageId)
+      ? `${source ?? ""}:${room.id}#${highlightedMessageId}`
+      : "",
+    settled: roomQuery.isFetchedAfterMount,
+    scroll: () =>
+      document
+        .getElementById(highlightedMessageId)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" }),
+  });
 
   const syncCaretFromDom = useCallback(() => {
     const editable = composerRef.current?.querySelector<HTMLElement>(
@@ -1332,6 +1338,7 @@ export function CustomChat() {
       {/* Telegram-inspired messenger thread */}
       <ChatThread
         key={`${source ?? ""}:${room.id}`}
+        autoScroll={followsLatest}
         label="Custom chat messages"
         aria-live="off"
         contentClassName="mx-auto w-full max-w-4xl gap-0 px-1 py-4 sm:px-3"
