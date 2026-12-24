@@ -53,12 +53,14 @@ export function FilesHeader({
   canRedo,
   isFetching,
   saving,
+  readError,
   saveError,
   keptAs,
   onModeChange,
   onUndo,
   onRedo,
   onReload,
+  onRetry,
   onSave,
   onDismissKept,
 }: {
@@ -80,6 +82,8 @@ export function FilesHeader({
   canRedo: boolean;
   isFetching: boolean;
   saving: boolean;
+  /** Why the file could not be read again, while the page shows what was read before. */
+  readError: string | null;
   saveError: string | null;
   /** The copy of the version that the last save replaced, if it made one. */
   keptAs: string | null;
@@ -87,6 +91,7 @@ export function FilesHeader({
   onUndo: () => void;
   onRedo: () => void;
   onReload: () => void;
+  onRetry: () => void;
   onSave: () => void;
   onDismissKept: () => void;
 }) {
@@ -331,6 +336,23 @@ export function FilesHeader({
           >
             <X aria-hidden="true" className="size-3.5" />
           </Button>
+        </div>
+      )}
+
+      {readError && (
+        <div
+          role="alert"
+          data-slot="files-read-error"
+          className="text-destructive flex shrink-0 items-start gap-3 border-b px-4 py-2 text-xs"
+        >
+          <p className="min-w-0 flex-1 wrap-anywhere">Could not refresh this file: {readError}</p>
+          <button
+            type="button"
+            className="text-foreground shrink-0 underline underline-offset-2"
+            onClick={onRetry}
+          >
+            Retry
+          </button>
         </div>
       )}
 

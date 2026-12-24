@@ -16,6 +16,7 @@ import {
   fsBinaryKey,
   fsFileKey,
   fsListKey,
+  fsReadOptions,
   readStoreFile,
   readStoreFileBinary,
 } from "../../lib/files";
@@ -174,12 +175,14 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
       queryFn: ({ signal }) => readStoreFile(undefined, path, signal),
       enabled: !isBinaryKind,
       retry: false,
+      ...fsReadOptions,
     });
     const binary = useQuery({
       queryKey: fsBinaryKey(undefined, path),
       queryFn: ({ signal }) => readStoreFileBinary(undefined, path, signal),
       enabled: isBinaryKind,
       retry: false,
+      ...fsReadOptions,
     });
     // Read while drawing, because a query only draws the page again for the fields it saw used.
     const { dataUpdatedAt, status, fetchStatus } = isBinaryKind ? binary : text;
@@ -259,9 +262,10 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
     open: (name: string) => step(() => show(`${name}.${extension}`)),
     edit: (line: string) => step(() => kind.edit(page.buffers, line)),
     undo: () => step(() => page.buffers.handleUndo()),
+    redo: () => step(() => page.buffers.handleRedo()),
     save: () => step(() => page.buffers.handleSave()),
-    /** The Reload of the header, and the Retry that the page shows in place of a failed read. */
     reload: () => step(() => page.buffers.handleReload()),
+    retry: () => step(() => page.buffers.handleRetry()),
     discard: () => step(() => page.buffers.handleDiscard()),
     /** Loads the page anew, to which only the storage of the browser is left. */
     async visitAgain() {
@@ -269,12 +273,10 @@ async function openEditor(context: TestContext, extension: keyof typeof kinds) {
       cache.clear();
       await editor.open("a");
     },
-    /** Loses the network, on which reads wait until it is back. */
-    disconnect: () => step(() => onlineManager.setOnline(false)),
-    /** Gets the network back, or loses it for a moment, on which the open file is read again. */
+    /** Loses the network for a moment, on which the open file is read again. */
     async reconnect() {
       const { reads } = server;
-      await editor.disconnect();
+      await step(() => onlineManager.setOnline(false));
       await step(() => onlineManager.setOnline(true));
       assert.ok(server.reads > reads, "nothing was read");
     },
@@ -322,7 +324,7 @@ for (const extension of everyKind) {
   });
 
   test(`${extension}: discarding the unsaved edits shows what was read last`, async (context) => {
-    const { editor, server } = await openEditor(context, extension);
+    const { editor, server, page, show, step } = await openEditor(context, extension);
     await editor.edit("a, edited");
     await editor.discard();
     assert.deepEqual(editor.shows(), ["a", "saved"]);
@@ -331,6 +333,15 @@ for (const extension of everyKind) {
     await server.put("a", "a, by an agent");
     await editor.reconnect();
     await editor.discard();
+    assert.deepEqual(editor.shows(), ["a, by an agent", "saved"]);
+
+    // The page goes on to the next file at once, and that one may never load.
+    await editor.edit("a, edited once more");
+    await step(() => {
+      page.buffers.handleDiscard();
+      show(`missing.${extension}`);
+    });
+    await editor.open("a");
     assert.deepEqual(editor.shows(), ["a, by an agent", "saved"]);
   });
 
@@ -467,19 +478,12 @@ for (const extension of everyKind) {
   test(`${extension}: Reload keeps what is typed before its read answers`, async (context) => {
     const { editor, server, page } = await openEditor(context, extension);
     await editor.edit("first");
-    await editor.disconnect();
-    await editor.reload();
-    assert.equal(page.read.fetchStatus, "paused");
-    await editor.edit("second");
-    await editor.reconnect();
-    assert.deepEqual(editor.shows(), ["second", "unsaved"]);
-    assert.equal(page.buffers.canUndo, true);
-
     const answer = server.hold("read");
     await editor.reload();
-    await editor.edit("third");
+    await editor.edit("second");
     await answer();
-    assert.deepEqual(editor.shows(), ["third", "unsaved"]);
+    assert.deepEqual(editor.shows(), ["second", "unsaved"]);
+    assert.equal(page.buffers.canUndo, true);
     await editor.reload();
     assert.deepEqual(editor.shows(), ["a", "saved"]);
   });
@@ -495,9 +499,9 @@ for (const extension of everyKind) {
     assert.deepEqual(editor.shows(), ["a, edited", "unsaved"]);
     await answer();
 
-    await editor.disconnect();
+    const lateAnswer = server.hold("read");
     await editor.open("b");
-    assert.equal(page.read.fetchStatus, "paused");
+    assert.equal(page.read.status, "pending");
     await editor.reload();
     await editor.open("c");
     await editor.open("a");
@@ -507,6 +511,7 @@ for (const extension of everyKind) {
     await editor.reload();
     await editor.open("b");
     await editor.open("a");
+    await lateAnswer();
     assert.deepEqual(editor.shows(), ["a, edited", "unsaved"]);
 
     await editor.save();
@@ -516,21 +521,56 @@ for (const extension of everyKind) {
     assert.deepEqual(editor.shows(), ["a, edited", "saved"]);
   });
 
-  test(`${extension}: Retry after a failed read brings the unsaved edits back`, async (context) => {
+  test(`${extension}: after a failed read, Retry keeps unsaved edits and Reload drops them`, async (context) => {
     const { editor, server, page } = await openEditor(context, extension);
+    const failToRead = async () => {
+      server.unreachable = /./;
+      await editor.reconnect();
+      assert.equal(page.read.status, "error");
+      server.unreachable = undefined;
+    };
     await editor.edit("a, edited");
-    server.unreachable = /./;
-    await editor.reconnect();
-    assert.equal(page.read.status, "error");
-    server.unreachable = undefined;
-    await editor.reload();
+    await server.put("a", "a, by an agent");
+    await failToRead();
+    await editor.retry();
     assert.equal(page.read.status, "success");
     assert.deepEqual(editor.shows(), ["a, edited", "unsaved"]);
     assert.equal(page.buffers.canUndo, true);
 
-    // The editor is on the page again, and Reload drops what it shows.
+    await failToRead();
     await editor.reload();
-    assert.deepEqual(editor.shows(), ["a", "saved"]);
+    assert.deepEqual(editor.shows(), ["a, by an agent", "saved"]);
+
+    await server.put("a", "a, by an agent again");
+    await failToRead();
+    await editor.retry();
+    assert.deepEqual(editor.shows(), ["a, by an agent again", "saved"]);
+  });
+
+  test(`${extension}: Undo and Redo do nothing until the file switched to has loaded`, async (context) => {
+    const { editor, server, page } = await openEditor(context, extension);
+    const canDo = () => [page.buffers.canUndo, page.buffers.canRedo];
+    await editor.edit("first");
+    await editor.undo();
+    await editor.redo();
+    await editor.edit("second");
+    await editor.undo();
+    assert.deepEqual([...editor.shows(), ...canDo()], ["first", "unsaved", true, true]);
+
+    for (const press of [editor.undo, editor.redo]) {
+      await editor.open("missing");
+      assert.deepEqual(canDo(), [false, false]);
+      await press();
+      await editor.open("a");
+      assert.deepEqual([...editor.shows(), ...canDo()], ["first", "unsaved", true, true]);
+    }
+
+    const answer = server.hold("read");
+    await editor.open("b");
+    assert.deepEqual(canDo(), [false, false]);
+    await editor.undo();
+    await answer();
+    assert.deepEqual([...editor.shows(), ...canDo()], ["b", "saved", false, false]);
   });
 
   test(`${extension}: a newer version that unsaved edits kept out is loaded once they are undone`, async (context) => {
@@ -878,12 +918,14 @@ test("the header says what a save drops of each kind, and where the previous ver
       canRedo: false,
       isFetching: false,
       saving: false,
+      readError: null,
       saveError: null,
       keptAs,
       onModeChange: nothing,
       onUndo: nothing,
       onRedo: nothing,
       onReload: nothing,
+      onRetry: nothing,
       onSave: nothing,
       onDismissKept: nothing,
     };

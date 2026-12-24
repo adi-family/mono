@@ -344,23 +344,17 @@ export function useFileBuffers(params: {
     }
   }, [fileKind, activeMode, heldOffice]);
 
-  const canUndo = activeHistory?.canUndo ?? false;
-  const canRedo = activeHistory?.canRedo ?? false;
+  // Until the open file has loaded, the history is still that of the file before it.
+  const loadedHistory = held ? activeHistory : undefined;
+  const canUndo = loadedHistory?.canUndo ?? false;
+  const canRedo = loadedHistory?.canRedo ?? false;
 
   function handleUndo() {
-    if (!isEditableMode) return;
-    if (isTextKind) textHistory.undo();
-    else if (fileKind === "xlsx") xlsxHistory.undo();
-    else if (fileKind === "docx") docxHistory.undo();
-    else if (fileKind === "pptx") pptxHistory.undo();
+    if (isEditableMode) loadedHistory?.undo();
   }
 
   function handleRedo() {
-    if (!isEditableMode) return;
-    if (isTextKind) textHistory.redo();
-    else if (fileKind === "xlsx") xlsxHistory.redo();
-    else if (fileKind === "docx") docxHistory.redo();
-    else if (fileKind === "pptx") pptxHistory.redo();
+    if (isEditableMode) loadedHistory?.redo();
   }
 
   // By the time a save answers, another file may be open, or this one may have been loaded again.
@@ -456,17 +450,12 @@ export function useFileBuffers(params: {
       });
       return;
     }
-    // After a failed read the page has the error in place of the editor, and this is its Retry. It
-    // only reads again then: unsaved edits are out of sight, so nobody asked to drop them.
-    const readKey = isBinaryKind ? fsBinaryKey(source, activePath) : fsFileKey(source, activePath);
-    const editorHidden = queryClient.getQueryState(readKey)?.status === "error";
     // The answer replaces what Reload was pressed on, and nothing that came later: not another file,
     // and not what was typed since. A file that had not loaded yet is left to the effects above.
     const reload = {};
     reloadRef.current = reload;
     const mayReplace = () =>
       held !== null &&
-      !editorHidden &&
       reloadRef.current === reload &&
       latestRef.current.held === held &&
       latestRef.current.content === latest.content;
@@ -479,6 +468,12 @@ export function useFileBuffers(params: {
     const { data, isError } = await refetchText();
     if (data && !isError && mayReplace()) loadText(data.content);
     await refetchGit();
+  }
+
+  /** Reads the file again after that has failed. Unlike Reload, it leaves unsaved edits alone. */
+  async function handleRetry() {
+    if (isBinaryKind) await refetchBinary();
+    else await Promise.all([refetchText(), refetchGit()]);
   }
 
   /** Drops the unsaved edits: with no baseline, the effects above load what was read last. */
@@ -523,6 +518,7 @@ export function useFileBuffers(params: {
     handleRedo,
     handleSave,
     handleReload,
+    handleRetry,
     handleDiscard,
   };
 }

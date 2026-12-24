@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -19,6 +19,7 @@ import {
 
 import { ChatSelectionProvider } from "../../lib/app-chat-selection";
 import { setFilesSource } from "../../lib/files-source";
+import { serializeXlsxBase64 } from "../../lib/tabular";
 import { Files } from "../../pages/Files";
 import { FilesSidebar } from "../FilesSidebar";
 import { NodeSelector } from "../NodeSelector";
@@ -68,6 +69,12 @@ class FakeNode {
   }
   getBoundingClientRect() {
     return { left: 0, bottom: 0, height: 0 };
+  }
+  /** Those of a select, in which React marks the chosen one. */
+  get options(): FakeNode[] {
+    return this.childNodes.flatMap((child) =>
+      child.nodeName === "option" ? child : child.options,
+    );
   }
   appendChild(child: FakeNode) {
     this.insertBefore(child);
@@ -189,11 +196,14 @@ function openTab(address: string) {
 /**
  * Goes from the chats to these addresses, with the page, the file tree and the topbar's picker as
  * the app draws them. Every machine has the files `a.txt` and `b.txt`. They hold their name, and on
- * another machine than this one its name too.
+ * another machine than this one its name too. So does any other file that is asked for, a workbook
+ * in its first cell.
  */
 async function openApp(context: TestContext, ...addresses: string[]) {
   const { tab, window } = openTab("/chats");
   const files = new Map<string, string>();
+  const refusals = new Map<string, { status: number; error: string }>();
+  const requests: string[] = [];
   const gates: { write?: Promise<void> } = {};
   const document = {
     nodeType: 9,
@@ -217,15 +227,27 @@ async function openApp(context: TestContext, ...addresses: string[]) {
       // The fleet never answers. The picker then offers this machine and the one the page is on.
       const [, machine = "here", request] = /(?:\/node\/([^/]+)\/api)?\/fs\/(.+)$/.exec(url) ?? [];
       if (!request) return new Promise(() => {});
-      const { path, content } = JSON.parse(String(init?.body)) as Record<string, string>;
+      const { path, content, git_ref } = JSON.parse(String(init?.body)) as Record<string, string>;
       const file = `${machine}:${path}`;
       const original = machine === "here" ? path : `${path} on ${machine}`;
+      const text = () => files.get(file) ?? original;
+      const workbook = () => ({ sheets: [{ name: "Sheet1", rows: [[text()]] }] });
       const answer = {
         list: () => ({ entries: ["a.txt", "b.txt"].map((name) => ({ name, is_dir: false })) }),
-        read: () => ({ path, content: files.get(file) ?? original, size: 1 }),
-        "git-base": () => ({ path, in_git: false }),
+        read: () => ({ path, content: text(), size: 1 }),
+        "read-binary": () => ({ path, base64: serializeXlsxBase64(workbook()), size: 1 }),
+        // Only what is asked for by its revision is in git.
+        "git-base": () => ({ path, in_git: Boolean(git_ref), content: `${path} at ${git_ref}` }),
+        "git-log": () => ({
+          path,
+          in_git: true,
+          commits: [{ sha: "v2", short_sha: "v2", subject: "an older version" }],
+        }),
         write: () => ({ path, content: files.set(file, content).get(file), size: 1 }),
       }[request]!;
+      requests.push(`${request} ${file}`);
+      const refusal = request.startsWith("read") && refusals.get(file);
+      if (refusal) return Promise.resolve(Response.json(refusal, { status: refusal.status }));
       return (gates[request as "write"] ?? Promise.resolve()).then(() => Response.json(answer()));
     },
   };
@@ -263,8 +285,9 @@ async function openApp(context: TestContext, ...addresses: string[]) {
   context.after(async () => {
     await act(async () => root.unmount());
     cache.clear();
-    // The module that holds a tab's machine is shared by every test file of a run.
+    // The modules that hold a tab's machine and its network are shared by every test file of a run.
     setFilesSource();
+    onlineManager.setOnline(true);
     for (const [name, original] of originals) {
       if (original) Object.defineProperty(globalThis, name, original);
       else Reflect.deleteProperty(globalThis, name);
@@ -272,13 +295,17 @@ async function openApp(context: TestContext, ...addresses: string[]) {
   });
 
   const fetching = () => cache.isFetching({ queryKey: ["files"] }) > 0;
+  let queryEvents = 0;
+  cache.getQueryCache().subscribe(() => (queryEvents += 1));
   /** Does something and waits until the page has nothing more to load and to draw. */
   async function step(action: () => unknown) {
     await act(async () => void action());
     for (let turn = 0, busy = true; busy; turn += 1) {
       assert.ok(turn < 1_000, "the page never settled");
-      busy = fetching() || tab.moving > 0;
+      const before = queryEvents;
       await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+      // An answer is drawn a turn after it came, and the page may only then ask for more.
+      busy = queryEvents > before || fetching() || tab.moving > 0;
     }
   }
   const at = (what: string, matches: (node: FakeNode) => boolean) => {
@@ -287,6 +314,9 @@ async function openApp(context: TestContext, ...addresses: string[]) {
     return node;
   };
   const slot = (name: string) => (node: FakeNode) => node.attributes["data-slot"] === name;
+  /** The text area of a text file, or the field that a workbook has for the selected cell. */
+  const isEditor = (node: FakeNode) =>
+    slot("code-editor-input")(node) || slot("spreadsheet-formula-bar")(node);
   const type = (field: FakeNode, text: string) => {
     field.fire("focusin");
     field.value = text;
@@ -296,12 +326,30 @@ async function openApp(context: TestContext, ...addresses: string[]) {
     step,
     tab,
     files,
+    /** The files that cannot be read, and what they answer instead. */
+    refusals,
+    /** What has been asked for of which file. */
+    requests,
     /** The text in the editor, if there is a file on the page. */
-    editor: () => body.find(slot("code-editor-input"))?.value,
+    editor: () => body.find(isEditor)?.value,
+    /** What the page says went wrong. */
+    alert: () => body.find((node) => node.attributes.role === "alert")?.textContent,
+    /** The changed lines, if the page shows a diff. */
+    diff: () => body.find(slot("file-diff-viewport"))?.textContent,
+    /** Picks one of the versions that the diff offers for this side of it. */
+    compare: (side: "from" | "to", version: string) =>
+      step(() => {
+        const select = at("a choice of versions", slot(`file-diff-${side}`));
+        const offered = select.options.map((option) => option.attributes.value);
+        assert.ok(offered.includes(version), `the diff only offers ${offered.join()}`);
+        select.value = version;
+        select.fire("change");
+      }),
+    canUndo: () => at("an Undo", slot("files-undo")).attributes.disabled === undefined,
     /** The machine that the picker names. */
     machine: () => at("a picker", slot("node-selector")).textContent,
     question: () => body.find(slot("confirm-dialog"))?.textContent,
-    edit: (text: string) => step(() => type(at("an editor", slot("code-editor-input")), text)),
+    edit: (text: string) => step(() => type(at("an editor", isEditor), text)),
     click: (label: string) =>
       step(() =>
         at(
@@ -326,6 +374,15 @@ async function openApp(context: TestContext, ...addresses: string[]) {
     jump: (hash: string) => step(() => tab.jump(hash)),
     press: (key: string) =>
       step(() => window.dispatchEvent(Object.assign(new Event("keydown"), { key, metaKey: true }))),
+    /** The browser reports that it has lost its network, or that it has one again. */
+    network: (state: "offline" | "online") => step(() => window.dispatchEvent(new Event(state))),
+    /** Loses the network for a moment, on which the open file is read again. */
+    async reconnect() {
+      requests.length = 0;
+      await app.network("offline");
+      await app.network("online");
+      assert.match(requests.join(), /read/);
+    },
     /** Holds back the answer to a save until the returned function is called. */
     holdSave() {
       let open = () => {};
@@ -626,4 +683,138 @@ test("the browser asks before it closes the tab only while there are unsaved edi
   await app.click("b.txt");
   await app.click("Discard changes");
   assert.equal(asks(), false);
+});
+
+const noAnswer = { status: 502, error: "studio did not answer in time" };
+
+for (const name of ["a.txt", "a.xlsx"]) {
+  const file = `here:${name}`;
+  const address = `/files?path=${name}`;
+
+  test(`${name}: a read that fails in the background leaves the editor and its edits`, async (context) => {
+    const app = await openApp(context, address);
+    await app.edit("edited");
+    app.refusals.set(file, noAnswer);
+    await app.reconnect();
+    assert.equal(app.editor(), "edited");
+    assert.match(app.alert() ?? "", /did not answer in time/);
+
+    app.files.set(file, "by an agent");
+    app.refusals.clear();
+    await app.click("Retry");
+    assert.equal(app.alert(), undefined);
+    assert.equal(app.editor(), "edited");
+
+    app.refusals.set(file, noAnswer);
+    await app.reconnect();
+    app.refusals.clear();
+    await app.click("Reload");
+    assert.equal(app.alert(), undefined);
+    assert.equal(app.editor(), "by an agent");
+  });
+
+  test(`${name}: Retry brings the new version in when nothing is unsaved`, async (context) => {
+    const app = await openApp(context, address);
+    app.refusals.set(file, noAnswer);
+    await app.reconnect();
+    app.files.set(file, "by an agent");
+    await app.click("Retry");
+    assert.equal(app.editor(), name);
+    assert.match(app.alert() ?? "", /did not answer in time/);
+
+    app.refusals.clear();
+    await app.click("Retry");
+    assert.equal(app.alert(), undefined);
+    assert.equal(app.editor(), "by an agent");
+  });
+
+  test(`${name}: a file that was never read has the error in place of the editor`, async (context) => {
+    const app = await openApp(context, "/files");
+    app.refusals.set(file, noAnswer);
+    await app.navigate(address);
+    assert.equal(app.editor(), undefined);
+    assert.equal(app.alert(), noAnswer.error);
+    app.refusals.clear();
+    await app.click("Retry");
+    assert.equal(app.alert(), undefined);
+    assert.equal(app.editor(), name);
+  });
+
+  test(`${name}: opens while the browser is offline, and is read again when it is not`, async (context) => {
+    const app = await openApp(context, "/files");
+    await app.network("offline");
+    await app.navigate(address);
+    assert.equal(app.editor(), name);
+    app.files.set(file, "by an agent");
+    await app.network("online");
+    assert.equal(app.editor(), "by an agent");
+  });
+}
+
+test("Retry reads the git state of the file again, too", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt");
+  app.refusals.set("here:a.txt", noAnswer);
+  await app.reconnect();
+  app.requests.length = 0;
+  await app.click("Retry");
+  assert.deepEqual(app.requests.sort(), ["git-base here:a.txt", "read here:a.txt"]);
+});
+
+for (const [what, address, original] of [
+  ["a comparison of two files", "/files?path=a.txt&compare=b.txt", "b.txt"],
+  ["a git revision", "/files?path=a.txt&ref=v1", "a.txt at v1"],
+]) {
+  test(`${what} opens while the browser is offline`, async (context) => {
+    const app = await openApp(context, "/files");
+    await app.network("offline");
+    await app.navigate(address);
+    assert.ok(app.diff()?.includes(original), app.diff() ?? "no diff");
+  });
+}
+
+test("other versions of a file can be compared while the browser is offline", async (context) => {
+  const app = await openApp(context, "/files");
+  await app.network("offline");
+  await app.navigate("/files?path=a.txt&ref=v1");
+  await app.compare("from", "git:v2");
+  assert.match(app.diff() ?? "", /a\.txt at v2/);
+  await app.compare("to", "git:HEAD");
+  assert.match(app.diff() ?? "", /a\.txt at HEAD/);
+});
+
+test("Undo on a file that has not loaded leaves the file before it alone", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt");
+  await app.edit("edited");
+  await app.press("s");
+  assert.equal(app.canUndo(), true);
+  app.refusals.set("here:b.txt", noAnswer);
+  await app.click("b.txt");
+  assert.equal(app.editor(), undefined);
+  assert.equal(app.canUndo(), false);
+  await app.press("z");
+  await app.go(-1);
+  assert.equal(app.editor(), "edited");
+});
+
+test("discarded edits stay away when the file opened next cannot be read", async (context) => {
+  const app = await openApp(context, "/files?path=a.txt");
+  await app.edit("edited");
+  app.refusals.set("here:b.txt", noAnswer);
+  await app.click("b.txt");
+  await app.click("Discard changes");
+  assert.equal(app.alert(), noAnswer.error);
+  await app.go(-1);
+  assert.equal(app.editor(), "a.txt");
+});
+
+test("a folder in the place of a file is only shown once the file has no unsaved edits", async (context) => {
+  const app = await openApp(context, "/files?path=notes");
+  await app.edit("edited");
+  app.refusals.set("here:notes", { status: 400, error: "not a file: notes" });
+  await app.reconnect();
+  assert.equal(app.editor(), "edited");
+  assert.match(app.alert() ?? "", /not a file/);
+  await app.edit("notes");
+  assert.equal(app.editor(), undefined);
+  assert.equal(app.alert(), undefined);
 });

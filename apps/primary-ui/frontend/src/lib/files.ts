@@ -156,6 +156,13 @@ export function fsSqliteSchemaKey(source: string | undefined, path: string, tabl
 }
 
 /**
+ * For the queries that read files. The panel answers them, from its own disk for the files of this
+ * machine, so they must not wait for the browser to have a network, as queries do by default. By
+ * itself, `always` would also end reading again on a reconnect, which a paired machine needs.
+ */
+export const fsReadOptions = { networkMode: "always", refetchOnReconnect: true } as const;
+
+/**
  * Normalize a store-relative path for display and URL state.
  * Converts backslashes, trims surrounding slashes, drops empty and `.` segments.
  * Returns `null` if the path contains `..` traversal segments so the UI never silently rewrites them.

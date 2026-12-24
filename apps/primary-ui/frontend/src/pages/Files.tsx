@@ -27,6 +27,7 @@ import {
   fsFileKey,
   fsGitBaseKey,
   fsGitLogKey,
+  fsReadOptions,
   isNotAFileError,
   parseLineHash,
   readStoreFile,
@@ -101,6 +102,7 @@ export function Files() {
     queryFn: ({ signal }) => readStoreFile(source, activePath, signal),
     enabled: Boolean(activePath) && !invalid && isTextKind,
     retry: false,
+    ...fsReadOptions,
   });
 
   const binaryQuery = useQuery({
@@ -108,6 +110,7 @@ export function Files() {
     queryFn: ({ signal }) => readStoreFileBinary(source, activePath, signal),
     enabled: Boolean(activePath) && !invalid && isBinaryKind,
     retry: false,
+    ...fsReadOptions,
   });
 
   const isDirectory =
@@ -120,6 +123,7 @@ export function Files() {
     queryFn: ({ signal }) => readStoreFile(source, comparePath ?? "", signal),
     enabled: Boolean(comparePath) && !invalid && isTextKind && activeMode === "diff",
     retry: false,
+    ...fsReadOptions,
   });
 
   const gitBaseQuery = useQuery({
@@ -128,6 +132,7 @@ export function Files() {
     enabled: Boolean(activePath) && !invalid && isTextKind && !isDirectory && !comparePath,
     staleTime: 10_000,
     retry: false,
+    ...fsReadOptions,
   });
 
   const gitBase = gitBaseQuery.data?.in_git ? gitBaseQuery.data : null;
@@ -144,6 +149,7 @@ export function Files() {
       Boolean(gitBase),
     staleTime: 15_000,
     retry: false,
+    ...fsReadOptions,
   });
 
   const buffers = useFileBuffers({
@@ -171,6 +177,8 @@ export function Files() {
   });
   if (source !== chosenSource && !buffers.dirty) setSource(chosenSource);
   const guard = useUnsavedGuard({ dirty: buffers.dirty, path: activePath, source, chosenSource });
+  // Unsaved edits stay on the page even when a folder has taken the place of their file.
+  const showsFolder = isDirectory && !buffers.dirty;
 
   function handleModeChange(next: FileViewMode) {
     if (!support[next]) return;
@@ -210,6 +218,7 @@ export function Files() {
       Boolean(fromGitRef),
     staleTime: 10_000,
     retry: false,
+    ...fsReadOptions,
   });
 
   const toGitQuery = useQuery({
@@ -225,6 +234,7 @@ export function Files() {
       Boolean(toGitRef),
     staleTime: 10_000,
     retry: false,
+    ...fsReadOptions,
   });
 
   useEffect(() => {
@@ -284,11 +294,8 @@ export function Files() {
     onRedo: buffers.handleRedo,
   });
 
-  const isFetching = isTextKind
-    ? fileQuery.isFetching
-    : isBinaryKind
-      ? binaryQuery.isFetching
-      : false;
+  // A SQLite file has none, as its viewer does the reading.
+  const read = isTextKind ? fileQuery : isBinaryKind ? binaryQuery : null;
 
   if (invalid) return <InvalidFilePathView />;
   if (!activePath) {
@@ -304,7 +311,7 @@ export function Files() {
       <FilesHeader
         source={source}
         activePath={activePath}
-        isDirectory={isDirectory}
+        isDirectory={showsFolder}
         isBinaryKind={isBinaryKind}
         isSqliteKind={isSqliteKind}
         fileKind={fileKind}
@@ -318,19 +325,21 @@ export function Files() {
         isEditableMode={isEditableMode}
         canUndo={buffers.canUndo}
         canRedo={buffers.canRedo}
-        isFetching={isFetching}
+        isFetching={read?.isFetching ?? false}
         saving={buffers.saving}
+        readError={read?.isRefetchError && !showsFolder ? read.error.message : null}
         saveError={buffers.saveError}
         keptAs={buffers.keptAs}
         onModeChange={handleModeChange}
         onUndo={buffers.handleUndo}
         onRedo={buffers.handleRedo}
         onReload={() => void buffers.handleReload()}
+        onRetry={() => void buffers.handleRetry()}
         onSave={() => void buffers.handleSave()}
         onDismissKept={buffers.dismissKept}
       />
 
-      {isDirectory ? (
+      {showsFolder ? (
         <DirectoryView
           source={source}
           dir={activePath}
@@ -338,27 +347,21 @@ export function Files() {
         />
       ) : isSqliteKind ? (
         <SqliteViewer source={source} path={activePath} mode={activeMode} />
-      ) : (isTextKind && fileQuery.isPending) ||
-        (isBinaryKind && binaryQuery.isPending) ||
-        buffers.docxDecoding ||
-        buffers.pptxDecoding ? (
+      ) : read?.isPending || buffers.docxDecoding || buffers.pptxDecoding ? (
         <PageLoader label="Loading file…" />
-      ) : (isTextKind && fileQuery.isError) ||
-        (isBinaryKind && binaryQuery.isError) ||
-        buffers.docxDecodeError ||
-        buffers.pptxDecodeError ? (
+      ) : read?.isLoadingError || buffers.docxDecodeError || buffers.pptxDecodeError ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
           <p role="alert" className="text-destructive max-w-md text-sm">
             {buffers.docxDecodeError ??
               buffers.pptxDecodeError ??
-              (isTextKind ? fileQuery.error?.message : binaryQuery.error?.message) ??
+              read?.error?.message ??
               "Could not open file."}
           </p>
           <Button
             type="button"
             size="sm"
             variant="outline"
-            onClick={() => void buffers.handleReload()}
+            onClick={() => void buffers.handleRetry()}
           >
             Retry
           </Button>
