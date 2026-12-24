@@ -1,6 +1,6 @@
 /**
  * The describe harness: import a workflow file and print its `on`, `input`, and `output` exports
- * as JSON, nothing else.
+ * as JSON, nothing else. What the file itself prints as it loads goes to stderr.
  *
  * Run as `bun run describe.ts <path-to-workflow-file>` by `crate::describe`. Deliberately the
  * *only* thing this does — it must never evaluate `workflow(...)`'s function body, since at
@@ -13,7 +13,11 @@
  * overwritten on the next start.
  */
 
+import * as client from "@adi/workflows";
 import { z } from "zod";
+
+// Optional for the same reason as in `run.ts`.
+const stdout = client.claimStdout?.() ?? process.stdout;
 
 const file = process.argv[2];
 if (!file) {
@@ -27,7 +31,7 @@ try {
   const on = Array.isArray(raw) ? raw : raw ? [raw] : [];
   const inputSchema = mod.input ? z.toJSONSchema(mod.input) : null;
   const outputSchema = mod.output ? z.toJSONSchema(mod.output) : null;
-  process.stdout.write(JSON.stringify({ on, inputSchema, outputSchema }));
+  stdout.write(JSON.stringify({ on, inputSchema, outputSchema }));
 } catch (err) {
   console.error(String(err instanceof Error ? (err.stack ?? err.message) : err));
   process.exit(1);

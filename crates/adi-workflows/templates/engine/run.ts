@@ -1,8 +1,8 @@
 /**
  * The execution harness: one `bun` process per attempt, piping `ctx` checkpoints to the Rust host
  * over stdin/stdout as line-delimited JSON (see `@adi/workflows`' `createCtx` for the wire
- * protocol). Spawned — not detached, the host waits on it — by `crate::attempt`, once per
- * attempt, never per checkpoint.
+ * protocol). Whatever a workflow prints goes to stderr instead (`claimStdout`). Spawned — not
+ * detached, the host waits on it — by `crate::attempt`, once per attempt, never per checkpoint.
  *
  * `argv`: `[modulePath, inputJson]` — `modulePath` is the *pinned*, content-addressed copy of the
  * workflow file (never the live path: see `crate::pin`), `inputJson` the run's input, or empty
@@ -21,10 +21,16 @@
  * overwritten on the next start.
  */
 
-import { Suspend, TaskGaveUp, createCtx } from "@adi/workflows";
+import * as client from "@adi/workflows";
+
+const { Suspend, TaskGaveUp, createCtx } = client;
+
+// A client that an older build has seeded does not have `claimStdout`. It writes its requests to
+// `process.stdout`, which then has to stay what it is.
+const stdout = client.claimStdout?.() ?? process.stdout;
 
 function done(message: Record<string, unknown>): never {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+  stdout.write(`${JSON.stringify(message)}\n`);
   process.exit(0);
 }
 

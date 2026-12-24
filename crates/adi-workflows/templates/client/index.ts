@@ -168,6 +168,32 @@ export class Suspend extends Error {
   }
 }
 
+/** The process's real stdout, once [`claimStdout`] has put stderr in its place. */
+let claimed: typeof process.stdout | undefined;
+
+/** Keep stdout for what the host is to read there, and send whatever else this process prints to
+ * stderr. For the two harnesses (`run.ts` and `describe.ts`), before they import a workflow file: a
+ * `console.log` in the file, or in anything it imports, would otherwise be a line of the protocol.
+ * Returns the real stdout.
+ *
+ * Out of its reach is a program that a workflow starts with the stdout it inherits. The host passes
+ * over what such a program prints. */
+export function claimStdout(): typeof process.stdout {
+  if (!claimed) {
+    claimed = process.stdout;
+    const { stderr } = process;
+    // Bun's own `console` writes to descriptor 1 whatever `process.stdout` is, and it blocks while
+    // a pipe is full, so that a workflow that logs a lot would hang wherever the host does not read
+    // stderr as it comes. A stream buffers instead.
+    Object.assign(console, new console.Console(stderr), {
+      write: (...chunks: (string | Uint8Array)[]) => chunks.forEach((chunk) => stderr.write(chunk)),
+    });
+    Object.assign(process, { stdout: stderr });
+    Object.assign(Bun, { stdout: Bun.stderr });
+  }
+  return claimed;
+}
+
 /** One line of newline-delimited JSON read from the host, lazily — nothing here touches stdin
  * until a `ctx` checkpoint actually awaits one, so importing this module to merely `describe` a
  * workflow file (stdin closed, never read) never blocks on it. */
@@ -207,7 +233,7 @@ export function createCtx(opts: { runId: string; dir: string; slot: string }): C
    * does not multiplex, by design — a workflow with two independent checkpoints runs them in
    * two separate `await`s, which replay handles exactly as well. */
   async function rpc(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-    process.stdout.write(`${JSON.stringify(request)}\n`);
+    (claimed ?? process.stdout).write(`${JSON.stringify(request)}\n`);
     const { value, done } = await lines.next();
     if (done) {
       throw new Error("the host closed its side of the connection before replying");

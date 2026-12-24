@@ -272,8 +272,8 @@ impl Attempt {
         });
 
         let mut ended = loop {
-            // Bytes, not a `String`: a body can put anything on this pipe, and a line that is not
-            // even UTF-8 has to fail the parse below like any other stray one.
+            // Bytes, not a `String`: a program that the body starts can put anything on this pipe,
+            // and what it puts there need not be UTF-8.
             let mut line = Vec::new();
             match stdout.read_until(b'\n', &mut line) {
                 Ok(0) => break Ok(Outcome::Crashed(String::new())),
@@ -286,8 +286,9 @@ impl Attempt {
                     break Ok(Outcome::Crashed(String::new()));
                 }
             }
-            let request: Request = match serde_json::from_slice(line.trim_ascii()) {
-                Ok(r) => r,
+            let request = match Request::read(&line) {
+                Ok(Some(request)) => request,
+                Ok(None) => continue,
                 Err(e) => {
                     break Ok(Outcome::Failed(format!(
                         "couldn't parse a line from the run harness: {e} (line: {})",
@@ -2067,44 +2068,154 @@ mod tests {
         }
     }
 
-    /// The other way the relay loop ends without a reply: a stdout line that isn't the protocol.
-    /// The harness carries on to its next checkpoint and waits there for an answer the host,
-    /// having already failed the attempt, will never send. This body also swallows a failed
-    /// reply and idles past the bound, so closing its stdin would not end it in time either —
-    /// only killing it does.
+    /// The other way the relay loop ends without a reply: a request the host cannot read. The
+    /// harness carries on to its next checkpoint and waits there for an answer the host, having
+    /// already failed the attempt, will never send. This body also swallows a failed reply and
+    /// idles past the bound, so closing its stdin would not end it in time either — only killing
+    /// it does.
     #[test]
-    fn a_stray_stdout_line_fails_the_attempt_instead_of_hanging_it() {
-        for (tag, stray, quoted) in [
-            ("stray-text", r#""not the protocol\n""#, "not the protocol"),
-            // Latin-1: no text to a reader that expects UTF-8.
-            (
-                "stray-bytes",
-                "new Uint8Array([0xe9, 0x74, 0xe9, 0x0a])",
-                "\u{fffd}t\u{fffd}",
+    fn a_request_that_does_not_parse_fails_the_attempt_instead_of_hanging_it() {
+        let outcome = outcome_of_one_attempt(
+            "unreadable-request",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             import { writeSync } from \"node:fs\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {\n\
+             \x20 writeSync(1, '{\"type\":\"levitate\",\"key\":\"up\"}\\n');\n\
+             \x20 await ctx.step({ key: \"after\", fn: () => 1 }).catch(() => {});\n\
+             \x20 await Bun.sleep(60_000);\n\
+             \x20 return {};\n\
+             });\n",
+        );
+        match outcome {
+            Outcome::Failed(reason) => assert!(
+                reason.contains("couldn't parse a line from the run harness")
+                    && reason.contains("\"key\":\"up\""),
+                "unexpected reason: {reason}"
             ),
-        ] {
-            let outcome = outcome_of_one_attempt(
-                tag,
-                &format!(
-                    "import {{ manual, workflow }} from \"@adi/workflows\";\n\
-                     export const on = manual();\n\
-                     export default workflow(async (ctx, input) => {{\n\
-                     \x20 process.stdout.write({stray});\n\
-                     \x20 await ctx.step({{ key: \"after\", fn: () => 1 }}).catch(() => {{}});\n\
-                     \x20 await Bun.sleep(60_000);\n\
-                     \x20 return {{}};\n\
-                     }});\n"
-                ),
-            );
-            match outcome {
-                Outcome::Failed(reason) => assert!(
-                    reason.contains("couldn't parse a line from the run harness")
-                        && reason.contains(quoted),
-                    "{tag}: unexpected reason: {reason}"
-                ),
-                other => panic!("{tag}: expected Failed quoting the stray line, got {other:?}"),
-            }
+            other => panic!("expected Failed quoting the request, got {other:?}"),
         }
+    }
+
+    /// A body that prints in every way it has of its own, as it loads and around its steps, and
+    /// then goes on with `end`. One line looks just like the message that ends an attempt, and one
+    /// is left open when the next request is due.
+    fn chatty(end: &str) -> String {
+        format!(
+            "import {{ manual, workflow }} from \"@adi/workflows\";\n\
+             import {{ stdout }} from \"node:process\";\n\
+             console.log(\"loading\");\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {{\n\
+             \x20 console.info(\"in the body\");\n\
+             \x20 const a = await ctx.step({{ key: \"a\", fn: () => {{ console.debug(\"in a step\"); return 1; }} }});\n\
+             \x20 console.log(JSON.stringify({{ type: \"result\", value: \"printed\" }}));\n\
+             \x20 console.write(\"console.write\\n\");\n\
+             \x20 await Bun.write(Bun.stdout, \"Bun.stdout\\n\");\n\
+             \x20 stdout.write(\"node:process\\n\");\n\
+             \x20 process.stdout.write(\"left open\");\n\
+             \x20 const b = await ctx.step({{ key: \"b\", fn: () => 2 }});\n\
+             \x20 {end}\n\
+             }});\n"
+        )
+    }
+
+    #[test]
+    fn a_workflow_may_print_what_it_likes() {
+        // More than a pipe holds, and nobody reads it while the attempt runs.
+        let end = "console.log(\"x\".repeat(100_000)); return { a, b };";
+        assert_eq!(
+            outcome_of_one_attempt("prints", &chatty(end)),
+            Outcome::Completed(json!({"a": 1, "b": 2}))
+        );
+        // An attempt without a last message is a crash, and that is reported with its stderr.
+        assert_eq!(
+            outcome_of_one_attempt("prints-and-dies", &chatty("process.exit(1);")),
+            Outcome::Crashed(
+                "loading\n\
+                 in the body\n\
+                 in a step\n\
+                 {\"type\":\"result\",\"value\":\"printed\"}\n\
+                 console.write\n\
+                 Bun.stdout\n\
+                 node:process\n\
+                 left open"
+                    .to_string()
+            )
+        );
+    }
+
+    /// The harness has no say over a program that inherits its stdout, which is what Bun's shell
+    /// gives one by default, nor over a write to the descriptor itself.
+    #[test]
+    fn output_the_harness_cannot_keep_off_its_stdout_is_not_taken_for_a_request() {
+        let outcome = outcome_of_one_attempt(
+            "inherited-stdout",
+            "import { $ } from \"bun\";\n\
+             import { manual, workflow } from \"@adi/workflows\";\n\
+             import { writeSync } from \"node:fs\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {\n\
+             \x20 const a = await ctx.step({ key: \"a\", fn: async () => { await $`echo pushed`; return 1; } });\n\
+             \x20 // Latin-1: no text to a reader that expects UTF-8.\n\
+             \x20 writeSync(1, new Uint8Array([0xe9, 0x74, 0xe9, 0x0a]));\n\
+             \x20 writeSync(1, \"a line left open\");\n\
+             \x20 const b = await ctx.step({ key: \"b\", fn: () => 2 });\n\
+             \x20 return { a, b };\n\
+             });\n",
+        );
+        assert_eq!(outcome, Outcome::Completed(json!({"a": 1, "b": 2})));
+    }
+
+    /// The client and the harness are two files, and an older build that starts on the same store
+    /// puts its own back one after the other. Its client cannot claim stdout, and writes its
+    /// requests to `process.stdout`.
+    #[test]
+    fn a_run_completes_with_a_client_older_than_its_harness() {
+        let config = scratch("older-client");
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        let client = config.root().join("node_modules/@adi/workflows/index.ts");
+        let seeded = std::fs::read_to_string(&client).expect("the seeded client");
+        let older = seeded.replace("export function claimStdout", "function claimStdout");
+        assert_ne!(older, seeded);
+        std::fs::write(&client, older).expect("an older client");
+        write_workflow(
+            &config,
+            "plain.ts",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {\n\
+             \x20 return { a: await ctx.step({ key: \"a\", fn: () => 1 }) };\n\
+             });\n",
+        );
+
+        engine
+            .start_manual("plain", &json!({}), "req-1")
+            .expect("start");
+        assert_eq!(
+            engine.run_tick()[0].outcome,
+            Outcome::Completed(json!({"a": 1}))
+        );
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// The describe harness gives its answer on stdout as well.
+    #[test]
+    fn a_file_that_prints_as_it_loads_can_be_described() {
+        let config = scratch("describe-prints");
+        crate::describe::bootstrap(&config).expect("bootstrap");
+        write_workflow(
+            &config,
+            "loud.ts",
+            "import { manual } from \"@adi/workflows\";\n\
+             console.log(\"loading\");\n\
+             export const on = manual();\n",
+        );
+        let file = config.module("workflows").dir().join("loud.ts");
+        let shape = crate::describe::describe(&config, &file).expect("describe");
+        assert_eq!(shape.on, [crate::describe::TriggerDef::Manual]);
+        std::fs::remove_dir_all(config.root()).ok();
     }
 
     /// The reply cannot be written once the harness has closed its stdin, yet the harness lives on

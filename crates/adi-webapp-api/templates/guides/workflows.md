@@ -81,6 +81,17 @@ process dies after its own effect lands but before the save does — check-befor
 only act if the thing it would do hasn't happened) or a dedupe key (stamp an id on the side effect
 itself, and refuse to repeat one already stamped) are both fine; assuming "ran once" is not.
 
+## What a workflow prints
+
+`console.log` is safe anywhere, in the workflow file and in whatever it imports, but nothing keeps
+what it prints. It goes to the stderr of that attempt's `bun` process, which the engine reads only
+once the process has crashed (see below), to say why. To look at a value later, return it from a
+`ctx.step`: the run's timeline in the panel shows what every step returned. Or write it to a file in
+`ctx.dir`. A line outside a step is printed again on every attempt.
+
+What a command that a step runs prints to stdout is dropped altogether. If you need it, take it from
+the command: `` await $`…`.text() `` with Bun's `$`.
+
 ## A crashed attempt is retried, not failed
 
 Only something your workflow's own code does — a thrown error, an uncaught `TaskGaveUp`, your
