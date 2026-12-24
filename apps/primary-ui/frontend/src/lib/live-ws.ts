@@ -236,6 +236,16 @@ export function useLiveConnected(): boolean {
 }
 
 /**
+ * How often `useLiveGraphql` looks again at a node it found to have no GraphQL. A look only reads
+ * the caches until `NODE_VERSION_TTL_MS` is over; the first one after that asks the node.
+ *
+ * It must not divide that TTL. `/api/ws` keeps the last answer of a dropped watch for the same ten
+ * minutes (`LINGER` in `crates/adi-app/src/live.rs`) and replays it to the next subscriber, so a
+ * look at the moment the mark lapses reads the old refusal back and marks the node again.
+ */
+const REMOTE_RECHECK_MS = 45_000;
+
+/**
  * Subscribe a TanStack Query cache entry to live server-pushed updates over `/api/ws`
  * for a read-only GraphQL document. Returns `true` while live push is active so callers
  * can disable HTTP `refetchInterval` polling and fall back automatically if disconnected.
@@ -259,6 +269,7 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
     if (cached === false) return "unsupported";
     return "checking";
   });
+  const [recheck, setRecheck] = useState(0);
 
   const transformRef = useRef(transform);
   transformRef.current = transform;
@@ -298,7 +309,13 @@ export function useLiveGraphql<TResult, TVariables, TData>(options: {
     return () => {
       cancelled = true;
     };
-  }, [source]);
+  }, [source, recheck]);
+
+  useEffect(() => {
+    if (remoteState !== "unsupported") return;
+    const timer = setInterval(() => setRecheck((count) => count + 1), REMOTE_RECHECK_MS);
+    return () => clearInterval(timer);
+  }, [remoteState]);
 
   const body = useMemo(() => {
     const query = document.toString();
