@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import {
   addAppToFolder,
@@ -8,6 +8,13 @@ import {
   deleteFolder,
   folderItemKey,
   hideAppKey,
+  HOME_BG_IMAGE_KEY,
+  HOME_CUSTOM_NAMES_KEY,
+  HOME_CUSTOM_SHORTCUTS_KEY,
+  HOME_FOLDERS_KEY,
+  HOME_HIDDEN_APPS_KEY,
+  HOME_LAYOUT_KEY,
+  HOME_ORDER_KEY,
   moveAppToCell,
   readBackgroundImage,
   readCustomNames,
@@ -61,6 +68,28 @@ export function useHomeLayoutActions() {
   const [showHidden, setShowHidden] = useState(false);
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
   const [justCreatedFolderId, setJustCreatedFolderId] = useState<string | null>(null);
+
+  // The actions below store whole lists computed from this state, so a list that missed another
+  // tab's change would erase it. Computing them from storage instead would undo, on screen, any
+  // earlier change whose write failed (quota, private mode).
+  useEffect(() => {
+    const follow = (event: StorageEvent) => {
+      const changed = (key: string) => event.key === key || event.key === null;
+      if (changed(HOME_LAYOUT_KEY)) setSavedPositions(readFreeformPositions());
+      if (changed(HOME_ORDER_KEY)) setSavedOrder(readFreeformOrder());
+      if (changed(HOME_FOLDERS_KEY)) setFolders(readFreeformFolders());
+      if (changed(HOME_CUSTOM_SHORTCUTS_KEY)) setCustomShortcuts(readCustomShortcuts());
+      if (changed(HOME_CUSTOM_NAMES_KEY)) setCustomNames(readCustomNames());
+      if (changed(HOME_HIDDEN_APPS_KEY)) {
+        const hidden = readHiddenApps();
+        setHiddenApps(hidden);
+        if (hidden.length === 0) setShowHidden(false);
+      }
+      if (changed(HOME_BG_IMAGE_KEY)) setBackgroundImage(readBackgroundImage());
+    };
+    window.addEventListener("storage", follow);
+    return () => window.removeEventListener("storage", follow);
+  }, []);
 
   const hasCustomLayout = Object.keys(savedPositions).length > 0 || savedOrder.length > 0;
 
