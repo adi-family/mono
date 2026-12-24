@@ -86,17 +86,19 @@ fn save(map: &PortMap) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::in_a_home_of_its_own;
     use super::*;
 
-    /// One test rather than three, because each would have to point `$HOME` at its own store and
-    /// the environment is process-wide: run in parallel, they would race for it and the failure
-    /// would look like a port bug rather than a test bug.
+    /// Alone in its process for the port's sake as well as the store's. A process that another
+    /// test starts holds a copy of every socket open here until its program is loaded, and a port
+    /// given up in that moment is still taken.
     #[tokio::test]
     async fn a_recorded_port_comes_back_and_a_taken_one_gives_way() {
-        let home = std::env::temp_dir().join(format!("adi-ios-ports-{}", std::process::id()));
-        // SAFETY: set once, before the first store access, on the only test in this crate that
-        // reads `$HOME`.
-        unsafe { std::env::set_var("HOME", &home) };
+        if !in_a_home_of_its_own(
+            "viewer::ports::tests::a_recorded_port_comes_back_and_a_taken_one_gives_way",
+        ) {
+            return;
+        }
 
         // The property the module exists for: a relaunch presents the same origin.
         let first = bind_stable("laptop-b", "app").await.expect("first bind");
@@ -121,7 +123,5 @@ mod tests {
             port,
             "the fallback must not collide with the live listener"
         );
-
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

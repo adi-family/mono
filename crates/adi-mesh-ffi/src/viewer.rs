@@ -1659,6 +1659,31 @@ mod tests {
         .await;
     }
 
+    /// Whether the test called `name` may run its body here: in a process with a home of its own.
+    ///
+    /// The store is under `$HOME`, which belongs to the whole process, and a test that uses the
+    /// store must not reach the developer's. So the test is started again, alone and with a new
+    /// home, and the answer is `true` there. Here it is `false`, once that run has passed.
+    pub(super) fn in_a_home_of_its_own(name: &str) -> bool {
+        const ALONE: &str = "ADI_MESH_FFI_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let home = tempfile::tempdir().expect("a temp home");
+        let ran = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", name])
+            .env(ALONE, "1")
+            .env("HOME", home.path())
+            // An absolute one, from the developer's shell, would lead out of that home.
+            .env("ADI_DIR", ".adi")
+            .output()
+            .expect("the test starts again");
+        let said = String::from_utf8_lossy(&ran.stdout);
+        // The count too: a name that matches no test is a success with none run.
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        false
+    }
+
     // -----------------------------------------------------------------------------------
     // Reconnecting
     // -----------------------------------------------------------------------------------
@@ -1946,27 +1971,11 @@ mod tests {
 
     /// A reinstalled machine has a new key. It is forgotten, and paired again under the name it had:
     /// its ports must lead to nobody in between, and to the new machine afterwards.
-    ///
-    /// [`Viewer::open`] and [`Viewer::forget`] use the store under `$HOME`, and that belongs to the
-    /// whole process. So the body runs in one of its own: this test, started again with a new home.
     #[test]
     fn a_port_follows_its_machine_s_name_through_a_forget_and_a_new_pairing() {
-        const NAME: &str =
-            "viewer::tests::a_port_follows_its_machine_s_name_through_a_forget_and_a_new_pairing";
-        const ALONE: &str = "ADI_MESH_FFI_TEST_ALONE";
-        if std::env::var_os(ALONE).is_none() {
-            let home = tempfile::tempdir().expect("a temp home");
-            let ran = std::process::Command::new(std::env::current_exe().expect("this binary"))
-                .args(["--exact", NAME])
-                .env(ALONE, "1")
-                .env("HOME", home.path())
-                // An absolute one, from the developer's shell, would lead out of that home.
-                .env("ADI_DIR", ".adi")
-                .output()
-                .expect("the test starts again");
-            let said = String::from_utf8_lossy(&ran.stdout);
-            // The count too: a name that matches no test is a success with none run.
-            assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        if !in_a_home_of_its_own(
+            "viewer::tests::a_port_follows_its_machine_s_name_through_a_forget_and_a_new_pairing",
+        ) {
             return;
         }
 
