@@ -1,6 +1,6 @@
 //! Following this machine across networks: re-publishing its ticket, getting the pool off the
-//! relay, and noticing a UDP socket that did not survive, when the network under a long-lived
-//! daemon changes.
+//! relay and out of its backoff, and noticing a UDP socket that did not survive, when the network
+//! under a long-lived daemon changes.
 //!
 //! The daemon binds one endpoint for the whole life of the process (the control panel's, which is
 //! days), and the gateway keeps one pooled connection per peer for as long as it stays open. Both
@@ -23,7 +23,7 @@
 //! What iroh does not do is anything outside the endpoint: the published ticket is ours, written
 //! once, and in the field the in-place re-hole-punch on a days-old connection did not bring the
 //! direct path back where a new connection did. Nor does it try again when a bind fails. So this
-//! module adds the three things that were missing, and nothing else:
+//! module adds the four things that were missing, and nothing else:
 //!
 //! 1. **The ticket follows the address.** [`Endpoint::watch_addr`] is iroh's own answer to "what
 //!    are my addresses now", fed by that monitor *and* by its periodic re-discovery — so it moves
@@ -33,7 +33,12 @@
 //!    change is dropped from the pool ([`Gateway::retire_relayed`]), and the next request dials
 //!    fresh. The grace is iroh's chance to fix it in place first; a connection that went direct in
 //!    the meantime is left alone.
-//! 3. **A UDP socket that stayed closed is reported.** Observed 2026-12-20: binding the IPv4 socket
+//! 3. **Dials that failed before a move stop counting.** The pool refuses a peer it could not dial,
+//!    for up to half a minute at a time, and while this machine is offline that is every peer it is
+//!    asked for. Observed 2026-12-14: one was still refused 24 s after the direct addresses had
+//!    changed. So a move clears the backoff ([`Gateway::clear_backoff`]), and the next request
+//!    dials. When the move was the network going away, the backoff merely starts over.
+//! 4. **A UDP socket that stayed closed is reported.** Observed 2026-12-20: binding the IPv4 socket
 //!    again hit `AddrInUse`, and the mesh ran over the relay alone for 5.5 hours, under a ticket
 //!    whose direct addresses nothing answered, until the next major change happened to bind it.
 //!    iroh has no call that reopens a socket, so this module can only notice ([`watch_udp`]): it
@@ -183,6 +188,7 @@ pub async fn follow(
                 let now = Instant::now();
                 if moved(&published, &current) {
                     info!(addrs = ?current.addrs, "roam: this machine's direct addresses changed");
+                    gateway.clear_backoff();
                     endpoint.network_change().await;
                     next = Recycle::after_move(now);
                 }

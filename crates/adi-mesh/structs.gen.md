@@ -442,6 +442,7 @@ pub struct Pool<D: Dialer> {
     cap: Duration,
     peers: SyncMutex<HashMap<EndpointId, Arc<Slot<D::Conn>>>>,
     wake: WakeDetector,
+    epoch: AtomicU64,
 }
 ```
 
@@ -465,6 +466,7 @@ struct SlotState<C> {
     dialled_at: Instant,
     failures: u32,
     retry_after: Option<Instant>,
+    epoch: u64,
 }
 ```
 

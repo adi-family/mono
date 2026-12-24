@@ -77,6 +77,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex as SyncMutex, PoisonError, RwLock};
 use std::time::{Duration, Instant as StdInstant, SystemTime};
 
@@ -541,6 +542,11 @@ impl Gateway {
     /// [`Pool::retire_all`] on the calling side's pool, for wake recovery (`roam.rs`) to drive.
     pub fn retire_all(&self) -> usize {
         self.pool.retire_all()
+    }
+
+    /// [`Pool::clear_backoff`] on the calling side's pool, for the daemon's network-change follower (`roam.rs`) to drive.
+    pub fn clear_backoff(&self) {
+        self.pool.clear_backoff();
     }
 }
 
@@ -1409,6 +1415,8 @@ pub struct Pool<D: Dialer> {
     cap: Duration,
     peers: SyncMutex<HashMap<EndpointId, Arc<Slot<D::Conn>>>>,
     wake: WakeDetector,
+    /// Moved on by [`Pool::clear_backoff`]. A failed dial counts only in the epoch it began in.
+    epoch: AtomicU64,
 }
 
 /// One peer's slot. The lock is `tokio`'s because it is held across the dial.
@@ -1426,6 +1434,8 @@ struct SlotState<C> {
     failures: u32,
     /// When the next dial may be attempted, after a failure.
     retry_after: Option<Instant>,
+    /// The [`Pool::epoch`] that `failures` and `retry_after` belong to.
+    epoch: u64,
 }
 
 impl<C> Default for Slot<C> {
@@ -1436,6 +1446,7 @@ impl<C> Default for Slot<C> {
                 dialled_at: Instant::now(),
                 failures: 0,
                 retry_after: None,
+                epoch: 0,
             }),
         }
     }
@@ -1457,6 +1468,7 @@ impl<D: Dialer> Pool<D> {
             cap,
             peers: SyncMutex::new(HashMap::new()),
             wake: WakeDetector::new(),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -1504,6 +1516,12 @@ impl<D: Dialer> Pool<D> {
             state.conn = None;
         }
 
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        if state.epoch != epoch {
+            state.epoch = epoch;
+            state.failures = 0;
+            state.retry_after = None;
+        }
         if let Some(at) = state.retry_after
             && let Some(left) = at.checked_duration_since(Instant::now())
         {
@@ -1553,12 +1571,14 @@ impl<D: Dialer> Pool<D> {
         false
     }
 
-    /// Retire every pooled connection regardless of path (e.g. after system sleep/wake), and clear
-    /// backoff so peers that failed while going to sleep can be dialled immediately.
+    /// Retire every pooled connection regardless of path (e.g. after system sleep/wake), and
+    /// [clear backoff](Self::clear_backoff) so peers that failed while going to sleep can be
+    /// dialled immediately.
     ///
     /// Like [`Pool::retire_relayed`], connections are dropped from the pool rather than forcibly
     /// closed, and slots whose lock is currently held (actively dialling) are skipped.
     pub fn retire_all(&self) -> usize {
+        self.clear_backoff();
         let slots: Vec<_> = {
             let peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
             peers.values().cloned().collect()
@@ -1571,10 +1591,17 @@ impl<D: Dialer> Pool<D> {
             if state.conn.take().is_some() {
                 retired += 1;
             }
-            state.failures = 0;
-            state.retry_after = None;
         }
         retired
+    }
+
+    /// Let the next request for any peer dial it, whatever became of the dials before: they say
+    /// nothing about the network this machine is on now. Pooled connections are not touched.
+    ///
+    /// The slots are not reset one by one, because a dial in flight holds its slot's lock. It can
+    /// take half a minute to fail, and would then go on from the old count.
+    pub fn clear_backoff(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Drop every pooled connection that is relay-only and was dialled before `dialled_before`,
@@ -3660,6 +3687,144 @@ mod tests {
         assert_eq!(pool.retire_relayed(Instant::now()), 0, "nothing pooled");
         assert!(pool.get(peer).await.is_err(), "still backing off");
         assert_eq!(pool.dialer.count(), 1);
+    }
+
+    /// A backoff that no test outlasts.
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    #[tokio::test]
+    async fn clear_backoff_calls_off_the_wait_and_keeps_the_connections() {
+        let mut pool = Pool::with_backoff(CountingDialer::default(), HOUR, HOUR);
+        let (healthy, failing) = (some_key(), some_key());
+        let first = pool.get(healthy).await.expect("dialled");
+        pool.dialer.fail = true;
+        assert!(pool.get(failing).await.is_err(), "the dial fails");
+        let refusal = pool.get(failing).await.expect_err("in backoff").to_string();
+        assert!(refusal.starts_with("not dialling"), "{refusal}");
+
+        pool.dialer.fail = false;
+        pool.clear_backoff();
+        pool.get(failing).await.expect("dialled at once");
+        let still = pool.get(healthy).await.expect("reused");
+        assert!(Arc::ptr_eq(&still, &first));
+        assert_eq!(pool.dialer.count(), 3);
+    }
+
+    /// A dial can take half a minute to fail, so a move or a wake finds some in flight. Those began
+    /// on the old network as well, and must not bring back the wait that was just called off.
+    #[tokio::test]
+    async fn a_dial_in_flight_when_the_backoff_is_cleared_does_not_bring_it_back() {
+        for wake in [false, true] {
+            let dialer = CountingDialer {
+                fail: true,
+                delay: Duration::from_millis(20),
+                ..CountingDialer::default()
+            };
+            let pool = Pool::with_backoff(dialer, HOUR, HOUR);
+            let peer = some_key();
+            let (in_flight, ()) = tokio::join!(pool.get(peer), async {
+                while pool.dialer.count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                if wake {
+                    pool.retire_all();
+                } else {
+                    pool.clear_backoff();
+                }
+            });
+            assert!(in_flight.is_err());
+
+            let next = pool.get(peer).await.expect_err("it fails too").to_string();
+            assert!(next.starts_with("dialling"), "wake: {wake}, {next}");
+            let refusal = pool.get(peer).await.expect_err("in backoff").to_string();
+            assert!(
+                refusal.starts_with("not dialling"),
+                "a dial that began since then counts: {refusal}"
+            );
+        }
+    }
+
+    /// Whether the test called `name` may run its body here: in a process with a home of its own.
+    ///
+    /// `crate::roam::follow` publishes a ticket under `$HOME`, where the one of the developer's
+    /// running daemon is, and `$HOME` belongs to the whole process. So the test is started again,
+    /// alone and with a new home, and the answer is `true` there. Here it is `false`, once that
+    /// run has passed.
+    fn in_a_home_of_its_own(name: &str) -> bool {
+        const ALONE: &str = "ADI_MESH_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let home = std::env::temp_dir().join(format!(
+            "adi-mesh-home-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("a temp home");
+        let ran = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", name])
+            .env(ALONE, "1")
+            .env("HOME", &home)
+            // An absolute one, from the developer's shell, would lead out of that home.
+            .env("ADI_DIR", ".adi")
+            .output();
+        let _ = std::fs::remove_dir_all(&home);
+        let ran = ran.expect("the test starts again");
+        let said = String::from_utf8_lossy(&ran.stdout);
+        // The count too: a name that matches no test is a success with none run.
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        false
+    }
+
+    /// The daemon's own follower, over an endpoint whose address changes while a peer is in
+    /// backoff: what failed on the old network is no reason to refuse the peer on the new one.
+    #[tokio::test]
+    async fn a_change_of_network_ends_the_backoff() {
+        if !in_a_home_of_its_own("gateway::tests::a_change_of_network_ends_the_backoff") {
+            return;
+        }
+        let endpoint = loopback_endpoint(None).await;
+        let mut gateway = Gateway::new(endpoint.clone());
+        gateway.pool = Pool::with_backoff(IrohDialer::new(endpoint.clone()), HOUR, HOUR);
+        let gateway = Arc::new(gateway);
+        let peer = some_key();
+        let ask = || async {
+            let answer = gateway.pool.get(peer).await;
+            answer.expect_err("nobody knows its address").to_string()
+        };
+        assert!(ask().await.starts_with("dialling"));
+        assert!(ask().await.starts_with("not dialling"));
+
+        let (_running, shutdown) = watch::channel(false);
+        tokio::spawn(crate::roam::follow(
+            endpoint.clone(),
+            endpoint.addr(),
+            Arc::clone(&gateway),
+            watch::channel(false).0,
+            shutdown,
+        ));
+        let new_addr: SocketAddr = "192.0.2.7:51000".parse().expect("an address");
+        let ticket = || {
+            let token = crate::ticket::published()?;
+            Some(crate::ticket::decode(&token).expect("a whole ticket"))
+        };
+        let a_move = async {
+            // The first ticket says that the follower is watching the address,
+            while ticket().is_none() {
+                tokio::task::yield_now().await;
+            }
+            endpoint.add_external_addr(new_addr).await;
+            // and the first with the new one that it is done with the move.
+            while !ticket().is_some_and(|now| now.ip_addrs().any(|ip| *ip == new_addr)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), a_move)
+            .await
+            .expect("the follower takes the move in");
+        let answer = ask().await;
+        assert!(answer.starts_with("dialling"), "{answer}");
     }
 
     #[test]
