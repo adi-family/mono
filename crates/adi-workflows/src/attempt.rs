@@ -279,10 +279,22 @@ impl Attempt {
             }
         };
 
-        let _ = child
+        // The outcome is settled and nothing more is read from the harness, so it is killed
+        // rather than waited out. A `dispatch` error or an unparsable line ends the loop with no
+        // reply, and the harness then blocks at a checkpoint for good: `Child::wait` cannot
+        // release it by closing stdin, which was taken out of the `Child` above, and waiting on
+        // it would hold this lock — the one the watchdog needs to kill it — just as long.
+        //
+        // Stdin closes after the kill, not before: a live harness reads end-of-input as a failed
+        // reply, which `ctx.step`'s retry loop answers by running the step's `fn()` again. It
+        // still closes ahead of the wait, so that a kill that failed leaves the harness an
+        // end-of-input to exit on.
+        let mut child = child
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wait();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = child.kill();
+        drop(stdin);
+        let _ = child.wait();
         outcome
     }
 
@@ -1854,6 +1866,79 @@ mod tests {
             elapsed < Duration::from_millis(1300),
             "must return long before the workflow's own 1.5s sleep finishes: {elapsed:?}"
         );
+    }
+
+    /// One real attempt of a freshly started manual run of `body`. The bound is far beyond any
+    /// healthy attempt and far below [`HOST_ATTEMPT_DEADLINE`], so an attempt left waiting on its
+    /// own child comes back as the deadline's `Crashed` rather than hanging the suite.
+    fn outcome_of_one_attempt(tag: &str, body: &str) -> Outcome {
+        let config = scratch(tag);
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(&config, "wf.ts", body);
+        let started = engine
+            .start_manual("wf", &json!({}), "req-1")
+            .expect("start");
+        let store = WorkflowStore::with_config(config.clone());
+        let run = store.get_run(&started.run_key).unwrap().unwrap();
+        let tasks = Tasks::with_config(config.clone());
+        let events = Events::with_config(config.clone());
+        Attempt::new(config, store, tasks, events)
+            .attempt_once_bounded(&run, Duration::from_secs(30))
+    }
+
+    /// A value the journal refuses is a host-side `dispatch` error: the relay loop ends with the
+    /// harness still awaiting the reply to its `step_save`, and the attempt must end with it —
+    /// reporting the real reason, not waiting on a child that is itself waiting on the host.
+    #[test]
+    fn a_step_value_the_journal_refuses_fails_the_attempt_instead_of_hanging_it() {
+        let outcome = outcome_of_one_attempt(
+            "oversized-step",
+            &format!(
+                "import {{ manual, workflow }} from \"@adi/workflows\";\n\
+                 export const on = manual();\n\
+                 export default workflow(async (ctx, input) => {{\n\
+                 \x20 await ctx.step({{ key: \"big\", fn: () => \"x\".repeat({}) }});\n\
+                 \x20 return {{}};\n\
+                 }});\n",
+                crate::store::MAX_STEP_VALUE_BYTES
+            ),
+        );
+        match outcome {
+            Outcome::Failed(reason) => assert!(
+                reason.contains("\"big\"") && reason.contains("too large for the journal"),
+                "unexpected reason: {reason}"
+            ),
+            other => panic!("expected Failed naming the journal limit, got {other:?}"),
+        }
+    }
+
+    /// The other way the relay loop ends without a reply: a stdout line that isn't the protocol.
+    /// The harness carries on to its next checkpoint and waits there for an answer the host,
+    /// having already failed the attempt, will never send. This body also swallows a failed
+    /// reply and idles past the bound, so closing its stdin would not end it in time either —
+    /// only killing it does.
+    #[test]
+    fn a_stray_stdout_line_fails_the_attempt_instead_of_hanging_it() {
+        let outcome = outcome_of_one_attempt(
+            "stray-stdout",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {\n\
+             \x20 process.stdout.write(\"not the protocol\\n\");\n\
+             \x20 await ctx.step({ key: \"after\", fn: () => 1 }).catch(() => {});\n\
+             \x20 await Bun.sleep(60_000);\n\
+             \x20 return {};\n\
+             });\n",
+        );
+        match outcome {
+            Outcome::Failed(reason) => assert!(
+                reason.contains("couldn't parse a line from the run harness")
+                    && reason.contains("not the protocol"),
+                "unexpected reason: {reason}"
+            ),
+            other => panic!("expected Failed quoting the stray line, got {other:?}"),
+        }
     }
 
     /// `attempt_once`'s own `ensure_run_dir` is private; the test needs the exact same path to
