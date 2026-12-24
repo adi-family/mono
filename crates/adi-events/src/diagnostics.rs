@@ -1,5 +1,10 @@
 //! Local, durable diagnostics shared by processes. Separate from the event bus: reading an error
 //! never acknowledges a workflow event. Records expire after 30 days; at most 100,000 are kept.
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -162,14 +167,120 @@ pub fn complain(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
+/// How many records of one message [`DiagnosticLayer`] stores per [`REPEAT_WINDOW`]. A warning on
+/// a hot path otherwise costs one SQLite write per occurrence and takes the table for itself: a
+/// vendored `socket closed`, 311,940 times in under six hours on 2026-12-20, left 96% of the
+/// 100,000 rows saying that and no record older than its own first.
+const REPEAT_BURST: u32 = 5;
+const REPEAT_WINDOW: Duration = Duration::from_secs(60);
+/// Messages the limiter remembers at once, which is what bounds it when every message is new.
+const REPEATS_TRACKED: usize = 1024;
+
+/// One message's stored and dropped occurrences over a [`REPEAT_WINDOW`].
+#[derive(Debug)]
+struct Window {
+    started: Instant,
+    stored: u32,
+    /// Occurrences dropped since the last one that was stored. Outlives the window, so the count
+    /// reaches the store whenever the message next does.
+    suppressed: u64,
+}
+
+impl Window {
+    fn is_open(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) < REPEAT_WINDOW
+    }
+}
+
+/// Decides which occurrences of a message are stored. Keyed by [`repeat_key`] rather than by the
+/// message, so a message of 16,000 characters costs it no more to remember than a short one.
+#[derive(Debug, Default)]
+struct RepeatLimiter {
+    windows: HashMap<u64, Window>,
+}
+
+impl RepeatLimiter {
+    /// `Some(n)` when this occurrence is to be stored, `n` being how many before it were dropped
+    /// and are not yet accounted for in the store; `None` when it is dropped and counted.
+    fn admit(&mut self, key: u64, now: Instant) -> Option<u64> {
+        let Some(window) = self.windows.get_mut(&key) else {
+            if self.windows.len() >= REPEATS_TRACKED {
+                self.forget(now);
+            }
+            self.windows.insert(
+                key,
+                Window {
+                    started: now,
+                    stored: 1,
+                    suppressed: 0,
+                },
+            );
+            return Some(0);
+        };
+        if !window.is_open(now) {
+            let suppressed = window.suppressed;
+            *window = Window {
+                started: now,
+                stored: 1,
+                suppressed: 0,
+            };
+            return Some(suppressed);
+        }
+        if window.stored < REPEAT_BURST {
+            window.stored += 1;
+            return Some(0);
+        }
+        window.suppressed = window.suppressed.saturating_add(1);
+        None
+    }
+
+    /// Make room for one more message. Windows that closed with nothing dropped go first, all of
+    /// them, since forgetting one changes nothing. If that frees no room the oldest window goes,
+    /// except that a message being dropped right now goes last: forgetting it would hand a live
+    /// flood a fresh burst and lose its count.
+    fn forget(&mut self, now: Instant) {
+        self.windows
+            .retain(|_, window| window.suppressed > 0 || window.is_open(now));
+        if self.windows.len() < REPEATS_TRACKED {
+            return;
+        }
+        let oldest = self
+            .windows
+            .iter()
+            .min_by_key(|(_, window)| {
+                (window.suppressed > 0 && window.is_open(now), window.started)
+            })
+            .map(|(key, _)| *key);
+        if let Some(key) = oldest {
+            self.windows.remove(&key);
+        }
+    }
+}
+
+/// What makes an event a repeat: the same callsite saying the same message. Fields are left out
+/// because a retry loop that logs `attempts = 3` and then `attempts = 4` is the flood this is for.
+/// The message is kept in because one callsite can speak for many: every record bridged from the
+/// `log` crate arrives through a single callsite per level.
+fn repeat_key(metadata: &tracing::Metadata<'_>, message: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    metadata.callsite().hash(&mut hasher);
+    message.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Add to a tracing registry to persist warnings and errors from a service and its libraries.
 /// Formatting still goes to the normal process log. Store failures go to stderr, never back
 /// through tracing (which would recurse) and never through `eprintln!` (see [`complain`]). No
 /// tracing output is ever written to MCP stdout.
+///
+/// A message that one callsite keeps repeating is stored a few times a minute and only counted
+/// after that. The next record stored for it carries the count as `suppressed_repeats` in its
+/// context. The process log is not limited.
 #[derive(Debug)]
 pub struct DiagnosticLayer {
     store: Events,
     source: String,
+    repeats: Mutex<RepeatLimiter>,
 }
 
 impl DiagnosticLayer {
@@ -177,12 +288,13 @@ impl DiagnosticLayer {
         Self {
             store,
             source: source.into(),
+            repeats: Mutex::default(),
         }
     }
-}
 
-impl<S: tracing::Subscriber> Layer<S> for DiagnosticLayer {
-    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+    /// `now` is a function so that the events this layer ignores, which is nearly all of them,
+    /// never pay for a clock read, and so that a test can cross a window without sleeping.
+    fn persist(&self, event: &tracing::Event<'_>, now: impl FnOnce() -> Instant) {
         let metadata = event.metadata();
         let level = match *metadata.level() {
             tracing::Level::ERROR => Level::Error,
@@ -191,21 +303,38 @@ impl<S: tracing::Subscriber> Layer<S> for DiagnosticLayer {
         };
         let mut fields = Fields::default();
         event.record(&mut fields);
+        let message: String = if fields.message.is_empty() {
+            metadata.name().into()
+        } else {
+            fields.message.chars().take(16000).collect()
+        };
+        let Some(suppressed) = self.admit(repeat_key(metadata, &message), now) else {
+            return;
+        };
         let diagnostic = Diagnostic {
             level,
             source: self.source.clone(),
             area: metadata.target().into(),
-            message: if fields.message.is_empty() {
-                metadata.name().into()
-            } else {
-                fields.message.chars().take(16000).collect()
-            },
-            context: fields.into_context(metadata),
+            message,
+            context: fields.into_context(metadata, suppressed),
             event_key: None,
         };
         if let Err(error) = self.store.report(&diagnostic) {
             complain(&format!("diagnostic storage failed: {error}"));
         }
+    }
+
+    /// Returns with the limiter unlocked. The store write that follows can wait seconds on another
+    /// process, and every thread that logs a warning in the meantime needs this lock.
+    fn admit(&self, key: u64, now: impl FnOnce() -> Instant) -> Option<u64> {
+        let mut repeats = self.repeats.lock().unwrap_or_else(PoisonError::into_inner);
+        repeats.admit(key, now())
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for DiagnosticLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        self.persist(event, Instant::now);
     }
 }
 
@@ -222,10 +351,14 @@ struct Fields {
 }
 
 impl Fields {
-    fn into_context(mut self, metadata: &tracing::Metadata<'_>) -> Value {
+    fn into_context(mut self, metadata: &tracing::Metadata<'_>, suppressed: u64) -> Value {
         self.rest.insert("pid".into(), json!(std::process::id()));
         self.rest.insert("file".into(), json!(metadata.file()));
         self.rest.insert("line".into(), json!(metadata.line()));
+        if suppressed > 0 {
+            self.rest
+                .insert("suppressed_repeats".into(), json!(suppressed));
+        }
         Value::Object(self.rest)
     }
 }
@@ -356,6 +489,158 @@ mod tests {
         );
         assert!(context["line"].is_number());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Hands the layer the time a test chooses, so the test crosses a window without sleeping
+    /// through it and a slow run cannot cross one by accident.
+    struct At(DiagnosticLayer, std::sync::Arc<Mutex<Instant>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for At {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            self.0.persist(event, || *self.1.lock().unwrap());
+        }
+    }
+
+    /// Each stored record's message and `suppressed_repeats`, oldest first.
+    fn stored(store: &Events) -> Vec<(String, Option<u64>)> {
+        let query = Query {
+            limit: Some(500),
+            ..Query::default()
+        };
+        let mut rows = store.diagnostics(&query).unwrap();
+        rows.reverse();
+        rows.into_iter()
+            .map(|row| {
+                let suppressed = row.diagnostic.context["suppressed_repeats"].as_u64();
+                (row.diagnostic.message, suppressed)
+            })
+            .collect()
+    }
+
+    /// One vendored `warn!("socket closed")` fired 311,940 times in under six hours on 2026-12-20.
+    /// Every one of them was stored, and 96% of the 100,000-row table became that line.
+    #[test]
+    fn a_repeated_warning_is_stored_a_few_times_and_the_rest_are_counted() {
+        use tracing_subscriber::prelude::*;
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-repeats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
+        let subscriber = tracing_subscriber::registry().with(At(
+            DiagnosticLayer::new(store.clone(), "test-service"),
+            clock.clone(),
+        ));
+        let socket_closed = || tracing::warn!("socket closed");
+        tracing::subscriber::with_default(subscriber, || {
+            (0..1000).for_each(|_| socket_closed());
+            tracing::warn!("upstream unavailable");
+            *clock.lock().unwrap() += REPEAT_WINDOW;
+            (0..1000).for_each(|_| socket_closed());
+            *clock.lock().unwrap() += REPEAT_WINDOW;
+            socket_closed();
+        });
+
+        let burst = usize::try_from(REPEAT_BURST).unwrap();
+        let dropped = Some(1000 - u64::from(REPEAT_BURST));
+        let repeat = |suppressed| ("socket closed".to_string(), suppressed);
+        let mut expected = vec![repeat(None); burst];
+        expected.push(("upstream unavailable".to_string(), None));
+        expected.push(repeat(dropped));
+        expected.extend(vec![repeat(None); burst - 1]);
+        expected.push(repeat(dropped));
+        assert_eq!(stored(&store), expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The message is what makes a repeat. A retry loop that counts its attempts in a field is
+    /// still one warning; one callsite that formats twenty messages has said twenty things.
+    #[test]
+    fn fields_do_not_make_a_repeat_new_and_a_different_message_does() {
+        use tracing_subscriber::prelude::*;
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-repeat-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let subscriber = tracing_subscriber::registry().with(At(
+            DiagnosticLayer::new(store.clone(), "test-service"),
+            std::sync::Arc::new(Mutex::new(Instant::now())),
+        ));
+        tracing::subscriber::with_default(subscriber, || {
+            for attempt in 0..20 {
+                tracing::error!(attempt, "relaunching runner");
+            }
+            for peer in 0..20 {
+                tracing::warn!("peer {peer} did not answer");
+            }
+        });
+
+        let rows = stored(&store);
+        let starting = |prefix: &str| {
+            rows.iter()
+                .filter(|(message, _)| message.starts_with(prefix))
+                .count()
+        };
+        assert_eq!(
+            starting("relaunching runner"),
+            usize::try_from(REPEAT_BURST).unwrap()
+        );
+        assert_eq!(starting("peer "), 20);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_limiter_stays_bounded_and_a_live_flood_outlasts_the_churn() {
+        let mut limiter = RepeatLimiter::default();
+        let start = Instant::now();
+        let flood = u64::MAX;
+        for _ in 0..REPEAT_BURST + 10 {
+            limiter.admit(flood, start);
+        }
+        let churn = start + Duration::from_secs(1);
+        for seen_once in (0..).take(3 * REPEATS_TRACKED) {
+            assert_eq!(limiter.admit(seen_once, churn), Some(0));
+            assert!(limiter.windows.len() <= REPEATS_TRACKED);
+        }
+        let closing = start + REPEAT_WINDOW;
+        let just_before = closing.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert_eq!(
+            limiter.admit(flood, just_before),
+            None,
+            "the oldest window is the flood's, and it outlasted three times what is tracked"
+        );
+        assert_eq!(limiter.admit(flood, closing), Some(11));
+
+        assert_eq!(limiter.windows.len(), REPEATS_TRACKED);
+        limiter.admit(flood - 1, churn + REPEAT_WINDOW);
+        assert_eq!(
+            limiter.windows.len(),
+            2,
+            "every window that closed with nothing dropped is forgotten once room is needed"
+        );
+    }
+
+    /// A count nobody has come back for must not outrank a message that is arriving now. If it
+    /// did, a limiter full of them would track one new message at a time, and two alternating
+    /// floods would evict each other on every event and never be limited.
+    #[test]
+    fn a_full_limiter_gives_up_stale_counts_before_live_windows() {
+        let mut limiter = RepeatLimiter::default();
+        let start = Instant::now();
+        for flooded_once in (0..).take(REPEATS_TRACKED) {
+            for _ in 0..=REPEAT_BURST {
+                limiter.admit(flooded_once, start);
+            }
+        }
+        let later = start + REPEAT_WINDOW;
+        let (first, second) = (u64::MAX, u64::MAX - 1);
+        for _ in 0..REPEAT_BURST {
+            assert_eq!(limiter.admit(first, later), Some(0));
+            assert_eq!(limiter.admit(second, later), Some(0));
+        }
+        assert_eq!(limiter.admit(first, later), None);
+        assert_eq!(limiter.admit(second, later), None);
+        assert_eq!(limiter.windows.len(), REPEATS_TRACKED);
     }
 
     /// `complain` is what a failed store write is reported with; it must return whatever stderr
