@@ -117,8 +117,9 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Read one request; `Ok(None)` means the peer closed while idle.
 ///
 /// # Errors
-/// Fails on I/O, timeout, oversized input, a connection closed mid-head, or a malformed head. The
-/// last is answered here, with a `400`: a caller has no response left to write.
+/// Fails on I/O, timeout, oversized input, a connection closed before the whole request arrived, or
+/// a head that is malformed or does not say how long the body is. Such a head is answered here,
+/// with a `400` or a `411`: a caller has no response left to write.
 pub async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Option<Request>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -139,18 +140,12 @@ pub async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Option<Reque
 
     let (method, path, headers) = match parse_head(&buf[..head_end]) {
         Ok(head) => head,
-        Err(problem) => {
-            let refusal = crate::handlers::error(400, problem);
-            // A failed write must not replace the reason the request was refused.
-            let _ = write_json(stream, refusal.status, &refusal.body).await;
-            anyhow::bail!("answered 400: {problem}");
-        }
+        Err(problem) => return Err(refuse(stream, 400, problem).await),
     };
-
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_length = match body_length(&headers) {
+        Ok(length) => length,
+        Err((status, problem)) => return Err(refuse(stream, status, problem).await),
+    };
     anyhow::ensure!(
         content_length <= MAX_BODY,
         "request body of {content_length} bytes is over the {MAX_BODY}-byte limit"
@@ -159,9 +154,7 @@ pub async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Option<Reque
     let mut body = buf.get(body_start..).unwrap_or(&[]).to_vec();
     while body.len() < content_length {
         let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk)).await??;
-        if n == 0 {
-            break;
-        }
+        anyhow::ensure!(n > 0, "connection closed mid-body");
         body.extend_from_slice(&chunk[..n]);
     }
     let rest = if body.len() > content_length {
@@ -177,6 +170,22 @@ pub async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Option<Reque
         body,
         rest,
     }))
+}
+
+/// Answer a request that will not be dispatched, and return the error that says why.
+///
+/// Whatever the peer is still sending is read and dropped before this returns, up to [`MAX_BODY`]
+/// and [`READ_TIMEOUT`]. The caller closes the socket next, and closing one with bytes unread resets
+/// the connection: a sender in the middle of its body would get that in place of the answer
+/// (RFC 9112 §9.6).
+async fn refuse(stream: &mut TcpStream, status: u16, problem: &'static str) -> anyhow::Error {
+    let refusal = crate::handlers::error(status, problem);
+    // A failed write must not replace the reason the request was refused.
+    let _ = write_json(stream, refusal.status, &refusal.body).await;
+    let mut unread = stream.take(MAX_BODY as u64);
+    let mut sink = tokio::io::sink();
+    let _ = tokio::time::timeout(READ_TIMEOUT, tokio::io::copy(&mut unread, &mut sink)).await;
+    anyhow::anyhow!("answered {status}: {problem}")
 }
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {
@@ -215,6 +224,32 @@ fn parse_head(head: &[u8]) -> Result<(String, String, HashMap<String, String>), 
         headers.insert(name, value.trim().to_string());
     }
     Ok((method, path, headers))
+}
+
+/// How many bytes of body follow the head.
+///
+/// A length that cannot be told is never taken for zero: a handler, or a webhook's trigger, would
+/// run as if the sender had sent nothing. A chunked body is refused rather than decoded because no
+/// client in this workspace sends one.
+///
+/// # Errors
+/// The status and the reason to refuse the request with.
+fn body_length(headers: &HashMap<String, String>) -> Result<usize, (u16, &'static str)> {
+    let encoding = headers.get("transfer-encoding");
+    match (encoding, headers.get("content-length")) {
+        (None, None) => Ok(0),
+        (None, Some(length)) => length
+            .parse()
+            .map_err(|_| (400, "the request's Content-Length is not a number of bytes")),
+        (Some(_), None) => Err((
+            411,
+            "a request body must come with a Content-Length; Transfer-Encoding is not supported",
+        )),
+        (Some(_), Some(_)) => Err((
+            400,
+            "the request has both a Content-Length and a Transfer-Encoding",
+        )),
+    }
 }
 
 /// Whether `name` is an RFC 9110 §5.6.2 `token`, the only form a header name can take.
@@ -481,6 +516,7 @@ fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        411 => "Length Required",
         415 => "Unsupported Media Type",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -508,18 +544,20 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
         let mut client = TcpStream::connect(addr).await.expect("connect");
         let (mut server, _) = listener.accept().await.expect("accept");
-        client.write_all(raw).await.expect("send");
-        // A head the reader finds incomplete then fails at once instead of at READ_TIMEOUT.
-        client.shutdown().await.expect("finish sending");
-
-        let read = read_request(&mut server).await;
-        drop(server);
-        let mut answer = Vec::new();
-        client
-            .read_to_end(&mut answer)
-            .await
-            .expect("read the answer");
-        (read, String::from_utf8(answer).expect("a text answer"))
+        // Together, because a large `raw` is only sent as fast as it is read.
+        let reading = async move { read_request(&mut server).await };
+        let asking = async {
+            client.write_all(raw).await.expect("send");
+            // A request the reader finds incomplete then fails at once instead of at READ_TIMEOUT.
+            client.shutdown().await.expect("finish sending");
+            let mut answer = Vec::new();
+            client
+                .read_to_end(&mut answer)
+                .await
+                .expect("read the answer");
+            String::from_utf8(answer).expect("a text answer")
+        };
+        tokio::join!(reading, asking)
     }
 
     /// The heads among `heads` that were read, or answered with anything but a `400`.
@@ -649,6 +687,65 @@ mod tests {
         let (read, _) = exchange(raw).await;
         let req = read.expect("a legal head").expect("a request");
         assert_eq!(req.header("x-note"), Some("caf\u{fffd}"));
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_short_is_an_error_and_never_a_request() {
+        let body = "b".repeat(10_000);
+        let head = "POST /api/hooks/deploy HTTP/1.1\r\nContent-Length: 10000\r\n\r\n";
+        // Cut before the body, inside what arrives with the head, and after several more reads.
+        for sent in [0, 5, 9_999] {
+            let (read, _) = exchange(format!("{head}{}", &body[..sent]).as_bytes()).await;
+            let error = read.expect_err("only part of the body arrived");
+            assert_eq!(error.to_string(), "connection closed mid-body", "{sent}");
+        }
+
+        let (read, _) = exchange(format!("{head}{body}").as_bytes()).await;
+        let req = read.expect("the whole body").expect("a request");
+        assert!(req.body == body.as_bytes(), "{} bytes", req.body.len());
+    }
+
+    #[tokio::test]
+    async fn a_body_of_unknown_length_is_refused_and_never_read_as_empty() {
+        let refusals = [
+            ("Transfer-Encoding: chunked", "411 Length Required"),
+            ("transfer-encoding: gzip, Chunked", "411 Length Required"),
+            (
+                "Content-Length: 5\r\nTransfer-Encoding: chunked",
+                "400 Bad Request",
+            ),
+            (
+                "Transfer-Encoding: chunked\r\nContent-Length: 5",
+                "400 Bad Request",
+            ),
+            ("Content-Length: five", "400 Bad Request"),
+            ("Content-Length: 5, 5", "400 Bad Request"),
+            ("Content-Length: -5", "400 Bad Request"),
+        ];
+        for (framing, status) in refusals {
+            let raw = format!(
+                "POST /api/hooks/deploy HTTP/1.1\r\n{framing}\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            );
+            let (read, answer) = exchange(raw.as_bytes()).await;
+            assert!(read.is_err(), "{framing}: {read:?}");
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+                "{framing}: {answer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reaches_a_sender_still_writing_its_body() {
+        // More than the socket buffers hold, so the answer is written before the body is.
+        let body = "b".repeat(8 << 20);
+        let raw = format!(
+            "POST /api/hooks/deploy HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+             {:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        let (_, answer) = exchange(raw.as_bytes()).await;
+        assert!(answer.starts_with("HTTP/1.1 411 "), "{answer}");
     }
 
     #[test]

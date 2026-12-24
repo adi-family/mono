@@ -331,6 +331,7 @@ The registry of on-demand services: who is registered, when each was last wanted
 #[derive(Debug, Default)]
 pub struct Demand {
     services: Mutex<BTreeMap<String, Service>>,
+    publishing: Mutex<()>,
     state_path: Option<PathBuf>,
     published: AtomicBool,
     bridge: Option<Bridge>,
