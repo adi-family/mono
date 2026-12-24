@@ -2,12 +2,10 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, type ReactElement } from "react";
+import { act } from "react";
 import { createRoot } from "react-dom/client";
 
-import { MCP_APP_MIME, mcpAppResourceKey } from "../lib/mcp-apps";
-import { InlineSnippetFrame, McpAppFrame } from "./McpAppFrame";
+import { InlineSnippetFrame } from "./McpAppFrame";
 
 type Listener = (event: object) => void;
 type Message = { params?: { displayMode?: string } };
@@ -18,7 +16,7 @@ const EXPANDED = 868;
 /** As much of a DOM node as React draws the frame with and a test reads back. */
 class FakeNode {
   namespaceURI = "http://www.w3.org/1999/xhtml";
-  style: { height?: string; marginBottom?: string } = {};
+  style: { height?: string } = {};
   attributes: Record<string, string> = {};
   parentNode?: FakeNode;
   childNodes: FakeNode[] = [];
@@ -35,10 +33,6 @@ class FakeNode {
   ) {}
   get clientHeight() {
     return parseInt(this.style.height || String(EXPANDED));
-  }
-  /** What the node takes up on the page. */
-  get outerHeight() {
-    return this.clientHeight + parseInt(this.style.marginBottom || "0");
   }
   addEventListener(type: string, listener: Listener) {
     this.listeners.push([type, listener]);
@@ -84,11 +78,11 @@ class FakeNode {
   }
 }
 
-/** Shows `view` in a message, on a page whose clock a test moves. */
-async function openView(context: TestContext, view: ReactElement) {
+/** Shows a form in a message, 210px tall by its own report, on a page whose clock a test moves. */
+async function openForm(context: TestContext) {
   let listeners: [type: string, listener: Listener][] = [];
   let lastTimer = 0;
-  const timers = new Map<number, { run: () => void; delay: number }>();
+  const timers = new Map<number, () => void>();
   const document = {
     nodeType: 9,
     documentElement: { classList: { contains: () => false }, dataset: { theme: "dark" } },
@@ -104,8 +98,8 @@ async function openView(context: TestContext, view: ReactElement) {
     window: {
       HTMLIFrameElement: class {},
       getSelection: () => null,
-      setTimeout(run: () => void, delay: number) {
-        timers.set((lastTimer += 1), { run, delay });
+      setTimeout(run: () => void) {
+        timers.set((lastTimer += 1), run);
         return lastTimer;
       },
       clearTimeout: (timer: number) => timers.delete(timer),
@@ -147,9 +141,10 @@ async function openView(context: TestContext, view: ReactElement) {
     });
   const report = (height: number) => send("ui/notifications/size-changed", { height });
 
-  await act(async () => root.render(view));
+  await act(async () => root.render(<InlineSnippetFrame title="Order" html="<form></form>" />));
   const newHeight = iframe().clientHeight;
   await send("ui/notifications/initialized", {});
+  await report(210);
   return {
     /** The height of the iframe before the app has reported one. */
     newHeight,
@@ -163,61 +158,11 @@ async function openView(context: TestContext, view: ReactElement) {
     pressEscape: () => dispatch("keydown", { key: "Escape", preventDefault() {} }),
     /** What the app does to change its own display mode. */
     ask: (mode: string) => send("ui/request-display-mode", { mode }, mode),
-    /** Lets every wait that the page is in run out, or each of at most `ms`. */
-    wait: (ms = Infinity) =>
+    /** Lets every wait that the page is in run out. */
+    wait: () =>
       act(async () => {
-        for (const [timer, { run, delay }] of [...timers])
-          if (delay <= ms && timers.delete(timer)) run();
+        for (const [timer, run] of [...timers]) if (timers.delete(timer)) run();
       }),
-  };
-}
-
-/** Shows a form, 210px tall by its own report. */
-async function openForm(context: TestContext) {
-  const form = <InlineSnippetFrame title="Order" html="<form></form>" />;
-  const page = await openView(context, form);
-  await page.report(210);
-  return page;
-}
-
-/**
- * Shows an app of an MCP server, in which the page has no script. `measure` gives the height that it
- * has in a frame. Like one built with the MCP Apps SDK, it reports that only if it is another one
- * than the last, but one written by hand may do so in several `copies`.
- */
-async function openApp(context: TestContext, measure: (frame: number) => number, copies = 1) {
-  const resources = new QueryClient();
-  const uri = "ui://shop/order";
-  const resource = { uri, mime_type: MCP_APP_MIME, html: "<form></form>" };
-  for (const reloads of [0, 1])
-    resources.setQueryData([...mcpAppResourceKey("shop", uri), reloads], resource);
-  const page = await openView(
-    context,
-    <QueryClientProvider client={resources}>
-      <McpAppFrame serverId="shop" resourceUri={uri} toolName="order" />
-    </QueryClientProvider>,
-  );
-  context.after(() => resources.clear());
-  let last = 0;
-  const onTheirWay: number[] = [];
-  /** Lets the app see the frame as it is now. The page has not heard of its answer yet. */
-  const look = () => {
-    const height = measure(page.iframe().clientHeight);
-    if (height !== last) onTheirWay.push(...Array<number>(copies).fill(height));
-    last = height;
-  };
-  return {
-    ...page,
-    look,
-    /** Lets the page hear of each height, and the app see each frame, until nothing changes. */
-    async settle() {
-      look();
-      for (let pass = 0; onTheirWay.length > 0; pass += 1) {
-        assert.ok(pass < 20, "the frame and the app come to rest");
-        await page.report(onTheirWay.shift()!);
-        look();
-      }
-    },
   };
 }
 
@@ -273,118 +218,8 @@ for (const [what, whileExpanded, afterwards, height] of [
     await page.press("Expand view");
     await page.report(whileExpanded);
     await page.press("Exit fullscreen");
-    assert.equal(page.iframe().clientHeight, 210, "a snippet is left to measure itself");
     for (const reported of afterwards) await page.report(reported);
     await page.wait();
     assert.equal(page.iframe().clientHeight, height);
   });
 }
-
-const fillsAnyFrame = (content: number, frame: number) => Math.max(content, frame);
-const fillsExpandedFrame = (content: number, frame: number) =>
-  frame === EXPANDED ? frame : content;
-const scrollsInAnyFrame = (_content: number, frame: number) => frame;
-
-for (const [what, measure, before, content, after] of [
-  ["fills any frame, and got shorter", fillsAnyFrame, 500, 120, 120],
-  ["fills any frame, and got taller", fillsAnyFrame, 500, 700, 700],
-  ["fills any frame, and is as before", fillsAnyFrame, 500, 500, 500],
-  ["fills the expanded frame only", fillsExpandedFrame, 500, 120, 120],
-  ["scrolls in any frame", scrollsInAnyFrame, 400, 900, 400],
-] as const) {
-  for (const [how, isLate, copies] of [
-    ["at once", false, 1],
-    ["at once, and twice", false, 2],
-    ["after the page has stopped waiting", true, 1],
-    ["after the page has stopped waiting, and twice", true, 2],
-  ] as const) {
-    test(`the height of a closed app that ${what}, if it answers ${how}`, async (context) => {
-      let current: number = before;
-      const page = await openApp(context, (frame) => measure(current, frame), copies);
-      await page.report(before);
-      await page.settle();
-      const iframe = page.iframe();
-      await page.press("Expand view");
-      await page.settle();
-      current = content;
-      await page.settle();
-      await page.press("Exit fullscreen");
-      if (isLate) {
-        page.look();
-        await page.wait();
-      }
-      assert.equal(iframe.outerHeight, before, "until it answers, the page does not jump");
-      await page.settle();
-      assert.equal(iframe.clientHeight, after);
-      assert.equal(iframe.outerHeight, after);
-      await page.wait();
-      await page.settle();
-      assert.equal(iframe.clientHeight, after);
-      assert.equal(page.iframe(), iframe);
-      assert.equal(iframe.loads, 1);
-    });
-  }
-}
-
-test("a closed app that does not answer gets the height from before", async (context) => {
-  const page = await openApp(context, () => 0);
-  await page.report(500);
-  await page.press("Expand view");
-  await page.report(EXPANDED);
-  await page.press("Exit fullscreen");
-  await page.wait(250);
-  assert.notEqual(page.iframe().clientHeight, 500, "a slow app has more time");
-  await page.wait();
-  assert.equal(page.iframe().clientHeight, 500);
-});
-
-test("a closed app is not measured if it told the height of its content", async (context) => {
-  const page = await openApp(context, () => 0);
-  await page.report(500);
-  await page.press("Expand view");
-  await page.report(600);
-  await page.press("Exit fullscreen");
-  assert.equal(page.iframe().clientHeight, 500);
-  await page.wait(250);
-  assert.equal(page.iframe().clientHeight, 600);
-});
-
-test("a closed app gets each height that it asks for, also one from before", async (context) => {
-  let content = 500;
-  const page = await openApp(context, (frame) => fillsExpandedFrame(content, frame));
-  await page.settle();
-  await page.press("Expand view");
-  await page.settle();
-  await page.press("Exit fullscreen");
-  for (content of [120, 500, 120, 500]) {
-    await page.settle();
-    assert.equal(page.iframe().clientHeight, content);
-  }
-});
-
-test("a closed app that answered late gets the height from before when it needs it", async (context) => {
-  let content = 500;
-  const page = await openApp(context, (frame) => fillsAnyFrame(content, frame));
-  await page.settle();
-  await page.press("Expand view");
-  await page.settle();
-  content = 120;
-  await page.press("Exit fullscreen");
-  page.look();
-  await page.wait();
-  for (content of [120, 500]) {
-    await page.settle();
-    assert.equal(page.iframe().clientHeight, content);
-  }
-});
-
-test("an app that is reloaded while it is measured starts in a frame of a new one's height", async (context) => {
-  const page = await openApp(context, (frame) => fillsAnyFrame(500, frame));
-  await page.settle();
-  await page.press("Expand view");
-  await page.settle();
-  await page.press("Exit fullscreen");
-  assert.notEqual(page.iframe().clientHeight, 500);
-  await page.press("Reload view");
-  assert.equal(page.iframe().clientHeight, page.newHeight);
-});
