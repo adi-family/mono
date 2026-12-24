@@ -950,6 +950,73 @@ test("a camera chosen while the first one starts is asked for", async (context) 
   assert.equal(call.snapshot.videoInputDeviceId, "webcam");
 });
 
+/** The ways in which a call waits for the browser to open a camera while none is on. */
+const waitsForACamera: Record<string, (call: Call) => Promise<void>> = {
+  "the first one": async (call) => void call.client.setVideo(true),
+  "the replacement of an unplugged one": async (call) => {
+    void call.client.setVideo(true);
+    await call.requests[1]!.grant();
+    void call.client.setVideoInputDevice("webcam");
+    call.unplug("camera");
+  },
+};
+
+for (const [awaited, begin] of Object.entries(waitsForACamera)) {
+  for (const answer of ["grant", "refuse"] as const) {
+    test(`a camera chosen while the browser opens ${awaited} comes on instead (${answer})`, async (context) => {
+      const call = await joinCall(context);
+      await begin(call);
+      const before = call.requests.length;
+      void call.client.setVideoInputDevice("capture card");
+      // The answer that no longer counts leaves the request for the chosen camera open, so that the
+      // next choice replaces it as well.
+      await call.requests[before - 1]![answer]();
+      void call.client.setVideoInputDevice("headset camera");
+      assert.deepEqual(
+        call.requests.slice(before).map((request) => request.deviceId),
+        ["capture card", "headset camera"],
+      );
+      await call.requests[before]!.grant();
+      assert.deepEqual(call.open(), ["built-in"]);
+      assert.equal(call.snapshot.error, null);
+
+      await call.requests[before + 1]!.grant();
+      assert.deepEqual(call.open(), ["built-in", "headset camera"]);
+      assert.equal(call.snapshot.videoInputDeviceId, "headset camera");
+      assert.deepEqual([call.snapshot.video, call.told().video], [true, true]);
+    });
+  }
+}
+
+/** The ways in which the camera of a call is off, with no request left that counts. */
+const waysToHaveNoCamera: Record<string, (call: Call) => Promise<void> | void> = {
+  "it was refused": (call) => call.requests[1]!.refuse(),
+  "it was unplugged": async (call) => {
+    await call.requests[1]!.grant();
+    call.unplug("camera");
+  },
+  "it was switched off while the browser opened another": async (call) => {
+    await call.requests[1]!.grant();
+    void call.client.setVideoInputDevice("capture card");
+    void call.client.setVideo(false);
+  },
+  "the call was given up while the browser opened it": (call) => {
+    call.sockets[0]!.drop(1008);
+    call.client.reconnect();
+  },
+};
+
+for (const [way, lose] of Object.entries(waysToHaveNoCamera)) {
+  test(`choosing a camera opens none after ${way}`, async (context) => {
+    const call = await joinCall(context, { withVideo: true });
+    await lose(call);
+    const before = call.requests.length;
+    void call.client.setVideoInputDevice("webcam");
+    assert.equal(call.requests.length, before);
+    assert.equal(call.snapshot.videoInputDeviceId, "webcam");
+  });
+}
+
 test("the camera chosen last comes on when the one before it is unplugged, but not after it was switched off", async (context) => {
   const call = await joinCall(context, { withVideo: true });
   await call.requests[1]!.grant();

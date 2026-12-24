@@ -242,6 +242,8 @@ export class CallClient {
   private lastStatsEmitAt = 0;
 
   private videoToggleGen = 0;
+  /** The latest request for a camera has not been answered yet. See `micOpening`. */
+  private videoOpening = false;
   private videoStream: MediaStream | null = null;
   /** The device behind `videoStream`. The snapshot has the one that was asked for last. */
   private videoDeviceId = "";
@@ -1005,8 +1007,9 @@ export class CallClient {
   async setVideoInputDevice(deviceId: string) {
     if (this.closed) return;
     this.emit({ videoInputDeviceId: deviceId });
-    // `snapshot.video` is not set yet for a camera that is still starting.
-    if (this.videoStream) {
+    // `snapshot.video` is not set yet for a camera that is still starting. An open request has to be
+    // replaced even when no camera is on, or its answer would undo this choice.
+    if (this.videoStream || this.videoOpening) {
       await this.setVideo(true);
     }
   }
@@ -1647,6 +1650,7 @@ export class CallClient {
   async setVideo(enabled: boolean) {
     const gen = ++this.videoToggleGen;
     if (!enabled) {
+      this.videoOpening = false;
       this.endVideo();
       return;
     }
@@ -1655,6 +1659,7 @@ export class CallClient {
       this.emit({ error: "Camera is unavailable in this browser." });
       return;
     }
+    this.videoOpening = true;
     try {
       const videoConstraints: MediaTrackConstraints = {
         width: { ideal: 640 },
@@ -1669,6 +1674,7 @@ export class CallClient {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
+      this.videoOpening = false;
       this.stopVideo();
       this.videoStream = stream;
       this.videoController.reset();
@@ -1708,6 +1714,7 @@ export class CallClient {
       });
     } catch (err) {
       if (this.closed || this.videoToggleGen !== gen) return;
+      this.videoOpening = false;
       this.emit({
         error: describeCameraError(err),
         // Another camera is still on, and the menu has to name that one.
@@ -1955,6 +1962,7 @@ export class CallClient {
     this.micGen += 1;
     this.micOpening = false;
     this.videoToggleGen += 1;
+    this.videoOpening = false;
     this.screenToggleGen += 1;
     this.stopVideo();
     this.stopScreen();
