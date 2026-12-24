@@ -1017,14 +1017,16 @@ function ProjectWorkspacesTab({
     cache.setQueryData(projectWorkspacesKey(source, projectId), next);
   }
 
-  // Poll PTY terminal peek every 1s while open
+  // Poll PTY terminal peek every 1s once it has opened. A peek that reaches the node before the
+  // session exists is answered as if the session had ended.
+  const termOpened = termSnapshot !== null;
   useEffect(() => {
-    if (!openTermName) return;
+    if (!openTermName || !termOpened) return;
     return startPolling(
       (signal) => termView.setFrom(peekWorkspaceTerminal(source, projectId, openTermName, signal)),
       1000,
     );
-  }, [source, projectId, openTermName, termView]);
+  }, [source, projectId, openTermName, termOpened, termView]);
 
   // Keep terminal scrolled to bottom when new output arrives
   useEffect(() => {
@@ -1052,9 +1054,7 @@ function ProjectWorkspacesTab({
     setOpenTermName(workspaceName);
     termView.set(null);
     try {
-      const snap = await openWorkspaceTerminal(source, projectId, workspaceName);
-      // Shown even if a later peek was answered first: that one may have come before the session.
-      setTermSnapshot(snap);
+      await termView.overrideFrom(openWorkspaceTerminal(source, projectId, workspaceName));
     } catch (cause) {
       setOpenTermName(null);
       onError(cause instanceof Error ? cause.message : "Failed to open terminal.");
@@ -1077,7 +1077,7 @@ function ProjectWorkspacesTab({
   async function handleKillTerminal() {
     if (!openTermName) return;
     try {
-      termView.set(await killWorkspaceTerminal(source, projectId, openTermName));
+      await termView.overrideFrom(killWorkspaceTerminal(source, projectId, openTermName));
       onNotice(`Killed terminal session for “${openTermName}”.`);
     } catch (cause) {
       onError(cause instanceof Error ? cause.message : "Failed to kill terminal session.");

@@ -111,9 +111,9 @@ test("a hidden tab asks for nothing until it is shown again", async (context) =>
 function openView() {
   const shown: (string | null)[] = [];
   const view = inRequestOrder((value: string | null) => void shown.push(value));
-  function ask() {
+  function ask(show: "setFrom" | "overrideFrom" = "setFrom") {
     let answer!: (value: string) => void;
-    const done = view.setFrom(new Promise<string>((resolve) => (answer = resolve)));
+    const done = view[show](new Promise<string>((resolve) => (answer = resolve)));
     return (value: string) => {
       answer(value);
       return done;
@@ -139,6 +139,27 @@ test("setting a value drops the answers that are still due", async () => {
   await peek("the last session");
   await open("the new session");
   assert.deepEqual(shown, [null, "the new session"]);
+});
+
+test("the reply to opening a session replaces the peeks that got to the node before it", async () => {
+  const { shown, ask } = openView();
+  const open = ask("overrideFrom");
+  const [peek, latePeek] = [ask(), ask()];
+  await peek("no session yet");
+  await open("the new session");
+  await latePeek("no session yet");
+  await ask()("its output");
+  assert.deepEqual(shown, ["no session yet", "the new session", "its output"]);
+});
+
+test("a late reply to killing one session does not replace the next one", async () => {
+  const { shown, view, ask } = openView();
+  const kill = ask("overrideFrom");
+  view.set(null);
+  const open = ask("overrideFrom");
+  await open("the next session");
+  await kill("killed");
+  assert.deepEqual(shown, [null, "the next session"]);
 });
 
 test("a request that fails is reported and shows nothing", async () => {

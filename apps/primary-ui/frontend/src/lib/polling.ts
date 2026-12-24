@@ -34,13 +34,19 @@ export function startPolling(
  * For a view that overlapping requests fill in, such as a poll and the reply to an action. A slow
  * node can answer them out of order, so `setFrom` drops an answer when a later request has been
  * answered by then, or the view has been `set` since.
+ *
+ * `overrideFrom` is for a request that changes what the others are answered, such as one that opens
+ * a session. Those made while it was out may still have reached the node before it, so its answer
+ * replaces theirs and drops the ones that are still due. Only a `set` since drops it.
  */
 export function inRequestOrder<T>(show: (value: T) => void) {
   let asked = 0;
   let shown = 0;
+  let lastSet = 0;
   return {
     set(value: T) {
       shown = ++asked;
+      lastSet = shown;
       show(value);
     },
     async setFrom(request: Promise<T>) {
@@ -48,6 +54,13 @@ export function inRequestOrder<T>(show: (value: T) => void) {
       const value = await request;
       if (turn < shown) return;
       shown = turn;
+      show(value);
+    },
+    async overrideFrom(request: Promise<T>) {
+      const turn = ++asked;
+      const value = await request;
+      if (turn < lastSet) return;
+      shown = ++asked;
       show(value);
     },
   };
