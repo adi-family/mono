@@ -70,19 +70,20 @@ finds the socket broken needs a tokio runtime with its timer enabled.
 
 ### Tests
 
-The last four tests in `src/udp.rs`: `test_send_retries_failed_rebind`,
-`test_recv_retries_failed_rebind`, `test_closed_socket_is_not_rebound` and
-`test_poll_send_waits_without_lock`. This crate is not a member of the workspace, so
-no `cargo test` in the repository runs them. Copy `vendor/netwatch` out of the
-repository, put the root `Cargo.lock` next to its `Cargo.toml`, and run `cargo test`
-there.
+The last five tests in `src/udp.rs`: `test_send_retries_failed_rebind`,
+`test_recv_retries_failed_rebind`, `test_every_attempt_wakes_receiver`,
+`test_closed_socket_is_not_rebound` and `test_poll_send_waits_without_lock`. If any
+part of the change is missing, at least one of them fails, so run them after
+carrying it over. This crate is not a member of the workspace, so no `cargo test` in
+the repository runs them. Copy `vendor/netwatch` out of the repository, put the root
+`Cargo.lock` next to its `Cargo.toml`, and run `cargo test` there.
 
 ### When it can go
 
 When an upstream release tries again by itself after a failed rebind. 0.20.2 does
-not. To check a release, copy the four tests, their helpers `hold_port` and
-`in_time`, and the constant `REBIND_RETRY_DELAY` into it: without this change all
-four fail.
+not. To check a release, copy the five tests, their helpers `hold_port`, `in_time`
+and `Woken`, and the constant `REBIND_RETRY_DELAY` into it. The release has to pass
+all five; without this change all five fail.
 
 ## License
 

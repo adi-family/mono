@@ -1262,6 +1262,22 @@ mod tests {
             .expect("must not hang")
     }
 
+    /// Remembers that it was woken.
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl Woken {
+        fn take(&self) -> bool {
+            self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+        }
+    }
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     #[tokio::test]
     async fn test_send_retries_failed_rebind() -> TestResult {
         let peer = UdpSocket::bind_local(IpFamily::V4, 0)?;
@@ -1324,6 +1340,45 @@ mod tests {
         Ok(())
     }
 
+    /// A receiver can be waiting for an attempt that is not its own.
+    #[tokio::test]
+    async fn test_every_attempt_wakes_receiver() -> TestResult {
+        let socket = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let addr = socket.local_addr()?;
+        let held = hold_port(&socket)?;
+
+        let woken = Arc::new(Woken::default());
+        let waker = std::task::Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut buf = [0u8; 16];
+        // iroh receives with this one. The other tests cover `recv` and `recv_from`.
+        let mut poll_recv = || {
+            let mut bufs = [io::IoSliceMut::new(&mut buf)];
+            socket.poll_recv_noq(&mut cx, &mut bufs, &mut [noq_udp::RecvMeta::default()])
+        };
+
+        // It finds the lock taken by a send, and sets no timer. If that send fails to rebind the
+        // socket and does not wake it, it sleeps for good.
+        let lock = socket.socket.write().unwrap();
+        assert!(poll_recv().is_pending());
+        drop(lock);
+        // Marked only now, because a receive that blocks on the lock of a broken socket would
+        // hang this test instead of failing it.
+        socket.mark_broken();
+        assert!(socket.send_to(b"lost", addr).await.is_err());
+        assert!(woken.take(), "not woken by the failed attempt");
+
+        // Its own attempt fails, which wakes it as well, and it waits for its next one. A send
+        // comes sooner.
+        assert!(poll_recv().is_pending());
+        woken.take();
+        drop(held);
+        socket.send_to(b"hello", addr).await?;
+        assert!(woken.take(), "not woken by the successful attempt");
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_closed_socket_is_not_rebound() -> TestResult {
         let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
@@ -1334,9 +1389,10 @@ mod tests {
 
         let receiver = tokio::spawn({
             let socket = socket.clone();
-            async move { socket.recv_from(&mut [0u8; 16]).await }
+            async move { socket.recv(&mut [0u8; 16]).await }
         });
         tokio::task::yield_now().await;
+        assert!(!receiver.is_finished(), "the failed rebind ended the recv");
 
         socket.close().await;
         drop(held);
