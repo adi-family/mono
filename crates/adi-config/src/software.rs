@@ -547,27 +547,9 @@ impl SoftwareRegistry {
                 .map(|cand| {
                     scope.spawn(move || {
                         let version = probe_version(&cand.path, cand.version_args);
-                        let (source, label) = classify_source(&cand.path, home_ref);
-                        let id = detected_id(cand.category, &cand.path, home_ref);
                         SoftwareInstall {
-                            id,
-                            category: cand.category.to_string(),
-                            label,
-                            path: cand.path.display().to_string(),
-                            resolved_path: cand.resolved_path.map(|p| p.display().to_string()),
-                            source,
-                            origin: InstallOrigin::Detected,
                             version,
-                            available: true,
-                            is_default: false,
-                            args: Vec::new(),
-                            env: BTreeMap::new(),
-                            version_args: cand
-                                .version_args
-                                .iter()
-                                .map(|s| (*s).to_string())
-                                .collect(),
-                            notes: String::new(),
+                            ..cand.into_install(home_ref)
                         }
                     })
                 })
@@ -708,18 +690,21 @@ impl SoftwareRegistry {
     /// Resolve the preferred available installation for a slugged category (e.g. `"claude-code"`,
     /// `"codex"`, `"antigravity"`, `"bun"`). Intended as the primary entry point for other ADI
     /// crates.
+    ///
+    /// Only looks at files, so it is cheap enough for every launch and every request. The
+    /// `version` in the answer is the one the last scan read, or `None` if no scan saw this
+    /// installation.
     #[must_use]
     pub fn resolve(&self, category: &str) -> Option<SoftwareInstall> {
-        let snapshot = self.snapshot().ok()?;
-        snapshot
-            .installs
-            .into_iter()
-            .find(|item| item.category == category && item.is_default && item.available)
+        let stored = self.load_config().ok()?;
+        self.look_up(&stored, category, |item| {
+            item.is_default && item.category == category
+        })
     }
 
     /// Resolve a specific installation by its stable id (e.g. `"auto:claude-code:..."` or
-    /// `"manual:codex:..."`). Checks persisted manual entries first without scanning the system;
-    /// falls back to scanning when the id refers to an auto-detected source.
+    /// `"manual:codex:..."`). Checks persisted manual entries first, and the auto-detected sources
+    /// when the id is not one of those. Like [`resolve`](Self::resolve), it starts no program.
     #[must_use]
     pub fn resolve_id(&self, category: &str, id: &str) -> Option<SoftwareInstall> {
         let id = id.trim();
@@ -765,10 +750,43 @@ impl SoftwareRegistry {
                 is_default,
             });
         }
-        let snapshot = self.snapshot().ok()?;
-        snapshot.installs.into_iter().find(|item| {
-            item.id == id && (category.is_empty() || item.category == category) && item.available
-        })
+        self.look_up(&stored, category, |item| item.id == id)
+    }
+
+    /// The first available installation `wanted` accepts, out of what a [`snapshot`](Self::snapshot)
+    /// would list for `category`, or for every category when it is empty.
+    ///
+    /// Which one that is depends on nothing but files and `stored`, so unlike a scan this runs no
+    /// `--version`. A scan starts every program on the machine and takes seconds.
+    fn look_up(
+        &self,
+        stored: &SoftwareConfig,
+        category: &str,
+        wanted: impl Fn(&SoftwareInstall) -> bool,
+    ) -> Option<SoftwareInstall> {
+        let home_dir = home();
+        let base_dirs = self.base_search_dirs();
+        let in_scope = |slug: &str| category.is_empty() || slug == category;
+
+        let detected = BUILTIN_CATEGORIES
+            .iter()
+            .filter(|cat| in_scope(cat.slug))
+            .flat_map(|cat| discover_category_candidates(cat, &base_dirs, &home_dir, self.isolated))
+            .map(|found| found.into_install(&home_dir))
+            .collect();
+        let manual = stored
+            .manual
+            .iter()
+            .filter(|entry| in_scope(&entry.category))
+            .map(|entry| manual_install(entry.clone(), &home_dir))
+            .collect();
+
+        let mut found = assemble_snapshot(stored, detected, manual, 0)
+            .installs
+            .into_iter()
+            .find(|item| item.available && wanted(item))?;
+        found.version = self.load_cache().and_then(|scan| scan.version_of(&found));
+        Some(found)
     }
 
     /// Resolve the operator's explicitly saved default for `category` from `software/config.toml`,
@@ -1024,6 +1042,29 @@ impl SoftwareRegistry {
     }
 }
 
+impl SoftwareCache {
+    /// The version the last scan read from `install`, matched by path as well as id so that a
+    /// manual entry pointed at another program since does not carry the old one's version.
+    fn version_of(&self, install: &SoftwareInstall) -> Option<String> {
+        match install.origin {
+            InstallOrigin::Detected => self
+                .detected
+                .iter()
+                .find(|seen| seen.id == install.id && seen.path == install.path)
+                .and_then(|seen| seen.version.clone()),
+            InstallOrigin::Manual => self
+                .manual_probes
+                .iter()
+                .find(|seen| {
+                    seen.id == install.id
+                        && seen.path == install.path
+                        && seen.version_args == install.version_args
+                })
+                .and_then(|seen| seen.version.clone()),
+        }
+    }
+}
+
 impl CachedManualProbe {
     fn from_install(inst: &SoftwareInstall) -> Self {
         Self {
@@ -1038,20 +1079,24 @@ impl CachedManualProbe {
 }
 
 fn probe_manual_entry(entry: ManualSoftware, home_ref: &Path) -> SoftwareInstall {
+    let mut install = manual_install(entry, home_ref);
+    if install.available {
+        let version_args: Vec<&str> = if install.version_args.is_empty() {
+            vec!["--version"]
+        } else {
+            install.version_args.iter().map(String::as_str).collect()
+        };
+        install.version = probe_version(&expand_tilde(&install.path, home_ref), &version_args);
+    }
+    install
+}
+
+/// `entry` as an installation, without running it: `version` is left for the caller to fill in.
+fn manual_install(entry: ManualSoftware, home_ref: &Path) -> SoftwareInstall {
     let expanded = expand_tilde(&entry.path, home_ref);
     let available = is_executable_file(&expanded);
     let resolved_path = if available {
         canonical_if_different(&expanded).map(|p| p.display().to_string())
-    } else {
-        None
-    };
-    let version_args_ref: Vec<&str> = if entry.version_args.is_empty() {
-        vec!["--version"]
-    } else {
-        entry.version_args.iter().map(String::as_str).collect()
-    };
-    let version = if available {
-        probe_version(&expanded, &version_args_ref)
     } else {
         None
     };
@@ -1068,7 +1113,7 @@ fn probe_manual_entry(entry: ManualSoftware, home_ref: &Path) -> SoftwareInstall
         resolved_path,
         source: "manual".to_string(),
         origin: InstallOrigin::Manual,
-        version,
+        version: None,
         available,
         is_default: false,
         args: entry.args,
@@ -1213,6 +1258,30 @@ struct DetectedCandidate {
     path: PathBuf,
     resolved_path: Option<PathBuf>,
     version_args: &'static [&'static str],
+}
+
+impl DetectedCandidate {
+    /// The found file as an installation, without running it: `version` is left for the caller to
+    /// fill in.
+    fn into_install(self, home_dir: &Path) -> SoftwareInstall {
+        let (source, label) = classify_source(&self.path, home_dir);
+        SoftwareInstall {
+            id: detected_id(self.category, &self.path, home_dir),
+            category: self.category.to_string(),
+            label,
+            path: self.path.display().to_string(),
+            resolved_path: self.resolved_path.map(|p| p.display().to_string()),
+            source,
+            origin: InstallOrigin::Detected,
+            version: None,
+            available: true,
+            is_default: false,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            version_args: self.version_args.iter().map(|s| (*s).to_string()).collect(),
+            notes: String::new(),
+        }
+    }
 }
 
 fn discover_category_candidates(
@@ -1554,14 +1623,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn write_fake_bin(dir: &Path, name: &str, version_output: &str) -> PathBuf {
+    fn write_script(dir: &Path, name: &str, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).unwrap();
         let bin = dir.join(name);
-        let script = format!("#!/bin/sh\necho '{version_output}'\n");
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         bin
+    }
+
+    #[cfg(unix)]
+    fn write_fake_bin(dir: &Path, name: &str, version_output: &str) -> PathBuf {
+        write_script(dir, name, &format!("#!/bin/sh\necho '{version_output}'\n"))
     }
 
     #[cfg(unix)]
@@ -1756,6 +1829,112 @@ mod tests {
             .filter(|i| i.category == "claude-code")
             .collect();
         assert_eq!(rescanned_claudes.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every launch of an agent and every load of the panel's home page makes a lookup, so one
+    /// must not start the programs it finds, let alone all the others on the machine.
+    #[cfg(unix)]
+    #[test]
+    fn looking_up_a_program_starts_none() {
+        let root = scratch("lookup-starts-none");
+        let bin = root.join("bin");
+        let log = root.join("started.log");
+        let stub = |name: &str| {
+            let script = format!(
+                "#!/bin/sh\necho {name} >> '{}'\necho 1.0.0\n",
+                log.display()
+            );
+            write_script(&bin, name, &script)
+        };
+        let claude = stub("claude").display().to_string();
+        stub("codex");
+        let registry = SoftwareRegistry::with_config(Config::with_root(root.join("store")))
+            .with_search_dirs(vec![bin.clone()]);
+
+        let found = registry.resolve("claude-code").unwrap();
+        assert_eq!(found.path, claude);
+        for category in ["claude-code", ""] {
+            let by_id = registry.resolve_id(category, &found.id).unwrap();
+            assert_eq!(by_id.path, claude, "in category {category:?}");
+        }
+        assert!(registry.resolve_id("codex", &found.id).is_none());
+        registry
+            .set_default("claude-code", Some(&found.id))
+            .unwrap();
+        let explicit = registry.explicit_default("claude-code").unwrap();
+        assert_eq!(explicit.path, claude);
+
+        let started = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(started, "", "lookups started programs");
+        registry.snapshot().unwrap();
+        assert!(log.exists(), "the stubs do leave a line when they run");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A lookup leaves out the version probes of a scan and nothing else: whichever installation a
+    /// scan reports as the default is the one it answers with, field for field.
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_answers_what_a_scan_reports() {
+        let root = scratch("lookup-as-scan");
+        let (dir_a, dir_b) = (root.join("bin-a"), root.join("bin-b"));
+        write_fake_bin(&dir_a, "claude", "2.1.0");
+        write_fake_bin(&dir_b, "claude", "2.2.0");
+        write_fake_bin(&dir_b, "codex", "0.9.0");
+        let registry = SoftwareRegistry::with_config(Config::with_root(root.join("store")))
+            .with_search_dirs(vec![dir_a, dir_b]);
+
+        let check = |when: &str| -> SoftwareSnapshot {
+            let scan = registry.snapshot().unwrap();
+            for category in &scan.categories {
+                let slug = category.slug.as_str();
+                let default = scan
+                    .installs
+                    .iter()
+                    .find(|item| Some(&item.id) == category.default_id.as_ref());
+                assert_eq!(registry.resolve(slug).as_ref(), default, "{when}: {slug}");
+            }
+            for item in &scan.installs {
+                if item.origin == InstallOrigin::Detected {
+                    let by_id = registry.resolve_id(&item.category, &item.id);
+                    assert_eq!(by_id.as_ref(), Some(item), "{when}: {}", item.id);
+                }
+            }
+            scan
+        };
+        let id_of = |scan: &SoftwareSnapshot, version: &str| -> String {
+            let mut installs = scan.installs.iter();
+            let found = installs.find(|item| item.version.as_deref() == Some(version));
+            found.unwrap().id.clone()
+        };
+
+        let scan = check("nothing chosen");
+        let second = id_of(&scan, "2.2.0");
+        registry.set_default("claude-code", Some(&second)).unwrap();
+        check("the second one chosen");
+
+        let wrapper = write_fake_bin(&root.join("custom"), "my-claude", "2.9.0");
+        let manual = ManualSoftware {
+            category: "claude-code".into(),
+            path: wrapper.display().to_string(),
+            ..ManualSoftware::default()
+        };
+        registry.save_manual(manual, None, false).unwrap();
+        check("a manual entry beside the chosen one");
+        registry.set_default("claude-code", None).unwrap();
+        let scan = check("a manual entry and nothing chosen");
+        let manual = registry.resolve("claude-code").unwrap();
+        assert_eq!(manual.id, id_of(&scan, "2.9.0"));
+
+        std::fs::remove_file(&wrapper).unwrap();
+        check("the manual entry's program gone");
+        registry
+            .set_default("claude-code", Some(&manual.id))
+            .unwrap();
+        check("the chosen program gone");
 
         let _ = std::fs::remove_dir_all(&root);
     }
