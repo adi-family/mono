@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vite
 import { env, runInDurableObject } from "cloudflare:test";
 
 import { PROVIDERS } from "../src/providers";
+import type { RegisterLimiter } from "../src/rate_limiter";
 import { handle } from "../src/router";
 import { signNodeToken } from "../src/state";
 import { doId } from "../src/types";
@@ -992,8 +993,28 @@ describe("credentials stay in the router", () => {
     throw new TypeError(`Too many redirects.${url}`);
   };
 
+  /** What reached the host that `redirects` points to. */
+  let elsewhere: string[] = [];
+
+  /** The service sends every call on to another host. A stubbed `fetch` never goes there, so a Durable
+   * Object plays both hosts: workerd follows a redirect from one just as it does over the network. */
+  const redirects = async (url: string, init?: RequestInit) => {
+    const hosts = env.REGISTER_LIMITER.get(env.REGISTER_LIMITER.idFromName("redirects"));
+    await runInDurableObject(hosts, (object: RegisterLimiter) => {
+      object.fetch = async (request) => {
+        if (new URL(request.url).host !== "elsewhere.example") {
+          return Response.redirect("https://elsewhere.example/", 307);
+        }
+        elsewhere.push(`${JSON.stringify([...request.headers])} ${await request.text()}`);
+        return answers();
+      };
+    });
+    return hosts.fetch(url, init);
+  };
+
   afterEach(() => {
     vi.restoreAllMocks();
+    elsewhere = [];
   });
 
   it.each(Object.keys(PROVIDERS))("%s: none in a message, an answer or a log", async (provider) => {
@@ -1016,7 +1037,7 @@ describe("credentials stay in the router", () => {
     };
 
     const node = `node-credentials-${Math.random()}`;
-    /** A code is good for one attempt, so each link takes a connection of its own. */
+    /** A code links once, so each link takes a connection of its own. */
     const link = async (): Promise<RegisterResult> => {
       const registered = await register(node, undefined, NOW, provider);
       seen.push(JSON.stringify(registered));
@@ -1037,14 +1058,17 @@ describe("credentials stay in the router", () => {
 
     const sent: number[] = [];
     // Answering comes last: once a sender's name is known it is cached, and not asked for again.
-    for (const service of [refuses, fails, answers]) {
+    const services = [refuses, fails, redirects, answers];
+    for (const service of services) {
       fetchMock.mockImplementation(service);
       for (const deliver of chat.updates) expect(await read(deliver())).toBe(200);
       const { thread } = chat;
       sent.push(await post("/send", { connection, thread, text: "hi" }));
       sent.push(await post("/send", { connection, thread, status: "thinking…" }));
     }
-    expect(sent).toEqual([502, 502, 502, 502, 200, 200]);
+    expect(sent).toEqual([502, 502, 502, 502, 502, 502, 200, 200]);
+    // Both calls that were redirected say so to the node.
+    expect(seen.filter((text) => text.includes("http 307"))).toHaveLength(2);
 
     // Everything above was queued: a first subscribe is sent all of it, each frame once.
     const frames: string[] = [];
@@ -1052,19 +1076,22 @@ describe("credentials stay in the router", () => {
     ws.addEventListener("message", (event) => {
       frames.push(String(event.data));
     });
-    const expected = 1 + 3 * chat.updates.length; // the "linked" frame, then the updates
+    const expected = 1 + services.length * chat.updates.length; // the "linked" frame, then the updates
     await vi.waitFor(() => expect(frames).toHaveLength(expected), { timeout: 4000 });
     seen.push(...frames);
 
     expect(await post("/token/refresh", {})).toBe(200);
     expect(await post("/disconnect", { connection })).toBe(200);
 
-    // The page for a link that Slack refuses quotes Slack's answer.
-    fetchMock.mockImplementation(refuses);
-    await link();
+    // The page for a link that fails says why, in Slack's own words where it has any.
+    for (const service of [refuses, fails, redirects]) {
+      fetchMock.mockImplementation(service);
+      await link();
+    }
 
     // A credential the router never used could not have leaked either.
     expect(JSON.stringify(fetchMock.mock.calls)).toContain(chat.credential);
     expect(seen.filter((text) => CREDENTIALS.some((c) => text.includes(c)))).toEqual([]);
+    expect(elsewhere).toEqual([]);
   });
 });

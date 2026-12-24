@@ -138,6 +138,27 @@ function textOf(event: SlackEventBase): string {
   return written ? `${written}\n\n${note}` : note;
 }
 
+/** What a method of the Web API answers: the fields asked for, or why there are none. */
+type SlackAnswer<Fields> = ({ ok: true } & Fields) | { ok: false; error: string };
+
+/** Call a method of the Web API. Never throws: the error is Slack's own where it gives one, else the
+ * status, since the error page of a gateway is not JSON.
+ *
+ * A redirect is such a status too, and is not followed. Slack has none to give, and `fetch` would take
+ * the bot's token or the client secret along to whatever host it names. */
+async function callWebApi<Fields>(method: string, init: RequestInit): Promise<SlackAnswer<Fields>> {
+  let status = "no answer";
+  try {
+    const res = await fetch(`https://slack.com/api/${method}`, { ...init, redirect: "manual" });
+    status = `http ${res.status}`;
+    const data = (await res.json()) as { ok: boolean; error?: string } & Fields;
+    if (res.ok && data.ok) return { ...data, ok: true };
+    return { ok: false, error: data.error ?? status };
+  } catch {
+    return { ok: false, error: status };
+  }
+}
+
 async function hmacSha256Hex(secret: string, message: string): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
@@ -258,7 +279,7 @@ export const slackAdapter: ChannelAdapter = {
       );
     }
     const [channel, threadTs] = splitThread(reply.thread);
-    const res = await fetch("https://slack.com/api/chat.postMessage", {
+    const answer = await callWebApi("chat.postMessage", {
       method: "POST",
       headers: {
         "content-type": "application/json; charset=utf-8",
@@ -270,17 +291,14 @@ export const slackAdapter: ChannelAdapter = {
         ...(threadTs ? { thread_ts: threadTs } : {}),
       }),
     });
-    const data = (await res.json()) as { ok: boolean; error?: string };
-    if (!res.ok || !data.ok) {
-      throw new Error(`slack chat.postMessage failed: ${data.error ?? res.status}`);
-    }
+    if (!answer.ok) throw new Error(`slack chat.postMessage failed: ${answer.error}`);
   },
 
   async setThinking({ thread }, credential: unknown, status: string) {
     const { botToken } = credential as SlackCredential;
     const [channel, threadTs] = splitThread(thread);
     if (!threadTs) return; // setStatus is a per-thread indicator; a bare channel has none to set
-    const res = await fetch("https://slack.com/api/assistant.threads.setStatus", {
+    const answer = await callWebApi("assistant.threads.setStatus", {
       method: "POST",
       headers: {
         "content-type": "application/json; charset=utf-8",
@@ -288,10 +306,7 @@ export const slackAdapter: ChannelAdapter = {
       },
       body: JSON.stringify({ channel_id: channel, thread_ts: threadTs, status }),
     });
-    const data = (await res.json()) as { ok: boolean; error?: string };
-    if (!res.ok || !data.ok) {
-      throw new Error(`slack assistant.threads.setStatus failed: ${data.error ?? res.status}`);
-    }
+    if (!answer.ok) throw new Error(`slack assistant.threads.setStatus failed: ${answer.error}`);
   },
 
   async resolveSenderName(senderId: string, credential: unknown): Promise<string | null> {
@@ -311,15 +326,13 @@ export const slackAdapter: ChannelAdapter = {
  * actually goes by (`profile.display_name`, falling back to `profile.real_name` for a workspace
  * member who never set one) rather than the raw id `normalize` had to settle for on its own. */
 async function usersInfo(botToken: string, userId: string): Promise<string | null> {
-  const res = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(userId)}`, {
+  const answer = await callWebApi<{
+    user?: { profile?: { display_name?: string; real_name?: string } };
+  }>(`users.info?user=${encodeURIComponent(userId)}`, {
     headers: { authorization: `Bearer ${botToken}` },
   });
-  const data = (await res.json()) as {
-    ok: boolean;
-    user?: { profile?: { display_name?: string; real_name?: string } };
-  };
-  if (!res.ok || !data.ok) return null;
-  const name = data.user?.profile?.display_name || data.user?.profile?.real_name;
+  if (!answer.ok) return null;
+  const name = answer.user?.profile?.display_name || answer.user?.profile?.real_name;
   return name && name.length > 0 ? name : null;
 }
 
@@ -361,27 +374,24 @@ export async function slackExchangeCode(
   if (!env.SLACK_CLIENT_ID || !env.SLACK_CLIENT_SECRET) {
     return { ok: false, error: "slack is not configured on this deployment" };
   }
-  const res = await fetch("https://slack.com/api/oauth.v2.access", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: env.SLACK_CLIENT_ID,
-      client_secret: env.SLACK_CLIENT_SECRET,
-      code,
-      redirect_uri: redirectUri,
-    }),
-  });
-  const data = (await res.json()) as {
-    ok: boolean;
-    error?: string;
-    access_token?: string;
-    team?: { id?: string };
-  };
-  if (!res.ok || !data.ok) return { ok: false, error: data.error ?? `http ${res.status}` };
-  if (!data.access_token || !data.team?.id) {
+  const answer = await callWebApi<{ access_token?: string; team?: { id?: string } }>(
+    "oauth.v2.access",
+    {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: env.SLACK_CLIENT_ID,
+        client_secret: env.SLACK_CLIENT_SECRET,
+        code,
+        redirect_uri: redirectUri,
+      }),
+    },
+  );
+  if (!answer.ok) return answer;
+  if (!answer.access_token || !answer.team?.id) {
     return { ok: false, error: "oauth.v2.access response missing access_token or team.id" };
   }
-  return { ok: true, teamId: data.team.id, botToken: data.access_token };
+  return { ok: true, teamId: answer.team.id, botToken: answer.access_token };
 }
 
 /** What a browser sees once "Add to Slack" completes -- there is no chat yet to send a welcome

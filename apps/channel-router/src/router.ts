@@ -275,6 +275,25 @@ async function consumeLinkCode(
   return verifyLinkCode(row.signed, env.ROUTER_SECRET, nowSecs);
 }
 
+/** What {@link consumeLinkCode} would return, with the code left as it is. Only good for turning a
+ * dead one away: somebody else can still consume it first. */
+async function peekLinkCode(
+  env: Env,
+  handle: string,
+  nowSecs: number,
+): Promise<LinkCodePayload | null> {
+  const row = await env.ROUTING_KEYS.prepare("SELECT signed FROM link_codes WHERE handle = ?")
+    .bind(handle)
+    .first<{ signed: string }>();
+  if (!row) return null;
+  return verifyLinkCode(row.signed, env.ROUTER_SECRET, nowSecs);
+}
+
+/** What somebody who brings a dead link code is told, in the chat or on the page. */
+function deadLinkText(providerId: string): string {
+  return `That link has expired or was already used. Run \`adi-mono channels connect ${providerId}\` again for a fresh one.`;
+}
+
 /** `POST /webhook/<provider>` -- §1's webhook row, §4's `verify`/`routingKey`/`normalize`. */
 async function handleWebhook(
   providerId: string,
@@ -402,13 +421,7 @@ async function handleLinkAttempt(
   if (!payload || payload.provider !== providerId) {
     // Still ack the webhook so the service doesn't retry it -- but say so in the chat: silence
     // here reads as "the bot is broken", and the human's only fix is a fresh `connect`.
-    await sendBestEffort(
-      adapter,
-      providerId,
-      routingKey,
-      env,
-      `That link has expired or was already used. Run \`adi-mono channels connect ${providerId}\` again for a fresh one.`,
-    );
+    await sendBestEffort(adapter, providerId, routingKey, env, deadLinkText(providerId));
     return json({ ok: true });
   }
 
@@ -495,14 +508,26 @@ async function handleSlackOAuthCallback(url: URL, env: Env, now: number): Promis
 
   const stateToken = url.searchParams.get("state");
   if (!stateToken) return problem(400, "missing state");
-  const payload = await consumeLinkCode(env, stateToken, Math.floor(now / 1000));
-  if (!payload || payload.provider !== "slack") return problem(400, "invalid or expired state");
+  const nowSeconds = Math.floor(now / 1000);
+  const pending = await peekLinkCode(env, stateToken, nowSeconds);
+  if (pending?.provider !== "slack") return problem(400, deadLinkText("slack"));
 
   const code = url.searchParams.get("code");
   if (!code) return problem(400, "missing code");
 
   const exchanged = await slackExchangeCode(env, code, slackRedirectUri(url.toString()));
-  if (!exchanged.ok) return problem(502, `slack token exchange failed: ${exchanged.error}`);
+  if (!exchanged.ok) {
+    return problem(
+      502,
+      `slack token exchange failed: ${exchanged.error} -- open the same link again to retry`,
+    );
+  }
+
+  // Not before Slack has granted a workspace: until then the link has to survive a Slack that is
+  // down, and a browser that stops waiting for it, which cancels this request where it stands.
+  // Several callbacks can get here with one code, and only the one that deletes it goes on.
+  const payload = await consumeLinkCode(env, stateToken, nowSeconds);
+  if (!payload) return problem(400, deadLinkText("slack"));
 
   // First install wins (ADI-MONO-125), same check as Telegram's webhook-driven link, before the
   // Durable Object (and the already-spent OAuth code) commit this workspace to a connection.

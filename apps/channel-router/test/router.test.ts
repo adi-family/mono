@@ -637,6 +637,92 @@ describe("Slack install + OAuth link", () => {
     );
     expect(res.status).toBe(502);
   });
+
+  async function slackLinkCode(node: string): Promise<string> {
+    const target = { kind: "agent", agent: "a" };
+    const res = await handle(registerRequest({ node, provider: "slack", target }), env, NOW);
+    return ((await res.json()) as { link_code: string }).link_code;
+  }
+
+  function callback(params: Record<string, string>, now = NOW): Promise<Response> {
+    const query = new URLSearchParams(params);
+    return handle(new Request(`https://router.example/link/slack?${query}`), env, now);
+  }
+
+  /** Slack grants every code, for a workspace of the same name. */
+  const grants = async (_url: string, init?: RequestInit) => {
+    const id = (init?.body as URLSearchParams).get("code");
+    return Response.json({ ok: true, access_token: "xoxb-1", team: { id } });
+  };
+
+  it.each<[string, () => Promise<Response>, string]>([
+    [
+      "cannot be reached",
+      async () => {
+        throw new TypeError("Network connection lost.");
+      },
+      "no answer",
+    ],
+    [
+      "is down behind a gateway",
+      async () => new Response("error code: 522", { status: 522 }),
+      "http 522",
+    ],
+    ["refuses", async () => Response.json({ ok: false, error: "invalid_code" }), "invalid_code"],
+  ])("a link that failed because slack %s can be opened again", async (_, service, error) => {
+    const state = await slackLinkCode(`node-slack-again-${Math.random()}`);
+    const code = `T-AGAIN-${Math.random()}`;
+
+    vi.stubGlobal("fetch", vi.fn(service));
+    const failed = await callback({ code, state });
+    expect(failed.status).toBe(502);
+    expect(await failed.text()).toBe(
+      `slack token exchange failed: ${error} -- open the same link again to retry\n`,
+    );
+
+    vi.stubGlobal("fetch", vi.fn(grants));
+    const linked = await callback({ code, state });
+    expect(await linked.text()).toContain("Linked");
+
+    // Now it has linked a workspace, and is spent.
+    const spent = await callback({ code, state });
+    expect(spent.status).toBe(400);
+    expect(await spent.text()).toMatch(/already used. Run `adi-mono channels connect slack` again/);
+  });
+
+  it("asks slack nothing for a link that has expired", async () => {
+    const state = await slackLinkCode(`node-slack-expired-${Math.random()}`);
+    const fetchMock = vi.fn(grants);
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await callback({ code: "T-EXPIRED", state }, NOW + 61 * 60 * 1000);
+    expect(res.status).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("links one workspace when two callbacks bring the same link code at once", async () => {
+    const node = `node-slack-twice-${Math.random()}`;
+    const state = await slackLinkCode(node);
+    const waiting: Array<() => void> = [];
+    const slowly = async (url: string, init?: RequestInit) => {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+      return grants(url, init);
+    };
+    vi.stubGlobal("fetch", vi.fn(slowly));
+
+    const callbacks = ["A", "B"].map((name) => callback({ code: `T-${name}-${node}`, state }));
+    // Slack grants both, but answers neither until it was asked for both.
+    await vi.waitFor(() => expect(waiting).toHaveLength(2), { timeout: 4000 });
+    for (const answer of waiting) answer();
+
+    const statuses = (await Promise.all(callbacks)).map((res) => res.status);
+    expect(statuses.sort()).toEqual([200, 400]);
+    const { results } = await env.ROUTING_KEYS.prepare(
+      "SELECT routing_key FROM routing_keys WHERE node_id = ?",
+    )
+      .bind(node)
+      .all();
+    expect(results).toHaveLength(1);
+  });
 });
 
 describe("POST /webhook/slack", () => {

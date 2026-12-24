@@ -105,15 +105,20 @@ function textOf(message: TelegramMessage): string {
   return written ? `${written}\n\n${note}` : note;
 }
 
-/** Call a method of the Bot API. The bot's token is part of the address, and what `fetch` throws
- * can quote the address ("Too many redirects" lists every one it tried). An adapter's error is
- * passed on to the node, so that exception ends here, and is not kept as the `cause` either. */
+/** Call a method of the Bot API. The bot's token is part of the address, and what `fetch` throws can
+ * quote the address. An adapter's error is passed on to the node, so that exception ends here, and is
+ * not kept as the `cause` either.
+ *
+ * A redirect is not followed, and left to the caller as the status it is. Telegram has none to give,
+ * and over a loop of them workerd raises an unhandled rejection that lists every address it tried,
+ * even though the exception is caught here. */
 async function callBotApi(botToken: string, method: string, body: unknown): Promise<Response> {
   try {
     return await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+      redirect: "manual",
     });
   } catch {
     throw new Error(`telegram ${method} failed: no answer`);

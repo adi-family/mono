@@ -35,7 +35,7 @@ happen before a node is even known.
 | --- | --- | --- | --- |
 | `GET /` · `GET /health` | GET | anyone | JSON: service name, enabled providers. |
 | `POST /webhook/<provider>` | POST | the service | Verify the service's signature, resolve the routing key to a node via the `routing_keys` D1 table, forward the event to that node's `NodeConnection` Durable Object. A `/start <code>` (Telegram) is a link attempt, not an ordinary message -- consumed here, never reaches `normalize`. Always `200`s once the signature checks out: delivery to the node isn't on this request's critical path. |
-| `GET /link/<provider>` | GET | the service's own install flow | A real redirect-based link hop. Telegram links through its webhook instead, so this 404s for it; Slack's "Add to Slack" OAuth callback is the one real user -- it verifies the signed `state`, exchanges `code` for that workspace's bot token, and binds the routing key. |
+| `GET /link/<provider>` | GET | the service's own install flow | A real redirect-based link hop. Telegram links through its webhook instead, so this 404s for it; Slack's "Add to Slack" OAuth callback is the one real user -- it verifies the signed `state`, exchanges `code` for that workspace's bot token, and binds the routing key. The link is spent once Slack has granted a workspace: if Slack refuses or cannot be reached, the page says so, and the same link can be opened again. |
 | `POST /subscribe` | POST | a node | Upgrade to WebSocket. `Authorization: Bearer <node-token>` (or `?token=`) identifies the `(node, provider)` Durable Object this socket belongs to. |
 | `POST /send` | POST | a node | `{ connection, thread, text }` or `{ connection, thread, status }`. Resolves the connection's chat/team id from its Durable Object and posts through the provider's own adapter with this deployment's credential (Telegram: a Worker secret; Slack: the connection's own encrypted bot token) -- the only path a reply takes; a bot token never reaches a node. `thread` is the one the message being answered came with: the Slack channel or thread, or the Telegram topic, to answer in. Slack needs it; without it a Telegram answer goes to the chat itself. `status` instead of `text` is an ephemeral provider-side indicator (Slack's `assistant.threads.setStatus`, "thinking…") rather than a message; a no-op for a provider with no such concept. |
 | `POST /register` | POST | any node | Mint a node token (first call for a `(node, provider)` pair only -- later calls reuse it, renewed as `/token/refresh` would) plus a fresh pending connection, a signed link code, and the install/link URL(s). Open to any node (ADI-MONO-125), rate-limited per IP and capped per node on pending connections; `ROUTER_ADMIN_SECRET` is an optional bearer that skips both. |
@@ -177,8 +177,10 @@ What the first live test found, none of it reachable by the local suite:
 - **Bot credentials never leave the router.** `POST /send` is the only path a reply takes; a
   node never calls Telegram or Slack directly. Anybody can register a node, so no message or
   answer sent to one may hold a credential, and that includes the text of an error: the Bot API
-  has the token in every address, and an exception from `fetch` can quote the address. The
-  "credentials stay in the router" tests in [`test/do.test.ts`](test/do.test.ts) hold every
+  has the token in every address, and an exception from `fetch` can quote the address. A redirect
+  from Telegram or Slack is not followed, and is an error like any other status: neither redirects
+  its API, and the runtime would take a Slack credential along to whatever host the answer names.
+  The "credentials stay in the router" tests in [`test/do.test.ts`](test/do.test.ts) hold every
   provider to this, and the Worker's log with it. A provider with no updates listed there fails.
 - **Slack's per-workspace bot token is encrypted at rest.** Unlike Telegram's single Worker
   secret, Slack hands back a different token per workspace at OAuth time, stored inside that

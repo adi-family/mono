@@ -491,6 +491,38 @@ describe("slack resolveSenderName", () => {
   });
 });
 
+describe("slack calls that the API does not answer", () => {
+  const credential = { botToken: "xoxb-1" };
+  const chat = { routingKey: "T0123", thread: "C222:1699999999.000100" };
+  const page = (status: number) => async () => new Response("<p>not JSON</p>", { status });
+
+  it.each<[string, () => Promise<Response>]>([
+    [
+      "no answer",
+      async () => {
+        throw new TypeError("Network connection lost.");
+      },
+    ],
+    ["http 302", page(302)],
+    ["http 503", page(503)],
+  ])("fail with %s", async (error, service) => {
+    vi.stubGlobal("fetch", vi.fn(service));
+    const failed = (call: Promise<unknown>) => call.catch((e: unknown) => String(e));
+
+    expect(await failed(slackAdapter.send({ ...chat, text: "hi" }, credential))).toBe(
+      `Error: slack chat.postMessage failed: ${error}`,
+    );
+    expect(await failed(slackAdapter.setThinking!(chat, credential, "thinking…"))).toBe(
+      `Error: slack assistant.threads.setStatus failed: ${error}`,
+    );
+    expect(await slackAdapter.resolveSenderName!("U-none-1", credential)).toBeNull();
+    expect(await slackExchangeCode(env(), "code", "https://router.example/link/slack")).toEqual({
+      ok: false,
+      error,
+    });
+  });
+});
+
 describe("slackInstallUrl", () => {
   it("builds the OAuth v2 authorize URL with the link code as state", () => {
     const url = slackInstallUrl("https://router.example/register", env(), "code123");
