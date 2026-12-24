@@ -13,7 +13,8 @@ export interface ProviderDef {
   id: string;
   /** Authorization endpoint the browser is redirected to. */
   authUrl: string;
-  /** Token endpoint the code is exchanged at, server-to-server. */
+  /** Token endpoint the code is exchanged at, server-to-server. Has to be the final address: a
+   * redirect from it is not followed. */
   tokenUrl: string;
   /** Scopes requested when `_SCOPES` / `?scope=` don't override them. */
   defaultScopes: string[];

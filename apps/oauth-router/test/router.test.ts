@@ -1,3 +1,5 @@
+// @ts-expect-error The project has the types of Workers only, but this suite runs in Node.
+import { createServer } from "node:http";
 import { describe, it, expect, vi, afterEach } from "vitest";
 
 import { handle } from "../src/router";
@@ -562,5 +564,78 @@ describe("refresh", () => {
       NOW,
     );
     expect(res.status).toBe(502);
+  });
+});
+
+describe("a token endpoint that redirects to another host", () => {
+  const realFetch = globalThis.fetch;
+  const servers: { close(): void; closeAllConnections(): void }[] = [];
+  /** What reached the other host. */
+  let elsewhere: string[] = [];
+
+  /** A server on this machine that plays one host. Returns its address. */
+  async function host(answer: (received: string) => Response): Promise<string> {
+    const server = createServer(async (req: any, res: any) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const response = answer(`${req.method} ${body}`);
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      res.end(await response.text());
+    });
+    servers.push(server);
+    await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
+    return `http://127.0.0.1:${server.address().port}/`;
+  }
+
+  /** Put such an endpoint in the provider's place. The `fetch` is Node's own, since a stubbed one
+   * would follow nothing. */
+  async function redirectTokenEndpoint(status: number) {
+    const other = await host((received) => {
+      elsewhere.push(received);
+      return tokenResponse({ access_token: "not from the provider" });
+    });
+    const provider = await host(() => Response.redirect(other, status));
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => realFetch(provider, init));
+  }
+
+  afterEach(() => {
+    for (const server of servers.splice(0)) {
+      server.close();
+      server.closeAllConnections();
+    }
+    elsewhere = [];
+  });
+
+  it.each([302, 307, 308])("fails a sign-in with http %i", async (status) => {
+    await redirectTokenEndpoint(status);
+    const person = browser(env());
+    const res = await person.open(await person.signIn());
+
+    expect(elsewhere).toEqual([]);
+    expect(res.status).toBe(302);
+    const { hash } = new URL(res.headers.get("location")!);
+    expect(Object.fromEntries(new URLSearchParams(hash.slice(1)))).toEqual({
+      provider: "google",
+      error: "token_exchange_failed",
+      error_description: `non-JSON token response (http ${status})`,
+    });
+  });
+
+  it.each([302, 307, 308])("fails a refresh with http %i", async (status) => {
+    await redirectTokenEndpoint(status);
+    const res = await handle(
+      new Request("https://router.example/refresh/google", {
+        method: "POST",
+        body: JSON.stringify({ refresh_token: "RT" }),
+      }),
+      env(),
+      NOW,
+    );
+
+    expect(elsewhere).toEqual([]);
+    expect([res.status, await res.text()]).toEqual([
+      502,
+      `token refresh failed: non-JSON token response (http ${status})\n`,
+    ]);
   });
 });

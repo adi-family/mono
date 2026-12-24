@@ -172,4 +172,6 @@ provider missing from that list is a secret that never got set.
   `.adi` hosts and loopback only — they're reachable solely on the trusted local network,
   and the origin allow-list still applies.
 - **Confidential client.** The client secret lives only in the Function; the code exchange is
-  server-to-server. (PKCE isn't required here; it can be layered on per provider later.)
+  server-to-server. A redirect from a provider's token endpoint is an error like any other status,
+  and is not followed: a 307 or 308 would take the secret along to whatever host it names. (PKCE
+  isn't required here; it can be layered on per provider later.)

@@ -249,6 +249,10 @@ function exchangeCode(
  * POST `body` to a provider's token endpoint and parse the JSON token response. Shared by the
  * authorization-code exchange and the refresh-token exchange — both hit the same endpoint with
  * the same content type and the same success/error shape.
+ *
+ * A redirect is not followed, and is an error like any other status. A token endpoint has none to
+ * give. `fetch` would take the answer of whatever host it names for the provider's, and on a 307 or
+ * 308 send the client secret there.
  */
 async function postToken(provider: ResolvedProvider, body: URLSearchParams): Promise<TokenResult> {
   let res: Response;
@@ -262,6 +266,7 @@ async function postToken(provider: ResolvedProvider, body: URLSearchParams): Pro
         "user-agent": "adi-oauth-router",
       },
       body,
+      redirect: "manual",
     });
   } catch (e) {
     return { ok: false, error: `network error: ${String(e)}` };
