@@ -86,7 +86,7 @@ function useComposerState() {
     openConversation,
     recordLaunch,
   } = useChatSelection();
-  const { snapshot, adoptResponse, refresh, rewindTo } = useChatThread();
+  const { snapshot, adoptResponse, refreshAfterAction, rewindTo } = useChatThread();
   const { conversations, sourceStates } = useChatList();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -251,7 +251,7 @@ function useComposerState() {
           delete next[key];
           return next;
         });
-        void refresh();
+        void refreshAfterAction();
       } catch (error) {
         setPendingSends((current) => {
           if (!(key in current)) return current;
@@ -372,7 +372,7 @@ function useComposerState() {
         delete next[key];
         return next;
       });
-      void refresh();
+      void refreshAfterAction();
     } catch (error) {
       setPendingSends((current) => {
         if (!(key in current)) return current;

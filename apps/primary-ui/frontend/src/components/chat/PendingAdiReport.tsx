@@ -5,7 +5,7 @@ import { Badge, Button } from "@design-system/ui";
 
 import { approveAdiReport, declineAdiReport } from "../../lib/agents";
 import type { AgentAwait } from "../../lib/app-chat";
-import { chatQueryKeys } from "../../lib/app-chat-queries";
+import { invalidateAfterAction } from "../../lib/app-chat-queries";
 
 export interface PendingAdiReportProps {
   item: AgentAwait;
@@ -45,7 +45,7 @@ export function PendingAdiReport({ item, agent, runId, source }: PendingAdiRepor
       } else {
         await declineAdiReport(agent, runId, item.id, source);
       }
-      await queryClient.invalidateQueries({ queryKey: chatQueryKeys.all });
+      await invalidateAfterAction(queryClient);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(null);

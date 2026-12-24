@@ -1,4 +1,4 @@
-import type { UseQueryResult } from "@tanstack/react-query";
+import type { QueryClient, UseQueryResult } from "@tanstack/react-query";
 
 import type { ConversationRef } from "./app-chat";
 import { sourceKey, type ChatFilter, type ChatGroup } from "./app-chat-sources";
@@ -108,9 +108,33 @@ export const chatQueryKeys = {
       limit,
       projectMore,
     ] as const,
+  allThreads: [...chatRoot, "conversation"] as const,
   thread: threadKey,
   snapshot: (ref: ConversationRef, limit: number) => [...threadKey(ref), limit] as const,
 };
+
+/**
+ * What to read again after a send, a stop, an answer or a cancelled wait: conversations, and the
+ * lists that show them. All conversations, not just the open one, because a send may have started
+ * one that the render it was made from does not know. The rest of the chat keeps its own schedule:
+ * read here, it would give the reply three more requests per machine to compete with. That goes for
+ * the agent catalog too, because the lists bring the running state of the agents in them.
+ *
+ * No action changes the user config. It is here because it has no poll, and a folder edit or a
+ * reorder is saved from this tab's copy: the older that copy, the more of what another tab has
+ * saved gets dropped.
+ */
+const actionKeys = [
+  chatQueryKeys.allThreads,
+  chatQueryKeys.allIndexes,
+  chatQueryKeys.allActiveThreads,
+  chatQueryKeys.allAgentThreads,
+  chatQueryKeys.userConfig,
+];
+
+export async function invalidateAfterAction(client: QueryClient): Promise<void> {
+  await Promise.all(actionKeys.map((queryKey) => client.invalidateQueries({ queryKey })));
+}
 
 /**
  * Keeps only the fields the chat reads. The combined value is structurally shared,

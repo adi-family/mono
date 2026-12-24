@@ -30,6 +30,7 @@ import {
   busyThreadPollMs,
   chatQueryKeys,
   idleThreadPollMs,
+  invalidateAfterAction,
   invalidSourceMessage,
 } from "./app-chat-queries";
 import { useChatSelection } from "./app-chat-selection";
@@ -118,9 +119,15 @@ function useThreadState() {
     if (limit <= snapshotPageSize) client.setQueryData(snapshotKey, response);
   }
 
+  /** What Retry runs. Any of the chat's queries may be the one that failed, so it reads them all. */
   async function refresh() {
     actionErrors.clear();
     await client.invalidateQueries({ queryKey: chatQueryKeys.all });
+  }
+
+  async function refreshAfterAction() {
+    actionErrors.clear();
+    await invalidateAfterAction(client);
   }
 
   async function stopResponse() {
@@ -130,7 +137,7 @@ function useThreadState() {
     actionErrors.clear();
     try {
       await stopConversation(active);
-      await refresh();
+      await refreshAfterAction();
     } catch (error) {
       actionErrors.report(key, errorText(error));
     } finally {
@@ -141,7 +148,7 @@ function useThreadState() {
   async function submitAnswer(ask: string, replies: string[]) {
     if (!active) throw new Error("Open a conversation first.");
     adoptResponse(await answerQuestion(active, ask, replies));
-    void refresh();
+    void refreshAfterAction();
   }
 
   /** Cuts the conversation back to just before `turn`. Resolves to whether it was cut. */
@@ -208,7 +215,8 @@ function useThreadState() {
       );
     } finally {
       settleCancel(token);
-      void client.invalidateQueries({ queryKey: chatQueryKeys.all });
+      // Not `refreshAfterAction`, which would clear the message reported just above.
+      void invalidateAfterAction(client);
     }
   }
 
@@ -221,6 +229,7 @@ function useThreadState() {
     snapshot,
     adoptResponse,
     refresh,
+    refreshAfterAction,
     stopResponse,
     submitAnswer,
     cancelQueued,
