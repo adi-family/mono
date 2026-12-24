@@ -12,8 +12,9 @@
 //! only *what happens* during one attempt.
 
 use std::io::{BufRead, BufReader, Write as _};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -198,7 +199,7 @@ impl Attempt {
         let events = self.events.clone();
         let run = run.clone();
         run_bounded(deadline, move || {
-            Attempt::new(config, store, tasks, events).attempt_once(&run)
+            Attempt::new(config, store, tasks, events).attempt_once(&run, ATTEMPT_TIMEOUT)
         })
         .unwrap_or_else(|| {
             Ok(Outcome::Crashed(format!(
@@ -211,8 +212,9 @@ impl Attempt {
 
     /// The pure mechanics of one attempt — spawn, relay, read the terminal message — with no
     /// side effect on the run's root task (that's [`finalize`](Self::finalize)'s job, so a test
-    /// can inspect the raw [`Outcome`] without needing a real task tree underneath it).
-    fn attempt_once(&self, run: &RunRow) -> Result<Outcome, StoreFailure> {
+    /// can inspect the raw [`Outcome`] without needing a real task tree underneath it). `timeout` is
+    /// for the `bun` process, see [`ATTEMPT_TIMEOUT`].
+    fn attempt_once(&self, run: &RunRow, timeout: Duration) -> Result<Outcome, StoreFailure> {
         let pinned = match crate::pin::require_pinned(&self.config, &run.file_hash) {
             Ok(path) => path,
             Err(e) => {
@@ -265,18 +267,8 @@ impl Attempt {
         let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         let mut stderr = child.stderr.take().expect("piped stderr");
 
-        // A watchdog that kills the process if one attempt runs unreasonably long — see
-        // ATTEMPT_TIMEOUT's own doc for why this is generous rather than tight. Harmless to race
-        // against a process that already exited: `kill` on one that's gone just errors, ignored.
         let child = Arc::new(Mutex::new(child));
-        let watchdog = Arc::clone(&child);
-        std::thread::spawn(move || {
-            std::thread::sleep(ATTEMPT_TIMEOUT);
-            let _ = watchdog
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .kill();
-        });
+        let (_under_way, _) = watch(&child, timeout);
 
         let mut ended = loop {
             // Bytes, not a `String`: a program that the body starts can put anything on this pipe,
@@ -956,11 +948,31 @@ fn run_bounded<T: Send + 'static>(
     deadline: Duration,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
     rx.recv_timeout(deadline).ok()
+}
+
+/// The watchdog of one attempt: kills `child` once `timeout` has passed, or as soon as the sender
+/// is dropped, which the attempt does by ending. If the timeout were all that it waits for, the
+/// thread would stay for minutes after an attempt that took a moment, and there can be several of
+/// those a second.
+///
+/// An attempt that got to its end has waited for its child, and there the `kill` does nothing. One
+/// that panicked has not, and its child would be left running.
+fn watch(child: &Arc<Mutex<Child>>, timeout: Duration) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    let child = Arc::clone(child);
+    let (under_way, over) = mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let _ = over.recv_timeout(timeout);
+        let _ = child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .kill();
+    });
+    (under_way, watchdog)
 }
 
 /// Drain whatever's left in `stderr`, trimmed — the only diagnostic a crashed `bun` process
@@ -1935,52 +1947,45 @@ mod tests {
         let config = scratch("readiness-sleep");
         let engine = Engine::with_config(config.clone());
         engine.bootstrap().expect("bootstrap");
+        // The body picks the deadline, because `bun` can take longer to start than any short nap.
         write_workflow(
             &config,
             "napper.ts",
             "import { manual, workflow } from \"@adi/workflows\";\n\
              export const on = manual();\n\
              export default workflow(async (ctx, input) => {\n\
-             \x20 await ctx.sleep({ key: \"nap\", until: input.sleepUntil });\n\
+             \x20 const until = await ctx.step({ key: \"until\", fn: () => Date.now() + 2000 });\n\
+             \x20 await ctx.sleep({ key: \"nap\", until });\n\
              \x20 return { done: true };\n\
              });\n",
         );
-        // Generous relative to the first attempt's own real `bun` spawn overhead (which the
-        // "too soon" checks below must survive without crossing the deadline early) — the point
-        // under test is the timing *logic*, not how fast this machine's first spawn happens to be.
-        let sleep_for = Duration::from_millis(800);
-        let start_instant = std::time::Instant::now();
-        let sleep_until = (std::time::SystemTime::now() + sleep_for)
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let started = engine
-            .start_manual("napper", &json!({"sleepUntil": sleep_until}), "req-1")
+        engine
+            .start_manual("napper", &json!({}), "req-1")
             .expect("start");
 
         let first = engine.run_tick();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].outcome, Outcome::Suspended);
 
-        // Keep checking — no spawn should happen — until comfortably before the deadline itself.
-        while start_instant.elapsed() + Duration::from_millis(150) < sleep_for {
+        // Well ahead of the safety interval, which would wake the run too.
+        let too_late = std::time::Instant::now() + Duration::from_secs(60);
+        let woke = loop {
+            let ran = engine.run_tick();
+            if !ran.is_empty() {
+                break ran;
+            }
             assert!(
-                engine.run_tick().is_empty(),
-                "too soon for the sleep's own deadline — no spawn yet"
+                std::time::Instant::now() < too_late,
+                "the deadline passing must wake the run on its own"
             );
-        }
-
-        while start_instant.elapsed() < sleep_for {
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let woke = engine.run_tick();
+        };
         assert_eq!(
-            woke.len(),
-            1,
-            "the deadline passing must wake the run on its own"
+            woke[0].outcome,
+            Outcome::Completed(json!({"done": true})),
+            "a spawn ahead of the deadline only finds the run still asleep"
         );
-        assert_eq!(woke[0].outcome, Outcome::Completed(json!({"done": true})));
-        let _ = started;
+        std::fs::remove_dir_all(config.root()).ok();
     }
 
     /// ADI-TIKTOK-170: [`run_bounded`] is the whole fix in miniature — a closure that never
@@ -2063,19 +2068,59 @@ mod tests {
 
     fn outcome_of_one_attempt_with(tag: &str, body: &str, input: &Value) -> Outcome {
         let config = scratch(tag);
+        let (attempt, run) = started(&config, body, input);
+        let outcome = attempt
+            .attempt_once_bounded(&run, Duration::from_secs(30))
+            .expect("no store failed");
+        std::fs::remove_dir_all(config.root()).ok();
+        outcome
+    }
+
+    fn started(config: &Config, body: &str, input: &Value) -> (Attempt, RunRow) {
         let engine = Engine::with_config(config.clone());
         engine.bootstrap().expect("bootstrap");
-        write_workflow(&config, "wf.ts", body);
+        write_workflow(config, "wf.ts", body);
         let started = engine.start_manual("wf", input, "req-1").expect("start");
         let store = WorkflowStore::with_config(config.clone());
         let run = store.get_run(&started.run_key).unwrap().unwrap();
         let tasks = Tasks::with_config(config.clone());
         let events = Events::with_config(config.clone());
-        let outcome = Attempt::new(config.clone(), store, tasks, events)
-            .attempt_once_bounded(&run, Duration::from_secs(30))
-            .expect("no store failed");
+        (Attempt::new(config.clone(), store, tasks, events), run)
+    }
+
+    /// Left alone, the body would return, and the attempt would end as completed.
+    #[test]
+    fn an_attempt_that_hangs_is_killed_when_its_time_is_over() {
+        let config = scratch("hangs");
+        let body = "import { manual, workflow } from \"@adi/workflows\";\n\
+                    export const on = manual();\n\
+                    export default workflow(async () => { await Bun.sleep(60_000); });\n";
+        let (attempt, run) = started(&config, body, &json!({}));
+        let outcome = attempt.attempt_once(&run, Duration::from_millis(500));
+        assert!(matches!(outcome, Ok(Outcome::Crashed(_))), "{outcome:?}");
         std::fs::remove_dir_all(config.root()).ok();
-        outcome
+    }
+
+    #[test]
+    fn a_watchdog_goes_with_its_attempt_and_takes_the_child_along() {
+        let child = Command::new("bun")
+            .args(["-e", "await Bun.stdin.text()"])
+            .env("PATH", adi_config::augmented_path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("bun");
+        let child = Arc::new(Mutex::new(child));
+        let timeout = Duration::from_secs(20);
+        let start = std::time::Instant::now();
+
+        let (under_way, watchdog) = watch(&child, timeout);
+        drop(under_way);
+        watchdog.join().expect("the watchdog");
+        assert!(start.elapsed() < timeout, "it stayed for its whole time");
+
+        // The wait closes the child's input, and a child that is still there then exits with 0.
+        let status = child.lock().expect("the child").wait().expect("wait");
+        assert!(!status.success(), "nothing has killed the child");
     }
 
     /// A value the journal refuses is a host-side `dispatch` error: the relay loop ends with the
