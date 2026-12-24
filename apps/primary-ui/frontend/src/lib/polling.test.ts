@@ -162,6 +162,30 @@ test("a late reply to killing one session does not replace the next one", async 
   assert.deepEqual(shown, [null, "the next session"]);
 });
 
+test("a late failure to open one session does not close the next one", async () => {
+  const { view } = openView();
+  const closed: string[] = [];
+  function open(session: string) {
+    const isCurrent = view.set(null);
+    let fail!: (cause: Error) => void;
+    const done = view
+      .overrideFrom(new Promise<string>((_, reject) => (fail = reject)))
+      .catch(() => {
+        if (isCurrent()) closed.push(session);
+      });
+    return () => {
+      fail(new Error("the node is restarting"));
+      return done;
+    };
+  }
+  const failFirst = open("the first");
+  const failNext = open("the next");
+  await failFirst();
+  assert.deepEqual(closed, []);
+  await failNext();
+  assert.deepEqual(closed, ["the next"]);
+});
+
 test("a request that fails is reported and shows nothing", async () => {
   const { shown, view, ask } = openView();
   const peek = ask();

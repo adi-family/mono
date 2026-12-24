@@ -49,6 +49,7 @@ import {
   cn,
 } from "@design-system/ui";
 
+import { errorText } from "../../lib/app-chat-errors";
 import { sourceName } from "../../lib/app-chat-sources";
 import { inRequestOrder, startPolling } from "../../lib/polling";
 import {
@@ -996,7 +997,9 @@ function ProjectWorkspacesTab({
   const [termSnapshot, setTermSnapshot] = useState<WorkspaceTerm | null>(null);
   const [termView] = useState(() => inRequestOrder(setTermSnapshot));
   const [termInput, setTermInput] = useState("");
-  const [termSending, setTermSending] = useState(false);
+  // By workspace: a key that hangs holds up the next one to its own terminal, not to the others.
+  const [termsSending, setTermsSending] = useState<readonly string[]>([]);
+  const termSending = openTermName !== null && termsSending.includes(openTermName);
   const termPreRef = useRef<HTMLPreElement>(null);
 
   // Live hook log state
@@ -1052,25 +1055,25 @@ function ProjectWorkspacesTab({
 
   async function handleOpenTerminal(workspaceName: string) {
     setOpenTermName(workspaceName);
-    termView.set(null);
+    const isCurrent = termView.set(null);
     try {
       await termView.overrideFrom(openWorkspaceTerminal(source, projectId, workspaceName));
     } catch (cause) {
-      setOpenTermName(null);
-      onError(cause instanceof Error ? cause.message : "Failed to open terminal.");
+      if (isCurrent()) setOpenTermName(null);
+      onError(`Failed to open terminal for “${workspaceName}”: ${errorText(cause)}`);
     }
   }
 
   async function handleSendTerminal(text: string, key: string) {
     if (!openTermName) return;
     if (!text && !key) return;
-    setTermSending(true);
+    setTermsSending((names) => [...names, openTermName]);
     try {
       await termView.setFrom(sendWorkspaceTerminal(source, projectId, openTermName, text, key));
     } catch (cause) {
-      onError(cause instanceof Error ? cause.message : "Failed to send input to terminal.");
+      onError(`Failed to send input to terminal for “${openTermName}”: ${errorText(cause)}`);
     } finally {
-      setTermSending(false);
+      setTermsSending((names) => names.filter((name) => name !== openTermName));
     }
   }
 
@@ -1080,7 +1083,7 @@ function ProjectWorkspacesTab({
       await termView.overrideFrom(killWorkspaceTerminal(source, projectId, openTermName));
       onNotice(`Killed terminal session for “${openTermName}”.`);
     } catch (cause) {
-      onError(cause instanceof Error ? cause.message : "Failed to kill terminal session.");
+      onError(`Failed to kill terminal session for “${openTermName}”: ${errorText(cause)}`);
     }
   }
 

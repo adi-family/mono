@@ -38,6 +38,10 @@ export function startPolling(
  * `overrideFrom` is for a request that changes what the others are answered, such as one that opens
  * a session. Those made while it was out may still have reached the node before it, so its answer
  * replaces theirs and drops the ones that are still due. Only a `set` since drops it.
+ *
+ * A failure is thrown however late it comes, so that it can be reported. The function that `set`
+ * returns tells whether the view has not been `set` since, not even for the same session again:
+ * only then may a failure close it.
  */
 export function inRequestOrder<T>(show: (value: T) => void) {
   let asked = 0;
@@ -45,9 +49,11 @@ export function inRequestOrder<T>(show: (value: T) => void) {
   let lastSet = 0;
   return {
     set(value: T) {
-      shown = ++asked;
-      lastSet = shown;
+      const turn = ++asked;
+      shown = turn;
+      lastSet = turn;
       show(value);
+      return () => turn === lastSet;
     },
     async setFrom(request: Promise<T>) {
       const turn = ++asked;
