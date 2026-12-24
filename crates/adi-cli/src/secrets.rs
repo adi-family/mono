@@ -447,12 +447,7 @@ fn oauth_start(
     give_up_after: std::time::Duration,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    // Flushed, because whoever reads a pipe has to get the link while this command still waits.
-    let mut print = |line: String| {
-        writeln!(out, "{line}")
-            .and_then(|()| out.flush())
-            .map_err(|e| format!("writing to stdout: {e}"))
-    };
+    let mut print = |line: String| print_line(out, line);
     let mut print_links = |started: &StartedFlow| {
         if request.json {
             let line = serde_json::json!({
@@ -526,6 +521,14 @@ fn oauth_start(
             unreachable!("`wait_for_end` only returns a status a sign-in ended with")
         }
     }
+}
+
+/// Write `line` to `out` and flush it: whoever reads a pipe has to get a link while the command that
+/// printed it still waits for somebody to use it.
+pub(crate) fn print_line(out: &mut impl Write, line: impl std::fmt::Display) -> Result<(), String> {
+    writeln!(out, "{line}")
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("writing to stdout: {e}"))
 }
 
 /// Take [`PULL_LOCK`] in `store` with `lock`, or fail because another command is pulling. The lock
@@ -998,7 +1001,7 @@ fn print_secret(secret: &Secret) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead as _, BufReader, Read as _};
     use std::net::{TcpListener, TcpStream};
@@ -1306,15 +1309,17 @@ mod tests {
     const AUTHORIZE_URL: &str = "https://provider.example/authorize?state=s1";
 
     /// An HTTP server on loopback that stands in for `adi-app` or for the relay.
-    struct Server {
-        port: u16,
+    pub(crate) struct Server {
+        pub(crate) port: u16,
         seen: Arc<Mutex<Vec<(String, Value)>>>,
     }
 
     impl Server {
         /// Answer each request, known by its method and path, with the status and JSON `answer`
         /// has for it. `None` stops the server: that request gets no answer, and the port is shut.
-        fn start(answer: impl Fn(&str) -> Option<(u16, Value)> + Send + 'static) -> Self {
+        pub(crate) fn start(
+            answer: impl Fn(&str) -> Option<(u16, Value)> + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
             let port = listener.local_addr().expect("read it back").port();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1352,7 +1357,7 @@ mod tests {
             routes
         }
 
-        fn body_of(&self, route: &str) -> Value {
+        pub(crate) fn body_of(&self, route: &str) -> Value {
             let seen = self.seen.lock().unwrap();
             let (_, body) = seen.iter().find(|(r, _)| r == route).expect(route);
             body.clone()
@@ -1380,23 +1385,28 @@ mod tests {
         (route, serde_json::from_slice(&body).unwrap_or_default())
     }
 
-    /// What a command has written so far, to be read while it is still running.
+    /// What a command has written so far, to be read while it is still running. What it has not
+    /// flushed cannot be read yet, as with a pipe.
     #[derive(Clone, Default)]
-    struct Output(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Output {
+        unflushed: Vec<u8>,
+        flushed: Arc<Mutex<Vec<u8>>>,
+    }
 
     impl Write for Output {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
+            self.unflushed.write(bytes)
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
+            self.flushed.lock().unwrap().append(&mut self.unflushed);
             Ok(())
         }
     }
 
     impl Output {
-        fn json_lines(&self) -> Vec<Value> {
-            String::from_utf8(self.0.lock().unwrap().clone())
+        pub(crate) fn json_lines(&self) -> Vec<Value> {
+            String::from_utf8(self.flushed.lock().unwrap().clone())
                 .expect("text")
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("a JSON object on each line"))
@@ -1404,7 +1414,7 @@ mod tests {
         }
 
         /// The `state` in the link the command has written, once it has written one.
-        fn state(&self) -> Option<String> {
+        pub(crate) fn state(&self) -> Option<String> {
             let first = self.json_lines().into_iter().next()?;
             let link = first["authorize_url"].as_str().expect("a link").to_string();
             let (_, state) = link.split_once("state=").expect("a state");

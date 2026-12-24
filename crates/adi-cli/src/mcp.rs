@@ -11,11 +11,13 @@
 //! business).
 
 use std::collections::BTreeMap;
+use std::io::Write;
 
-use adi_core::{Adi, McpManifest, McpServer, McpTransport, McpValue};
+use adi_core::{Adi, McpManifest, McpServer, McpServers, McpTransport, McpValue};
 use clap::Subcommand;
 
 use crate::format::print_json;
+use crate::secrets::print_line;
 
 // `Save` carries the whole definition's worth of flags, dwarfing the id-only variants — the same
 // shape `LlmCommand::Save` is in, for the same reason (see its own comment).
@@ -93,6 +95,9 @@ pub(crate) enum McpCommand {
         /// Print the authorization URL instead of opening it in the default browser.
         #[arg(long)]
         no_open: bool,
+        /// Print one JSON object per line: the link to sign in at as soon as there is one
+        /// (`"status": "pending"`), then how the sign-in ended (`done` or `error`). A failed one
+        /// exits 1.
         #[arg(long)]
         json: bool,
     },
@@ -309,30 +314,14 @@ pub(crate) fn run_mcp(adi: Adi, command: McpCommand) -> Result<(), String> {
             agent,
             no_open,
             json,
-        } => {
-            let scope_label = agent
-                .as_deref()
-                .map_or_else(|| "global".to_string(), |a| format!("agent {a}"));
-            let status = store
-                .login_oauth_blocking(&id, agent.as_deref(), |url| {
-                    if !json {
-                        println!("Open this URL to sign in to {id} ({scope_label}):\n  {url}\n");
-                        println!("Waiting for browser callback...");
-                    }
-                    if !no_open {
-                        open_browser(url);
-                    }
-                })
-                .map_err(|e| e.to_string())?;
-            if json {
-                print_json(&status);
-            } else {
-                println!("Signed in to {id} ({scope_label}).");
-                if let Some(scope) = &status.scope {
-                    println!("  scope: {scope}");
-                }
-            }
-        }
+        } => login(
+            &store,
+            &id,
+            agent.as_deref(),
+            no_open,
+            json,
+            &mut std::io::stdout(),
+        )?,
         McpCommand::Logout { id, agent } => {
             let scope_label = agent
                 .as_deref()
@@ -347,6 +336,60 @@ pub(crate) fn run_mcp(adi: Adi, command: McpCommand) -> Result<(), String> {
             }
         }
         McpCommand::Expose { command } => run_expose(command)?,
+    }
+    Ok(())
+}
+
+/// `mcp login`: start a sign-in, write its link to `out` as soon as there is one, and wait for it to
+/// end.
+fn login(
+    store: &McpServers,
+    id: &str,
+    agent: Option<&str>,
+    no_open: bool,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let scope_label = agent.map_or_else(|| "global".to_string(), |a| format!("agent {a}"));
+    let mut link_written = None;
+    let signed_in = store.login_oauth_blocking(id, agent, |url| {
+        link_written = Some(if json {
+            let line = serde_json::json!({ "status": "pending", "authorize_url": url });
+            print_line(out, line)
+        } else {
+            print_line(
+                out,
+                format_args!(
+                    "Open this URL to sign in to {id} ({scope_label}):\n  {url}\n\n\
+                     Waiting for browser callback..."
+                ),
+            )
+        });
+        if !no_open {
+            open_browser(url);
+        }
+    });
+    let had_link = link_written.transpose()?.is_some();
+
+    let status = match signed_in {
+        Ok(status) => status,
+        Err(e) => {
+            let message = e.to_string();
+            if json && had_link {
+                let line = serde_json::json!({ "status": "error", "message": message });
+                print_line(out, line)?;
+            }
+            return Err(message);
+        }
+    };
+    if json {
+        let mut line = serde_json::to_value(&status).map_err(|e| e.to_string())?;
+        line["status"] = "done".into();
+        return print_line(out, line);
+    }
+    print_line(out, format_args!("Signed in to {id} ({scope_label})."))?;
+    if let Some(scope) = &status.scope {
+        print_line(out, format_args!("  scope: {scope}"))?;
     }
     Ok(())
 }
@@ -769,7 +812,11 @@ fn transport_label(transport: &McpTransport) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::tests::{Output, Server};
     use clap::Parser;
+    use serde_json::{Value, json};
+    use std::io::Read as _;
+    use std::net::TcpStream;
 
     /// A parser for this group alone — the same harness every other command-group test file uses,
     /// so a test states argv the way a user types it without carrying the top-level CLI's own
@@ -864,6 +911,117 @@ mod tests {
         assert!(
             build_transport(Some("carrier-pigeon"), None, vec![], None, vec![], vec![]).is_err()
         );
+    }
+
+    /// Send `target` to the sign-in callback at `address`, as a browser does, and read the page
+    /// that comes back.
+    fn visit(address: &str, target: &str) {
+        let mut stream = TcpStream::connect(address).expect("the command listens");
+        // In one write, because the callback looks at the first bytes it receives and no more.
+        let request = format!("GET {target} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        stream.write_all(request.as_bytes()).expect("ask");
+        stream.read_to_end(&mut Vec::new()).expect("an answer");
+    }
+
+    /// `mcp login acme --json --no-open` with a person who answers the sign-in with `consent`, and
+    /// what it has written. The person has the link from there alone, and without one gives up.
+    fn login_json(tag: &str, consent: &'static str) -> (Result<(), String>, Vec<Value>) {
+        let (register, registered) = std::sync::mpsc::channel();
+        let provider = Server::start(move |route| match route {
+            "POST /register" => {
+                register.send(()).expect("somebody to sign in");
+                Some((200, json!({"client_id": "adi"})))
+            }
+            _ => Some((200, json!({"access_token": "token", "scope": "mcp"}))),
+        });
+        let provider_url = format!("http://127.0.0.1:{}", provider.port);
+        let site = Server::start(move |route| match route {
+            "GET /.well-known/oauth-authorization-server" => {
+                let endpoints = json!({
+                    "authorization_endpoint": "https://acme.example/authorize",
+                    "registration_endpoint": format!("{provider_url}/register"),
+                    "token_endpoint": format!("{provider_url}/token"),
+                });
+                Some((200, endpoints))
+            }
+            _ => Some((404, Value::Null)),
+        });
+        let root = std::env::temp_dir().join(format!("adi-cli-mcp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = McpServers::with_config(adi_config::Config::with_root(root.clone()));
+        let transport = McpTransport::Http {
+            url: format!("http://127.0.0.1:{}/mcp", site.port),
+            headers: BTreeMap::new(),
+        };
+        store
+            .save("acme", McpManifest::new("Acme", transport))
+            .expect("save");
+
+        let out = Output::default();
+        let person = std::thread::spawn({
+            let out = out.clone();
+            move || {
+                registered.recv().expect("the command registers");
+                let registration = provider.body_of("POST /register");
+                let callback = registration["redirect_uris"][0].as_str().expect("a URI");
+                let address = callback
+                    .strip_prefix("http://")
+                    .and_then(|url| url.strip_suffix("/callback"))
+                    .expect("a callback on loopback");
+                // Answered by nothing but the wait for the browser, so after this the command is
+                // in it, and a link that is not out yet comes too late.
+                visit(address, "/");
+                let answer = match out.state() {
+                    Some(state) => format!("{consent}&state={state}"),
+                    None => "error=no_link".to_string(),
+                };
+                visit(address, &format!("/callback?{answer}"));
+            }
+        });
+        let ended = login(&store, "acme", None, true, true, &mut out.clone());
+        person.join().expect("answers the sign-in");
+        let _ = std::fs::remove_dir_all(&root);
+        (ended, out.json_lines())
+    }
+
+    #[test]
+    fn login_json_gives_the_link_out_before_it_waits_for_the_browser() {
+        let (ended, lines) = login_json("signed-in", "code=c1");
+
+        ended.expect("signs in");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["status"], "pending");
+        assert_eq!(
+            lines[1],
+            json!({
+                "status": "done",
+                "connected": true,
+                "source": "global",
+                "has_refresh": false,
+                "scope": "mcp",
+            })
+        );
+    }
+
+    #[test]
+    fn login_json_ends_a_sign_in_that_failed_with_the_error() {
+        let (ended, lines) = login_json("turned-down", "error=access_denied");
+
+        let message = ended.expect_err("turned down");
+        assert!(message.contains("access_denied"), "{message}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1], json!({"status": "error", "message": message}));
+    }
+
+    #[test]
+    fn login_json_that_never_gets_a_link_writes_nothing() {
+        let root = std::env::temp_dir().join(format!("adi-cli-mcp-empty-{}", std::process::id()));
+        let store = McpServers::with_config(adi_config::Config::with_root(root));
+        let out = Output::default();
+
+        login(&store, "acme", None, true, true, &mut out.clone()).expect_err("no such server");
+
+        assert!(out.json_lines().is_empty());
     }
 
     #[test]

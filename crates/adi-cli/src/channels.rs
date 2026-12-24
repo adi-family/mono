@@ -8,11 +8,15 @@
 //! reimplementing it. Hive runs the `adi-channelsd` service and publishes its internal domain;
 //! `connect` waits on that service's WebSocket link state, independently of the control panel.
 
+use std::io::Write;
+use std::time::{Duration, Instant};
+
 use adi_channels::connection::{Allowlist, Target};
-use adi_channels::node_api::{ConnectionView, NodeApi};
+use adi_channels::node_api::{ConnectResponse, ConnectionView, NodeApi};
 use clap::Subcommand;
 
 use crate::format::print_json;
+use crate::secrets::print_line;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ChannelsCommand {
@@ -34,6 +38,9 @@ pub(crate) enum ChannelsCommand {
         /// still be completed later; this just stops blocking the shell.
         #[arg(long, default_value_t = 600)]
         timeout_secs: u64,
+        /// Print one JSON object per line: the connection and its link as soon as there is one
+        /// (`"status": "pending"`), then how the wait ended: `done` once it is linked, or `timeout`,
+        /// which is no failure and exits 0.
         #[arg(long)]
         json: bool,
     },
@@ -142,55 +149,44 @@ fn connect(
             agent: agent.to_string(),
         },
     )?;
-    let id = connected.connection.id.clone();
-    let install_url = connected.install_url.clone();
-    let install_url_group = connected.install_url_group.clone();
+    let id = &connected.connection.id;
+    let is_linked = || matches!(api.get(id), Ok(connection) if connection.linked);
+    let timeout = Duration::from_secs(timeout_secs);
+    if json {
+        return connect_json(&connected, is_linked, timeout, &mut std::io::stdout());
+    }
 
-    if !json {
-        if install_url.is_empty() {
-            println!(
-                "Registered connection {id} for {provider}, but this build has no install/link \
-                 URL for it yet — complete the link however that service's install flow works."
-            );
-        } else {
-            println!("Connection {id} — complete the link at:");
-            println!("  {install_url}");
-            if !install_url_group.is_empty() {
-                println!("Or add it to a group:");
-                println!("  {install_url_group}");
-            }
-            if qr || (!no_qr && std::io::stdout().is_terminal()) {
-                match crate::qr::terminal(&install_url) {
-                    Ok(code) => {
-                        println!();
-                        print!("{}", code.text);
-                        println!(
-                            "({} columns by {} rows — resize this window if the code came out \
-                             broken up)",
-                            code.columns, code.rows
-                        );
-                    }
-                    Err(e) => eprintln!("note: {e}"),
+    let install_url = &connected.install_url;
+    if install_url.is_empty() {
+        println!(
+            "Registered connection {id} for {provider}, but this build has no install/link URL \
+             for it yet — complete the link however that service's install flow works."
+        );
+    } else {
+        println!("Connection {id} — complete the link at:");
+        println!("  {install_url}");
+        if !connected.install_url_group.is_empty() {
+            println!("Or add it to a group:");
+            println!("  {}", connected.install_url_group);
+        }
+        if qr || (!no_qr && std::io::stdout().is_terminal()) {
+            match crate::qr::terminal(install_url) {
+                Ok(code) => {
+                    println!();
+                    print!("{}", code.text);
+                    println!(
+                        "({} columns by {} rows — resize this window if the code came out broken \
+                         up)",
+                        code.columns, code.rows
+                    );
                 }
+                Err(e) => eprintln!("note: {e}"),
             }
         }
-        println!(
-            "Waiting for the link to complete (Ctrl-C to stop waiting — the connection stays)..."
-        );
     }
+    println!("Waiting for the link to complete (Ctrl-C to stop waiting — the connection stays)...");
 
-    let linked = wait_for_link(api, &id, std::time::Duration::from_secs(timeout_secs));
-
-    if json {
-        print_json(&serde_json::json!({
-            "connection": id,
-            "install_url": install_url,
-            "install_url_group": install_url_group,
-            "linked": linked,
-        }));
-        return Ok(());
-    }
-    if linked {
+    if wait_for_link(is_linked, timeout) {
         println!("Linked.");
     } else {
         println!(
@@ -201,18 +197,42 @@ fn connect(
     Ok(())
 }
 
-/// Poll `GET /api/channels/<id>` until `linked` or `deadline` passes. The same shape
-/// `crate::agents::await_run` polls a run's own state with — a plain sleep loop, since this is a
-/// person waiting at a shell and not a server holding a connection open.
-fn wait_for_link(api: &NodeApi, id: &str, timeout: std::time::Duration) -> bool {
-    const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-    let deadline = std::time::Instant::now() + timeout;
+/// `connect --json`: write the connection and its link to `out` before the wait, since only
+/// somebody who has the link can end it, and after the wait how it went.
+fn connect_json(
+    connected: &ConnectResponse,
+    is_linked: impl Fn() -> bool,
+    timeout: Duration,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let mut print_state = |status: &str, linked: bool| {
+        print_line(
+            out,
+            serde_json::json!({
+                "status": status,
+                "connection": connected.connection.id,
+                "install_url": connected.install_url,
+                "install_url_group": connected.install_url_group,
+                "linked": linked,
+            }),
+        )
+    };
+    print_state("pending", false)?;
+    let linked = wait_for_link(is_linked, timeout);
+    print_state(if linked { "done" } else { "timeout" }, linked)
+}
+
+/// Ask `is_linked` until it is or `timeout` runs out. The same shape `crate::agents::await_run`
+/// polls a run's own state with — a plain sleep loop, since this is a person waiting at a shell and
+/// not a server holding a connection open.
+fn wait_for_link(is_linked: impl Fn() -> bool, timeout: Duration) -> bool {
+    const LOOK_EVERY: Duration = Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
     loop {
-        match api.get(id) {
-            Ok(connection) if connection.linked => return true,
-            _ => {}
+        if is_linked() {
+            return true;
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return false;
         }
         std::thread::sleep(LOOK_EVERY);
@@ -384,7 +404,9 @@ fn report_one(id: &str, connections: &[ConnectionView], json: bool, verb: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::tests::Output;
     use clap::{CommandFactory as _, Parser};
+    use serde_json::{Value, json};
 
     #[derive(Debug, Parser)]
     #[command(name = "channels")]
@@ -438,6 +460,56 @@ mod tests {
         }
         rejects(&["connect", "telegram"]); // --agent is required
         rejects(&["connect", "telegram", "--agent", "a", "--qr", "--no-qr"]);
+    }
+
+    /// What `connect --json` writes for one new connection, with `is_linked` asked once, about
+    /// what is out by then.
+    fn connect_json_lines(is_linked: impl Fn(&Output) -> bool) -> Vec<Value> {
+        let connected = json!({
+            "connection": {
+                "id": "c1",
+                "provider": "telegram",
+                "target": {"kind": "agent", "agent": "a"},
+                "allowlist": {"kind": "owner_only"},
+                "paused": false,
+                "linked": false,
+                "created_at": 1,
+                "updated_at": 1,
+            },
+            "install_url": "https://t.me/AdiBot?start=code_1",
+            "install_url_group": "https://t.me/AdiBot?startgroup=code_1",
+        });
+        let connected = serde_json::from_value(connected).expect("an answer of the service");
+        let out = Output::default();
+        connect_json(
+            &connected,
+            || is_linked(&out),
+            Duration::ZERO,
+            &mut out.clone(),
+        )
+        .expect("not a failure, linked or not");
+        out.json_lines()
+    }
+
+    /// Nobody can complete a link they have not been given, so here it is completed once it is
+    /// out. A wait that runs out keeps the connection, so that is a result and not an error.
+    #[test]
+    fn connect_json_gives_the_link_out_before_it_waits() {
+        let line = |status: &str, linked: bool| {
+            json!({
+                "status": status,
+                "connection": "c1",
+                "install_url": "https://t.me/AdiBot?start=code_1",
+                "install_url_group": "https://t.me/AdiBot?startgroup=code_1",
+                "linked": linked,
+            })
+        };
+
+        let completed = connect_json_lines(|out| !out.json_lines().is_empty());
+        assert_eq!(completed, [line("pending", false), line("done", true)]);
+
+        let left_alone = connect_json_lines(|_| false);
+        assert_eq!(left_alone, [line("pending", false), line("timeout", false)]);
     }
 
     #[test]
