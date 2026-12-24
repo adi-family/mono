@@ -129,7 +129,8 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   const [deleteBaseTarget, setDeleteBaseTarget] = useState<KnowledgeBaseDto | null>(null);
   const [deleteNoteTarget, setDeleteNoteTarget] = useState<KnowledgeNoteDto | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [reembedLabel, setReembedLabel] = useState("");
+  /** The base of a re-embed that has brought no report, as it was when that started. */
+  const [reembedBase, setReembedBase] = useState<KnowledgeBaseDto | null>(null);
   const [reembedFailures, setReembedFailures] = useState<string | null>(null);
 
   const homeSearchRef = useRef<HTMLInputElement>(null);
@@ -318,11 +319,12 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
 
   async function handleReembed(base: KnowledgeBaseDto) {
     const label = labelForBase(base);
-    setReembedLabel(label);
+    setReembedBase(base);
     setReembedFailures(null);
     setNotice(null);
     const report = await reembeds.reembed(base.id);
     if (!report) return;
+    setReembedBase(null);
     // An older machine answers over REST, which leaves an empty list out.
     const failed = report.failed ?? [];
     if (failed.length > 0) {
@@ -338,8 +340,21 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
     }
   }
 
+  // A re-embed that failed can have embedded notes before that, and a paired machine that was out
+  // of time goes on with it. The page sees either only in how many notes of the base are still
+  // stale. It reads the notes again once that has changed and once it is 0, and not at every
+  // change, because a search shows no results while it runs again.
+  const staleLeft = reembeds.busy ? undefined : data.baseById.get(reembedBase?.id ?? "")?.stale;
+  const someEmbedded = staleLeft !== undefined && staleLeft !== reembedBase?.stale;
+  const allEmbedded = staleLeft === 0;
+  const { refreshNotes } = reembeds;
+  useEffect(() => {
+    if (someEmbedded && reembedBase) refreshNotes(reembedBase.id);
+  }, [someEmbedded, allEmbedded, reembedBase, refreshNotes]);
+
   // This machine waits 30 seconds for a paired one, whose work goes on after that. The hook keeps no
   // status, so the words of `unreachable` in `crates/adi-app/src/node.rs` have to tell.
+  const reembedLabel = labelForBase(reembedBase);
   const reembedError =
     reembeds.error === `${source} did not answer in time`
       ? `${reembeds.error}. It may still be re-embedding the notes in ${reembedLabel}.`

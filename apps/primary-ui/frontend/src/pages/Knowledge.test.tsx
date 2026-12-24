@@ -101,17 +101,24 @@ const deploy = {
   ...times,
 };
 const restore = { ...deploy, id: "restore", title: "Restore" };
-/** What every machine holds, by the GraphQL field that reads it. */
-const stored = (embedded: boolean): Record<string, object> => ({
-  knowledge: { bases: [team], providers: [], model: null },
-  knowledgeNotes: { base: team.id, notes: [{ ...deploy, embedded }] },
-  searchKnowledge: {
-    query: "deploy",
-    semantic: true,
-    bases: [team.id],
-    hits: [deploy, restore].map((note) => ({ ...note, embedded, score: 0.5, chunk: 0 })),
-  },
-});
+/** What every machine holds, by the GraphQL field that reads it, with so many notes embedded. */
+const stored = (embedded: number): Record<string, object> => {
+  const notes = [deploy, restore].map((note, index) => ({ ...note, embedded: index < embedded }));
+  return {
+    knowledge: {
+      bases: [{ ...team, embedded, stale: notes.length - embedded }],
+      providers: [],
+      model: null,
+    },
+    knowledgeNotes: { base: team.id, notes },
+    searchKnowledge: {
+      query: "deploy",
+      semantic: true,
+      bases: [team.id],
+      hits: notes.map((note) => ({ ...note, score: 0.5, chunk: 0 })),
+    },
+  };
+};
 /** The same fields by their REST routes, for a machine from before GraphQL. */
 const restRoutes: Record<string, string> = {
   "/knowledge": "knowledge",
@@ -123,7 +130,8 @@ const restRoutes: Record<string, string> = {
 async function openKnowledge(context: TestContext, address: string, version = "1.59.0") {
   let running: { overGraphql: boolean; answer: (response: Response) => void } | undefined;
   let busyButton = "";
-  let embedded = false;
+  let embedded = 0;
+  let reachable = true;
 
   async function fetch(url: string, init?: RequestInit) {
     const node = /\/node\/([^/]+)\/api\//.exec(url)?.[1];
@@ -137,7 +145,8 @@ async function openKnowledge(context: TestContext, address: string, version = "1
         running = { overGraphql, answer };
       });
     const value = stored(embedded)[field];
-    if (!value) return Response.json({ ok: false, error: "not in this test" }, { status: 500 });
+    if (!value || !reachable)
+      return Response.json({ ok: false, error: "not in this test" }, { status: 500 });
     return Response.json(overGraphql ? { data: { [field]: value } } : value);
   }
 
@@ -211,11 +220,16 @@ async function openKnowledge(context: TestContext, address: string, version = "1
   }
   // The button is gone once there is nothing left to embed, or once a save has ended.
   const isBusy = () => "disabled" in (button(busyButton)?.attributes ?? {});
+  /** Waits until nothing is read any more, twice, as what was read can have the page read more. */
+  async function settle() {
+    for (let turn = 0; turn < 2; turn += 1) await until(() => cache.isFetching() === 0);
+  }
   /** Ends the change that is running, and waits until the page has read again what it changed. */
   async function answer(reply: object, status = 200) {
     assert.ok(isBusy(), "a change cannot be started again while it runs");
     running!.answer(Response.json(reply, { status }));
     await until(() => !isBusy() && cache.isFetching() === 0);
+    await settle();
   }
   const dialog = () => page.findAll((node) => node.tagName === "dialog")[0];
   const form = () => dialog().findAll((node) => node.tagName === "form")[0];
@@ -250,13 +264,32 @@ async function openKnowledge(context: TestContext, address: string, version = "1
     reembed: (label = "Re-embed") => start(label, () => click(label)),
     finish(report: Partial<KnowledgeReembedResponse>) {
       const { failed = [], ...counts } = report;
-      embedded = Boolean(report.embedded);
       const done = { base: team.id, scanned: 2, embedded: 0, unchanged: 0, chunks: 0, ...counts };
+      embedded = done.embedded + done.unchanged;
       if (running!.overGraphql) return answer({ data: { reembedKnowledge: { ...done, failed } } });
       // As `KnowledgeReembed` in `adi-webapp-api` is written, without a list that is empty.
       return answer(failed.length > 0 ? { ...done, failed } : done);
     },
     refuse: (status: number, error: string) => answer({ ok: false, error }, status),
+    /** Changes how many of the notes are embedded. The page is not told. */
+    setEmbedded(count: number) {
+      embedded = count;
+    },
+    /** Reads the counts of the base again, as the page does by itself from time to time. */
+    async poll() {
+      await act(() => cache.refetchQueries({ queryKey: ["knowledge"] }));
+      await settle();
+    },
+    /** Has every read fail from now on. */
+    disconnect() {
+      reachable = false;
+    },
+    /** The listed notes that are said not to be embedded. */
+    notEmbedded: () =>
+      page
+        .findAll((node) => node.attributes["data-slot"] === "knowledge-note-row")
+        .filter((row) => row.textContent.includes("not embedded"))
+        .map((row) => row.attributes["data-note-id"]),
   };
 }
 
@@ -272,6 +305,9 @@ test("a re-embed that is refused says why until the next one starts", async (con
   await page.finish({ embedded: 2, chunks: 3 });
   assert.deepEqual(page.messages(), ["status: Embedded 2 notes (3 chunks)."]);
 
+  // As after a change of the model.
+  page.setEmbedded(0);
+  await page.poll();
   await page.reembed();
   assert.deepEqual(page.messages(), [], "and so is a notice");
   await page.refuse(500, "embedding failed: no model on disk");
@@ -320,6 +356,37 @@ test("a found note is shown as embedded once its base is, without another search
   assert.match(page.text(), /not embedded/i);
   await page.finish({ embedded: 2, chunks: 3 });
   assert.doesNotMatch(page.text(), /not embedded/i);
+});
+
+test("notes that a re-embed embedded before it failed are shown as embedded", async (context) => {
+  const page = await openKnowledge(context, "/knowledge?q=deploy");
+  await page.reembed("Embed base");
+  page.setEmbedded(1);
+  await page.refuse(500, "disk full");
+  assert.deepEqual(page.notEmbedded(), ["restore"]);
+});
+
+test("notes that a paired machine embeds after it was out of time are shown as embedded", async (context) => {
+  const page = await openKnowledge(context, "/knowledge?q=deploy&node=studio");
+  await page.reembed("Embed base");
+  await page.refuse(504, "studio did not answer in time");
+  await page.click("Dismiss error");
+  assert.deepEqual(page.notEmbedded(), ["deploy", "restore"]);
+
+  page.setEmbedded(1);
+  await page.poll();
+  assert.deepEqual(page.notEmbedded(), ["restore"]);
+  page.setEmbedded(2);
+  await page.poll();
+  assert.deepEqual(page.notEmbedded(), []);
+});
+
+test("a re-embed on a machine that cannot be reached leaves the notes on the page", async (context) => {
+  const page = await openKnowledge(context, `/knowledge?base=${team.id}&node=studio`);
+  await page.reembed();
+  page.disconnect();
+  await page.refuse(502, "the mesh gateway could not reach studio");
+  assert.deepEqual(page.notEmbedded(), ["deploy", "restore"]);
 });
 
 test("a dialog does not take the error of a re-embed for its own", async (context) => {

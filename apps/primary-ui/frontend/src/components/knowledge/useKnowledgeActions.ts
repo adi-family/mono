@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -47,17 +47,24 @@ export function useKnowledgeActions(source?: string) {
     }
   }
 
-  function invalidateSimilarity() {
-    void cache.invalidateQueries({ queryKey: ["knowledge-similar-notes", source ?? ""] });
-    void cache.invalidateQueries({ queryKey: ["knowledge-similar-pairs", source ?? ""] });
-    void cache.invalidateQueries({ queryKey: ["knowledge-similarity-map", source ?? ""] });
-    void cache.invalidateQueries({ queryKey: ["knowledge-authoring-similar", source ?? ""] });
-  }
+  /** Reads again everything that shows the notes of `base`, besides its counts. */
+  const refreshNotes = useCallback(
+    (base: string) => {
+      void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
+      void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
+      void cache.invalidateQueries({ queryKey: ["knowledge-similar-notes", source ?? ""] });
+      void cache.invalidateQueries({ queryKey: ["knowledge-similar-pairs", source ?? ""] });
+      void cache.invalidateQueries({ queryKey: ["knowledge-similarity-map", source ?? ""] });
+      void cache.invalidateQueries({ queryKey: ["knowledge-authoring-similar", source ?? ""] });
+    },
+    [cache, source],
+  );
 
   return {
     busy,
     error,
     clearError: () => setError(null),
+    refreshNotes,
     createBase: (input: NewKnowledgeBaseInput) =>
       run(async () => {
         const next = await createKnowledgeBase(source, input);
@@ -68,46 +75,39 @@ export function useKnowledgeActions(source?: string) {
       run(async () => {
         const next = await removeKnowledgeBase(source, base);
         cache.setQueryData(knowledgeKey(source), next);
-        void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
-        void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
-        invalidateSimilarity();
+        refreshNotes(base);
         return next;
       }),
     addNote: (input: NewKnowledgeNoteInput) =>
       run(async () => {
         const saved = await addKnowledgeNote(source, input);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
-        void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", input.base] });
-        void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
-        invalidateSimilarity();
+        refreshNotes(input.base);
         return saved;
       }),
     editNote: (input: EditKnowledgeNoteInput) =>
       run(async () => {
         const saved = await editKnowledgeNote(source, input);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
-        void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", input.base] });
-        void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
-        invalidateSimilarity();
+        refreshNotes(input.base);
         return saved;
       }),
     removeNote: (base: string, id: string) =>
       run(async () => {
         const next = await removeKnowledgeNote(source, base, id);
         void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
-        void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
-        void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
-        invalidateSimilarity();
+        refreshNotes(base);
         return next;
       }),
     reembed: (base: string) =>
       run(async () => {
-        const report = await reembedKnowledgeBase(source, base);
-        void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
-        void cache.invalidateQueries({ queryKey: ["knowledge-notes", source ?? "", base] });
-        void cache.invalidateQueries({ queryKey: ["knowledge-search", source ?? ""] });
-        invalidateSimilarity();
-        return report;
+        try {
+          const report = await reembedKnowledgeBase(source, base);
+          refreshNotes(base);
+          return report;
+        } finally {
+          void cache.invalidateQueries({ queryKey: knowledgeKey(source) });
+        }
       }),
   };
 }
