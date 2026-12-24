@@ -24,7 +24,7 @@ The gateway's settings.
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub routes: BTreeMap<String, String>,
     pub max_logged_body: usize,
@@ -40,7 +40,7 @@ Whether the gateway may rewrite a body on its way past, and what it does when a 
 
 ```rust
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Placeholders {
     pub enabled: bool,
     pub default_mode: String,

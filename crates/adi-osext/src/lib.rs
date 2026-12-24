@@ -318,6 +318,134 @@ pub fn detach_process_group(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Kill a child process and everything descended from it.
+///
+/// [`std::process::Child::kill`] reaches one pid, and when the child is a shell that is seldom the
+/// one that matters. Anything but a single exec'd command was forked — a pipeline, an `&&` chain,
+/// a loop, a script that set a trap — so the process that is actually hung is a child of the one
+/// being killed. It lives on as an orphan under pid 1, with nobody waiting on it and every
+/// descriptor it inherited still open.
+///
+/// This is for a child that has to stay in its launcher's process group. One that can lead a group
+/// of its own ([`detach_process_group`]) is killed through that group, which needs none of this.
+///
+/// - **Unix:** read the process table with `ps`, then `SIGKILL` `root` and each descendant, parents
+///   before children. The table is read first because the parent links are the only record of the
+///   tree, and a link is rewritten to pid 1 the moment that parent dies. Parents go first so that
+///   none of them lives to see its child die and move on to the next line of its script.
+/// - **Windows:** `taskkill /T /F`, which follows the same links itself.
+///
+/// `root` must be a child the caller spawned and has not yet waited on. That is what pins the
+/// number: the pid of an unreaped child cannot be handed to another process. Reaping it is still
+/// the caller's job.
+///
+/// Best-effort, and it reports nothing: a caller already past its deadline has no use for a
+/// failure. If the table cannot be read, `root` alone is killed. A caller holding the
+/// [`std::process::Child`] should still call its `kill` afterwards: that costs nothing once the
+/// process is dead, and it is the only kill there is where this could do none. The call blocks
+/// while `ps` or `taskkill` runs, which for `ps` is tens of milliseconds.
+///
+/// Two things get past it: a process forked after the table was read, and one whose own parent had
+/// already exited, which was reparented before this ever looked.
+pub fn kill_tree(root: u32) {
+    if !may_kill(root) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        // One `-o` per column: POSIX gives everything after an `=` to that column's header, so
+        // `pid=,ppid=` is two columns to some `ps` and one column titled `,ppid=` to others.
+        let table = Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid="])
+            .output()
+            .map(|listed| String::from_utf8_lossy(&listed.stdout).into_owned())
+            .unwrap_or_default();
+        for pid in tree(root, &table) {
+            sigkill(pid);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &root.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Whether [`kill_tree`] may signal `pid`, whatever its caller or a process table says about it.
+///
+/// None of the three refused can be a child of the caller, and each is ruinous as a target:
+/// `kill(2)` reads pid 0 as the caller's whole process group, the tree under pid 1 is every daemon
+/// and orphan on the machine, and the caller is the one process that has to outlive the call.
+fn may_kill(pid: u32) -> bool {
+    pid > 1 && pid != std::process::id()
+}
+
+/// `root` and every process below it in a table of `pid ppid` lines, each parent ahead of its own
+/// children.
+///
+/// A line that is not exactly two numbers is skipped. The table is another program's output, and
+/// a listing in any other shape — a header, a `ps` that ignored the columns asked for — must
+/// yield the root alone, never parent links read off the wrong columns.
+#[cfg(unix)]
+fn tree(root: u32, table: &str) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for line in table.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(parent), None) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), parent.parse::<u32>()) else {
+            continue;
+        };
+        children.entry(parent).or_default().push(pid);
+    }
+
+    // `ps` does not read the table atomically, so a pid recycled mid-read can close a loop in
+    // it. Each process is taken once, the first time it is reached.
+    let mut seen = HashSet::from([root]);
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(parent) = found.get(next).copied() {
+        next += 1;
+        for &child in children.get(&parent).into_iter().flatten() {
+            if seen.insert(child) {
+                found.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// `SIGKILL` for one process, sent directly rather than through `/bin/kill`: a spawn per process
+/// would give the rest of the tree that long to fork something the table never listed.
+#[cfg(unix)]
+fn sigkill(pid: u32) {
+    // The same number on every Unix, which most signals are not.
+    const SIGKILL: i32 = 9;
+    if !may_kill(pid) {
+        return;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    // SAFETY: `kill` takes two integers and touches no memory of ours. Declared inline for the
+    // reason it is in `pid_alive`.
+    #[allow(unsafe_code)]
+    unsafe {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        kill(pid, SIGKILL);
+    }
+}
+
 /// Write a daemon's status file: create its directory, write `json`, and leave the file readable
 /// by everyone.
 ///
@@ -609,6 +737,97 @@ mod tests {
     fn pid_zero_has_no_start_time() {
         assert_eq!(process_start_millis(0), None);
         assert!(!pid_alive_as(0, 1));
+    }
+
+    /// A wrong answer for any of these is not a missed kill but a `SIGKILL` for the caller's own
+    /// process group, for everything launchd or init has adopted, or for the caller.
+    #[test]
+    fn the_pids_that_are_never_a_child_are_never_a_target() {
+        assert!(!may_kill(0));
+        assert!(!may_kill(1));
+        assert!(!may_kill(std::process::id()));
+    }
+
+    /// The walk follows parent links down from the root and goes nowhere else. The launcher above
+    /// it, the tree beside it and the orphans under pid 1 are all in the table, and none of them
+    /// comes back.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_is_the_root_and_its_descendants_parents_first() {
+        let table = [
+            "    1     0",
+            "  100     1",
+            "  200   100",
+            "  201   200",
+            "  300   201",
+            "  202   200",
+            "  400   100",
+            "  401   400",
+            "  500     1",
+        ]
+        .join("\n");
+        assert_eq!(tree(200, &table), [200, 201, 202, 300]);
+        assert_eq!(tree(400, &table), [400, 401]);
+        assert_eq!(
+            tree(999, &table),
+            [999],
+            "a root the table never listed still gets its own signal"
+        );
+    }
+
+    /// A table that cannot be trusted adds nothing to the root: a loop ends where it started, and
+    /// a listing in another shape is not mined for the numbers it happens to hold.
+    #[cfg(unix)]
+    #[test]
+    fn a_table_that_loops_or_is_the_wrong_shape_is_not_followed() {
+        assert_eq!(tree(10, "10 11\n11 10\n"), [10, 11]);
+        assert_eq!(tree(10, ""), [10]);
+        // What `ps -f` prints: uid, pid, ppid and the rest. Read as `pid ppid`, its first two
+        // columns make whichever process holds pid 501 a child of the sleeper.
+        assert_eq!(
+            tree(77, "  UID   PID  PPID CMD\n  501    77     1 sleep 60\n"),
+            [77]
+        );
+        assert_eq!(tree(77, "78 ?\n79\n"), [77]);
+    }
+
+    /// The case this exists for, and one level past it: a shell whose child is a shell that forked
+    /// a sleeper. Killing the first shell alone leaves the other two running under pid 1, and a
+    /// walk that stopped at the root's own children would still leave the sleeper.
+    ///
+    /// All three share the first shell's stdout, so the pipe reaches end-of-file only once every
+    /// one of them is gone. Reading to that point is therefore the wait for the whole tree to die,
+    /// with no pid polled that might by then be somebody else's. A walk that missed the sleeper
+    /// fails on the clock instead, because the sleeper would hold the pipe for its full minute.
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_tree_reaches_what_its_children_forked() {
+        use std::io::{BufRead as _, Read as _};
+
+        let mut shell = Command::new("sh")
+            .args(["-c", "sh -c 'sleep 60 & echo forked; wait' & wait"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawning a shell");
+        let mut stdout = std::io::BufReader::new(shell.stdout.take().expect("a piped stdout"));
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .expect("the inner shell says when it has forked");
+        assert_eq!(line, "forked\n");
+
+        let began = std::time::Instant::now();
+        kill_tree(shell.id());
+        shell.wait().expect("reaping the shell");
+        stdout
+            .read_to_end(&mut Vec::new())
+            .expect("reading to the end of the pipe");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "the sleeper was left holding the pipe: {:?}",
+            began.elapsed()
+        );
     }
 
     /// The case this exists for — a service launchd starts with 256 descriptors comes up with the

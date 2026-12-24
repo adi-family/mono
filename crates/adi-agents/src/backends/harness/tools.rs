@@ -1951,8 +1951,8 @@ fn glob_here(p: &[char], t: &[char]) -> bool {
     }
 }
 
-/// Run `cmd` to completion, killing it if it outstays `timeout_ms`. `std` has no timed wait, so
-/// this polls — cheaply, and only while a command is actually running.
+/// Run `cmd` to completion, killing it and everything it started if it outstays `timeout_ms`. `std`
+/// has no timed wait, so this polls — cheaply, and only while a command is actually running.
 ///
 /// Shared with [`crate::awaits`], whose checks are shell commands under a deadline for the same
 /// reason `Bash` is: an unbounded one would hold whoever is waiting on it for ever.
@@ -1971,8 +1971,10 @@ fn glob_here(p: &[char], t: &[char]) -> bool {
 ///
 /// So each stream gets a thread that reads until the pipe closes. They keep only the first
 /// [`MAX_CAPTURE`] bytes and go on draining past that — the cap bounds this process's memory, and
-/// continuing to read is what keeps the child unblocked. Both threads end when the child does,
-/// including when it is killed, so nothing is left behind.
+/// continuing to read is what keeps the child unblocked. Each thread ends when the last writer on
+/// its pipe does. That is the command and what it started, which a timeout kills as one tree; the
+/// writer that can outlast them is a process the command had already orphaned, and [`collect`] does
+/// not wait for it.
 pub(crate) fn wait_with_timeout(
     mut cmd: Command,
     timeout_ms: u64,
@@ -1995,8 +1997,7 @@ pub(crate) fn wait_with_timeout(
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&mut child);
                 break Err(format!(
                     "the command was still running after {timeout_ms}ms and was killed — set \
                      `background` to let it run past this call, or raise timeout_ms"
@@ -2004,8 +2005,7 @@ pub(crate) fn wait_with_timeout(
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&mut child);
                 break Err(format!("couldn't wait for the shell: {e}"));
             }
         }
@@ -2024,6 +2024,23 @@ pub(crate) fn wait_with_timeout(
         stdout,
         stderr,
     })
+}
+
+/// Kill a command that is not going to finish, along with everything it started, and reap it.
+///
+/// The tree rather than the child, because the child is a shell and seldom the process that is
+/// hung. A `Bash` script sets a trap and so never execs its command, and a pipeline, an `&&` chain
+/// or a loop forks whatever the caller wrote. Killing the shell alone would leave the real command
+/// running as an orphan, one more on every poll of an await whose check hangs, while the caller is
+/// told it was killed.
+///
+/// By its parent links rather than through a process group of its own, because the command has to
+/// stay in the group it was born into: for a tool call that group is the run's, and signalling it
+/// is how a run is stopped.
+fn kill_and_reap(child: &mut std::process::Child) {
+    adi_osext::kill_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// How much of one stream is kept. Well above [`MAX_OUTPUT`], which is what actually reaches the
@@ -2683,6 +2700,52 @@ mod tests {
             "{:?}",
             String::from_utf8_lossy(&out.stdout)
         );
+    }
+
+    /// The shell a timeout kills is rarely the process that is hung: anything but a single exec'd
+    /// command has been forked, and killing the shell alone leaves that process running with nobody
+    /// waiting on it, while the caller is told the command was killed.
+    ///
+    /// The deadline has to fall after the shell has forked, and how soon that is belongs to the
+    /// machine rather than to this test. So the timeout starts short and doubles until the pid file
+    /// proves the sleeper existed when it fired.
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_kills_what_the_shell_forked_and_not_only_the_shell() {
+        let dir = scratch("timeout-tree");
+        let pidfile = dir.join("sleeper.pid");
+
+        let mut timeout_ms = 250;
+        let sleeper = loop {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg("sleep 60 & echo $! > \"$PIDFILE\"; wait")
+                .env("PIDFILE", &pidfile);
+            let err = wait_with_timeout(cmd, timeout_ms).expect_err("nothing here exits in time");
+            assert!(err.contains("still running"), "{err}");
+
+            let recorded = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok());
+            if let Some(pid) = recorded {
+                break pid;
+            }
+            timeout_ms *= 2;
+            assert!(timeout_ms <= 8_000, "the shell never got as far as forking");
+        };
+
+        // Signalled is not yet gone: the kernel still has to deliver it, and pid 1 to reap what it
+        // inherited. Ten seconds is far short of the sixty the sleeper would otherwise have left.
+        let gone_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while adi_osext::pid_alive(sleeper) && std::time::Instant::now() < gone_by {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !adi_osext::pid_alive(sleeper),
+            "the sleeper outlived the shell that was killed for it"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
