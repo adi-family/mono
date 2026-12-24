@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 
 import { Button, useLocalStorageState } from "@design-system/ui";
 
+import { NotificationPopover } from "../components/NotificationPopover";
 import { PageLoader } from "../components/PageLoader";
 
 import { KnowledgeDialogs, type NoteDialogState } from "../components/knowledge/KnowledgeDialogs";
@@ -128,11 +129,16 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   const [deleteBaseTarget, setDeleteBaseTarget] = useState<KnowledgeBaseDto | null>(null);
   const [deleteNoteTarget, setDeleteNoteTarget] = useState<KnowledgeNoteDto | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [reembedLabel, setReembedLabel] = useState("");
+  const [reembedFailures, setReembedFailures] = useState<string | null>(null);
 
   const homeSearchRef = useRef<HTMLInputElement>(null);
   const globalResultsSearchRef = useRef<HTMLInputElement>(null);
 
   const actions = useKnowledgeActions(source);
+  // Not among `actions`, whose error a dialog shows as its own: one can open while a re-embed runs.
+  const reembeds = useKnowledgeActions(source);
+  const busy = actions.busy || reembeds.busy;
   const data = useKnowledgeData({
     source,
     view,
@@ -310,20 +316,35 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
   );
 
   async function handleReembed(base: KnowledgeBaseDto) {
-    const report = await actions.reembed(base.id);
+    const label = labelForBase(base);
+    setReembedLabel(label);
+    setReembedFailures(null);
+    setNotice(null);
+    const report = await reembeds.reembed(base.id);
     if (!report) return;
-    if (report.failed.length > 0) {
-      setNotice(
-        `Embedded ${report.embedded} of ${report.scanned} notes (${report.failed.length} failed).`,
+    // An older machine answers over REST, which leaves an empty list out.
+    const failed = report.failed ?? [];
+    if (failed.length > 0) {
+      setReembedFailures(
+        `Embedded ${report.embedded} of ${report.scanned} notes in ${label} (${failed.length} failed). First failure: ${failed[0]}`,
       );
     } else if (report.embedded === 0) {
-      setNotice(`All ${report.scanned} notes in ${labelForBase(base)} are already up to date.`);
+      setNotice(`All ${report.scanned} notes in ${label} are already up to date.`);
     } else {
       setNotice(
         `Embedded ${report.embedded} ${report.embedded === 1 ? "note" : "notes"} (${report.chunks} chunks).`,
       );
     }
   }
+
+  // This machine waits 30 seconds for a paired one, whose work goes on after that. The hook keeps no
+  // status, so the words of `unreachable` in `crates/adi-app/src/node.rs` have to tell.
+  const reembedError =
+    reembeds.error === `${source} did not answer in time`
+      ? `${reembeds.error}. It may still be re-embedding the notes in ${reembedLabel}.`
+      : reembeds.error
+        ? `Couldn’t re-embed the notes in ${reembedLabel}: ${reembeds.error}`
+        : reembedFailures;
 
   return (
     <main
@@ -392,8 +413,6 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         <KnowledgeSimilarityView
           source={source}
           mobileVisible={mobilePane !== "bases"}
-          notice={notice}
-          onDismissNotice={() => setNotice(null)}
           bases={data.bases}
           baseById={data.baseById}
           activeBase={data.activeBase}
@@ -440,8 +459,8 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
             baseNotesLoadedCount={data.baseNotesLoadedCount}
             visibleEntries={data.visibleEntries}
             selectedEntryKey={data.selectedEntry?.key ?? null}
-            notice={notice}
-            busy={actions.busy}
+            notice={null}
+            busy={busy}
             labelForBase={labelForBase}
             onBackToBases={() => setMobilePane("bases")}
             onChangeGlobalQuery={setGlobalQuery}
@@ -480,7 +499,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
             baseById={data.baseById}
             isGlobalSearch={data.isGlobalSearch}
             similarityScope={similarityScope}
-            busy={actions.busy}
+            busy={busy}
             labelForBase={labelForBase}
             onChangeSimilarityScope={setSimilarityScope}
             onBackToNotes={() => setMobilePane("notes")}
@@ -514,7 +533,7 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
         agents={data.agents}
         providers={data.providers}
         similarityScope={similarityScope}
-        busy={actions.busy}
+        busy={busy}
         error={actions.error}
         labelForBase={labelForBase}
         onChangeSimilarityScope={setSimilarityScope}
@@ -560,6 +579,19 @@ function KnowledgeWorkspace({ source }: { source?: string }) {
           setMobilePane("notes");
         }}
         onCloseDeleteNote={() => setDeleteNoteTarget(null)}
+      />
+
+      {/* Here and not in a view: a re-embed can end in any of them, and two popovers would overlap. */}
+      <NotificationPopover
+        notice={notice}
+        error={reembedError}
+        noticeSlot="knowledge-notice"
+        errorSlot="knowledge-error"
+        onDismissNotice={() => setNotice(null)}
+        onDismissError={() => {
+          reembeds.clearError();
+          setReembedFailures(null);
+        }}
       />
     </main>
   );
