@@ -7340,7 +7340,8 @@ pub struct ConsumerIndexStatusDto {
     /// Items already embedded with the consumer's currently assigned model.
     #[serde(default)]
     pub up_to_date: usize,
-    /// Items missing a vector or embedded with a different model than the assigned one.
+    /// Items missing a vector or embedded with a different model than the assigned one. A
+    /// repository counts here until this version of the indexer has been through all its files.
     #[serde(default)]
     pub stale: usize,
     /// Last indexed timestamp when recorded on disk (e.g. code indexer's `last_indexed`).

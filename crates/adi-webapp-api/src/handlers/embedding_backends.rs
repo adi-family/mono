@@ -27,6 +27,7 @@ use adi_embeddings::{
     EmbeddingBackendManifest, EmbeddingBackends, EmbeddingSettings, Runtime,
 };
 use adi_facts::FactStore;
+use adi_indexer::indexer::PIPELINE_VERSION;
 use adi_indexer::storage::Storage;
 use adi_indexer::{Indexer, SqliteStorage};
 use adi_knowledge::KnowledgeStore;
@@ -665,9 +666,14 @@ fn consumer_index_status(
                 if !status.embedding_model.is_empty() {
                     models.insert(status.embedding_model.clone());
                 }
+                // The model alone would pass for a finished index: a rebuild puts it on record
+                // before the first file, and the version only once it has been through them all.
+                let built = status.pipeline_version == PIPELINE_VERSION;
                 match expected_model {
-                    Some(expected) if status.embedding_model == expected => up_to_date += 1,
-                    None if !status.embedding_model.is_empty() => up_to_date += 1,
+                    Some(expected) if built && status.embedding_model == expected => {
+                        up_to_date += 1;
+                    }
+                    None if built && !status.embedding_model.is_empty() => up_to_date += 1,
                     _ => {}
                 }
                 if let Some(ts) = status.last_indexed
@@ -788,6 +794,7 @@ mod tests {
 
     use super::*;
     use crate::handlers::knowledge::{reembed_knowledge, reembed_turn};
+    use adi_indexer::Status;
     use adi_knowledge::{HashEmbedder, NewKnowledge};
     use serde_json::{Value, json};
     use tokio::net::{TcpListener, TcpStream};
@@ -870,6 +877,49 @@ mod tests {
         assert_eq!(facts["backend"], "ollama");
         assert_eq!(facts["resolvable"], true);
         assert_eq!(v["backends"][0]["used_by"], json!(["facts"]));
+    }
+
+    /// A rebuild records the new model before its first file, and the pipeline version only once it
+    /// has been through all of them.
+    #[test]
+    fn a_project_is_up_to_date_only_once_its_index_is_built_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Agents::with_config(adi_config::Config::with_root(dir.path()));
+        let projects = Projects::with_config(store.config().clone());
+        let project = projects.create("Site", None, None).unwrap();
+        let tree = projects
+            .project_dir(&project.id)
+            .unwrap()
+            .join(".adi")
+            .join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let index = SqliteStorage::open(&tree.join("index.sqlite")).unwrap();
+        let counts = |expected_model| {
+            let shown = consumer_index_status(&store, CONSUMER_INDEXER, expected_model);
+            assert_eq!(shown.total, 1);
+            (shown.up_to_date, shown.stale)
+        };
+
+        for (pipeline_version, expected) in [
+            (0, (0, 1)),
+            (PIPELINE_VERSION - 1, (0, 1)),
+            (PIPELINE_VERSION, (1, 0)),
+        ] {
+            let status = Status {
+                embedding_model: "assigned".to_string(),
+                pipeline_version,
+                ..index.get_status().unwrap()
+            };
+            index.update_status(&status).unwrap();
+            for expected_model in [Some("assigned"), None] {
+                assert_eq!(
+                    counts(expected_model),
+                    expected,
+                    "version {pipeline_version}, assigned {expected_model:?}"
+                );
+            }
+        }
+        assert_eq!(counts(Some("another")), (0, 1));
     }
 
     #[test]
