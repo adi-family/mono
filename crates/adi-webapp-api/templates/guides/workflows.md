@@ -48,7 +48,7 @@ checkpoint replays instantly from its journal on a later attempt; nothing above 
 | `ctx.task({key,title,agent\|person,instructions?,input?,output?,timeout?,project?,cwd?})` | creates a real task once (by its stepId) and waits | the task id, and its validated result once done |
 | `ctx.ask({key, person, text})` | a human question, as a task | same as `ctx.task` |
 | `ctx.run({key, workflow, input?})` | starts (or finds) a child run keyed to this one | the child run's key, and its validated result once done |
-| `ctx.waitFor({key, event, where?, timeout?})` | waits for a matching platform event | the log position it started at, then the matched payload |
+| `ctx.waitFor({key, event, where?, timeout?})` | waits for a matching platform event | the log position it has read up to, then the matched payload |
 | `ctx.sleep({key, until})` | waits until a wall-clock time | the wake time |
 | `ctx.dir` / `ctx.runId` / `ctx.slot` | the run's own directory / id / due slot (if any) | — (not a checkpoint) |
 

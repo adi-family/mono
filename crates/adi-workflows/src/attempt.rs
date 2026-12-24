@@ -63,6 +63,10 @@ const MAX_CRASH_STREAK: u32 = 3;
 /// can't reach.
 const HOST_ATTEMPT_DEADLINE: Duration = Duration::from_secs(330);
 
+/// How many events a `ctx.waitFor` reads at a time. Everything else in the process that wants the
+/// event log waits while it does, so a long stretch of it is read in parts.
+const WAIT_BATCH: usize = 1000;
+
 /// How this attempt ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -630,6 +634,9 @@ impl Attempt {
         Ok(json!({"state": "pending"}))
     }
 
+    /// Looks for the first match from where the pending marker says to the end of the log, and
+    /// then moves the marker there. An event that did not match never will, since the body is
+    /// pinned and asks for the same one on every attempt.
     fn on_wait_for(
         &self,
         run: &RunRow,
@@ -646,42 +653,44 @@ impl Attempt {
             return Ok(outcome_to_reply(&record.outcome));
         }
         let now = crate::now_ms();
-        let (since_seq, started_at_ms) = if let Some(state) = self
+        let mut marker = if let Some(state) = self
             .store
             .get_pending(&run.run_key, key)
             .map_err(|e| store_err(&e))?
         {
-            (
-                state.get("since_seq").and_then(Value::as_u64).unwrap_or(0),
-                state
-                    .get("started_at_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(now),
-            )
+            state
         } else {
             let head = self.events.head().map_err(|e| events_err(&e))?;
             // `timeout_ms` rides along here too, same reason as `on_task_like`'s own pending
             // write — `crate::readiness` reads it back without spawning `bun`.
+            let state = json!({"since_seq": head, "started_at_ms": now, "timeout_ms": timeout_ms});
             self.store
-                .put_pending(
-                    &run.run_key,
-                    key,
-                    &json!({"since_seq": head, "started_at_ms": now, "timeout_ms": timeout_ms}),
-                )
+                .put_pending(&run.run_key, key, &state)
                 .map_err(|e| store_err(&e))?;
-            (head, now)
+            state
         };
-        let batch = self
-            .events
-            .after(since_seq, 1000)
-            .map_err(|e| events_err(&e))?;
-        let matched = batch.into_iter().find(|logged| {
-            adi_events::matches(event, &logged.record.name) && {
-                let payload: Value =
-                    serde_json::from_str(&logged.record.payload).unwrap_or(Value::Null);
-                crate::where_matches(where_clause, &payload)
+        let stored = |field: &str| marker.get(field).and_then(Value::as_u64);
+        let since_seq = stored("since_seq").unwrap_or(0);
+        let started_at_ms = stored("started_at_ms").unwrap_or(now);
+        let mut read_to = since_seq;
+        let matched = loop {
+            let batch = self
+                .events
+                .after(read_to, WAIT_BATCH)
+                .map_err(|e| events_err(&e))?;
+            let is_last = batch.len() < WAIT_BATCH;
+            read_to = batch.last().map_or(read_to, |logged| logged.seq);
+            let matched = batch.into_iter().find(|logged| {
+                adi_events::matches(event, &logged.record.name) && {
+                    let payload: Value =
+                        serde_json::from_str(&logged.record.payload).unwrap_or(Value::Null);
+                    crate::where_matches(where_clause, &payload)
+                }
+            });
+            if matched.is_some() || is_last {
+                break matched;
             }
-        });
+        };
         if let Some(logged) = matched {
             let payload: Value =
                 serde_json::from_str(&logged.record.payload).unwrap_or(Value::Null);
@@ -699,6 +708,19 @@ impl Attempt {
                     .put_step(&run.run_key, &record)
                     .map_err(|e| store_err(&e))?;
                 return Ok(json!({"state": "timed_out"}));
+            }
+        }
+        if read_to > since_seq
+            && let Some(state) = marker.as_object_mut()
+        {
+            state.insert("since_seq".to_string(), json!(read_to));
+            // Unlike the first marker, this one only saves the next attempt from reading the same
+            // events again. Losing it is no reason to end the attempt and hold the run back.
+            if let Err(e) = self.store.put_pending(&run.run_key, key, &marker) {
+                tracing::debug!(
+                    run_key = %run.run_key, step_key = %key, error = %e,
+                    "couldn't save how far a wait has read the event log"
+                );
             }
         }
         Ok(json!({"state": "pending"}))
@@ -2290,6 +2312,134 @@ mod tests {
             .truncate_steps(&run.run_key, 0)
             .expect("lose the entry");
         assert_eq!(ask(), json!({"state": "timed_out"}));
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// A run that has begun to wait, for up to an hour, until "mine" is done.
+    fn run_waiting_for_mine(config: &Config) -> (Engine, String) {
+        let engine = Engine::with_config(config.clone());
+        engine.bootstrap().expect("bootstrap");
+        write_workflow(
+            config,
+            "waiter.ts",
+            "import { manual, workflow } from \"@adi/workflows\";\n\
+             export const on = manual();\n\
+             export default workflow(async (ctx, input) => {\n\
+             \x20 return await ctx.waitFor({ key: \"w\", event: \"test.done\", where: { id: \"mine\" }, timeout: 3_600_000 });\n\
+             });\n",
+        );
+        let started = engine
+            .start_manual("waiter", &json!({}), "req-1")
+            .expect("start");
+        assert_eq!(engine.run_tick()[0].outcome, Outcome::Suspended);
+        (engine, started.run_key)
+    }
+
+    /// One event more than a wait reads at a time, and none of them the one it is waiting for.
+    fn finish_others(events: &Events) {
+        for _ in 0..=WAIT_BATCH {
+            events.emit("test.done", r#"{"id":"other"}"#).expect("emit");
+        }
+    }
+
+    fn finish_mine(events: &Events) {
+        events.emit("test.done", r#"{"id":"mine"}"#).expect("emit");
+    }
+
+    #[test]
+    fn a_wait_finds_its_event_behind_a_thousand_others() {
+        let config = scratch("wait-behind");
+        let (engine, _) = run_waiting_for_mine(&config);
+        let events = Events::with_config(config.clone());
+
+        finish_others(&events);
+        finish_mine(&events);
+        assert_eq!(
+            engine.run_tick()[0].outcome,
+            Outcome::Completed(json!({"id": "mine"}))
+        );
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// What it has looked at is not read again. The time it may take still counts from when it
+    /// began, and a marker that the attempt itself moved must not have the run attempted again.
+    #[test]
+    fn a_wait_that_found_nothing_goes_on_from_where_it_stopped() {
+        let config = scratch("wait-goes-on");
+        let (engine, run_key) = run_waiting_for_mine(&config);
+        let events = Events::with_config(config.clone());
+        let marker = || {
+            let state = engine.runs().get_pending(&run_key, "w").expect("read");
+            state.expect("a marker")
+        };
+        let mut expected = marker();
+
+        finish_others(&events);
+        assert_eq!(engine.run_tick()[0].outcome, Outcome::Suspended);
+        expected["since_seq"] = json!(events.head().expect("head"));
+        assert_eq!(marker(), expected);
+        assert!(engine.run_tick().is_empty(), "nothing has happened since");
+
+        finish_mine(&events);
+        assert_eq!(
+            engine.run_tick()[0].outcome,
+            Outcome::Completed(json!({"id": "mine"}))
+        );
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// The same wait, asked for by the test itself.
+    fn wait_for_mine(attempt: &Attempt, run: &RunRow) -> Value {
+        let request = serde_json::from_value(json!({
+            "type": "waitFor", "key": "w", "event": "test.done", "where": {"id": "mine"}, "timeoutMs": 3_600_000,
+        }))
+        .expect("a request");
+        attempt.dispatch(run, &request).expect("a reply")
+    }
+
+    /// What an attempt finds that comes only after the deadline, say because the app was down.
+    #[test]
+    fn a_wait_whose_time_is_up_has_not_timed_out_if_its_event_is_there() {
+        let config = scratch("wait-late");
+        let (attempt, run) = attempt_with_no_harness(&config);
+        let marker = json!({"since_seq": 0, "started_at_ms": 0, "timeout_ms": 3_600_000});
+        attempt
+            .store
+            .put_pending(&run.run_key, "w", &marker)
+            .expect("a wait that began long ago");
+
+        finish_others(&attempt.events);
+        finish_mine(&attempt.events);
+        assert_eq!(
+            wait_for_mine(&attempt, &run),
+            json!({"state": "ok", "value": {"id": "mine"}})
+        );
+        std::fs::remove_dir_all(config.root()).ok();
+    }
+
+    /// The first marker has to be saved, and any later one is a saving. An attempt that ended over
+    /// one of those would keep the run from being looked at for up to ten minutes.
+    #[test]
+    fn a_wait_whose_marker_cannot_be_moved_still_finds_its_event() {
+        let config = scratch("wait-stays");
+        let (attempt, run) = attempt_with_no_harness(&config);
+        assert_eq!(wait_for_mine(&attempt, &run), json!({"state": "pending"}));
+        rusqlite::Connection::open(attempt.store.dir().join("workflows.db"))
+            .and_then(|db| {
+                db.execute_batch(
+                    "CREATE TRIGGER stuck BEFORE UPDATE ON step_pending \
+                     BEGIN SELECT RAISE(FAIL, 'stuck'); END;",
+                )
+            })
+            .expect("a marker that cannot be moved");
+
+        finish_others(&attempt.events);
+        assert_eq!(wait_for_mine(&attempt, &run), json!({"state": "pending"}));
+        finish_mine(&attempt.events);
+        assert_eq!(
+            wait_for_mine(&attempt, &run),
+            json!({"state": "ok", "value": {"id": "mine"}})
+        );
         std::fs::remove_dir_all(config.root()).ok();
     }
 
