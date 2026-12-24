@@ -3,14 +3,14 @@ import { Check, KeyRound, LoaderCircle, Trash2, X } from "lucide-react";
 import { cn } from "@design-system/ui";
 
 import type { DbTableDto } from "../../../lib/files";
-import { shownCell, type EditingCellState } from "./sqlite-utils";
+import { shownCell, type EditingCellState, type SqliteCell } from "./sqlite-utils";
 
 export interface SqliteDataTableProps {
   activeTableInfo: DbTableDto | undefined;
   isPending: boolean;
   errorMessage: string | null;
   displayColumns: string[];
-  rawRows: unknown[][];
+  rawRows: SqliteCell[][];
   visibleRowIndices: number[];
   hasRowid: boolean;
   isInteractive: boolean;
@@ -18,7 +18,7 @@ export interface SqliteDataTableProps {
   /** Where the row of `editingCell` is, or -1. */
   editingRowIndex: number;
   mutationBusy: boolean;
-  onStartCellEdit: (rowIndex: number, colName: string, cell: unknown) => void;
+  onStartCellEdit: (rowIndex: number, colName: string, cell: SqliteCell) => void;
   onEditCellChange: (next: EditingCellState | null) => void;
   onCommitCellEdit: () => void;
   onDeleteRow: (rowIndex: number) => void;
@@ -102,7 +102,8 @@ export function SqliteDataTable({
                       const colName = displayColumns[ci];
                       const isEditing =
                         isInteractive && editingRowIndex === ri && editingCell?.colName === colName;
-                      const isNullVal = cell === null || cell === undefined;
+                      const canEdit =
+                        isInteractive && activeTableInfo.kind === "table" && cell.type !== "blob";
                       const shown = shownCell(cell);
                       return (
                         <td
@@ -110,13 +111,10 @@ export function SqliteDataTable({
                           aria-busy={(isEditing && editingCell.value === undefined) || undefined}
                           className={cn(
                             "border-border/60 max-w-xs border-r px-3 py-1.5 font-mono text-xs",
-                            isInteractive && activeTableInfo.kind === "table" && "cursor-pointer",
+                            canEdit && "cursor-pointer",
                           )}
                           onClick={() => {
-                            if (!isInteractive || activeTableInfo.kind !== "table" || isEditing) {
-                              return;
-                            }
-                            onStartCellEdit(ri, colName, cell);
+                            if (canEdit && !isEditing) onStartCellEdit(ri, colName, cell);
                           }}
                         >
                           {isEditing && editingCell.value !== undefined ? (
@@ -186,7 +184,8 @@ export function SqliteDataTable({
                             <span
                               className={cn(
                                 "block truncate",
-                                isNullVal && "text-muted-foreground/70 italic",
+                                (cell.type === "null" || cell.type === "blob") &&
+                                  "text-muted-foreground/70 italic",
                               )}
                               title={shown}
                             >

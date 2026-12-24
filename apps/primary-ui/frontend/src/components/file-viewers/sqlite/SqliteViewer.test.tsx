@@ -94,6 +94,17 @@ class FakeStore {
     return this.asked.filter(({ url, sql }) => url.endsWith("/query") && /\bWHERE\b/.test(sql!));
   }
 
+  writes() {
+    return this.asked.filter(({ url }) => url.endsWith("/exec"));
+  }
+
+  /** The rows of a table, each value as SQLite's literal for it: in full, and with its type. */
+  literals(table: string): string[][] {
+    const { columnNames } = this.db.query(`SELECT * FROM ${table} LIMIT 0`);
+    const literals = columnNames.map((name: string) => `quote("${name}")`);
+    return this.db.query(`SELECT ${literals.join(", ")} FROM ${table}`).values();
+  }
+
   private tables() {
     const names = this.db.query("SELECT name FROM sqlite_master WHERE type = 'table'").values();
     return names.map(([name]: string[]) => ({
@@ -133,7 +144,10 @@ class FakeStore {
     } catch (error) {
       return Response.json({ ok: false, error: (error as Error).message }, { status: 400 });
     }
-    const body = JSON.stringify(answer);
+    // The server has no other form for a blob than base64, which looks like any text.
+    const body = JSON.stringify(answer, (_key, value) =>
+      value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value,
+    );
     this.longest = Math.max(this.longest, body.length);
     return new Response(body);
   };
@@ -219,10 +233,10 @@ async function openViewer(context: TestContext, store: FakeStore) {
       for (const [row, node] of rows.entries())
         for (const { value } of byTag("input", node)) return { row, value };
     },
-    /** Changes the text in the open field and saves it. */
-    async save(value: string) {
+    /** Saves the open field, after its text is changed if there is a new one. */
+    async save(value?: string) {
       const input = () => byTag("input", byTag("tbody")[0])[0];
-      await step(() => input().props.onChange({ target: { value } }));
+      if (value !== undefined) await step(() => input().props.onChange({ target: { value } }));
       await step(() => input().props.onKeyDown({ key: "Enter" }));
     },
     document,
@@ -265,8 +279,8 @@ test("a click on a cut cell reads all of it before its field opens", async (cont
   await viewer.click(1, "body");
 
   assert.deepEqual(
-    store.cellReads().map(({ params }) => params),
-    [[2]],
+    store.cellReads().map(({ sql }) => sql!.split(" WHERE ")[1]),
+    ["rowid = 2"],
     "the cell is read by its rowid",
   );
   assert.equal(viewer.field(), undefined, "there is no field yet");
@@ -404,3 +418,79 @@ test("the field of a cut cell takes the focus from no other field", async (conte
   assert.deepEqual(viewer.field(), { row: 1, value: long("two") });
   assert.ok(viewer.document.activeElement === filter, "the focus stays where it went");
 });
+
+test("a blob is shown with its size, and a click on it opens no field", async (context) => {
+  const store = new FakeStore(
+    "CREATE TABLE files (id INTEGER PRIMARY KEY, bytes BLOB)",
+    "INSERT INTO files VALUES (1, zeroblob(5000))",
+  );
+  const viewer = await openViewer(context, store);
+  assert.equal(viewer.cell(0, "bytes").textContent, "BLOB · 4.9 KB");
+
+  await viewer.click(0, "bytes");
+  assert.equal(viewer.field(), undefined);
+});
+
+test("a cut text that has become a blob by the click opens no field and says why", async (context) => {
+  const store = notes();
+  const viewer = await openViewer(context, store);
+  store.db.run("UPDATE notes SET body = x'0102' WHERE id = 1");
+  await viewer.click(0, "body");
+
+  assert.equal(viewer.field(), undefined);
+  assert.match(viewer.text(), /binary data, which cannot be edited/);
+});
+
+test("a field that is saved as it opened writes nothing", async (context) => {
+  const store = new FakeStore(
+    `CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, size INTEGER, ratio REAL, gone INTEGER,
+                         anything, digits)`,
+    `INSERT INTO notes VALUES (-9007199254740993, '${long("one")}', 9007199254740993, 0.1, NULL, 5, '007')`,
+  );
+  const before = store.literals("notes");
+  const viewer = await openViewer(context, store);
+
+  for (const [column, value] of Object.entries({
+    id: "-9007199254740993",
+    body: long("one"),
+    size: "9007199254740993",
+    ratio: "0.1",
+    gone: "",
+    anything: "5",
+    digits: "007",
+  })) {
+    await viewer.click(0, column);
+    assert.deepEqual(viewer.field(), { row: 0, value }, column);
+    await viewer.save();
+    assert.equal(viewer.field(), undefined, `the field of ${column} closes`);
+  }
+  assert.deepEqual(store.writes(), []);
+  assert.deepEqual(store.literals("notes"), before);
+});
+
+for (const [found, options] of Object.entries({ rowid: "", key: "WITHOUT ROWID" })) {
+  test(`a row whose ${found} is beyond 2^53 is the one that is saved and deleted`, async (context) => {
+    // JSON.parse turns the third into the second.
+    const ids = [
+      "-9007199254740993",
+      "9007199254740992",
+      "9007199254740993",
+      "9223372036854775807",
+    ];
+    const store = new FakeStore(
+      `CREATE TABLE notes (id INTEGER PRIMARY KEY, size INTEGER) ${options}`,
+      `INSERT INTO notes VALUES ${ids.map((id) => `(${id}, ${id})`).join(", ")}`,
+    );
+    const viewer = await openViewer(context, store);
+    assert.equal(viewer.cell(2, "id").textContent, ids[2]);
+
+    await viewer.click(2, "size");
+    await viewer.save("9007199254740995");
+    const saved = ids.map((id, row) => [id, row === 2 ? "9007199254740995" : id]);
+    assert.deepEqual(store.literals("notes"), saved);
+
+    await viewer.press("Delete row", 2);
+    await viewer.press("Delete row", 0);
+    assert.deepEqual(store.literals("notes"), [saved[1], saved[3]]);
+  });
+}

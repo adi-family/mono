@@ -19,16 +19,19 @@ import {
 import {
   cellInput,
   cellSql,
+  cellText,
   coerceSqlInput,
   findRow,
-  formatCell,
   isCut,
   PAGE_SIZE,
   pageSql,
   quoteIdent,
+  readCell,
   rowKey,
+  updateSql,
   type EditingCellState,
   type InsertDraft,
+  type SqliteCell,
   type SqlitePage,
   type SqliteTab,
 } from "./sqlite/sqlite-utils";
@@ -126,7 +129,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
       const readPage = async (hasRowid: boolean) => {
         const sql = pageSql(name, columns, { hasRowid, keyColumns });
         const res = await sqliteQuery(source, path, sql, [PAGE_SIZE, page * PAGE_SIZE], signal);
-        return { ...res, hasRowid, keyColumns };
+        return { ...res, rows: res.rows.map((row) => row.map(readCell)), hasRowid, keyColumns };
       };
       if (canUseRowid) {
         try {
@@ -153,9 +156,13 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     sqliteQuery(source, path, sql, key.params, reading.signal)
       .then(({ rows: [row] }) => {
         if (!row) throw new Error("This row was not found. Refresh the table and try again.");
+        const cell = readCell(row[0]);
+        if (cell.type === "blob") {
+          throw new Error("This cell now holds binary data, which cannot be edited here.");
+        }
         // Somebody who went on to another field in the meantime keeps typing there.
         const autoFocus = document.activeElement === focused;
-        answer({ key, colName, ...cellInput(row[0]), autoFocus });
+        answer({ key, colName, cell, ...cellInput(cell), autoFocus });
       })
       .catch((err) => {
         if (reading.signal.aborted) return;
@@ -232,7 +239,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     }
   }
 
-  function startCellEdit(rowIndex: number, colName: string, cell: unknown) {
+  function startCellEdit(rowIndex: number, colName: string, cell: SqliteCell) {
     if (!rowsQuery.data) return;
     const key = rowKey(rowsQuery.data, rowsQuery.data.rows[rowIndex]);
     if (!key) {
@@ -240,27 +247,30 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
       return;
     }
     if (!isCut(cell)) {
-      setEditingCell({ key, colName, ...cellInput(cell), autoFocus: true });
+      setEditingCell({ key, colName, cell, ...cellInput(cell), autoFocus: true });
       return;
     }
     setMutationError(null);
     setMutationNotice(null);
-    setEditingCell({ key, colName, value: undefined, isNull: false, autoFocus: false });
+    setEditingCell({ key, colName, cell, value: undefined, isNull: false, autoFocus: false });
   }
 
   async function commitCellEdit() {
     if (!activeTableInfo || editingCell?.value === undefined || mutationBusy) return;
-    const { key, colName, value, isNull } = editingCell;
+    const { colName, value, isNull } = editingCell;
     const colInfo = activeTableInfo.columns.find((c) => c.name === colName);
-    const coerced = coerceSqlInput(value, isNull, colInfo?.decl_type ?? "");
+    const text = isNull ? null : value;
+    const update = updateSql(activeTableInfo.name, editingCell, text, colInfo?.decl_type ?? "");
 
-    setMutationBusy(true);
     setMutationError(null);
     setMutationNotice(null);
+    if (!update) {
+      setEditingCell(null);
+      return;
+    }
+    setMutationBusy(true);
     try {
-      const params = [...key.params, coerced];
-      const sql = `UPDATE ${quoteIdent(activeTableInfo.name)} SET ${quoteIdent(colName)} = ?${params.length} WHERE ${key.where}`;
-      const res = await sqliteExec(source, path, sql, params);
+      const res = await sqliteExec(source, path, update.sql, update.params);
       setEditingCell(null);
       setMutationNotice(`Updated ${res.changes} row${res.changes === 1 ? "" : "s"}.`);
       await refreshAll();
@@ -398,7 +408,7 @@ export function SqliteViewer({ source, path, mode }: SqliteViewerProps) {
     .filter((ri) => {
       if (!searchLower) return true;
       const cells = hasRowid ? rawRows[ri].slice(1) : rawRows[ri];
-      return cells.some((c) => formatCell(c).toLowerCase().includes(searchLower));
+      return cells.some((c) => cellText(c).toLowerCase().includes(searchLower));
     });
 
   const totalRows = activeTableInfo?.rows ?? 0;
