@@ -266,7 +266,7 @@ export function TaskActivityFeed({
                   </button>
                 </div>
                 <div className="text-foreground text-[13px] leading-relaxed">
-                  <ChatMarkdown text={item.comment.body} />
+                  <ChatMarkdown source={source}>{item.comment.body}</ChatMarkdown>
                 </div>
               </article>
             ) : (
