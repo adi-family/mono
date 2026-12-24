@@ -53,6 +53,8 @@ const DEFAULT_INLINE_HEIGHT = 84;
 const MAX_INLINE_HEIGHT = 800;
 /** How long after a close an app's silence comes to mean that the size it last reported holds. */
 const CLOSE_REPORT_WAIT_MS = 250;
+/** The same while an app is measured. One that fills its frame does answer, if late on a slow phone. */
+const MEASURE_WAIT_MS = 1_000;
 const UI_MESSAGE_MOUNT_GUARD_MS = 500;
 const UI_MESSAGE_COOLDOWN_MS = 1_000;
 const UI_MESSAGE_WINDOW_MS = 30_000;
@@ -109,6 +111,8 @@ export interface SandboxedUiFrameProps {
   /** Whether this frame injects our bootstrap/shim and is guaranteed to speak JSON-RPC on load. */
   expectBridge?: boolean;
   initialDisplayMode?: McpAppDisplayMode;
+  /** Whether to measure an app that filled its expanded frame. A snippet's script does it itself. */
+  measureOnClose?: boolean;
   headerActions?: ReactNode;
   onReload?: () => void;
   onCallTool?: (
@@ -145,6 +149,7 @@ export function SandboxedUiFrame({
   contextToolName,
   expectBridge = false,
   initialDisplayMode = "inline",
+  measureOnClose = false,
   headerActions,
   onReload,
   onCallTool,
@@ -178,6 +183,17 @@ export function SandboxedUiFrame({
   const [height, setHeight] = useState<number>(DEFAULT_INLINE_HEIGHT);
   /** The app's last report while expanded and its frame's height then, until it reports inline. */
   const expandedReportRef = useRef<{ height: number; frameHeight: number } | null>(null);
+  /**
+   * Whether the closed frame is short for a moment, because its app filled the expanded one. An app
+   * that is never shorter than its frame, as with `min-height: 100vh`, tells only in a short frame
+   * that its content has got shorter.
+   */
+  const [isMeasuring, setIsMeasuring] = useState(false);
+  /**
+   * A height that the closed frame had only for a moment, so that a report of it comes too late.
+   * While one `isDue`, the reports of other heights do not show that the app is past it.
+   */
+  const formerRef = useRef<{ height: number; isDue: boolean } | null>(null);
   const [mountReady, setMountReady] = useState(
     () => typeof window === "undefined" || typeof window.requestAnimationFrame !== "function",
   );
@@ -205,6 +221,8 @@ export function SandboxedUiFrame({
     docMountedAtRef.current = Date.now();
     frameInteractedRef.current = false;
     expandedReportRef.current = null;
+    formerRef.current = null;
+    setIsMeasuring(false);
     setPendingMessageConfirm(null);
   }, [frameKey, preparedHtml, reloadNonce]);
 
@@ -333,19 +351,30 @@ export function SandboxedUiFrame({
     });
   }, [displayMode, postToFrame]);
 
+  // In a layout effect, so that the app never sees the closed frame with the height from before.
+  useLayoutEffect(() => {
+    const last = expandedReportRef.current;
+    const isFilled = last !== null && fillsFrame(last.height, last.frameHeight);
+    const isShort = measureOnClose && !isFullscreen && isFilled;
+    formerRef.current = isShort ? { height: MIN_INLINE_HEIGHT, isDue: false } : null;
+    setIsMeasuring(isShort);
+  }, [isFullscreen, measureOnClose]);
+
   // An app built with the MCP Apps SDK reports a size only if it differs from the last one it sent.
   // One that changed while it was expanded is therefore silent after a close, and what it said then
   // is still true. One whose size follows its frame speaks up at once, unless it is out of sight:
   // browsers do not render such a frame, so its silence says nothing yet.
   useEffect(() => {
     if (isFullscreen || !isVisible || !tabVisible || !expandedReportRef.current) return;
+    const wait = isMeasuring ? MEASURE_WAIT_MS : CLOSE_REPORT_WAIT_MS;
     const timer = window.setTimeout(() => {
       const last = expandedReportRef.current;
       expandedReportRef.current = null;
+      setIsMeasuring(false);
       if (last && !fillsFrame(last.height, last.frameHeight)) setHeight(inlineHeight(last.height));
-    }, CLOSE_REPORT_WAIT_MS);
+    }, wait);
     return () => window.clearTimeout(timer);
-  }, [isFullscreen, isVisible, tabVisible]);
+  }, [isFullscreen, isMeasuring, isVisible, tabVisible]);
 
   // Dismiss fullscreen modal on Escape.
   useEffect(() => {
@@ -454,8 +483,8 @@ export function SandboxedUiFrame({
       if (method === "ui/notifications/size-changed") {
         const reported = Number(params.height);
         if (!Number.isFinite(reported) || reported <= 0) return;
+        const frameHeight = iframeRef.current?.clientHeight ?? 0;
         if (displayModeRef.current !== "inline") {
-          const frameHeight = iframeRef.current?.clientHeight ?? 0;
           expandedReportRef.current = { height: reported, frameHeight };
           return;
         }
@@ -463,6 +492,18 @@ export function SandboxedUiFrame({
         const expanded = expandedReportRef.current;
         if (expanded && fillsFrame(reported, expanded.frameHeight)) return;
         expandedReportRef.current = null;
+        setIsMeasuring(false);
+        // An app that is as tall as any frame, and scrolls inside, keeps the height from before.
+        const former = formerRef.current;
+        if (former && fillsFrame(reported, former.height)) {
+          former.isDue = false;
+          return;
+        }
+        // An answer from the short frame can be so late that the app has seen the height from before
+        // again, and reports it next. Taken as well, the two would replace each other for ever.
+        if (former?.height === MIN_INLINE_HEIGHT && reported < frameHeight)
+          formerRef.current = { height: frameHeight, isDue: true };
+        else if (!former?.isDue) formerRef.current = null;
         setHeight(inlineHeight(reported));
         return;
       }
@@ -850,6 +891,11 @@ export function SandboxedUiFrame({
     [flashStatus, postToFrame],
   );
 
+  const inlineStyle = isMeasuring
+    ? // The margin keeps the view as tall as before, so that the page does not jump meanwhile.
+      { height: `${MIN_INLINE_HEIGHT}px`, marginBottom: `${height - MIN_INLINE_HEIGHT}px` }
+    : { height: `${height}px` };
+
   const frameBody = (
     <div
       ref={containerRef}
@@ -994,7 +1040,7 @@ export function SandboxedUiFrame({
               }
             }}
             className={cn("block w-full border-0 bg-transparent", isFullscreen && "min-h-0 flex-1")}
-            style={isFullscreen ? undefined : { height: `${height}px` }}
+            style={isFullscreen ? undefined : inlineStyle}
           />
         ) : (
           <div
@@ -1149,6 +1195,7 @@ export function McpAppFrame({
       contextToolName={toolName}
       expectBridge={resolvedExpectBridge}
       initialDisplayMode={initialDisplayMode}
+      measureOnClose
       onReload={() => setReloadNonce((n) => n + 1)}
       onCallTool={handleCallTool}
       onListTools={handleListTools}
