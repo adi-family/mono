@@ -216,6 +216,8 @@ pub struct LedgerElement {
     pub name: String,
     pub id: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 ```
 
@@ -319,7 +321,7 @@ enum Landed {
 
 ### enum `Relanded`
 
-One already-installed element's relanding, before it is folded into an `ElementUpdateOutcome` and — on success — the fresh fingerprint the ledger keeps.
+One already-installed element's relanding, before it is folded into an `ElementUpdateOutcome` and the row the ledger keeps for it.
 
 ```rust
 enum Relanded {
@@ -329,6 +331,7 @@ enum Relanded {
         note: Option<String>,
     },
     Skipped(String),
+    Kept(String),
     Failed(String),
 }
 ```

@@ -3,7 +3,7 @@
 //! through uninstall) of the v2 marketplace.
 //!
 //! [`update`], [`uninstall_element`] and [`start_service`] are [`install`]'s own counterparts, one
-//! ledger entry at a time: an update re-lands every already-installed element from the clone's
+//! ledger entry at a time: an update re-lands every installed element that is behind the clone's
 //! fresh pin (per element, not all-or-nothing — a drifted element is left alone and reported,
 //! [`Relanded`] is [`Landed`]'s mirror for it), an uninstall removes one element by its own kind's
 //! ordinary path and drops it from the ledger, and starting a service copies its parked
@@ -154,6 +154,14 @@ pub struct LedgerElement {
     /// for a dashboard. `crate::bundle` never compares it to anything; it is written for phase C's
     /// drift detection to read.
     pub fingerprint: String,
+    /// The commit this one element stands at: the pin it was last read from, or one that no update
+    /// could have brought it onto. Not simply the ledger's, because an update can land some
+    /// elements and leave others on the release before, and those have to be offered the pin again.
+    ///
+    /// Absent in a ledger that a build without this field wrote, which includes a newer ledger it
+    /// has written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// One bundle's whole install record, at `marketplace/installs/<marketplace>/<slug>.json`.
@@ -214,6 +222,15 @@ impl Ledger {
                 && (target.kind == Kind::Project || target.name.as_deref() == Some(e.name.as_str()))
         })
     }
+
+    /// The first commit other than `pin` that anything here stands at — the install's own, else
+    /// that of an element an update left where it was. `None` is an install wholly at `pin`.
+    fn behind(&self, pin: &str) -> Option<&str> {
+        std::iter::once(&self.commit)
+            .chain(self.elements.iter().filter_map(|el| el.commit.as_ref()))
+            .map(String::as_str)
+            .find(|commit| !commit.eq_ignore_ascii_case(pin))
+    }
 }
 
 /// One element's own outcome from an [`update`] call.
@@ -231,17 +248,32 @@ pub struct ElementUpdateOutcome {
     pub note: Option<String>,
 }
 
+impl ElementUpdateOutcome {
+    /// What an element whose landed copy was not written answers.
+    fn unchanged(el: &LedgerElement, note: Option<String>) -> Self {
+        Self {
+            kind: el.kind,
+            name: el.name.clone(),
+            id: el.id.clone(),
+            changed: false,
+            note,
+        }
+    }
+}
+
 /// What updating a general (non-legacy) bundle answers with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BundleUpdated {
     pub marketplace: String,
     pub slug: String,
-    /// The commit this bundle's internal clone stood at before the update.
+    /// The commit this install stood at before the update — when an earlier update left only some
+    /// of its elements behind, the one they were left at.
     pub from: String,
     /// The commit it stands at now.
     pub to: String,
-    /// Whether the internal clone actually moved — an update onto the pin it already had is not a
-    /// failure, and touches no element.
+    /// Whether there was anything to do. An install with every element at the pin already, and none
+    /// of them forced, is not a failure, and nothing in it is touched. `true` does not say that
+    /// each element moved: that is [`ElementUpdateOutcome::changed`], per element.
     pub changed: bool,
     /// Every installed element this call considered, in ledger order.
     pub elements: Vec<ElementUpdateOutcome>,
@@ -293,7 +325,7 @@ enum Landed {
 }
 
 /// One already-installed element's relanding, before it is folded into an
-/// [`ElementUpdateOutcome`] and — on success — the fresh fingerprint the ledger keeps.
+/// [`ElementUpdateOutcome`] and the row the ledger keeps for it.
 enum Relanded {
     Ok {
         fingerprint: String,
@@ -302,12 +334,18 @@ enum Relanded {
         changed: bool,
         note: Option<String>,
     },
-    /// Left alone rather than overwritten: a drifted fingerprint without `--force`, a kind with no
-    /// in-place update path, or an element the new pin no longer publishes.
+    /// Left alone rather than overwritten: a drifted fingerprint without `--force`. The element
+    /// stays behind the pin, so a later call that does force it finds something to do.
     Skipped(String),
+    /// Left as it stands because no call could land it, forced or not: a kind with no in-place
+    /// update path, an element the new pin no longer publishes, one that is no longer on this
+    /// machine. The ledger takes it as at the pin, or the install would read as outdated for ever
+    /// with nothing an operator can do about it.
+    Kept(String),
     /// Anything else that stopped this one element's update — a parse failure, a store's own
     /// validation refusal, an I/O error. Never the whole update's problem, per the same rule
-    /// [`Landed::Failed`] follows for a fresh install.
+    /// [`Landed::Failed`] follows for a fresh install — and never recorded as done either: the
+    /// element stays behind the pin and the next call tries it again.
     Failed(String),
 }
 
@@ -523,7 +561,7 @@ pub fn install(
             scope,
             &renames,
         );
-        let (outcome, ledgered) = fold(el.kind, name.clone(), landed);
+        let (outcome, ledgered) = fold(el.kind, name.clone(), landed, &pin.commit);
         if el.kind == Kind::Project {
             project_id = ledgered.as_ref().map(|e| e.id.clone()).or(project_id);
         }
@@ -694,8 +732,13 @@ impl Renames {
 /// `force` names it — `(kind, published name)` pairs, exactly the coordinates [`LedgerElement`]
 /// keeps. A dashboard gets the same treatment over its tracked files, the three generated entry
 /// points excluded. A project scaffold is never relanded in place: nothing in `adi_projects`
-/// exposes an in-place rewrite of a project's name or description outside creation, so it is always
+/// exposes an in-place rewrite of a project's name or description outside creation, so it is
 /// reported rather than silently skipped.
+///
+/// An element that drifted or failed stays behind ([`LedgerElement::commit`]), and every later call
+/// offers it the pin again whether or not the pin has moved since, passing over the elements that
+/// are already there. `force` reaches those too, which is what repairs an element that a build
+/// keeping one commit for the whole install recorded as updated when it was not.
 ///
 /// Nothing here applies to the legacy single-dashboard bundle (decision #6): it keeps no ledger, so
 /// [`read_ledger`] answers `None` for it and this refuses with [`Error::BundleNotInstalled`] —
@@ -722,10 +765,10 @@ pub fn update(
 
     let clone_dir = bundle_dir(market, marketplace, slug, scope);
     let to = entry.pin();
-    // A ledger already at the pin does not settle that nothing has to move. An element installed
-    // later was read from wherever the clone stood by then ([`ensure_clone`]), and that can be a
-    // release the pin has since gone back on.
-    let from = git::head(&clone_dir)
+    // Where an element whose row names no commit was read from. A ledger already at the pin does
+    // not settle that it was the pin: an element installed later was read from wherever the clone
+    // stood by then ([`ensure_clone`]), and that can be a release the pin has since gone back on.
+    let unrecorded = git::head(&clone_dir)
         .filter(|_| ledger.commit.eq_ignore_ascii_case(&to))
         .unwrap_or_else(|| ledger.commit.clone());
     let branch = entry
@@ -733,25 +776,30 @@ pub fn update(
         .or(ledger.branch.as_deref())
         .map(str::to_string);
     let pin = git::reset_to(&clone_dir, &to, branch.as_deref()).map_err(Error::Git)?;
+    // Every row, not only the ones this call will land: the ledger's own commit is about to move
+    // on, and a row left behind with none of its own would move on with it.
+    for el in &mut ledger.elements {
+        el.commit.get_or_insert_with(|| unrecorded.clone());
+    }
 
-    if pin.commit.eq_ignore_ascii_case(&from) {
-        // Nothing moved, so nothing was re-read from the tree: every element answers exactly as
+    let behind = ledger.behind(&pin.commit).map(str::to_string);
+    let is_forced = |el: &LedgerElement| {
+        force
+            .iter()
+            .any(|(k, n)| *k == el.kind && *n == el.name.as_str())
+    };
+    if behind.is_none() && !ledger.elements.iter().any(is_forced) {
+        // Nothing is behind, so nothing is re-read from the tree: every element answers exactly as
         // installed, the same "already at the pin" no-op v1's own update reports.
         let elements = ledger
             .elements
             .iter()
-            .map(|e| ElementUpdateOutcome {
-                kind: e.kind,
-                name: e.name.clone(),
-                id: e.id.clone(),
-                changed: false,
-                note: None,
-            })
+            .map(|el| ElementUpdateOutcome::unchanged(el, None))
             .collect();
         return Ok(BundleUpdated {
             marketplace: marketplace.to_string(),
             slug: slug.to_string(),
-            from,
+            from: pin.commit.clone(),
             to: pin.commit,
             changed: false,
             elements,
@@ -783,42 +831,35 @@ pub fn update(
     let mut outcomes = Vec::with_capacity(ledger.elements.len());
     for i in 0..ledger.elements.len() {
         let el = ledger.elements[i].clone();
-        let forced = force
-            .iter()
-            .any(|(k, n)| *k == el.kind && *n == el.name.as_str());
+        let forced = is_forced(&el);
+        let at_pin = el
+            .commit
+            .as_deref()
+            .is_some_and(|commit| commit.eq_ignore_ascii_case(&pin.commit));
+        if at_pin && !forced {
+            outcomes.push(ElementUpdateOutcome::unchanged(&el, None));
+            continue;
+        }
         let layout_el = tree.elements.iter().find(|le| {
             le.kind == el.kind
                 && (el.kind == Kind::Project || le.name.as_deref() == Some(el.name.as_str()))
         });
-        let (outcome, new_fingerprint) = match layout_el {
-            None => (
-                ElementUpdateOutcome {
-                    kind: el.kind,
-                    name: el.name.clone(),
-                    id: el.id.clone(),
-                    changed: false,
-                    note: Some(
-                        "no longer published at the new pin — left as it stands".to_string(),
-                    ),
-                },
-                None,
-            ),
-            Some(layout_el) => {
-                let relanded = stores.reland(
-                    &el,
-                    layout_el,
-                    &clone_dir,
-                    project.as_deref(),
-                    &target_hive,
-                    forced,
-                    &renames,
-                );
-                fold_update(el.kind, el.name.clone(), el.id.clone(), relanded)
+        let relanded = match layout_el {
+            None => {
+                Relanded::Kept("no longer published at the new pin — left as it stands".to_string())
             }
+            Some(layout_el) => stores.reland(
+                &el,
+                layout_el,
+                &clone_dir,
+                project.as_deref(),
+                &target_hive,
+                forced,
+                &renames,
+            ),
         };
-        if let Some(fingerprint) = new_fingerprint {
-            ledger.elements[i].fingerprint = fingerprint;
-        }
+        let (outcome, row) = fold_update(el, relanded, &pin.commit);
+        ledger.elements[i] = row;
         outcomes.push(outcome);
     }
 
@@ -830,7 +871,7 @@ pub fn update(
     Ok(BundleUpdated {
         marketplace: marketplace.to_string(),
         slug: slug.to_string(),
-        from,
+        from: behind.unwrap_or_else(|| pin.commit.clone()),
         to: pin.commit,
         changed: true,
         elements: outcomes,
@@ -1055,8 +1096,9 @@ pub struct BundleInstall {
     /// The commit this install's own clone stands at — not the manifest's current pin, which is
     /// what [`outdated`](Self::outdated) compares it to.
     pub commit: String,
-    /// Whether this install stands behind the manifest's current pin. Per install: one project's
-    /// copy may be behind while another's is current, which is the point of installing twice.
+    /// Whether this install, or any one element of it an update has left where it was, stands
+    /// behind the manifest's current pin. Per install: one project's copy may be behind while
+    /// another's is current, which is the point of installing twice.
     pub outdated: bool,
     /// Every secret name an element of *this* install declares and this machine does not have set,
     /// read fresh off the landed files and the secrets store on every call.
@@ -1171,7 +1213,7 @@ pub fn status(
             sort_rows(&mut rows);
             BundleInstall {
                 project: scope.project().map(str::to_string),
-                outdated: !ledger.commit.eq_ignore_ascii_case(&pin),
+                outdated: ledger.behind(&pin).is_some(),
                 missing_secrets: live_missing_secrets(market.config(), &ledger),
                 commit: ledger.commit.clone(),
                 elements: rows,
@@ -1375,6 +1417,9 @@ impl Stores {
         forced: bool,
         renames: &Renames,
     ) -> Relanded {
+        if self.is_gone(ledger_el) {
+            return Relanded::Kept("no longer on this machine — left alone".to_string());
+        }
         match ledger_el.kind {
             Kind::Agent => reland_agent(
                 &self.agents,
@@ -1409,7 +1454,7 @@ impl Stores {
             // nothing else) — reported rather than silently skipped, and never relanded, forced
             // or not (the v2 design names this a flat-file fast-forward like any other; the real
             // store gives it no such path).
-            Kind::Project => Relanded::Skipped(
+            Kind::Project => Relanded::Kept(
                 "a project scaffold's name and description cannot be changed after install — \
                  there is no in-place update for it in adi_projects — left as it stands"
                     .to_string(),
@@ -1423,11 +1468,36 @@ impl Stores {
             }
         }
     }
+
+    /// Whether what this element landed as was removed here, for the kinds only an install can put
+    /// back: relanding one writes into what is already there, `force` or not. The kinds that are
+    /// one file in their store read as drifted instead, because forcing one does write it again,
+    /// and [`reland_service`] answers for a service, which has two places to be.
+    fn is_gone(&self, el: &LedgerElement) -> bool {
+        match el.kind {
+            Kind::Tool => matches!(self.tools.get(&el.id), Ok(None)),
+            Kind::Binary => matches!(self.binaries.get(&el.id), Ok(None)),
+            Kind::Dashboard => matches!(self.dashboards_dir.join(&el.id).try_exists(), Ok(false)),
+            Kind::Template => matches!(self.templates_dir.join(&el.id).try_exists(), Ok(false)),
+            Kind::Agent
+            | Kind::Trigger
+            | Kind::Llm
+            | Kind::Embedding
+            | Kind::Mcp
+            | Kind::Service
+            | Kind::Project => false,
+        }
+    }
 }
 
 /// Fold one element's [`Landed`] outcome into what the caller reports and — on success — what the
-/// ledger keeps.
-fn fold(kind: Kind, name: String, landed: Landed) -> (ElementOutcome, Option<LedgerElement>) {
+/// ledger keeps, `commit` being where the clone it was read from stood.
+fn fold(
+    kind: Kind,
+    name: String,
+    landed: Landed,
+    commit: &str,
+) -> (ElementOutcome, Option<LedgerElement>) {
     match landed {
         Landed::Ok {
             id,
@@ -1448,6 +1518,7 @@ fn fold(kind: Kind, name: String, landed: Landed) -> (ElementOutcome, Option<Led
                 name,
                 id,
                 fingerprint,
+                commit: Some(commit.to_string()),
             }),
         ),
         Landed::Blocked(reason) => (
@@ -1475,14 +1546,13 @@ fn fold(kind: Kind, name: String, landed: Landed) -> (ElementOutcome, Option<Led
     }
 }
 
-/// Fold one element's [`Relanded`] outcome into what [`update`] reports and — on success — the
-/// fresh fingerprint the ledger should keep from here on.
+/// Fold one element's [`Relanded`] outcome into what [`update`] reports and the row the ledger
+/// should keep from here on — moved to `pin`, or left behind it for a later call to retry.
 fn fold_update(
-    kind: Kind,
-    name: String,
-    id: String,
+    el: LedgerElement,
     relanded: Relanded,
-) -> (ElementUpdateOutcome, Option<String>) {
+    pin: &str,
+) -> (ElementUpdateOutcome, LedgerElement) {
     match relanded {
         Relanded::Ok {
             fingerprint,
@@ -1490,33 +1560,26 @@ fn fold_update(
             note,
         } => (
             ElementUpdateOutcome {
-                kind,
-                name,
-                id,
                 changed,
-                note,
+                ..ElementUpdateOutcome::unchanged(&el, note)
             },
-            Some(fingerprint),
-        ),
-        Relanded::Skipped(reason) => (
-            ElementUpdateOutcome {
-                kind,
-                name,
-                id,
-                changed: false,
-                note: Some(reason),
+            LedgerElement {
+                fingerprint,
+                commit: Some(pin.to_string()),
+                ..el
             },
-            None,
         ),
+        Relanded::Kept(reason) => (
+            ElementUpdateOutcome::unchanged(&el, Some(reason)),
+            LedgerElement {
+                commit: Some(pin.to_string()),
+                ..el
+            },
+        ),
+        Relanded::Skipped(reason) => (ElementUpdateOutcome::unchanged(&el, Some(reason)), el),
         Relanded::Failed(reason) => (
-            ElementUpdateOutcome {
-                kind,
-                name,
-                id,
-                changed: false,
-                note: Some(format!("did not update: {reason}")),
-            },
-            None,
+            ElementUpdateOutcome::unchanged(&el, Some(format!("did not update: {reason}"))),
+            el,
         ),
     }
 }
@@ -1859,10 +1922,27 @@ fn forced_note(was_dirty: bool) -> Option<String> {
 /// The raw YAML of `services.<key>` in the hive.yaml at `path`, or `None` when the file, the
 /// mapping, or the key itself is not there.
 fn read_service_block(path: &Path, key: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).ok()?;
-    let value = doc.get("services")?.as_mapping()?.get(key)?;
-    serde_yaml_ng::to_string(value).ok()
+    find_service_block(path, key).ok().flatten()
+}
+
+/// [`read_service_block`] for a caller that acts on the service being gone, which a hive.yaml that
+/// cannot be read — one an operator is halfway through editing, say — does not tell it.
+///
+/// # Errors
+/// [`Error::Io`] when the file is there and cannot be read, [`Error::Store`] when it is not YAML.
+fn find_service_block(path: &Path, key: &str) -> Result<Option<String>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let not_yaml = |e| Error::Store(format!("{} does not parse: {e}", path.display()));
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).map_err(not_yaml)?;
+    doc.get("services")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+        .and_then(|services| services.get(key))
+        .map(|block| serde_yaml_ng::to_string(block).map_err(not_yaml))
+        .transpose()
 }
 
 /// Insert or overwrite `services.<key>` in the hive.yaml at `path` with `block_yaml`, creating the
@@ -2748,10 +2828,14 @@ fn reland_service(
         };
     }
 
-    let Some(live_block) = read_service_block(target_hive, &ledger_el.id) else {
-        return Relanded::Skipped(
-            "no longer found parked or in its hive.yaml — left alone".to_string(),
-        );
+    let live_block = match find_service_block(target_hive, &ledger_el.id) {
+        Ok(Some(block)) => block,
+        Ok(None) => {
+            return Relanded::Kept(
+                "no longer found parked or in its hive.yaml — left alone".to_string(),
+            );
+        }
+        Err(e) => return Relanded::Failed(e.to_string()),
     };
     let live_fp = fingerprint_bytes(live_block.as_bytes());
     if live_fp != ledger_el.fingerprint && !forced {
@@ -3505,6 +3589,37 @@ mod tests {
             .unwrap_or_else(|| panic!("no outcome for {kind}/{name}: {installed:?}"))
     }
 
+    fn update_of<'a>(done: &'a BundleUpdated, kind: Kind, name: &str) -> &'a ElementUpdateOutcome {
+        done.elements
+            .iter()
+            .find(|e| e.kind == kind && e.name == name)
+            .unwrap_or_else(|| panic!("no outcome for {kind}/{name}: {done:?}"))
+    }
+
+    /// Whether the listing calls the one install of `slug` on this machine behind its pin.
+    fn outdated(market: &Marketplace, slug: &str) -> bool {
+        let status = status(market, "adi", slug, &entry_of_adi(market, slug)).expect("installed");
+        assert_eq!(status.installs.len(), 1, "{status:?}");
+        status.installs[0].outdated
+    }
+
+    /// A binary element whose artifact for this host is the file at `artifact`, which has to hold
+    /// `bytes` by the time something downloads it, and not before.
+    fn write_binary(root: &Path, name: &str, artifact: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(root.join("binaries")).expect("dir");
+        std::fs::write(
+            root.join("binaries").join(format!("{name}.toml")),
+            format!(
+                "[platforms.\"{}-{}\"]\nurl = \"file://{}\"\nsha256 = \"{}\"\n",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                artifact.display(),
+                fingerprint_bytes(bytes)
+            ),
+        )
+        .expect("binary");
+    }
+
     // MARK: the tests
 
     #[test]
@@ -3830,6 +3945,7 @@ mod tests {
                 name: "web".to_string(),
                 id: "web".to_string(),
                 fingerprint: String::new(),
+                commit: None,
             }],
         };
         write_ledger(&market, "adi", "n8n", &Scope::Global, &ledger).expect("seed ledger");
@@ -4895,6 +5011,313 @@ mod tests {
             tools.read_script("csv-import").expect("read"),
             "#!/bin/sh\necho v2\n"
         );
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// The operator's own edit of an installed agent, made through the store as the panel makes it.
+    fn edit_agent(market: &Marketplace, id: &str) {
+        let agents = adi_agents::Agents::with_config(market.config().clone());
+        let mut manifest = agents.get(id).expect("get").expect("present").manifest;
+        manifest.tags.push("mine".to_string());
+        agents.save(id, manifest).expect("operator edit");
+    }
+
+    /// Rewrite the global ledger of `slug` as a build that kept no commit per element writes it.
+    fn forget_element_commits(market: &Marketplace, slug: &str) {
+        let module = market.config().module(crate::MODULE);
+        let name = ledger_raw_name("adi", slug, &Scope::Global);
+        let bytes = module.read_raw(&name).expect("read").expect("ledger");
+        let mut ledger: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        for element in ledger["elements"].as_array_mut().expect("elements") {
+            element.as_object_mut().expect("element").remove("commit");
+        }
+        module
+            .write_raw(&name, &serde_json::to_vec(&ledger).expect("encode"))
+            .expect("write");
+    }
+
+    #[test]
+    fn a_drifted_element_stays_behind_until_it_is_forced_at_the_unmoved_pin() {
+        let (market, repo, first) = fixture("upd-stranded", "upd-stranded", |root| {
+            write_project(root, "Stranded");
+            write_agent(root, "sales-bot", "tags = [\"first\"]\n");
+            write_agent(root, "other-bot", "tags = [\"first\"]\n");
+        });
+        unwrap_bundle(
+            install(&market, "adi/upd-stranded", "", false, &Scope::Global).expect("install"),
+        );
+        assert!(!outdated(&market, "upd-stranded"));
+        edit_agent(&market, "sales-bot");
+        let second = advance(&market, "upd-stranded", &repo, |root| {
+            write_agent(root, "sales-bot", "tags = [\"second\"]\n");
+            write_agent(root, "other-bot", "tags = [\"second\"]\n");
+        });
+
+        let done = update(&market, "adi", "upd-stranded", &Scope::Global, &[]).expect("update");
+        assert_eq!(agent_tags(&market, "sales-bot"), ["first", "mine"]);
+        assert_eq!(agent_tags(&market, "other-bot"), ["second"]);
+        assert!(
+            outdated(&market, "upd-stranded"),
+            "one element is still on the release before: {done:?}"
+        );
+
+        // From here on the pin never moves, so everything below is about elements alone. This edit
+        // is of one that is already where the pin is, and no call has any business with it.
+        edit_agent(&market, "other-bot");
+        let again = update(&market, "adi", "upd-stranded", &Scope::Global, &[]).expect("again");
+        assert_eq!(
+            (again.changed, again.from.as_str(), again.to.as_str()),
+            (true, first.as_str(), second.as_str())
+        );
+        let left_alone = update_of(&again, Kind::Agent, "sales-bot");
+        assert!(
+            left_alone
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("edited")),
+            "{left_alone:?}"
+        );
+
+        let forced = update(
+            &market,
+            "adi",
+            "upd-stranded",
+            &Scope::Global,
+            &[(Kind::Agent, "sales-bot")],
+        )
+        .expect("forced");
+        assert!(forced.changed);
+        assert!(update_of(&forced, Kind::Agent, "sales-bot").changed);
+        assert_eq!(agent_tags(&market, "sales-bot"), ["second"]);
+        let sibling = update_of(&forced, Kind::Agent, "other-bot");
+        assert!(!sibling.changed && sibling.note.is_none(), "{sibling:?}");
+        assert_eq!(agent_tags(&market, "other-bot"), ["second", "mine"]);
+        assert!(!outdated(&market, "upd-stranded"));
+
+        let settled = update(&market, "adi", "upd-stranded", &Scope::Global, &[]).expect("settled");
+        assert!(!settled.changed, "{settled:?}");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn an_element_that_failed_to_update_is_retried_at_the_unmoved_pin() {
+        let v1 = b"#!/bin/sh\necho v1\n";
+        let v2 = b"#!/bin/sh\necho v2\n";
+        let (market, repo, _first) = fixture("upd-retry", "upd-retry", |root| {
+            let artifact = root.with_file_name("cli-v1");
+            std::fs::write(&artifact, v1).expect("artifact v1");
+            write_binary(root, "cli", &artifact, v1);
+        });
+        unwrap_bundle(
+            install(&market, "adi/upd-retry", "", false, &Scope::Global).expect("install"),
+        );
+
+        // The release is pinned before its download is there to be had.
+        let artifact = upstream_dir(&market).with_file_name("cli-v2");
+        advance(&market, "upd-retry", &repo, |root| {
+            write_binary(root, "cli", &artifact, v2);
+        });
+        let failed = update(&market, "adi", "upd-retry", &Scope::Global, &[]).expect("update");
+        let outcome = update_of(&failed, Kind::Binary, "cli");
+        assert!(
+            outcome
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("did not update")),
+            "{outcome:?}"
+        );
+        assert!(outdated(&market, "upd-retry"));
+
+        std::fs::write(&artifact, v2).expect("artifact v2");
+        let retried = update(&market, "adi", "upd-retry", &Scope::Global, &[]).expect("retry");
+        assert!(
+            update_of(&retried, Kind::Binary, "cli").changed,
+            "{retried:?}"
+        );
+        let binaries = crate::binary::Binaries::with_config(market.config().clone());
+        let stored = binaries.get("cli").expect("read").expect("installed");
+        assert_eq!(
+            std::fs::read(binaries.exe_path("cli", &stored.manifest.bin)).expect("exe"),
+            v2
+        );
+        assert!(!outdated(&market, "upd-retry"));
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_service_whose_hive_file_does_not_parse_is_retried_once_it_does() {
+        let (market, repo, _first) = fixture("upd-svc-broken", "upd-svc-broken", |root| {
+            write_service(root, "redis");
+        });
+        unwrap_bundle(
+            install(&market, "adi/upd-svc-broken", "", true, &Scope::Global).expect("install"),
+        );
+        let hive = market.config().module("hive").raw_path("hive.yaml");
+        let running = std::fs::read_to_string(&hive).expect("hive");
+        advance(&market, "upd-svc-broken", &repo, |root| {
+            std::fs::write(
+                root.join("services").join("redis.yaml"),
+                "proxy:\n  host: redis2.adi\n",
+            )
+            .expect("v2");
+        });
+
+        std::fs::write(&hive, format!("{running}half: [an, edit\n")).expect("break it");
+        update(&market, "adi", "upd-svc-broken", &Scope::Global, &[]).expect("update");
+        assert!(
+            outdated(&market, "upd-svc-broken"),
+            "nobody can say the service is gone from a file nobody can read"
+        );
+
+        std::fs::write(&hive, &running).expect("mend it");
+        let done = update(&market, "adi", "upd-svc-broken", &Scope::Global, &[]).expect("update");
+        assert!(update_of(&done, Kind::Service, "redis").changed, "{done:?}");
+        let block = read_service_block(&hive, "redis").expect("block");
+        assert!(block.contains("redis2.adi"), "{block}");
+        assert!(!outdated(&market, "upd-svc-broken"));
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Behind for ever is nothing an operator can act on, so an element that no call could bring
+    /// onto the pin, forced or not, must not hold the whole install there.
+    #[test]
+    fn an_element_no_update_could_land_does_not_leave_the_install_outdated() {
+        let (market, repo, _first) = fixture("upd-kept", "upd-kept", |root| {
+            write_project(root, "Kept");
+            write_agent(root, "sales-bot", "tags = [\"first\"]\n");
+            write_agent(root, "retired-bot", "");
+            write_tool(root, "csv-import");
+            write_dashboard(root, "crm");
+            write_template(root, "report");
+            write_service(root, "redis");
+            let artifact = root.with_file_name("cli");
+            std::fs::write(&artifact, "#!/bin/sh\n").expect("artifact");
+            write_binary(root, "cli", &artifact, b"#!/bin/sh\n");
+        });
+        let installed = unwrap_bundle(
+            install(&market, "adi/upd-kept", "", true, &Scope::Global).expect("install"),
+        );
+        assert!(
+            installed.elements.iter().all(|e| e.id.is_some()),
+            "{installed:?}"
+        );
+
+        // Everything an operator can take away on the pages these live on. The service goes from
+        // the hive.yaml it was started into, whose every other line stays.
+        let config = market.config().clone();
+        let tools = adi_tools::Tools::with_config(config.clone());
+        tools.archive("csv-import").expect("archive the tool");
+        tools.remove("csv-import").expect("remove the tool");
+        std::fs::remove_dir_all(market.dashboards_dir().join("crm")).expect("dashboard");
+        std::fs::remove_dir_all(market.templates_dir().join("report")).expect("template");
+        crate::binary::Binaries::with_config(config.clone())
+            .remove("cli")
+            .expect("binary");
+        let projects = adi_projects::Projects::with_config(config);
+        let hive = projects.hive_path("upd-kept").expect("hive path");
+        drop_service_block(&hive, "redis")
+            .expect("edit the hive")
+            .expect("the service was in it");
+
+        advance(&market, "upd-kept", &repo, |root| {
+            write_project(root, "Kept, and renamed");
+            write_agent(root, "sales-bot", "tags = [\"second\"]\n");
+            std::fs::remove_file(root.join("agents").join("retired-bot.toml")).expect("retire");
+        });
+        let done = update(&market, "adi", "upd-kept", &Scope::Global, &[]).expect("update");
+        assert_eq!(agent_tags(&market, "sales-bot"), ["second"]);
+        for left in done.elements.iter().filter(|e| e.name != "sales-bot") {
+            assert!(!left.changed && left.note.is_some(), "{left:?}");
+        }
+        assert!(!outdated(&market, "upd-kept"), "{done:?}");
+        let again = update(&market, "adi", "upd-kept", &Scope::Global, &[]).expect("again");
+        assert!(!again.changed, "{again:?}");
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    #[test]
+    fn a_ledger_without_element_commits_still_keeps_a_skipped_element_behind() {
+        let (market, repo, _first) = fixture("upd-old-ledger", "upd-old-ledger", |root| {
+            write_agent(root, "sales-bot", "tags = [\"first\"]\n");
+        });
+        unwrap_bundle(
+            install(&market, "adi/upd-old-ledger", "", false, &Scope::Global).expect("install"),
+        );
+        forget_element_commits(&market, "upd-old-ledger");
+        assert!(!outdated(&market, "upd-old-ledger"));
+
+        edit_agent(&market, "sales-bot");
+        advance(&market, "upd-old-ledger", &repo, |root| {
+            write_agent(root, "sales-bot", "tags = [\"second\"]\n");
+        });
+        update(&market, "adi", "upd-old-ledger", &Scope::Global, &[]).expect("update");
+        assert_eq!(agent_tags(&market, "sales-bot"), ["first", "mine"]);
+        assert!(outdated(&market, "upd-old-ledger"));
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// The state a build that recorded one commit for the whole install leaves behind: the ledger
+    /// at the pin, and an element it skipped on the way there with nothing to tell it by.
+    #[test]
+    fn forcing_repairs_an_install_that_was_stranded_before_elements_kept_a_commit() {
+        let (market, repo, _first) = fixture("upd-repair", "upd-repair", |root| {
+            write_agent(root, "sales-bot", "tags = [\"first\"]\n");
+        });
+        unwrap_bundle(
+            install(&market, "adi/upd-repair", "", false, &Scope::Global).expect("install"),
+        );
+        edit_agent(&market, "sales-bot");
+        advance(&market, "upd-repair", &repo, |root| {
+            write_agent(root, "sales-bot", "tags = [\"second\"]\n");
+        });
+        update(&market, "adi", "upd-repair", &Scope::Global, &[]).expect("update");
+        forget_element_commits(&market, "upd-repair");
+
+        let forced = update(
+            &market,
+            "adi",
+            "upd-repair",
+            &Scope::Global,
+            &[(Kind::Agent, "sales-bot")],
+        )
+        .expect("forced");
+        assert!(
+            forced.changed && update_of(&forced, Kind::Agent, "sales-bot").changed,
+            "{forced:?}"
+        );
+        assert_eq!(agent_tags(&market, "sales-bot"), ["second"]);
+        let _ = std::fs::remove_dir_all(market.config().root());
+    }
+
+    /// Only an update moves the ledger's own commit. When the element it was recorded for is gone
+    /// and the one left is at the pin already, there is no element to land and still a step to
+    /// take, or the install would read as outdated with nothing that clears it.
+    #[test]
+    fn an_install_left_with_only_an_element_at_the_pin_catches_up() {
+        let (market, repo, _first) = fixture("upd-late-only", "upd-late-only", |root| {
+            write_agent(root, "sales-bot", "");
+            write_agent(root, "late-bot", "tags = [\"first\"]\n");
+        });
+        let install_one = |name: &str| {
+            let spec = format!("adi/upd-late-only/agents/{name}");
+            unwrap_bundle(install(&market, &spec, "", false, &Scope::Global).expect("install"));
+        };
+        install_one("sales-bot");
+        advance(&market, "upd-late-only", &repo, |root| {
+            write_agent(root, "late-bot", "tags = [\"second\"]\n");
+        });
+        install_one("late-bot");
+        uninstall_element(
+            &market,
+            "adi/upd-late-only/agents/sales-bot",
+            &Scope::Global,
+        )
+        .expect("uninstall");
+        assert!(outdated(&market, "upd-late-only"));
+
+        update(&market, "adi", "upd-late-only", &Scope::Global, &[]).expect("update");
+        assert!(!outdated(&market, "upd-late-only"));
+        assert_eq!(agent_tags(&market, "late-bot"), ["second"]);
         let _ = std::fs::remove_dir_all(market.config().root());
     }
 
