@@ -175,6 +175,102 @@ describe("telegram send", () => {
   });
 });
 
+describe("telegram send -- replies over the 4096-character limit", () => {
+  /** Answers `sendMessage` by Telegram's own rule for `text` (1-4096 characters, not all
+   * whitespace) and returns the texts it accepted, in the order they arrived. */
+  function stubTelegram(): string[] {
+    const delivered: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const { chat_id, text } = JSON.parse(init?.body as string);
+        expect(chat_id).toBe("555");
+        if (text.length > 4096 || text.trim() === "") return new Response("{}", { status: 400 });
+        delivered.push(text);
+        return new Response("{}", { status: 200 });
+      }),
+    );
+    return delivered;
+  }
+
+  function send(text: string): Promise<void> {
+    return telegramAdapter.send({ routingKey: "555", text }, { botToken: "bot-token" });
+  }
+
+  it("delivers a long reply whole, as several messages in order", async () => {
+    const delivered = stubTelegram();
+    // 9,000 characters, every word different, so a lost, repeated or reordered piece shows.
+    const text = Array.from({ length: 1500 }, (_, i) => `${10_000 + i} `).join("");
+    await send(text);
+    expect(delivered).toHaveLength(3);
+    expect(delivered.join("")).toBe(text);
+  });
+
+  it("stops at the first message telegram refuses", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }))
+      .mockResolvedValueOnce(new Response("{}", { status: 429 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(send("x".repeat(9000))).rejects.toThrow("http 429 (message 2 of 3)");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // Cloudflare caps a Worker at six open connections; the local runtime does not, so a body left
+  // unread would only show up as a stall on a long reply in production.
+  it("releases every response body", async () => {
+    const responses: Response[] = [];
+    const respond = async () => {
+      const res = new Response("{}", { status: 200 });
+      responses.push(res);
+      return res;
+    };
+    vi.stubGlobal("fetch", vi.fn(respond));
+    await send("x".repeat(9000));
+    expect(responses.map((res) => res.bodyUsed)).toEqual([true, true, true]);
+  });
+
+  it.each([
+    ["blank line", `${"word\n".repeat(400)}\n`, "word\n".repeat(600)],
+    ["newline, with no blank line in reach", `${"word ".repeat(400)}\n`, "word ".repeat(600)],
+    ["space, with no newline in reach", `${"x".repeat(2000)} `, "y".repeat(3000)],
+  ])("cuts after the last %s", async (_where, first, second) => {
+    const delivered = stubTelegram();
+    await send(first + second);
+    expect(delivered).toEqual([first, second]);
+  });
+
+  it("never cuts through a surrogate pair", async () => {
+    const delivered = stubTelegram();
+    // After the one-unit "x", character 4096 is the first half of an emoji.
+    const text = `x${"😀".repeat(3000)}`;
+    await send(text);
+    expect(delivered.map((message) => message.length)).toEqual([4095, 1906]);
+    expect(delivered.join("")).toBe(text);
+  });
+
+  it("sends no message for whitespace a cut leaves on its own", async () => {
+    const delivered = stubTelegram();
+    await send(`\n\n${"x".repeat(4096)}\n\n`);
+    expect(delivered).toEqual(["x".repeat(4096)]);
+  });
+
+  it("fills ten messages before cutting anything", async () => {
+    const delivered = stubTelegram();
+    const text = "x".repeat(10 * 4096);
+    await send(text);
+    expect(delivered).toHaveLength(10);
+    expect(delivered.join("")).toBe(text);
+  });
+
+  it("cuts a reply too long for ten messages and says so at the end", async () => {
+    const delivered = stubTelegram();
+    await send("word ".repeat(20_000));
+    expect(delivered).toHaveLength(10);
+    expect(delivered.join("")).toMatch(/^(word )+\n\n\[[^\]]*too long for Telegram[^\]]*\]$/);
+  });
+});
+
 describe("telegram setThinking", () => {
   it("sends a typing chat action for a bare chat thread", async () => {
     const fetchMock = vi.fn(

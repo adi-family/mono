@@ -13,7 +13,9 @@
  *   webhook handler asks every adapter this instead. In a group this is `/start@<bot> <code>`
  *   (the regex below already strips the optional `@<bot>` mention), whether a human typed it or
  *   Telegram sent it automatically after a `?startgroup=<code>` link added the bot (ADI-MONO-125).
- * - `send`: `POST .../sendMessage` with the one bot token this deployment holds.
+ * - `send`: `POST .../sendMessage` with the one bot token this deployment holds. A reply too long
+ *   for one Telegram message goes out as several, in order; a refusal part-way throws like any
+ *   other, which leaves the messages before it in the chat.
  * - `setThinking`: `sendChatAction` with `action: "typing"` -- Telegram's own "thinking…"
  *   equivalent. There's no call to cancel it (it fades on its own after a few seconds, and
  *   posting a message to the chat ends it regardless), so a clearing call (`status === ""`) is
@@ -91,6 +93,49 @@ async function resolvePhotoUrl(
   return `https://api.telegram.org/file/bot${botToken}/${body.result.file_path}`;
 }
 
+/** Telegram refuses a longer `text` outright (400, "message is too long"). Compared against
+ * `length`, which counts UTF-16 units and so is never less than Telegram's count of characters. */
+const MAX_MESSAGE_LENGTH = 4096;
+
+/** The most messages one reply may become: Telegram throttles a chat that gets too many at once,
+ * and the node gives up on a `/send` after 15 seconds. */
+const MAX_MESSAGES_PER_REPLY = 10;
+
+const TRUNCATION_NOTE = "\n\n[The rest of this reply was cut: it is too long for Telegram.]";
+
+/** Where to end a message of at most `limit` units taken from the front of a longer `text`: after
+ * the last blank line in reach, else after the last newline, else after the last space. */
+function cutPoint(text: string, limit: number): number {
+  for (const separator of ["\n\n", "\n", " "]) {
+    const at = text.lastIndexOf(separator, limit - separator.length);
+    if (at !== -1) return at + separator.length;
+  }
+  // A cut between the halves of a surrogate pair would leave invalid Unicode in both messages.
+  const last = text.charCodeAt(limit - 1);
+  return last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+}
+
+/** Split a reply into the messages that carry it, in order. */
+function splitReply(text: string): string[] {
+  if (text.length <= MAX_MESSAGE_LENGTH) return [text];
+
+  const messages: string[] = [];
+  let rest = text;
+  while (rest.length > MAX_MESSAGE_LENGTH && messages.length < MAX_MESSAGES_PER_REPLY - 1) {
+    const cut = cutPoint(rest, MAX_MESSAGE_LENGTH);
+    messages.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  if (rest.length > MAX_MESSAGE_LENGTH) {
+    const cut = cutPoint(rest, MAX_MESSAGE_LENGTH - TRUNCATION_NOTE.length);
+    rest = rest.slice(0, cut) + TRUNCATION_NOTE;
+  }
+  messages.push(rest);
+  // A cut can leave whitespace on its own. Telegram refuses that as an empty message, which would
+  // fail a reply whose every visible character is delivered.
+  return messages.filter((message) => message.trim() !== "");
+}
+
 export const telegramAdapter: ChannelAdapter = {
   id: "telegram",
 
@@ -158,13 +203,20 @@ export const telegramAdapter: ChannelAdapter = {
 
   async send(reply: OutboundReply, credential: unknown) {
     const { botToken } = credential as TelegramCredential;
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: reply.routingKey, text: reply.text }),
-    });
-    if (!res.ok) {
-      throw new Error(`telegram sendMessage failed: http ${res.status}`);
+    const messages = splitReply(reply.text);
+    for (const [index, text] of messages.entries()) {
+      const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: reply.routingKey, text }),
+      });
+      if (!res.ok) {
+        throw new Error(
+          `telegram sendMessage failed: http ${res.status} (message ${index + 1} of ${messages.length})`,
+        );
+      }
+      // An unread body keeps its connection open, and a Worker may hold only six at once.
+      await res.body?.cancel();
     }
   },
 

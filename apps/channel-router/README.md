@@ -50,7 +50,9 @@ The registry is [`src/providers.ts`](src/providers.ts); adapters are one file pe
   `TELEGRAM_BOT_USERNAME` (public) builds `t.me/<bot>?start=<code>` install links. One bot token,
   a Worker secret, shared by every workspace -- sorry, every chat. `setThinking` is
   `sendChatAction` with `action: "typing"` -- there's no cancel call, so clearing (`status: ""`)
-  is a no-op.
+  is a no-op. Telegram refuses a message over 4096 characters, so a longer reply goes out as
+  several, each ending at a blank line, a newline or a space where there is one; ten at most, and
+  a reply that needs more ends with a note that the rest was cut.
 - **`slack`** -- `SLACK_CLIENT_ID` + `SLACK_CLIENT_SECRET` + `SLACK_SIGNING_SECRET` enable it
   (ADI-MONO-123, [`src/adapters/slack.ts`](src/adapters/slack.ts)). Unlike Telegram, the bot
   token itself isn't one of these: Slack hands back a different token per workspace at "Add to
