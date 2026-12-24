@@ -15,6 +15,14 @@ const MAX_BODY: usize = 32 << 20; // 32 MiB
 
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The headers that say which mesh peer sent a request. The gateway strips the peer's own copies,
+/// matching the exact name, and then writes each of them exactly once.
+const GATEWAY_IDENTITY: [&[u8]; 3] = [
+    adi_mesh::auth::FLEET_NODE_HEADER_LOWER,
+    adi_mesh::auth::FLEET_USER_HEADER_LOWER,
+    adi_mesh::auth::FLEET_PETNAME_HEADER_LOWER,
+];
+
 /// Parsed HTTP request with lowercase header names and the query included in `path`.
 #[derive(Debug)]
 pub struct Request {
@@ -109,7 +117,8 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Read one request; `Ok(None)` means the peer closed while idle.
 ///
 /// # Errors
-/// Fails on I/O, timeout, oversized input, or a connection closed mid-head.
+/// Fails on I/O, timeout, oversized input, a connection closed mid-head, or a malformed head. The
+/// last is answered here, with a `400`: a caller has no response left to write.
 pub async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Option<Request>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -128,7 +137,15 @@ pub async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Option<Reque
         anyhow::ensure!(buf.len() <= MAX_HEAD, "request head too large");
     };
 
-    let (method, path, headers) = parse_head(&buf[..head_end]);
+    let (method, path, headers) = match parse_head(&buf[..head_end]) {
+        Ok(head) => head,
+        Err(problem) => {
+            let refusal = crate::handlers::error(400, problem);
+            // A failed write must not replace the reason the request was refused.
+            let _ = write_json(stream, refusal.status, &refusal.body).await;
+            anyhow::bail!("answered 400: {problem}");
+        }
+    };
 
     let content_length = headers
         .get("content-length")
@@ -166,20 +183,46 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn parse_head(head: &[u8]) -> (String, String, HashMap<String, String>) {
+/// Parse a head, given without the blank line that ends it.
+///
+/// A malformed line is refused, never mended into the header it resembles (RFC 9112 §2.2, §5.1,
+/// §5.2). The gateway's strip does not match a padded or folded [`GATEWAY_IDENTITY`] name, so
+/// mending one here would put a peer's claim in place of the identity the gateway vouched for. A
+/// second well-formed copy is refused too, rather than settled by keeping the first or the last:
+/// the gateway sends one, and where a copy stands does not prove who wrote it.
+///
+/// # Errors
+/// Says what is malformed, in a fixed text: the head holds credentials, and this reaches a log.
+fn parse_head(head: &[u8]) -> Result<(String, String, HashMap<String, String>), &'static str> {
     let text = String::from_utf8_lossy(head);
     let mut lines = text.split("\r\n");
+    if lines.clone().any(|line| line.contains(['\r', '\n', '\0'])) {
+        return Err("the request head contains a bare CR, a bare LF or a NUL");
+    }
     let mut request_line = lines.next().unwrap_or_default().split_whitespace();
     let method = request_line.next().unwrap_or_default().to_string();
     let path = request_line.next().unwrap_or("/").to_string();
 
     let mut headers = HashMap::new();
     for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        let Some((name, value)) = line.split_once(':').filter(|(name, _)| is_token(name)) else {
+            return Err("a request header line is not a valid name directly followed by a colon");
+        };
+        let name = name.to_ascii_lowercase();
+        if GATEWAY_IDENTITY.contains(&name.as_bytes()) && headers.contains_key(&name) {
+            return Err("the request repeats a mesh identity header");
         }
+        headers.insert(name, value.trim().to_string());
     }
-    (method, path, headers)
+    Ok((method, path, headers))
+}
+
+/// Whether `name` is an RFC 9110 §5.6.2 `token`, the only form a header name can take.
+fn is_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// Write a response with `no-store` caching and close the connection.
@@ -449,13 +492,169 @@ fn reason_phrase(status: u16) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use adi_hive::proxy::force_connection_close;
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    /// What the mesh gateway writes under the request line for an admitted peer.
+    const VOUCHED: &str = "X-Adi-Fleet-Node: sandbox\r\n\
+                           X-Adi-Fleet-User: guest\r\n\
+                           X-Adi-Fleet-Petname: sandbox\r\n";
+
+    /// Send `raw` over loopback: what [`read_request`] made of it, and what the client was answered.
+    async fn exchange(raw: &[u8]) -> (anyhow::Result<Option<Request>>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let (mut server, _) = listener.accept().await.expect("accept");
+        client.write_all(raw).await.expect("send");
+        // A head the reader finds incomplete then fails at once instead of at READ_TIMEOUT.
+        client.shutdown().await.expect("finish sending");
+
+        let read = read_request(&mut server).await;
+        drop(server);
+        let mut answer = Vec::new();
+        client
+            .read_to_end(&mut answer)
+            .await
+            .expect("read the answer");
+        (read, String::from_utf8(answer).expect("a text answer"))
+    }
+
+    /// The heads among `heads` that were read, or answered with anything but a `400`.
+    async fn not_refused(heads: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut read_anyway = Vec::new();
+        for head in heads {
+            let (read, answer) = exchange(head.as_bytes()).await;
+            if read.is_ok() || !answer.starts_with("HTTP/1.1 400 Bad Request\r\n") {
+                read_anyway.push(head);
+            }
+        }
+        read_anyway
+    }
+
+    #[tokio::test]
+    async fn a_malformed_head_is_refused_and_never_repaired() {
+        // A reader that trims or unfolds names takes each of these for the petname header.
+        let disguised = [
+            "X-Adi-Fleet-Petname : owner",
+            "X-Adi-Fleet-Petname\t: owner",
+            "X-Adi-Fleet-Petname\u{b}: owner",
+            "X-Adi-Fleet-Petname\u{85}: owner",
+            "X-Adi-Fleet-Petname\u{a0}: owner",
+            "X-Adi-Fleet-Petname\u{2003}: owner",
+            "X-Adi-Fleet-Petname\u{3000}: owner",
+            " X-Adi-Fleet-Petname: owner",
+            "\tX-Adi-Fleet-Petname: owner",
+            "\nX-Adi-Fleet-Petname: owner",
+            "\rX-Adi-Fleet-Petname: owner",
+        ];
+        let damaged = [
+            "\0X-Note: a",
+            "X-Note: a\nb",
+            "X-Note: a\rb",
+            "X-Note: a\0b",
+            "X-Note: a\r",
+            "X-Note",
+            "X Note: a",
+            "X-Нотатка: a",
+            ": a",
+        ];
+        let heads = disguised
+            .into_iter()
+            .chain(damaged)
+            .map(|line| format!("GET / HTTP/1.1\r\n{VOUCHED}{line}\r\nHost: app.adi\r\n\r\n"))
+            .chain(["GET / HTTP/1.1\nHost: app.adi\r\nAccept: */*\r\n\r\n".to_string()]);
+        let read_anyway = not_refused(heads).await;
+        assert!(read_anyway.is_empty(), "not refused: {read_anyway:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_second_copy_of_an_identity_header_is_refused_wherever_it_stands() {
+        let names = [
+            "X-Adi-Fleet-Node",
+            "x-adi-fleet-user",
+            "X-ADI-FLEET-PETNAME",
+        ];
+        let heads = names.into_iter().flat_map(|name| {
+            [
+                format!("GET / HTTP/1.1\r\n{VOUCHED}{name}: owner\r\n\r\n"),
+                format!("GET / HTTP/1.1\r\n{name}: owner\r\n{VOUCHED}\r\n"),
+            ]
+        });
+        let read_anyway = not_refused(heads).await;
+        assert!(read_anyway.is_empty(), "not refused: {read_anyway:#?}");
+    }
+
+    /// Heads as Chromium, Bun, a WebSocket client and curl send them, each also as the front door
+    /// and the mesh gateway rewrite it on the way here.
+    #[tokio::test]
+    async fn heads_of_real_clients_are_read_as_sent() {
+        let clients = [
+            (
+                "GET /?q=1 HTTP/1.1\r\nHost: app.adi\r\nConnection: keep-alive\r\n\
+                 sec-ch-ua: \"Chromium\";v=\"159\", \"Not/A)Brand\";v=\"8\"\r\n\
+                 sec-ch-ua-mobile: ?0\r\nUpgrade-Insecure-Requests: 1\r\n\
+                 Cookie: a=1; b=\"2:3\"\r\n\r\n",
+                "sec-ch-ua",
+                "\"Chromium\";v=\"159\", \"Not/A)Brand\";v=\"8\"",
+            ),
+            (
+                "POST /api/x HTTP/1.1\r\ncontent-type: application/json\r\n\
+                 Connection: keep-alive\r\nUser-Agent: Bun/1.3.5\r\nAccept: */*\r\n\
+                 Host: app.adi\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n\r\n",
+                "content-type",
+                "application/json",
+            ),
+            (
+                "GET /api/ws HTTP/1.1\r\nHost: app.adi\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: wl/7eC2KQ1qW+d9ecRK70g==\r\n\r\n",
+                "sec-websocket-key",
+                "wl/7eC2KQ1qW+d9ecRK70g==",
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: app.adi\r\nX-Empty:\r\n\
+                 X-Adi-Filename: звіт – Q4.pdf\r\n\r\n",
+                "x-adi-filename",
+                "звіт – Q4.pdf",
+            ),
+        ];
+        for (head, name, value) in clients {
+            let (request_line, rest) = head.split_once("\r\n").expect("a request line");
+            let vouched = format!("{request_line}\r\n{VOUCHED}{rest}");
+            for (via, raw, petname) in [
+                ("direct", head.as_bytes().to_vec(), None),
+                ("front door", force_connection_close(head.as_bytes()), None),
+                ("mesh gateway", vouched.into_bytes(), Some("sandbox")),
+            ] {
+                let (read, answer) = exchange(&raw).await;
+                let req = read.expect(via).expect("a request");
+                assert_eq!(req.header(name), Some(value), "{via}: {head}");
+                assert_eq!(req.header("x-adi-fleet-petname"), petname, "{via}: {head}");
+                assert_eq!(answer, "", "{via}: only a refusal is answered here");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legal_oddities_are_not_refused() {
+        let (read, _) = exchange(b"GET / HTTP/1.0\r\n\r\n").await;
+        let bare = read.expect("no headers at all").expect("a request");
+        assert!(bare.headers.is_empty());
+
+        // Repeating an ordinary header is legal, and so are opaque bytes in a value.
+        let raw = b"GET / HTTP/1.1\r\nX-Note: a\r\nx-note: caf\xe9\r\n\r\n";
+        let (read, _) = exchange(raw).await;
+        let req = read.expect("a legal head").expect("a request");
+        assert_eq!(req.header("x-note"), Some("caf\u{fffd}"));
+    }
 
     #[test]
     fn parses_method_path_and_headers() {
-        let head =
-            b"POST /api/ports/reserve?x=1 HTTP/1.1\r\nHost: app.adi\r\nContent-Length: 3\r\n";
-        let (method, path, headers) = parse_head(head);
+        let head = b"POST /api/ports/reserve?x=1 HTTP/1.1\r\nHost: app.adi\r\nContent-Length: 3";
+        let (method, path, headers) = parse_head(head).expect("a well-formed head");
         assert_eq!(method, "POST");
         assert_eq!(path, "/api/ports/reserve?x=1");
         assert_eq!(headers.get("host").map(String::as_str), Some("app.adi"));

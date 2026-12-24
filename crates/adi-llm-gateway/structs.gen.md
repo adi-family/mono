@@ -4,11 +4,11 @@
 
 > The adi LLM gateway: one loopback endpoint every model client is pointed at, which forwards each request verbatim to the provider and journals it to the shared store.
 
-13 structs · 4 enums across 5 files.
+15 structs · 4 enums across 5 files.
 
 ## Index
 
-- [`src/config.rs`](#srcconfigrs) — `Settings`, `Placeholders`, `Route`
+- [`src/config.rs`](#srcconfigrs) — `Settings`, `Placeholders`, `Base`, `BaseVisitor`, `Route`
 - [`src/http.rs`](#srchttprs) — `Request`, `Reader`
 - [`src/journal.rs`](#srcjournalrs) — `Retention`, `Entry`, `Message`, `Journal`, `Writer`
 - [`src/placeholders.rs`](#srcplaceholdersrs) — `Mode`, `Shape`, `Dict`, `Rewriter`, `Expander`, `Frames`
@@ -26,6 +26,7 @@ The gateway's settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    #[serde(deserialize_with = "read_routes")]
     pub routes: BTreeMap<String, String>,
     pub max_logged_body: usize,
     pub journal_max_rows: u64,
@@ -45,6 +46,20 @@ pub struct Placeholders {
     pub enabled: bool,
     pub default_mode: String,
 }
+```
+
+### struct `Base`
+
+A provider's base as the settings file spells it, refused unless it is a URL the gateway can forward to.
+
+```rust
+struct Base(String);
+```
+
+### struct `BaseVisitor`
+
+```rust
+struct BaseVisitor;
 ```
 
 ### struct `Route`
