@@ -3,17 +3,22 @@
 //! are kept. That limit is applied once in every 256 ids rather than on each write, so up to 255
 //! records more than that can be in the table.
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing_subscriber::{Layer, layer::Context};
 
-use crate::connection::{BUSY_TIMEOUT, is_busy};
+use crate::connection::is_busy;
+use crate::supervise::panic_message;
 use crate::{Events, Result};
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS diagnostics (
@@ -84,8 +89,8 @@ impl Events {
     /// Append a diagnostic. The same event key can safely be submitted more than once.
     pub fn report(&self, diagnostic: &Diagnostic) -> Result<()> {
         Self::check(diagnostic)?;
-        let conn = self.log.reporter(BUSY_TIMEOUT)?;
-        Self::insert(&conn, diagnostic)
+        let conn = self.log.reporter()?;
+        Self::insert(&conn, diagnostic, unix_millis())
     }
 
     fn check(diagnostic: &Diagnostic) -> Result<()> {
@@ -109,22 +114,17 @@ impl Events {
         Ok(())
     }
 
-    fn insert(conn: &Connection, diagnostic: &Diagnostic) -> Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as u64;
+    fn insert(conn: &Connection, diagnostic: &Diagnostic, recorded_at: u64) -> Result<()> {
         let context = serde_json::to_string(&diagnostic.context).map_err(crate::Error::Encode)?;
         let stored = conn.execute("INSERT OR IGNORE INTO diagnostics
             (recorded_at, level, source, area, message, context, event_key) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![now, diagnostic.level.as_str(), diagnostic.source, diagnostic.area,
+            params![recorded_at, diagnostic.level.as_str(), diagnostic.source, diagnostic.area,
                 diagnostic.message, context, diagnostic.event_key])?;
         // Nothing else prunes this table, so retention runs on writes: a store that only
         // standalone producers write to stays bounded as well.
         conn.execute(
             "DELETE FROM diagnostics WHERE recorded_at < ?1",
-            [now.saturating_sub(30 * 24 * 60 * 60 * 1000)],
+            [recorded_at.saturating_sub(30 * 24 * 60 * 60 * 1000)],
         )?;
         if stored == 1 && opens_block(conn, conn.last_insert_rowid())? {
             // The cutoff counts rows. The newest id less 100,000 would need no walk, but an
@@ -179,6 +179,14 @@ impl Events {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as u64
 }
 
 /// Whether the record just stored under `id` is the first in its block of [`TRIM_EVERY`] ids,
@@ -307,61 +315,97 @@ fn repeat_key(metadata: &tracing::Metadata<'_>, message: &str) -> u64 {
     hasher.finish()
 }
 
-/// How long storing one record may hold up the thread that logged it, usually one of the dozen
-/// workers an async runtime has. Warnings come in bursts when something is wrong, which is also
-/// when the log is locked: with the 5 seconds a statement otherwise waits, a burst of seven parks
-/// more than half of those workers at once. Others are normally done with the log in milliseconds,
-/// so what this gives up on is a stall and not a queue.
-const STORE_WAIT: Duration = Duration::from_millis(250);
+/// How long storing a record may hold up the thread that logged it, usually one of the dozen
+/// workers an async runtime has. It holds it up at all because the record can be the last thing the
+/// process says, and one that is still in the queue when the process ends is lost. As a rule it is
+/// stored in a tenth of a millisecond, so what this gives up on is a stall.
+fn longest_wait(level: Level) -> Duration {
+    Duration::from_millis(match level {
+        Level::Error => 250,
+        Level::Warning | Level::Info => 25,
+    })
+}
+
+/// How many records may wait to be stored before the next one is dropped. While storing keeps up
+/// there is one at most for each thread that logs, so this is for the seconds in which others have
+/// the log locked. Repeats aside, a service had eight records in the busiest second of four days.
+const QUEUE: usize = 256;
 
 /// Add to a tracing registry to persist warnings and errors from a service and its libraries.
 /// Formatting still goes to the normal process log. Store failures go to stderr, never back
 /// through tracing (which would recurse) and never through `eprintln!` (see [`complain`]). No
 /// tracing output is ever written to MCP stdout.
 ///
+/// A thread of the layer's own does the storing, because that can take seconds: others may have the
+/// log locked, or the disk may be slow. It starts with the first record there is. Whoever logs an
+/// error waits until it is stored, a quarter of a second at most. For a warning it is 25
+/// milliseconds, and nothing at all when somebody has given up waiting before and the thread has
+/// not caught up since. Dropping the layer waits for all that is in the queue.
+///
 /// A message that one callsite keeps repeating is stored a few times a minute and only counted
 /// after that. The next record stored for it carries the count as `suppressed_repeats` in its
 /// context. The process log is not limited.
 ///
-/// A record waits a quarter of a second at most for others to finish with the store, and is then
-/// dropped. One that the store fails to take, because the disk is full for example, is dropped too.
-/// The next record stored, whatever its message, carries the number dropped before it as
-/// `dropped_diagnostics` in its context. That includes the repeats a dropped record was to account
-/// for. Stderr is told of each failure, but of a store that stays in use only once, and then when
-/// storing works again.
+/// A record is dropped when the queue is full, or when the store does not take it: because others
+/// have it locked for seconds, or because the disk is full. The next record stored, whatever its
+/// message, carries the number dropped by then as `dropped_diagnostics` in its context. That
+/// includes the repeats a dropped record was to account for. Stderr is told of each failure, but of
+/// a store that does not keep up only once, and then when storing works again.
 #[derive(Debug)]
 pub struct DiagnosticLayer {
-    store: Events,
     source: String,
-    /// [`STORE_WAIT`], except in the tests that need another.
-    pub(crate) wait: Duration,
+    /// [`longest_wait`], except in the tests that need another.
+    pub(crate) wait: fn(Level) -> Duration,
     repeats: Mutex<RepeatLimiter>,
-    /// Occurrences no stored record accounts for yet: records the store did not take, for
-    /// whatever reason, and the repeats those were to account for.
-    dropped: AtomicU64,
+    storing: Storing,
+    /// `None` until there is something to store.
+    writer: Mutex<Option<Writer>>,
+}
+
+/// The thread that stores records, which ends when there is nobody left to send it any.
+#[derive(Debug)]
+struct Writer {
+    queue: SyncSender<Entry>,
+    thread: JoinHandle<()>,
+}
+
+/// A record on its way to the store.
+#[derive(Debug)]
+struct Entry {
+    diagnostic: Diagnostic,
+    logged_at: u64,
+    /// The repeats this record is to account for. Nothing else does if it is lost.
+    suppressed: u64,
+    /// Nothing is ever sent on it. That it is dropped is what the caller who logged the record
+    /// waits for, and it is, whatever became of the record.
+    done: mpsc::Sender<()>,
 }
 
 impl DiagnosticLayer {
     pub fn new(store: Events, source: impl Into<String>) -> Self {
         Self {
-            store,
             source: source.into(),
-            wait: STORE_WAIT,
+            wait: longest_wait,
             repeats: Mutex::default(),
-            dropped: AtomicU64::new(0),
+            storing: Storing {
+                store,
+                dropped: Arc::default(),
+                stalled: Arc::default(),
+                behind: Arc::default(),
+                complain,
+            },
+            writer: Mutex::default(),
         }
     }
 
-    /// Returns what there is to [`complain`] about, if anything.
-    ///
     /// `now` is a function so that the events this layer ignores, which is nearly all of them,
     /// never pay for a clock read, and so that a test can cross a window without sleeping.
-    fn persist(&self, event: &tracing::Event<'_>, now: impl FnOnce() -> Instant) -> Option<String> {
+    fn persist(&self, event: &tracing::Event<'_>, now: impl FnOnce() -> Instant) {
         let metadata = event.metadata();
         let level = match *metadata.level() {
             tracing::Level::ERROR => Level::Error,
             tracing::Level::WARN => Level::Warning,
-            _ => return None,
+            _ => return,
         };
         let mut fields = Fields::default();
         event.record(&mut fields);
@@ -370,40 +414,175 @@ impl DiagnosticLayer {
         } else {
             fields.message.chars().take(16000).collect()
         };
-        let suppressed = self.admit(repeat_key(metadata, &message), now)?;
-        let diagnostic = Diagnostic {
-            level,
-            source: self.source.clone(),
-            area: metadata.target().into(),
-            message,
-            context: fields.into_context(metadata, suppressed),
-            event_key: None,
+        let Some(suppressed) = self.admit(repeat_key(metadata, &message), now) else {
+            return;
         };
-        match self.append(diagnostic) {
-            Ok(0) => None,
-            Ok(dropped) => Some(format!(
-                "diagnostic storage works again; diagnostics dropped meanwhile: {dropped}"
-            )),
-            Err(error) => {
-                // The record keeps its place in the message's burst. Given back, it would have a
-                // flood that meets a locked store wait for every occurrence, not for five a minute.
-                let earlier = self.dropped.fetch_add(1 + suppressed, Ordering::Relaxed);
-                if !is_busy(&error) {
-                    return Some(format!("diagnostic storage failed: {error}"));
+        let (done, stored) = mpsc::channel();
+        self.enqueue(Entry {
+            diagnostic: Diagnostic {
+                level,
+                source: self.source.clone(),
+                area: metadata.target().into(),
+                message,
+                context: fields.into_context(metadata, suppressed),
+                event_key: None,
+            },
+            logged_at: unix_millis(),
+            suppressed,
+            done,
+        });
+        // One warning that gives up is enough. In a burst, the next would wait as long in vain.
+        if level != Level::Error && self.storing.stalled.load(Ordering::Relaxed) {
+            return;
+        }
+        if stored.recv_timeout((self.wait)(level)) == Err(RecvTimeoutError::Timeout) {
+            self.storing.stalled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns with the limiter unlocked, for the other threads that log a warning meanwhile.
+    fn admit(&self, key: u64, now: impl FnOnce() -> Instant) -> Option<u64> {
+        let mut repeats = self.repeats.lock().unwrap_or_else(PoisonError::into_inner);
+        repeats.admit(key, now())
+    }
+
+    /// Hands `entry` to the thread, or counts what is lost with it. Waits for neither.
+    fn enqueue(&self, entry: Entry) {
+        let records = 1 + entry.suppressed;
+        // Here and not when it is stored, because this also bounds what the queue can take up.
+        if let Err(error) = Events::check(&entry.diagnostic) {
+            return self.storing.failed(records, &error);
+        }
+        match self.queue() {
+            Ok(queue) => {
+                if queue.try_send(entry).is_err() {
+                    let full = format_args!("{QUEUE} records are waiting already");
+                    self.storing.fell_behind(records, &full);
                 }
-                (earlier == 0).then(|| {
-                    format!(
-                        "diagnostic storage failed: {error}; dropping diagnostics until it works again"
-                    )
-                })
+            }
+            Err(error) => self.storing.failed(records, &error),
+        }
+    }
+
+    /// The way to the thread, which is started if there is none.
+    fn queue(&self) -> std::io::Result<SyncSender<Entry>> {
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(writer) = writer.as_ref() {
+            return Ok(writer.queue.clone());
+        }
+        let started = self.storing.clone().start()?;
+        Ok(writer.insert(started).queue.clone())
+    }
+
+    /// Returns when everything in the queue is stored or dropped, and the thread has ended. The
+    /// next record starts another.
+    fn finish(&self) {
+        let writer = {
+            let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            writer.take()
+        };
+        if let Some(Writer { queue, thread }) = writer {
+            drop(queue);
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for DiagnosticLayer {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for DiagnosticLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        self.persist(event, Instant::now);
+    }
+}
+
+/// What a [`DiagnosticLayer`] and its thread have in common.
+#[derive(Debug, Clone)]
+struct Storing {
+    store: Events,
+    /// Occurrences no stored record accounts for yet: records that were not stored, for whatever
+    /// reason, and the repeats those were to account for.
+    dropped: Arc<AtomicU64>,
+    /// Whether somebody has given up waiting for the thread, which has not had its queue empty
+    /// since.
+    stalled: Arc<AtomicBool>,
+    /// Whether stderr was told that the store does not keep up, and not yet that it does again.
+    behind: Arc<AtomicBool>,
+    /// [`complain`], except in the tests that listen.
+    complain: fn(&str),
+}
+
+impl Storing {
+    fn start(self) -> std::io::Result<Writer> {
+        let (queue, entries) = mpsc::sync_channel(QUEUE);
+        let thread = std::thread::Builder::new()
+            .name("adi-diagnostics".into())
+            .spawn(move || self.store_all(&entries))?;
+        Ok(Writer { queue, thread })
+    }
+
+    /// Returns when nobody is left to send any more.
+    fn store_all(&self, entries: &Receiver<Entry>) {
+        let mut accounted_for = 0;
+        for entry in entries {
+            accounted_for += self.store(entry);
+            // It is over when the queue is empty and no sooner. In a flood, each record that is
+            // stored accounts for some that were dropped since the one before.
+            accounted_for += entries
+                .try_iter()
+                .map(|entry| self.store(entry))
+                .sum::<u64>();
+            self.stalled.store(false, Ordering::Relaxed);
+            if accounted_for > 0 && self.dropped.load(Ordering::Relaxed) == 0 {
+                self.behind.store(false, Ordering::Relaxed);
+                (self.complain)(&format!(
+                    "diagnostic storage works again; diagnostics dropped meanwhile: {accounted_for}"
+                ));
+                accounted_for = 0;
             }
         }
     }
 
+    /// Stores `entry`, or counts what is lost with it. Returns how many that were dropped before it
+    /// are now accounted for.
+    fn store(&self, entry: Entry) -> u64 {
+        let Entry {
+            diagnostic,
+            logged_at,
+            suppressed,
+            done,
+        } = entry;
+        let records = 1 + suppressed;
+        // A panic would end the thread, and with it all that this process would ever have stored.
+        let stored = catch_unwind(AssertUnwindSafe(|| self.append(diagnostic, logged_at)));
+        // One that is lost keeps its place in the message's burst. Given back, it would have a
+        // flood that meets a locked store queue every occurrence, not five a minute.
+        let accounted_for = match stored {
+            Ok(Ok(dropped)) => dropped,
+            Ok(Err(error)) if is_busy(&error) => {
+                self.fell_behind(records, &error);
+                0
+            }
+            Ok(Err(error)) => {
+                self.failed(records, &error);
+                0
+            }
+            Err(panic) => {
+                self.failed(records, &panic_message(&*panic));
+                0
+            }
+        };
+        drop(done);
+        accounted_for
+    }
+
     /// Stores `diagnostic` and, with it, how many were dropped before it. Returns that number.
-    fn append(&self, mut diagnostic: Diagnostic) -> Result<u64> {
-        Events::check(&diagnostic)?;
-        let conn = self.store.log.reporter(self.wait)?;
+    fn append(&self, mut diagnostic: Diagnostic, logged_at: u64) -> Result<u64> {
+        let conn = self.store.log.reporter()?;
         // In one transaction, because each statement by itself would wait for the lock again, and
         // one that got no lock after the insert would have a stored record counted as dropped.
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
@@ -413,24 +592,25 @@ impl DiagnosticLayer {
         if dropped > 0 {
             diagnostic.context["dropped_diagnostics"] = json!(dropped);
         }
-        Events::insert(&tx, &diagnostic)?;
+        Events::insert(&tx, &diagnostic, logged_at)?;
         tx.commit()?;
         self.dropped.fetch_sub(dropped, Ordering::Relaxed);
         Ok(dropped)
     }
 
-    /// Returns with the limiter unlocked. The store write that follows may have to wait, and every
-    /// thread that logs a warning in the meantime needs this lock.
-    fn admit(&self, key: u64, now: impl FnOnce() -> Instant) -> Option<u64> {
-        let mut repeats = self.repeats.lock().unwrap_or_else(PoisonError::into_inner);
-        repeats.admit(key, now())
+    /// `records` are lost to a failure that is news each time.
+    fn failed(&self, records: u64, why: &dyn Display) {
+        self.dropped.fetch_add(records, Ordering::Relaxed);
+        (self.complain)(&format!("diagnostic storage failed: {why}"));
     }
-}
 
-impl<S: tracing::Subscriber> Layer<S> for DiagnosticLayer {
-    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        if let Some(line) = self.persist(event, Instant::now) {
-            complain(&line);
+    /// `records` are lost because the store does not keep up, as all others will be until it does.
+    fn fell_behind(&self, records: u64, why: &dyn Display) {
+        self.dropped.fetch_add(records, Ordering::Relaxed);
+        if !self.behind.swap(true, Ordering::Relaxed) {
+            (self.complain)(&format!(
+                "diagnostic storage failed: {why}; dropping diagnostics until it works again"
+            ));
         }
     }
 }
@@ -539,16 +719,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A layer that a test can reach while a subscriber has it. The time is the one that the test
+    /// chooses, so the test crosses a window without sleeping through it and a slow run cannot
+    /// cross one by accident.
+    #[derive(Clone)]
+    struct Logger {
+        layer: Arc<DiagnosticLayer>,
+        clock: Arc<Mutex<Instant>>,
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for Logger {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            self.layer.persist(event, || *self.clock.lock().unwrap());
+        }
+    }
+
+    impl Logger {
+        fn new(layer: DiagnosticLayer) -> Self {
+            Self {
+                layer: Arc::new(layer),
+                clock: Arc::new(Mutex::new(Instant::now())),
+            }
+        }
+
+        fn dispatch(&self) -> tracing::Dispatch {
+            use tracing_subscriber::prelude::*;
+            tracing::Dispatch::new(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        /// Returns when all that `log` logs is stored or dropped. That the subscriber is gone would
+        /// not say so: `tracing` borrows every one there is while another test's thread meets a
+        /// callsite for the first time, and the last to let go of this one may be that thread.
+        fn run(&self, log: impl FnOnce()) {
+            tracing::dispatcher::with_default(&self.dispatch(), log);
+            self.layer.finish();
+        }
+
+        fn a_window_later(&self) {
+            *self.clock.lock().unwrap() += REPEAT_WINDOW;
+        }
+    }
+
+    /// A layer on `store` whose records are stored or dropped when the call that logged them
+    /// returns, however long that takes.
+    fn patient(store: &Events) -> DiagnosticLayer {
+        let mut layer = DiagnosticLayer::new(store.clone(), "test-service");
+        layer.wait = |_| Duration::from_secs(60);
+        layer
+    }
+
     #[test]
     fn warnings_are_persisted_by_tracing_and_info_is_not() {
-        use tracing_subscriber::prelude::*;
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-tracing-{}", std::process::id()));
         let store = Events::with_config(adi_config::Config::with_root(&dir));
-        let subscriber = tracing_subscriber::registry()
-            .with(DiagnosticLayer::new(store.clone(), "test-service"));
-        tracing::subscriber::with_default(subscriber, || {
+        let logger = Logger::new(DiagnosticLayer::new(store.clone(), "test-service"));
+        logger.run(|| {
             tracing::info!("ordinary progress");
+            let writer = logger.layer.writer.lock().unwrap();
+            assert!(writer.is_none(), "a thread, and nothing to store");
+            drop(writer);
             tracing::warn!(error = "connection refused", "upstream unavailable");
         });
         let rows = store.diagnostics(&Query::default()).unwrap();
@@ -566,15 +796,11 @@ mod tests {
     /// records of it read as a failure with an empty error.
     #[test]
     fn every_field_of_a_warning_is_kept_not_only_error() {
-        use tracing_subscriber::prelude::*;
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-fields-{}", std::process::id()));
         let store = Events::with_config(adi_config::Config::with_root(&dir));
-        let subscriber = tracing_subscriber::registry()
-            .with(DiagnosticLayer::new(store.clone(), "test-service"));
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(service = %"frontend", attempts = 3, "relaunching runner");
-        });
+        let logger = Logger::new(DiagnosticLayer::new(store.clone(), "test-service"));
+        logger.run(|| tracing::warn!(service = %"frontend", attempts = 3, "relaunching runner"));
         let rows = store.diagnostics(&Query::default()).unwrap();
         let context = &rows[0].diagnostic.context;
         assert_eq!(context["service"].as_str(), Some("frontend"));
@@ -585,16 +811,6 @@ mod tests {
         );
         assert!(context["line"].is_number());
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Hands the layer the time a test chooses, so the test crosses a window without sleeping
-    /// through it and a slow run cannot cross one by accident.
-    struct At(DiagnosticLayer, std::sync::Arc<Mutex<Instant>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for At {
-        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            self.0.persist(event, || *self.1.lock().unwrap());
-        }
     }
 
     /// Each stored record's message and `suppressed_repeats`, oldest first.
@@ -622,23 +838,18 @@ mod tests {
     /// Every one of them was stored, and 96% of the 100,000-row table became that line.
     #[test]
     fn a_repeated_warning_is_stored_a_few_times_and_the_rest_are_counted() {
-        use tracing_subscriber::prelude::*;
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-repeats-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
-        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
-        let subscriber = tracing_subscriber::registry().with(At(
-            DiagnosticLayer::new(store.clone(), "test-service"),
-            clock.clone(),
-        ));
+        let logger = Logger::new(DiagnosticLayer::new(store.clone(), "test-service"));
         let socket_closed = || tracing::warn!("socket closed");
-        tracing::subscriber::with_default(subscriber, || {
+        logger.run(|| {
             (0..1000).for_each(|_| socket_closed());
             tracing::warn!("upstream unavailable");
-            *clock.lock().unwrap() += REPEAT_WINDOW;
+            logger.a_window_later();
             (0..1000).for_each(|_| socket_closed());
-            *clock.lock().unwrap() += REPEAT_WINDOW;
+            logger.a_window_later();
             socket_closed();
         });
 
@@ -658,16 +869,12 @@ mod tests {
     /// still one warning; one callsite that formats twenty messages has said twenty things.
     #[test]
     fn fields_do_not_make_a_repeat_new_and_a_different_message_does() {
-        use tracing_subscriber::prelude::*;
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-repeat-key-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
-        let subscriber = tracing_subscriber::registry().with(At(
-            DiagnosticLayer::new(store.clone(), "test-service"),
-            std::sync::Arc::new(Mutex::new(Instant::now())),
-        ));
-        tracing::subscriber::with_default(subscriber, || {
+        let logger = Logger::new(DiagnosticLayer::new(store.clone(), "test-service"));
+        logger.run(|| {
             for attempt in 0..20 {
                 tracing::error!(attempt, "relaunching runner");
             }
@@ -748,139 +955,265 @@ mod tests {
     /// for the 5 seconds a statement waits, and its record was lost all the same.
     #[test]
     fn a_burst_of_warnings_does_not_wait_out_a_locked_log() {
-        use tracing_subscriber::prelude::*;
-        const BURST: u64 = 7;
+        const BURST: u32 = 200;
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-locked-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
-        let elsewhere = store.in_another_process();
-        let writer = elsewhere.log.writer().unwrap();
+        let writer = store.log.writer().unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let logging = tracing::Dispatch::new(
-            tracing_subscriber::registry()
-                .with(DiagnosticLayer::new(store.clone(), "test-service")),
-        );
-        let warn = |message: &str| {
-            tracing::dispatcher::with_default(&logging, || tracing::warn!("{message}"));
-        };
-        let logged = Instant::now();
-        std::thread::scope(|scope| {
+        let patience = store.with_limit(Duration::from_secs(60));
+        let logger = Logger::new(DiagnosticLayer::new(patience, "test-service"));
+        let message = |node| format!("node {node} did not answer the frame");
+        let stalled = || logger.layer.storing.stalled.load(Ordering::Relaxed);
+        let (mut held_up, mut all_logged_at, mut one_gave_up) = (Duration::ZERO, 0, false);
+        logger.run(|| {
+            let began = Instant::now();
             for node in 0..BURST {
-                scope.spawn(move || warn(&format!("node {node} did not answer the frame")));
+                tracing::warn!("{}", message(node));
             }
+            (held_up, all_logged_at) = (began.elapsed(), unix_millis());
+            one_gave_up = stalled();
+            // Else the time a record was stored could pass for the one it was logged.
+            std::thread::sleep(Duration::from_millis(20));
+            writer.execute_batch("COMMIT").unwrap();
         });
-        let parked = logged.elapsed();
-        writer.execute_batch("COMMIT").unwrap();
         drop(writer);
-        warn("a node answered again");
-        warn("a peer went away");
 
-        assert!(parked < Duration::from_secs(1), "parked for {parked:?}");
-        assert_eq!(
-            stored_with(&store, "dropped_diagnostics"),
-            [
-                ("a node answered again".to_string(), Some(BURST)),
-                ("a peer went away".to_string(), None),
-            ]
-        );
-        drop(logging);
+        let all_in_vain = longest_wait(Level::Warning) * BURST;
+        assert!(held_up < all_in_vain / 2, "held up for {held_up:?}");
+        assert!(one_gave_up, "without a wait there is no telling a stall");
+        assert!(!stalled(), "or no warning would ever be waited for again");
+        let query = Query {
+            limit: Some(500),
+            ..Query::default()
+        };
+        let mut rows = store.diagnostics(&query).unwrap();
+        rows.reverse();
+        assert!(rows.iter().all(|row| row.recorded_at <= all_logged_at));
+        let messages: Vec<_> = rows.into_iter().map(|r| r.diagnostic.message).collect();
+        assert_eq!(messages, (0..BURST).map(message).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A layer on `store` that drops a record rather than wait for anybody.
-    fn impatient(store: &Events) -> DiagnosticLayer {
-        DiagnosticLayer {
-            wait: Duration::ZERO,
-            ..DiagnosticLayer::new(store.clone(), "test-service")
-        }
+    /// Either can be the last thing a process says, and what is in the queue then is lost.
+    #[test]
+    fn a_warning_and_an_error_are_stored_when_the_call_that_logged_them_returns() {
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-last-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let logger = Logger::new(patient(&store));
+        logger.run(|| {
+            tracing::warn!("timed out stopping runners");
+            assert_eq!(stored(&store).len(), 1);
+            tracing::error!("giving up");
+            assert_eq!(stored(&store).len(), 2);
+        });
+        let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Hands over what the layer would say on stderr.
-    struct Overheard(DiagnosticLayer, std::sync::Arc<Mutex<Vec<String>>>);
+    #[test]
+    fn an_error_waits_longer_for_a_locked_log_than_a_warning_but_does_not_wait_it_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "adi-diagnostics-locked-error-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let writer = store.log.writer().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let patience = store.with_limit(Duration::from_secs(60));
+        let logger = Logger::new(DiagnosticLayer::new(patience, "test-service"));
+        let mut held_up = Duration::ZERO;
+        logger.run(|| {
+            tracing::warn!("the one that gives up first");
+            let began = Instant::now();
+            tracing::error!("giving up");
+            held_up = began.elapsed();
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        drop(writer);
 
-    impl<S: tracing::Subscriber> Layer<S> for Overheard {
-        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            let line = self.0.persist(event, Instant::now);
-            self.1.lock().unwrap().extend(line);
-        }
+        let limit = longest_wait(Level::Error);
+        assert!(held_up >= limit, "gave up after {held_up:?}");
+        assert!(held_up < Duration::from_secs(30), "held up for {held_up:?}");
+        assert_eq!(stored(&store).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Which records get stored is up to the scheduler. That each is either stored or in exactly
-    /// one stored record's count is not.
+    #[test]
+    fn warnings_that_find_the_queue_full_are_counted_with_their_repeats() {
+        const TOO_MANY: usize = 20;
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let dir = std::env::temp_dir().join(format!("adi-diagnostics-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let writer = store.log.writer().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let patience = store.with_limit(Duration::from_secs(60));
+        let mut layer = DiagnosticLayer::new(patience.clone(), "test-service");
+        layer.storing.complain = |line| SAID.lock().unwrap().push(line.into());
+        let logger = Logger::new(layer);
+        let burst = usize::try_from(REPEAT_BURST).unwrap();
+        let socket_closed = || tracing::warn!("socket closed");
+        logger.run(|| {
+            tracing::warn!("no longer in the queue");
+            patience.until_one_is_being_stored();
+            (0..1000).for_each(|_| socket_closed());
+            for n in burst..QUEUE + TOO_MANY {
+                tracing::warn!("number {n}");
+            }
+            logger.a_window_later();
+            socket_closed();
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        drop(writer);
+
+        let dropped = TOO_MANY + 1 + (1000 - burst);
+        let first = "no longer in the queue".to_string();
+        let mut expected = vec![(first, Some(dropped as u64))];
+        expected.extend(vec![("socket closed".to_string(), None); burst]);
+        expected.extend((burst..QUEUE).map(|n| (format!("number {n}"), None)));
+        assert_eq!(stored_with(&store, "dropped_diagnostics"), expected);
+        let said = SAID.lock().unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[1].ends_with(&format!(": {dropped}")), "{said:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The limit on the size of a record is also what bounds the size of the queue.
+    #[test]
+    fn a_record_too_large_to_store_is_counted_and_not_queued() {
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let logger = Logger::new(DiagnosticLayer::new(store.clone(), "test-service"));
+        logger.run(|| {
+            let text = "x".repeat(FIELD_LIMIT);
+            let text = text.as_str();
+            tracing::warn!(
+                a = text,
+                b = text,
+                c = text,
+                d = text,
+                e = text,
+                "much to say"
+            );
+            let queue = logger.layer.writer.lock().unwrap();
+            assert!(queue.is_none(), "there is one from the first record in it");
+            drop(queue);
+            tracing::warn!("upstream unavailable");
+        });
+
+        assert_eq!(
+            stored_with(&store, "dropped_diagnostics"),
+            [("upstream unavailable".to_string(), Some(1))]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Which records get stored is up to the scheduler. Not so that each is either stored or in
+    /// exactly one stored record's count, and that stderr hears of the end of every stall it was
+    /// told of.
     #[test]
     fn every_warning_of_a_crowd_is_stored_or_counted_once() {
-        use tracing_subscriber::prelude::*;
         const THREADS: usize = 4;
-        const EACH: usize = 50;
+        const EACH: usize = 2 * QUEUE;
+        static SAID: [Mutex<Vec<String>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+        let listeners: [fn(&str); 2] = [
+            |line| SAID[0].lock().unwrap().push(line.into()),
+            |line| SAID[1].lock().unwrap().push(line.into()),
+        ];
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-crowd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
         assert!(store.diagnostics(&Query::default()).unwrap().is_empty());
-        let processes = [store.clone(), store.in_another_process()].map(|store| {
-            let mut layer = DiagnosticLayer::new(store, "test-service");
-            // Short enough that in this crowd about half of the records are dropped.
-            layer.wait = Duration::from_millis(1);
-            let quiet = Overheard(layer, std::sync::Arc::default());
-            tracing::Dispatch::new(tracing_subscriber::registry().with(quiet))
+        let processes = listeners.map(|listener| {
+            // Records are dropped by both: those who log, when they find the queue full, and the
+            // thread, when the other process happens to be storing one.
+            let impatient = store.with_limit(Duration::ZERO);
+            let mut layer = DiagnosticLayer::new(impatient, "test-service");
+            layer.wait = |_| Duration::ZERO;
+            layer.storing.complain = listener;
+            Logger::new(layer)
         });
         std::thread::scope(|scope| {
-            for (process, logging) in processes.iter().enumerate() {
+            for logger in &processes {
                 for thread in 0..THREADS {
+                    let logging = logger.dispatch();
                     scope.spawn(move || {
-                        let _logging = tracing::dispatcher::set_default(logging);
+                        let _logging = tracing::dispatcher::set_default(&logging);
                         for n in 0..EACH {
-                            tracing::warn!("{process}-{thread}-{n}");
+                            tracing::warn!("{thread}-{n}");
                         }
                     });
                 }
             }
         });
-        for logging in &processes {
-            tracing::dispatcher::with_default(logging, || tracing::warn!("nobody else around"));
+        for logger in &processes {
+            logger.layer.finish();
+        }
+        for logger in &processes {
+            logger.run(|| tracing::warn!("nobody else around"));
         }
 
-        let rows = stored_with(&store, "dropped_diagnostics");
-        let dropped: u64 = rows.iter().filter_map(|(_, dropped)| *dropped).sum();
+        let conn = store.log.searcher().unwrap();
+        let (stored, dropped): (usize, usize) = conn
+            .query_row(
+                "SELECT count(*), coalesce(sum(context ->> 'dropped_diagnostics'), 0)
+                FROM diagnostics",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(conn);
         assert_eq!(
-            rows.len() + usize::try_from(dropped).unwrap(),
+            stored + dropped,
             processes.len() * (THREADS * EACH + 1),
-            "{} stored, {dropped} counted",
-            rows.len()
+            "{stored} stored, {dropped} counted"
         );
-        drop(processes);
+        for said in &SAID {
+            let said = said.lock().unwrap();
+            let (works, fails): (Vec<_>, Vec<_>) =
+                said.iter().partition(|line| line.contains("works again;"));
+            assert_eq!(works.len(), fails.len(), "{said:#?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_locked_log_is_complained_about_once_not_for_every_warning() {
-        use tracing_subscriber::prelude::*;
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-complaints-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
-        let elsewhere = store.in_another_process();
-        let writer = elsewhere.log.writer().unwrap();
-        let said = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let subscriber =
-            tracing_subscriber::registry().with(Overheard(impatient(&store), said.clone()));
-        tracing::subscriber::with_default(subscriber, || {
-            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-            for peer in 0..20 {
-                tracing::warn!("peer {peer} did not answer");
-            }
-            writer.execute_batch("COMMIT").unwrap();
-            for peer in 0..20 {
-                tracing::warn!("peer {peer} went away");
+        let writer = store.log.writer().unwrap();
+        let mut layer = patient(&store.with_limit(Duration::ZERO));
+        layer.storing.complain = |line| SAID.lock().unwrap().push(line.into());
+        Logger::new(layer).run(|| {
+            for time in ["first", "second"] {
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                for peer in 0..20 {
+                    tracing::warn!("peer {peer} did not answer the {time} time");
+                }
+                writer.execute_batch("COMMIT").unwrap();
+                for peer in 0..20 {
+                    tracing::warn!("peer {peer} went away the {time} time");
+                }
             }
         });
         drop(writer);
 
-        let said = said.lock().unwrap();
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert!(said[0].contains("database is locked"), "{said:?}");
-        assert!(said[1].ends_with(": 20"), "{said:?}");
+        let said = SAID.lock().unwrap();
+        assert_eq!(said.len(), 4, "{said:?}");
+        for stall in said.chunks(2) {
+            assert!(stall[0].contains("database is locked"), "{said:?}");
+            assert!(stall[1].ends_with(": 20"), "{said:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -888,21 +1221,18 @@ mod tests {
     /// was, and it can be dropped like any other.
     #[test]
     fn repeats_a_dropped_record_was_to_account_for_are_counted_with_it() {
-        use tracing_subscriber::prelude::*;
         let dir = std::env::temp_dir().join(format!(
             "adi-diagnostics-dropped-repeats-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Events::with_config(adi_config::Config::with_root(&dir));
-        let elsewhere = store.in_another_process();
-        let writer = elsewhere.log.writer().unwrap();
-        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
-        let subscriber = tracing_subscriber::registry().with(At(impatient(&store), clock.clone()));
+        let writer = store.log.writer().unwrap();
+        let logger = Logger::new(patient(&store.with_limit(Duration::ZERO)));
         let socket_closed = || tracing::warn!("socket closed");
-        tracing::subscriber::with_default(subscriber, || {
+        logger.run(|| {
             (0..1000).for_each(|_| socket_closed());
-            *clock.lock().unwrap() += REPEAT_WINDOW;
+            logger.a_window_later();
             writer.execute_batch("BEGIN IMMEDIATE").unwrap();
             socket_closed();
             writer.execute_batch("COMMIT").unwrap();
@@ -922,7 +1252,6 @@ mod tests {
     /// again, the record that says how many are missing is the only trace of a flood it never saw.
     #[test]
     fn records_a_broken_store_loses_are_counted_with_their_repeats() {
-        use tracing_subscriber::prelude::*;
         let dir =
             std::env::temp_dir().join(format!("adi-diagnostics-broken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -930,15 +1259,11 @@ mod tests {
         let in_its_place = store.dir();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&in_its_place, "a file where the store's directory belongs").unwrap();
-        let clock = std::sync::Arc::new(Mutex::new(Instant::now()));
-        let subscriber = tracing_subscriber::registry().with(At(
-            DiagnosticLayer::new(store.clone(), "test-service"),
-            clock.clone(),
-        ));
+        let logger = Logger::new(patient(&store));
         let socket_closed = || tracing::warn!("socket closed");
-        tracing::subscriber::with_default(subscriber, || {
+        logger.run(|| {
             (0..1000).for_each(|_| socket_closed());
-            *clock.lock().unwrap() += REPEAT_WINDOW;
+            logger.a_window_later();
             socket_closed();
             std::fs::remove_file(&in_its_place).unwrap();
             tracing::warn!("upstream unavailable");
@@ -947,6 +1272,70 @@ mod tests {
         assert_eq!(
             stored_with(&store, "dropped_diagnostics"),
             [("upstream unavailable".to_string(), Some(1001))]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn entry(message: &str, context: Value, logged_at: u64) -> Entry {
+        Entry {
+            diagnostic: Diagnostic {
+                context,
+                ..failure(message, None)
+            },
+            logged_at,
+            suppressed: 0,
+            done: mpsc::channel().0,
+        }
+    }
+
+    /// In a flood each record that is stored accounts for some dropped since the one before. Were
+    /// each of them news, stderr would get a flood of its own.
+    #[test]
+    fn storing_is_not_said_to_work_again_while_records_are_waiting() {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let mut layer = DiagnosticLayer::new(store.clone(), "test-service");
+        layer.storing.complain = |line| SAID.lock().unwrap().push(line.into());
+        layer.storing.dropped.store(1, Ordering::Relaxed);
+        let (queue, entries) = mpsc::sync_channel(QUEUE);
+        // The second is lost: SQLite cannot keep a time that far ahead.
+        for (message, logged_at) in [("first", 1), ("second", u64::MAX), ("third", 1)] {
+            queue.send(entry(message, json!({}), logged_at)).unwrap();
+        }
+        drop(queue);
+        layer.storing.store_all(&entries);
+
+        let one = |message: &str| (message.to_string(), Some(1));
+        assert_eq!(
+            stored_with(&store, "dropped_diagnostics"),
+            [one("first"), one("third")]
+        );
+        let said = SAID.lock().unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[1].ends_with("works again; diagnostics dropped meanwhile: 2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// There is one thread to store what a process logs, and nobody would notice that it is gone.
+    #[test]
+    fn a_panic_over_one_record_does_not_end_the_storing_of_others() {
+        let dir =
+            std::env::temp_dir().join(format!("adi-diagnostics-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Events::with_config(adi_config::Config::with_root(&dir));
+        let layer = DiagnosticLayer::new(store.clone(), "test-service");
+        layer.storing.dropped.store(1, Ordering::Relaxed);
+        // The count of the dropped goes into the context, and an array has no place for it.
+        layer.enqueue(entry("not stored", json!([]), unix_millis()));
+        layer.enqueue(entry("stored", json!({}), unix_millis()));
+        drop(layer);
+
+        assert_eq!(
+            stored_with(&store, "dropped_diagnostics"),
+            [("stored".to_string(), Some(2))]
         );
         let _ = std::fs::remove_dir_all(dir);
     }

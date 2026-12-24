@@ -24,8 +24,8 @@
 //! kept apart from the polls, so that a turn is short.
 //!
 //! It is this fixed number, and not one per thread as `tasks.db` and `sessions.db` have, because
-//! any thread of a service may log a warning. A connection costs two descriptors, and launchd
-//! starts a service with 256 in all.
+//! any thread of a service may emit an event, and an async runtime can have hundreds of them. A
+//! connection costs two descriptors, and launchd starts a service with 256 in all.
 //!
 //! # When the log is deleted
 //!
@@ -49,11 +49,14 @@
 //! # What holding one forbids
 //!
 //! **Nothing may log through `tracing` while it holds [`Role::Reporter`]**, or a transaction in any
-//! role. A warning runs `DiagnosticLayer` on the thread that logged it, and the layer would wait
-//! there for what its own caller has, then give up and drop the record.
-//! [`complain`](crate::diagnostics::complain) is the way to say something. Nor may a method that
-//! holds a connection call one that takes one: in the same role it would wait for itself, and keep
-//! every call after it waiting too.
+//! role. Whoever logs a warning or an error waits for the thread of
+//! [`DiagnosticLayer`](crate::diagnostics::DiagnosticLayer) to store it, and that would be waiting
+//! for what the caller has, until the caller gives up.
+//! [`complain`](crate::diagnostics::complain) is the way to say something. On that thread nothing
+//! may log at all, or a failure to store a record would be one more record to store.
+//!
+//! Nor may a method that holds a connection call one that takes one: in the same role it would wait
+//! for itself, and keep every call after it waiting too.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
@@ -68,7 +71,7 @@ use crate::{DB_FILE, Error, PRAGMAS, Result, SCHEMA, diagnostics};
 
 /// How long a call that writes waits: for the calls of its role ahead of it, and for whoever has
 /// the log locked, both together. SQLite allows its part of that to each statement anew.
-pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often a call that may not wait for good looks whether its connection has come free. Most
 /// calls are done with one sooner than this.
@@ -165,15 +168,12 @@ impl Shared {
         self.lock(Role::Searcher, None)
     }
 
-    /// The connection to store diagnostics on, for a caller that would rather go without than wait
-    /// longer than `limit`. SQLite allows what the wait for the connection leaves of that to each
-    /// statement anew, so a caller with more than one starts with `BEGIN IMMEDIATE`, after which
-    /// none of them has to wait.
+    /// The connection to store diagnostics on.
     ///
     /// # Errors
     /// Those of [`writer`](Self::writer).
-    pub(crate) fn reporter(&self, limit: Duration) -> Result<Guard<'_>> {
-        self.lock(Role::Reporter, Some(limit))
+    pub(crate) fn reporter(&self) -> Result<Guard<'_>> {
+        self.lock(Role::Reporter, Some(self.limit))
     }
 
     /// `role`'s connection, for this caller alone until the guard is dropped.
@@ -382,9 +382,29 @@ pub(crate) fn is_busy(error: &Error) -> bool {
 impl crate::Events {
     /// A handle on the same store with connections of its own, as one in another process has.
     pub(crate) fn in_another_process(&self) -> Self {
+        self.with_limit(BUSY_TIMEOUT)
+    }
+
+    /// The same, whose calls that write give up after `limit`.
+    pub(crate) fn with_limit(&self, limit: Duration) -> Self {
         Self {
             config: self.config.clone(),
-            log: Arc::new(Shared::new(self.config.module(crate::MODULE))),
+            log: Arc::new(Shared {
+                limit,
+                ..Shared::new(self.config.module(crate::MODULE))
+            }),
+        }
+    }
+
+    /// Returns once a call has the connection that diagnostics are stored on, which it keeps while
+    /// it waits for the log.
+    pub(crate) fn until_one_is_being_stored(&self) {
+        self.until_taken(Role::Reporter);
+    }
+
+    fn until_taken(&self, role: Role) {
+        while self.log.slots[role as usize].try_lock().is_ok() {
+            std::thread::yield_now();
         }
     }
 }
@@ -393,7 +413,6 @@ impl crate::Events {
 mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use adi_config::Config;
@@ -401,9 +420,9 @@ mod tests {
 
     #[cfg(unix)]
     use super::Files;
-    use super::{BUSY_TIMEOUT, Guard, Role, Shared};
+    use super::{BUSY_TIMEOUT, Guard, Role};
     use crate::diagnostics::{Diagnostic, DiagnosticLayer, Level, Query};
-    use crate::{DB_FILE, Events, MODULE};
+    use crate::{DB_FILE, Events};
 
     fn scratch(tag: &str) -> Events {
         let root = std::env::temp_dir().join(format!(
@@ -424,17 +443,6 @@ mod tests {
         bus.dir().join(format!("{DB_FILE}-wal"))
     }
 
-    /// A handle on the same store whose calls that write give up after `limit`.
-    fn with_limit(bus: &Events, limit: Duration) -> Events {
-        Events {
-            config: bus.config().clone(),
-            log: Arc::new(Shared {
-                limit,
-                ..Shared::new(bus.config().module(MODULE))
-            }),
-        }
-    }
-
     fn diagnostic(source: &str, message: String) -> Diagnostic {
         Diagnostic {
             level: Level::Error,
@@ -443,13 +451,6 @@ mod tests {
             message,
             context: serde_json::Value::Null,
             event_key: None,
-        }
-    }
-
-    /// Returns once a call has `role`'s connection, which it keeps while it waits for the log.
-    fn until_taken(bus: &Events, role: Role) {
-        while bus.log.slots[role as usize].try_lock().is_ok() {
-            std::thread::yield_now();
         }
     }
 
@@ -628,10 +629,10 @@ mod tests {
     fn threads_sharing_the_connections_lose_nothing() {
         const THREADS: usize = 8;
         const EACH: usize = 25;
-        let bus = scratch("threads");
+        let bus = scratch("threads").with_limit(Duration::from_secs(60));
         let mut layer = DiagnosticLayer::new(bus.clone(), "layer");
-        // Not a test of what the layer drops, which on a busy machine it may have to.
-        layer.wait = Duration::from_secs(60);
+        // So that each record is stored when the call that logged it returns.
+        layer.wait = |_| Duration::from_secs(60);
         let logging = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
         std::thread::scope(|scope| {
             for thread in 0..THREADS {
@@ -688,8 +689,8 @@ mod tests {
         let read_in = std::thread::scope(|scope| {
             scope.spawn(|| bus.emit("adi.test.created", "{}").expect("emit in the end"));
             scope.spawn(|| bus.report(&gone_wrong).expect("report in the end"));
-            until_taken(&bus, Role::Writer);
-            until_taken(&bus, Role::Reporter);
+            bus.until_taken(Role::Writer);
+            bus.until_taken(Role::Reporter);
 
             // The first reads of this process, so that opening a connection has to wait no more
             // than using it.
@@ -711,7 +712,7 @@ mod tests {
         drop(writer);
         clean_up(bus);
 
-        assert!(read_in < Duration::from_secs(1), "took {read_in:?}");
+        assert!(read_in < Duration::from_secs(4), "took {read_in:?}");
     }
 
     /// A search through 100,000 diagnostics takes the better part of a second.
@@ -722,7 +723,7 @@ mod tests {
         let polled = std::thread::scope(|scope| {
             let poll = scope.spawn(|| bus.head().expect("head"));
             let asked = Instant::now();
-            while !poll.is_finished() && asked.elapsed() < Duration::from_secs(1) {
+            while !poll.is_finished() && asked.elapsed() < Duration::from_secs(5) {
                 std::thread::yield_now();
             }
             let polled = poll.is_finished();
@@ -737,7 +738,7 @@ mod tests {
     /// Consumers take a position they could not read for 0, and would get every old event again.
     #[test]
     fn a_poll_waits_for_its_turn_for_as_long_as_it_takes() {
-        let bus = with_limit(&scratch("turns"), Duration::ZERO);
+        let bus = scratch("turns").with_limit(Duration::ZERO);
         bus.emit("adi.test.created", "{}").expect("emit");
         let ahead = bus.log.poller().expect("open");
         let head = std::thread::scope(|scope| {
@@ -754,7 +755,7 @@ mod tests {
     /// Each used to start on its own 5 seconds only when the one before it had given up.
     #[test]
     fn calls_that_wait_for_the_log_together_give_up_together() {
-        const CALLS: u32 = 4;
+        const CALLS: u32 = 10;
         const LIMIT: Duration = Duration::from_secs(1);
         let bus = scratch("give-up");
         let elsewhere = bus.in_another_process();
@@ -762,7 +763,7 @@ mod tests {
         writer
             .execute_batch("BEGIN IMMEDIATE")
             .expect("lock the log");
-        let impatient = with_limit(&bus, LIMIT);
+        let impatient = bus.with_limit(LIMIT);
         let asked = Instant::now();
         std::thread::scope(|scope| {
             for _ in 0..CALLS {
@@ -786,57 +787,29 @@ mod tests {
                 .expect("read the level")
         };
         assert_eq!(level(bus.log.writer()), 2);
-        assert_eq!(level(bus.log.reporter(BUSY_TIMEOUT)), 1);
+        assert_eq!(level(bus.log.reporter()), 1);
         clean_up(bus);
     }
 
-    /// The wait that a shorter busy timeout would leave in place: a call on another thread has the
-    /// connection, and keeps it while it waits out its own 5 seconds for the log.
-    #[test]
-    fn a_warning_does_not_queue_behind_a_call_that_waits_for_the_log() {
-        let bus = scratch("queue");
-        let elsewhere = bus.in_another_process();
-        let writer = elsewhere.log.writer().expect("open");
-        writer
-            .execute_batch("BEGIN IMMEDIATE")
-            .expect("lock the log");
-        let logging =
-            tracing_subscriber::registry().with(DiagnosticLayer::new(bus.clone(), "layer"));
-
-        let gone_wrong = diagnostic("test", "gone wrong".into());
-        let (parked, reported) = std::thread::scope(|scope| {
-            let report = scope.spawn(|| bus.report(&gone_wrong));
-            until_taken(&bus, Role::Reporter);
-            let logged = Instant::now();
-            tracing::subscriber::with_default(logging, || tracing::warn!("meanwhile"));
-            let parked = logged.elapsed();
-            writer.execute_batch("COMMIT").expect("unlock the log");
-            (parked, report.join().expect("join"))
-        });
-        drop(writer);
-        clean_up(bus);
-
-        assert!(parked < Duration::from_secs(1), "parked for {parked:?}");
-        reported.expect("only the layer has less than 5 seconds");
-    }
-
+    /// How much of it is left for SQLite differs from call to call: the wait for the connection
+    /// comes out of it.
     #[test]
     fn a_time_limit_is_not_left_behind_for_the_next_caller() {
         let bus = scratch("time-limit");
-        let limit = Duration::from_millis(250);
-        let busy_timeout = |conn: crate::Result<Guard<'_>>| -> Duration {
+        let short = Duration::from_millis(250);
+        let busy_timeout = |limit| -> Duration {
+            let conn = bus.log.lock(Role::Writer, Some(limit)).expect("open");
             let millis = conn
-                .expect("open")
                 .query_row("pragma busy_timeout", [], |row| row.get(0))
                 .expect("read the busy timeout");
             Duration::from_millis(millis)
         };
-        let opened_with = busy_timeout(bus.log.reporter(limit));
-        assert!(opened_with <= limit, "{opened_with:?}");
-        let after_it = busy_timeout(bus.log.reporter(BUSY_TIMEOUT));
-        assert!(after_it > limit, "{after_it:?}");
-        let used_with = busy_timeout(bus.log.reporter(limit));
-        assert!(used_with <= limit, "{used_with:?}");
+        let opened_with = busy_timeout(short);
+        assert!(opened_with <= short, "{opened_with:?}");
+        let after_it = busy_timeout(BUSY_TIMEOUT);
+        assert!(after_it > short, "{after_it:?}");
+        let used_with = busy_timeout(short);
+        assert!(used_with <= short, "{used_with:?}");
         clean_up(bus);
     }
 

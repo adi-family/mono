@@ -4,14 +4,14 @@
 
 > The adi platform's reliable event log: publishers `emit(name, payload)` a named event (e.g. `adi.tasks.created`) as one row in an append-only SQLite log under ~/.adi/mono/events/log.db, under a monotonic seq. A consumer picks a stable subscriber name and `catch_up`/`ack`s its own cursor, so it replays exactly what it missed after downtime, at-least-once. The `outbox` module is the other half: a producer with its own database writes an event in the same transaction as the state change it describes, then relays it into the log. Event names are dotted topics matched with segment-aware glob patterns (`*` = one segment, `**` = the tail).
 
-21 structs · 3 enums · 3 type aliases across 6 files.
+24 structs · 3 enums · 3 type aliases across 6 files.
 
 ## Index
 
 - [`src/access_log.rs`](#srcaccess_logrs) — `AccessEntry`, `HttpRecord`, `AccessLog`
 - [`src/catalog.rs`](#srccatalogrs) — `EventType`
 - [`src/connection.rs`](#srcconnectionrs) — `Role`, `Slot`, `Open`, `Shared`, `Files`, `FileId`, `Guard`
-- [`src/diagnostics.rs`](#srcdiagnosticsrs) — `Level`, `Diagnostic`, `Record`, `Query`, `Window`, `RepeatLimiter`, `DiagnosticLayer`, `Fields`
+- [`src/diagnostics.rs`](#srcdiagnosticsrs) — `Level`, `Diagnostic`, `Record`, `Query`, `Window`, `RepeatLimiter`, `DiagnosticLayer`, `Writer`, `Entry`, `Storing`, `Fields`
 - [`src/lib.rs`](#srclibrs) — `Result`, `Error`, `EventRecord`, `LoggedEvent`, `Lag`, `Events`
 - [`src/supervise.rs`](#srcsupervisers) — `Incident`, `Caught`
 
@@ -267,11 +267,52 @@ Add to a tracing registry to persist warnings and errors from a service and its 
 ```rust
 #[derive(Debug)]
 pub struct DiagnosticLayer {
-    store: Events,
     source: String,
-    pub(crate) wait: Duration,
+    pub(crate) wait: fn(Level) -> Duration,
     repeats: Mutex<RepeatLimiter>,
-    dropped: AtomicU64,
+    storing: Storing,
+    writer: Mutex<Option<Writer>>,
+}
+```
+
+### struct `Writer`
+
+The thread that stores records, which ends when there is nobody left to send it any.
+
+```rust
+#[derive(Debug)]
+struct Writer {
+    queue: SyncSender<Entry>,
+    thread: JoinHandle<()>,
+}
+```
+
+### struct `Entry`
+
+A record on its way to the store.
+
+```rust
+#[derive(Debug)]
+struct Entry {
+    diagnostic: Diagnostic,
+    logged_at: u64,
+    suppressed: u64,
+    done: mpsc::Sender<()>,
+}
+```
+
+### struct `Storing`
+
+What a `DiagnosticLayer` and its thread have in common.
+
+```rust
+#[derive(Debug, Clone)]
+struct Storing {
+    store: Events,
+    dropped: Arc<AtomicU64>,
+    stalled: Arc<AtomicBool>,
+    behind: Arc<AtomicBool>,
+    complain: fn(&str),
 }
 ```
 
