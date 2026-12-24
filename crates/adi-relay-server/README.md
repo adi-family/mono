@@ -225,7 +225,8 @@ between giving up — the relay abandons that poll on the spot rather than letti
 window, where the next record to arrive would be deleted and written to a socket nobody reads.
 Behind a reverse proxy that depends on the proxy closing its upstream connection when the node's
 goes away, as Caddy's `reverse_proxy` does by default. A half-close counts as a hang-up on this
-route (and on `GET /v1/callback-pull`): the relay cannot tell the two apart.
+route (and on `GET /v1/callback-pull`): the relay cannot tell the two apart. So does sending more
+than 4 KiB behind the request, which no node does.
 
 ```json
 { "records": [

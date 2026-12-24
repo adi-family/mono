@@ -418,8 +418,10 @@ mod tests {
             std::thread::current().id(),
         ));
         let _ = std::fs::remove_dir_all(&root);
-        adi_relay::keys::load_or_create_in(&adi_config::Config::with_root(root))
-            .expect("mint a scratch identity")
+        let identity = adi_relay::keys::load_or_create_in(&adi_config::Config::with_root(&root))
+            .expect("mint a scratch identity");
+        let _ = std::fs::remove_dir_all(&root);
+        identity
     }
 
     /// `pull` against a fake relay: what it sends is the signed long-poll a relay expects, and
@@ -492,6 +494,26 @@ mod tests {
         let opened = adi_relay::seal::open(&identity.sealing, "wh_test", 9, &pulled[0].sealed)
             .expect("opens with this node's sealing key");
         assert_eq!(&*opened, b"payload");
+    }
+
+    /// A relay answers an idle poll only when its own window ends, 25 s in by default, so a pull
+    /// that gives up sooner spends every quiet spell in the poller's backoff. This relay never
+    /// answers, and the paused clock jumps straight to whatever ends the wait. (Pausing it takes
+    /// tokio's `test-util`, which iroh's `n0-future` already turns on for this whole binary.)
+    #[tokio::test(start_paused = true)]
+    async fn pull_waits_on_a_silent_relay_for_the_whole_long_poll_timeout() {
+        let identity = scratch_identity("pull-silent");
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+
+        let started = tokio::time::Instant::now();
+        pull(&url, &identity).await.expect_err("nobody answered");
+
+        let waited = started.elapsed();
+        assert!(
+            waited >= adi_relay::register::LONG_POLL_TIMEOUT,
+            "gave up after {waited:?}"
+        );
     }
 
     /// `replay` end to end against a real loopback socket standing in for `adi-app`'s own

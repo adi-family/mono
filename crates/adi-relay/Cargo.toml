@@ -37,7 +37,9 @@ tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "io-util"] }
+# `test-util` for the paused clock: src/callback.rs's timeout test covers a 40 s wait on a silent
+# relay without sitting through it.
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "io-util", "test-util"] }
 
 [lints]
 workspace = true

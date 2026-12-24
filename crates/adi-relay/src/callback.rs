@@ -207,8 +207,10 @@ mod tests {
             std::thread::current().id(),
         ));
         let _ = std::fs::remove_dir_all(&root);
-        crate::keys::load_or_create_in(&adi_config::Config::with_root(root))
-            .expect("mint a scratch identity")
+        let identity = crate::keys::load_or_create_in(&adi_config::Config::with_root(&root))
+            .expect("mint a scratch identity");
+        let _ = std::fs::remove_dir_all(&root);
+        identity
     }
 
     #[tokio::test]
@@ -307,5 +309,24 @@ mod tests {
             crate::seal::open(&sealing_secret, "cb_abc", 9, &pulled[0].sealed).expect("opens");
         assert_eq!(&*opened, b"code=xyz&state=s1");
         server.await.unwrap();
+    }
+
+    /// A relay answers an idle poll only when its own window ends, 25 s in by default, so a pull
+    /// that gives up sooner turns every quiet spell into an error. This relay never answers, and
+    /// the paused clock jumps straight to whatever ends the wait.
+    #[tokio::test(start_paused = true)]
+    async fn pull_waits_on_a_silent_relay_for_the_whole_long_poll_timeout() {
+        let identity = scratch_identity("pull-silent");
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+
+        let started = tokio::time::Instant::now();
+        pull(&url, &identity).await.expect_err("nobody answered");
+
+        let waited = started.elapsed();
+        assert!(
+            waited >= crate::register::LONG_POLL_TIMEOUT,
+            "gave up after {waited:?}"
+        );
     }
 }

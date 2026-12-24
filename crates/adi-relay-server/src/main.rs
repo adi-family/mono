@@ -84,18 +84,18 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, state: &AppState) -> an
 
     let remote_ip = peer.ip().to_string();
     let resp = if is_long_poll(req.method.as_str(), req.route_path()) {
-        // A pull deletes what it hands out, so a parked one whose client is gone must not stay
-        // armed: the next record would wake it and be answered to a socket nobody reads.
-        // Dropping it mid-wait loses nothing — it only ever waits between two store pulls. The
-        // handler is polled first so that a response that is ready is always written, and a
-        // client that keeps the socket busy cannot hold the poll past its deadline.
+        // A pull deletes what it hands out, so one whose client is gone must not run: the next
+        // record would be answered to a socket nobody reads. Dropping it mid-wait loses nothing —
+        // it only ever waits between two store pulls. The client's end is polled first because a
+        // record can arrive in the same instant as the hang-up, or already be queued when the
+        // relay gets to a request whose client has left; handler first, it would go to nobody.
         tokio::select! {
             biased;
-            resp = dispatch(state, &req, remote_ip) => resp,
             () = peer_closed(&mut stream) => {
                 debug!(%peer, path = %req.path, "client hung up during a long-poll");
                 return Ok(());
             }
+            resp = dispatch(state, &req, remote_ip) => resp,
         }
     } else {
         dispatch(state, &req, remote_ip).await
@@ -112,17 +112,26 @@ fn is_long_poll(method: &str, path: &str) -> bool {
     method == "GET" && matches!(path, "/v1/pull" | "/v1/callback-pull")
 }
 
-/// Resolves once the peer has closed its end of `stream`, or the socket has failed. The one
-/// request a connection carries is already parsed by the time this runs, so anything else the
-/// peer sends is read and dropped: stray bytes are not a hang-up.
+/// How much a client may send behind its request before a long-poll gives up on it. A node sends
+/// nothing there, and a proxy at most the end of an empty chunked body. Nothing else bounds it:
+/// `max_body_bytes` covers only a declared body, and since every read spends the tokio budget
+/// that the poll's own timer needs, an endless stream would hold the poll past its deadline.
+const MAX_STRAY_BYTES: usize = 4 * 1024;
+
+/// Resolves once the peer has closed its end of `stream`, the socket has failed, or more than
+/// [`MAX_STRAY_BYTES`] have come in. The one request a connection carries is already parsed by
+/// the time this runs, so up to that limit anything else the peer sends is read and dropped:
+/// stray bytes are not a hang-up.
 async fn peer_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
     let mut scratch = [0u8; 256];
-    loop {
+    let mut stray = 0;
+    while stray <= MAX_STRAY_BYTES {
         match tokio::io::AsyncReadExt::read(stream, &mut scratch).await {
             Ok(0) | Err(_) => return,
-            Ok(_) => {}
+            Ok(n) => stray += n,
         }
     }
+    debug!("a client kept sending behind its request; treating that as a hang-up");
 }
 
 /// `GET /<id>` at the hostname's own root is the callback relay's browser-facing ingress
@@ -540,23 +549,30 @@ Host: relay"
             }
         }
 
-        /// One bodyless request on a fresh connection, its server side run through [`handle`]
-        /// exactly as the accept loop runs it.
-        async fn request(
-            &self,
-            head: &str,
-        ) -> (TcpStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        /// One bodyless request on a fresh connection, sent but not yet handled: the client's end,
+        /// and what the accept loop would hand to [`handle`].
+        async fn connect(&self, head: &str) -> (TcpStream, (TcpStream, SocketAddr)) {
             let addr = self.listener.local_addr().expect("addr");
             let mut client = TcpStream::connect(addr).await.expect("connect");
-            let (stream, peer) = self.listener.accept().await.expect("accept");
-            let state = Arc::clone(&self.state);
-            let handler = tokio::spawn(async move { handle(stream, peer, &state).await });
+            let accepted = self.listener.accept().await.expect("accept");
             client
                 .write_all(
                     format!("{head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
                 )
                 .await
                 .expect("write");
+            (client, accepted)
+        }
+
+        /// [`Self::connect`], its server side run through [`handle`] exactly as the accept loop
+        /// runs it.
+        async fn request(
+            &self,
+            head: &str,
+        ) -> (TcpStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
+            let (client, (stream, peer)) = self.connect(head).await;
+            let state = Arc::clone(&self.state);
+            let handler = tokio::spawn(async move { handle(stream, peer, &state).await });
             (client, handler)
         }
 
@@ -594,6 +610,28 @@ Host: relay"
                 .await
                 .expect("a poll whose client hung up must end, not stay armed for its window")
                 .expect("the handler task joins")
+                .expect("a hang-up is not a connection error");
+        }
+
+        /// A signed poll of `path` that the relay only gets to once its client has hung up. The
+        /// wait in between is for tokio, which knows of a hang-up from the moment its I/O driver
+        /// reports it, not from the moment it happens.
+        async fn poll_after_hanging_up(&self, signing: &SigningKey, path: &str) {
+            let (client, (stream, peer)) =
+                self.connect(&signed_head(signing, "GET", path, b"")).await;
+            drop(client);
+            let reported = async {
+                let readable = tokio::io::Interest::READABLE;
+                while !stream.ready(readable).await.unwrap().is_read_closed() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(PROMPTLY, reported)
+                .await
+                .expect("the hang-up was never reported");
+            tokio::time::timeout(PROMPTLY, handle(stream, peer, &self.state))
+                .await
+                .expect("a poll whose client is gone must end at once")
                 .expect("a hang-up is not a connection error");
         }
 
@@ -691,6 +729,65 @@ Host: relay"
             1,
             "the code that arrived after the hang-up belongs to the node's next poll"
         );
+    }
+
+    /// A relay catching up on a backlog reaches polls whose clients gave up while they waited.
+    /// Their records are already queued, so the handler has an answer the first time it is polled
+    /// — and must not get to give it.
+    #[tokio::test]
+    async fn a_poll_the_relay_reaches_after_its_client_left_takes_nothing_from_the_queue() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[47u8; 32]);
+        relay
+            .state
+            .store
+            .insert_endpoint(
+                "wh_c",
+                fingerprint(&signing).as_str(),
+                "k",
+                &sealing_key_b64(),
+                300,
+                1000,
+            )
+            .unwrap();
+        let queued = routes::ingress(
+            &relay.state,
+            "wh_c",
+            "POST",
+            "",
+            &std::collections::HashMap::new(),
+            b"{}",
+        );
+        assert_eq!(queued.status, 202, "{}", queued.body);
+
+        relay.poll_after_hanging_up(&signing, "/v1/pull").await;
+
+        assert_eq!(
+            relay.state.store.pending_count("wh_c").unwrap(),
+            1,
+            "a webhook must not be handed to a client that has already gone"
+        );
+    }
+
+    /// Any key at all may poll a public relay, and no body limit covers what follows a request's
+    /// declared body. A client that streams on behind its poll must be cut off, not drained for
+    /// as long as the window lasts.
+    #[tokio::test]
+    async fn a_client_that_keeps_sending_behind_its_poll_is_cut_off() {
+        let relay = Relay::start().await;
+        let signing = SigningKey::from_bytes(&[48u8; 32]);
+        let (mut client, handler) = relay
+            .request(&signed_head(&signing, "GET", "/v1/pull", b""))
+            .await;
+
+        let flood = async { while client.write_all(&[0u8; 4096]).await.is_ok() {} };
+        tokio::time::timeout(PROMPTLY, flood)
+            .await
+            .expect("the relay must hang up on a client that never stops sending");
+        handler
+            .await
+            .expect("the handler task joins")
+            .expect("cutting a client off is not a connection error");
     }
 
     #[test]
